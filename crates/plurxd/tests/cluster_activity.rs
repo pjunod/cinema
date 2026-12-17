@@ -3958,6 +3958,20 @@ async fn measure_create_shapes() -> Result<(), String> {
             assert_eq!(pinned.insert(ROSTER_RELOAD.0, ROSTER_RELOAD.1), None);
             totals.1 += 1;
         }
+        // After an own-head miss, v3 resolution lists other origins only
+        // if this voter already has a current source attestation. The
+        // legacy index can be ready either way. Pin the extra authority
+        // read by method so another queue query cannot take its place.
+        const ATTESTED_HEADS: (&str, (u64, u64, u64)) = ("copy_index_v3_healthy_heads", (1, 0, 0));
+        if matches!(*shape, "first play, VOD index" | "reopen, new position")
+            && line
+                .methods
+                .iter()
+                .any(|(method, counts)| (method.as_str(), *counts) == ATTESTED_HEADS)
+        {
+            assert_eq!(pinned.insert(ATTESTED_HEADS.0, ATTESTED_HEADS.1), None);
+            totals.0 += 1;
+        }
         if *shape == "index miss, rolling copy"
             && line.authority_reads == totals.0 + AHEAD_LIMITS_REFRESH_READS
         {

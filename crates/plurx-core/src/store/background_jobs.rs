@@ -5017,7 +5017,11 @@ impl<T: QueueSql> BackgroundJobStore for T {
         catalog_namespace: &str,
         source: &super::analysis_coordination::AnalysisCoordinationSource,
     ) -> Result<Vec<super::copy_index_v3::CopyIndexV3Head>, StoreError> {
-        super::copy_index_v3::healthy_heads_for_file(self, catalog_namespace, source).await
+        queue_method(
+            "copy_index_v3_healthy_heads",
+            super::copy_index_v3::healthy_heads_for_file(self, catalog_namespace, source),
+        )
+        .await
     }
     async fn copy_index_v3_locations(
         &self,
