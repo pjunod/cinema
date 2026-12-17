@@ -614,6 +614,8 @@ internal fun MainNav(
             OfflinePlayerScreen(
                 downloadId = entry.arguments!!.getString("id").orEmpty(),
                 onExit = { nav.popBackStackFrom(entry) },
+                touchpadOn = preferences.playerTouchpad,
+                onTouchpad = vm::setPlayerTouchpad,
             )
             }
         }

@@ -23,6 +23,8 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -74,10 +76,17 @@ class PlayerDockLayoutTest {
         val fontScale: Float = 1f,
         val reasons: List<String> = emptyList(),
         val aspect: Float = 16f / 9f,
+        /** The dock below a table's hinge is the touchpad. */
+        val touchpad: Boolean = false,
+        /** A seek pending at this position: the preview card over the picture. */
+        val scrubMs: Long? = null,
+        /** Untouched long enough for the dock to go dark. */
+        val dimmed: Boolean = false,
     )
 
     private var shown by mutableStateOf<Case?>(null)
     private var stage: PlayerStage = PlayerStage.Overlay
+    private var lastDimmer: DockDimmer? = null
 
     private val season = CompanionSeason(
         "Season 1",
@@ -92,6 +101,12 @@ class PlayerDockLayoutTest {
             compose.setContent { shown?.let { key(it) { Player(it) } } }
         } else shown = case
         compose.mainClock.advanceTimeBy(600)
+        if (case.dimmed) {
+            // The case composes first, then the wait runs on the test clock.
+            compose.waitForIdle()
+            repeat(25) { compose.mainClock.advanceTimeBy(250) }
+            assertTrue("${case.name} did not go dark", lastDimmer?.dimmed == true)
+        }
         compose.waitForIdle()
         out?.let { dir ->
             val root = compose.activity.window.decorView
@@ -99,20 +114,26 @@ class PlayerDockLayoutTest {
             root.draw(android.graphics.Canvas(image))
             File(dir, "${case.name}.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
         }
+        if (case.dimmed) {
+            assertTrue("${case.name} is not dark", compose.onAllNodesWithTag(DockDimTag).fetchSemanticsNodes().isNotEmpty())
+            assertNothingOverlaps(case.name, dark = true)
+            return
+        }
+        if (case.scrubMs != null) assertTrue("${case.name} has no preview", compose.onAllNodesWithTag(ScrubPreviewTag).fetchSemanticsNodes().isNotEmpty())
         assertNothingOverlaps(case.name)
-        if (stage.docked) assertTargets(case.name)
+        if (stage.docked) assertTargets(case.name, case.touchpad)
     }
 
-    private fun words() = compose.onAllNodes(
+    private fun words(dark: Boolean = false) = compose.onAllNodes(
         SemanticsMatcher("has words") {
             it.config.getOrNull(SemanticsProperties.Text) != null || it.config.getOrNull(SemanticsProperties.ContentDescription) != null
-        },
+        }.let { if (dark) it and hasAnyAncestor(hasTestTag(DockDimTag)) else it },
         useUnmergedTree = true,
     ).fetchSemanticsNodes().filter { it.children.isEmpty() && it.layoutInfo.isPlaced }.map { node ->
         val text = node.config.getOrNull(SemanticsProperties.Text)?.joinToString()
             ?: node.config.getOrNull(SemanticsProperties.ContentDescription)!!.joinToString()
         text to bounds(node)
-    } + compose.onAllNodesWithTag("player-option-label", useUnmergedTree = true).fetchSemanticsNodes().map { "option label" to bounds(it) }
+    } + if (dark) emptyList() else compose.onAllNodesWithTag("player-option-label", useUnmergedTree = true).fetchSemanticsNodes().map { "option label" to bounds(it) }
 
     // Unclipped, unlike boundsInRoot, so what leaves the window is seen.
     private fun bounds(node: SemanticsNode) =
@@ -128,11 +149,11 @@ class PlayerDockLayoutTest {
         }
     }
 
-    private fun assertNothingOverlaps(name: String) {
+    private fun assertNothingOverlaps(name: String, dark: Boolean = false) {
         val root = compose.activity.window.decorView
         val window = Rect(0f, 0f, root.width.toFloat(), root.height.toFloat())
-        val nodes = words()
-        assertTrue("$name drew nothing", nodes.size > 5)
+        val nodes = words(dark)
+        assertTrue("$name drew nothing", nodes.size > if (dark) 2 else 5)
         nodes.forEachIndexed { i, (label, bounds) ->
             if (inList(bounds) && bounds.bottom > window.bottom) return@forEachIndexed
             assertTrue("$name: \"$label\" $bounds leaves the window $window", bounds.left >= 0 && bounds.top >= 0 && bounds.right <= window.right && bounds.bottom <= window.bottom)
@@ -142,14 +163,15 @@ class PlayerDockLayoutTest {
         }
     }
 
-    private fun assertTargets(name: String) {
+    private fun assertTargets(name: String, touchpad: Boolean = false) {
         val density = compose.activity.resources.displayMetrics.density
-        val timeline = compose.onNodeWithContentDescription("Playback position").fetchSemanticsNode()
-        assertTrue("$name: the timeline is ${timeline.size}", timeline.size.height >= 48 * density - 1)
-        val targets = (compose.onAllNodes(SemanticsMatcher("is tappable") { it.config.getOrNull(SemanticsActions.OnClick) != null }).fetchSemanticsNodes() + timeline)
+        // The touchpad's timeline is a thin line with nothing to grab.
+        val timeline = if (touchpad) null else compose.onNodeWithContentDescription("Playback position").fetchSemanticsNode()
+        timeline?.let { assertTrue("$name: the timeline is ${it.size}", it.size.height >= 48 * density - 1) }
+        val targets = (compose.onAllNodes(SemanticsMatcher("is tappable") { it.config.getOrNull(SemanticsActions.OnClick) != null }).fetchSemanticsNodes() + listOfNotNull(timeline))
             .filter { !inList(bounds(it)) }
             .map { (it.config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString()) to it.touchBoundsInRoot }
-        assertTrue("$name has no controls", targets.size >= 8)
+        assertTrue("$name has no controls", targets.size >= if (touchpad) 4 else 8)
         // Compose grows a small target's touch area to 48 dp, so the size alone
         // always passes. Two grown areas that meet are the failure: the
         // controls are too close for both to have 48 dp.
@@ -167,7 +189,9 @@ class PlayerDockLayoutTest {
         val metrics = compose.activity.resources.displayMetrics
         val window = DpSize((metrics.widthPixels / metrics.density).dp, (metrics.heightPixels / metrics.density).dp)
         stage = playerStage(window.width, window.height, case.fold, case.aspect, television = false, pictureInPicture = false, audioOnly = false, companionShown = case.companionShown)
+            .withTouchpad(case.touchpad)
         val stage = stage
+        val dimmer = androidx.compose.runtime.remember { DockDimmer() }.also { lastDimmer = it }
         val context = playerContextLine("Mar 18, 2016", "1h 2m")
         val overview = "British comedian Jimmy Carr unleashes his deadpan delivery and wickedly funny one-liners to a sold-out audience at the UK's Hammersmith Apollo."
         CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, case.fontScale)) {
@@ -187,7 +211,8 @@ class PlayerDockLayoutTest {
                         title = if (case.episode) "Low Water" else "Jimmy Carr: Funny Business",
                         subtitle = if (case.episode) "S1 E4" else null,
                         releaseDate = "Mar 18, 2016", runtimeLabel = "1h 2m", overview = overview,
-                        positionMs = 121_000, durationMs = 3_726_000, isPlaying = true, requestInitialFocus = false,
+                        positionMs = 121_000, durationMs = 3_726_000, pendingMs = case.scrubMs, isPlaying = true, requestInitialFocus = false,
+                        touchpad = DockTouchpad(case.touchpad, {}, WindowBrightness(null), {}) { ScrubChapter("The Pilot Boat", null).takeIf { case.episode } },
                         mediaFacts = listOf(MediaFact(MediaFactKind.Resolution, "2160P"), MediaFact(MediaFactKind.DynamicRange, "Dolby Vision"), MediaFact(MediaFactKind.Audio, "DD 5.1")),
                         onNextEpisode = if (case.episode && !stage.hasCompanion) ({}) else null,
                         onShowCompanion = if (!case.companionShown) ({}) else null,
@@ -196,6 +221,11 @@ class PlayerDockLayoutTest {
                         marquee = case.marquee,
                         playbackMethod = if (case.reasons.isEmpty()) PlaybackMethod.DirectPlay else PlaybackMethod.Transcode,
                         playbackReasons = case.reasons,
+                    )
+                    DockDimLayer(
+                        dimmer, armed = case.dimmed, interaction = Unit, stage = stage,
+                        title = if (case.episode) "Low Water" else "Jimmy Carr: Funny Business",
+                        positionMs = 121_000, durationMs = 3_726_000, touchpad = case.touchpad,
                     )
                 }
             }
@@ -215,6 +245,13 @@ class PlayerDockLayoutTest {
         check(Case("fold-tabletop-transcode-large-text", table(426.dp), fontScale = 1.5f, reasons = longReason))
         check(Case("fold-tabletop-shallow", table(590.dp)))
         check(Case("fold-tabletop-shallow-large-text", table(600.dp), fontScale = 1.5f, reasons = longReason))
+        check(Case("fold-tabletop-touchpad", table(426.dp), touchpad = true))
+        check(Case("fold-tabletop-touchpad-standard", table(426.dp), marquee = false, episode = true, touchpad = true))
+        check(Case("fold-tabletop-touchpad-large-text", table(426.dp), touchpad = true, fontScale = 2f, reasons = longReason))
+        check(Case("fold-tabletop-touchpad-scrub", table(426.dp), episode = true, touchpad = true, scrubMs = 311_000))
+        check(Case("fold-tabletop-scrub", table(426.dp), scrubMs = 87_000))
+        check(Case("fold-tabletop-dark", table(426.dp), dimmed = true))
+        check(Case("fold-tabletop-dark-touchpad", table(426.dp), touchpad = true, dimmed = true, fontScale = 2f))
     }
 
     @Test
@@ -240,6 +277,17 @@ class PlayerDockLayoutTest {
         check(Case("clamshell-upright-panel-hidden", table(498.dp), episode = true, companionShown = false))
         check(Case("clamshell-upright-standard", table(498.dp), marquee = false, episode = true))
         check(Case("clamshell-upright-large-text", table(498.dp), episode = true, fontScale = 1.5f, reasons = longReason))
+        check(Case("clamshell-upright-touchpad", table(498.dp), episode = true, touchpad = true))
+        assertTrue("the season gives its room to the pad", !stage.hasCompanion)
+        check(Case("clamshell-upright-touchpad-film", table(498.dp), touchpad = true))
+        check(Case("clamshell-upright-touchpad-standard", table(498.dp), marquee = false, episode = true, touchpad = true))
+        check(Case("clamshell-upright-touchpad-text-1-3", table(498.dp), episode = true, touchpad = true, fontScale = 1.3f, reasons = longReason))
+        check(Case("clamshell-upright-touchpad-text-2", table(498.dp), episode = true, touchpad = true, fontScale = 2f, reasons = longReason))
+        check(Case("clamshell-upright-touchpad-scrub", table(498.dp), episode = true, touchpad = true, scrubMs = 311_000))
+        check(Case("clamshell-upright-scrub", table(498.dp), episode = true, scrubMs = 9_000))
+        check(Case("clamshell-upright-dark", table(498.dp), episode = true, dimmed = true))
+        check(Case("clamshell-upright-dark-standard", table(498.dp), marquee = false, dimmed = true, fontScale = 2f))
+        check(Case("clamshell-upright-dark-touchpad", table(498.dp), touchpad = true, dimmed = true))
         check(Case("clamshell-flat", null))
     }
 
@@ -249,6 +297,8 @@ class PlayerDockLayoutTest {
     fun smallClamshellUpright() {
         check(Case("clamshell-small-all-options", table(470.dp), episode = true, companionShown = false))
         check(Case("clamshell-small-least-dock", table(690.dp), fontScale = 1.5f, reasons = longReason))
+        check(Case("clamshell-small-least-dock-touchpad", table(690.dp), touchpad = true, fontScale = 2f, reasons = longReason))
+        check(Case("clamshell-small-least-dock-dark", table(690.dp), dimmed = true, fontScale = 2f))
     }
 
     // Its cover screen: 1272 x 1080 px.

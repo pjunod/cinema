@@ -174,6 +174,12 @@ data class ViewerPreferences(
      * once the viewer hides or shows it.
      */
     val playerCompanion: Boolean = true,
+    /**
+     * Half folded on a table, the dock below the hinge is one touchpad
+     * instead of the buttons (player/PlayerTouchpad.kt). Remembered once the
+     * viewer switches.
+     */
+    val playerTouchpad: Boolean = false,
     val offlineQuality: OfflineQuality = OfflineQuality.Standard,
     val offlineNetwork: OfflineNetwork = OfflineNetwork.WifiOnly,
     /**

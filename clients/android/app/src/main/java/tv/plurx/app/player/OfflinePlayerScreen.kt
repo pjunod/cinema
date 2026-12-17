@@ -51,7 +51,13 @@ import tv.plurx.app.ui.components.formatTime
 
 /** Cache-only playback with the same reducer, timeline, and key adapter as online playback. */
 @Composable
-fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
+fun OfflinePlayerScreen(
+    downloadId: String,
+    onExit: () -> Unit,
+    /** The viewer's touchpad choice for a table (PlayerTouchpad.kt), shared with the library player. */
+    touchpadOn: Boolean = false,
+    onTouchpad: (Boolean) -> Unit = {},
+) {
     val records by OfflineDownloads.records.collectAsStateWithLifecycle()
     val record = records.firstOrNull { it.id == downloadId }
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -70,13 +76,16 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
             node.width, node.height, node.span, 16f / 9f, isTelevision(context), pictureInPicture = false, audioOnly = false, companionShown = false,
             cutoutTop = stageEdges.calculateTopPadding(), cutoutBottom = stageEdges.calculateBottomPadding(),
         )
-    } ?: PlayerStage.Overlay
+    }?.withTouchpad(touchpadOn) ?: PlayerStage.Overlay
     val dockedNow = rememberUpdatedState(stage.docked)
     val dockedChrome = remember { DockedChrome(chromeRequest, dockedNow) }
     var controlsVisible by dockedChrome
     LaunchedEffect(stage.docked) { if (!stage.docked) controlsVisible = true }
     var timelineFocused by remember { mutableStateOf(false) }
     var pendingMs by remember(player) { mutableStateOf<Long?>(null) }
+    var lastInteraction by remember { mutableLongStateOf(0L) }
+    val touchpad = rememberDockTouchpad(stage, touchpadOn, onTouchpad, onScrubCancel = { pendingMs = null; lastInteraction += 1 })
+    val dimmer = remember { DockDimmer() }
     // As in the library player: a stage change ends a drag without choosing.
     LaunchedEffect(stage::class) { pendingMs = null }
     var positionMs by remember { mutableLongStateOf(record?.positionMs ?: 0L) }
@@ -90,7 +99,6 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
     var playbackState by remember(player) { mutableIntStateOf(Player.STATE_IDLE) }
     val openedAtMs = remember(player) { android.os.SystemClock.elapsedRealtime() }
     var repeatCount by remember { mutableIntStateOf(0) }
-    var lastInteraction by remember { mutableLongStateOf(0L) }
     var lastFocusedControl by rememberSaveable { mutableStateOf(PlayerControlId.PlayPause) }
     var focusAfterComposition by remember { mutableStateOf<PlayerControlId?>(null) }
     var focusRequestTicket by remember { mutableIntStateOf(0) }
@@ -343,6 +351,7 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
             .background(Color.Black)
             .focusRequester(surfaceFocus)
             .focusable()
+            .dockDimInput(dimmer)
             .playerInputAdapter(surface = playerSurface, state = ::inputState) { outcome, input, repeats ->
                 repeatCount = repeats
                 applyOutcome(outcome, input)
@@ -414,8 +423,20 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
                     infoOpen = true
                 },
                 onPip = null,
+                touchpad = touchpad,
             )
         }
+        DockDimLayer(
+            dimmer,
+            armed = dockDimArmed(
+                tabletop = stage is PlayerStage.Tabletop, playing = isPlaying,
+                waiting = playbackState == Player.STATE_BUFFERING, failed = failure != null,
+                panelOpen = infoOpen || stripPinned, scrubbing = pendingMs != null, skipOffered = false,
+                touchExploration = touchExplorationOn(),
+            ),
+            interaction = lastInteraction, stage = stage, title = record?.title ?: "Downloaded video",
+            positionMs = positionMs, durationMs = durationMs, touchpad = touchpad.on,
+        )
         val info = if (failure == null && (infoOpen || stripPinned)) {
             val startingMs = (android.os.SystemClock.elapsedRealtime() - openedAtMs).takeIf { !firstFrame }
             val readings = pictureReadings(player.videoSize)
