@@ -130,6 +130,10 @@ class PlaybackError(Exception):
     """This playback cannot continue; the message is for the viewer."""
 
 
+class RouteSuperseded(PlaybackError):
+    """The output changed during preparation. The server did not refuse it."""
+
+
 class NoVideoWindow(PlaybackError):
     """mpv has no window to show the message in, so the launcher's dialog says it."""
 
@@ -760,6 +764,15 @@ class Playback:
             return
         self.replace_session(quality=choice)
 
+    def route_superseded(self, route_key):
+        if not route_key or self.routes is None or self.caps_for is None:
+            return False
+        route = self.routes.current
+        if claim_key(self.caps_for(route)) == claim_key(self.caps):
+            return False
+        self._route_seen, self._route_seen_at, self._route_caps = route, self.clock(), None
+        return True
+
     def replace_session(self, *, quality=None, caps=None, route_key=None):
         """Admit a replacement at the current position while mpv keeps the incumbent.
 
@@ -787,8 +800,12 @@ class Playback:
         try:
             # Policy and session admission happen before the old media is detached.
             self.decide()
+            if self.route_superseded(route_key):
+                raise RouteSuperseded()
             self.plan_subtitle()
             replacement = None if self.mode == "direct" else self.create_session(requested_position)
+            if self.route_superseded(route_key):
+                raise RouteSuperseded()
             origin = max(0, _track((replacement or {}).get("media_origin_ms")) or 0)
             rolling = replacement is not None and not replacement.get("vod")
             # Admission takes time while mpv continues playing the incumbent.
@@ -809,14 +826,17 @@ class Playback:
                     self.delete_session(stale)
                     replacement = self.create_session(position)
                     origin = max(0, _track(replacement.get("media_origin_ms")) or 0)
+            if self.route_superseded(route_key):
+                raise RouteSuperseded()
             duration = self.duration_ms()
             if position is None or position < origin or (duration and position >= duration):
                 raise PlaybackError("The new quality cannot start at the current position")
         except (ApiError, PlaybackError, MpvError) as error:
+            stale = isinstance(error, RouteSuperseded) or self.route_superseded(route_key)
             for key, value in saved.items():
                 setattr(self, key, value)
-            self.chrome_error = ROUTE_REOPEN_FAILED if route_key else str(error)
-            if route_key:
+            self.chrome_error = None if stale else (ROUTE_REOPEN_FAILED if route_key else str(error))
+            if route_key and not stale:
                 self.route_refused = route_key
                 self.log(f"route replacement refused: {error}")
             try:
@@ -851,8 +871,11 @@ class Playback:
         if pending is None:
             return
         self.pending_quality = None
-        if error:
-            if pending.get("route_key"):
+        stale = self.route_superseded(pending.get("route_key"))
+        if stale or error:
+            if stale:
+                error = None
+            elif pending.get("route_key"):
                 self.route_refused, error = pending["route_key"], ROUTE_REOPEN_FAILED
             self.delete_session(pending["candidate"])
             for key, value in pending["saved"].items():
@@ -875,6 +898,7 @@ class Playback:
                     self.chrome_error = "Current quality changed, but its preference could not be saved"
         self.changing = False
         self.publish_chrome()
+        return stale
 
     def retry_playback(self):
         if not self.retryable or self.changing:
@@ -1228,7 +1252,8 @@ class Playback:
         elif name == "playback-restart":
             self.eof_handled, self.ended = False, False
             if self.pending_quality is not None and self.pending_quality["loaded"]:
-                self.settle_quality()
+                if self.settle_quality():
+                    return True  # The rollback load owns the next restart.
             first = not self.started
             self.started, self.loading, self.seeking = True, False, False
             if first:
