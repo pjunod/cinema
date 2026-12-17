@@ -864,7 +864,9 @@ impl AudioDelivery {
                 (1..=8).contains(channels)
                     && LOSSLESS_SAMPLE_RATES.contains(sample_rate)
                     && *bitrate_kbps == lossless_budget_kbps(*channels, *sample_rate)
-                    && layout.is_none()
+                    && layout
+                        .as_deref()
+                        .is_some_and(|l| lossless_layout(codec, *channels, l))
                     && self.downmix.is_none()
             }
             AudioAction::Encode {
@@ -1375,23 +1377,35 @@ fn is_lossless_codec(codec: &str) -> bool {
     LOSSLESS_CODECS.contains(&codec)
 }
 
-/// Whether every sample of `source` survives decoding: re-encoding it to a
-/// lossless codec then loses nothing. DTS counts only with a probed DTS-HD MA
-/// profile (DTS:X rides on MA); a core-only or unknown DTS profile does not.
+/// The writer uses 24-bit integer samples. Until the probe supplies
+/// precision, omit codecs that can carry wider or floating point samples.
+/// Source copy is independent of this restriction.
 fn is_lossless_source(source: &AudioStream) -> bool {
     match source.codec.as_str() {
-        "truehd" | "mlp" | "flac" | "alac" => true,
-        codec if codec.starts_with("pcm_") => true,
-        "dts" => source
-            .profile
-            .as_deref()
-            .is_some_and(|profile| profile.to_ascii_lowercase().starts_with("dts-hd ma")),
+        "truehd" | "mlp" | "pcm_s16le" | "pcm_s16be" | "pcm_s24le" | "pcm_s24be" => true,
+        "dts" => matches!(
+            paths::SourceProfile::classify(source),
+            Some((paths::SourceProfile::DtsHdMa, _))
+        ),
         _ => false,
     }
 }
 
-/// Planning budget for a lossless stream: the uncompressed 24-bit rate, an
-/// upper bound on what FLAC or ALAC writes.
+/// FFmpeg can silently substitute 7.1(wide) for ALAC 7.1 when only
+/// given a channel count. FLAC in MP4 also maps back 5.1 to side 5.1.
+/// Allow only explicit speaker maps the writer can preserve.
+fn lossless_layout(codec: &str, channels: u8, layout: &str) -> bool {
+    matches!(
+        (codec, channels, layout),
+        ("flac" | "alac", 1, "mono")
+            | ("flac" | "alac", 2, "stereo")
+            | ("alac", 6, "5.1")
+            | ("flac", 6, "5.1(side)")
+            | ("flac", 8, "7.1")
+    )
+}
+
+/// Planning budget based on the uncompressed 24-bit rate.
 fn lossless_budget_kbps(channels: u8, sample_rate: u32) -> u32 {
     u32::from(channels) * sample_rate * 24 / 1000
 }
@@ -1406,9 +1420,10 @@ fn lossless_at_layout(
     profile: &DeviceProfile,
     route: AudioRoute,
     source_channels: u8,
-    qualified: impl Fn(Packager, &str) -> bool,
+    qualified: impl Fn(Packager, &str, &str, u32) -> bool,
 ) -> Option<AudioDelivery> {
-    if !is_lossless_source(source) || source_channels > 8 {
+    let layout = source.channel_layout.as_deref()?;
+    if !is_lossless_source(source) || source.channels != Some(i64::from(source_channels)) {
         return None;
     }
     let rate = source
@@ -1428,13 +1443,14 @@ fn lossless_at_layout(
             && (sink.max_channels >= source_channels
                 || !receiver_outreaches(profile.audio_sink_claims.values(), sink.max_channels))
             && carriage(route.packager(), codec) == Carriage::Carried
-            && qualified(route.packager(), codec))
+            && lossless_layout(codec, source_channels, layout)
+            && qualified(route.packager(), codec, layout, rate))
         .then(|| AudioDelivery {
             source_index: None,
             action: AudioAction::Encode {
                 codec: (*codec).to_owned(),
                 channels: source_channels,
-                layout: None,
+                layout: Some(layout.to_owned()),
                 bitrate_kbps: lossless_budget_kbps(source_channels, rate),
                 sample_rate: rate,
             },
@@ -1985,6 +2001,7 @@ mod tests {
     fn atmos_program() -> (crate::domain::MediaFile, DeviceProfile) {
         let mut selected = source("truehd", 8);
         selected.index = 0;
+        selected.channel_layout = Some("7.1".into());
         selected.profile = Some("Dolby TrueHD + Dolby Atmos".into());
         selected.stream_id = Some("0x1100".into());
         let mut bed = source("ac3", 6);
@@ -2075,7 +2092,7 @@ mod tests {
 
         // Simulate a qualified lossless encode without changing the carrier table.
         let route = AudioRoute::Progressive;
-        let lossless = lossless_at_layout(selected, &tv, route, 8, |_, _| true)
+        let lossless = lossless_at_layout(selected, &tv, route, 8, |_, _, _, _| true)
             .expect("qualified lossless bed");
         let rank = |profile| {
             rank_companions(
@@ -2402,6 +2419,79 @@ mod tests {
         assert!(!encoded_companion.valid_snapshot());
     }
 
+    #[test]
+    fn lossless_requires_exact_writer_and_receipt_including_layout_and_rate() {
+        let device = versioned(&[("aac", 2), ("flac", 8), ("alac", 8)]);
+        let resolve = |input: &AudioStream| {
+            lossless_at_layout(
+                input,
+                &device,
+                AudioRoute::Progressive,
+                6,
+                |_, codec, layout, rate| (codec, layout, rate) == ("flac", "5.1(side)", 48000),
+            )
+        };
+        let mut input = source("truehd", 6);
+        assert!(resolve(&input).is_none());
+        input.channel_layout = Some("5.1".into());
+        assert!(resolve(&input).is_none());
+        input.channel_layout = Some("5.1(side)".into());
+        let mut delivery = resolve(&input).expect("side FLAC cell");
+        assert!(delivery.valid_snapshot());
+        let mut args = Vec::new();
+        crate::transcode::push_audio_delivery_args(&mut args, &delivery, true);
+        assert_eq!(
+            args,
+            [
+                "-c:a",
+                "flac",
+                "-ac",
+                "6",
+                "-channel_layout:a",
+                "5.1(side)",
+                "-bits_per_raw_sample:a",
+                "24",
+                "-ar",
+                "48000"
+            ]
+        );
+        if let AudioAction::Encode { layout, .. } = &mut delivery.action {
+            *layout = Some("5.1".into());
+        }
+        assert!(!delivery.valid_snapshot());
+        input.channels = None;
+        assert!(resolve(&input).is_none());
+        input.channels = Some(6);
+        input.codec = "pcm_f32le".into();
+        assert!(resolve(&input).is_none());
+        input.codec = "pcm_s24le".into();
+        assert!(resolve(&input).is_some());
+        input.sample_rate = Some(44100);
+        let mut rates = device.clone();
+        rates
+            .audio_sink_claims
+            .get_mut("flac")
+            .expect("sink")
+            .sample_rates_hz
+            .push(44100);
+        assert!(lossless_at_layout(
+            &input,
+            &rates,
+            AudioRoute::Progressive,
+            6,
+            |_, _, _, rate| rate == 48000
+        )
+        .is_none());
+        assert!(lossless_at_layout(
+            &input,
+            &rates,
+            AudioRoute::Progressive,
+            6,
+            |_, _, _, rate| rate == 44100
+        )
+        .is_some());
+    }
+
     /// Ranked fallback, rank 3: a lossless source the route cannot copy keeps
     /// every sample as FLAC or ALAC at its own layout, only for a versioned
     /// claim that decodes it there, and only where the packager carries it.
@@ -2411,19 +2501,26 @@ mod tests {
         // stream: every carrying packager stands in as qualified here.
         let lossless = |input: &AudioStream, profile: &DeviceProfile, route: AudioRoute| {
             let channels = super::channels(input);
-            lossless_at_layout(input, profile, route, channels, |_, _| true)
+            lossless_at_layout(input, profile, route, channels, |_, _, _, _| true)
                 .unwrap_or_else(|| resolve_audio(Some(input), profile, route, 0))
         };
         let apple = versioned(&[("aac", 8), ("eac3", 8), ("alac", 8)]);
-        let truehd = source("truehd", 8);
-        let delivery = lossless(&truehd, &apple, AudioRoute::Progressive);
+        let mut truehd = source("truehd", 8);
+        truehd.channel_layout = Some("7.1".into());
+        assert_ne!(
+            lossless(&truehd, &apple, AudioRoute::Progressive).codec(),
+            Some("alac")
+        );
+        let mut back = source("truehd", 6);
+        back.channel_layout = Some("5.1".into());
+        let delivery = lossless(&back, &apple, AudioRoute::Progressive);
         assert_eq!(
             delivery.action,
             AudioAction::Encode {
                 codec: "alac".into(),
-                channels: 8,
-                layout: None,
-                bitrate_kbps: 9216,
+                channels: 6,
+                layout: Some("5.1".into()),
+                bitrate_kbps: 6912,
                 sample_rate: 48_000,
             }
         );
@@ -2431,7 +2528,21 @@ mod tests {
         assert!(delivery.valid_snapshot());
         let mut args = Vec::new();
         crate::transcode::push_audio_delivery_args(&mut args, &delivery, false);
-        assert_eq!(args, ["-c:a", "alac", "-ac", "8", "-ar", "48000"]);
+        assert_eq!(
+            args,
+            [
+                "-c:a",
+                "alac",
+                "-ac",
+                "6",
+                "-channel_layout:a",
+                "5.1",
+                "-bits_per_raw_sample:a",
+                "24",
+                "-ar",
+                "48000"
+            ]
+        );
 
         // FLAC is preferred when both are claimed.
         let both = versioned(&[("aac", 8), ("flac", 8), ("alac", 8)]);
@@ -2440,23 +2551,29 @@ mod tests {
             Some("flac")
         );
         // The rolling copy pipe carries neither, so the lossy ladder applies.
-        let rolling = lossless(&truehd, &apple, AudioRoute::RollingHls);
+        let rolling = lossless(&back, &apple, AudioRoute::RollingHls);
         assert_eq!(rolling.codec(), Some("eac3"));
         // Too few channels on the sink: not this rank.
-        let six = versioned(&[("aac", 6), ("eac3", 6), ("alac", 6)]);
+        let stereo = versioned(&[("aac", 6), ("eac3", 6), ("alac", 2)]);
         assert_ne!(
-            lossless(&truehd, &six, AudioRoute::Progressive).codec(),
+            lossless(&back, &stereo, AudioRoute::Progressive).codec(),
             Some("alac")
         );
         // An unversioned claim keeps its existing answer.
-        let legacy = claimed(&[("aac", 8), ("eac3", 8), ("alac", 8)]);
+        let legacy = claimed(&[("aac", 6), ("eac3", 6), ("alac", 6)]);
         assert_eq!(
-            lossless(&truehd, &legacy, AudioRoute::Progressive).codec(),
+            lossless(&back, &legacy, AudioRoute::Progressive).codec(),
             Some("eac3")
         );
         // DTS is lossless only with a probed DTS-HD MA profile.
         let mut dts = source("dts", 6);
+        dts.channel_layout = Some("5.1".into());
         dts.profile = Some("DTS".into());
+        assert_ne!(
+            lossless(&dts, &apple, AudioRoute::Progressive).codec(),
+            Some("alac")
+        );
+        dts.profile = Some("DTS-HD MA unknown".into());
         assert_ne!(
             lossless(&dts, &apple, AudioRoute::Progressive).codec(),
             Some("alac")
@@ -2468,7 +2585,15 @@ mod tests {
         );
         // A lossy source is never inflated into a lossless one.
         assert_ne!(
-            lossless(&source("ac3", 6), &apple, AudioRoute::RollingHls).codec(),
+            lossless(
+                &AudioStream {
+                    channel_layout: Some("5.1".into()),
+                    ..source("ac3", 6)
+                },
+                &apple,
+                AudioRoute::RollingHls
+            )
+            .codec(),
             Some("alac")
         );
         // A tampered lossless snapshot is refused.
@@ -2647,7 +2772,9 @@ mod tests {
         let laptop = stereo_output_decoder(&codecs, Some(8));
         let mut dts_ma = source("dts", 8);
         dts_ma.profile = Some("DTS-HD MA".into());
-        let truehd = source("truehd", 8);
+        let mut truehd = source("truehd", 8);
+        dts_ma.channel_layout = Some("7.1".into());
+        truehd.channel_layout = Some("7.1".into());
         let routes = [
             AudioRoute::Progressive,
             AudioRoute::SplitAudio,
@@ -2675,8 +2802,10 @@ mod tests {
             // Once a packager is qualified for the encoded stream, the
             // lossless rank keeps all eight channels.
             let lossless =
-                lossless_at_layout(input, &laptop, AudioRoute::Progressive, 8, |_, _| true)
-                    .expect("lossless at the source layout");
+                lossless_at_layout(input, &laptop, AudioRoute::Progressive, 8, |_, _, _, _| {
+                    true
+                })
+                .expect("lossless at the source layout");
             assert_eq!(lossless.codec(), Some("flac"));
             assert_eq!(lossless.presentation_identity(), Some(("flac", 8)));
         }
@@ -2715,7 +2844,7 @@ mod tests {
                 "{route:?}: {delivery:?}"
             );
             assert!(
-                lossless_at_layout(&dts_ma, &unstated, route, 8, |_, _| true).is_none(),
+                lossless_at_layout(&dts_ma, &unstated, route, 8, |_, _, _, _| true).is_none(),
                 "{route:?}"
             );
         }
@@ -2751,8 +2880,14 @@ mod tests {
                 "{route:?}"
             );
             assert!(
-                lossless_at_layout(&dts_ma, &soundbar, AudioRoute::Progressive, 8, |_, _| true)
-                    .is_none(),
+                lossless_at_layout(
+                    &dts_ma,
+                    &soundbar,
+                    AudioRoute::Progressive,
+                    8,
+                    |_, _, _, _| true
+                )
+                .is_none(),
                 "a stereo fold of FLAC does not displace the receiver's surround"
             );
         }
