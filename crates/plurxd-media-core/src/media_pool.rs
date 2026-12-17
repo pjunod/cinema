@@ -64,7 +64,9 @@ pub const OFFERS_PATH: &str = "/internal/v1/media/offers";
 /// owner in each cohort and drain old ingress/sessions before the last old node.
 /// Protocol 25 binds profile-specific audio paths and encoded VOD companion identities.
 /// Protocol 26 verifies programme substitution independently of the paired AAC selection.
-pub const PROTOCOL_VERSION: i64 = 26;
+/// Protocol 27 keeps placement and replay on workers that rank measured
+/// JOC ahead of a channel bed for a verified object-capable renderer.
+pub const PROTOCOL_VERSION: i64 = 27;
 /// The offer contract of every placement except a predicted split copy.
 pub(crate) const OFFER_MUXED: &str = "hls-mpegts-v1";
 /// A predicted split copy: one shared video-only rendition, with every
