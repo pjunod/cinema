@@ -9,6 +9,7 @@ sibling selection (#2419) also landed. The [carrier matrix](AUDIO-CARRIER-QUALIF
 tracks outstanding player qualification. #2592 corrected fractional lag scoring.
 The first encoded companions and per-path limits landed in #2594 (3.1 and 3.3).
 The scanner retries queued measurements between discoveries (#2598).
+Cold seeks, writer limits, muxed tails and route recovery landed in #2607.
 
 Section 2 records the original survey at `7d0ccbebd` and `4239cc93f` (#2267).
 Device observations there come from sibling E-13ACC64C38.
