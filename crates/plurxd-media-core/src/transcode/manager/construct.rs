@@ -1054,7 +1054,10 @@ impl TranscodeManager {
             copy_memory_used,
             copy_memory_max,
             live_waiting: self.admissions.live_is_waiting(),
-            background_active: self.admissions.background_is_active(),
+            // Placement asks whether a start could begin now. Companion work
+            // (a chapter thumbnail, a qualification) runs beside a start that
+            // fits, so only background a start must wait out counts here.
+            background_active: self.admissions.preempting_background_is_active(),
         }
     }
 

@@ -13,8 +13,9 @@
 //!   and are refused while a viewer waits or background work is paused.
 //!
 //! Either permit is held until the helper's child is reaped; the caller
-//! owns that, usually by running the helper in a task that keeps the
-//! permit alive past a cancelled request.
+//! owns that, by running the helper in a task that keeps the permit alive
+//! past a cancelled request and stops its child cooperatively (kill, then
+//! wait) rather than by dropping it.
 use crate::admission::{Admissions, Priority, TranscodePermit, TranscodeResourceEstimate};
 use plurx_core::process::bounded::{OriginalWorkKeeper, OriginalWorkUncertainty};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,11 +82,12 @@ pub async fn admit_companion_helper(
     }
 }
 
-/// The original-work keeper for a helper's admitted permit. Bounded children
-/// spawned under it (`plurx_core::process::bounded::with_original_work_keeper`)
-/// report cleanup they could not prove; the permit is then kept charged for
-/// the life of the process rather than handed back while a child may still
-/// run.
+/// The original-work keeper for a helper's admitted permit. Children owned
+/// through `plurx_core::process::bounded` while it is the task's keeper
+/// (`with_original_work_keeper`) report cleanup they could not prove; the
+/// permit is then kept charged for the life of the process rather than
+/// handed back while a child may still run. Other spawn paths do not consult
+/// it: they must reap before dropping the permit themselves.
 pub struct HelperPermitKeeper {
     permit: Arc<TranscodePermit>,
     cleanup_unknown: AtomicBool,
@@ -174,6 +176,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_running_companion_helper_does_not_count_as_background_a_start_must_wait_out() {
+        let admissions = Admissions::new();
+        let helper = admit_companion_helper(&admissions, 4, Instant::now())
+            .await
+            .expect("helper");
+        assert!(admissions.background_is_active());
+        assert!(
+            !admissions.preempting_background_is_active(),
+            "placement must still rank this node as able to start now"
+        );
+        assert!(
+            admissions
+                .try_admit_software(4, 2, Priority::Live)
+                .is_some(),
+            "and a live start that fits does start"
+        );
+        drop(helper);
+        let maintenance = admissions
+            .try_admit_software(4, 1, Priority::Background)
+            .expect("maintenance");
+        assert!(admissions.preempting_background_is_active());
+        drop(maintenance);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn foreground_helper_waits_for_capacity_until_its_deadline() {
         let admissions = Admissions::new();
         let full = admissions

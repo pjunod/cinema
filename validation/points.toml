@@ -1082,6 +1082,7 @@ paths = [
   "crates/plurxd-app/src/state/analysis_rate_tests.rs",
   "crates/plurxd-app/src/state/tests.rs",
   "crates/plurxd-admission/src/admission.rs",
+  "crates/plurxd-admission/src/request_helpers.rs",
   "crates/plurxd-admission/src/lib.rs",
   "crates/plurxd-admission/Cargo.toml",
   "crates/plurxd-http/src/admission/mod.rs",
