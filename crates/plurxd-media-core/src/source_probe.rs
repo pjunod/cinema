@@ -220,6 +220,49 @@ async fn prioritized_enhancement_page(
     Ok(jobs)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadTurn {
+    Levels,
+    Audio,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ReadTurn {
+    fn other(self) -> Self {
+        match self {
+            Self::Levels => Self::Audio,
+            Self::Audio => Self::Levels,
+        }
+    }
+
+    /// Both readers share one preemptible slot. A failed attempt leaves
+    /// the other reader a chance this tick. Only a start spends a turn.
+    async fn fill<T, E: std::fmt::Display>(
+        &mut self,
+        slot: &mut Option<T>,
+        higher_priority_busy: bool,
+        mut start: impl AsyncFnMut(Self) -> Result<Option<T>, E>,
+    ) {
+        if higher_priority_busy || slot.is_some() {
+            return;
+        }
+        for reader in [*self, self.other()] {
+            match start(reader).await {
+                Ok(Some(task)) => {
+                    *slot = Some(task);
+                    *self = reader.other();
+                    return;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, ?reader, "maintenance read demand unavailable")
+                }
+            }
+        }
+    }
+}
+
 pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     #[cfg(target_os = "linux")]
     title_work::initialize_native_fel_backend(&state).await;
@@ -253,7 +296,9 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     let mut levels: Option<levels_work::LevelsTask> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut levels_after = 0;
-    // The audio equivalence pass shares that lane, after the levels pass.
+    // Start with DV levels, then give the other reader first refusal.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut read_turn = ReadTurn::Levels;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut equivalence_cursor = equivalence_work::Cursor::default();
     #[cfg(target_os = "linux")]
@@ -553,18 +598,20 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     Err(error) => tracing::warn!(%error, "F+ demand unavailable"),
                 }
             }
-            if title.is_none() && refit.is_none() && levels.is_none() {
-                match levels_work::LevelsTask::start(&state, &mut levels_after, &boot).await {
-                    Ok(work) => levels = work,
-                    Err(error) => tracing::warn!(%error, "DV levels demand unavailable"),
-                }
-            }
-            if title.is_none() && refit.is_none() && levels.is_none() {
-                match equivalence_work::start(&state, &mut equivalence_cursor, &boot).await {
-                    Ok(work) => levels = work,
-                    Err(error) => tracing::warn!(%error, "audio equivalence demand unavailable"),
-                }
-            }
+            read_turn
+                .fill(
+                    &mut levels,
+                    title.is_some() || refit.is_some(),
+                    async |reader| match reader {
+                        ReadTurn::Levels => {
+                            levels_work::LevelsTask::start(&state, &mut levels_after, &boot).await
+                        }
+                        ReadTurn::Audio => {
+                            equivalence_work::start(&state, &mut equivalence_cursor, &boot).await
+                        }
+                    },
+                )
+                .await;
         }
         // Any title scan or F+ fit that started this tick (maintenance, native
         // prewarm or playback) takes the lane from a levels read at once, so
@@ -1563,6 +1610,81 @@ pub use title_work::tests as title_daemon_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn audio_and_levels_alternate_only_on_started_reads() {
+        use ReadTurn::{Audio, Levels};
+        let mut turn = Levels;
+        let mut slot = None;
+        let mut attempts = Vec::new();
+        for expected in [Levels, Audio, Levels, Audio] {
+            turn.fill(&mut slot, false, async |reader| {
+                attempts.push(reader);
+                Ok::<_, &str>(Some(reader))
+            })
+            .await;
+            assert_eq!(slot.take(), Some(expected));
+        }
+        assert_eq!(attempts, [Levels, Audio, Levels, Audio]);
+        for blocked in [Levels, Audio] {
+            turn = blocked;
+            attempts.clear();
+            turn.fill(&mut slot, false, async |reader| {
+                attempts.push(reader);
+                Ok::<_, &str>((reader != blocked).then_some(reader))
+            })
+            .await;
+            assert_eq!(attempts, [blocked, blocked.other()]);
+            assert_eq!(slot.take(), Some(blocked.other()));
+            assert_eq!(turn, blocked);
+        }
+        attempts.clear();
+        turn.fill(&mut slot, false, async |reader| {
+            attempts.push(reader);
+            if reader == Audio {
+                Err("store unavailable")
+            } else {
+                Ok(None)
+            }
+        })
+        .await;
+        assert_eq!(attempts, [Audio, Levels]);
+        assert_eq!(turn, Audio);
+        assert!(slot.is_none());
+        turn.fill(&mut slot, false, async |reader| {
+            if reader == Audio {
+                Err("store unavailable")
+            } else {
+                Ok(Some(reader))
+            }
+        })
+        .await;
+        assert_eq!(slot, Some(Levels));
+        assert_eq!(turn, Audio);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_busy_probe_lane_never_dispatches_or_spends_a_read_turn() {
+        let mut turn = ReadTurn::Audio;
+        let mut calls = 0;
+        for (busy, held) in [
+            (true, None),
+            (false, Some(ReadTurn::Levels)),
+            (true, Some(ReadTurn::Audio)),
+        ] {
+            let mut slot = held;
+            turn.fill(&mut slot, busy, async |reader| {
+                calls += 1;
+                Ok::<_, &str>(Some(reader))
+            })
+            .await;
+            assert_eq!(slot, held);
+            assert_eq!(turn, ReadTurn::Audio);
+        }
+        assert_eq!(calls, 0);
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
