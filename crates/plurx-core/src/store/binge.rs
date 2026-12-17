@@ -592,6 +592,16 @@ pub trait BingeStore: Send + Sync {
         from: BingeEpisode,
         at: i64,
     ) -> Result<bool, StoreError>;
+    /// The poller saw Curator show a `requested` member active: the row
+    /// becomes `active` only if it is still `requested` and Curator accepted
+    /// its join (`binge_join_queued`). Never creates a row, so a member who
+    /// left, or a reused user id, during the read is not brought back.
+    /// `true` when it changed.
+    async fn binge_member_confirm_active(
+        &self,
+        plan_id: i64,
+        user_id: i64,
+    ) -> Result<bool, StoreError>;
     /// Remove the person from the plan. `true` when they were in it.
     async fn binge_member_leave(&self, plan_id: i64, user_id: i64) -> Result<bool, StoreError>;
 
@@ -1254,6 +1264,23 @@ impl<T: Backend> BingeStore for T {
             ])
             .await?;
         Ok(counts.get(1) == Some(&1))
+    }
+
+    async fn binge_member_confirm_active(
+        &self,
+        plan_id: i64,
+        user_id: i64,
+    ) -> Result<bool, StoreError> {
+        let counts = self
+            .sharing_txn(vec![(
+                "UPDATE binge_member SET state='active' WHERE plan_id=$1 AND user_id=$2 \
+                 AND state='requested' AND EXISTS(SELECT 1 FROM binge_join_queued q \
+                 WHERE q.plan_id=$1 AND q.user_id=$2)"
+                    .into(),
+                vec![plan_id.into(), user_id.into()],
+            )])
+            .await?;
+        Ok(counts.first() == Some(&1))
     }
 
     async fn binge_members_awaiting_activation(

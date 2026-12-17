@@ -205,6 +205,40 @@ async fn an_unsupported_or_failing_curator_changes_nothing() {
     );
 }
 
+/// One `plan_shows` entry that does not parse makes the whole answer
+/// unsupported: the plan it would have named is not read as ended.
+#[tokio::test]
+async fn a_malformed_plan_show_entry_changes_nothing() {
+    let store = memory_store();
+    planned_show(store.as_ref()).await;
+    store
+        .replace_plan_shows(&[mirror(41, Some(95_396), None)], 10)
+        .await
+        .expect("plan");
+    let received = Received::default();
+    let base = curator_fake(
+        script(|_| {
+            ok(json!({"plans": [], "plan_shows": [
+                {"plan_id": 41, "tmdb": "95396"},
+                {"plan_id": 42, "imdb": "tt0903747"},
+            ]}))
+        }),
+        Arc::clone(&received),
+        false,
+    )
+    .await;
+    pair(store.as_ref(), &base).await;
+    assert_eq!(
+        poll_once(store.as_ref()).await.expect("poll"),
+        PollOutcome::Unsupported
+    );
+    assert_eq!(
+        store.binge_plan_shows().await.expect("mirror"),
+        vec![mirror(41, Some(95_396), None)],
+        "plan 41 is kept and plan 42 is not added"
+    );
+}
+
 /// A supported plans answer fills the mirror (and the holder refs); a plan
 /// it stops naming leaves only on a clean read, never on an error. The
 /// plans read is anonymous and carries the issuer.

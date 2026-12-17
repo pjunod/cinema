@@ -310,7 +310,9 @@ impl WatchedNotifier {
         }
         // Started, never awaited: the poll runs as its own task under its
         // own timeout, so a slow Curator read cannot hold up delivery.
-        self.binge.on_owner_pass(&self.store);
+        if let Some(held) = owner.as_ref() {
+            self.binge.on_owner_pass(&self.store, held.loss_token());
+        }
         match drain.pass(self.store.as_ref(), now.into_std(), BATCH).await {
             Ok(pass) => {
                 self.record_tick(pass.outcome);

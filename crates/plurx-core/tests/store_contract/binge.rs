@@ -1835,8 +1835,15 @@ async fn the_watch_sync_epoch_rotates_holder_refs_and_activation_waits_for_the_j
             vec![member(41, bo, FROM, 30, BingeMemberState::Requested)],
             "{backend}"
         );
+        assert!(
+            !store
+                .binge_member_confirm_active(41, cy)
+                .await
+                .expect("cy"),
+            "{backend}: no accepted join, no activation"
+        );
         assert!(store
-            .binge_member_activate(41, bo, FROM, 40)
+            .binge_member_confirm_active(41, bo)
             .await
             .expect("active"));
         assert_eq!(
@@ -1846,6 +1853,25 @@ async fn the_watch_sync_epoch_rotates_holder_refs_and_activation_waits_for_the_j
                 .expect("awaiting"),
             vec![],
             "{backend}"
+        );
+        // Bo leaves while a poll that read him as active is in flight: its
+        // confirmation must not bring him back.
+        assert!(store.binge_member_leave(41, bo).await.expect("leave"));
+        assert!(
+            !store
+                .binge_member_confirm_active(41, bo)
+                .await
+                .expect("late confirm"),
+            "{backend}"
+        );
+        assert!(
+            store
+                .binge_members(41)
+                .await
+                .expect("members")
+                .iter()
+                .all(|member| member.user_id != bo),
+            "{backend}: a member who left is not recreated"
         );
         assert!(store
             .enqueue_plan_event(cy, show_id, &join, 41)

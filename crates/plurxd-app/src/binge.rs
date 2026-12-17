@@ -56,6 +56,7 @@ use plurx_core::store::binge::{holder_ref, BingeHolderRef, BingeMemberState, Bin
 use plurx_core::store::{keys, JellyfinEntityKind, Store};
 use serde::Deserialize;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 /// How often the lease owner refreshes the mirror (the contract's "at
 /// least every 5 minutes").
@@ -348,22 +349,29 @@ pub async fn poll_once(store: &dyn Store) -> Result<PollOutcome, String> {
     let Some(answer) = read(&target, &issuer, None, None).await? else {
         return Ok(PollOutcome::Unsupported);
     };
-    let shows = answer
+    // One entry that does not parse makes the whole answer unsupported:
+    // dropping it would read as that plan ending and clear its members.
+    let Some(Ok(entries)) = answer
         .get("plan_shows")
         .and_then(serde_json::Value::as_array)
         .map(|entries| {
             entries
                 .iter()
-                .filter_map(|entry| PlanShowEntry::deserialize(entry).ok())
-                .map(|entry| BingePlanShow {
-                    plan_id: entry.plan_id,
-                    tmdb: entry.tmdb,
-                    imdb: entry.imdb,
-                    requested_by: None,
-                })
-                .collect::<Vec<_>>()
+                .map(PlanShowEntry::deserialize)
+                .collect::<Result<Vec<_>, _>>()
         })
-        .unwrap_or_default();
+    else {
+        return Ok(PollOutcome::Unsupported);
+    };
+    let shows = entries
+        .into_iter()
+        .map(|entry| BingePlanShow {
+            plan_id: entry.plan_id,
+            tmdb: entry.tmdb,
+            imdb: entry.imdb,
+            requested_by: None,
+        })
+        .collect::<Vec<_>>();
     store
         .replace_plan_shows(&shows, refreshed_at)
         .await
@@ -449,8 +457,10 @@ async fn refresh_plan(
                     && entry.state.as_deref() == Some("active")
             });
         if active {
+            // Update-only: a member who left (or a reused id) since the
+            // read above is not brought back.
             store
-                .binge_member_activate(plan.plan_id, member.user_id, member.from, now())
+                .binge_member_confirm_active(plan.plan_id, member.user_id)
                 .await
                 .map_err(|e| format!("activating a member: {e}"))?;
         }
@@ -599,7 +609,7 @@ impl BingePoller {
 
     /// A drain pass on the lease owner: start a poll if one is due and none
     /// is running. Returns at once.
-    pub fn on_owner_pass(&self, store: &Arc<dyn Store>) {
+    pub fn on_owner_pass(&self, store: &Arc<dyn Store>, lost: CancellationToken) {
         let mut state = self.lock();
         if state
             .running
@@ -621,7 +631,16 @@ impl BingePoller {
         let store = Arc::clone(store);
         let timeout = self.timeout;
         state.running = Some(tokio::spawn(async move {
-            match tokio::time::timeout(timeout, poll_once(store.as_ref())).await {
+            // Ended the moment the lease is lost, not on the next drain
+            // tick, so an old owner's writes never follow the new owner's.
+            let polled = tokio::select! {
+                () = lost.cancelled() => {
+                    tracing::debug!(target: "plurxd::integrate", "binge plan poll ended: lease lost");
+                    return;
+                }
+                polled = tokio::time::timeout(timeout, poll_once(store.as_ref())) => polled,
+            };
+            match polled {
                 Ok(Ok(outcome)) => {
                     tracing::debug!(target: "plurxd::integrate", ?outcome, "binge plan poll");
                 }
