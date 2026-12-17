@@ -2978,6 +2978,8 @@ class Controller internal constructor(
                 // its older timeline replace the current one.
                 if (hls.session_id !in continuousPending) retireContinuousForReplacement()
                 sessionCreateCoordinator.attachIfCurrent(hls, ::stillOwned) { hls ->
+                    // Read the incumbent before changing the plan, owner or origin.
+                    val destination = if (localRoute == null) ms else positionForPlaybackIntent()
                     val accepted = attempt ?: beginPlaybackAttempt("route", observedAt)
                     if (localRoute != null) installLocalDecision(localRoute)
                     sessionId = hls.session_id
@@ -2997,7 +2999,7 @@ class Controller internal constructor(
                     // The owner reporting that its recovery produced this
                     // generation; `recovering` faults are retired by it.
                     surfaceOwner.ownerSuccess(mediaMutationEpoch)
-                    val timeline = sessionPlaybackTimeline(hls, requestedStartMs = ms)
+                    val timeline = sessionPlaybackTimeline(hls, requestedStartMs = destination)
                     baseMs = timeline.baseMs
                     activeMediaPath = relativeMediaPath(hls.playlist_url)
                     val owned = continuousPending.remove(hls.session_id)
@@ -3436,6 +3438,12 @@ class Controller internal constructor(
 
     private fun installLocalDecision(route: LocalRoute) {
         plan = route.next
+        autoCatalog = plan.qualityCandidates
+        autoRouteProtocol = plan.displayAwareAutoProtocol
+        autoActiveCandidateId = plan.qualityCandidateId
+        if (playbackIntent.desiredQuality == PlaybackQuality.Auto) {
+            playbackIntent.requestAutomaticCandidate(null, null)
+        }
         subtitleDelivery = route.recipe.subtitleDelivery
         caps = route.snapshot.legacyQuery
         decisionCaps = route.snapshot.document
@@ -3467,6 +3475,9 @@ class Controller internal constructor(
                 else -> "transcode"
             }
             val next = object : PlanLike by originalPlan {
+                override val qualityCandidates = d.quality_candidates
+                override val qualityCandidateId = d.quality_candidate_id
+                override val displayAwareAutoProtocol = d.display_aware_auto_protocol
                 override val mode = mode
                 override val requiresHls = delivery?.requires_hls ?: false
                 override val playUrl = Session.url(delivery?.url ?: d.play_url)
@@ -3586,6 +3597,7 @@ class Controller internal constructor(
             planProtocol = requestPlan.displayAwareAutoProtocol,
             displayAwareAuto = Session.displayAwareAuto,
             selection = sessionCreateSelection(delivery),
+            freshRoute = requestPlan !== plan,
             presentationTarget = autoPresentationTarget,
         )
         return if (Session.displayAwareAuto && Session.displayAwareAutoProtocol == "route-v1" &&
