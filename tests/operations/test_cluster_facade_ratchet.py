@@ -18,9 +18,11 @@ at the merge base and at HEAD and refuses anything that loosens it:
   standalone backend must not reach (`cluster.rs` names them only under
   `cfg(feature = "cluster")`).
 
-The base is `PLURX_VALIDATION_BASE` (scripts/paperwork sets it to the pull
-request's base in the fast lane's paperwork job), else the merge base with
-`PLURX_VALIDATION_MERGE_TARGET` or `origin/main`. Under CI (`CI` or
+The base is the merge base of HEAD and `PLURX_VALIDATION_BASE`, else of HEAD
+and `PLURX_VALIDATION_MERGE_TARGET` or `origin/main`. The fast lane names
+main's current tip there, so it is a commit to find the fork from, never the
+baseline itself: a name main added after the branch was cut is not one the
+branch dropped. A history with several merge bases is held to each. Under CI (`CI` or
 `GITHUB_ACTIONS` set), or when a base was named, a base that cannot be
 resolved fails; a local checkout without one skips, saying so. A base
 without the census file (the pull request that adds it) has no baseline.
@@ -33,7 +35,9 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -123,15 +127,13 @@ class Unresolvable(Exception):
     pass
 
 
-def resolve_base() -> str | None:
-    """The base commit; None only on a local checkout that has none."""
+def resolve_bases() -> list[str] | None:
+    """The merge bases; None only on a local checkout that has none."""
     named = os.environ.get("PLURX_VALIDATION_BASE")
     strict = bool(named or os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
     try:
-        if named:
-            return _git("rev-parse", "--verify", f"{named}^{{commit}}").strip()
-        target = os.environ.get("PLURX_VALIDATION_MERGE_TARGET") or "origin/main"
-        return _git("merge-base", "HEAD", target).strip()
+        target = named or os.environ.get("PLURX_VALIDATION_MERGE_TARGET") or "origin/main"
+        return _git("merge-base", "--all", "HEAD", target).split()
     except (subprocess.CalledProcessError, FileNotFoundError) as error:
         if strict:
             raise Unresolvable(f"the census base cannot be resolved: {error}") from error
@@ -146,6 +148,15 @@ def base_census(base: str) -> Census | None:
             continue
         return parse(source, strict=False)
     return None
+
+
+def findings() -> list[str] | None:
+    """What this checkout's census loosens; None when a local checkout has no base."""
+    head = parse((ROOT / CENSUS).read_text(encoding="utf-8"))
+    bases = resolve_bases()
+    if bases is None:
+        return None
+    return list(dict.fromkeys(item for base in bases for item in loosened(base_census(base), head)))
 
 
 SOURCE = """
@@ -176,11 +187,10 @@ const CEILING: usize = 5;
 
 class ClusterFacadeRatchetTest(unittest.TestCase):
     def test_the_census_never_loosens_against_the_merge_base(self) -> None:
-        head = parse((ROOT / CENSUS).read_text(encoding="utf-8"))
-        base = resolve_base()
-        if base is None:
+        found = findings()
+        if found is None:
             self.skipTest("no merge base in this checkout (no origin/main); CI names one")
-        self.assertEqual(loosened(base_census(base), head), [])
+        self.assertEqual(found, [])
 
     def test_the_census_source_parses(self) -> None:
         census = parse(SOURCE)
@@ -243,20 +253,115 @@ class ClusterFacadeRatchetTest(unittest.TestCase):
             for key in saved:
                 os.environ.pop(key, None)
             os.environ["PLURX_VALIDATION_MERGE_TARGET"] = "refs/does/not/exist"
-            self.assertIsNone(resolve_base(), "a local checkout without a base skips")
+            self.assertIsNone(resolve_bases(), "a local checkout without a base skips")
             os.environ["CI"] = "true"
             with self.assertRaises(Unresolvable):
-                resolve_base()
+                resolve_bases()
             del os.environ["CI"]
             os.environ["PLURX_VALIDATION_BASE"] = "0" * 40
             with self.assertRaises(Unresolvable):
-                resolve_base()
+                resolve_bases()
         finally:
             for key, value in saved.items():
                 if value is None:
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
+
+
+class MergeBaseTest(unittest.TestCase):
+    """Real diverged histories: what main did since the fork is not the branch's doing."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.repo = Path(temporary.name)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Census base test")
+        self.git("config", "user.email", "census@example.invalid")
+        self.git("config", "commit.gpgsign", "false")
+        self.git("config", "core.hooksPath", "/dev/null")
+        self.shared = self.commit(SOURCE)
+        self.git("branch", "pr")
+        # Main tightens every way it can after the fork: a new counted name, a
+        # removed reach-around and exemption, and the lower ceiling that follows.
+        self.tightened = (
+            SOURCE.replace('    "ServingFence",\n', '    "ServingFence",\n    "ServingProof",\n')
+            .replace('("b.rs", "roster", 2)', '("b.rs", "roster", 1)')
+            .replace('    ("cluster.rs", "the facade itself"),\n', "")
+            .replace("CEILING: usize = 5", "CEILING: usize = 4")
+        )
+        self.tip = self.commit(self.tightened)
+        self.git("switch", "-q", "pr")
+        for patch in (
+            mock.patch(f"{__name__}.ROOT", self.repo),
+            mock.patch.dict(os.environ, {"PLURX_VALIDATION_BASE": self.tip,
+                                         "PLURX_VALIDATION_MERGE_TARGET": "main"}),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", *args], cwd=self.repo, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, source: str) -> str:
+        path = self.repo / CENSUS
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-qm", "census")
+        return self.git("rev-parse", "HEAD")
+
+    def test_a_branch_behind_a_tightened_main_passes(self) -> None:
+        (self.repo / "unrelated.txt").write_text("no census edit\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "unrelated")
+        self.assertEqual(findings(), [])
+
+    def test_a_branch_that_loosens_fails_though_main_tightened_meanwhile(self) -> None:
+        self.commit(
+            SOURCE.replace('    "ServingFence",\n', "")
+            .replace('("a.rs", "membership", 3)', '("a.rs", "membership", 4)')
+            .replace("CEILING: usize = 5", "CEILING: usize = 6")
+        )
+        self.assertEqual(findings(), [
+            "CEILING rose from 5 to 6",
+            "a.rs [membership]: pin rose from 3 to 4",
+            "TYPES dropped ServingFence",
+        ])
+
+    def test_a_branch_that_merged_main_may_not_undo_what_main_tightened(self) -> None:
+        self.git("merge", "-q", "--no-edit", self.tip)
+        self.assertEqual(findings(), [])
+        self.commit(SOURCE)
+        self.assertEqual(findings(), [
+            "CEILING rose from 4 to 5",
+            "b.rs [roster]: pin rose from 1 to 2",
+            "EXEMPT gained cluster.rs",
+            "TYPES dropped ServingProof",
+        ])
+
+    def test_every_merge_base_of_a_criss_cross_history_counts(self) -> None:
+        # Each side merges the other's first commit, so both commits are best
+        # common ancestors and `git merge-base` alone would name only one.
+        ours = self.commit(SOURCE.replace('&["hiqlite", "MembershipManager"]',
+                                          '&["hiqlite", "MembershipManager", "openraft"]'))
+        self.git("merge", "-q", "--no-edit", self.tip)
+        self.git("switch", "-q", "main")
+        self.git("merge", "-q", "--no-edit", ours)
+        (self.repo / "later.txt").write_text("main moved on\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "later")
+        self.git("switch", "-q", "pr")
+        with mock.patch.dict(os.environ, {"PLURX_VALIDATION_BASE": self.git("rev-parse", "main")}):
+            self.assertEqual(len(self.git("merge-base", "--all", "HEAD", "main").split()), 2)
+            self.assertEqual(findings(), [])
+            merged = (self.repo / CENSUS).read_text(encoding="utf-8")
+            self.commit(merged.replace('    "ServingProof",\n', ""))
+            self.assertEqual(findings(), ["TYPES dropped ServingProof"])
+            self.commit(merged.replace(', "openraft"', ""))
+            self.assertEqual(findings(), ["BACKEND_ONLY dropped openraft"])
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import shutil
 import sys
 from pathlib import Path
 import subprocess
@@ -125,6 +126,41 @@ class PaperworkFoldCase(unittest.TestCase):
         # Editing an existing ledger row (a re-anchor) is allowed.
         texts["tests/client-fixes.toml"] = ("version = 1\n" + row, "version = 1\n" + row.replace("x", "y"))
         self.assertTrue(self.PAPERWORK.check_folded_pages(base, ["tests/client-fixes.toml"], "fix: x").ok)
+
+    def test_a_hand_added_row_is_refused_though_main_folded_more_meanwhile(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        repo = Path(temporary.name)
+
+        def git(*arguments):
+            return subprocess.run(["git", *arguments], cwd=repo, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        def ledger(message, rows):
+            page = repo / "tests/client-fixes.toml"
+            page.parent.mkdir(exist_ok=True)
+            page.write_text("version = 1\n" + "".join(f'[[fixes]]\nsha = "{row}"\n' for row in rows))
+            git("add", ".")
+            git("commit", "-qm", message)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.name", "Fold base test")
+        git("config", "user.email", "fold@example.invalid")
+        git("config", "commit.gpgsign", "false")
+        git("config", "core.hooksPath", "/dev/null")
+        (repo / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts/fold", repo / "scripts/fold")
+        ledger("shared", ["a"])
+        git("branch", "pr")
+        ledger("main folds two rows", ["b", "c", "a"])
+        tip = git("rev-parse", "HEAD")
+        git("switch", "-q", "pr")
+        ledger("a row by hand", ["a", "d"])
+        self.addCleanup(setattr, self.PAPERWORK, "ROOT", self.PAPERWORK.ROOT)
+        self.PAPERWORK.ROOT = repo
+        refused = self.PAPERWORK.check_folded_pages(tip, ["tests/client-fixes.toml"], "fix: x")
+        self.assertFalse(refused.ok)
+        self.assertIn("gained 1 [[fixes]] row", refused.detail)
 
     def test_only_a_raised_workspace_version_in_the_own_diff_is_a_release_cut(self):
         base = self.head()
