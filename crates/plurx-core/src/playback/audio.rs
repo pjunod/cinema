@@ -2515,13 +2515,19 @@ mod tests {
         let split_flac = |packager, codec: &str, layout: &str, rate| {
             (packager, codec, layout, rate) == (Packager::SplitAudioRendition, "flac", "7.1", 48000)
         };
-        let delivery =
-            lossless_at_layout(&truehd, &apple, AudioRoute::SplitAudio, 8, split_flac).expect("FLAC 7.1");
+        let delivery = lossless_at_layout(&truehd, &apple, AudioRoute::SplitAudio, 8, split_flac)
+            .expect("FLAC 7.1");
         assert_eq!(delivery.codec(), Some("flac"));
         assert!(delivery.valid_snapshot());
-        assert!(delivery.reason.contains("8 channels"), "{}", delivery.reason);
+        assert!(
+            delivery.reason.contains("8 channels"),
+            "{}",
+            delivery.reason
+        );
         // Unqualified elsewhere: the rolling pipe keeps the lossy ladder.
-        assert!(lossless_at_layout(&truehd, &apple, AudioRoute::RollingHls, 8, split_flac).is_none());
+        assert!(
+            lossless_at_layout(&truehd, &apple, AudioRoute::RollingHls, 8, split_flac).is_none()
+        );
         // A FLAC source on the split rendition is still not copied.
         let mut flac = source("flac", 8);
         flac.channel_layout = Some("7.1".into());
@@ -2537,7 +2543,11 @@ mod tests {
         assert_eq!(truehd.object_audio(), Some(ObjectAudio::TruehdAtmos));
         let bed = lossless_at_layout(&truehd, &apple, AudioRoute::SplitAudio, 8, split_flac)
             .expect("FLAC bed");
-        assert!(bed.reason.contains("objects are not carried"), "{}", bed.reason);
+        assert!(
+            bed.reason.contains("objects are not carried"),
+            "{}",
+            bed.reason
+        );
         assert!(bed.valid_snapshot());
     }
 
@@ -2551,7 +2561,8 @@ mod tests {
         // to carry its encode here.
         let lossless = |input: &AudioStream, profile: &DeviceProfile, route: AudioRoute| {
             let channels = super::channels(input);
-            let copies = |packager, codec: &str, _: &str, _| carriage(packager, codec) == Carriage::Carried;
+            let copies =
+                |packager, codec: &str, _: &str, _| carriage(packager, codec) == Carriage::Carried;
             lossless_at_layout(input, profile, route, channels, copies)
                 .unwrap_or_else(|| resolve_audio(Some(input), profile, route, 0))
         };
