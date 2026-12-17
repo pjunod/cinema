@@ -8733,7 +8733,9 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(byCodec["eac3"]?.sampleRatesHz.contains(48_000) == true)
         // AVPlayer decodes AC-3/E-AC-3 itself and sends LPCM or Dolby MAT, so
         // even a multichannel HDMI receiver is never a passthrough claim.
-        let ceilings = ["ac3": 6, "mp3": 2]
+        XCTAssertEqual(byCodec["flac"]?.maxChannels, 8)
+        XCTAssertEqual(byCodec["flac"]?.sampleRatesHz.contains(48_000), true)
+        let ceilings = ["ac3": 6, "flac": 8, "mp3": 2]
         for sink in receiver {
             XCTAssertEqual(sink.evidence,
                            AudioSinkEvidence(decode: true, offload: false, passthrough: false,
@@ -8780,13 +8782,13 @@ final class AppleClientTests: XCTestCase {
         )
         XCTAssertEqual(json["audio_sink_version"] as? Int, 2)
         let sinks = try XCTUnwrap(json["audio_sinks"] as? [[String: Any]])
-        XCTAssertEqual(sinks.map { $0["codec"] as? String }, ["aac", "ac3", "eac3", "alac", "mp3"])
+        XCTAssertEqual(sinks.map { $0["codec"] as? String }, ["aac", "ac3", "eac3", "alac", "flac", "mp3"])
         XCTAssertEqual(sinks.first?["max_channels"] as? Int, 6)
         XCTAssertNotNil(sinks.first?["sample_rates_hz"] as? [Int])
         for sink in sinks {
             let codec = try XCTUnwrap(sink["codec"] as? String)
             var fields = try XCTUnwrap(sink["evidence"] as? [String: Any], codec)
-            let ceiling = ["ac3": 6, "mp3": 2][codec]
+            let ceiling = ["ac3": 6, "flac": 8, "mp3": 2][codec]
             XCTAssertEqual(fields.removeValue(forKey: "decode_max_channels") as? Int, ceiling, codec)
             let evidence = try XCTUnwrap(fields as? [String: Bool], codec)
             XCTAssertEqual(Set(evidence.keys), ["decode", "offload", "passthrough", "objects"], codec)

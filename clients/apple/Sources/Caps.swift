@@ -362,7 +362,11 @@ enum Caps {
     /// stereo, capped at 7.1). tvOS and iOS never pass a bitstream through:
     /// AC-3/E-AC-3 leave the device as LPCM or Dolby MAT, so `passthrough` is
     /// false everywhere and `decode` true. Object audio is claimed for E-AC-3
-    /// (JOC) only when the route reports spatial rendering.
+    /// (JOC) only when the route reports spatial rendering. FLAC is claimed
+    /// so the server's lossless rung can keep a TrueHD or DTS-HD MA bed
+    /// sample-exact: AVPlayer decodes FLAC 5.1/7.1 in HLS fMP4 at full channel
+    /// count on tvOS (Bedroom Apple TV receipt, AUDIO-CARRIER-QUALIFICATION.md),
+    /// and FLAC itself stops at 8 channels.
     static func audioSinks(route: AudioRouteFacts) -> [AudioSinkClaim] {
         let channels = min(8, max(2, route.outputChannels))
         let decoded = [44_100, 48_000, 88_200, 96_000]
@@ -382,6 +386,7 @@ enum Caps {
             sink("ac3", dolby, decodeLimit: 6),
             sink("eac3", dolby, objects: route.spatial),
             sink("alac", decoded),
+            sink("flac", decoded, decodeLimit: 8),
             sink("mp3", [32_000, 44_100, 48_000], decodeLimit: 2),
         ]
     }
