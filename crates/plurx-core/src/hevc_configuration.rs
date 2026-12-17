@@ -14,7 +14,8 @@ pub const REVISION: u32 = 1;
 /// on stored proofs) dropped the first and refused the second, so its
 /// refusals are not facts about the source and are analysed again. Its
 /// permits stay valid: it could only refuse wrongly, never permit.
-pub const PARSER: u32 = 2;
+/// Generation 3 also reads the glued type field of a unit whose header was lost.
+pub const PARSER: u32 = 3;
 const MAX_LINE: usize = 8192;
 const MAX_PARAMETER: usize = 65536;
 /// What makes a stderr line part of the trace. The index child shares one
@@ -295,6 +296,8 @@ pub struct Trace {
     /// The `forbidden_zero_bit` that opened a unit whose header line was lost,
     /// held until its `nal_unit_type` names the unit.
     inferring: Option<String>,
+    /// The unit's type was recovered from a prefix-less bit-one field.
+    inferred_glued_nal_type: bool,
     /// Whether the current parameter set took a field recovered from a
     /// prefix-less line. Text the file controls (a title in the header dump)
     /// can take that form, so a change it alone could cause is not a fact
@@ -419,6 +422,9 @@ impl Trace {
     }
 
     fn end_section(&mut self) {
+        if self.inferred_glued_nal_type && self.position.is_some_and(|position| position < 13) {
+            self.reject("incomplete inferred trace NAL header");
+        }
         if self.slice && !self.slice_reference {
             self.reject("slice has no parsed PPS reference");
         }
@@ -483,6 +489,7 @@ impl Trace {
         {
             self.end_section();
             self.position = None;
+            self.inferred_glued_nal_type = false;
             self.unit_open = !line.starts_with("Packet:") && line != "Extradata";
             if line.starts_with("Packet:") {
                 if !self.in_band_first && self.sets.iter().any(Option::is_none) {
@@ -546,15 +553,25 @@ impl Trace {
             return;
         }
         let inside = self.section.is_some() || self.slice || self.inferring.is_some();
-        match glued_field(line) {
-            Some((position, field))
-                if position == 0 || self.position.is_some_and(|last| position > last) =>
+        if let Some((position, field)) = glued_field(line) {
+            let nal_type =
+                position == 1 && field.split_ascii_whitespace().nth(1) == Some("nal_unit_type");
+            let infers_unit = nal_type && self.inferring.is_some();
+            // The held bit-zero field opens this unit, even while position
+            // still belongs to the previous unit. A second type must reach
+            // field() too, including in a unit with no inspected payload.
+            if position == 0
+                || self.position.is_some_and(|last| position > last)
+                || nal_type && (self.inferred_glued_nal_type || infers_unit)
             {
                 self.field(field);
+                self.inferred_glued_nal_type |= infers_unit;
                 self.recovered |= self.section.is_some();
+                return;
             }
-            _ if inside => self.reject("trace line lost its prefix"),
-            _ => (),
+        }
+        if inside {
+            self.reject("trace line lost its prefix");
         }
     }
 
@@ -564,6 +581,14 @@ impl Trace {
             self.reject("malformed trace field");
             return;
         };
+        if self.inferred_glued_nal_type
+            && self.inferring.is_none()
+            && position == 1
+            && parts.clone().next() == Some("nal_unit_type")
+        {
+            self.reject("duplicate type in a trace unit with a lost header");
+            return;
+        }
         if let Some(first) = self.inferring.take() {
             // The unit whose header was lost names itself in its second field.
             let unit = match (position, parts.clone().next(), line.rsplit_once(" = ")) {
@@ -597,11 +622,22 @@ impl Trace {
             }
             return;
         }
-        self.position = Some(position);
         let Some(name) = parts.next() else {
             self.reject("malformed trace field");
             return;
         };
+        if self.inferred_glued_nal_type {
+            let expected = match self.position {
+                Some(1) => Some((7, "nuh_layer_id")),
+                Some(7) => Some((13, "nuh_temporal_id_plus1")),
+                _ => None,
+            };
+            if expected.is_some_and(|field| field != (position, name)) {
+                self.reject("incomplete inferred trace NAL header");
+                return;
+            }
+        }
+        self.position = Some(position);
         let Some((_, value)) = line.rsplit_once(" = ") else {
             self.reject("malformed trace value");
             return;
@@ -1325,6 +1361,86 @@ mod tests {
         trace.feed(lines.concat().as_bytes());
         assert_eq!(trace.refusal(), Some("trace unit header lost"));
         assert!(!trace.refused_configuration());
+    }
+
+    #[test]
+    fn glued_nal_type_completes_a_unit_with_a_glued_header() {
+        let mut packet = keyframe(-6);
+        packet.splice(
+            1..1,
+            nal(
+                "Access Unit Delimiter",
+                35,
+                &[
+                    (7, "nuh_layer_id", "000000", 0),
+                    (13, "nuh_temporal_id_plus1", "001", 1),
+                ],
+            ),
+        );
+        let mut lines = [record(), packet].concat();
+        let expected = range(&mut Trace::default(), &lines).expect("clean trace");
+        let header = find(&lines, "Access Unit Delimiter", 0);
+        lines[header + 2] = line(&cbs(1, "nal_unit_type", "100011", 35));
+        glue(
+            &mut lines,
+            header,
+            "      DURATION        : 02:12:44.631000000",
+        );
+        glue(&mut lines, header + 2, "      NUMBER_OF_FRAMES: 1657");
+        assert_eq!(range(&mut Trace::default(), &lines), Ok(expected));
+
+        lines[header + 2] = format!(
+            "      NUMBER_OF_FRAMES: 1657{}\n",
+            cbs(1, "nuh_layer_id", "000000", 0),
+        );
+        assert_eq!(
+            range(&mut Trace::default(), &lines),
+            Err("trace line lost its prefix".to_owned()),
+        );
+    }
+
+    #[test]
+    fn a_glued_unit_type_cannot_hide_a_changed_parameter_set() {
+        let clean = [record(), keyframe(-1)].concat();
+        assert_eq!(
+            range(&mut Trace::default(), &clean),
+            Err(PARAMETER_SETS_CHANGE.to_owned()),
+        );
+        for glue_real_type in [false, true] {
+            let mut lines = clean.clone();
+            let header = find(&lines, "Picture Parameter Set", 1);
+            glue(
+                &mut lines,
+                header,
+                "      DURATION        : 02:12:44.631000000",
+            );
+            if glue_real_type {
+                glue(&mut lines, header + 2, "      NUMBER_OF_FRAMES: 1657");
+            }
+            lines.insert(
+                header + 2,
+                format!(
+                    "      NUMBER_OF_FRAMES: 1657{}\n",
+                    cbs(1, "nal_unit_type", "100011", 35),
+                ),
+            );
+            let mut trace = Trace::default();
+            trace.feed(lines.concat().as_bytes());
+            assert_eq!(
+                trace.refusal(),
+                Some("duplicate type in a trace unit with a lost header"),
+            );
+            assert!(!trace.refused_configuration());
+
+            lines.insert(header + 3, line("Access Unit Delimiter"));
+            let mut trace = Trace::default();
+            trace.feed(lines.concat().as_bytes());
+            assert_eq!(
+                trace.refusal(),
+                Some("incomplete inferred trace NAL header")
+            );
+            assert!(!trace.refused_configuration());
+        }
     }
 
     /// A `Packet:` line glued onto a foreign message still opens its packet.
