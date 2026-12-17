@@ -864,7 +864,8 @@ class Controller internal constructor(
         get() = openStallTracker.progressAgeMs(monotonicNowMs())
     val currentSessionId: String? get() = sessionId
     // Playback info can outlive a route switch that changes no codec claim.
-    val currentDeviceAudio: String? get() = tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context))
+    var currentDeviceAudio: String? by mutableStateOf(tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context)))
+        private set
     val currentSessionIsVod: Boolean get() = sessionIsVod
 
     private var currentMediaSessionTransport: Player? = null
@@ -3377,6 +3378,8 @@ class Controller internal constructor(
             delay(AudioRouteReopenState.QUIET_MS)
             if (!audioRouteReopen.isCurrent(generation)) return@launch
             routeQuietJob = null
+            // A paused player has no advancing clock to refresh an open info panel.
+            currentDeviceAudio = tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context))
             evaluateAudioRoute(generation)
         }
     }
