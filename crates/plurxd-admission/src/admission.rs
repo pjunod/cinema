@@ -327,6 +327,13 @@ impl PermitState {
             || self.has_reservation()
     }
 
+    /// Whether an exclusive maintenance hold keeps this background request
+    /// out. The holder's own extra step, admitted inside
+    /// [`admit_as_exclusive_holder`], is not kept out by its own hold.
+    fn excludes_other_background(&self) -> bool {
+        self.exclusive_background > usize::from(EXCLUSIVE_HOLDER.with(std::cell::Cell::get))
+    }
+
     fn companion_blocked(&self) -> bool {
         self.background_paused() || self.live_waiting > 0
     }
@@ -470,7 +477,7 @@ impl SwPool {
         match priority {
             Priority::Live if permits.preempting_background_active() => return None,
             Priority::Background
-                if permits.background_blocked() || permits.exclusive_background > 0 =>
+                if permits.background_blocked() || permits.excludes_other_background() =>
             {
                 return None;
             }
@@ -669,6 +676,27 @@ pub struct TranscodePermit {
     exclusive: Option<ExclusiveBackground>,
 }
 
+thread_local! {
+    /// Set while the exclusive maintenance holder admits its own extension.
+    static EXCLUSIVE_HOLDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run a synchronous admission for the holder of an exclusive maintenance
+/// permit, such as a title scan's FEL qualification step. Its own hold does
+/// not refuse it; every other background request is still refused. The
+/// caller must hold the exclusivity (`TranscodePermit::holds_background_exclusively`).
+pub fn admit_as_exclusive_holder<R>(admit: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EXCLUSIVE_HOLDER.with(|holder| holder.set(false));
+        }
+    }
+    EXCLUSIVE_HOLDER.with(|holder| holder.set(true));
+    let _reset = Reset;
+    admit()
+}
+
 /// Keeps other background work out of the software pool while the
 /// maintenance permit that holds it lives. Released with that permit.
 #[derive(Debug)]
@@ -746,6 +774,10 @@ impl TranscodePermit {
     /// were bounded, the whole-budget claim kept it out. Companion work and
     /// live admission rules are unchanged. False for a permit that is not a
     /// software background permit.
+    pub fn holds_background_exclusively(&self) -> bool {
+        self.exclusive.is_some()
+    }
+
     pub fn hold_background_exclusively(&mut self) -> bool {
         let Some(software) = self.software.as_ref() else {
             return false;
@@ -1127,7 +1159,7 @@ impl Admissions {
             Priority::Live if permits.preempting_background_active() => return None,
             Priority::Background
                 if permits.background_blocked()
-                    || (software_needed > 0 && permits.exclusive_background > 0) =>
+                    || (software_needed > 0 && permits.excludes_other_background()) =>
             {
                 return None
             }
@@ -2350,6 +2382,23 @@ mod tests {
             .try_admit_bundle(1, 4, &one, Priority::Background)
             .is_none());
         assert_eq!(admissions.software_in_use_for_live(4), 4);
+        assert!(maintenance.holds_background_exclusively());
+        let two = TranscodeResourceEstimate {
+            hardware_slot: false,
+            cpu_threads: 2,
+            decoder_threads: None,
+        };
+        let extension = admit_as_exclusive_holder(|| {
+            admissions.try_admit_bundle(1, 4, &two, Priority::Background)
+        })
+        .expect("the holder's own step is not refused by its hold");
+        assert!(
+            admissions
+                .try_admit_bundle(1, 4, &one, Priority::Background)
+                .is_none(),
+            "the exemption ends with the holder's admission"
+        );
+        drop(extension);
         let companion = admissions
             .try_admit_software(4, 1, Priority::Companion)
             .expect("bounded companion work still fits");

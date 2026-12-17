@@ -206,6 +206,14 @@ impl FragmentAdmission {
     }
 
     /// A batch shares the already-reserved CPU budget and heavy permit.
+    /// Whether this admission holds the background share of the pool
+    /// exclusively (idle-node maintenance); false while parked.
+    pub fn holds_background_exclusively(&self) -> bool {
+        locked(&self._permit)
+            .as_ref()
+            .is_some_and(crate::admission::TranscodePermit::holds_background_exclusively)
+    }
+
     pub fn probe_parallelism(&self) -> usize {
         self.threads.clamp(1, 2)
     }

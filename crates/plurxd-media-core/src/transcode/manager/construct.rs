@@ -2032,7 +2032,7 @@ impl TranscodeManager {
         ) else {
             return false;
         };
-        if admission.is_maintenance() {
+        if admission.is_maintenance() && !admission.coexists() {
             permit.hold_background_exclusively();
         }
         admission.unpark(permit);
@@ -2068,19 +2068,30 @@ impl TranscodeManager {
         if !self.fragment_worker_idle(admission) {
             return Err("foreground work is waiting for this node's capacity".into());
         }
-        let permit = crate::vodencode::try_admit_frozen_bundle(
-            &self.admissions,
-            self.max_hw_sessions().await,
-            self.software_budget().await,
-            resources,
-            software_threads,
-            if admission.playback_qualification() {
-                Priority::Companion
-            } else {
-                Priority::Background
-            },
-            None,
-        )
+        let hardware_max = self.max_hw_sessions().await;
+        let software_budget = self.software_budget().await;
+        let admit = || {
+            crate::vodencode::try_admit_frozen_bundle(
+                &self.admissions,
+                hardware_max,
+                software_budget,
+                resources,
+                software_threads,
+                if admission.playback_qualification() {
+                    Priority::Companion
+                } else {
+                    Priority::Background
+                },
+                None,
+            )
+        };
+        // A maintenance job's own step is not refused by its own exclusive
+        // hold on background work.
+        let permit = if admission.holds_background_exclusively() {
+            crate::admission::admit_as_exclusive_holder(admit)
+        } else {
+            admit()
+        }
         .map_err(|_| "the GPU slot or CPU this step needs is in use".to_owned())?;
         let retained = permit.retained_resources();
         let hardware = usize::from(retained.hardware.is_some());

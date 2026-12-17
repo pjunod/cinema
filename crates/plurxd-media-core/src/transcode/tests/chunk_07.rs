@@ -591,6 +591,27 @@ async fn bounded_maintenance_claims_declared_threads_beside_companions() {
     assert_eq!(manager.admissions.software_in_use(), 0);
     assert_eq!(manager.media_node_runtime().await.software_threads_used, 0);
 
+    // A maintenance job's own CPU step still fits beside it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let title = manager.admit_fragment(1).await.expect("title scan");
+        manager
+            .extend_fragment_admission(
+                &title,
+                &crate::admission::TranscodeResourceEstimate {
+                    hardware_slot: false,
+                    cpu_threads: 2,
+                    decoder_threads: None,
+                },
+                None,
+            )
+            .await
+            .expect("the scan's own step is admitted beside its exclusive hold");
+        assert_eq!(manager.admissions.software_in_use(), 3);
+        drop(title);
+        assert_eq!(manager.admissions.software_in_use(), 0);
+    }
+
     let unbounded = manager
         .admit_fragment(crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS)
         .await
