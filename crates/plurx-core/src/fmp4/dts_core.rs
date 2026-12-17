@@ -72,6 +72,52 @@ fn check_descriptor(record: &[u8]) -> Result<(), Fmp4Error> {
     Ok(())
 }
 
+/// Check the original demuxer's packet boundaries, clock and SHA-256
+/// before trusting a raw extraction. Only zero-origin lab excerpts are
+/// supported. Callers must also establish the video origin independently.
+pub fn verify_source(
+    source: &[u8],
+    packet_json: &[u8],
+    stream_index: u32,
+    time_base: &str,
+) -> Result<u16, Fmp4Error> {
+    use sha2::{Digest, Sha256};
+    let Some(evidence) = crate::transcode::audio_packets::source_audio_packet_evidence(
+        packet_json,
+        stream_index,
+        time_base,
+        0,
+        512,
+        48000,
+    ) else {
+        return malformed("source packet census failed (clock, edits, flags or identity)");
+    };
+    let mut remaining = source;
+    let mut channels = None;
+    for (hash, size) in evidence.packets {
+        let Some((packet, rest)) = remaining.split_at_checked(size as usize) else {
+            return malformed("short DTS source");
+        };
+        if <[u8; 32]>::from(Sha256::digest(packet)) != hash {
+            return malformed("DTS source packet hash mismatch");
+        }
+        let mut input = packet;
+        let (layout, _) = take_core(&mut input)?;
+        if !input.is_empty()
+            || channels
+                .replace(layout)
+                .is_some_and(|prior| prior != layout)
+        {
+            return malformed("DTS source boundaries or layout changed");
+        }
+        remaining = rest;
+    }
+    match channels {
+        Some(count) if remaining.is_empty() => Ok(count),
+        _ => malformed("DTS source packet count mismatch"),
+    }
+}
+
 /// Extract a raw core stream for a separate mux pass. Direct stream copy
 /// with dca_core can leave the HD channel count in the MP4 sample entry.
 /// Validate the complete clip before exposing any output.
@@ -271,5 +317,28 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("core channels"));
+    }
+    #[test]
+    fn source_clock_and_hash_must_match_one_hd_frame_per_packet() {
+        use sha2::{Digest, Sha256};
+        let b = frame();
+        let source = b.repeat(2);
+        let doc = |second: i64, frame: &[u8]| {
+            let packet = |t: i64| {
+                serde_json::json!({"stream_index":2,"pts":t,"dts":t,"duration":11,
+                "data_hash":format!("SHA256:{}",hex::encode(Sha256::digest(frame))),"size":frame.len().to_string(),"flags":"K__"})
+            };
+            serde_json::to_vec(&serde_json::json!({"packets":[packet(0),packet(second)]})).unwrap()
+        };
+        let valid = doc(11, &b);
+        let check = |raw: &[u8], json: &[u8]| verify_source(raw, json, 2, "1/1000");
+        assert_eq!(check(&source, &valid).unwrap(), 6);
+        assert!(check(&source, &doc(12, &b)).is_err());
+        assert!(check(&source, &doc(11, &frame()[..2012])).is_err());
+        assert!(check(&source.repeat(2), &doc(11, &source)).is_err());
+        assert!(check(&source.repeat(2), &valid).is_err());
+        let mut bad = source.clone();
+        bad[2222] ^= 1;
+        assert!(check(&bad, &valid).is_err());
     }
 }

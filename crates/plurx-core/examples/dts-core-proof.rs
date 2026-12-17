@@ -14,6 +14,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     }
+    if let [_, flag, source, packets, index, base] = args.as_slice() {
+        if flag == "--source" {
+            let channels = plurx_core::fmp4::dts_core::verify_source(
+                &std::fs::read(source)?,
+                &std::fs::read(packets)?,
+                index.to_str().ok_or("expected index")?.parse()?,
+                base.to_str().ok_or("expected time base")?,
+            )?;
+            println!("source clock and hashes verified channels={channels}");
+            return Ok(());
+        }
+    }
     let [_, source, mux] = args.as_slice() else {
         return Err("expected source.dts mux.mp4".into());
     };

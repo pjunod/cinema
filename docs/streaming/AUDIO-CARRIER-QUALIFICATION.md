@@ -90,6 +90,15 @@ dts-core-proof source.dts mux.mp4
 The verifier requires one extension after each big-endian core, stable
 stereo or 5.1, a matching `mp4a.A9` entry, continuous timestamps from zero,
 exact core bytes and a final index. It rejects plain DTS and edit lists.
-The lab starts at zero and discards container timing. A playback action still
-needs a source-bound packet census, offset preservation and device receipts.
+Raw extraction alone discards container timing. Check the same zero-origin
+excerpt with `dts-core-proof --source source.dts packets.json INDEX TIME_BASE`.
+Use the original stream index and time base and ffprobe's JSON packet list
+with SHA-256 data hashes, flags, side data, PTS, DTS, duration and size.
+The check shares the encoded VOD clock tolerance and requires exactly one
+matching HD frame per packet.
+
+On the first 564 packets of each original Matroska track the DTS differed
+from the ideal 512-sample grid by up to 64 samples for the four surround
+tracks and 96 for stereo. The container tick allowed only 48. A playback
+action still needs source identity, full-length timing and device receipts.
 Never infer a core from a DTS-HD label or signal DTS:X on the core.
