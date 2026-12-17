@@ -1649,7 +1649,9 @@ async fn playback_qualification_reclaims_a_disposable_heavy_turn_without_encoder
     ));
     let admission = Arc::new(
         manager
-            .admit_fragment(1)
+            // An ordinary index pass declares no bound, so it holds the
+            // whole software budget while it runs.
+            .admit_fragment(crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS)
             .await
             .expect("ordinary local-index admission"),
     );
