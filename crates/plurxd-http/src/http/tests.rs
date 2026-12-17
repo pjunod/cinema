@@ -28148,7 +28148,8 @@ async fn binge_routes_start_join_skip_leave_and_end_without_wire_ids() {
 
     // Curator took the start and opened plan 41; the poller sees it.
     for entry in state.store.due_watched(50).await.expect("claim") {
-        assert_eq!(entry.event, "binge_start");
+        let body: Value = serde_json::from_str(&entry.payload).expect("payload");
+        assert_eq!(body["event"], "binge_start");
         state
             .store
             .settle_watched(&plurx_core::store::OutboxEntry {
@@ -28303,10 +28304,30 @@ async fn binge_routes_start_join_skip_leave_and_end_without_wire_ids() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["plans"][0]["requested_by"]["user_id"], paul, "{body}");
 
+    // A person's rows are claimed one at a time, in order.
     let mut events = Vec::new();
-    for entry in state.store.due_watched(50).await.expect("claim") {
-        let body: Value = serde_json::from_str(&entry.payload).expect("payload");
-        events.push((entry.event.clone(), body.get("admin").cloned()));
+    loop {
+        let due = state.store.due_watched(50).await.expect("claim");
+        if due.is_empty() {
+            break;
+        }
+        for entry in due {
+            let body: Value = serde_json::from_str(&entry.payload).expect("payload");
+            events.push((
+                body["event"].as_str().unwrap_or_default().to_owned(),
+                body.get("admin").cloned(),
+            ));
+            state
+                .store
+                .settle_watched(&plurx_core::store::OutboxEntry {
+                    attempts: 1,
+                    status: "ok".into(),
+                    next_at: 0,
+                    ..entry
+                })
+                .await
+                .expect("delivered");
+        }
     }
     events.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(

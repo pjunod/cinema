@@ -1923,22 +1923,28 @@ fn start_of<'a>(
     }
 }
 
-/// Claim every due row and settle each with `status`, returning the bodies.
+/// Claim and settle with `status` every row there is (a person's rows are
+/// claimed one at a time, in order), returning the bodies.
 async fn settle_all(store: &dyn Store, status: &str) -> Vec<serde_json::Value> {
     let mut bodies = Vec::new();
-    for entry in store.due_watched(50).await.expect("claim") {
-        bodies.push(serde_json::from_str(&entry.payload).expect("body"));
-        store
-            .settle_watched(&OutboxEntry {
-                attempts: 1,
-                status: status.into(),
-                next_at: 0,
-                ..entry
-            })
-            .await
-            .expect("settle");
+    loop {
+        let due = store.due_watched(50).await.expect("claim");
+        if due.is_empty() {
+            return bodies;
+        }
+        for entry in due {
+            bodies.push(serde_json::from_str(&entry.payload).expect("body"));
+            store
+                .settle_watched(&OutboxEntry {
+                    attempts: 1,
+                    status: status.into(),
+                    next_at: 0,
+                    ..entry
+                })
+                .await
+                .expect("settle");
+        }
     }
-    bodies
 }
 
 /// A start queues the intent, the invitations it made (not the starter, not

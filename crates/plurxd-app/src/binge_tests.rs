@@ -745,16 +745,22 @@ async fn the_mirror_waits_for_every_node_to_advertise_binge() {
 
 /// Deliver every due row as Curator accepting it.
 async fn deliver_all(store: &dyn Store) {
-    for entry in store.due_watched(50).await.expect("claim") {
-        store
-            .settle_watched(&OutboxEntry {
-                attempts: 1,
-                status: "ok".into(),
-                next_at: 0,
-                ..entry
-            })
-            .await
-            .expect("settle");
+    loop {
+        let due = store.due_watched(50).await.expect("claim");
+        if due.is_empty() {
+            return;
+        }
+        for entry in due {
+            store
+                .settle_watched(&OutboxEntry {
+                    attempts: 1,
+                    status: "ok".into(),
+                    next_at: 0,
+                    ..entry
+                })
+                .await
+                .expect("settle");
+        }
     }
 }
 
