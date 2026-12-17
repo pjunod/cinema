@@ -663,7 +663,9 @@ pub trait BingeStore: Send + Sync {
     /// caller recomputes the refs. `true` when the value changed.
     async fn put_watch_sync_setting(&self, on: bool, at: i64) -> Result<bool, StoreError>;
     /// The `requested` members of the plan whose `binge_join` for it
-    /// Curator has: queued and delivered (or delivered and since purged).
+    /// Curator accepted: `binge_join_queued` records a join that settled
+    /// `ok` for this membership, and outlives the outbox row's expiry, so a
+    /// rejected join, even once purged, is never read as delivered.
     /// Only these are read by their own id, to see whether they are active.
     async fn binge_members_awaiting_activation(
         &self,
@@ -1258,15 +1260,11 @@ impl<T: Backend> BingeStore for T {
         &self,
         plan_id: i64,
     ) -> Result<Vec<BingeMember>, StoreError> {
-        let join = "o.user_ref=binge_member.user_id AND o.event='binge_join' \
-                    AND o.plan_ref=binge_member.plan_id";
         self.sharing_read(
             &format!(
                 "SELECT {MEMBER_JSON} AS payload FROM binge_member WHERE plan_id=$1 AND state='requested' \
                  AND EXISTS(SELECT 1 FROM binge_join_queued q WHERE q.plan_id=binge_member.plan_id \
-                 AND q.user_id=binge_member.user_id) \
-                 AND (EXISTS(SELECT 1 FROM watched_outbox o WHERE {join} AND o.status='ok') \
-                 OR NOT EXISTS(SELECT 1 FROM watched_outbox o WHERE {join})) ORDER BY user_id"
+                 AND q.user_id=binge_member.user_id) ORDER BY user_id"
             ),
             vec![plan_id.into()],
         )

@@ -1847,6 +1847,29 @@ async fn the_watch_sync_epoch_rotates_holder_refs_and_activation_waits_for_the_j
             vec![],
             "{backend}"
         );
+        assert!(store
+            .enqueue_plan_event(cy, show_id, &join, 41)
+            .await
+            .expect("cy's join"));
+        for entry in store.due_watched(50).await.expect("claim cy's join") {
+            store
+                .settle_watched(&OutboxEntry {
+                    attempts: 1,
+                    status: "failed".into(),
+                    next_at: 0,
+                    ..entry
+                })
+                .await
+                .expect("reject cy's join");
+        }
+        assert_eq!(
+            store
+                .binge_members_awaiting_activation(41)
+                .await
+                .expect("awaiting"),
+            vec![],
+            "{backend}: Curator rejected cy's join, so cy is never read by id"
+        );
         assert!(
             store.binge_cluster_ready().await.expect("ready"),
             "{backend}: no node lacks the binge capability"
