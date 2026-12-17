@@ -2664,8 +2664,11 @@ mod tests {
             *bitrate_kbps = 640;
         }
         assert!(!tampered.valid_snapshot());
-        // Production qualifies no packager yet, so today's answer stands.
-        assert!(crate::playback::carrier::LOSSLESS_ENCODE_CELLS.is_empty());
+        // Production qualifies only the split audio rendition, so the
+        // progressive answer stands.
+        assert!(crate::playback::carrier::LOSSLESS_ENCODE_CELLS
+            .iter()
+            .all(|(packager, ..)| *packager == Packager::SplitAudioRendition));
         assert_eq!(
             resolve_audio(Some(&truehd), &apple, AudioRoute::Progressive, 0).codec(),
             Some("eac3")
