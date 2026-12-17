@@ -15,6 +15,21 @@ class DeliveredAudioTest {
     private fun parse(text: String) = DeliveredAudio.fromJson(Json.parseToJsonElement(text))
 
     @Test
+    fun switchingConnectedStereoOutputsRefreshesInfoWithoutReopening() {
+        val observation = MediaOutputObservation()
+        val speaker = AudioOutputRoute(setOf(AudioOutputDevice(1, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 2)))
+        val headphones = AudioOutputRoute(setOf(AudioOutputDevice(2, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, 2)))
+        assertEquals(true, observation.update(speaker))
+        assertEquals("Speaker · up to 2 ch", deviceAudioSummary(observation.route))
+        assertEquals(true, observation.update(headphones))
+        assertEquals("Bluetooth · up to 2 ch", deviceAudioSummary(observation.route))
+        assertEquals(false, observation.update(headphones.copy()))
+        assertNull(AudioRouteReopenState().decide("playing", emptyList(), emptyList()))
+        assertEquals(true, observation.update(null))
+        assertNull(deviceAudioSummary(observation.route))
+    }
+
+    @Test
     fun copyAndEncodeFormatLikeTheLedger() {
         assertEquals(
             "Copy · EAC3 · 6 ch",
