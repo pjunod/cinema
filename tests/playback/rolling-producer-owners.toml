@@ -3510,7 +3510,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/vodencode.rs" = 3
 "crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 3
 # Main 7dfcde82b merge: main's copy-memory pool and its fixtures (4 -> 18).
-"crates/plurxd-media-core/src/vodencode_tests.rs" = 4
+"crates/plurxd-media-core/src/vodencode_tests.rs" = 5
 "crates/plurxd-media-core/src/vodserve.rs" = 1
 # +1: end_children's spawn_blocking, which closes the spawn fence and reaps the
 # daemon's descendants at stop; awaited before the shutdown receipt is written.
