@@ -234,6 +234,11 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case translatedCaptionDecision = "translated_caption_decision"
     /// A refresh failure may be shown only to the requesting viewer action.
     case translatedCaptionFailure = "translated_caption_failure"
+    /// A direct decision spans the old item. Creation advances open itself,
+    /// so only the viewer action is shared with the refusal path.
+    case directAudioDecision = "direct_audio_decision"
+    case directAudioRefusal = "direct_audio_refusal"
+    case directAudioCreate = "direct_audio_create"
 
     /// The epochs this fence depends on — exactly the fields its old
     /// conjunction compared.
@@ -282,6 +287,9 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .progressiveAssetAfterSubtitleRemoval: return [.viewerAction]
         case .translatedCaptionDecision: return [.viewerAction]
         case .translatedCaptionFailure: return [.viewerAction]
+        case .directAudioDecision: return [.open, .viewerAction]
+        case .directAudioRefusal: return [.viewerAction]
+        case .directAudioCreate: return [.viewerAction]
         }
     }
 

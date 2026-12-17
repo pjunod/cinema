@@ -8,7 +8,7 @@
 use crate::scan::audio_equivalence::AudioEquivalence;
 use serde::Serialize;
 
-use crate::domain::AudioStream;
+use crate::domain::{AudioStream, ObjectAudio};
 
 use super::carrier::{carriage, Carriage, Packager};
 use super::DeviceProfile;
@@ -830,8 +830,8 @@ impl AudioDelivery {
 }
 
 /// The program-level audio decision (brief 3.2): the selected stream as
-/// [`resolve_audio`] decides it, unless that would encode lossily and a
-/// companion proven to carry the same program can be copied instead.
+/// [`resolve_audio`] decides it, unless a proven companion
+/// can preserve Atmos across an encode or avoid a lossy encode.
 ///
 /// A companion is proven one of two ways: it shares the selected stream's
 /// container stream id, which a demuxer gives two streams only when it split
@@ -901,33 +901,70 @@ fn rank_program_audio(
     let Some(source) = source else {
         return delivery;
     };
-    if !profile.audio_sink_version_claimed() || !delivery.is_lossy_encode() {
+    if !profile.audio_sink_version_claimed() || !delivery.transcodes() || audio_offset_ms != 0 {
         return delivery;
     }
-    same_program_companions(streams, equivalence, source)
-        .find_map(|companion| {
-            let copied = resolve_audio(Some(companion), profile, route, audio_offset_ms);
-            let proof = if companion.stream_id.is_some() && companion.stream_id == source.stream_id
-            {
-                "its same-program companion is copied"
-            } else {
-                "its measured same-program track is copied"
-            };
-            matches!(copied.action, AudioAction::Copy { .. }).then(|| AudioDelivery {
-                reason: format!(
-                    "{} (the selected {} would encode: {})",
-                    proof,
-                    source.codec.trim().to_ascii_lowercase(),
-                    delivery.reason
-                )
-                .chars()
-                .take(256)
-                .collect(),
-                source_index: Some(companion.index),
-                ..copied
-            })
-        })
-        .unwrap_or(delivery)
+    rank_companions(
+        same_program_companions(streams, equivalence, source),
+        source,
+        profile,
+        route,
+        delivery,
+    )
+}
+
+fn rank_companions<'a>(
+    companions: impl Iterator<Item = &'a AudioStream>,
+    source: &AudioStream,
+    profile: &DeviceProfile,
+    route: AudioRoute,
+    delivery: AudioDelivery,
+) -> AudioDelivery {
+    // Only a known Atmos source and a renderer for JOC can outrank a
+    // lossless bed. The ordinary copy check still has to admit the exact
+    // companion on this carrier (including a matching detailed path).
+    let prefer_joc = source.object_audio() == Some(ObjectAudio::TruehdAtmos)
+        && profile
+            .audio_sink_claims
+            .get("eac3")
+            .and_then(|sink| sink.evidence)
+            .is_some_and(|evidence| evidence.objects);
+    let mut fallback = None;
+    for companion in companions {
+        let preserves_atmos = prefer_joc && companion.object_audio() == Some(ObjectAudio::Eac3Joc);
+        if !preserves_atmos && (fallback.is_some() || !delivery.is_lossy_encode()) {
+            continue;
+        }
+        let copied = resolve_audio(Some(companion), profile, route, 0);
+        if !matches!(copied.action, AudioAction::Copy { .. }) {
+            continue;
+        }
+        let proof = if preserves_atmos {
+            "its same-program E-AC-3 JOC copy preserves Atmos"
+        } else if companion.stream_id.is_some() && companion.stream_id == source.stream_id {
+            "its same-program companion is copied"
+        } else {
+            "its measured same-program track is copied"
+        };
+        let candidate = AudioDelivery {
+            reason: format!(
+                "{} (the selected {} would encode: {})",
+                proof,
+                source.codec.trim().to_ascii_lowercase(),
+                delivery.reason
+            )
+            .chars()
+            .take(256)
+            .collect(),
+            source_index: Some(companion.index),
+            ..copied
+        };
+        if preserves_atmos || !prefer_joc {
+            return candidate;
+        }
+        fallback = Some(candidate);
+    }
+    fallback.unwrap_or(delivery)
 }
 
 /// Streams proven to carry the same program as `selected`, in source order.
@@ -1860,10 +1897,157 @@ mod tests {
         profile
     }
 
-    /// Ranked fallback, rank 2: a separate track measured as the same
-    /// program (The Wild Robot: TrueHD Atmos and E-AC-3 Atmos, no shared
-    /// stream id) is copied instead of encoding the selected TrueHD. Only a
-    /// recorded equivalence for exactly that pair proves it.
+    fn atmos_program() -> (crate::domain::MediaFile, DeviceProfile) {
+        let mut selected = source("truehd", 8);
+        selected.index = 0;
+        selected.profile = Some("Dolby TrueHD + Dolby Atmos".into());
+        selected.stream_id = Some("0x1100".into());
+        let mut bed = source("ac3", 6);
+        bed.index = 1;
+        bed.stream_id = selected.stream_id.clone();
+        let mut joc = source("eac3", 6);
+        joc.index = 2;
+        joc.channel_layout = Some("5.1".into());
+        joc.profile = Some("Dolby Digital Plus + Dolby Atmos".into());
+        let file = crate::domain::MediaFile {
+            audio_streams: vec![selected, bed, joc],
+            audio_equivalence: vec![AudioEquivalence {
+                a: 0,
+                b: 2,
+                lag_us: 2_000,
+            }],
+            id: 1,
+            item_id: 1,
+            path: "/movie.mkv".into(),
+            size: 1,
+            mtime: 1,
+            duration_ms: None,
+            container: Some("mkv".into()),
+            video_codec: None,
+            video_codec_tag: None,
+            field_order: None,
+            video_profile: None,
+            width: None,
+            height: None,
+            bit_depth: None,
+            hdr: None,
+            hdr_format: None,
+            max_cll: None,
+            max_fall: None,
+            mastering_max_luminance: None,
+            luminance_source: None,
+            bitrate: None,
+            subtitle_streams: vec![],
+            downloaded_subtitles: vec![],
+            scanned_at: 1,
+            audio_offset_ms: 0,
+            probed: true,
+            dolby_vision: Default::default(),
+        };
+        let mut tv = versioned(&[("aac", 2), ("ac3", 6), ("eac3", 6), ("flac", 8)]);
+        tv.audio_sink_claims
+            .get_mut("eac3")
+            .expect("E-AC-3 sink")
+            .evidence = Some(AudioSinkEvidence {
+            objects: true,
+            decode: true,
+            ..AudioSinkEvidence::default()
+        });
+        (file, tv)
+    }
+
+    #[test]
+    fn measured_joc_precedes_a_plain_companion_and_lossless_bed_on_object_renderers() {
+        let (mut file, tv) = atmos_program();
+        let selected = &file.audio_streams[0];
+        let resolve = |route| {
+            resolve_program_audio(
+                &file.audio_streams,
+                &file.audio_equivalence,
+                Some(selected),
+                &tv,
+                route,
+                0,
+            )
+        };
+        for route in [AudioRoute::Progressive, AudioRoute::RollingHls] {
+            let delivery = resolve(route);
+            assert_eq!(delivery.source_index, Some(2));
+            assert!(delivery.carries_objects(&file.audio_streams, Some(0)));
+            assert!(delivery.valid_snapshot());
+        }
+        let muxed = AudioRoute::MuxedFmp4Copy(MuxedFmp4CopyClaim {
+            format: None,
+            codec: MuxedFmp4Audio::Truehd,
+            index: selected.index,
+            channels: selected.channels,
+            sample_rate: selected.sample_rate,
+        });
+        assert_eq!(resolve(muxed), resolve_audio(Some(selected), &tv, muxed, 0));
+        for route in [AudioRoute::SplitAudio, AudioRoute::EncodedVod] {
+            assert_eq!(resolve(route), resolve_audio(Some(selected), &tv, route, 0));
+        }
+
+        // Simulate a qualified lossless encode without changing the carrier table.
+        let route = AudioRoute::Progressive;
+        let lossless = lossless_at_layout(selected, &tv, route, 8, |_, _| true)
+            .expect("qualified lossless bed");
+        let rank = |profile| {
+            rank_companions(
+                same_program_companions(&file.audio_streams, &file.audio_equivalence, selected),
+                selected,
+                profile,
+                route,
+                lossless.clone(),
+            )
+        };
+        assert_eq!(rank(&tv).source_index, Some(2));
+        let plain = versioned(&[("ac3", 6), ("eac3", 6), ("flac", 8)]);
+        assert_eq!(rank(&plain), lossless);
+        assert_eq!(encoded_copy_index(&file, 0, &plain, 0), Some(1));
+        assert_eq!(encoded_copy_index(&file, 0, &tv, 0), Some(2));
+        file.audio_streams.swap(1, 2);
+        assert_eq!(encoded_copy_index(&file, 0, &tv, 0), Some(2));
+    }
+
+    #[test]
+    fn joc_priority_requires_objects_proof_and_an_admitted_copy() {
+        let (mut file, mut tv) = atmos_program();
+        let legacy = claimed(&[("ac3", 6), ("eac3", 6)]);
+        assert_eq!(encoded_copy_index(&file, 0, &legacy, 0), None);
+        assert_eq!(encoded_copy_index(&file, 0, &tv, 100), None);
+        for i in [0, 2] {
+            let profile = file.audio_streams[i].profile.take();
+            assert_eq!(encoded_copy_index(&file, 0, &tv, 0), Some(1));
+            file.audio_streams[i].profile = profile;
+        }
+        file.audio_streams[2].commentary = true;
+        assert_eq!(encoded_copy_index(&file, 0, &tv, 0), Some(1));
+        file.audio_streams[2].commentary = false;
+        tv.audio_sink_claims
+            .get_mut("eac3")
+            .expect("E-AC-3 sink")
+            .limits = Some(AudioLimits {
+            version: 1,
+            paths: vec![paths::AudioPath {
+                path: PathKind::Decode,
+                profile: paths::SourceProfile::Eac3,
+                layout: paths::Layout::Surround,
+                sample_rate_hz: AUDIO_SAMPLE_RATE,
+                objects: false,
+            }],
+        });
+        assert_eq!(encoded_copy_index(&file, 0, &tv, 0), Some(1));
+        tv.audio_sink_claims
+            .get_mut("eac3")
+            .expect("E-AC-3 sink")
+            .limits = None;
+        file.audio_equivalence.clear();
+        assert_eq!(encoded_copy_index(&file, 0, &tv, 0), Some(1));
+    }
+
+    /// Even without profile facts a measured sibling can avoid a lossy
+    /// encode. Only a recorded equivalence for exactly that pair proves it.
     #[test]
     fn a_measured_same_program_track_is_copied_before_a_lossy_encode() {
         let mut truehd = source("truehd", 8);

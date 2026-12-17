@@ -1,0 +1,7 @@
+[[fixes]]
+id = "apple.direct-audio-route"
+commits = ["a6a4014d3178bf6c16b3adc95e4a4c69e6635325"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "private func refreshDirectAudio("
+test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
+test_anchor = "func testQueuedSeekUsesTheRestoredDirectDecisionAfterAStaleCreate()"

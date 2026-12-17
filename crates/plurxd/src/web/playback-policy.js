@@ -875,11 +875,8 @@
     return audioSinkClaimKey(previousSinks) !== audioSinkClaimKey(nextSinks);
   }
 
-  // Only a server session negotiated audio from the claim: a transcode, or a
-  // copy-video HLS session (remux with `copyHls`). Direct play and the
-  // progressive remux hand the browser the source's audio and have no
-  // session to replace, so a route change cannot be renegotiated there (a
-  // known limitation shared with Apple). Live TV never enters this player.
+  // A typed route reopen requires a real server session. A local file
+  // or progressive response can only ask for a new playback decision.
   function audioRouteServerSession({ sessionId = null, method = null, copyHls = false } = {}) {
     return (
       !!sessionId &&
@@ -890,7 +887,8 @@
   // Decide what an output-route change does to the current playback. Pure:
   // the caller owns the state (`inFlight`, `refused`) and the timer.
   //
-  // * `none` — no server session, the claims are equal, a route reopen is
+  // * `redecide` — a local attachment needs a fresh same-file decision.
+  // * `none` — no attachment, the claims are equal, a route reopen is
   //   already in flight, or this exact (session, claim) attempt was just
   //   refused (only a new session or a new claim can answer differently;
   //   anything else would be a hot loop).
@@ -901,6 +899,7 @@
   // `key` names the attempt so a refusal can be remembered.
   function audioRouteReopenAction({
     pendingOpen = false,
+    localAttachment = null,
     sessionId = null,
     method = null,
     copyHls = false,
@@ -912,6 +911,11 @@
     const claim = audioSinkClaimKey(currentSinks);
     const none = { action: "none", key: null };
     if (inFlight || !audioRouteChanged(installedSinks, currentSinks)) return none;
+    if (!sessionId && !copyHls && (method === "direct_play" || method === "remux")) {
+      if (pendingOpen || !localAttachment || !installedSinks) return none;
+      const key = `local:${localAttachment}|${claim}`;
+      return key === refused ? none : { action: "redecide", key };
+    }
     if (pendingOpen) {
       return method === "transcode" || method === "remux"
         ? { action: "restart_open", key: null }
