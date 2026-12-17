@@ -217,6 +217,18 @@ even with exact playlist and edit durations and a shorter final sample
 in the fragment run. These are decoded PCM measurements. Physical receiver
 tests remain open.
 
+**Edited AAC experiment (2026-12-17).** Synthetic 44.1 and 48 kHz
+files primed by 1,024 samples (FFmpeg) or 2,112 (AudioToolbox) kept every
+packet hash across default fMP4 HLS stream copy. The first PTS became
+zero and the first impulse arrived late by the entire priming count.
+Preserving timestamps and the edit restored all four normal starts on
+mpv. A two-second seek on the 48 kHz AudioToolbox master was still
+1,921 samples late. Disabling clock rebasing fixed that seek but lost an
+impulse 31 samples after the seek on 44.1 kHz FFmpeg audio. Explicit
+preroll restored it with one sample of residual offset. In the E-AC-3
+experiment an explicit player end adjusted by the edit still cut off the
+last one or two samples. Keep the paired fallback for unproven edits.
+
 Force video encoding with subtitle burn and compare a copied 44.1 kHz AAC
 track against split copy. Check packet hashes and first and last presentation
 times across overlapping windows, cold and warm seeks, producer restart and
