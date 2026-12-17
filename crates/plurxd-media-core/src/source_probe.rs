@@ -238,26 +238,26 @@ impl ReadTurn {
 
     /// Both readers share one preemptible slot. A failed attempt leaves
     /// the other reader a chance this tick. Only a start spends a turn.
-    async fn fill<T, E: std::fmt::Display>(
+    fn attempts(self, busy: bool) -> impl Iterator<Item = Self> {
+        [self, self.other()]
+            .into_iter()
+            .take(if busy { 0 } else { 2 })
+    }
+
+    fn started<T, E: std::fmt::Display>(
         &mut self,
-        slot: &mut Option<T>,
-        higher_priority_busy: bool,
-        mut start: impl AsyncFnMut(Self) -> Result<Option<T>, E>,
-    ) {
-        if higher_priority_busy || slot.is_some() {
-            return;
-        }
-        for reader in [*self, self.other()] {
-            match start(reader).await {
-                Ok(Some(task)) => {
-                    *slot = Some(task);
-                    *self = reader.other();
-                    return;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(%error, ?reader, "maintenance read demand unavailable")
-                }
+        reader: Self,
+        result: Result<Option<T>, E>,
+    ) -> Option<T> {
+        match result {
+            Ok(Some(task)) => {
+                *self = reader.other();
+                Some(task)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, ?reader, "maintenance read demand unavailable");
+                None
             }
         }
     }
@@ -598,20 +598,21 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     Err(error) => tracing::warn!(%error, "F+ demand unavailable"),
                 }
             }
-            read_turn
-                .fill(
-                    &mut levels,
-                    title.is_some() || refit.is_some(),
-                    async |reader| match reader {
-                        ReadTurn::Levels => {
-                            levels_work::LevelsTask::start(&state, &mut levels_after, &boot).await
-                        }
-                        ReadTurn::Audio => {
-                            equivalence_work::start(&state, &mut equivalence_cursor, &boot).await
-                        }
-                    },
-                )
-                .await;
+            let busy = title.is_some() || refit.is_some() || levels.is_some();
+            for reader in read_turn.attempts(busy) {
+                let result = match reader {
+                    ReadTurn::Levels => {
+                        levels_work::LevelsTask::start(&state, &mut levels_after, &boot).await
+                    }
+                    ReadTurn::Audio => {
+                        equivalence_work::start(&state, &mut equivalence_cursor, &boot).await
+                    }
+                };
+                if let Some(task) = read_turn.started(reader, result) {
+                    levels = Some(task);
+                    break;
+                }
+            }
         }
         // Any title scan or F+ fit that started this tick (maintenance, native
         // prewarm or playback) takes the lane from a levels read at once, so
@@ -1612,78 +1613,47 @@ mod tests {
     use super::*;
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[tokio::test]
-    async fn audio_and_levels_alternate_only_on_started_reads() {
+    #[test]
+    fn audio_and_levels_alternate_only_on_started_reads() {
         use ReadTurn::{Audio, Levels};
         let mut turn = Levels;
-        let mut slot = None;
-        let mut attempts = Vec::new();
         for expected in [Levels, Audio, Levels, Audio] {
-            turn.fill(&mut slot, false, async |reader| {
-                attempts.push(reader);
-                Ok::<_, &str>(Some(reader))
-            })
-            .await;
-            assert_eq!(slot.take(), Some(expected));
+            let mut attempts = turn.attempts(false);
+            let first = attempts.next().expect("first reader");
+            assert_eq!(first, expected);
+            assert_eq!(
+                turn.started(first, Ok::<_, &str>(Some(first))),
+                Some(expected)
+            );
         }
-        assert_eq!(attempts, [Levels, Audio, Levels, Audio]);
         for blocked in [Levels, Audio] {
             turn = blocked;
-            attempts.clear();
-            turn.fill(&mut slot, false, async |reader| {
-                attempts.push(reader);
-                Ok::<_, &str>((reader != blocked).then_some(reader))
-            })
-            .await;
-            assert_eq!(attempts, [blocked, blocked.other()]);
-            assert_eq!(slot.take(), Some(blocked.other()));
+            let order = turn.attempts(false).collect::<Vec<_>>();
+            assert_eq!(order, [blocked, blocked.other()]);
+            assert_eq!(turn.started::<u8, &str>(blocked, Ok(None)), None);
+            assert_eq!(turn.started::<u8, _>(blocked, Err("unavailable")), None);
+            assert_eq!(turn, blocked);
+            assert_eq!(turn.started(order[1], Ok::<_, &str>(Some(1))), Some(1));
             assert_eq!(turn, blocked);
         }
-        attempts.clear();
-        turn.fill(&mut slot, false, async |reader| {
-            attempts.push(reader);
-            if reader == Audio {
-                Err("store unavailable")
-            } else {
-                Ok(None)
-            }
-        })
-        .await;
-        assert_eq!(attempts, [Audio, Levels]);
-        assert_eq!(turn, Audio);
-        assert!(slot.is_none());
-        turn.fill(&mut slot, false, async |reader| {
-            if reader == Audio {
-                Err("store unavailable")
-            } else {
-                Ok(Some(reader))
-            }
-        })
-        .await;
-        assert_eq!(slot, Some(Levels));
-        assert_eq!(turn, Audio);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[tokio::test]
-    async fn a_busy_probe_lane_never_dispatches_or_spends_a_read_turn() {
-        let mut turn = ReadTurn::Audio;
-        let mut calls = 0;
-        for (busy, held) in [
-            (true, None),
-            (false, Some(ReadTurn::Levels)),
-            (true, Some(ReadTurn::Audio)),
-        ] {
-            let mut slot = held;
-            turn.fill(&mut slot, busy, async |reader| {
-                calls += 1;
-                Ok::<_, &str>(Some(reader))
-            })
-            .await;
-            assert_eq!(slot, held);
-            assert_eq!(turn, ReadTurn::Audio);
+    #[test]
+    fn a_busy_probe_lane_never_dispatches_or_spends_a_read_turn() {
+        for turn in [ReadTurn::Audio, ReadTurn::Levels] {
+            assert_eq!(turn.attempts(true).next(), None);
+            assert_eq!(turn.attempts(false).next(), Some(turn));
         }
-        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn probe_loop_can_be_spawned_by_the_http_server() {
+        fn spawnable<F: std::future::Future<Output = ()> + Send + 'static>(
+            _: impl FnOnce(ProbeDeps, CancellationToken) -> F,
+        ) {
+        }
+        spawnable(run);
     }
 
     #[cfg(target_os = "linux")]
