@@ -1,7 +1,8 @@
 # Audio carrier qualification matrix
 
 **Status:** open. Qualified so far: encoded FLAC 7.1 and side 5.1 at 48 kHz on the
-muxed remux for AVPlayer on tvOS (receipt below, effort E-292F8E56AD).
+muxed remux for AVPlayer on tvOS (receipt below, effort E-292F8E56AD). Only the
+tvOS build declares it, so no other player receives it.
 
 Effort E-7C1CCB6AAD, brief
 [AUDIO-TRANSPORT-PARITY-PLAN.md](AUDIO-TRANSPORT-PARITY-PLAN.md) 3.1.
@@ -44,7 +45,7 @@ MSE, mpv/libavformat (version).
 | encoded VOD companion | AAC-LC at 44.1 and 48 kHz, AC-3 and E-AC-3 at 48 kHz | audio-only | brief 3.1, encoded VOD | existing split writer, player receipts pending |
 | encoded VOD companion | other codecs | audio-only | brief 3.1, encoded VOD | needs a qualified writer |
 | muxed remux | encoded ALAC (lossless rank) | muxed HLS and progressive | TrueHD/DTS-HD MA at a verified speaker layout | standard 7.1 refused, see below |
-| muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | 7.1 and 5.1(side) at 48 kHz qualified on AVPlayer tvOS 27 (receipt below); other players not run |
+| muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | 7.1 and 5.1(side) at 48 kHz qualified on AVPlayer tvOS 27, muxed HLS (receipt below), declared by the tvOS build only; progressive and other players not run |
 
 The encoded companion reuses the split audio writer alongside projected
 video. The manager fixture compares every copied payload with FFmpeg
@@ -73,6 +74,30 @@ the input. With mpv 0.42.0, dump signed 32-bit PCM on cold starts at 0,
 Each entry in `LOSSLESS_ENCODE_CELLS` covers a specific writer, codec,
 speaker map and rate, with player and device receipts for every route that
 would receive it.
+
+A lossless encode needs two halves of qualification, and the rank uses it
+only when both hold:
+
+- **The server half** is the `LOSSLESS_ENCODE_CELLS` entry: this writer
+  produces exact samples and the right speaker map in this packager.
+- **The player half** is the client's own sink evidence,
+  `lossless_encode_layouts` on its FLAC or ALAC sink: this player build
+  played that encode on a device. The server accepts the field only on a
+  decoded `flac` or `alac` sink, with names from the rank's own layout list.
+
+A client that decodes FLAC but declares nothing keeps the lossy ladder, so a
+cell's receipt never extends to a player it did not cover. Today only the
+Apple tvOS build declares a layout, `5.1(side)` and `7.1` on FLAC (receipt
+below). iOS, Android, web and the Linux player declare none. Media pool
+protocol 29 carries the field (docs/OPERATIONS.md).
+
+The cells name the muxed remux, which both the HLS muxed copy and the
+progressive `stream.mp4` use. The tvOS client sends its claim only with HLS
+session requests and decisions, never on `stream.mp4`, and a request
+without a claim never reaches the lossless rank. Its declaration therefore
+covers exactly the HLS route the receipt ran on. A client that declares a
+layout and also requests progressive audio with its claim needs its own
+progressive receipt first.
 
 ### Receipt: encoded FLAC on the muxed remux, AVPlayer tvOS (2026-12-17)
 

@@ -766,6 +766,14 @@ impl DeviceCaps {
             if evidence.objects && !matches!(codec.as_str(), "truehd" | "eac3" | "dts") {
                 return Err("audio_sinks objects require a codec that carries object audio");
             }
+            if !evidence.lossless_encode_layouts.is_empty()
+                && !(matches!(codec.as_str(), "flac" | "alac")
+                    && (evidence.decode || evidence.offload))
+            {
+                return Err(
+                    "audio_sinks lossless_encode_layouts requires a decoded flac or alac sink",
+                );
+            }
         }
         Ok(())
     }

@@ -56,6 +56,10 @@ struct AudioSinkEvidence: Codable, Equatable {
     /// A codec input ceiling stays constant when the same decoder mixes down
     /// for a smaller route. Leave unmeasured ceilings absent.
     var decodeMaxChannels: Int? = nil
+    /// Layouts at which this build was qualified to play the server's own
+    /// lossless re-encode of this codec in muxed fMP4. Only a device receipt
+    /// adds one; absent keeps the server on the lossy ladder.
+    var losslessEncodeLayouts: [String]? = nil
 }
 
 /// What the active audio route can reproduce, read once per capability
@@ -302,7 +306,7 @@ enum Caps {
             // AVPlayer handles these audio codecs; DTS / TrueHD are
             // deliberately out.
             audio: ["aac", "ac3", "eac3", "alac", "mp3"],
-            audioSinks: audioRoute.map(audioSinks(route:)) ?? [],
+            audioSinks: audioRoute.map { audioSinks(route: $0) } ?? [],
             audioSinkVersion: audioRoute == nil ? nil : audioSinkVersion,
             // Audio containers belong here too: omitting M4B made a playable
             // audiobook enter the video HLS copy path and fail before its
@@ -366,18 +370,27 @@ enum Caps {
     /// so the server's lossless rung can keep a TrueHD or DTS-HD MA bed
     /// sample-exact: AVPlayer decodes FLAC 5.1/7.1 in HLS fMP4 at full channel
     /// count on tvOS (Bedroom Apple TV receipt, AUDIO-CARRIER-QUALIFICATION.md),
-    /// and FLAC itself stops at 8 channels.
-    static func audioSinks(route: AudioRouteFacts) -> [AudioSinkClaim] {
+    /// and FLAC itself stops at 8 channels. Only the tvOS build declares those
+    /// two layouts as tested; iOS has no receipt and keeps the lossy ladder.
+    /// The FLAC layout receipt is per platform build (see `audioSinks`).
+    #if os(tvOS)
+    static let isTVOS = true
+    #else
+    static let isTVOS = false
+    #endif
+
+    static func audioSinks(route: AudioRouteFacts, tvOS: Bool = isTVOS) -> [AudioSinkClaim] {
         let channels = min(8, max(2, route.outputChannels))
         let decoded = [44_100, 48_000, 88_200, 96_000]
         let dolby = [32_000, 44_100, 48_000]
-        func sink(_ codec: String, _ rates: [Int], decodeLimit: Int? = nil, objects: Bool = false) -> AudioSinkClaim {
+        func sink(_ codec: String, _ rates: [Int], decodeLimit: Int? = nil, objects: Bool = false,
+                  tested: [String]? = nil) -> AudioSinkClaim {
             AudioSinkClaim(
                 codec: codec, maxChannels: min(channels, decodeLimit ?? channels),
                 passthrough: false, sampleRatesHz: rates,
                 evidence: AudioSinkEvidence(
                     decode: true, offload: false, passthrough: false, objects: objects,
-                    decodeMaxChannels: decodeLimit
+                    decodeMaxChannels: decodeLimit, losslessEncodeLayouts: tested
                 )
             )
         }
@@ -386,7 +399,7 @@ enum Caps {
             sink("ac3", dolby, decodeLimit: 6),
             sink("eac3", dolby, objects: route.spatial),
             sink("alac", decoded),
-            sink("flac", decoded, decodeLimit: 8),
+            sink("flac", decoded, decodeLimit: 8, tested: tvOS ? ["5.1(side)", "7.1"] : nil),
             sink("mp3", [32_000, 44_100, 48_000], decodeLimit: 2),
         ]
     }

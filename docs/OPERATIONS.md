@@ -3374,6 +3374,8 @@ sessions before upgrading the last node.
 
 Record strict envelope changes here and bump `PROTOCOL_VERSION`.
 
+- 2026-12-17 · protocol 29 reads a player's declared lossless encode layouts
+  and offers FLAC beds on the muxed remux (effort E-292F8E56AD).
 - 2026-12-16 · protocol 26 verifies sibling tracks and receiver limits.
 - 2026-12-16 · protocol 25 adds route limits and encoded VOD companions.
   Drain companions before either rollback.

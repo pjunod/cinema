@@ -8723,7 +8723,7 @@ final class AppleClientTests: XCTestCase {
 
     func testAudioSinkClaimFollowsTheRouteAndNeverClaimsPassthrough() throws {
         let hdmi = AVAudioSession.Port.HDMI.rawValue
-        let receiver = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 8, port: hdmi))
+        let receiver = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 8, port: hdmi), tvOS: false)
         let byCodec = Dictionary(uniqueKeysWithValues: receiver.map { ($0.codec, $0) })
         XCTAssertEqual(byCodec["aac"]?.maxChannels, 8)
         XCTAssertEqual(byCodec["eac3"]?.maxChannels, 8)
@@ -8745,6 +8745,17 @@ final class AppleClientTests: XCTestCase {
             XCTAssertEqual(sink.passthrough, sink.evidence?.passthrough, sink.codec)
         }
 
+        // Only the tvOS build, whose AVPlayer has the device receipt, declares
+        // the server's lossless FLAC re-encode tested, and only at the two
+        // layouts the receipt covers; no other codec declares one.
+        let tv = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 8, port: hdmi), tvOS: true)
+        XCTAssertEqual(tv.filter { $0.evidence?.losslessEncodeLayouts != nil }.map(\.codec), ["flac"])
+        XCTAssertEqual(tv.first { $0.codec == "flac" }?.evidence?.losslessEncodeLayouts, ["5.1(side)", "7.1"])
+        let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: encoder.encode(tv.first { $0.codec == "flac" }!)) as? [String: Any])
+        XCTAssertEqual((wire["evidence"] as? [String: Any])?["lossless_encode_layouts"] as? [String], ["5.1(side)", "7.1"])
+
         // Objects ride E-AC-3 only, and only when the route reports spatial
         // rendering.
         let spatial = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 8, port: hdmi, spatial: true))
@@ -8753,7 +8764,7 @@ final class AppleClientTests: XCTestCase {
         // Headphones, AirPlay and a phone speaker; an unreadable route floors
         // at stereo, never a guessed surround claim.
         for channels in [2, 1, 0] {
-            let route = Caps.audioSinks(route: AudioRouteFacts(outputChannels: channels))
+            let route = Caps.audioSinks(route: AudioRouteFacts(outputChannels: channels), tvOS: false)
             for sink in route {
                 XCTAssertEqual(sink.evidence?.decodeMaxChannels, ceilings[sink.codec], sink.codec)
             }
@@ -8790,6 +8801,10 @@ final class AppleClientTests: XCTestCase {
             var fields = try XCTUnwrap(sink["evidence"] as? [String: Any], codec)
             let ceiling = ["ac3": 6, "flac": 8, "mp3": 2][codec]
             XCTAssertEqual(fields.removeValue(forKey: "decode_max_channels") as? Int, ceiling, codec)
+            // The tvOS build's FLAC receipt layouts (caps.rs requires a
+            // decoded flac or alac sink for them); nothing else declares one.
+            XCTAssertEqual(fields.removeValue(forKey: "lossless_encode_layouts") as? [String],
+                           codec == "flac" && Caps.isTVOS ? ["5.1(side)", "7.1"] : nil, codec)
             let evidence = try XCTUnwrap(fields as? [String: Bool], codec)
             XCTAssertEqual(Set(evidence.keys), ["decode", "offload", "passthrough", "objects"], codec)
             XCTAssertTrue(evidence["decode"] == true || evidence["offload"] == true

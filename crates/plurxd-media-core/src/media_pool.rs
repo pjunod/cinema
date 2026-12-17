@@ -67,7 +67,10 @@ pub const OFFERS_PATH: &str = "/internal/v1/media/offers";
 /// Protocol 27 keeps placement and replay on workers that rank measured
 /// JOC ahead of a channel bed for a verified object-capable renderer.
 /// Protocol 28 preserves sub-threshold audio in the last muxed copy segment.
-pub const PROTOCOL_VERSION: i64 = 28;
+/// Protocol 29 reads a sink's `lossless_encode_layouts` evidence and offers
+/// the qualified lossless FLAC rank on the muxed remux; an older worker
+/// drops the declaration and plans a lossy encode for the same claim.
+pub const PROTOCOL_VERSION: i64 = 29;
 /// The offer contract of every placement except a predicted split copy.
 pub(crate) const OFFER_MUXED: &str = "hls-mpegts-v1";
 /// A predicted split copy: one shared video-only rendition, with every

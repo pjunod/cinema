@@ -431,12 +431,85 @@ pub struct AudioSinkEvidence {
     /// without it has always had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_max_channels: Option<u8>,
+    /// Speaker layouts at which this player build was qualified to play the
+    /// server's own lossless re-encode in `codec` (FLAC or ALAC at the
+    /// source layout), muxed in fragmented MP4. It is the per-player half of
+    /// the lossless rank's qualification; `carrier::LOSSLESS_ENCODE_CELLS` is
+    /// the server's half, and the rank needs both
+    /// (docs/streaming/AUDIO-CARRIER-QUALIFICATION.md). Absent declares
+    /// none, so a player without a receipt keeps the lossy ladder.
+    #[serde(default, skip_serializing_if = "LosslessLayouts::is_empty")]
+    pub lossless_encode_layouts: LosslessLayouts,
 }
 
 impl AudioSinkEvidence {
     /// At least one way to reproduce the codec on this route.
     pub fn any(self) -> bool {
         self.decode || self.offload || self.passthrough
+    }
+}
+
+/// A set of the speaker layouts the lossless rank can write
+/// (`lossless_layout`), spelled on the wire as a list of FFmpeg layout names.
+/// Fixed and small so the evidence stays `Copy`; an unknown name is refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct LosslessLayouts(u8);
+
+impl LosslessLayouts {
+    /// Every layout the lossless rank writes, in wire order.
+    pub const NAMES: [&'static str; 5] = ["mono", "stereo", "5.1", "5.1(side)", "7.1"];
+
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn contains(self, layout: &str) -> bool {
+        Self::bit(layout).is_some_and(|bit| self.0 & bit != 0)
+    }
+
+    fn bit(layout: &str) -> Option<u8> {
+        Self::NAMES
+            .iter()
+            .position(|name| *name == layout)
+            .map(|index| 1 << index)
+    }
+
+    pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        let mut set = 0;
+        for name in names {
+            let bit = Self::bit(name)?;
+            if set & bit != 0 {
+                return None;
+            }
+            set |= bit;
+        }
+        Some(Self(set))
+    }
+
+    pub fn names(self) -> impl Iterator<Item = &'static str> {
+        Self::NAMES
+            .into_iter()
+            .enumerate()
+            .filter(move |(index, _)| self.0 & (1 << index) != 0)
+            .map(|(_, name)| name)
+    }
+}
+
+impl Serialize for LosslessLayouts {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.names())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LosslessLayouts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let names = Vec::<String>::deserialize(deserializer)?;
+        if names.len() > Self::NAMES.len() {
+            return Err(serde::de::Error::custom("too many lossless_encode_layouts"));
+        }
+        Self::from_names(names.iter().map(String::as_str)).ok_or_else(|| {
+            serde::de::Error::custom("lossless_encode_layouts names an unknown or repeated layout")
+        })
     }
 }
 
@@ -1446,6 +1519,9 @@ fn lossless_at_layout(
             && (sink.max_channels >= source_channels
                 || !receiver_outreaches(profile.audio_sink_claims.values(), sink.max_channels))
             && lossless_layout(codec, source_channels, layout)
+            && sink
+                .evidence
+                .is_some_and(|evidence| evidence.lossless_encode_layouts.contains(layout))
             && qualified(route.packager(), codec, layout, rate))
         .then(|| AudioDelivery {
             source_index: None,
@@ -1994,6 +2070,82 @@ mod tests {
         }
     }
 
+    /// The lossless rank needs the player's own receipt as well as the
+    /// server's cell: a client that decodes FLAC but declares no tested
+    /// layout (Android, web, iOS and Linux today) keeps the lossy ladder, and
+    /// a declaration covers only the layouts it names.
+    #[test]
+    fn a_player_without_a_lossless_receipt_keeps_the_lossy_ladder() {
+        let mut truehd = source("truehd", 8);
+        truehd.channel_layout = Some("7.1".into());
+        let undeclared = versioned(&[("aac", 8), ("eac3", 8), ("flac", 8)]);
+        assert_eq!(
+            resolve_audio(Some(&truehd), &undeclared, AudioRoute::Progressive, 0).codec(),
+            Some("eac3")
+        );
+        let mut side_only = undeclared.clone();
+        side_only
+            .audio_sink_claims
+            .get_mut("flac")
+            .and_then(|sink| sink.evidence.as_mut())
+            .expect("flac evidence")
+            .lossless_encode_layouts = LosslessLayouts::from_names(["5.1(side)"]).expect("layout");
+        assert_eq!(
+            resolve_audio(Some(&truehd), &side_only, AudioRoute::Progressive, 0).codec(),
+            Some("eac3")
+        );
+        let tested = tested_lossless(undeclared);
+        assert_eq!(
+            resolve_audio(Some(&truehd), &tested, AudioRoute::Progressive, 0)
+                .presentation_identity(),
+            Some(("flac", 8))
+        );
+
+        // The wire spelling is a list of layout names; anything else is refused.
+        let evidence: AudioSinkEvidence = serde_json::from_str(
+            r#"{"decode":true,"lossless_encode_layouts":["7.1","5.1(side)"]}"#,
+        )
+        .expect("declared layouts");
+        assert!(evidence.lossless_encode_layouts.contains("7.1"));
+        assert!(!evidence.lossless_encode_layouts.contains("5.1"));
+        assert_eq!(
+            serde_json::to_value(evidence).expect("evidence")["lossless_encode_layouts"],
+            serde_json::json!(["5.1(side)", "7.1"])
+        );
+        for bad in [r#"["7.1","7.1"]"#, r#"["7.1.4"]"#] {
+            assert!(serde_json::from_str::<AudioSinkEvidence>(&format!(
+                r#"{{"decode":true,"lossless_encode_layouts":{bad}}}"#
+            ))
+            .is_err());
+        }
+        assert!(!serde_json::to_string(&AudioSinkEvidence::default())
+            .expect("evidence")
+            .contains("lossless_encode_layouts"));
+        // Only a decoded FLAC or ALAC sink may declare.
+        let caps = |codec: &str| -> super::super::DeviceCaps {
+            serde_json::from_value(serde_json::json!({
+                "v": 2, "audio": [codec], "audio_sink_version": 2,
+                "audio_sinks": [{"codec": codec, "max_channels": 8, "sample_rates_hz": [48000],
+                    "evidence": {"decode": true, "lossless_encode_layouts": ["7.1"]}}]
+            }))
+            .expect("caps")
+        };
+        assert!(caps("flac").validate_audio_sinks().is_ok());
+        assert!(caps("eac3").validate_audio_sinks().is_err());
+    }
+
+    /// A player whose FLAC and ALAC sinks declare a receipt for every layout
+    /// the lossless rank writes.
+    fn tested_lossless(mut profile: DeviceProfile) -> DeviceProfile {
+        let all = LosslessLayouts::from_names(LosslessLayouts::NAMES).expect("all layouts");
+        for sink in profile.audio_sink_claims.values_mut() {
+            if let (Some(evidence), "flac" | "alac") = (&mut sink.evidence, sink.codec.as_str()) {
+                evidence.lossless_encode_layouts = all;
+            }
+        }
+        profile
+    }
+
     fn versioned(sinks: &[(&str, u8)]) -> DeviceProfile {
         let mut profile = claimed(sinks);
         for sink in profile.audio_sink_claims.values_mut() {
@@ -2068,6 +2220,7 @@ mod tests {
     #[test]
     fn measured_joc_precedes_a_plain_companion_and_lossless_bed_on_object_renderers() {
         let (mut file, tv) = atmos_program();
+        let tv = tested_lossless(tv);
         let selected = &file.audio_streams[0];
         let resolve = |route| {
             resolve_program_audio(
@@ -2111,7 +2264,7 @@ mod tests {
             )
         };
         assert_eq!(rank(&tv).source_index, Some(2));
-        let plain = versioned(&[("ac3", 6), ("eac3", 6), ("flac", 8)]);
+        let plain = tested_lossless(versioned(&[("ac3", 6), ("eac3", 6), ("flac", 8)]));
         assert_eq!(rank(&plain), lossless);
         assert_eq!(encoded_copy_index(&file, 0, &plain, 0), Some(1));
         assert_eq!(encoded_copy_index(&file, 0, &tv, 0), Some(2));
@@ -2428,7 +2581,7 @@ mod tests {
 
     #[test]
     fn lossless_requires_exact_writer_and_receipt_including_layout_and_rate() {
-        let device = versioned(&[("aac", 2), ("flac", 8), ("alac", 8)]);
+        let device = tested_lossless(versioned(&[("aac", 2), ("flac", 8), ("alac", 8)]));
         let resolve = |input: &AudioStream| {
             lossless_at_layout(
                 input,
@@ -2511,7 +2664,7 @@ mod tests {
             carriage(Packager::SplitAudioRendition, "flac"),
             Carriage::Refused
         );
-        let apple = versioned(&[("aac", 8), ("eac3", 8), ("flac", 8)]);
+        let apple = tested_lossless(versioned(&[("aac", 8), ("eac3", 8), ("flac", 8)]));
         let mut truehd = source("truehd", 8);
         truehd.channel_layout = Some("7.1".into());
         let split_flac = |packager, codec: &str, layout: &str, rate| {
@@ -2568,7 +2721,7 @@ mod tests {
             lossless_at_layout(input, profile, route, channels, copies)
                 .unwrap_or_else(|| resolve_audio(Some(input), profile, route, 0))
         };
-        let apple = versioned(&[("aac", 8), ("eac3", 8), ("alac", 8)]);
+        let apple = tested_lossless(versioned(&[("aac", 8), ("eac3", 8), ("alac", 8)]));
         let mut truehd = source("truehd", 8);
         truehd.channel_layout = Some("7.1".into());
         assert_ne!(
@@ -2609,7 +2762,7 @@ mod tests {
         );
 
         // FLAC is preferred when both are claimed.
-        let both = versioned(&[("aac", 8), ("flac", 8), ("alac", 8)]);
+        let both = tested_lossless(versioned(&[("aac", 8), ("flac", 8), ("alac", 8)]));
         assert_eq!(
             lossless(&truehd, &both, AudioRoute::Progressive).codec(),
             Some("flac")
@@ -2618,7 +2771,7 @@ mod tests {
         let rolling = lossless(&back, &apple, AudioRoute::RollingHls);
         assert_eq!(rolling.codec(), Some("eac3"));
         // Too few channels on the sink: not this rank.
-        let stereo = versioned(&[("aac", 6), ("eac3", 6), ("alac", 2)]);
+        let stereo = tested_lossless(versioned(&[("aac", 6), ("eac3", 6), ("alac", 2)]));
         assert_ne!(
             lossless(&back, &stereo, AudioRoute::Progressive).codec(),
             Some("alac")
@@ -2676,7 +2829,12 @@ mod tests {
             resolve_audio(Some(&truehd), &apple, AudioRoute::Progressive, 0).codec(),
             Some("eac3")
         );
-        let apple_flac = versioned(&[("aac", 8), ("eac3", 8), ("alac", 8), ("flac", 8)]);
+        let apple_flac = tested_lossless(versioned(&[
+            ("aac", 8),
+            ("eac3", 8),
+            ("alac", 8),
+            ("flac", 8),
+        ]));
         let bed = resolve_audio(Some(&truehd), &apple_flac, AudioRoute::Progressive, 0);
         assert_eq!(bed.codec(), Some("flac"));
         assert!(matches!(
@@ -2853,7 +3011,7 @@ mod tests {
     #[test]
     fn a_decoder_is_encoded_for_at_its_decode_ceiling_not_its_output_channels() {
         let codecs = ["aac", "ac3", "eac3", "flac", "truehd", "dts"];
-        let laptop = stereo_output_decoder(&codecs, Some(8));
+        let laptop = tested_lossless(stereo_output_decoder(&codecs, Some(8)));
         let mut dts_ma = source("dts", 8);
         dts_ma.profile = Some("DTS-HD MA".into());
         let mut truehd = source("truehd", 8);
