@@ -180,3 +180,6 @@ progressiveAssetAfterControl = { function = "selectProgressiveAsset", scopes = [
 progressiveAssetAfterSubtitleRemoval = { function = "selectProgressiveAsset", scopes = ["viewerAction"] }
 translatedCaptionDecision = { function = "useTranslatedTextCaption", scopes = ["viewerAction"] }
 translatedCaptionFailure = { function = "useTranslatedTextCaption", scopes = ["viewerAction"] }
+directAudioDecision = { function = "ownsDecision", scopes = ["open", "viewerAction"] }
+directAudioRefusal = { function = "ownsDecision", scopes = ["viewerAction"] }
+directAudioCreate = { function = "open", scopes = ["viewerAction"] }
