@@ -146,7 +146,9 @@ def merged_tree(tip: str) -> str | None:
     merged = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
     if merged.returncode == 1:
         return None
-    merged.check_returncode()
+    if merged.returncode != 0:
+        # The base did resolve, so this is never a reason to skip the rule.
+        raise Unresolvable(f"the merge with {tip} cannot be built: {merged.stderr.strip()}")
     return merged.stdout.split("\n", 1)[0].strip()
 
 
@@ -276,6 +278,17 @@ class ClusterFacadeRatchetTest(unittest.TestCase):
             loosened(base, self.edited('&["hiqlite", "MembershipManager"]', '&["hiqlite"]')),
             ["BACKEND_ONLY dropped MembershipManager"],
         )
+
+    def test_a_merge_git_cannot_build_fails_even_locally(self) -> None:
+        with mock.patch.dict(os.environ, {"PLURX_VALIDATION_MERGE_TARGET": "HEAD"}):
+            for key in ("PLURX_VALIDATION_BASE", "CI", "GITHUB_ACTIONS"):
+                os.environ.pop(key, None)
+            broken = subprocess.CompletedProcess([], 128, "", "unable to write")
+            real = subprocess.run
+            with mock.patch("subprocess.run", side_effect=lambda command, **options: broken
+                            if "merge-tree" in command else real(command, **options)):
+                with self.assertRaisesRegex(Unresolvable, "unable to write"):
+                    resolve_comparison()
 
     def test_an_unresolvable_base_fails_under_ci_and_skips_locally(self) -> None:
         saved = {key: os.environ.get(key) for key in ("PLURX_VALIDATION_BASE", "PLURX_VALIDATION_MERGE_TARGET", "CI", "GITHUB_ACTIONS")}
