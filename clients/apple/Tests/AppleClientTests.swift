@@ -8803,11 +8803,15 @@ final class AppleClientTests: XCTestCase {
     }
 
     func testDeviceAudioOutputNamesThePortChannelsAndSpatialOnlyWhenReported() {
-        XCTAssertEqual(AudioRouteFacts(outputChannels: 8, port: AVAudioSession.Port.HDMI.rawValue, spatial: true)
-            .displayText, "HDMI · 8 ch · Spatial")
-        XCTAssertEqual(AudioRouteFacts(outputChannels: 2, port: AVAudioSession.Port.builtInSpeaker.rawValue)
-            .displayText, "Built-in speaker · 2 ch")
-        XCTAssertEqual(AudioRouteFacts(outputChannels: 0).displayText, "No output · 0 ch")
+        let route = AudioRouteFacts(outputChannels: 8, port: AVAudioSession.Port.HDMI.rawValue, spatial: true)
+        let claim = Caps.audioSinks(route: route)
+        XCTAssertEqual(route.outputText(channels: 2, sampleRate: 48_000), "HDMI · 2 ch · 48000 Hz · Spatial enabled")
+        XCTAssertEqual(route.outputText(channels: 6, sampleRate: 44_100), "HDMI · 6 ch · 44100 Hz · Spatial enabled")
+        XCTAssertEqual(claim, Caps.audioSinks(route: route))
+        XCTAssertEqual(claim.first { $0.codec == "eac3" }?.maxChannels, 8)
+        let speaker = AudioRouteFacts(outputChannels: 2, port: AVAudioSession.Port.builtInSpeaker.rawValue)
+        XCTAssertEqual(speaker.outputText(channels: 0, sampleRate: .nan), "Built-in speaker")
+        XCTAssertEqual(AudioRouteFacts(outputChannels: 0).outputText(channels: 2, sampleRate: 48_000), "No output")
     }
 
     func testDeliveryRequiresHLSDecodesAndDefaultsForOldResponses() throws {
