@@ -54,6 +54,11 @@ pub trait ReadCapacity: Send + Sync {
         limits: (usize, usize),
     ) -> Option<crate::admission::TranscodePermit>;
 }
+/// The demand of idle-node maintenance whose children have no thread bound,
+/// or whose bound has not been measured: the whole software budget, so the
+/// uncertain cost stays charged (`TranscodeManager::admit_fragment` clamps
+/// a demand to the budget).
+pub const UNBOUNDED_MAINTENANCE_THREADS: usize = usize::MAX;
 
 pub struct FragmentAdmission {
     /// Bounded qualification for an active playback successor, not maintenance.

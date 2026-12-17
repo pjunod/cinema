@@ -574,9 +574,33 @@ async fn bounded_maintenance_claims_declared_threads_beside_companions() {
             .is_none(),
         "a live start still waits out maintenance"
     );
+    assert!(
+        manager
+            .admissions
+            .try_admit_software(4, 1, crate::admission::Priority::Background)
+            .is_none(),
+        "other background work still waits out maintenance"
+    );
+    assert_eq!(
+        manager.media_node_runtime().await.software_threads_used,
+        4,
+        "placement still sees the node as busy for a live start"
+    );
     drop(companion);
     drop(scan);
     assert_eq!(manager.admissions.software_in_use(), 0);
+    assert_eq!(manager.media_node_runtime().await.software_threads_used, 0);
+
+    let unbounded = manager
+        .admit_fragment(crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS)
+        .await
+        .expect("unbounded maintenance");
+    assert_eq!(
+        manager.admissions.software_in_use(),
+        4,
+        "work with no thread bound stays charged the whole budget"
+    );
+    drop(unbounded);
 }
 
 #[tokio::test]

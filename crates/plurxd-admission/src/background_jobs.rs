@@ -2584,12 +2584,16 @@ impl JobFence {
 /// admission claims exactly this, so the software pool shows what the
 /// children really use. See `TranscodeManager::admit_fragment`.
 ///
-/// A copy-output preparation remuxes with stream copy; its only coded
-/// work, audio, runs with `-threads 1` (plurx-core `transcode::vod`).
-const COPY_PREPARATION_THREADS: usize = 1;
-/// A fragment index pass copies video packets (`-c:v copy -an -sn`), and
-/// an artifact hydrate only transfers and hashes bytes.
-const FRAGMENT_JOB_THREADS: usize = 1;
+/// A copy-output preparation runs the VOD copy recipe
+/// (`copy_pipe_args_with_audio_delivery`), whose audio decode, filter and
+/// encode carry no thread bound, beside fragment hashing; it stays charged
+/// the whole budget until that argv is bounded and measured.
+const COPY_PREPARATION_THREADS: usize = crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS;
+/// A fragment index pass runs the shared index argv with subtitle
+/// ride-along outputs, and for HEVC parses `trace_headers` in process. Its
+/// cost is unmeasured and the argv is part of every cluster cache key, so it
+/// stays charged the whole budget. The same claim covers artifact hydrates.
+const FRAGMENT_JOB_THREADS: usize = crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS;
 /// A library scan probes one file at a time with single-threaded ffprobe
 /// children (plurx-core `scan::probe_with_outcome`).
 const LIBRARY_SCAN_THREADS: usize = 1;

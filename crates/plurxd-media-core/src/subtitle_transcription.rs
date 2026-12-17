@@ -963,9 +963,9 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
         ),
         None => None,
     };
-    if input.purpose == Purpose::SelfTest {
-        decode.args(["-filter_threads", "1"]);
-    }
+    // One filter thread whatever the purpose, so the decode stays within the
+    // threads its admission claims (`TRANSCRIPTION_THREADS`).
+    decode.args(["-filter_threads", "1"]);
     decode.args([
         "-nostdin",
         "-v",

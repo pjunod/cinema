@@ -160,6 +160,10 @@ struct PermitState {
     software_companion_permits: usize,
     /// The companion share of `software_background_used`.
     software_companion_used: usize,
+    /// Background permits held exclusively (idle-node maintenance, see
+    /// [`TranscodePermit::hold_background_exclusively`]). While any is held,
+    /// no other background work takes software threads, whatever fits.
+    exclusive_background: usize,
     /// The current disposable read's yield request. Its original permit still
     /// owns the capacity; waiting starts hold only a weak reference here.
     disposable_background: Weak<DisposableBackground>,
@@ -465,7 +469,9 @@ impl SwPool {
         }
         match priority {
             Priority::Live if permits.preempting_background_active() => return None,
-            Priority::Background if permits.background_blocked() => {
+            Priority::Background
+                if permits.background_blocked() || permits.exclusive_background > 0 =>
+            {
                 return None;
             }
             Priority::Companion if permits.companion_blocked() => return None,
@@ -660,6 +666,25 @@ impl TranscodeResourceEstimate {
 pub struct TranscodePermit {
     hardware: Option<HwSlot>,
     software: Option<SwPermit>,
+    exclusive: Option<ExclusiveBackground>,
+}
+
+/// Keeps other background work out of the software pool while the
+/// maintenance permit that holds it lives. Released with that permit.
+#[derive(Debug)]
+struct ExclusiveBackground {
+    permits: Arc<Mutex<PermitState>>,
+}
+
+impl Drop for ExclusiveBackground {
+    fn drop(&mut self) {
+        let mut permits = self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        debug_assert!(permits.exclusive_background > 0);
+        permits.exclusive_background = permits.exclusive_background.saturating_sub(1);
+    }
 }
 
 /// Owns one reversible pause of discretionary background work.
@@ -715,6 +740,32 @@ pub enum BackgroundYield {
 }
 
 impl TranscodePermit {
+    /// Hold the software pool for this background permit's owner alone.
+    /// Idle-node maintenance claims only the threads its work uses, but
+    /// other background work must still not start beside it: before claims
+    /// were bounded, the whole-budget claim kept it out. Companion work and
+    /// live admission rules are unchanged. False for a permit that is not a
+    /// software background permit.
+    pub fn hold_background_exclusively(&mut self) -> bool {
+        let Some(software) = self.software.as_ref() else {
+            return false;
+        };
+        if software.owner != PermitOwner::Background {
+            return false;
+        }
+        if self.exclusive.is_none() {
+            software
+                .permits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .exclusive_background += 1;
+            self.exclusive = Some(ExclusiveBackground {
+                permits: Arc::clone(&software.permits),
+            });
+        }
+        true
+    }
+
     pub fn register_disposable_background(&self) -> Option<Arc<DisposableBackground>> {
         let software = self.software.as_ref()?;
         if software.owner == PermitOwner::Live {
@@ -929,11 +980,27 @@ impl Admissions {
             .software_used()
     }
 
+    /// Software threads a live start cannot use right now: everything held,
+    /// or the whole budget while background work it must wait out runs.
+    /// Placement reads this as the node's busy share, so a node running
+    /// bounded maintenance still looks busy to a live start.
+    pub fn software_in_use_for_live(&self, budget: usize) -> usize {
+        let permits = self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if permits.preempting_background_active() {
+            budget.max(permits.software_used())
+        } else {
+            permits.software_used()
+        }
+    }
+
     /// Hardware slots and software threads held by everything except
     /// companion work. A companion is admitted only beside what it fits
     /// with, and it never preempts, so a bounded background job measures
-    /// its competition without it: a thumbnail beside a scan does not cancel
-    /// the scan.
+    /// its competition without it: companion work beside a scan does not
+    /// cancel the scan.
     pub fn in_use_beside_companions(&self) -> (usize, usize) {
         let permits = self
             .permits
@@ -1058,7 +1125,12 @@ impl Admissions {
         });
         match priority {
             Priority::Live if permits.preempting_background_active() => return None,
-            Priority::Background if permits.background_blocked() => return None,
+            Priority::Background
+                if permits.background_blocked()
+                    || (software_needed > 0 && permits.exclusive_background > 0) =>
+            {
+                return None
+            }
             Priority::Companion if permits.companion_blocked() => return None,
             Priority::Speculative
                 if (permits.live_waiting > 0 && claim.is_none()) || permits.background_active() =>
@@ -1114,6 +1186,7 @@ impl Admissions {
                         weight: estimate.cpu_threads,
                         family: AtomicU64::new(0),
                     }),
+                    exclusive: None,
                 })
                 .collect(),
         )
@@ -1334,7 +1407,11 @@ impl Admissions {
                     family: AtomicU64::new(id),
                 }
             });
-            admitted.push(TranscodePermit { hardware, software });
+            admitted.push(TranscodePermit {
+                hardware,
+                software,
+                exclusive: None,
+            });
         }
         Some((id, admitted))
     }
@@ -2253,6 +2330,39 @@ impl CopyMemoryPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusive_background_keeps_other_background_out_until_released() {
+        let admissions = Admissions::new();
+        let one = TranscodeResourceEstimate {
+            hardware_slot: false,
+            cpu_threads: 1,
+            decoder_threads: None,
+        };
+        let mut maintenance = admissions
+            .try_admit_bundle(1, 4, &one, Priority::Background)
+            .expect("bounded maintenance");
+        assert!(maintenance.hold_background_exclusively());
+        assert!(admissions
+            .try_admit_software(4, 1, Priority::Background)
+            .is_none());
+        assert!(admissions
+            .try_admit_bundle(1, 4, &one, Priority::Background)
+            .is_none());
+        assert_eq!(admissions.software_in_use_for_live(4), 4);
+        let companion = admissions
+            .try_admit_software(4, 1, Priority::Companion)
+            .expect("bounded companion work still fits");
+        assert!(admissions
+            .try_admit_software(4, 1, Priority::Live)
+            .is_none());
+        drop(companion);
+        drop(maintenance);
+        assert_eq!(admissions.software_in_use_for_live(4), 0);
+        assert!(admissions
+            .try_admit_software(4, 1, Priority::Background)
+            .is_some());
+    }
 
     #[test]
     fn companion_capacity_is_excluded_from_competing_use_until_released() {

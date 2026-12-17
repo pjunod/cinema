@@ -958,7 +958,9 @@ impl TranscodeManager {
         let capabilities = self.pretranscode_capabilities();
         let (hardware_slots_used, hardware_slots_max) = self.hardware_slots().await;
         let software_threads_max = self.software_budget().await;
-        let software_threads_used = self.admissions.software_in_use();
+        let software_threads_used = self
+            .admissions
+            .software_in_use_for_live(software_threads_max);
         let (copy_memory_used, copy_memory_max) = self.admissions.copy_memory().usage();
         let mut tone_map_pipelines = if capabilities.tone_map {
             vec![self.pipeline.name().to_owned()]
@@ -1202,7 +1204,7 @@ impl TranscodeManager {
                 (used, max, self.software_budget().await)
             }
         };
-        let software_used = self.admissions.software_in_use();
+        let software_used = self.admissions.software_in_use_for_live(software_max);
         let workload = Workload::of(file, target_height);
         Ok(MediaOfferProbe {
             scratch_bytes_free: u64::try_from(capabilities.scratch_bytes.max(0)).unwrap_or(0),
@@ -1718,12 +1720,16 @@ impl TranscodeManager {
 
     /// Admit one idle-node maintenance job for the CPU threads its own work
     /// is bounded to: the explicit `-threads` of the children it spawns, or
-    /// its in-process pool. The idle-node start, the one heavy lane and the
-    /// live-start refusal (`PermitState::preempting_background_active`)
-    /// still keep it alone with playback; the honest count leaves room for
-    /// bounded companion work beside it.
+    /// its in-process pool. Work with no such bound passes
+    /// `fragment_admission::UNBOUNDED_MAINTENANCE_THREADS` and is charged
+    /// the whole budget.
+    /// The idle-node start, the one heavy lane, the live-start refusal
+    /// (`PermitState::preempting_background_active`) and exclusive use of
+    /// the background share of the pool still keep it alone; the honest
+    /// count leaves room only for bounded companion work beside it.
     pub async fn admit_fragment(&self, threads: usize) -> Option<FragmentAdmission> {
-        self.admit_source_work(threads.max(1)).await
+        let threads = threads.min(self.software_budget().await).max(1);
+        self.admit_source_work(threads).await
     }
 
     /// The queued leaf probe runs one reporter or one single-threaded
@@ -1980,7 +1986,8 @@ impl TranscodeManager {
                 },
                 Priority::Background,
             )
-            .map(|permit| {
+            .map(|mut permit| {
+                permit.hold_background_exclusively();
                 FragmentAdmission::admitted(
                     restart_admission,
                     permit,
@@ -2013,7 +2020,7 @@ impl TranscodeManager {
         }
         let hardware_max = self.max_hw_sessions().await;
         let software_budget = self.software_budget().await;
-        let Some(permit) = self.admissions.try_admit_bundle(
+        let Some(mut permit) = self.admissions.try_admit_bundle(
             hardware_max,
             software_budget,
             &TranscodeResourceEstimate {
@@ -2025,6 +2032,9 @@ impl TranscodeManager {
         ) else {
             return false;
         };
+        if admission.is_maintenance() {
+            permit.hold_background_exclusively();
+        }
         admission.unpark(permit);
         true
     }
