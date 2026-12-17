@@ -216,12 +216,15 @@ test("native alignment hold teardown and supersession release their owned work",
 
 test("alignment telemetry distinguishes seek timeout, buffer loss, and residual drift",async()=>{
   for(const outcome of ["timeout","buffer","drift"]){
-    const h=nativeHoldHarness();h.state.hls={};h.spare.currentTime=1034;
+    const h=nativeHoldHarness();h.state.hls={};h.spare.currentTime=1034;let calls=0;
     h.ctx.preparedAlignSeek=async(element,wanted)=>{
       if(outcome==="timeout")return false;
       element.currentTime=wanted;
       if(outcome==="buffer")element.readyState=2;
-      else h.incumbent.currentTime+=0.1;
+      // A latency that changes between seeks: the lead the second attempt
+      // takes from the first cannot cover it.
+      else h.incumbent.currentTime+=calls===0?0.1:0.25;
+      calls++;
       return true;
     };
     await h.ctx.alignPreparedReplacement(h.player,h.state,h.incumbent,h.spare);
@@ -229,9 +232,45 @@ test("alignment telemetry distinguishes seek timeout, buffer loss, and residual 
     assert.match(seeks[0].message,/from_ms=1034000 wanted_ms=1035005/);
     assert.match(seeks[0].message,new RegExp(`seeked=${outcome!=="timeout"}`));
     if(outcome==="buffer")assert.match(seeks[0].message,/ready_state=2 buffered=false/);
-    if(outcome==="drift")assert.match(seeks[0].message,/drift_ms=-100/);
+    if(outcome==="drift"){
+      assert.match(seeks[0].message,/lead_ms=0 .*drift_ms=-100/);
+      assert.match(seeks[1].message,/lead_ms=50 .*drift_ms=-200/);
+    }
     assert.match(h.failed[0],/could not align: attempt=2/);
   }
+});
+
+// A production node, 2026-12-10 (Chrome, MSE, 23.976 fps): both corrective seeks landed
+// exactly where they aimed, with the target buffered and 56s of runway, and
+// each was 43ms behind the incumbent, which had played on while the muted
+// successor seeked. One frame is the whole slack, so the switch failed. The
+// second attempt now aims ahead by half what the first lost, inside a frame.
+test("a second alignment seek aims ahead by half the latency the first one lost",async()=>{
+  const h=nativeHoldHarness();h.state.hls={};h.spare.currentTime=1034;
+  const wanted=[];
+  h.ctx.preparedAlignSeek=async(element,at)=>{
+    wanted.push(at);element.currentTime=at;h.incumbent.currentTime+=0.043;return true;
+  };
+  await h.ctx.alignPreparedReplacement(h.player,h.state,h.incumbent,h.spare);
+  const seeks=h.logs.filter(row=>row.detail==="align_seek");
+  assert.equal(seeks.length,2);assert.equal(h.failed.length,0);
+  assert.match(seeks[0].message,/lead_ms=0 .*drift_ms=-43/);
+  assert.match(seeks[1].message,/lead_ms=2[12] .*drift_ms=-2[12] /);
+  assert.ok(Math.abs((wanted[1]-wanted[0])*1000-64.5)<1e-6,"43ms of incumbent play plus a 21.5ms lead");
+});
+
+test("the alignment lead never exceeds a seek bound and backs off an overshoot",async()=>{
+  const h=nativeHoldHarness();h.state.hls={};h.spare.currentTime=1034;
+  h.ctx.preparedAlignSeek=async(element,at)=>{element.currentTime=at;h.incumbent.currentTime+=5;return true;};
+  // 5s lost would ask for a 2.5s lead; a seek may take 1.5s.
+  await h.ctx.alignPreparedReplacement(h.player,h.state,h.incumbent,h.spare);
+  let seeks=h.logs.filter(row=>row.detail==="align_seek");
+  assert.match(seeks[1].message,/lead_ms=1500 /);assert.match(h.failed[0],/could not align/);
+  const o=nativeHoldHarness();o.state.hls={};o.spare.currentTime=1034;let n=0;
+  o.ctx.preparedAlignSeek=async(element,at)=>{element.currentTime=at+(n++===0?0.2:0);return true;};
+  await o.ctx.alignPreparedReplacement(o.player,o.state,o.incumbent,o.spare);
+  seeks=o.logs.filter(row=>row.detail==="align_seek");
+  assert.match(seeks[0].message,/drift_ms=200/);assert.match(seeks[1].message,/lead_ms=0 /);
 });
 
 // The 21:21 UTC Safari replay had 4338ms of buffer past the incumbent but

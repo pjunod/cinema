@@ -32,7 +32,8 @@ const PREPARED_ALIGN_SLACK_MS=250;
 // evidence about the successor, not about the incumbent.
 const PREPARED_ALIGN_SEEK_MS=1500;
 // Corrective seeks per commit. The incumbent keeps moving while each one runs,
-// so a second measurement is worth taking and a third is a loop.
+// so a second measurement is worth taking and a third is a loop. The second
+// aims ahead by half the media time the first one lost (alignPreparedReplacement).
 const PREPARED_ALIGN_ATTEMPTS=2;
 // Re-aims a successor gets when it falls behind the incumbent before it is
 // ready, and the lead the first one aims ahead by. Each later re-aim doubles
@@ -1015,11 +1016,21 @@ async function alignPreparedReplacement(p,state,v,spare){
     }catch(e){ failPreparedReplacement(p,state,"native successor could not resume","resume_failed"); return false; }
     return exposePreparedReplacementAtFrame(p,state,v,spare);
   }
-  let lastAlignment="",lastFailure="alignment_seek",lastDriftMs;
+  // A seek aimed at the incumbent's clock lands behind it by the seek's own
+  // latency: the incumbent keeps playing while the muted successor seeks. At
+  // 24 fps one seek of about 42ms is already a frame, the whole slack, so
+  // aiming every attempt at the clock fails every attempt with the target
+  // buffered and runway to spare (a production node, 2026-12-10: drift_ms=-43 twice). Each
+  // later attempt therefore aims ahead by half the media time the previous one
+  // measurably lost (or back by half what it overshot), never by more than a
+  // seek may take. Half, because the next seek's latency is unknown: anywhere
+  // from none to the last one's, it then lands within half the loss either
+  // way, where a full lead overshoots a fast second seek by the whole loss.
+  let lastAlignment="",lastFailure="alignment_seek",lastDriftMs,leadMs=0;
   for(let attempt=0;attempt<PREPARED_ALIGN_ATTEMPTS;attempt++){
     if(!live()) return false;
     const wanted=Math.max(0,
-      preparedLocalPositionMs(playbackFilmPositionMs(v,p),state.mediaOriginMs)/1000);
+      (preparedLocalPositionMs(playbackFilmPositionMs(v,p),state.mediaOriginMs)+leadMs)/1000);
     const from=spare.currentTime, startedAt=performance.now();
     const landed=await preparedAlignSeek(spare,wanted);
     if(!live()) return false;
@@ -1028,7 +1039,7 @@ async function alignPreparedReplacement(p,state,v,spare){
     try{ for(let i=0;i<Math.min(spare.buffered.length,4);i++)
       ranges.push([Math.round(spare.buffered.start(i)*1000),Math.round(spare.buffered.end(i)*1000)]); }catch(e){}
     lastAlignment=`attempt=${attempt+1} seeked=${landed} elapsed_ms=${Math.round(performance.now()-startedAt)} `+
-      `from_ms=${Math.round(from*1000)} wanted_ms=${Math.round(wanted*1000)} `+
+      `from_ms=${Math.round(from*1000)} wanted_ms=${Math.round(wanted*1000)} lead_ms=${Math.round(leadMs)} `+
       `landed_ms=${Math.round(spare.currentTime*1000)} drift_ms=${Math.round((spare.currentTime-target)*1000)} `+
       `seeking=${spare.seeking} ready_state=${spare.readyState} buffered=${preparedAlignedBuffered(spare)} `+
       `ranges_ms=${JSON.stringify(ranges)}`;
@@ -1046,6 +1057,7 @@ async function alignPreparedReplacement(p,state,v,spare){
       lastDriftMs=Math.round(driftMs);
       if(Math.abs(driftMs)<=preparedClockAlignmentSlackMs(p))
         return exposePreparedReplacementAtFrame(p,state,v,spare);
+      leadMs=Math.min(PREPARED_ALIGN_SEEK_MS,Math.max(0,leadMs-driftMs/2));
     }
   }
   if(!live()) return false;
