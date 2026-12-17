@@ -162,6 +162,18 @@ lossless bed for TrueHD Atmos when the renderer claims objects and the
 carrier admits the exact copy. A source copy still wins. The worker
 protocol keeps the ranking consistent across placement and recovery.
 
+**Cold recovery.** The video producer hashes every byte of its subtitle
+input. FFmpeg used to assign fresh Matroska identifiers after eviction.
+Make source extraction, stored PGS derivation and styled text capture
+deterministic. Use the v3 burn cache while keeping the existing digest
+check. Distinct inputs or engines can still require a fresh decision.
+
+The prepared TrueHD copy path binds its proof to the indexed video
+artifact and the full plan. New timelines also bind the timescale, entry
+indices, starts and durations. An encoded rendition needs its own proof
+of presentation origin, composition offsets, cuts and init before it
+can carry that track. Equal segment counts cannot establish alignment.
+
 **Independent E-AC-3 encoding experiment.** At 48 kHz, six channels
 and 640 kb/s, FFmpeg 9.1 delayed synthetic impulses by 256 samples.
 Adding 1,280 silent samples makes the first packet preroll. Dropping it
@@ -436,12 +448,18 @@ TrueHD; Linux sends its route claim on any mpv; Apple replaces the HDMI
 heuristic with the best evidence AVFoundation offers; web reports decode
 evidence for the selected native or MSE path.
 
+On Android 13 and later, playback info follows the active media output
+even when paused or switching between two connected devices. The channel
+count is the output capacity. An unchanged claim keeps the current
+session. Older devices cannot establish the selected route from inventory.
+
 Client progress through protocol 27
 
 - Stock and scoped mpv use the current PipeWire route. A changed claim
   replaces a server session after the route settles. A direct file keeps
   playing and refreshes its next decision. Generic DTS-HD grants no MA
-  passthrough claim.
+  passthrough claim. A route reversal during replacement discards the
+  pending session and restores the incumbent if necessary.
 - Web probes native playback for direct decisions and the chosen MP4
   engine for HLS. A retry retains its claim until the request settles.
   Attachment rechecks the route in case the output changed during create.
