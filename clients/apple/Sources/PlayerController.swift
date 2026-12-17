@@ -426,6 +426,7 @@ final class PlayerController: ObservableObject {
     /// The canonical audio claim the installed server session was created
     /// with; nil for direct play and before the first session.
     private var sessionAudioClaim: [AudioSinkClaim]?
+    private var directAudioRoute = DirectAudioRouteState()
     private var routeReopen = AudioRouteReopenState()
     private var routeQuietTask: Task<Void, Never>?
     private var routeReopenTask: Task<Void, Never>?
@@ -3719,10 +3720,93 @@ final class PlayerController: ObservableObject {
             return
         }
         let claim = Caps.audioSinks(route: AudioRouteFacts.current())
+        if isDirectPlayback, sessionId == nil {
+            guard let item = player.currentItem, let model, let context = fileContext,
+                  !player.isExternalPlaybackActive, directAudioRoute.begin(claim) else { return }
+            let lifecycle = lifecycleGeneration
+            routeReopenTask = Task { @MainActor [weak self] in
+                guard let self, self.isCurrentLifecycle(lifecycle), self.player.currentItem === item else { return }
+                await self.refreshDirectAudio(claim, item: item, model: model, context: context,
+                                              generation: generation, lifecycle: lifecycle)
+            }
+            return
+        }
         guard let attempt = routeReopen.decide(
             session: sessionId, installed: sessionAudioClaim, current: claim
         ) else { return }
         startRouteReopen(attempt)
+    }
+
+    /// Direct playback has no session to renegotiate. Ask for the selected
+    /// programme again before deciding whether AVPlayer needs a new item.
+    private func refreshDirectAudio(_ claim: [AudioSinkClaim], item: AVPlayerItem,
+                                    model: AppModel, context: PlaybackFileContext,
+                                    generation: UInt64, lifecycle: Int) async {
+        let action = viewerActionEpoch, attachment = openGeneration
+        let principal = Session.shared.playbackAuthorization.generation
+        let selection = PrePlaySelection(audioIndex: selectedAudio,
+                                         subtitleIndex: selectedSubtitle ?? PrePlaySelection.subtitleOff)
+        let quality = selectedHeight.map(Self.initialQuality(height:)) ?? (selectedQualityIsOriginal ? .original : .auto)
+        func ownsDecision() -> Bool {
+            !Task.isCancelled && isCurrentLifecycle(lifecycle) && routeReopen.isCurrent(generation)
+                && player.currentItem === item && sessionId == nil && isDirectPlayback && !isChangingStream
+                && !player.isExternalPlaybackActive && viewerActionEpoch == action && openGeneration == attachment
+                && Session.shared.playbackAuthorization.generation == principal
+                && Caps.audioSinks(route: AudioRouteFacts.current()) == claim
+        }
+        var refused = false
+        defer {
+            if isCurrentLifecycle(lifecycle), player.currentItem === item {
+                directAudioRoute.finish(refusal: refused)
+                armAudioRouteQuietTimer(routeReopen.generation)
+            }
+        }
+        guard ownsDecision() else { return }
+        do {
+            let target = presentationTarget
+            let fresh = try await Caps.PresentationContext.$admittedDisplay.withValue(decisionCaps?.display) {
+                try await Caps.PresentationContext.$target.withValue(target) {
+                    try await requestPlaybackDecision(model, context, selection, quality, nil)
+                }
+            }
+            guard ownsDecision() else { return }
+            guard fresh.decision.fileId == fileId, fresh.caps.audioSinks == claim else {
+                refused = true
+                return
+            }
+            let previous = decision, previousCaps = decisionCaps
+            let candidate = autoDesiredCandidate, active = autoActiveCandidateId, policy = autoRouteProtocol
+            decision = fresh.decision
+            decisionCaps = fresh.caps
+            autoActiveCandidateId = fresh.decision.qualityCandidateId
+            autoRouteProtocol = fresh.decision.displayAwareAutoProtocol
+            autoDesiredCandidate = quality == .auto && model.displayAwareAuto &&
+                model.displayAwareAutoProtocol == "route-v1" && autoRouteProtocol == "route-v1"
+                ? Self.initialAutoCandidate(fresh.decision) : nil
+            if Self.playbackMode(fresh.decision) == "direct" {
+                directAudioRoute.install(claim)
+                return
+            }
+            let ticket = RouteReopenTicket(previousSessionId: nil, requestId: UUID().uuidString, claim: claim)
+            var attached = false
+            await reopen(at: positionForPlaybackIntent(), intent: .routeReopen(ticket), applied: { attached = $0 })
+            if !attached, isCurrentLifecycle(lifecycle), player.currentItem === item, sessionId == nil {
+                decision = previous
+                decisionCaps = previousCaps
+                autoDesiredCandidate = candidate
+                autoActiveCandidateId = active
+                autoRouteProtocol = policy
+                refused = !Task.isCancelled && !player.isExternalPlaybackActive &&
+                    routeReopen.isCurrent(generation) && action == viewerActionEpoch &&
+                    Session.shared.playbackAuthorization.generation == principal &&
+                    Caps.audioSinks(route: AudioRouteFacts.current()) == claim
+                if !isChangingStream, let next = reopenQueue.takePending() {
+                    await reopen(at: next.positionMs, intent: next.intent)
+                }
+            }
+        } catch {
+            refused = ownsDecision()
+        }
     }
 
     /// One route reopen on the ordinary typed-reopen path: same position,
@@ -3758,6 +3842,7 @@ final class PlayerController: ObservableObject {
         routeQuietTask = nil
         routeReopenTask = nil
         routeReopen.reset()
+        directAudioRoute.install(nil)
         sessionAudioClaim = nil
         deliveredAudio = nil
         deliveredAudioIndex = nil
@@ -4359,6 +4444,9 @@ final class PlayerController: ObservableObject {
                sessionId == incumbentSession, !isChangingStream,
                Self.refusalSurfaceOutcome(for: error)?.source != "auth_401_403",
                Self.refusalSurfaceOutcome(for: error)?.source != "media_owner_lost_410" {
+                // A direct route's provisional catalogue must be rolled back
+                // before the viewer's queued request can consult it.
+                if case .routeReopen(let ticket) = intent, ticket.previousSessionId == nil { return }
                 // The failed caption refresh restored the playable incumbent. A
                 // seek or quality change queued during create still owns its turn.
                 if let next = reopenQueue.takePending() {
@@ -4492,6 +4580,18 @@ final class PlayerController: ObservableObject {
             && requestedAudioOverride == nil
         canRetryCurrentItemWithHDRBase = false
         let direct = route.direct
+        // A direct item has no server predecessor CAS. Keep its response
+        // private through playlist preparation until it still owns the item.
+        let localPromotion: Bool
+        if case .routeReopen(let ticket) = intent {
+            localPromotion = ticket.previousSessionId == nil
+        } else {
+            localPromotion = false
+        }
+        let routeGeneration = routeReopen.generation, action = viewerActionEpoch
+        let priorItem = player.currentItem
+        let principal = Session.shared.playbackAuthorization.generation
+        var preparedURL: URL?
         let url: URL?
         var seekAfterAttach: Int?
         #if os(tvOS)
@@ -4508,8 +4608,8 @@ final class PlayerController: ObservableObject {
         if direct {
             activeBurnedSubtitle = nil
             isDirectPlayback = true
-            // Direct play has no session and therefore no rung, no installed
-            // audio claim to reopen for, and no server-reported delivery.
+            // Direct play has no server rung or session delivery. The item
+            // owns the decision claim once attached.
             sessionHeight = nil
             sessionAudioClaim = nil
             deliveredAudio = nil
@@ -4658,6 +4758,26 @@ final class PlayerController: ObservableObject {
                 isChangingStream = false
                 return
             }
+            if localPromotion {
+                do {
+                    guard let candidate = Session.shared.url(hls.playlistUrl) else { throw APIError.badURL }
+                    if hls.vod != true { try await prepareGrowingPlaylist(candidate) }
+                    guard !Task.isCancelled, started, !isSuperseded(generation),
+                          isCurrentLifecycle(lifecycle), routeReopen.isCurrent(routeGeneration),
+                          viewerActionEpoch == action, recipeRevision.desired == requestedRecipeRevision,
+                          principal == Session.shared.playbackAuthorization.generation,
+                          player.currentItem === priorItem, !player.isExternalPlaybackActive,
+                          isDirectPlayback, sessionId == nil,
+                          body.caps?.audioSinks == Caps.audioSinks(route: AudioRouteFacts.current())
+                    else { throw CancellationError() }
+                    preparedURL = candidate
+                } catch {
+                    await release(session: hls.sessionId)
+                    guard !isSuperseded(generation), isCurrentLifecycle(lifecycle) else { return }
+                    restoreAfterFailedChange(session: superseded)
+                    throw error
+                }
+            }
             // Spend the floor budget on what the server actually answered, in
             // lockstep with the `sessionHeight` it is measured against. An
             // unbound fallback counts too: it did not buy a lower rung either.
@@ -4721,7 +4841,7 @@ final class PlayerController: ObservableObject {
                 // requested film position.
                 seekAfterAttach = itemPosition
             }
-            url = Session.shared.url(hls.playlistUrl)
+            url = preparedURL ?? Session.shared.url(hls.playlistUrl)
             startRecoveryEvidencePoll()
         }
 
@@ -4736,7 +4856,7 @@ final class PlayerController: ObservableObject {
         // supersession has already retired it (the create carried the same
         // `playback_id`); this DELETE just hands the encoder slot back at once
         // rather than at the idle reaper's convenience.
-        await release(session: superseded)
+        if !localPromotion { await release(session: superseded) }
         guard !isSuperseded(generation) else { return }
         // That DELETE is a network round trip, so the viewer can leave during
         // it. Attaching an item and calling `play()` after `stop()` has run
@@ -4747,7 +4867,7 @@ final class PlayerController: ObservableObject {
             isChangingStream = false
             return
         }
-        if sessionId != nil && !isVOD {
+        if sessionId != nil && !isVOD && preparedURL == nil {
             while true {
                 do {
                     try await prepareGrowingPlaylist(url)
@@ -4812,6 +4932,10 @@ final class PlayerController: ObservableObject {
         pgsOverlayWindow = nil
         stallObservation.reset()
         player.replaceCurrentItem(with: item)
+        directAudioRoute.install(direct ? decisionCaps?.audioSinks : nil)
+        if routeReopen.generation > 0 || (direct && decisionCaps?.audioSinks.isEmpty == false) {
+            armAudioRouteQuietTimer(routeReopen.generation)
+        }
         // The authoritative direct/session delivery now exists. A seek issued
         // during the initial decision must not inherit the default label.
         seekMeasurement.bindDelivery(generation: seekState.generation, method: clientLogMethod)
