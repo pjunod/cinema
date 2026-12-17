@@ -83,12 +83,21 @@ struct AudioRouteFacts: Equatable {
         )
     }
 
-    /// The panel's "Device audio output" value: port, channels, and Spatial
-    /// only when the route reports it (`"HDMI · 8 ch · Spatial"`).
-    var displayText: String {
-        let name = port.map(Self.portName) ?? "No output"
-        var parts = [name, "\(max(0, outputChannels)) ch"]
-        if spatial { parts.append("Spatial") }
+    /// Only the panel reads the active format. It can change with the
+    /// soundtrack and must never renegotiate the route that produced it.
+    static func currentOutputText() -> String {
+        let session = AVAudioSession.sharedInstance()
+        return current().outputText(channels: session.outputNumberOfChannels, sampleRate: session.sampleRate)
+    }
+
+    func outputText(channels: Int, sampleRate: Double) -> String {
+        guard let port else { return "No output" }
+        var parts = [Self.portName(port)]
+        if channels > 0 { parts.append("\(channels) ch") }
+        if sampleRate.isFinite && (1...999_999).contains(sampleRate) {
+            parts.append("\(Int(sampleRate.rounded())) Hz")
+        }
+        if spatial { parts.append("Spatial enabled") }
         return parts.joined(separator: " · ")
     }
 

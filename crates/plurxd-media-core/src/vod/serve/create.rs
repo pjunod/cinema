@@ -2379,6 +2379,9 @@ impl VodServe {
             retained_capture: prepared.retained_capture.clone(),
             ..VodRecipeRequest::from(prepared.request)
         });
+        let encoded_index = encoded_split
+            .as_ref()
+            .and_then(|_| prepared.request.encoded_copy_index(file));
         let started = Box::pin(self.attach_vod_session(
             prepared,
             file,
@@ -2416,6 +2419,7 @@ impl VodServe {
                 now + budget,
                 &fences,
                 false,
+                encoded_index,
             ))
             .await;
         }
@@ -4179,6 +4183,7 @@ impl VodServe {
             deadline,
             &fences,
             true,
+            None,
         ))
         .await
         .map(|_| ())

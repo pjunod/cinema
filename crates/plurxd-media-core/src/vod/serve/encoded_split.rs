@@ -393,12 +393,13 @@ impl EncodedVodProjection {
     fn bind_companion(
         &mut self,
         child: &super::vod_serve_split::SplitChild,
+        expected_index: Option<i64>,
     ) -> Result<(), VodError> {
         let VodCopyLayout::EncodedSplitV1 {
             producer_id,
             video_rendition_id,
             video_init_id,
-            soundtrack,
+            ..
         } = &self.layout
         else {
             return Err(invalid("companion requires a verified paired producer"));
@@ -410,7 +411,15 @@ impl EncodedVodProjection {
             .as_ref()
             .filter(|e| e.is_source_copy())
             .ok_or_else(|| invalid("companion has no source packet proof"))?;
-        if r.recipe.audio_index != Some(soundtrack.source_index) {
+        let index = expected_index.ok_or_else(|| invalid("missing encoded programme proof"))?;
+        let stream = r
+            .recipe
+            .file
+            .audio_streams
+            .iter()
+            .find(|s| s.index == index)
+            .ok_or_else(|| invalid("missing companion source"))?;
+        if r.recipe.audio_index != Some(index) {
             return Err(invalid("companion is for a different soundtrack"));
         }
         let audio = encoding
@@ -429,7 +438,7 @@ impl EncodedVodProjection {
             video_rendition_id: video_rendition_id.clone(),
             video_init_id: video_init_id.clone(),
             soundtrack: VodSoundtrackIdentity {
-                source_index: soundtrack.source_index,
+                source_index: index,
                 rendition_id: r.key.clone(),
                 init_id: audio.init_id().to_owned(),
                 source_copy: true,
@@ -442,6 +451,9 @@ impl EncodedVodProjection {
         let mut master = self.master.clone();
         let track = &mut master.audio[0];
         track.rendition_id = r.key.clone();
+        track.source_index = index;
+        track.title = stream.title.clone();
+        track.language = stream.language.clone();
         track.channels = Some(facts.channels);
         track.joc_complexity = facts.joc_complexity;
         track.codec = facts.codec.to_owned();
@@ -623,6 +635,7 @@ impl VodServe {
         deadline: Instant,
         fences: &VodCreateFences<'_>,
         allow_source_copy: bool,
+        encoded_index: Option<i64>,
     ) -> Result<VodStart, String> {
         let Some(publication) = self.session_media_rendition(&start.session_id, None).await else {
             return Err("encoded split producer disappeared before verification".into());
@@ -730,7 +743,7 @@ impl VodServe {
                     tokio::time::timeout_at(deadline.into(), Box::pin(verify)).await
                 {
                     if !self.source_changed(&child) {
-                        if let Err(error) = projection.bind_companion(&verified) {
+                        if let Err(error) = projection.bind_companion(&verified, encoded_index) {
                             tracing::info!(target:"plurxd::vodserve",?error,"encoded companion not published");
                         }
                     }

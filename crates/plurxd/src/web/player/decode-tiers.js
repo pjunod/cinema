@@ -246,6 +246,8 @@ try{
   if(navigator.mediaDevices&&navigator.mediaDevices.addEventListener){
     navigator.mediaDevices.addEventListener("devicechange",()=>{
       BROWSER_OUTPUT_CHANNELS=null;
+      PLAY_CAPS.acodec=browserAudioCodecs("direct");
+      CAPS_Q=capsQuery(PLAY_CAPS);
       scheduleAudioRouteCheck();
     });
   }
@@ -261,9 +263,31 @@ try{
 function browserAudioSinks(acodec, outputChannels){
   const raw=Math.floor(Number(outputChannels));
   const channels=Number.isFinite(raw)?Math.min(8,Math.max(2,raw)):2;
-  return String(acodec||"").split(",").filter(codec=>["aac","mp3","flac","ac3","eac3"].includes(codec))
+  return String(acodec||"").split(",").filter(codec=>["aac","mp3","opus","flac","ac3","eac3"].includes(codec))
     .map(codec=>({codec, max_channels:channels, passthrough:false, sample_rates_hz:[44100,48000],
       evidence:{decode:true, offload:false, passthrough:false, objects:false}}));
+}
+// The decision and progressive query describe <video src>. Only an HLS
+// create can rely on the selected HLS engine. Raw FLAC and WebM/Ogg Opus
+// belong to direct playback only. A MIME answer never proves a limits row.
+function browserAudioCodecs(transport){
+  const codecs=["aac","mp3"];
+  const direct=transport==="direct";
+  const native=direct||transport==="native";
+  try{
+    const video=native?document.createElement("video"):null;
+    const source=native?null:window.MediaSource||window.ManagedMediaSource||window.WebKitMediaSource;
+    const supports=mime=>{
+      try{ return native?video.canPlayType(mime)==="probably":!!source?.isTypeSupported(mime); }
+      catch(e){ return false; }
+    };
+    if(supports('audio/mp4; codecs="opus"')||
+      (direct&&(supports('audio/webm; codecs="opus"')||supports('audio/ogg; codecs="opus"')))) codecs.push("opus");
+    if(supports('audio/mp4; codecs="flac"')||(direct&&supports('audio/flac'))) codecs.push("flac");
+    if(supports('audio/mp4; codecs="ac-3"')) codecs.push("ac3");
+    if(supports('audio/mp4; codecs="ec-3"')) codecs.push("eac3");
+  }catch(e){}
+  return codecs.join(",");
 }
 function buildPlayCaps(hevc){
   let v=null; try{ v=document.createElement("video"); }catch(e){}
@@ -280,11 +304,7 @@ function buildPlayCaps(hevc){
   if(can('video/mp4; codecs="av01.0.05M.08"')||mse('video/mp4; codecs="av01.0.05M.08"')) vc.push("av1");
   if(can('video/webm; codecs="vp9"')||mse('video/webm; codecs="vp9"')) vc.push("vp9");
   if(can('video/webm; codecs="vp8"')) vc.push("vp8");
-  const ac=["aac","mp3"];
-  if(can('audio/mp4; codecs="opus"')||mse('audio/webm; codecs="opus"')) ac.push("opus");
-  if(can('audio/flac')||mse('audio/mp4; codecs="flac"')) ac.push("flac");
-  if(can('audio/mp4; codecs="ac-3"')) ac.push("ac3");    // Safari: "maybe"; most others ""
-  if(can('audio/mp4; codecs="ec-3"')) ac.push("eac3");
+  const acodec=browserAudioCodecs("direct");
   // A newly admitted playback uses the current display answer. An admitted
   // session keeps the capability snapshot it negotiated at startup.
   const hdrDisplay=displayIsHdr();
@@ -310,7 +330,7 @@ function buildPlayCaps(hevc){
   if(can('audio/flac')) containers.push("flac");
   if(can('audio/ogg')) containers.push("ogg","opus");
   if(can('audio/wav')) containers.push("wav");
-  return {vcodec:vc.join(","), acodec:ac.join(","), container:containers.join(","), hdr:hdr?1:0,
+  return {vcodec:vc.join(","), acodec, container:containers.join(","), hdr:hdr?1:0,
     dv:dvProfiles.length?1:0, dvprofile:dvProfiles.join(","), hdrDisplay,
     // Only ever the HEVC ceiling, and null when there is no HEVC decoder at
     // all: the server's max_height is codec-agnostic, so a number here caps
@@ -1594,7 +1614,10 @@ function scheduleAudioRouteCheck(){
 async function checkAudioRoute(p){
   if(!p||PLAYER!==p||p.mediaAttachment?.naturalEndMs!=null) return false;
   const state=p.audioRoute||(p.audioRoute={inFlight:false,refused:null});
-  const current=browserAudioSinks(PLAY_CAPS.acodec, browserOutputChannelsCached());
+  // A device change can withdraw a decoder even at the same PCM width.
+  const hevcCopy=p.copyHls&&["hevc","h265","hevc10"].includes(String(p.source?.video_codec||"").toLowerCase());
+  const acodec=browserAudioCodecs(plannedHlsTransport(hevcCopy));
+  const current=browserAudioSinks(acodec, browserOutputChannelsCached());
   const incumbent=p.capsSnapshot||null, sessionId=p.sessionId||null;
   const pendingOpen=!!(p.pendingOpenAttempt&&PLAY_OPEN_GATE.current(p.pendingOpenAttempt));
   const decision=PlaybackPolicy.audioRouteReopenAction({pendingOpen,sessionId,method:p.method,
@@ -1606,7 +1629,7 @@ async function checkAudioRoute(p){
   // Every create sends the player's caps snapshot, so the successor's claim is
   // the snapshot with only its audio claim replaced; video and display stay as
   // the session was admitted with.
-  const claimed=incumbent?{...incumbent,audio_sinks:current,audio_sink_version:2}:null;
+  const claimed=incumbent?{...incumbent,audio:acodec.split(","),audio_sinks:current,audio_sink_version:2}:null;
   if(claimed) p.capsSnapshot=claimed;
   let attached=false;
   try{
@@ -1789,7 +1812,7 @@ async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeA
   // an AAC-default/AC-3-alternate file feed AC-3 into Chrome MSE and fail at
   // bufferAddCodecError. The copy session can convert just that track to AAC.
   const aac=PlaybackPolicy.copyAudioNeedsTranscode({
-    codec, clientAudioCodecs:String(PLAY_CAPS.acodec||"").split(",").filter(Boolean),
+    codec, clientAudioCodecs:browserAudioCodecs(native?"native":"hlsjs").split(","),
     msePairSupported:mseCanTake(src.video_codec,codec,src.bit_depth), nativeHls:native
   });
   let info;

@@ -70,9 +70,8 @@ impl AudioClaim {
         }
         caps.validate_audio_sinks()?;
         let mut decoders: Vec<_> = caps
-            .audio
-            .iter()
-            .map(|codec| codec.trim().to_ascii_lowercase())
+            .audio_decoders()
+            .into_iter()
             .filter(|codec| {
                 matches!(
                     codec.as_str(),
@@ -81,7 +80,6 @@ impl AudioClaim {
             })
             .collect();
         decoders.sort();
-        decoders.dedup();
         let mut sinks = caps.audio_sinks.clone();
         for sink in &mut sinks {
             sink.codec = sink.codec.trim().to_ascii_lowercase();
@@ -99,7 +97,7 @@ impl AudioClaim {
                     .iter()
                     .any(|codec| codec.trim().eq_ignore_ascii_case("truehd"))
                     || caps.audio_sinks.iter().any(|sink| {
-                        sink.limits.is_some() && sink.codec.trim().eq_ignore_ascii_case("truehd")
+                        sink.evidence.is_some() && sink.codec.trim().eq_ignore_ascii_case("truehd")
                     })
             }),
             muxed_copy: None,
@@ -304,10 +302,7 @@ impl MuxedFmp4CopyClaim {
                 sample_rate: source.sample_rate,
             });
         }
-        let decodes = caps
-            .audio
-            .iter()
-            .any(|name| name.trim().eq_ignore_ascii_case(codec.codec()))
+        let decodes = caps.audio_decoders().contains(codec.codec())
             && caps
                 .audio_sinks
                 .iter()
@@ -389,9 +384,12 @@ impl AudioSink {
     /// states none keeps the rule every direct play has always had: it takes
     /// any layout of a codec it decodes.
     pub fn decoder_takes(&self, channels: u8) -> bool {
-        self.evidence
-            .and_then(|evidence| evidence.decode_max_channels)
-            .is_none_or(|ceiling| channels <= ceiling)
+        self.evidence.is_none_or(|evidence| {
+            (evidence.decode || evidence.offload)
+                && evidence
+                    .decode_max_channels
+                    .is_none_or(|ceiling| channels <= ceiling)
+        })
     }
 }
 
@@ -857,14 +855,53 @@ pub fn resolve_program_audio(
     route: AudioRoute,
     audio_offset_ms: i64,
 ) -> AudioDelivery {
+    if matches!(route, AudioRoute::SplitAudio | AudioRoute::EncodedVod) {
+        return resolve_audio(source, profile, route, audio_offset_ms);
+    }
+    rank_program_audio(
+        streams,
+        equivalence,
+        source,
+        profile,
+        route,
+        audio_offset_ms,
+    )
+}
+
+/// The encoded video keeps its selected AAC fallback. Only the independent
+/// split child can seal a different source index after packet verification.
+pub fn encoded_copy_index(
+    file: &crate::domain::MediaFile,
+    selected: i64,
+    profile: &DeviceProfile,
+    offset_ms: i64,
+) -> Option<i64> {
+    let stream = file.audio_streams.iter().find(|s| s.index == selected)?;
+    let delivery = rank_program_audio(
+        &file.audio_streams,
+        &file.audio_equivalence,
+        Some(stream),
+        profile,
+        AudioRoute::SplitAudio,
+        offset_ms,
+    );
+    matches!(delivery.action, AudioAction::Copy { .. })
+        .then_some(delivery.source_index.unwrap_or(selected))
+}
+
+fn rank_program_audio(
+    streams: &[AudioStream],
+    equivalence: &[AudioEquivalence],
+    source: Option<&AudioStream>,
+    profile: &DeviceProfile,
+    route: AudioRoute,
+    audio_offset_ms: i64,
+) -> AudioDelivery {
     let delivery = resolve_audio(source, profile, route, audio_offset_ms);
     let Some(source) = source else {
         return delivery;
     };
-    // The split rendition and the encoded VOD lattice seal the selected
-    // index into their layout, so they cannot yet carry a companion's bytes.
-    let carries_companions = !matches!(route, AudioRoute::SplitAudio | AudioRoute::EncodedVod);
-    if !carries_companions || !profile.audio_sink_version_claimed() || !delivery.is_lossy_encode() {
+    if !profile.audio_sink_version_claimed() || !delivery.is_lossy_encode() {
         return delivery;
     }
     same_program_companions(streams, equivalence, source)
@@ -1034,7 +1071,9 @@ pub fn resolve_audio(
         if detailed.is_some() {
             return path.is_some();
         }
-        (!sink.sample_rates_hz.is_empty() && decodes && sink.decoder_takes(source_channels))
+        ((sink.evidence.is_some() || !sink.sample_rates_hz.is_empty())
+            && decodes
+            && sink.decoder_takes(source_channels))
             || (sink.passthrough
                 && sink.generic_receiver_accepts(source)
                 && source_channels <= sink.max_channels
@@ -1081,10 +1120,12 @@ pub fn resolve_audio(
     // The client could take the source as it is, but this delivery cannot
     // carry it: say which constraint excluded the copy.
     let reproducible = sink_admits || (legacy_codec && codec_allowed);
-    let excluded_by = if detailed.is_some() && path.is_none() {
-        Some("no single audio path accepts the source profile, layout, rate and objects".to_owned())
-    } else if !reproducible || qualified_muxed_copy {
+    let excluded_by = if qualified_muxed_copy {
         None
+    } else if !reproducible {
+        explicit_sink
+            .and_then(|sink| sink.rejection(source))
+            .map(str::to_owned)
     } else if audio_offset_ms != 0 {
         Some("the sync offset is applied by encoding".to_owned())
     } else {
@@ -2712,6 +2753,79 @@ mod tests {
                 passthrough,
                 "only a true passthrough claim can replace decoder evidence"
             );
+        }
+    }
+
+    #[test]
+    fn versioned_audio_evidence_overrides_legacy_decoder_names() {
+        let mut caps = DeviceCaps {
+            v: DeviceCaps::VERSION,
+            audio: vec!["EAC3".into()],
+            audio_sink_version: Some(DeviceCaps::AUDIO_SINK_EVIDENCE_VERSION),
+            audio_sinks: vec![AudioSink {
+                codec: "eac3".into(),
+                limits: None,
+                max_channels: 6,
+                sample_rates_hz: vec![48_000],
+                passthrough: true,
+                evidence: Some(AudioSinkEvidence {
+                    passthrough: true,
+                    ..AudioSinkEvidence::default()
+                }),
+            }],
+            ..DeviceCaps::default()
+        };
+        let check = |caps: &DeviceCaps, rate, admitted| {
+            let mut track = source("eac3", 6);
+            track.sample_rate = Some(rate);
+            let claim = AudioClaim::from_caps(caps)
+                .expect("valid route")
+                .expect("explicit sink");
+            for profile in [DeviceProfile::from_caps_v2(caps), claim.profile()] {
+                assert_eq!(profile.allows_audio_stream(&track), admitted);
+                for route in [AudioRoute::Progressive, AudioRoute::RollingHls] {
+                    let delivery = resolve_audio(Some(&track), &profile, route, 0);
+                    assert_eq!(!delivery.transcodes(), admitted, "{delivery:?}");
+                }
+            }
+        };
+        check(&caps, 48_000, true);
+        check(&caps, 96_000, false);
+        let profile = DeviceProfile::from_caps_v2(&caps);
+        for count in [None, Some(0), Some(256)] {
+            let mut input = source("eac3", 6);
+            input.channels = count;
+            assert!(!profile.allows_audio_stream(&input));
+            let rejected = resolve_audio(Some(&input), &profile, AudioRoute::Progressive, 0);
+            assert!(
+                rejected.transcodes() && rejected.reason.contains("channel count"),
+                "{rejected:?}"
+            );
+        }
+        let mut high = source("eac3", 6);
+        high.sample_rate = Some(96_000);
+        assert!(
+            resolve_audio(Some(&high), &profile, AudioRoute::Progressive, 0)
+                .reason
+                .contains("sample rate")
+        );
+        caps.audio_sinks[0].sample_rates_hz.clear();
+        check(&caps, 48_000, false);
+        caps.audio_sinks[0].sample_rates_hz.push(48_000);
+        caps.audio_sink_version = None;
+        caps.audio_sinks[0].evidence = None;
+        check(&caps, 96_000, true);
+
+        caps.audio.clear();
+        caps.audio_sink_version = Some(DeviceCaps::AUDIO_SINK_EVIDENCE_VERSION);
+        caps.audio_sinks[0].passthrough = false;
+        for decode in [true, false] {
+            caps.audio_sinks[0].evidence = Some(AudioSinkEvidence {
+                decode,
+                offload: !decode,
+                ..AudioSinkEvidence::default()
+            });
+            check(&caps, 96_000, true);
         }
     }
 

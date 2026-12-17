@@ -24,6 +24,7 @@
  * @property {any} [meta]                  the item card's metadata (book parts, poster, episode facts)
  * @property {string} [method]             direct_play | remux | transcode — mutates as the session moves
  * @property {string} [decidedMethod]      the DECISION's method; never mutated (sessionHeight)
+ * @property {WeakMap<object, any>} [sessionAudioClaims] audio negotiated per pending create response
  * @property {any} [capsSnapshot]          the capability document the decision was asked with
  * @property {{inFlight:boolean,refused:string|null}} [audioRoute] output-route reopen state: one in flight, the last refused (session|claim)
  * @property {boolean} [requiresHls]       the delivery can only be served as HLS

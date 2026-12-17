@@ -14,7 +14,7 @@ struct LiveTvPlaybackInfoSource {
     let delivery: LiveTvDelivery?
     let player: LiveTvPlayerFacts
     let state: PlaybackInfoState
-    var audioRoute: String? = AudioRouteFacts.current().displayText
+    var audioRoute: String? = AudioRouteFacts.currentOutputText()
 
     var plan: LiveTvDelivery? { status?.delivery ?? delivery }
 

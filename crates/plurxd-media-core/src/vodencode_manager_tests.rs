@@ -1543,28 +1543,35 @@ fn processed_window_luma(
 
 #[tokio::test]
 async fn encoded_vod_copies_a_native_44100_soundtrack_on_its_own_clock() {
-    check_encoded_companion("aac", 44100, "mp4a.40.2").await;
+    check_encoded_companion("aac", 44100, "mp4a.40.2", false).await;
 }
 
 #[tokio::test]
 async fn encoded_companion_preserves_48khz_aac() {
-    check_encoded_companion("aac", 48000, "mp4a.40.2").await;
+    check_encoded_companion("aac", 48000, "mp4a.40.2", false).await;
 }
 
 #[tokio::test]
 async fn encoded_companion_preserves_48khz_ac3() {
-    check_encoded_companion("ac3", 48000, "ac-3").await;
+    check_encoded_companion("ac3", 48000, "ac-3", false).await;
 }
 
 #[tokio::test]
 async fn encoded_companion_preserves_48khz_eac3() {
-    check_encoded_companion("eac3", 48000, "ec-3").await;
+    check_encoded_companion("eac3", 48000, "ec-3", false).await;
 }
 
-async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
+#[tokio::test]
+async fn encoded_companion_rechecks_measured_sibling_on_replay() {
+    check_encoded_companion("eac3", 48000, "ec-3", true).await;
+}
+
+async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: bool) {
     use crate::transcode::VodCopyLayout;
     use plurx_core::fmp4::{FragmentReader, Unit};
     use plurx_core::store::SqliteStore;
+    // Competing FFmpeg fixtures can exhaust the companion budget and select paired AAC.
+    let _campaign = crate::vodserve::encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("manager fixture");
     let raw = base.path().join("raw.mkv");
     let source = base.path().join("companion.mkv");
@@ -1629,7 +1636,19 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         .arg(&elementary)
         .args(["-t", "8", "-i"])
         .arg(&authored)
-        .args(["-map", "0:v", "-map", "1:a", "-map", "2:s", "-c", "copy"])
+        .args(["-map", "0:v"])
+        .args(if sibling { vec!["-map", "1:a"] } else { vec![] })
+        .args(["-map", "1:a", "-map", "2:s", "-c", "copy"])
+        .args(if sibling {
+            vec![
+                "-c:a:0",
+                "flac",
+                "-metadata:s:a:1",
+                "title=Verified companion",
+            ]
+        } else {
+            vec![]
+        })
         .arg(&source)
         .status()
         .expect("mux subtitle fixture")
@@ -1638,7 +1657,8 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         .await
         .expect("real source probe");
     let metadata = std::fs::metadata(&source).expect("source metadata");
-    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let db = base.path().join("test.db");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&db).expect("store"));
     let file_id =
         seed_file_with_probe_at(&store, source.to_str().expect("path"), probe.clone()).await;
     let file = store
@@ -1661,6 +1681,39 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         )
         .await
         .expect("attested source metadata");
+    if sibling {
+        use plurx_core::scan::audio_equivalence::{
+            AudioEquivalenceRecord, PairVerdict, TrackIdentity, Verdict,
+        };
+        let proof = AudioEquivalenceRecord::measured(
+            "fixture",
+            vec![PairVerdict {
+                a: TrackIdentity::of(&file.audio_streams[0]).expect("selected identity"),
+                b: TrackIdentity::of(&file.audio_streams[1]).expect("companion identity"),
+                verdict: Verdict::Equivalent,
+                lag_us: 5000,
+                lag_spread_us: 10,
+                min_score_milli: 990,
+                max_residual_decibel_tenths: -180,
+                windows: 12,
+                voiced: 12,
+            }],
+        );
+        rusqlite::Connection::open(&db).expect("open fixture")
+            .execute(
+                "UPDATE files SET probe_json=json_set(probe_json,'$.plurx_audio_equivalence_v1',json(?1)) WHERE id=?2",
+                rusqlite::params![serde_json::to_string(&proof).expect("serialize measurement"),file_id]).expect("publish fixture measurement");
+        assert_eq!(
+            store
+                .get_file(file_id)
+                .await
+                .expect("read measured file")
+                .expect("measured file")
+                .audio_equivalence
+                .len(),
+            1
+        );
+    }
     // The video encoder and the independent copy worker run together.
     // A small runner's automatic two-thread pool can admit only the
     // video. Use the split admission fixture's budget for both roles.
@@ -1728,6 +1781,14 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         sink.max_channels = 6;
         claim.sinks.push(sink);
     }
+    if sibling {
+        for sink in &mut claim.sinks {
+            sink.evidence = Some(plurx_core::playback::audio::AudioSinkEvidence {
+                decode: true,
+                ..Default::default()
+            });
+        }
+    }
     assert!(claim.valid_snapshot());
     req.prepare_vod_copy_layout();
     let start = create_local_vod(&manager, &req, "test")
@@ -1745,6 +1806,15 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         )
     };
     assert!(soundtrack.source_copy);
+    assert_eq!(soundtrack.source_index, i64::from(sibling));
+    assert_eq!(
+        start
+            .audio_delivery
+            .as_ref()
+            .expect("verified audio")
+            .source_index,
+        sibling.then_some(1)
+    );
     assert!(!start
         .audio_delivery
         .as_ref()
@@ -1835,7 +1905,15 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
     let original = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(&source)
-        .args(["-map", "0:a:0", "-c", "copy", "-f", "data", "pipe:1"])
+        .args([
+            "-map",
+            if sibling { "0:a:1" } else { "0:a:0" },
+            "-c",
+            "copy",
+            "-f",
+            "data",
+            "pipe:1",
+        ])
         .output()
         .expect("demux source");
     assert!(original.status.success() && !packets.is_empty());
@@ -1864,8 +1942,21 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         .await
         .is_err());
 
+    if sibling {
+        rusqlite::Connection::open(&db).expect("open fixture")
+            .execute(
+                "UPDATE files SET probe_json=json_remove(probe_json,'$.plurx_audio_equivalence_v1') WHERE id=?1",
+                [file_id]).expect("invalidate measurement");
+        replay.vod_copy_layout = start.vod_copy_layout.clone();
+        replay.request_id = Some("lost-proof".into());
+        assert!(Box::pin(create_local_vod(&manager, &replay, "stale"))
+            .await
+            .is_err());
+    }
     req.request_id = Some("canonical".into());
-    req.audio_offset_ms = 100;
+    if !sibling {
+        req.audio_offset_ms = 100;
+    }
     let fallback = Box::pin(create_local_vod(&manager, &req, "fallback"))
         .await
         .expect("canonical fallback");
