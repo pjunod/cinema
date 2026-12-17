@@ -41,7 +41,13 @@ class DiagnosticReportNavigationTest {
         val url=requireNotNull(DiagnosticRuntime.state.value.localExportURL)
         val bitmap=diagnosticExportQR(url)
         val pixels=IntArray(bitmap.width*bitmap.height); bitmap.getPixels(pixels,0,bitmap.width,0,0,bitmap.width,bitmap.height)
-        val decoded=com.google.zxing.MultiFormatReader().decode(com.google.zxing.BinaryBitmap(com.google.zxing.common.HybridBinarizer(com.google.zxing.RGBLuminanceSource(bitmap.width,bitmap.height,pixels))))
+        // This is the exact generated bitmap. Camera-style finder detection can
+        // miss valid patterns for some randomly generated download links.
+        val source = com.google.zxing.RGBLuminanceSource(bitmap.width, bitmap.height, pixels)
+        val decoded = com.google.zxing.MultiFormatReader().decode(
+            com.google.zxing.BinaryBitmap(com.google.zxing.common.HybridBinarizer(source)),
+            mapOf(com.google.zxing.DecodeHintType.PURE_BARCODE to true)
+        )
         assertEquals(url,decoded.text)
         fun download(method: String): ByteArray {
             val connection=java.net.URL(url).openConnection() as java.net.HttpURLConnection
