@@ -23,7 +23,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -32,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import tv.plurx.app.data.CloseBehaviour
+import kotlinx.coroutines.delay
 import tv.plurx.app.ui.theme.Muted
 
 /*
@@ -146,8 +149,9 @@ internal fun PlayerNightLayer(
 ) {
     var timerOpen by remember { mutableStateOf(false) }
     val insets = stageInsets.asPaddingValues()
-    val now = monotonicMs()
     val timer = PlaybackCarry.sleep
+    val shown = PlaybackCarry.listen != null || PlaybackCarry.bedside != null && coverWindow
+    val now = rememberCountdownNow(shown && timer.countsDown)
     val pill = sleepPillLabel(timer, now, playback.positionMs, playback.durationMs, playback.item)
     when {
         PlaybackCarry.listen != null -> ListeningView(
@@ -205,6 +209,27 @@ internal fun PlayerNightLayer(
         }
     }
     SleepTimerOffer()
+}
+
+/** Whether the timer counts down on the clock, paused or not. */
+private val SleepTimer.countsDown: Boolean
+    get() = this is SleepTimer.Armed && deadlineMs != null || this is SleepTimer.Offer
+
+/**
+ * The monotonic clock for a countdown on screen. A paused item recomposes
+ * nothing, so this ticks by itself, and only while [ticking]: the pill reads
+ * in minutes and the bedside scrim darkens over ten, so every 5 s is enough.
+ */
+@Composable
+private fun rememberCountdownNow(ticking: Boolean): Long {
+    var now by remember(ticking) { mutableLongStateOf(monotonicMs()) }
+    LaunchedEffect(ticking) {
+        while (ticking) {
+            delay(5_000)
+            now = monotonicMs()
+        }
+    }
+    return now
 }
 
 /**

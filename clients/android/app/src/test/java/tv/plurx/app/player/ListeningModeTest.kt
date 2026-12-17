@@ -89,4 +89,12 @@ class ListeningModeTest {
         assertEquals("29 s left", timeLeftLabel(30_000, 59_999))
         assertNull(timeLeftLabel(0, 0))
     }
+
+    @Test fun thePhoneIsSeenOpenByItsHingeWhereThereIsOne() {
+        assertTrue(seenOpen(foldInWindow = true, sensor = true, angle = 180f))
+        assertFalse("a stale fold, the hinge shut", seenOpen(foldInWindow = true, sensor = true, angle = 0f))
+        assertFalse("no reading yet", seenOpen(foldInWindow = true, sensor = true, angle = null))
+        assertTrue("no sensor: the window decides", seenOpen(foldInWindow = true, sensor = false, angle = null))
+        assertFalse("the cover screen", seenOpen(foldInWindow = false, sensor = true, angle = 180f))
+    }
 }

@@ -8,12 +8,16 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Build
 import androidx.compose.runtime.Composable
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 /*
  * The hinge's angle, read in one place beside the fold (WindowFold.kt) and
@@ -28,34 +32,64 @@ import androidx.compose.ui.platform.LocalContext
  */
 
 /**
- * Degrees, 0 shut and 180 flat, or null when the sensor is absent or silent.
- * [onReading] hears every reading as it arrives, before any recomposition.
+ * Reads the hinge in degrees, 0 shut and 180 flat, into [onReading] as each
+ * reading arrives, and null when the sensor stops. Read only while [active]
+ * and the screen is started, and for [ClosingWindowMs] after it stops, so a
+ * close the sensor reports just after the screen goes off is still heard.
+ * Nothing here is state: a reading recomposes nothing by itself.
+ *
+ * Returns whether a sensor is read at all; without one, every decision
+ * falls back to the window alone.
  */
 @Composable
-fun rememberHingeAngle(active: Boolean, onReading: (Float?) -> Unit = {}): Float? {
+fun rememberHingeReader(active: Boolean, onReading: (Float?) -> Unit): Boolean {
     val context = LocalContext.current
-    var angle by remember { mutableStateOf<Float?>(null) }
-    DisposableEffect(context, active) {
-        val manager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-        val sensor = if (active && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            manager?.getDefaultSensor(Sensor.TYPE_HINGE_ANGLE)
-        } else null
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val current by rememberUpdatedState(onReading)
+    val manager = remember(context) { context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager }
+    val sensor = remember(manager, active) {
+        if (active && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) manager?.getDefaultSensor(Sensor.TYPE_HINGE_ANGLE) else null
+    }
+    DisposableEffect(manager, sensor, lifecycle) {
+        if (manager == null || sensor == null) return@DisposableEffect onDispose {}
+        val handler = Handler(Looper.getMainLooper())
+        var registered = false
         val listener = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
-                angle = event.values.firstOrNull()
-                onReading(angle)
+                current(event.values.firstOrNull())
             }
 
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
         }
-        if (sensor != null) manager?.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+        fun register() {
+            if (registered) return
+            registered = manager.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+        }
+        val unregister = Runnable {
+            if (registered) {
+                manager.unregisterListener(listener)
+                registered = false
+                current(null)
+            }
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    handler.removeCallbacks(unregister)
+                    register()
+                }
+                Lifecycle.Event.ON_STOP -> handler.postDelayed(unregister, ClosingWindowMs)
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
         onDispose {
-            if (sensor != null) manager?.unregisterListener(listener)
-            angle = null
-            onReading(null)
+            lifecycle.removeObserver(observer)
+            handler.removeCallbacks(unregister)
+            unregister.run()
         }
     }
-    return angle
+    return sensor != null
 }
 
 /** Set once a window has reported a fold in this process. */
@@ -105,17 +139,27 @@ internal const val ClosingWindowMs = 1_500L
  */
 internal class ClosingWatch {
     private var lastFold: FoldState? = null
+    private var foldKnown = false
     private var lastAngle: Float? = null
     private var foldTowardShutAtMs: Long? = null
     private var angleShutAtMs: Long? = null
 
-    /** Every fold the window reports; [pictureInPicture] readings say nothing about the hinge. */
+    /** The hinge's last reading while the sensor is read, or null. */
+    val angle: Float? get() = lastAngle
+
+    /**
+     * Every fold the window reports, when it is seen; [pictureInPicture]
+     * readings say nothing about the hinge. The first fold seen after a stop
+     * only says where the hinge is: it may have moved at any time since.
+     */
     fun fold(state: FoldState?, pictureInPicture: Boolean, nowMs: Long) {
         if (pictureInPicture) return
         val previous = lastFold
+        val known = foldKnown
         lastFold = state
-        if (previous == FoldState.Flat && state == FoldState.HalfOpened ||
-            previous == FoldState.HalfOpened && state == null
+        foldKnown = true
+        if (known && (previous == FoldState.Flat && state == FoldState.HalfOpened ||
+                previous == FoldState.HalfOpened && state == null)
         ) foldTowardShutAtMs = nowMs
     }
 
@@ -129,6 +173,16 @@ internal class ClosingWatch {
     /** The sensor stopped: its last reading says nothing about what comes next. */
     fun angleGone() {
         lastAngle = null
+    }
+
+    /**
+     * The activity stopped and was asked about: what moved before is spent,
+     * and the window's fold is not seen again until the activity is back.
+     */
+    fun stopped() {
+        foldKnown = false
+        foldTowardShutAtMs = null
+        angleShutAtMs = null
     }
 
     fun shut(nowMs: Long): Boolean {

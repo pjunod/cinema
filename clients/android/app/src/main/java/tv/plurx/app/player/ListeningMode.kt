@@ -8,6 +8,7 @@ import android.os.Build
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -19,7 +20,9 @@ import tv.plurx.app.ui.FoldSeen
 import tv.plurx.app.ui.LocalWindowFold
 import tv.plurx.app.ui.hasHinge
 import tv.plurx.app.ui.proppedLikeTent
-import tv.plurx.app.ui.rememberHingeAngle
+import tv.plurx.app.ui.ClosedAngle
+import tv.plurx.app.ui.ClosingWindowMs
+import tv.plurx.app.ui.rememberHingeReader
 
 /*
  * Closing a foldable, and listening with the picture off
@@ -136,19 +139,79 @@ internal interface ListenTarget {
     fun holdBackground(hold: Boolean)
 }
 
-/** The posture as the player sees it, and the hook its lifecycle calls. */
+/**
+ * Whether the phone is seen open: a fold in the window and, where the hinge
+ * is read, a reading above shut. A fold the window last reported may be
+ * stale, so with a sensor its reading decides, and none yet means not yet.
+ */
+internal fun seenOpen(foldInWindow: Boolean, sensor: Boolean, angle: Float?): Boolean =
+    foldInWindow && (!sensor || angle != null && angle > ClosedAngle)
+
+/** The posture as the player sees it, and the hooks its lifecycle and the hinge call. */
 internal class FoldNight {
     var hinge by mutableStateOf(false)
         internal set
     var propped by mutableStateOf(false)
         internal set
+
+    /** Bumped on every start: the window is looked at afresh. */
+    var starts by mutableIntStateOf(0)
+        private set
     internal var close: () -> Unit = {}
+
+    /**
+     * Tells the player whether to listen, straight away. A close or an open
+     * seen while the composition is paused may be undone before it runs
+     * again, and an effect keyed on the value would then see no change.
+     */
+    internal var tell: () -> Unit = {}
     internal var pictureInPicture = false
+    internal var coverWindow = false
+    internal var foldInWindow = false
+
+    /** Whether the hinge sensor is read for this screen. */
+    internal var sensor = false
     internal val watch = ClosingWatch()
+    private var started = true
+    private var stoppedAtMs: Long? = null
 
     /** Called before the player reacts to starting or stopping: a stop may be a close. */
-    fun beforeForeground(started: Boolean) {
-        if (hinge && !started && !pictureInPicture && watch.shut(monotonicMs())) close()
+    fun beforeForeground(started: Boolean, nowMs: Long = monotonicMs()) {
+        if (started == this.started) return
+        this.started = started
+        if (started) {
+            stoppedAtMs = null
+            starts += 1
+            return
+        }
+        stoppedAtMs = nowMs
+        if (hinge && !pictureInPicture && watch.shut(nowMs)) close()
+        watch.stopped()
+    }
+
+    /** A hinge reading as it arrives, or null when the sensor stops. */
+    fun reading(degrees: Float?, nowMs: Long = monotonicMs()) {
+        if (degrees == null) watch.angleGone() else watch.angle(degrees, nowMs)
+        updatePropped()
+        // The sensor may report the hinge shutting just after the screen went off.
+        val stopped = stoppedAtMs
+        if (!started && stopped != null && nowMs - stopped <= ClosingWindowMs && hinge && !pictureInPicture && watch.shut(nowMs)) close()
+        checkOpen()
+    }
+
+    internal fun updatePropped() {
+        propped = hinge && proppedLikeTent(propped, watch.angle, coverWindow, foldInWindow)
+    }
+
+    /**
+     * A listen that closing began ends once the phone is seen open again,
+     * whether or not the window reported the fold moving while it was off.
+     */
+    internal fun checkOpen() {
+        if (started && PlaybackCarry.listen == ListenReason.Closed && seenOpen(foldInWindow, sensor, watch.angle)) {
+            PlaybackCarry.listen = listenAfterOpen(PlaybackCarry.listen)
+            tell()
+        }
     }
 }
 
@@ -171,32 +234,32 @@ internal fun rememberFoldNight(
     if (fold != null) FoldSeen.seen = true
     val night = remember { FoldNight() }
     val hinge = eligible && (remember(context) { hasHinge(context) } || fold != null)
-    val angle = rememberHingeAngle(active = hinge && (coverWindow || behaviour != CloseBehaviour.Stop)) { reading ->
-        if (reading == null) night.watch.angleGone() else night.watch.angle(reading, monotonicMs())
-    }
     night.hinge = hinge
     night.pictureInPicture = pictureInPicture
-    night.propped = hinge && proppedLikeTent(night.propped, angle, coverWindow, fold != null)
+    night.coverWindow = coverWindow
+    night.foldInWindow = fold != null
+    night.sensor = rememberHingeReader(active = hinge && (coverWindow || behaviour != CloseBehaviour.Stop)) { night.reading(it) }
+    night.updatePropped()
     val currentBehaviour by rememberUpdatedState(behaviour)
     val currentTarget by rememberUpdatedState(target)
     val currentEligible by rememberUpdatedState(eligible)
 
     // Applied at once, not from an effect: on a stop the composition is
     // already paused, and the controller must know before its own observer runs.
+    night.tell = { currentTarget.setListening(currentEligible && PlaybackCarry.listen != null) }
     night.close = {
-        val next = listenAfterClose(PlaybackCarry.listen, currentBehaviour, currentOutput(context))
-        PlaybackCarry.listen = next
-        currentTarget.setListening(currentEligible && next != null)
+        PlaybackCarry.listen = listenAfterClose(PlaybackCarry.listen, currentBehaviour, currentOutput(context))
+        night.tell()
     }
 
-    // The fold as it changes. A fold that leaves the window just after moving
-    // toward shut, with the activity still on a screen, is a close too: the
-    // phone went on to its cover screen.
-    LaunchedEffect(fold?.state, pictureInPicture, hinge) {
+    // The fold as it is seen, and again after every start. A fold that leaves
+    // the window just after moving toward shut, with the activity still on a
+    // screen, is a close too: the phone went on to its cover screen.
+    LaunchedEffect(fold?.state, pictureInPicture, hinge, night.starts) {
         if (!hinge) return@LaunchedEffect
         val now = monotonicMs()
         night.watch.fold(fold?.state, pictureInPicture, now)
-        if (fold != null) PlaybackCarry.listen = listenAfterOpen(PlaybackCarry.listen)
+        if (fold != null) night.checkOpen()
         else if (!pictureInPicture && night.watch.shut(now)) night.close()
     }
     // Picture in picture is a request for the picture.
@@ -206,7 +269,8 @@ internal fun rememberFoldNight(
     }
     // The bedside view belongs to the cover screen; opening the phone leaves it.
     LaunchedEffect(coverWindow) { if (!coverWindow) PlaybackCarry.bedside = null }
-    LaunchedEffect(eligible, PlaybackCarry.listen) { currentTarget.setListening(eligible && PlaybackCarry.listen != null) }
-    LaunchedEffect(hinge, behaviour) { currentTarget.holdBackground(hinge && behaviour != CloseBehaviour.Stop) }
+    // Keyed on the target: a replaced player is told afresh.
+    LaunchedEffect(target, eligible, PlaybackCarry.listen) { target.setListening(eligible && PlaybackCarry.listen != null) }
+    LaunchedEffect(target, hinge, behaviour) { target.holdBackground(hinge && behaviour != CloseBehaviour.Stop) }
     return night
 }

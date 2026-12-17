@@ -78,4 +78,16 @@ class HingeAngleTest {
         watch.fold(null, pictureInPicture = true, nowMs = 100)
         assertFalse(watch.shut(200))
     }
+
+    @Test fun theFirstFoldSeenAfterAStopIsWhereTheHingeIsNotAMove() {
+        val watch = ClosingWatch()
+        watch.fold(FoldState.HalfOpened, false, 0)
+        watch.stopped()
+        // Shut while the screen was off; seen only on return.
+        watch.fold(null, false, 60_000)
+        assertFalse(watch.shut(60_000))
+        watch.fold(FoldState.Flat, false, 70_000)
+        watch.fold(FoldState.HalfOpened, false, 80_000)
+        assertTrue("a move seen on screen still counts", watch.shut(80_100))
+    }
 }
