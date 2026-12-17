@@ -8733,9 +8733,11 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(byCodec["eac3"]?.sampleRatesHz.contains(48_000) == true)
         // AVPlayer decodes AC-3/E-AC-3 itself and sends LPCM or Dolby MAT, so
         // even a multichannel HDMI receiver is never a passthrough claim.
+        let ceilings = ["ac3": 6, "mp3": 2]
         for sink in receiver {
             XCTAssertEqual(sink.evidence,
-                           AudioSinkEvidence(decode: true, offload: false, passthrough: false, objects: false),
+                           AudioSinkEvidence(decode: true, offload: false, passthrough: false,
+                                             objects: false, decodeMaxChannels: ceilings[sink.codec]),
                            sink.codec)
             XCTAssertFalse(sink.passthrough, sink.codec)
             XCTAssertEqual(sink.passthrough, sink.evidence?.passthrough, sink.codec)
@@ -8750,6 +8752,9 @@ final class AppleClientTests: XCTestCase {
         // at stereo, never a guessed surround claim.
         for channels in [2, 1, 0] {
             let route = Caps.audioSinks(route: AudioRouteFacts(outputChannels: channels))
+            for sink in route {
+                XCTAssertEqual(sink.evidence?.decodeMaxChannels, ceilings[sink.codec], sink.codec)
+            }
             XCTAssertTrue(route.allSatisfy { $0.maxChannels == 2 && !$0.passthrough }, "\(channels)")
         }
         XCTAssertEqual(
@@ -8780,7 +8785,10 @@ final class AppleClientTests: XCTestCase {
         XCTAssertNotNil(sinks.first?["sample_rates_hz"] as? [Int])
         for sink in sinks {
             let codec = try XCTUnwrap(sink["codec"] as? String)
-            let evidence = try XCTUnwrap(sink["evidence"] as? [String: Bool], codec)
+            var fields = try XCTUnwrap(sink["evidence"] as? [String: Any], codec)
+            let ceiling = ["ac3": 6, "mp3": 2][codec]
+            XCTAssertEqual(fields.removeValue(forKey: "decode_max_channels") as? Int, ceiling, codec)
+            let evidence = try XCTUnwrap(fields as? [String: Bool], codec)
             XCTAssertEqual(Set(evidence.keys), ["decode", "offload", "passthrough", "objects"], codec)
             XCTAssertTrue(evidence["decode"] == true || evidence["offload"] == true
                           || evidence["passthrough"] == true, codec)
