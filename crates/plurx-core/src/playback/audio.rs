@@ -486,6 +486,17 @@ impl LosslessLayouts {
         Some(Self(set))
     }
 
+    /// The channel count each layout name stands for.
+    pub fn channels(layout: &str) -> Option<u8> {
+        match layout {
+            "mono" => Some(1),
+            "stereo" => Some(2),
+            "5.1" | "5.1(side)" => Some(6),
+            "7.1" => Some(8),
+            _ => None,
+        }
+    }
+
     pub fn names(self) -> impl Iterator<Item = &'static str> {
         Self::NAMES
             .into_iter()
@@ -503,7 +514,8 @@ impl Serialize for LosslessLayouts {
 
 impl<'de> serde::Deserialize<'de> for LosslessLayouts {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let names = Vec::<String>::deserialize(deserializer)?;
+        // An explicit null declares nothing, like an absent field.
+        let names = Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default();
         if names.len() > Self::NAMES.len() {
             return Err(serde::de::Error::custom("too many lossless_encode_layouts"));
         }
@@ -1467,7 +1479,7 @@ fn is_lossless_source(source: &AudioStream) -> bool {
 /// FFmpeg can silently substitute 7.1(wide) for ALAC 7.1 when only
 /// given a channel count. FLAC in MP4 also maps back 5.1 to side 5.1.
 /// Allow only explicit speaker maps the writer can preserve.
-fn lossless_layout(codec: &str, channels: u8, layout: &str) -> bool {
+pub(super) fn lossless_layout(codec: &str, channels: u8, layout: &str) -> bool {
     matches!(
         (codec, channels, layout),
         ("flac" | "alac", 1, "mono")
@@ -2132,6 +2144,13 @@ mod tests {
         };
         assert!(caps("flac").validate_audio_sinks().is_ok());
         assert!(caps("eac3").validate_audio_sinks().is_err());
+        // ALAC is never written at 7.1 (it would come out wide), so it may
+        // not declare it; an explicit null declares nothing.
+        assert!(caps("alac").validate_audio_sinks().is_err());
+        let null: AudioSinkEvidence =
+            serde_json::from_str(r#"{"decode":true,"lossless_encode_layouts":null}"#)
+                .expect("null declares nothing");
+        assert!(null.lossless_encode_layouts.is_empty());
     }
 
     /// A player whose FLAC and ALAC sinks declare a receipt for every layout

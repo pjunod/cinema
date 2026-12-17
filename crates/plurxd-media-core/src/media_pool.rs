@@ -67,9 +67,10 @@ pub const OFFERS_PATH: &str = "/internal/v1/media/offers";
 /// Protocol 27 keeps placement and replay on workers that rank measured
 /// JOC ahead of a channel bed for a verified object-capable renderer.
 /// Protocol 28 preserves sub-threshold audio in the last muxed copy segment.
-/// Protocol 29 reads a sink's `lossless_encode_layouts` evidence and offers
-/// the qualified lossless FLAC rank on the muxed remux; an older worker
-/// drops the declaration and plans a lossy encode for the same claim.
+/// Protocol 29 offers the lossless FLAC rank only to a sink that declares its
+/// tested `lossless_encode_layouts`. A protocol 28 worker has no such check
+/// and plans FLAC for every claim that decodes FLAC, so rolling back to 28
+/// returns FLAC to untested players (Android, web, iOS).
 pub const PROTOCOL_VERSION: i64 = 29;
 /// The offer contract of every placement except a predicted split copy.
 pub(crate) const OFFER_MUXED: &str = "hls-mpegts-v1";

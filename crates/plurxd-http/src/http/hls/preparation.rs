@@ -1420,7 +1420,19 @@ pub(super) fn preserve_prepared_audio(
         .as_ref()
         .and_then(plurx_core::playback::audio::AudioDelivery::muxed_fmp4_copy_codec)
         .is_some();
-    if same_track_and_route && !full_encode && (!predecessor_muxed_copy || keeps_muxed_copy) {
+    // A lossless encode is qualified per player (its sink's declared
+    // `lossless_encode_layouts`), so it is re-resolved under today's rules
+    // rather than inherited: a predecessor planned before the declaration
+    // existed would otherwise carry FLAC to a player that never tested it.
+    let predecessor_lossless_encode = predecessor
+        .audio_delivery
+        .as_ref()
+        .is_some_and(|audio| audio.transcodes() && !audio.is_lossy_encode());
+    if same_track_and_route
+        && !full_encode
+        && !predecessor_lossless_encode
+        && (!predecessor_muxed_copy || keeps_muxed_copy)
+    {
         candidate.audio_delivery = predecessor.audio_delivery.clone();
     } else if let Some(claim) = &candidate.audio_claim {
         let selected = candidate

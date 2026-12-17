@@ -3646,3 +3646,70 @@ fn a_split_copy_successor_keeps_its_soundtrack_alternates() {
     assert!(!candidate.split_audio);
     assert!(candidate.vod_copy_layout.is_none());
 }
+
+/// A FLAC bed planned for a player before players declared their lossless
+/// receipts is not inherited by a prepared successor: the claim re-resolves
+/// under today's rules, and an undeclared player's lossy audio cannot splice
+/// onto the FLAC incumbent, so the successor reopens instead.
+#[test]
+fn a_prepared_successor_does_not_inherit_an_undeclared_lossless_encode() {
+    use plurx_core::playback::audio::{
+        AudioAction, AudioClaim, AudioDelivery, AudioSink, AudioSinkEvidence,
+    };
+    let mut source = staged_source_file();
+    source.audio_streams = vec![plurx_core::domain::AudioStream {
+        index: 0,
+        codec: "truehd".into(),
+        channels: Some(8),
+        channel_layout: Some("7.1".into()),
+        sample_rate: Some(48_000),
+        ..Default::default()
+    }];
+    let sink = |codec: &str| AudioSink {
+        limits: None,
+        evidence: Some(AudioSinkEvidence {
+            decode: true,
+            ..AudioSinkEvidence::default()
+        }),
+        codec: codec.into(),
+        max_channels: 8,
+        passthrough: false,
+        sample_rates_hz: vec![48_000],
+    };
+    let mut predecessor = staged_candidate_request();
+    predecessor.kind = crate::transcode::SessionKind::Copy {
+        aac: true,
+        preserve_dolby_vision: false,
+        convert_dolby_vision: false,
+        dual_layer_as_copied: false,
+    };
+    predecessor.presentation = crate::transcode::Presentation::Vod;
+    predecessor.audio_index = Some(0);
+    predecessor.audio_claim = Some(AudioClaim {
+        hls_truehd_sample_entry: None,
+        muxed_copy: None,
+        decoders: vec!["aac".into(), "eac3".into(), "flac".into()],
+        sinks: vec![sink("aac"), sink("eac3"), sink("flac")],
+    });
+    predecessor.audio_delivery = Some(AudioDelivery {
+        source_index: None,
+        action: AudioAction::Encode {
+            codec: "flac".into(),
+            channels: 8,
+            layout: Some("7.1".into()),
+            bitrate_kbps: 9_216,
+            sample_rate: 48_000,
+        },
+        downmix: None,
+        reason: "planned before players declared lossless receipts".into(),
+    });
+    let mut candidate = predecessor.clone();
+    assert!(
+        preserve_prepared_audio(&predecessor, &mut candidate, &source).is_err(),
+        "an undeclared player must reopen rather than keep FLAC"
+    );
+    assert_ne!(
+        candidate.audio_delivery.as_ref().and_then(|audio| audio.codec()),
+        Some("flac")
+    );
+}
