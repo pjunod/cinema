@@ -1620,6 +1620,7 @@ async fn assert_muxed_audio_packets(
 ) {
     let mut copy = request.clone();
     copy.request_id = Some("muxed-copy".into());
+    copy.vod_only = true;
     copy.subtitle_burn = None;
     copy.split_audio = false;
     copy.kind = SessionKind::Copy {
@@ -2103,6 +2104,30 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
     assert!(next.abs_diff(u64::from(rate) * 12) <= 2048);
 
     if !sibling {
+        // Copy VOD needs the attested source index. Without one the normal
+        // create path may switch to rolling playback before the first GET.
+        let file = store
+            .get_file(file_id)
+            .await
+            .expect("read source")
+            .expect("attested file");
+        let crate::fragindex::IndexOutcome::Built(index) = crate::fragindex::build(
+            &file,
+            plurx_core::transcode::CopyVideoOptions::new(
+                crate::ffmpeg::has_dovi_rpu().await,
+                false,
+            ),
+            base.path(),
+            Duration::from_secs(30),
+        )
+        .await
+        else {
+            panic!("muxed parity requires an indexed AVC source");
+        };
+        store
+            .put_fragment_index(file_id, &index)
+            .await
+            .expect("copy index");
         Box::pin(assert_muxed_audio_packets(
             &manager,
             &req,
