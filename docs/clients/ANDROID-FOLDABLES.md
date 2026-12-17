@@ -388,7 +388,9 @@ same choices from their own control.
 `player/SleepTimer.kt` is a pure state machine on the monotonic clock
 (`SystemClock.elapsedRealtime`), tested in `SleepTimerTest`. A minute timer
 keeps counting while the video is paused; End of this item counts the
-item's own position. Over the last 10 seconds the player's own volume fades
+item's own position against the player's own length where it is the item's
+(a whole file or a finished VOD session), otherwise the catalogue's, and
+the item ending spends it whatever its clock says (`sleepItemEnded`). Over the last 10 seconds the player's own volume fades
 to nothing; at zero the player is paused as a viewer pause (so progress is
 saved by the screen's ordinary pause listener and `PlayerScreenOn` lets the
 screen sleep), the volume is restored, and an item that ended under End of
@@ -397,11 +399,14 @@ audiobook's next part) until the viewer plays again. A touch anywhere during
 the fade brings the volume back and offers "15 more minutes" or "Turn off
 timer"; unanswered for a minute, the fade starts again and then stops.
 
-The timer is owned by `PlaybackCarry`, above any one player screen: the
-next episode's screen is composed before the last is disposed, so the
-timer outlives autoplay, and when the last player screen leaves, playback
-is over and the timer, the bedside view and listening are reset. The sampler
-is a coroutine of the player screen; Compose pauses frames, not coroutines,
+The timer is owned by `PlaybackCarry`, above any one player. Each player
+screen holds it from the moment it opens (`HoldPlaybackCarry`), so loading,
+a quality change, Retry and a new audio route keep the timer, the bedside
+view and listening. Moving on to the next episode or part hands it on
+(`PlaybackCarry.handOn`), however slowly the next one loads; any other
+title starts afresh, and when the last player screen leaves (loading, after
+a failure, or playing), playback is over and all three are reset. The
+sampler is a coroutine of the player; Compose pauses frames, not coroutines,
 when the activity stops, so it keeps running with the screen off. The volume
 it writes is carried across a prepared replacement like any other volume.
 
@@ -426,7 +431,9 @@ it.
 (`Sensor.TYPE_HINGE_ANGLE`, API 30, no permission) in one place beside
 `WindowFold.kt`, and only on a device with a hinge
 (`PackageManager.FEATURE_SENSOR_HINGE_ANGLE`, or a fold already seen) while
-a cover-sized window or the close preference needs it.
+a cover-sized window or the close preference needs it, and only while the
+activity is started and for 1.5 s after it stops. A reading recomposes
+nothing unless the tent comes or goes.
 `proppedLikeTent` is true for a cover-sized window (`shortWindow`) with no
 fold in it while the hinge reads 30 to 150 degrees, and stays true until it
 leaves 25 to 160. A device without the sensor, or one that reports nothing,
@@ -470,8 +477,19 @@ keeping the sound is the viewer's choice, in two ways:
 **What closing is** (`ClosingWatch`). A movement, never a state: the hinge
 reading falling to 10 degrees or less, or, without a reading, the fold
 moving toward shut (flat to half open, or half open to gone), within 1.5 s
-of the activity stopping or of the fold leaving a window that stays on
-screen (the cover screen). A reading above 90 degrees rules a close out.
+of the activity stopping (a hinge reading may also arrive up to 1.5 s after
+it) or of the fold leaving a window that stays on screen (the cover
+screen). A reading above 90 degrees rules a close out. The fold is seen
+only while the activity is started, so the first fold seen after a stop
+says where the hinge is, not that it moved.
+
+**What opening is.** A listen that closing began ends when the phone is
+seen open with the activity started: a fold in the window and, where the
+hinge is read, a reading above 10 degrees (`seenOpen`). The window does not
+always report the fold moving while the screen is off, so the fold it last
+reported may be stale; the hinge reading decides, and until one arrives the
+listen stays. A device without the sensor goes by the window, looked at
+again after every start. A listen the viewer asked for stays until Watch.
 
 | What the viewer does | Stop (default) | Keep listening | Listen chosen |
 |---|---|---|---|
@@ -538,7 +556,10 @@ next one starts when the phone is opened or woken.
 built only when listening needs it. The downloads player had no lifecycle
 handling at all and played on, without a service, when the app went to the
 background; it now pauses when stopped and resumes on return, like the
-library player, unless the viewer chose to listen.
+library player, unless the viewer chose to listen. Its media session drives
+the raw player, so the same owner pause (`DownloadOwnerPause`) keeps a
+stopped video paused when the notification, a headset or a car kit asks
+it to play, and plays it on return.
 
 Live TV is unchanged; audiobooks already play on with the screen off.
 

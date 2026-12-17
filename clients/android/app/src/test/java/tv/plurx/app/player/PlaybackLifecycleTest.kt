@@ -64,12 +64,4 @@ class PlaybackLifecycleTest {
             lifecyclePlaybackTransition(true, false, false, false, false, listening = true),
         )
     }
-
-    @Test fun watchingAgainWhileStoppedOwnerPausesAsBefore() {
-        // Listening ends (Watch, or the phone opened) while the activity is still stopped.
-        assertEquals(
-            LifecyclePlaybackTransition(true, LifecyclePlaybackEffect.PauseVideo),
-            lifecyclePlaybackTransition(false, false, false, false, true, listening = false),
-        )
-    }
 }
