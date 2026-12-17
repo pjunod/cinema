@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.Context
 import android.media.AudioManager
 import android.provider.Settings
-import android.view.KeyEvent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -52,7 +51,6 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
@@ -458,11 +456,7 @@ internal fun TouchPad(
                         CustomAccessibilityAction("Forward 10 seconds") { onSeekForward(); true },
                     )
                 }
-                .onKeyEvent { event ->
-                    val select = event.nativeKeyEvent.keyCode in setOf(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_DPAD_CENTER)
-                    if (select && event.nativeKeyEvent.action == KeyEvent.ACTION_UP) toggle()
-                    select
-                }
+                .playerPadSelect { toggle() }
                 .tvFocusRing(shape, focusedScale = 1f)
                 .focusable(),
             contentAlignment = Alignment.Center,

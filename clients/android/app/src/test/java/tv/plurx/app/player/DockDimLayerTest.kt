@@ -1,5 +1,6 @@
 package tv.plurx.app.player
 
+import android.view.KeyEvent as NativeKeyEvent
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -9,11 +10,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.click
+import androidx.compose.ui.test.performKeyPress
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -85,5 +89,24 @@ class DockDimLayerTest {
         compose.waitForIdle()
         idle(500)
         assertFalse("lit again", dimmer.dimmed)
+    }
+
+    @Test
+    fun theFirstKeyOnlyWakesItAndTheNextOneActs() {
+        show()
+        val control = compose.onNodeWithTag("control")
+        control.requestFocus()
+        fun press(code: Int) = listOf(NativeKeyEvent.ACTION_DOWN, NativeKeyEvent.ACTION_UP).forEach {
+            control.performKeyPress(KeyEvent(NativeKeyEvent(it, code)))
+        }
+        idle(DockDimAfterMs + 1_000)
+        assertTrue(dimmer.dimmed)
+        press(NativeKeyEvent.KEYCODE_VOLUME_UP)
+        assertTrue("volume leaves it dark", dimmer.dimmed)
+        press(NativeKeyEvent.KEYCODE_ENTER)
+        assertFalse(dimmer.dimmed)
+        assertEquals("the waking key is spent, release included", 0, taps)
+        press(NativeKeyEvent.KEYCODE_ENTER)
+        assertEquals(1, taps)
     }
 }

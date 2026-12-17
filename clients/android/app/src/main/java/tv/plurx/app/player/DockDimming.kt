@@ -1,6 +1,5 @@
 package tv.plurx.app.player
 
-import android.view.KeyEvent
 import android.view.accessibility.AccessibilityManager
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
@@ -24,7 +23,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,7 +34,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -100,7 +97,7 @@ internal class DockDimmer {
         private set
     internal var touching by mutableStateOf(false)
     /** The key whose press woke the dock; its repeats and release are spent too. */
-    internal var wakingKey by mutableIntStateOf(KeyEvent.KEYCODE_UNKNOWN)
+    internal var wakingKey by mutableStateOf<Int?>(null)
 
     fun wake() {
         dimmed = false
@@ -120,38 +117,13 @@ internal class DockDimmer {
     }
 }
 
-/** Keys that keep their meaning in the dark: Back leaves at once, volume is the system's. */
-internal fun dimPassesKey(keyCode: Int): Boolean = keyCode == KeyEvent.KEYCODE_BACK ||
-    keyCode == KeyEvent.KEYCODE_ESCAPE ||
-    keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
-    keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
-    keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
-
 /**
  * On the player's root, outside its key adapter: while dark, the first key
  * (and its repeats and release) only brings the controls back; any touch or
  * key while lit restarts the wait.
  */
 internal fun Modifier.dockDimInput(dimmer: DockDimmer): Modifier = this
-    .onPreviewKeyEvent { event ->
-        val native = event.nativeKeyEvent
-        when {
-            dimPassesKey(native.keyCode) -> false
-            native.keyCode == dimmer.wakingKey -> {
-                if (native.action == KeyEvent.ACTION_UP) dimmer.wakingKey = KeyEvent.KEYCODE_UNKNOWN
-                true
-            }
-            dimmer.dimmed && native.action == KeyEvent.ACTION_DOWN -> {
-                dimmer.wakingKey = native.keyCode
-                dimmer.wake()
-                true
-            }
-            else -> {
-                if (native.action == KeyEvent.ACTION_DOWN) dimmer.touched()
-                false
-            }
-        }
-    }
+    .dockDimKeys(dimmer)
     .pointerInput(dimmer) {
         // Observes without consuming: the dark layer's own sink takes the waking touch.
         awaitPointerEventScope {

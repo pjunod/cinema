@@ -1,9 +1,11 @@
 package tv.plurx.app.player
 
+import android.view.KeyEvent as NativeKeyEvent
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -11,8 +13,10 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performKeyPress
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.requestFocus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -126,5 +130,18 @@ class TouchPadGestureTest {
             .fetchSemanticsNodes()
         assertEquals(2, sliders.size)
         sliders.forEach { assertNotNull(it.config.getOrNull(SemanticsActions.SetProgress)) }
+    }
+
+    @Test
+    fun selectOnTheFocusedPadPlaysOrPausesOncePerPress() {
+        show()
+        pad().requestFocus()
+        val keys = listOf(NativeKeyEvent.KEYCODE_ENTER, NativeKeyEvent.KEYCODE_NUMPAD_ENTER, NativeKeyEvent.KEYCODE_DPAD_CENTER)
+        keys.forEachIndexed { index, code ->
+            pad().performKeyPress(KeyEvent(NativeKeyEvent(NativeKeyEvent.ACTION_DOWN, code)))
+            assertEquals("not on the press", index, toggles)
+            pad().performKeyPress(KeyEvent(NativeKeyEvent(NativeKeyEvent.ACTION_UP, code)))
+            assertEquals(index + 1, toggles)
+        }
     }
 }
