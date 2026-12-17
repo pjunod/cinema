@@ -296,6 +296,13 @@ class PlaybackNightLifecycleTest {
         assertEquals(true, target.listening)
     }
 
+    @Test fun listeningLeavesNoPictureToFloat() {
+        assertTrue(pictureCanFloat(imageSubtitles = false, listen = null))
+        assertEquals(false, pictureCanFloat(imageSubtitles = false, listen = ListenReason.Asked))
+        assertEquals(false, pictureCanFloat(imageSubtitles = false, listen = ListenReason.Closed))
+        assertEquals(false, pictureCanFloat(imageSubtitles = true, listen = null))
+    }
+
     @Test fun theBedsideViewKeepsShiftingWithNoTimer() {
         assertTrue(nightTicks(shown = true, bedsideUp = true, SleepTimer.Off))
         assertEquals(false, nightTicks(shown = true, bedsideUp = false, SleepTimer.Off))

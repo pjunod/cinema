@@ -4672,7 +4672,7 @@ test_anchor = "testLiveEnvelopeClaimsTheRouteChannelsForAac"
 id = "android.playback-info-reserves-only-a-composed-transport"
 commits = ["f68095d9"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
-source_anchor = "if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null)) {"
+source_anchor = "if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null)"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackTransportOnScreenTest.kt"
 test_anchor = "fun anOpenPanelReplacesTheTransport()"
 

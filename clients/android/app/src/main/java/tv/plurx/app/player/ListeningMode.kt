@@ -148,6 +148,12 @@ internal interface ListenTarget {
 internal fun seenOpen(foldInWindow: Boolean, sensor: Boolean, angle: Float?): Boolean =
     foldInWindow && (!sensor || angle != null && angle > ClosedAngle)
 
+/**
+ * Whether leaving the app may float the video. Image subtitles are drawn
+ * outside it, and listening has no picture: Home keeps the sound alone.
+ */
+internal fun pictureCanFloat(imageSubtitles: Boolean, listen: ListenReason?): Boolean = !imageSubtitles && listen == null
+
 /** The posture as the player sees it, and the hooks its lifecycle and the hinge call. */
 internal class FoldNight {
     var hinge by mutableStateOf(false)
