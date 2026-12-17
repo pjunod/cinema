@@ -1570,6 +1570,8 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
     use crate::transcode::VodCopyLayout;
     use plurx_core::fmp4::{FragmentReader, Unit};
     use plurx_core::store::SqliteStore;
+    // Competing FFmpeg fixtures can exhaust the companion budget and select paired AAC.
+    let _campaign = crate::vodserve::encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("manager fixture");
     let raw = base.path().join("raw.mkv");
     let source = base.path().join("companion.mkv");

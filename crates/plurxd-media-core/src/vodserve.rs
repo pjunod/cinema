@@ -1789,6 +1789,8 @@ use init::*;
 #[cfg(test)]
 #[path = "vod/tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::encoded_integration_campaign;
 // split: end vod-tests
 
 #[path = "vod/serve/quality.rs"]

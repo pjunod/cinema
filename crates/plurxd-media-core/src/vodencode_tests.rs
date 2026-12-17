@@ -235,7 +235,7 @@ fn encoded_vod_frozen_cpu_floor_preserves_empty_pool_and_lowered_policy() {
 // which every test process on the host shares.
 static ENCODED_INTEGRATION_CAMPAIGN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-struct EncodedIntegrationCampaign {
+pub(crate) struct EncodedIntegrationCampaign {
     _process: tokio::sync::MutexGuard<'static, ()>,
     // Closing the file releases the lock.
     _host: std::fs::File,
@@ -259,7 +259,7 @@ async fn encoded_integration_campaign_excludes_other_test_processes() {
     ));
 }
 
-async fn encoded_integration_campaign() -> EncodedIntegrationCampaign {
+pub(crate) async fn encoded_integration_campaign() -> EncodedIntegrationCampaign {
     let process = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
     let host = tokio::task::spawn_blocking(|| {
         let file = std::fs::OpenOptions::new()
