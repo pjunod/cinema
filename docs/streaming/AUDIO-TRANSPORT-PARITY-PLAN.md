@@ -113,10 +113,9 @@ cell is carried, carried only with a named sample-entry claim (`mlpa`,
 `mp4a.A9`), or refused. The four codec lists that lived at call sites
 (`route_admits_copy`, the muxed TrueHD/DTS claim, the split copy predicate
 and the split TrueHD predicate) now read it, with exactly their previous
-answers. `carrier::refusal_reason` names the excluding packager; it is not
-yet written into `AudioDelivery.reason`, because prepared intents compare
-whole deliveries and a changed reason would orphan in-flight ones. It joins
-the diagnostics in 3b. The sample-entry writers are not yet unified.
+answers. `carrier::refusal_reason` names the excluding packager.
+The resolver includes it in `AudioDelivery.reason` when the current sink
+could reproduce the source but this route cannot carry it. The sample-entry writers are not yet unified.
 
 **Carrier qualification [F-2].** A carrier-table cell is advertised only
 after it is qualified on a versioned player build, separately for muxed and
@@ -152,7 +151,10 @@ retains the canonical fallback. Derivatives and other carriers remain open.
 
 Protocol 26 lets a versioned client take a proven same-program copy on
 this independent child when the selected track would require a lossy
-encode. The paired fallback keeps the selection. The master names the
+encode. Check the indexed writer's codec, channel and sample rate limits
+before ranking these copies. A decoder that takes E-AC-3 at 44.1 kHz can
+still use a proven 48 kHz sibling if the writer cannot copy the first
+track. A changed winner invalidates the sealed selection on replay. The paired fallback keeps the selection. The master names the
 actual track, and the delivery records its index. A fresh request without
 proof falls back. Recovery refuses a sealed substitution when current
 evidence no longer selects that track.
@@ -195,6 +197,15 @@ One preceding packet restored it. Four lengths required 0, 223, 1 and
 1,280 samples of end trim. A derivative needs its own timing identity,
 preroll and end trim proven on each player. Keep the paired fallback
 until those checks pass.
+
+With mpv 0.42.0 and libavformat 63.16.100, a synthetic audio-only HLS
+playlist started 1,536 samples late. Its boundary seek reproduced the
+impulse loss. A master with 25 fps AVC preserved that impulse. At 6.048 s
+it started audio at the 6.040 s video frame. On-frame seeks lined up.
+The master still emitted the extra 223, 1 and 1,280 samples at the end,
+even with exact playlist and edit durations and a shorter final sample
+in the fragment run. These are decoded PCM measurements. Physical receiver
+tests remain open.
 
 Force video encoding with subtitle burn and compare a copied 44.1 kHz AAC
 track against split copy. Check packet hashes and first and last presentation
