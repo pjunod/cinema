@@ -495,6 +495,19 @@ final class ProgressiveCaptionTests: XCTestCase {
         let original = SubtitleRenditionOption(languageTag: "en", displayName: "English · English")
         let numbered = SubtitleRenditionOption(languageTag: "en", displayName: "English · English (2)")
         let stored = SubtitleRenditionOption(languageTag: "en", displayName: "English · English (3)")
+        let localized = SubtitleRenditionOption(languageTag: "en", displayName: "English",
+                                               authoredTitles: [stored.displayName])
+        let misleading = SubtitleRenditionOption(languageTag: "en", displayName: stored.displayName,
+                                                authoredTitles: [original.displayName])
+        XCTAssertEqual(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [misleading, localized]), 1)
+        XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [localized, stored]))
+        XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [misleading], exact: true))
+        var ambiguous = localized
+        ambiguous.authoredTitles.append(original.displayName)
+        XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [ambiguous]))
+        var german = localized
+        german.languageTag = "de"
+        XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [german]))
         XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [original]))
         XCTAssertEqual(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [stored, original]), 0)
         XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [original, numbered], exact: true))
