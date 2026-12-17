@@ -6,7 +6,10 @@ How the Android app uses a foldable's hinge, and why folding never restarts
 playback. Built 2026-12-16 for the Pixel 10 Pro Fold (inner screen
 2076 x 2152 px, about 852 x 883 dp); every rule below is decided from the
 window and the reported hinge, never from a device model, so other foldables
-and tall windows follow the same rules.
+and tall windows follow the same rules. Clamshells (half folded and upright,
+and their cover screens) got layouts of their own the same day; their sizes
+here, about 408 x 997 dp inside and 462 x 393 dp outside, are worked out from
+published pixel counts and have not been read off a phone.
 
 ## 1. One reader of the fold
 
@@ -39,7 +42,7 @@ list. `adb shell wm density <n>` reproduces the old relaunch on any device.
 
 ## 3. The player
 
-`player/PlayerStage.kt` decides one of three arrangements, for the library
+`player/PlayerStage.kt` decides one of four arrangements, for the library
 player and for downloads (`OfflinePlayerScreen`, which has no companion
 panel). In the library player the video surface is composed once in every
 arrangement; only its padding changes, so a posture change or the panel
@@ -49,12 +52,46 @@ combines with it: each side gives up the larger inset.
 
 | Stage | When | Layout |
 |---|---|---|
-| Tabletop | hinge half open and horizontal, at least 160 dp above it and 200 dp below | picture wholly above the hinge, aspect kept; the transport below it, always visible |
+| Tabletop | hinge half open and horizontal, at least 160 dp above it and 248 dp below | picture wholly above the hinge, aspect kept; the transport below it, always visible |
+| Tabletop, upright | the same, and the fitted picture leaves at least 136 dp (and a 48 dp margin above it) over the hinge, as a clamshell's narrow screen does | picture, then what is playing, above the hinge; the transport below it, and under that the episodes (or the overview) when 200 dp is left |
+| Cover | no hinge, under 600 dp wide and at most 480 dp tall, and the picture keeps 85% of its fitted size beside a 160 dp strip | picture at the top; title, options, timeline and buttons in the strip |
 | Companion | not compact, at least 300 dp spare under the fitted picture and two 300 dp columns; shown unless the viewer hid it | picture at the top; the transport left, the season's episodes right, split at a vertical hinge or at half the width |
-| Overlay | everything else, every television, picture-in-picture, audio | the player as it has always been |
+| Overlay | everything else, every television, picture-in-picture, audio | the player as it has always been; a window of Cover's size whose picture leaves no strip draws Cover's short transport over it |
+
+The order is Tabletop, Cover, Companion, Overlay.
 
 A docked transport is the same `Controls` composable with the same actions and
-remote keys, centred in two rows and without the scrim. It never hides, which
+remote keys, without the scrim, drawn by `player/PlayerDock.kt`. A dock is
+**one column**: heading, details, timeline, buttons, options. Nothing in it is
+layered over anything else. The first version laid the heading and the
+transport over each other as two layers and reserved a fixed height between
+them; the quality chips made the heading taller than that, and they were drawn
+on top of the date. Now the controls have their places at the bottom and the
+details above them give up whole lines when the room runs out.
+
+The dock follows [UI-DESIGN-REFERENCE.md](UI-DESIGN-REFERENCE.md):
+
+- play is the one accent-filled control;
+- the options are an icon over a word (Subtitles, Settings, Info, Mini, and
+  Next, Panel and Report where they apply), the same in both themes;
+- every target is at least 48 dp, the timeline's included;
+- the chips sit beside the title from 600 dp of dock width, under it below that.
+
+The cover screen's strip, and any other window that small (half of a phone's
+split screen), has room for the options' icons only. It leaves out Report, and
+a pending enhancement is its ring without the words.
+
+Docks keep clear of cameras and of any system bar that shows: a split screen
+keeps the bars, and the downloads player does not hide them. A stage change
+while a finger drags the timeline drops the preview and seeks nowhere.
+
+`PlayerDockLayoutTest` draws the real controls at each window size, in both
+themes, with large text, a long transcode reason and every option at once. It
+fails when two things written overlap or leave the window, or when two controls
+are too close for both to have a 48 dp touch area. With
+`PLURX_SCREENSHOT_DIR` set it writes each case as a PNG.
+
+It never hides, which
 the input contract's inline chrome already describes: idle and a tap on the
 picture do nothing, and Back leaves at once instead of hiding first
 (`dockedOutcome`).
@@ -66,9 +103,9 @@ timer does not run while docked (`idleHideArmed`); undocking shows the overlay
 chrome and the timer hides it again.
 
 The docked transport grows with its dock (`transportScale`): from today's
-size at 200 dp of dock to the approved 96 dp play and 68 dp skips at 400 dp,
-limited by the width five buttons need. On a table the dock also offers Next
-episode, found by the lookup autoplay uses; a film or a last episode gets none.
+size at 248 dp of dock to the approved 96 dp play and 68 dp skips at 400 dp,
+limited by the width five buttons need. On a table without the episodes on
+screen the dock also offers Next episode, found by the lookup autoplay uses; a film or a last episode gets none.
 
 Each player builds its media session with its own id. Moving to the next
 video composes the next player before the last is disposed, and two sessions
@@ -120,6 +157,14 @@ Unlike the library player, Live TV's arrangements each compose their own
 `PlayerView` (`LiveTvPlayerSurface`), so a posture change builds a new view on
 the same ExoPlayer: the view is recreated, the player, the tuner session and
 the lease are not, and nothing is retuned.
+
+On a compact width (an upright clamshell, with at least 320 dp below the
+hinge) the phone's browser keeps its shape and the fold moves its parts: the
+picture and, under it, what is on (channel, programme, times, progress) above
+the hinge; the top bar, the picture's actions at 48 dp (picture-in-picture
+among them), the toolbar and the list below it. While a channel tunes, Stop
+stands in for the actions. `LiveTvClamshellLayoutTest` checks that the programme's lines
+fit above the hinge at normal and large text.
 
 ## 5. The series page
 
