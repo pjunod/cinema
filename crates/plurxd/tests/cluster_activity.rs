@@ -3147,36 +3147,49 @@ async fn release_measured_session(
     // cleanup can still hold a charge. Observe that charge outside the POST
     // being measured before admitting the next independent shape.
     if cfg!(target_os = "linux") {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        // The diagnostic route also awaits cluster and transcode state.
+        // Bound each read separately from the wait for ownership to settle.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut last_accounting = Value::Null;
+        let mut timed_out_reads = 0;
         loop {
             daemon.assert_running("waiting for measured playback resources to drain");
-            let system = client
-                .get(format!("{base}/api/v1/system"))
-                .bearer_auth(token)
-                .timeout(deadline.saturating_duration_since(Instant::now()))
-                .send()
-                .await
-                .expect("read measured worker capacity")
-                .error_for_status()
-                .expect("worker capacity status")
-                .json::<Value>()
-                .await
-                .expect("worker capacity JSON");
-            let accounting = &system["resource_ownership"]["accounting"];
-            let drained = [
-                "unknown_peak_producers",
-                "unknown_task_peak_producers",
-                "active_bounded_producers",
-            ]
-            .iter()
-            .all(|name| accounting[*name].as_u64() == Some(0));
-            if drained {
-                return;
-            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
-                Instant::now() < deadline,
-                "measured session resources did not drain: {accounting}"
+                !remaining.is_zero(),
+                "measured session resources did not drain: last accounting {last_accounting}, \
+                 {timed_out_reads} capacity reads timed out\n{}",
+                daemon.diagnostics()
             );
+            let sample = async {
+                client
+                    .get(format!("{base}/api/v1/system"))
+                    .bearer_auth(token)
+                    .timeout(remaining.min(Duration::from_secs(20)))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await
+            }
+            .await;
+            match sample {
+                Ok(mut system) => {
+                    last_accounting = system["resource_ownership"]["accounting"].take();
+                    if [
+                        "unknown_peak_producers",
+                        "unknown_task_peak_producers",
+                        "active_bounded_producers",
+                    ]
+                    .iter()
+                    .all(|name| last_accounting[*name].as_u64() == Some(0))
+                    {
+                        return;
+                    }
+                }
+                Err(error) if error.is_timeout() => timed_out_reads += 1,
+                Err(error) => panic!("read measured worker capacity: {error:?}"),
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
