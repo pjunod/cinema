@@ -2473,7 +2473,10 @@ async fn a_skip_is_sent_once_by_an_active_member_and_end_names_an_admin() {
             .await
             .expect("bo"));
         assert!(store.binge_skip(ada, episode, 30).await.expect("skip"));
-        assert!(!store.binge_skip(ada, episode, 31).await.expect("again"));
+        assert!(!store
+            .binge_skip(ada, episode, 30)
+            .await
+            .expect("again, the same second"));
         assert!(
             !store.binge_skip(bo, episode, 32).await.expect("bo"),
             "{backend}: a requested member does not skip"

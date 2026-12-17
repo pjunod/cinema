@@ -1900,13 +1900,8 @@ impl<T: Backend> BingeStore for T {
         let episode = "i.id=$3 AND i.kind='episode' AND i.season_number>0";
         let params = || vec![user_id.into(), at.into(), episode_item.into()];
         let statements = vec![
-            (
-                format!(
-                    "INSERT INTO binge_skip(user_id,item_id,at) SELECT m.user_id,i.id,$2 {plan} \
-                     WHERE {episode} ORDER BY p.plan_id LIMIT 1 ON CONFLICT(user_id,item_id) DO NOTHING"
-                ),
-                params(),
-            ),
+            // The event first, while the skip is still new: a repeat (even
+            // in the same second) finds the skip row and sends nothing.
             (
                 format!(
                     "INSERT INTO watched_outbox(payload,attempts,last_error,status,next_at,created_at,\
@@ -1917,15 +1912,22 @@ impl<T: Backend> BingeStore for T {
                      'issuer',(SELECT value FROM settings WHERE key='instance.id'))),\
                      0,'','pending',$2,$2,$2,0,'skipped',u.id,s.id,{next_seq},1,p.plan_id,'member' \
                      {plan} JOIN users u ON u.id=$1 {USER_WIRE_JOIN} WHERE {episode} \
-                     AND EXISTS(SELECT 1 FROM binge_skip k WHERE k.user_id=$1 AND k.item_id=i.id AND k.at=$2) \
+                     AND NOT EXISTS(SELECT 1 FROM binge_skip k WHERE k.user_id=$1 AND k.item_id=i.id) \
                      ORDER BY p.plan_id LIMIT 1"
+                ),
+                params(),
+            ),
+            (
+                format!(
+                    "INSERT INTO binge_skip(user_id,item_id,at) SELECT m.user_id,i.id,$2 {plan} \
+                     WHERE {episode} ORDER BY p.plan_id LIMIT 1 ON CONFLICT(user_id,item_id) DO NOTHING"
                 ),
                 params(),
             ),
             counter_catch_up(user_id),
         ];
         let counts = self.sharing_txn(statements).await?;
-        Ok(counts.first() == Some(&1))
+        Ok(counts.get(1) == Some(&1))
     }
 
     async fn binge_invitation_withdraw(&self, id: &str, inviter: i64) -> Result<bool, StoreError> {
