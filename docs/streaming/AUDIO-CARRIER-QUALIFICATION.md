@@ -64,3 +64,32 @@ One block per (cell, player build, rendition kind):
 - Decoded or passed-through output as the device reports it (receiver input
   format, Atmos or DTS:X indication where applicable).
 - Result: pass, or the failure and the cell left refused.
+
+## DTS core extraction lab (2026-12-17)
+
+Rank 4a remains unqualified. Five short DTS-HD clips included stereo, 5.1,
+7.1, DTS:X and IMAX DTS:X. Each carried 564 core packets of 512 samples at
+48 kHz. All three eight-channel sources carried six-channel cores. With
+FFmpeg stream copy and `-bsf:a dca_core`, the extracted bytes matched the
+source prefixes but the MP4 sample entry still declared eight channels.
+Reading decoded stream properties alone missed the mismatch. Both muxes
+produced identical mpv PCM from start and a two-second seek on each clip.
+This says nothing about receiver output.
+
+For a short raw DTS-HD excerpt, build the `plurx-core` example
+`dts-core-proof`. Use a fresh scratch directory and run
+
+```sh
+dts-core-proof --extract source.dts > core.dts &&
+ffmpeg -f lavfi -i color=black:s=320x180:r=25:d=6 -i core.dts \
+  -map 0:v -map 1:a -c:v libx264 -g 50 -bf 0 -c:a copy -use_editlist 0 \
+  -movflags +delay_moov+default_base_moof+frag_keyframe mux.mp4 &&
+dts-core-proof source.dts mux.mp4
+```
+
+The verifier requires one extension after each big-endian core, stable
+stereo or 5.1, a matching `mp4a.A9` entry, continuous timestamps from zero,
+exact core bytes and a final index. It rejects plain DTS and edit lists.
+The lab starts at zero and discards container timing. A playback action still
+needs a source-bound packet census, offset preservation and device receipts.
+Never infer a core from a DTS-HD label or signal DTS:X on the core.

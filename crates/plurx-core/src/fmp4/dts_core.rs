@@ -72,6 +72,29 @@ fn check_descriptor(record: &[u8]) -> Result<(), Fmp4Error> {
     Ok(())
 }
 
+/// Extract a raw core stream for a separate mux pass. Direct stream copy
+/// with dca_core can leave the HD channel count in the MP4 sample entry.
+/// Validate the complete clip before exposing any output.
+pub fn extract(mut source: &[u8]) -> Result<(u16, Vec<u8>), Fmp4Error> {
+    let mut channels = None;
+    let mut core = Vec::new();
+    while !source.is_empty() {
+        let before = source;
+        let (layout, size) = take_core(&mut source)?;
+        if channels
+            .replace(layout)
+            .is_some_and(|prior| prior != layout)
+        {
+            return malformed("DTS core layout changed");
+        }
+        core.extend_from_slice(&before[..size]);
+    }
+    match channels {
+        Some(count) => Ok((count, core)),
+        None => malformed("empty DTS source"),
+    }
+}
+
 /// Compare a bounded raw DTS-HD clip against a finished two-track FFmpeg
 /// fragmented MP4 from time zero. Return (core channels, matched packets).
 /// Input must include the muxer's final index to rule out a partial pipe.
@@ -181,5 +204,72 @@ mod tests {
             bad[idx] ^= mask;
             assert!(take_core(&mut &bad[..]).is_err(), "{idx}");
         }
+    }
+    fn mux_fixture(core: &[u8]) -> Vec<u8> {
+        fn bx(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            super::super::mp4_box(tag, body).unwrap()
+        }
+        fn words(values: &[u32]) -> Vec<u8> {
+            values.iter().flat_map(|x| x.to_be_bytes()).collect()
+        }
+        let mut audio = vec![0; 28];
+        audio[16..18].copy_from_slice(&6u16.to_be_bytes());
+        audio[24..28].copy_from_slice(&(48000u32 << 16).to_be_bytes());
+        let mut descriptor = vec![0, 0, 0, 0, 3, 21, 0, 2, 0, 4, 13, 0xa9, 0x15];
+        descriptor.extend([0; 11]);
+        descriptor.extend([6, 1, 2]);
+        audio.extend(bx(b"esds", &descriptor));
+        let mut stsd = words(&[0, 1]);
+        stsd.extend(bx(b"mp4a", &audio));
+        let mut movie = vec![];
+        for (id, kind) in [(1, b"vide"), (2, b"soun")] {
+            let mut track = bx(b"tkhd", &words(&[0, 0, 0, id]));
+            let mut mdia = bx(b"mdhd", &words(&[0, 0, 0, 48000]));
+            mdia.extend(bx(b"hdlr", &words(&[0, 0, u32::from_be_bytes(*kind)])));
+            if id == 2 {
+                mdia.extend(bx(b"minf", &bx(b"stbl", &bx(b"stsd", &stsd))))
+            }
+            track.extend(bx(b"mdia", &mdia));
+            movie.extend(bx(b"trak", &track));
+        }
+        let mut mux = bx(b"ftyp", b"isom0000");
+        mux.extend(bx(b"moov", &movie));
+        let moof = |offset| {
+            let mut traf = bx(b"tfhd", &words(&[0x20018, 2, 512, 2012]));
+            traf.extend(bx(b"tfdt", &words(&[0, 0])));
+            traf.extend(bx(b"trun", &words(&[1, 20, offset])));
+            bx(b"moof", &bx(b"traf", &traf))
+        };
+        mux.extend(moof(moof(0).len() as u32 + 8));
+        mux.extend(bx(b"mdat", core));
+        mux.extend(bx(b"mfra", &[]));
+        mux
+    }
+
+    #[test]
+    fn core_first_mux_matches_every_packet_and_rejects_hd_channel_count() {
+        // Synthetic frame headers with zero-filled payloads exercise packet
+        // framing and stream copy only. The fixture is not decoded.
+        let source = frame().repeat(20);
+        let (channels, core) = extract(&source).unwrap();
+        assert_eq!(channels, 6);
+        assert_eq!(core, frame()[..2012].repeat(20));
+        let mut mux = mux_fixture(&core);
+        assert_eq!(verify(&source, &mux).unwrap(), (6, 20));
+        assert!(verify(&source, &mux[..mux.len() - 1]).is_err());
+        assert!(verify(&source[5864..], &mux).is_err());
+        let mut changed = source.clone();
+        changed[19 * 5864 + 100] ^= 1;
+        assert!(verify(&changed, &mux).is_err());
+        changed[5864 + 7] = 0xb0;
+        changed[5864 + 8] = 0xb7;
+        changed[5864 + 10] = 9;
+        assert!(extract(&changed).is_err());
+        let entry = mux.windows(4).position(|tag| tag == b"mp4a").unwrap();
+        mux[entry + 21] = 8;
+        assert!(verify(&source, &mux)
+            .unwrap_err()
+            .to_string()
+            .contains("core channels"));
     }
 }
