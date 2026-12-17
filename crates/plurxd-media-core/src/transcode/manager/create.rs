@@ -5311,7 +5311,7 @@ impl TranscodeManager {
         file: &plurx_core::domain::MediaFile,
         encoding: Option<&Arc<crate::vodencode::Encoding>>,
     ) -> Result<Vec<(SessionRequest, Arc<crate::vodencode::Encoding>)>, String> {
-        // A paired encode keeps its canonical AAC. Only a verified selected
+        // A paired encode keeps its canonical AAC. Only a verified same-program
         // copy can replace that audio in the projected split presentation.
         let encoded = encoding.is_some()
             && req.finite_bitrate_limit_bps.is_none()
@@ -5338,11 +5338,9 @@ impl TranscodeManager {
         let generation = uuid::Uuid::new_v4().to_string();
         let _held_probe = hold_split_held_probe(file.id);
         let mut requests = Vec::with_capacity(file.audio_streams.len());
-        let selected = req
-            .audio_index
-            .or_else(|| file.audio_streams.first().map(|s| s.index));
+        let copy_index = encoded.then(|| req.encoded_copy_index(file)).flatten();
         for stream in &file.audio_streams {
-            if encoded && selected != Some(stream.index) {
+            if encoded && copy_index != Some(stream.index) {
                 continue;
             }
             let mut audio = req.clone();

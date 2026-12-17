@@ -136,7 +136,39 @@ impl SourceFormat {
 
 impl AudioSink {
     pub(in crate::playback) fn generic_receiver_accepts(&self, s: &AudioStream) -> bool {
-        s.codec != "dts" || SourceProfile::classify(s) == Some((SourceProfile::DtsCore, false))
+        if self.evidence.is_some()
+            && !s
+                .channels
+                .is_some_and(|n| (1..=i64::from(self.max_channels)).contains(&n))
+        {
+            return false;
+        }
+        !s.codec.eq_ignore_ascii_case("dts")
+            || SourceProfile::classify(s) == Some((SourceProfile::DtsCore, false))
+    }
+
+    /// Explain a rejected versioned sink from the same evidence used to
+    /// admit the source. Legacy decoder names cannot change this diagnosis.
+    pub(in crate::playback) fn rejection(&self, source: &AudioStream) -> Option<&'static str> {
+        let evidence = self.evidence?;
+        if self.limits.is_some() {
+            return Some(
+                "no single audio path accepts the source profile, layout, rate and objects",
+            );
+        }
+        if evidence.passthrough && !evidence.decode && !evidence.offload {
+            if !source
+                .channels
+                .is_some_and(|n| (1..=i64::from(self.max_channels)).contains(&n))
+            {
+                return Some("source channel count is unknown or exceeds the receiver limit");
+            }
+            if !self.generic_receiver_accepts(source) {
+                return Some("receiver did not claim the source audio profile");
+            }
+            return Some("receiver did not claim the source sample rate");
+        }
+        Some("source audio exceeds the current decode or output limits")
     }
     pub(in crate::playback) fn validate_limits(&self) -> Result<(), &'static str> {
         let Some(limits) = &self.limits else {
@@ -430,8 +462,29 @@ mod tests {
         assert!(!serde_json::to_string(&c.audio_sinks[0])
             .expect("serialize legacy sink")
             .contains("limits"));
+    }
+
+    #[test]
+    fn generic_dts_receiver_cannot_authorize_ma_through_legacy_audio() {
+        let mut c = caps();
+        let sink = &mut c.audio_sinks[0];
+        sink.limits = None;
+        let evidence = sink.evidence.as_mut().expect("receiver evidence");
+        evidence.decode = false;
+        evidence.offload = false;
+        let ma = source("DTS-HD MA", "5.1", 6, 48000);
+        let admits = |c: &DeviceCaps| {
+            AudioClaim::for_muxed_copy(c, Some(&ma), 0)
+                .expect("valid route")
+                .expect("explicit sink")
+                .muxed_copy
+                .is_some()
+        };
+        assert!(!DeviceProfile::from_caps_v2(&c).allows_audio_stream(&ma));
+        assert!(!admits(&c));
         c.audio.clear();
-        let profile = DeviceProfile::from_caps_v2(&c);
-        assert!(!profile.allows_audio_stream(&source("DTS-HD MA", "5.1", 6, 48000)));
+        c.audio_sinks[0].evidence.as_mut().expect("decoder").decode = true;
+        assert!(DeviceProfile::from_caps_v2(&c).allows_audio_stream(&ma));
+        assert!(admits(&c));
     }
 }
