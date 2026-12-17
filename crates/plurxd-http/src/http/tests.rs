@@ -27909,3 +27909,430 @@ async fn an_api_key_is_made_with_its_end_date_in_one_request() {
         "a refused key was not created"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Binge plans (docs/features/PIPELINE-CONTRACT-BINGE.md)
+// ---------------------------------------------------------------------------
+
+/// A Curator webhook fake for binge: plans and per-show reads name `wire`
+/// (and someone this server does not know) as members and requester, with
+/// an issuer, so a route that let a wire id through would show it. With
+/// `supported` false it answers like a Curator without binge plans.
+async fn binge_curator(
+    wire: String,
+    supported: bool,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    use axum::routing::post as axpost;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let router = axum::Router::new().route(
+        "/api/v1/webhooks/plurx",
+        axpost(move |axum::Json(body): axum::Json<Value>| {
+            let sink = sink.clone();
+            let wire = wire.clone();
+            async move {
+                sink.lock().expect("lock").push(body.clone());
+                let answer = if !supported {
+                    json!({"matched": false})
+                } else if body.get("kind").is_some() {
+                    json!({"matched": true, "plan_id": 41, "state": "active",
+                           "issuer": "curator-issuer",
+                           "requested_by": {"user_id": wire, "user": "paul"},
+                           "members": [{"user_id": wire, "state": "active"},
+                                       {"user_id": "someone-elsewhere", "state": "active"}],
+                           "waiting_for": [wire]})
+                } else {
+                    json!({"plans": [{"plan_id": 41, "tmdb": 95_396,
+                                      "requested_by": {"user_id": wire}}],
+                           "plan_shows": [{"plan_id": 41, "tmdb": 95_396}]})
+                };
+                axum::Json(answer)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}"), seen)
+}
+
+/// A user created by the admin and signed in: `(id, token)`.
+async fn binge_user(app: &Router, state: &AppState, admin: &str, name: &str) -> (i64, String) {
+    let (status, body) = call(
+        app,
+        post(
+            "/api/v1/users",
+            Some(admin),
+            json!({"username": name, "password": "longenough"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, login) = call(
+        app,
+        post(
+            "/api/v1/auth/login",
+            None,
+            json!({"username": name, "password": "longenough"}),
+        ),
+    )
+    .await;
+    let id = state
+        .store
+        .get_user_by_username(name)
+        .await
+        .expect("user")
+        .expect("created")
+        .id;
+    (id, login["token"].as_str().expect("token").to_owned())
+}
+
+async fn binge_wire(state: &AppState, user: i64) -> String {
+    state
+        .store
+        .jellyfin_entity_ids(plurx_core::store::JellyfinEntityKind::User, &[user])
+        .await
+        .expect("wire")
+        .pop()
+        .expect("allocated")
+        .wire_id
+}
+
+/// Off until Curator is paired, and while it has no binge plans: reads say
+/// why with 200, writes answer 409 with the same reason; no token is 401.
+#[tokio::test]
+async fn binge_routes_say_why_plans_are_off() {
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let show = format!("/api/v1/binge/shows/{}", seed.show);
+
+    let (status, _) = call(&app, get("/api/v1/binge", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for uri in ["/api/v1/binge", "/api/v1/binge/invitations", show.as_str()] {
+        let (status, body) = call(&app, get(uri, Some(&admin))).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(
+            body,
+            json!({"supported": false, "reason": "no_curator"}),
+            "{uri}"
+        );
+    }
+    let (status, body) = call(&app, post(&format!("{show}/join"), Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "no_curator", "{body}");
+
+    let (base, _) = binge_curator(String::new(), false).await;
+    pair_curator(&app, &admin, &base).await;
+    let (status, body) = call(&app, get("/api/v1/binge", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reason"], "unsupported", "{body}");
+    let (status, body) = call(
+        &app,
+        post(&format!("{show}/start"), Some(&admin), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "unsupported", "{body}");
+}
+
+/// Every binge route end to end: start with invitations (a missing invitee
+/// is the uniform 404), the plan opening, accept, join, skip and unskip,
+/// leave, end by the requester and by an admin, decline and withdraw; the
+/// typed 403s and 409s; and no answer ever carries a wire id or the issuer,
+/// with the requester shown only to the plan's members and admins.
+#[tokio::test]
+async fn binge_routes_start_join_skip_leave_and_end_without_wire_ids() {
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    state
+        .store
+        .apply_metadata(
+            seed.show,
+            &plurx_core::domain::MetadataPatch {
+                tmdb_id: Some(95_396),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("tmdb");
+    let paul = state
+        .store
+        .get_user_by_username("paul")
+        .await
+        .expect("paul")
+        .expect("admin")
+        .id;
+    let (bo, bo_token) = binge_user(&app, &state, &admin, "bo").await;
+    let (cy, cy_token) = binge_user(&app, &state, &admin, "cy").await;
+    let paul_wire = binge_wire(&state, paul).await;
+    let bo_wire = binge_wire(&state, bo).await;
+    binge_wire(&state, cy).await;
+    let (base, _) = binge_curator(paul_wire.clone(), true).await;
+    pair_curator(&app, &admin, &base).await;
+    let show = format!("/api/v1/binge/shows/{}", seed.show);
+    let skip = format!("/api/v1/binge/episodes/{}/skip", seed.ep);
+    let mut bodies = Vec::new();
+    let mut ask = |status: StatusCode, body: Value| {
+        bodies.push(body.to_string());
+        (status, body)
+    };
+
+    let (status, body) = ask_call(
+        &app,
+        &mut ask,
+        post(
+            &format!("{show}/start"),
+            Some(&admin),
+            json!({"invite": [bo, 99_999]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = ask_call(
+        &app,
+        &mut ask,
+        post(
+            &format!("{show}/start"),
+            Some(&admin),
+            json!({"from": {"season": 1, "episode": 1}, "invite": [bo, bo, paul]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["invitations"], 1, "{body}");
+    let (status, body) = ask_call(
+        &app,
+        &mut ask,
+        post(&format!("{show}/start"), Some(&admin), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "already_starting", "{body}");
+
+    let (status, body) = ask_call(&app, &mut ask, get(&show, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["supported"], true, "{body}");
+    assert_eq!(
+        body["local"]["starting"].as_array().map(Vec::len),
+        Some(1),
+        "{body}"
+    );
+    assert_eq!(body["local"]["invited"][0]["invitee"], bo, "{body}");
+    assert_eq!(
+        body["requested_by"]["user_id"], paul,
+        "admins see it: {body}"
+    );
+    assert_eq!(body["members"][1]["user_id"], Value::Null, "{body}");
+    assert_eq!(body["waiting_for"], json!([paul]), "{body}");
+
+    let (status, body) = ask_call(
+        &app,
+        &mut ask,
+        get("/api/v1/binge/invitations", Some(&bo_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["received"][0]["inviter"], paul, "{body}");
+    assert!(body["received"][0].get("invitee").is_none(), "{body}");
+    let invitation = body["received"][0]["id"].as_str().expect("id").to_owned();
+    let accept = format!("/api/v1/binge/invitations/{invitation}/accept");
+    let (status, body) = ask_call(&app, &mut ask, post(&accept, Some(&bo_token), json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "no_open_plan", "{body}");
+
+    // Curator took the start and opened plan 41; the poller sees it.
+    for entry in state.store.due_watched(50).await.expect("claim") {
+        assert_eq!(entry.event, "binge_start");
+        state
+            .store
+            .settle_watched(&plurx_core::store::OutboxEntry {
+                attempts: 1,
+                status: "ok".into(),
+                next_at: 0,
+                ..entry
+            })
+            .await
+            .expect("delivered");
+    }
+    let mirror = plurx_core::store::binge::BingePlanShow {
+        plan_id: 41,
+        tmdb: Some(95_396),
+        imdb: None,
+        requested_by: None,
+    };
+    state
+        .store
+        .replace_plan_shows(&[mirror], 100)
+        .await
+        .expect("mirror");
+    state
+        .store
+        .binge_plan_set_requester(41, &paul_wire, 100)
+        .await
+        .expect("requester");
+    state
+        .store
+        .binge_start_intents_resolve(41, &paul_wire, 100)
+        .await
+        .expect("resolve");
+
+    let (status, body) = ask_call(
+        &app,
+        &mut ask,
+        post(&format!("{show}/start"), Some(&cy_token), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "plan_exists", "{body}");
+    let (status, body) = ask_call(&app, &mut ask, post(&accept, Some(&bo_token), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["plan_id"], 41, "{body}");
+
+    let (_, body) = ask_call(&app, &mut ask, get(&show, Some(&bo_token))).await;
+    assert_eq!(
+        body["requested_by"]["user_id"], paul,
+        "a member sees it: {body}"
+    );
+    assert_eq!(body["local"]["asked"], json!([41]), "{body}");
+    let (_, body) = ask_call(&app, &mut ask, get(&show, Some(&cy_token))).await;
+    assert!(body.get("requested_by").is_none(), "{body}");
+
+    for (uri, code) in [
+        (format!("{show}/leave"), "not_a_member"),
+        (format!("{show}/end"), "not_requester"),
+        (skip.clone(), "not_a_member"),
+    ] {
+        let (status, body) = ask_call(&app, &mut ask, post(&uri, Some(&cy_token), json!({}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        assert_eq!(body["code"], code, "{uri}: {body}");
+    }
+    let (status, body) = ask_call(
+        &app,
+        &mut ask,
+        post(&format!("{show}/join"), Some(&cy_token), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["plan_id"], 41, "{body}");
+
+    state
+        .store
+        .binge_member_activate(
+            41,
+            paul,
+            plurx_core::store::binge::BingeEpisode {
+                season: 1,
+                episode: 1,
+            },
+            110,
+        )
+        .await
+        .expect("active");
+    let (status, body) = ask_call(&app, &mut ask, post(&skip, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["new"], true, "{body}");
+    let (_, body) = ask_call(&app, &mut ask, post(&skip, Some(&admin), json!({}))).await;
+    assert_eq!(body["new"], false, "{body}");
+    let (status, body) = ask_call(&app, &mut ask, delete(&skip, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cleared"], true, "{body}");
+
+    let (status, body) = ask_call(
+        &app,
+        &mut ask,
+        post(&format!("{show}/end"), Some(&bo_token), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "not_requester", "{body}");
+    let (status, body) = ask_call(
+        &app,
+        &mut ask,
+        post(&format!("{show}/end"), Some(&admin), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // An admin who did not start it ends it as an admin.
+    state
+        .store
+        .binge_plan_set_requester(41, &bo_wire, 120)
+        .await
+        .expect("requester");
+    let (status, body) = ask_call(
+        &app,
+        &mut ask,
+        post(&format!("{show}/end"), Some(&admin), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = ask_call(
+        &app,
+        &mut ask,
+        post(&format!("{show}/leave"), Some(&bo_token), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["left"], true, "{body}");
+
+    let (status, _) = ask_call(
+        &app,
+        &mut ask,
+        delete("/api/v1/binge/invitations/nope", Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = ask_call(
+        &app,
+        &mut ask,
+        post(
+            "/api/v1/binge/invitations/nope/decline",
+            Some(&bo_token),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = ask_call(&app, &mut ask, get("/api/v1/binge", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["plans"][0]["requested_by"]["user_id"], paul, "{body}");
+
+    let mut events = Vec::new();
+    for entry in state.store.due_watched(50).await.expect("claim") {
+        let body: Value = serde_json::from_str(&entry.payload).expect("payload");
+        events.push((entry.event.clone(), body.get("admin").cloned()));
+    }
+    events.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        events,
+        vec![
+            ("binge_end".to_owned(), None),
+            ("binge_end".to_owned(), Some(json!(true))),
+            ("binge_join".to_owned(), None),
+            ("skipped".to_owned(), None),
+        ],
+        "bo left before any drain claimed the join: it went, and no leave"
+    );
+    for body in &bodies {
+        assert!(!body.contains(&paul_wire), "{body}");
+        assert!(!body.contains(&bo_wire), "{body}");
+        assert!(!body.contains("someone-elsewhere"), "{body}");
+        assert!(!body.contains("curator-issuer"), "{body}");
+    }
+}
+
+/// `call`, keeping each answer for the wire-id check.
+async fn ask_call(
+    app: &Router,
+    keep: &mut impl FnMut(StatusCode, Value) -> (StatusCode, Value),
+    req: Request<Body>,
+) -> (StatusCode, Value) {
+    let (status, body) = call(app, req).await;
+    keep(status, body)
+}
