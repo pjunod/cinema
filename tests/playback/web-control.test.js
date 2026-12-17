@@ -207,7 +207,7 @@ function fullOpenHarness() {
     shippedSource("playbackChangeAlreadyInFlight"),
     shippedSource("requestPlaybackMediaChange"),shippedSource("executePlaybackMediaChange"),
     shippedSource("streamGeneration"),shippedSource("transcodeOpts"),shippedSource("transcodeHeight"),shippedSource("sessionHeight"),
-    shippedSource("startCopyHls"),
+    shippedSource("browserAudioCodecs"),shippedSource("startCopyHls"),
     // The shipped gate: whether an automatic rung move may spend the offer
     // bound at all. This harness's element reports no decoded data, so it is
     // a reopen here exactly as it has always been.
@@ -1406,7 +1406,7 @@ async function main() {
       shippedSource("playbackCaptionAttachmentPositionReady"),
       shippedSource("rememberPlaybackSelection"),
       shippedSource("offsetLabel"),
-      shippedSource("startCopyHls"),
+      shippedSource("browserAudioCodecs"),shippedSource("startCopyHls"),
       // The directed-change owner, shipped. Neither of these harnesses has a
       // control reporter, so `awaitPreparedOffer` answers "timed_out" at once
       // and the owner takes its one reopen -- which is what every menu case

@@ -149,6 +149,13 @@ the child and init alongside the projected video. Reopening an issued
 companion requires the same identities. A fresh request without proof
 retains the canonical fallback. Derivatives and other carriers remain open.
 
+Protocol 26 lets a versioned client take a proven same-program copy on
+this independent child when the selected track would require a lossy
+encode. The paired fallback keeps the selection. The master names the
+actual track, and the delivery records its index. A fresh request without
+proof falls back. Recovery refuses a sealed substitution when current
+evidence no longer selects that track.
+
 Force video encoding with subtitle burn and compare a copied 44.1 kHz AAC
 track against split copy. Check packet hashes and first and last presentation
 times across overlapping windows, cold and warm seeks, producer restart and
@@ -237,8 +244,8 @@ source. Not yet: rank 2 and rank 5 candidates wait for a recorded
 equivalence fact (measured content correlation with a confirmed lag), since
 language, role and duration do not prove the same program; `dca_core`
 (rank 4a) waits for a packet-parsed core-presence fact and lands as its own
-action variant; the split rendition and encoded VOD seal the selected index,
-so they take no companion yet. Rank 6 is today's ladder: FFmpeg's
+action variant; the original split rendition seals the selected index. The independent
+encoded child can now carry a proven sibling (§3.1). Rank 6 is today's ladder: FFmpeg's
 AC-3/E-AC-3 encoders stop at 5.1.
 
 **Built (slice 6b part 1, the equivalence fact as an input; decisions
@@ -343,7 +350,9 @@ on, so a probe republish drops the record.
   together. DTS-HD alone cannot authorize MA. Missing device evidence
   stays unclaimed. A detailed AAC claim must include 48 kHz mono and
   stereo for the canonical fallback. Other clients still need detailed
-  route reporting.
+  route reporting. A versioned sink’s decode and offload evidence takes
+  precedence over legacy codec names. Android refreshes those names with
+  each route and keeps receiver-only Dolby support in sink evidence.
 - **Decision and identity [F-8]:** `AudioDelivery` records essence
   provenance and whether objects survive. Byte identity includes everything
   that changes bytes. Decoder compatibility for prepared handoffs is
@@ -414,7 +423,22 @@ TrueHD; Linux sends its route claim on any mpv; Apple replaces the HDMI
 heuristic with the best evidence AVFoundation offers; web reports MSE decode
 only.
 
-Route changes replace the running generation, not patch it:
+Protocol 26 progress on clients
+
+- Stock and scoped mpv use the current PipeWire route. A changed claim
+  replaces a server session after the route settles. A direct file keeps
+  playing and refreshes its next decision. Generic DTS-HD grants no MA
+  passthrough claim.
+- Web probes native playback for direct decisions and the chosen MP4
+  engine for HLS. A retry retains its claim until the request settles.
+  Attachment rechecks the route in case the output changed during create.
+- Apple keeps route capacity in negotiation and shows the active session
+  channels and rate in both playback panels. A spatial-enabled route
+  alone cannot establish Atmos output.
+- Android keeps receiver-only Dolby formats out of decoder names. Direct
+  and progressive playback still need a staged client-owned handoff.
+
+Route changes replace the running generation:
 
 - The client canonicalises and deduplicates its evidence and coalesces
   churn (HDMI and Bluetooth notifications arrive in bursts) before

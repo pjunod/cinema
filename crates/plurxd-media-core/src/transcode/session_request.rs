@@ -994,6 +994,29 @@ pub fn split_copy_eligible(req: &SessionRequest, file: &plurx_core::domain::Medi
 }
 
 impl SessionRequest {
+    /// Resolve again on replay. A sealed index identifies bytes, but cannot
+    /// stand in for current programme proof or a receiver claim.
+    pub(crate) fn encoded_copy_index(&self, file: &plurx_core::domain::MediaFile) -> Option<i64> {
+        let selected = self
+            .audio_index
+            .or_else(|| file.audio_streams.first().map(|s| s.index))?;
+        let index = plurx_core::playback::audio::encoded_copy_index(
+            file,
+            selected,
+            &self.audio_claim.as_ref()?.profile(),
+            self.audio_offset_ms,
+        )?;
+        match self.vod_copy_layout.as_ref()? {
+            VodCopyLayout::PendingEncodedV1 => Some(index),
+            VodCopyLayout::EncodedCompanionV1 { soundtrack, .. }
+                if soundtrack.source_index == index && soundtrack.source_copy =>
+            {
+                Some(index)
+            }
+            _ => None,
+        }
+    }
+
     #[cfg(feature = "test-support")]
     pub fn native_fel_split_requested_for_test(&self) -> bool {
         self.native_fel_split_requested()
