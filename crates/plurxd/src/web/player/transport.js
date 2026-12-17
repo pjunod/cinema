@@ -545,6 +545,8 @@ function settlePlaybackControlSeek(v,p,presentedMediaTime,presentedFrameSequence
   pending.localVodSeekCleanup?.();
   finishPlaybackSeekTelemetry(p,pending,provenance==="positioned"?"seek_positioned":"seek_resumed");
   p.controlSeek=null;
+  if(!p.sessionId&&!p.sharedDirect&&!p.copyHls&&typeof scheduleAudioRouteCheck==="function")
+    scheduleAudioRouteCheck();
   // Only the proven destination (or explicit paused positioning above) ends
   // this intent. Predecessor movement and currentTime assignment cannot.
   playbackSurfaceStep({intent_settled:pending.sequence});
@@ -730,8 +732,10 @@ function commitPendingSeek(){
 }
 function cancelPendingSeek(){
   const me=PLAYER; if(!me) return;
+  const hadPreview=me._seekPending!=null||me._seekPreview!=null;
   clearPendingSeekTimer();
   me._seekPending=null; me._seekPreview=null;
+  if(hadPreview&&!me.sessionId&&typeof scheduleAudioRouteCheck==="function") scheduleAudioRouteCheck();
   pbTick();
 }
 function nudge(d){
@@ -842,6 +846,9 @@ function handlePlaybackPlaying(v,p){
   if(!playbackOwnsAttachedMedia(p)) return;
   const first=!p.started, needsProgress=playbackWaitNeedsProgress(p);
   p.started=true;
+  // A device notification may have preceded the first playable attachment.
+  if(first&&!p.sessionId&&!p.sharedDirect&&!p.copyHls&&typeof scheduleAudioRouteCheck==="function")
+    scheduleAudioRouteCheck();
   // A decoder may emit playing without producing another frame or clock
   // advance. Only the independent progress monitor can retire its wait.
   if(!needsProgress&&!hlsStartupIncomplete(p)){

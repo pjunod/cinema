@@ -433,10 +433,10 @@ copy is supported. A failed measurement leaves the selected program in place.
 Each client reports the three kinds of evidence for its current route in the
 versioned claim. Android adds TrueHD/DTS/JOC claims and qualifies Media3 fMP4
 TrueHD; Linux sends its route claim on any mpv; Apple replaces the HDMI
-heuristic with the best evidence AVFoundation offers; web reports MSE decode
-only.
+heuristic with the best evidence AVFoundation offers; web reports decode
+evidence for the selected native or MSE path.
 
-Protocol 26 progress on clients
+Client progress through protocol 27
 
 - Stock and scoped mpv use the current PipeWire route. A changed claim
   replaces a server session after the route settles. A direct file keeps
@@ -494,8 +494,12 @@ HLS session is replaced through the ordinary media-change path with
 `previous_session_id` and `reopen_reason = "route"`, keeping position and
 tracks, one at a time, re-compared after each settles, and a refused
 (session, claim) is not retried. An open still waiting for its session asks
-its decision again. Direct play and progressive remux are not renegotiated
-(the same limitation as Apple); Live TV never enters the VOD player.
+its decision again. Local direct play and progressive remux use
+a same-file decision with native decode evidence and no previous session ID.
+The old element supplies the current position until attachment. An unresolved
+seek defers the change. A refusal restores ownership only for the same
+element, source and open generation. Shared direct and Live TV are outside
+this replacement path. Browser output still needs a physical route test.
 
 ### 3.6 Relation to #2267 [F-11]
 
