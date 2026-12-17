@@ -447,7 +447,11 @@ Client progress through protocol 27
   Attachment rechecks the route in case the output changed during create.
 - Apple keeps route capacity in negotiation and shows the active session
   channels and rate in both playback panels. A spatial-enabled route
-  alone cannot establish Atmos output.
+  alone cannot establish Atmos output. A direct item compares its installed
+  claim with the settled route. A new decision can keep that item or prepare
+  an unbound HLS session. The client releases a stale response and restores
+  the incumbent decision before replaying any queued seek. Simulator tests
+  cover both outcomes. Receiver output still needs physical verification.
 - Android keeps receiver-only Dolby formats out of decoder names. Direct
   and progressive attachments own a local revision. On a changed claim
   they request a fresh decision with the current selection. An unchanged
