@@ -8,6 +8,29 @@ use std::sync::{Arc, OnceLock};
 pub struct Extraction {
     pub result: tokio::sync::Mutex<Option<Result<PathBuf, String>>>,
     pub ready: tokio::sync::Notify,
+    /// Set once any caller with a viewer waiting starts or joins the flight.
+    /// The producer's CPU admission re-reads it while it waits, so a flight a
+    /// background caller started stops waiting as background work.
+    foreground: std::sync::atomic::AtomicBool,
+}
+
+impl Extraction {
+    pub fn new(foreground: bool) -> Self {
+        Self {
+            result: tokio::sync::Mutex::new(None),
+            ready: tokio::sync::Notify::new(),
+            foreground: std::sync::atomic::AtomicBool::new(foreground),
+        }
+    }
+
+    pub fn want_foreground(&self) {
+        self.foreground
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn foreground_wanted(&self) -> bool {
+        self.foreground.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 type Extractions = tokio::sync::Mutex<HashMap<PathBuf, Arc<Extraction>>>;

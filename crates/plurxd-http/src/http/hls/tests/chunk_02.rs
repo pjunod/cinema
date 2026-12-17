@@ -258,6 +258,7 @@ impl SubtitleSegmentSource for WindowFixtureSubtitleSource {
             dir,
             file,
             index,
+            None,
             move |tmp, _, _| async move {
                 runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 started.add_permits(1);

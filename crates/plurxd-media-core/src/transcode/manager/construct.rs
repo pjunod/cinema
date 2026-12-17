@@ -626,6 +626,10 @@ impl TranscodeManager {
             (Some(calls), Some(directory)) => access.with_cluster(calls.clone(), directory.clone()),
             _ => access,
         };
+        let access = access.with_flight_admission(crate::subtitle_source::FlightAdmission::new(
+            self.admissions.clone(),
+            Arc::clone(&self.store),
+        ));
         match &self.subtitle_jobs {
             Some(jobs) => access.with_jobs(jobs.clone()),
             None => access,

@@ -1830,3 +1830,44 @@ async fn a_metadata_probe_killed_from_outside_is_an_interruption() {
         "{timed_out:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dropped_child_keeps_its_spawners_keeper_until_it_is_reaped() {
+    struct Holder;
+    impl plurx_core::process::bounded::OriginalWorkKeeper for Holder {
+        fn retain_uncertainty(&self, _: plurx_core::process::bounded::OriginalWorkUncertainty) {}
+    }
+    let keeper: std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =
+        std::sync::Arc::new(Holder);
+    let held = std::sync::Arc::downgrade(&keeper);
+    let (reaped_tx, reaped_rx) = tokio::sync::oneshot::channel();
+    plurx_core::process::bounded::with_original_work_keeper(keeper, async move {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", "sleep 30"]);
+        let mut owner = BoundedDiagnosticChild::spawn(
+            &mut command,
+            crate::process_control::ChildWork::background("test"),
+        )
+        .expect("child");
+        owner.reaped = Some(reaped_tx);
+        // Abandoned mid-run, as a timed-out or cancelled extraction is.
+        drop(owner);
+    })
+    .await;
+    assert!(
+        held.upgrade().is_some(),
+        "the keeper (an admitted thread) outlives the caller while the child may run"
+    );
+    tokio::time::timeout(Duration::from_secs(10), reaped_rx)
+        .await
+        .expect("reaped promptly")
+        .expect("reaped");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while held.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("and released once the child is reaped");
+}

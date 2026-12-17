@@ -418,9 +418,12 @@ async fn valid_sidecar(cached: &Path, max_bytes: u64) -> bool {
     .is_some()
 }
 
-async fn enlist(cached: &Path, max_bytes: u64) -> Flight {
+async fn enlist(cached: &Path, max_bytes: u64, foreground: bool) -> Flight {
     let mut active = extractions().lock().await;
     if let Some(flight) = active.get(cached) {
+        if foreground {
+            flight.want_foreground();
+        }
         return Flight::Join(Arc::clone(flight));
     }
     if valid_sidecar(cached, max_bytes).await {
@@ -431,10 +434,7 @@ async fn enlist(cached: &Path, max_bytes: u64) -> Flight {
     if let Some(why) = remembered_failure(cached).await {
         return Flight::Remembered(why);
     }
-    let flight = Arc::new(Extraction {
-        result: tokio::sync::Mutex::new(None),
-        ready: tokio::sync::Notify::new(),
-    });
+    let flight = Arc::new(Extraction::new(foreground));
     active.insert(cached.to_owned(), Arc::clone(&flight));
     Flight::Own(flight)
 }
@@ -450,7 +450,7 @@ pub async fn ensure_vtt(
     index: i64,
     work: crate::process_control::ChildWork,
 ) -> Result<PathBuf, String> {
-    ensure_vtt_with(dir, file, index, move |tmp, file, index| async move {
+    ensure_vtt_with(dir, file, index, None, move |tmp, file, index| async move {
         extract_vtt(&tmp, &file, index, work).await
     })
     .await
@@ -478,6 +478,8 @@ pub async fn ensure_vtt_with_store(
             file,
             index,
             ExtractionLimits::default(),
+            // Copies catalog bytes; runs no child, so takes no thread.
+            None,
             move |tmp, file, index| async move {
                 let bytes = read_completed_vtt(&file, index, &stored)
                     .await?
@@ -492,8 +494,9 @@ pub async fn ensure_vtt_with_store(
     if let Some(path) = try_store_vtt(dir, file, index, stored).await? {
         return Ok(path);
     }
+    let claim = FlightClaim::of(stored, work.class);
     let stored = stored.clone();
-    ensure_vtt_with(dir, file, index, move |tmp, file, index| async move {
+    ensure_vtt_with(dir, file, index, claim, move |tmp, file, index| async move {
         let request = stored.foreground_source_request(&file, "subtitle-sidecar");
         crate::source_custody::with_request(request, async {
             // A cue-indexed track is read here in a few reads per subtitle,
@@ -1365,12 +1368,14 @@ async fn ensure_burn_source_with(
         let extractor_source = Arc::clone(&source);
         let cluster_access = stored.clone();
         let cached_for_empty = cached.clone();
+        let claim = FlightClaim::of(stored, class);
         let answer = ensure_vtt_at(
             cached,
             dir,
             file,
             index,
             limits,
+            claim,
             move |tmp, file, index| async move {
                 extractor_ran.store(true, std::sync::atomic::Ordering::Release);
                 let source = extractor_source;
@@ -2519,8 +2524,9 @@ pub async fn warm_vtt_with_store(
     if matches!(try_store_vtt(dir, file, index, stored).await, Ok(Some(_))) {
         return;
     }
+    let claim = FlightClaim::of(stored, SUBTITLE_WARM_UP.class);
     let stored = stored.clone();
-    warm_vtt_with(dir, file, index, move |tmp, file, index| async move {
+    warm_vtt_with(dir, file, index, claim, move |tmp, file, index| async move {
         let request = stored.foreground_source_request(&file, "subtitle-warmup");
         crate::source_custody::with_request(request, async {
             if extract_vtt_without_demux(&tmp, &file, index, SUBTITLE_WARM_UP).await? {
@@ -2546,8 +2552,13 @@ const SUBTITLE_WARM_UP: crate::process_control::ChildWork =
 /// The injected producer still runs behind the production warmup and
 /// extraction registries, so cancellation and single-flight semantics remain
 /// part of the exercised path.
-pub async fn warm_vtt_with<F, Fut>(dir: &Path, file: &MediaFile, index: i64, extract: F)
-where
+pub async fn warm_vtt_with<F, Fut>(
+    dir: &Path,
+    file: &MediaFile,
+    index: i64,
+    claim: Option<FlightClaim>,
+    extract: F,
+) where
     F: FnOnce(PathBuf, MediaFile, i64) -> Fut + Send + 'static,
     Fut: Future<Output = Result<(), String>> + Send + 'static,
 {
@@ -2562,7 +2573,7 @@ where
     let dir = dir.to_owned();
     let file = file.clone();
     tokio::spawn(async move {
-        let _ = ensure_vtt_with(&dir, &file, index, extract).await;
+        let _ = ensure_vtt_with(&dir, &file, index, claim, extract).await;
         warmups().lock().await.remove(&cached);
     });
 }
@@ -2572,19 +2583,22 @@ async fn ensure_vtt_with<F, Fut>(
     dir: &Path,
     file: &MediaFile,
     index: i64,
+    claim: Option<FlightClaim>,
     extract: F,
 ) -> Result<PathBuf, String>
 where
     F: FnOnce(PathBuf, MediaFile, i64) -> Fut + Send + 'static,
     Fut: Future<Output = Result<(), String>> + Send + 'static,
 {
-    ensure_vtt_bounded(dir, file, index, ExtractionLimits::default(), extract).await
+    let cached = vtt_path(dir, file, index);
+    ensure_vtt_at(cached, dir, file, index, ExtractionLimits::default(), claim, extract).await
 }
 
 /// One extraction per cache key. The extraction itself lives in an owned
 /// task, rather than in the HTTP request awaiting it: if AVPlayer times out or
 /// a client cancels, ffmpeg still publishes the completed sidecar and every
 /// concurrent waiter observes that same result.
+#[cfg(test)]
 async fn ensure_vtt_bounded<F, Fut>(
     dir: &Path,
     file: &MediaFile,
@@ -2597,7 +2611,67 @@ where
     Fut: Future<Output = Result<(), String>> + Send + 'static,
 {
     let cached = vtt_path(dir, file, index);
-    ensure_vtt_at(cached, dir, file, index, limits, extract).await
+    ensure_vtt_at(cached, dir, file, index, limits, None, extract).await
+}
+
+/// What a caller brings to a flight it may start or join: where the
+/// producer takes its one CPU thread, and whether a viewer is waiting.
+///
+/// The class is the caller's [`ChildWork`](crate::process_control::ChildWork)
+/// class, which the caller already chose for the ffmpeg it would run: a
+/// realtime caller waits for capacity as foreground work; a background one
+/// (warm-up, an offline package) takes a thread only beside work that fits.
+#[derive(Clone)]
+pub struct FlightClaim {
+    admission: crate::subtitle_source::FlightAdmission,
+    foreground: bool,
+}
+
+impl FlightClaim {
+    /// The claim of a caller reading through `stored`, or none when the
+    /// access carries no admission (tests and tools run unadmitted).
+    pub(crate) fn of(
+        stored: &crate::subtitle_source::StoreAccess,
+        class: crate::process_control::ChildClass,
+    ) -> Option<Self> {
+        stored.flight_admission().map(|admission| Self {
+            admission: admission.clone(),
+            foreground: class == crate::process_control::ChildClass::Realtime,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        admission: crate::subtitle_source::FlightAdmission,
+        foreground: bool,
+    ) -> Self {
+        Self {
+            admission,
+            foreground,
+        }
+    }
+}
+
+/// Take the producer's CPU thread before it runs ffmpeg.
+///
+/// Waits at most the extraction's own timeout. The class is re-read from the
+/// flight on every poll: a viewer that joins a background flight raises it.
+/// `None` is a refusal, which the caller must answer as pending, never as a
+/// failure to remember.
+async fn admit_flight(
+    claim: &FlightClaim,
+    flight: &Extraction,
+    limits: ExtractionLimits,
+) -> Option<crate::admission::TranscodePermit> {
+    let budget = claim.admission.budget().await;
+    let deadline = tokio::time::Instant::now() + limits.timeout;
+    plurxd_admission::request_helpers::admit_escalating_helper(
+        claim.admission.admissions(),
+        budget,
+        deadline,
+        || flight.foreground_wanted(),
+    )
+    .await
 }
 
 /// The same machinery against a caller-chosen cache key.
@@ -2613,6 +2687,7 @@ async fn ensure_vtt_at<F, Fut>(
     file: &MediaFile,
     index: i64,
     limits: ExtractionLimits,
+    claim: Option<FlightClaim>,
     extract: F,
 ) -> Result<PathBuf, String>
 where
@@ -2629,7 +2704,8 @@ where
     let directory = plurx_core::fs_secure::SecureDirectory::open(dir)
         .await
         .map_err(|error| format!("opening subtitle cache: {error}"))?;
-    let (flight, owner) = match enlist(&cached, limits.max_sidecar_bytes).await {
+    let foreground = claim.as_ref().is_some_and(|claim| claim.foreground);
+    let (flight, owner) = match enlist(&cached, limits.max_sidecar_bytes, foreground).await {
         Flight::Published => return Ok(cached),
         // An in-flight extraction outranks the memo; a remembered failure
         // outranks starting the scan over again.
@@ -2644,13 +2720,38 @@ where
         let flight_for_task = Arc::clone(&flight);
         let file = file.clone();
         tokio::spawn(async move {
+            // The thread is taken here, inside the flight, so it is held for
+            // the extraction however many callers wait or walk away, and
+            // handed back only after `publish_extraction` has reaped ffmpeg.
+            let permit = match &claim {
+                None => None,
+                Some(claim) => match admit_flight(claim, &flight_for_task, limits).await {
+                    Some(permit) => Some(plurxd_admission::request_helpers::HelperPermitKeeper::new(permit)),
+                    None => {
+                        tracing::info!(
+                            file_id = file.id,
+                            index,
+                            "no CPU thread came free for a subtitle extraction; answering pending"
+                        );
+                        // Not a failure of the track: no negative memo, so
+                        // the next request tries again.
+                        settle_flight(
+                            &flight_for_task,
+                            &cached_for_task,
+                            Err(sidecar_pending_error("waiting for a CPU thread for this track")),
+                        )
+                        .await;
+                        return;
+                    }
+                },
+            };
             let started = std::time::Instant::now();
             tracing::info!(
                 file_id = file.id,
                 index,
                 "extracting embedded text subtitle to the sidecar cache"
             );
-            let result = publish_extraction(
+            let publish = publish_extraction(
                 &directory,
                 &cached_for_task,
                 &tmp,
@@ -2658,8 +2759,18 @@ where
                 index,
                 limits,
                 extract,
-            )
-            .await;
+            );
+            let result = match &permit {
+                Some(keeper) => {
+                    plurx_core::process::bounded::with_original_work_keeper(
+                        Arc::clone(keeper) as Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>,
+                        publish,
+                    )
+                    .await
+                }
+                None => publish.await,
+            };
+            drop(permit);
             match &result {
                 Ok(_) => {
                     tracing::info!(
@@ -2682,13 +2793,18 @@ where
                     remember_failure(&cached_for_task, why, limits.negative_ttl).await;
                 }
             }
-            *flight_for_task.result.lock().await = Some(result);
-            extractions().lock().await.remove(&cached_for_task);
-            flight_for_task.ready.notify_waiters();
+            settle_flight(&flight_for_task, &cached_for_task, result).await;
         });
     }
 
     join_flight(&flight, limits.join_budget).await
+}
+
+/// Publish a flight's answer to its waiters and unregister the key.
+async fn settle_flight(flight: &Extraction, cached: &Path, result: Result<PathBuf, String>) {
+    *flight.result.lock().await = Some(result);
+    extractions().lock().await.remove(cached);
+    flight.ready.notify_waiters();
 }
 
 /// Wait for whoever owns this key to publish an answer, or give the caller
@@ -2778,7 +2894,7 @@ where
         Ok(None) => return WindowExtractionOutcome::Complete(Ok(cached)),
         Err(why) => return WindowExtractionOutcome::Complete(Err(why)),
     };
-    let (flight, owner) = match enlist(&cached, limits.max_sidecar_bytes).await {
+    let (flight, owner) = match enlist(&cached, limits.max_sidecar_bytes, false).await {
         Flight::Published => return WindowExtractionOutcome::Complete(Ok(cached)),
         Flight::Remembered(why) => return WindowExtractionOutcome::Complete(Err(why)),
         Flight::Join(flight) => (flight, false),

@@ -68,7 +68,26 @@ pub async fn admit_companion_helper(
     budget: usize,
     deadline: Instant,
 ) -> Option<TranscodePermit> {
+    admit_escalating_helper(admissions, budget, deadline, || false).await
+}
+
+/// Admit a one-thread helper whose class can rise while it waits.
+///
+/// It waits as a companion — no demand registered, refused while a viewer
+/// waits — until `foreground` first answers true. From then on it waits as
+/// [`admit_foreground_helper`] does until the same `deadline`. A shared piece
+/// of work that a background caller started and a viewer later joined uses
+/// this, so the viewer's wait is not parked behind the starter's class.
+pub async fn admit_escalating_helper(
+    admissions: &Admissions,
+    budget: usize,
+    deadline: Instant,
+    foreground: impl Fn() -> bool,
+) -> Option<TranscodePermit> {
     loop {
+        if foreground() {
+            return admit_foreground_helper(admissions, budget, deadline).await;
+        }
         if let Some(permit) =
             admissions.try_admit_bundle(0, budget, &ONE_THREAD, Priority::Companion)
         {
@@ -217,5 +236,28 @@ mod tests {
         assert_eq!(admissions.software_in_use(), 1);
         drop(permit);
         assert!(!admissions.live_is_waiting());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_escalating_helper_waits_as_a_companion_until_a_viewer_wants_it() {
+        let admissions = Admissions::new();
+        let maintenance = admissions
+            .try_admit_software(1, 1, Priority::Background)
+            .expect("maintenance");
+        let wanted = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (shared, flag) = (admissions.clone(), Arc::clone(&wanted));
+        let helper = tokio::spawn(async move {
+            admit_escalating_helper(&shared, 1, deadline, || flag.load(Ordering::Acquire)).await
+        });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!admissions.live_is_waiting(), "a companion registers no demand");
+        wanted.store(true, Ordering::Release);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(admissions.live_is_waiting(), "a wanted helper waits as a viewer");
+        drop(maintenance);
+        let permit = helper.await.expect("task").expect("admitted once freed");
+        assert_eq!(admissions.software_in_use(), 1);
+        drop(permit);
     }
 }

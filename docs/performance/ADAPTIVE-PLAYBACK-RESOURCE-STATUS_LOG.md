@@ -6,6 +6,43 @@ Dated qualification entries moved out of
 [ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md](ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md)
 to keep that ledger within the doc size budget. Append new dated entries here.
 
+## 2026-12-17 Subtitle extraction flight admission
+
+Subtitle extraction on the request path (the sidecar route, offline
+packages, session-start burn sources, translation input and warm-up) all
+join one detached flight per cache key (`subtitles::ensure_vtt_at`), and
+that flight ran ffmpeg with no CPU admission. The flight now takes one
+software thread inside its own task, before it runs the extractor:
+
+- A caller's class is the class it already gave its ffmpeg
+  (`ChildWork::class`). A realtime caller waits for capacity as foreground
+  work (`admit_foreground_helper`). A background caller (warm-up, an offline
+  package, translation) takes a thread only beside work that fits, as a
+  companion, and registers no viewer demand.
+- A viewer who joins a flight that a background caller started raises it.
+  The flight's admission re-reads that on every poll
+  (`admit_escalating_helper`), so the viewer is not parked behind a
+  companion wait.
+- The thread is held for the flight, not for any caller: waiters that time
+  out or walk away do not release it. It returns after the extractor has
+  finished.
+- When the extraction timeout drops ffmpeg, `BoundedDiagnosticChild`
+  reaps it on a detached task. That task now carries the spawning task's
+  original-work keeper, so the thread is released only after the reap, and
+  a failed reap is reported to the keeper. This also covers every other
+  owner that scopes a keeper around a bounded child.
+- A refusal (no thread within the extraction timeout) answers pending, and
+  is never remembered as a failure, so the next request tries again.
+  Callers with a join budget, such as session start, still get the pending
+  answer after their budget.
+- A published sidecar, a completed catalog asset and a store hit never
+  reach the flight's admission. They take no thread.
+
+Not covered: playhead window extraction (`ensure_window_owned`) runs in the
+caller's own task and is still unadmitted. Its cancellation already
+reaches the child. The same whole-budget maintenance gap as thumbnails
+applies until S1b.
+
 ## 2026-12-17 Request helper admission (chapter thumbnails)
 
 Chapter thumbnails ran ffmpeg on request with no CPU admission. (Artwork
@@ -50,12 +87,8 @@ Before this change thumbnails ran unaccounted beside both. The maintenance
 case closes when those passes are measured and claim their real threads
 (S1b). Ask A-D366E524 records the choice.
 
-Not covered yet: subtitle extraction requested by offline packages, the
-sidecar route, burn-in sources, translation and warm-up. All of these join
-one detached extraction flight (`subtitles::ensure_vtt_at`) that no
-admission owns. That needs its own slice: admit inside the flight with an
-explicit foreground or companion class, escalate a companion flight when a
-viewer joins it, and never memo an admission refusal as a failure.
+Subtitle extraction flights were not covered by this change; the entry
+above covers them.
 
 ## 2026-12-16 Bounded maintenance admission (incomplete adapter)
 
