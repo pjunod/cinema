@@ -2713,7 +2713,21 @@ impl VodServe {
             None => None,
         };
         let fresh_split = pending_split.is_some();
-        let split = fresh_split || !prepared.split_soundtracks.is_empty();
+        let encoded_companion = prepared.encoding.is_some()
+            && req.vod_copy_layout.as_ref().is_some_and(|v| {
+                matches!(
+                    v,
+                    VodCopyLayout::PendingEncodedV1 | VodCopyLayout::EncodedCompanionV1 { .. }
+                )
+            });
+        let replay_companion = matches!(
+            req.vod_copy_layout,
+            Some(VodCopyLayout::EncodedCompanionV1 { .. })
+        );
+        if replay_companion && prepared.split_soundtracks.len() != 1 {
+            return Err("issued encoded companion cannot be reproduced".into());
+        }
+        let mut split = fresh_split || !prepared.split_soundtracks.is_empty();
         let current_split = req.vod_copy_layout.as_ref().is_some_and(|layout| {
             matches!(
                 layout,
@@ -2741,7 +2755,7 @@ impl VodServe {
         });
         let refuse_split =
             |reason: &str| crate::transcode::vod_refusal_error("vod_family_invalid", reason);
-        if split && (continuous || prepared.encoding.is_some()) {
+        if split && (continuous || (prepared.encoding.is_some() && !encoded_companion)) {
             return Err(crate::transcode::vod_refusal_error(
                 "vod_family_invalid",
                 "split soundtracks require an indexed copy video",
@@ -2754,7 +2768,7 @@ impl VodServe {
             fences.viewer.as_ref(),
             None,
             fences.expected_attempt.map(|(rendition, _)| rendition),
-            !continuous && !split,
+            !continuous && (!split || encoded_companion),
             AttachmentPurpose::Playback,
             pending_split,
         );
@@ -2812,6 +2826,29 @@ impl VodServe {
             };
             #[cfg(not(unix))]
             let prepared_truehd = false;
+            if encoded_companion {
+                // The encoded window remains the sole owner of video and its
+                // fallback. Do not re-enter a hardware start's build gate.
+                let aligned = initial_build_guard.is_none()
+                    && rendition.source_object_version()
+                        == Some(soundtrack.source_object_version.as_str())
+                    && Arc::get_mut(&mut soundtrack)
+                        .and_then(|encoding| {
+                            let grid = encoding.grid;
+                            encoding.shared_audio.as_mut()?.align_to_encoded_video(
+                                &rendition.plan,
+                                file.duration_ms?,
+                                grid,
+                            )
+                        })
+                        .is_some();
+                if !aligned {
+                    if replay_companion {
+                        return Err(refuse_split("issued companion clock or source changed"));
+                    }
+                    continue;
+                }
+            }
             if current_split && !prepared_truehd {
                 let duration_ms = file.duration_ms.unwrap_or_default();
                 let aligned = Arc::get_mut(&mut soundtrack).and_then(|encoding| {
@@ -2857,8 +2894,11 @@ impl VodServe {
                 None,
                 false,
             );
-            let attachment = before_split_deadline(split_deadline, audio)
-                .await
+            let attached = before_split_deadline(split_deadline, audio).await;
+            if encoded_companion && !replay_companion && attached.is_err() {
+                continue;
+            }
+            let attachment = attached
                 .map_err(|error| {
                     if current_split {
                         refuse_split(&error)
@@ -2870,7 +2910,10 @@ impl VodServe {
             split_renditions.push(Arc::clone(&attachment.rendition));
             drop(attachment);
         }
-        if split && !rendition.recipe.audio_excluded {
+        if encoded_companion {
+            split = !split_renditions.is_empty();
+        }
+        if split && !encoded_companion && !rendition.recipe.audio_excluded {
             return Err(crate::transcode::vod_refusal_error(
                 "vod_family_invalid",
                 "split soundtracks require the video-only copy",
@@ -2923,6 +2966,11 @@ impl VodServe {
             }
         }
         let mut private_media = if continuous || split {
+            // A companion is a child only. The paired root has its own
+            // reservation and reader, including retained-output authority.
+            if encoded_companion {
+                media.retain(|child| !Arc::ptr_eq(child, &rendition));
+            }
             // Encoded roles reserve their credit atomically. A split copy's
             // shared video is a copy and holds no encode credit.
             let unreserved = |child: &Arc<Rendition>| {

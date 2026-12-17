@@ -277,6 +277,9 @@ dependencies {
     implementation(libs.zxing.core)
     implementation(libs.firebase.messaging)
     implementation(libs.androidx.core.ktx)
+    // The fold's posture and position (ui/WindowFold.kt). Already on the
+    // runtime classpath through Compose; declared because the app reads it.
+    implementation(libs.androidx.window)
     implementation(libs.androidx.profileinstaller)
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))

@@ -1706,7 +1706,13 @@ pub fn vod_copy_layout_heap_bytes(layout: &VodCopyLayout) -> Option<usize> {
         | VodCopyLayout::Muxed
         | VodCopyLayout::PendingEncodedV1
         | VodCopyLayout::EncodedMuxed => Some(0),
-        VodCopyLayout::EncodedSplitV1 {
+        VodCopyLayout::EncodedCompanionV1 {
+            producer_id,
+            video_rendition_id,
+            video_init_id,
+            soundtrack,
+        }
+        | VodCopyLayout::EncodedSplitV1 {
             producer_id,
             video_rendition_id,
             video_init_id,

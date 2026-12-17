@@ -857,8 +857,11 @@ class Controller internal constructor(
     val currentSessionIsVod: Boolean get() = sessionIsVod
 
     private var currentMediaSessionTransport: Player? = null
+    // Its own id: moving from one video to the next composes the next
+    // player before the last is disposed, and two sessions with Media3's
+    // default empty id cannot coexist ("Session ID must be unique").
     private val mediaSession = MediaSession.Builder(context.applicationContext,
-        mediaSessionTransport(player, null)).build()
+        mediaSessionTransport(player, null)).setId(playerMediaSessionId()).build()
     init {
         if (plan.isAudioOnly) PlaybackService.attach(context, mediaSession)
     }
@@ -8283,3 +8286,6 @@ internal class SeekDeferredBehindSwitch {
         return seek
     }
 }
+
+/** A media session id no other live player session holds. */
+internal fun playerMediaSessionId(): String = "plurx-player-${java.util.UUID.randomUUID()}"

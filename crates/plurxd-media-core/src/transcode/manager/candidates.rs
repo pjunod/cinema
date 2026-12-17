@@ -2433,6 +2433,9 @@ pub(super) fn processed_audio_client_compatible(
                 sample_rate,
                 ..
             } => claim.sinks.iter().any(|sink| {
+                if sink.limits.is_some() {
+                    return &sink.codec == codec && sink.admits_encoded(*channels, *sample_rate);
+                }
                 &sink.codec == codec
                     && sink.channel_ceiling() >= *channels
                     && sink.sample_rates_hz.contains(sample_rate)
