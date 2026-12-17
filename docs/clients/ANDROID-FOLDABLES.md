@@ -377,8 +377,180 @@ What is not proven: whether closing a Razr with the remote open pauses the
 activity on the way to the cover screen. A pause ends the remote's session
 by design (`sceneChanged`), and that has to be read off the phone.
 
-## 8. What an emulator cannot show
+## 8. Sleep timer
+
+The player's Settings panel offers a sleep timer on every touch window, for
+the library player (video and audiobooks) and for downloads; a television
+has none. Choices: Off, 15, 30, 45 and 60 minutes, and End of this episode
+(film, or part of an audiobook). The bedside and listening views open the
+same choices from their own control.
+
+`player/SleepTimer.kt` is a pure state machine on the monotonic clock
+(`SystemClock.elapsedRealtime`), tested in `SleepTimerTest`. A minute timer
+keeps counting while the video is paused; End of this item counts the
+item's own position. Over the last 10 seconds the player's own volume fades
+to nothing; at zero the player is paused as a viewer pause (so progress is
+saved by the screen's ordinary pause listener and `PlayerScreenOn` lets the
+screen sleep), the volume is restored, and an item that ended under End of
+this item does not move on to the next one (`holdsNext`, also for an
+audiobook's next part) until the viewer plays again. A touch anywhere during
+the fade brings the volume back and offers "15 more minutes" or "Turn off
+timer"; unanswered for a minute, the fade starts again and then stops.
+
+The timer is owned by `PlaybackCarry`, above any one player screen: the
+next episode's screen is composed before the last is disposed, so the
+timer outlives autoplay, and when the last player screen leaves, playback
+is over and the timer, the bedside view and listening are reset. The sampler
+is a coroutine of the player screen; Compose pauses frames, not coroutines,
+when the activity stops, so it keeps running with the screen off. The volume
+it writes is carried across a prepared replacement like any other volume.
+
+## 9. Bedside view
+
+A clamshell propped like a tent on its cover screen becomes a bedside clock
+that plays something (`player/BedsideView.kt`). It is another arrangement
+over the same `PlayerView`: the picture's insets drop to none, the view is
+switched to zoom so the picture fills the window, and the view draws over it
+a 50% scrim, the clock at 72 dp with the full date under it (the device's 12
+or 24 hour setting), the sleep timer as an accent pill ("Stops in 18 min",
+"Sleep timer" when none runs) that opens the choices, and at the bottom a
+64 dp accent pause, the title, a thin progress line, "29 min left" and
+Watch. The clock is a face: it keeps its size at any text scale. Over the
+timer's last ten minutes the scrim darkens from 50% to 85%
+(`bedsideScrimAlpha`), and every two minutes the content moves within 4 dp
+round an eight-step loop (`burnInShift`) so an OLED does not keep one
+pattern. The screen stays on while it plays and sleeps when the timer stops
+it.
+
+**Propped.** `ui/HingeAngle.kt` reads the public hinge-angle sensor
+(`Sensor.TYPE_HINGE_ANGLE`, API 30, no permission) in one place beside
+`WindowFold.kt`, and only on a device with a hinge
+(`PackageManager.FEATURE_SENSOR_HINGE_ANGLE`, or a fold already seen) while
+a cover-sized window or the close preference needs it.
+`proppedLikeTent` is true for a cover-sized window (`shortWindow`) with no
+fold in it while the hinge reads 30 to 150 degrees, and stays true until it
+leaves 25 to 160. A device without the sensor, or one that reports nothing,
+is never propped; the manual doors below still work.
+
+**The first tent is an offer, not a takeover.** Propped, the ordinary cover
+player stays and shows a labelled "Bedside" control (the moon and the word)
+in the picture's corner. Tapping it, or choosing a sleep timer on the cover
+screen, opens the bedside view and remembers that (`bedsideOnTent`, off by
+default), so later tents open it by themselves; leaving the tent ends a view
+the tent opened (`bedsideAfterPosture`). Watch (or Back) leaves the view and
+clears the memory, so a viewer who watches films in tent mode is not dimmed
+every time. Unpropped, the moon in the cover transport opens the view
+without touching the memory. Opening the phone leaves it.
+
+The cover transport has no room beside the title for more options, so the
+moon and Listen sit at either end of its buttons row (`ButtonsBetween`),
+only on a device with a hinge; a docked transport (408 dp clamshell dock: at
+most seven 48 dp options) gets neither, and has both in its Settings panel.
+
+## 10. Close it and keep listening
+
+Closing the phone must never surprise someone who closes it to stop. So
+keeping the sound is the viewer's choice, in two ways:
+
+- **Listen**, the per-video path: in the overlay's options and the cover's
+  buttons row on a foldable, and in the Settings panel. The picture goes off
+  at once and the sound goes on, whatever the hinge or the lock button does
+  next, until Watch on this screen (or Back, or picture in picture).
+- **"When you close the phone"**: Stop (the default, what closing always
+  did), Keep listening with headphones, Keep listening always. In Settings →
+  Playback and in the player's Settings panel, only on a device with a hinge.
+  "With headphones" asks the media route at the moment of closing
+  (`AudioManager.getAudioDevicesForAttributes` from API 33, otherwise the
+  connected outputs): wired, USB, Bluetooth A2DP, LE headsets and hearing
+  aids count; the speaker and LE speakers, HDMI, line out and car buses do
+  not. A classic Bluetooth speaker or car kit cannot be told from headphones:
+  both are A2DP and the device class needs a Bluetooth permission the app
+  does not hold, so they count as headphones.
+
+**What closing is** (`ClosingWatch`). A movement, never a state: the hinge
+reading falling to 10 degrees or less, or, without a reading, the fold
+moving toward shut (flat to half open, or half open to gone), within 1.5 s
+of the activity stopping or of the fold leaving a window that stays on
+screen (the cover screen). A reading above 90 degrees rules a close out.
+
+| What the viewer does | Stop (default) | Keep listening | Listen chosen |
+|---|---|---|---|
+| Closes the phone, screen goes off | pauses, as always | sound continues, screen off | sound continues |
+| Closes it, the app goes on to the cover screen | plays on with the picture, as always | listening view on the cover | listening view on the cover |
+| Opens it again | as always | picture back, same session | still listening until Watch |
+| Lock button, phone open | pauses, as always | pauses, as always | sound continues |
+| Lock button, already closed on the cover screen | pauses, as always | pauses, as always | sound continues |
+| Home or switching apps | as always: picture in picture where the player offers it, otherwise it pauses | as always | picture in picture, which ends listening; without it, sound continues |
+| Headphones unplugged | pauses (becoming-noisy, on for video too) | pauses | pauses |
+
+"Keep listening with headphones" is "Stop" when nothing counted as
+headphones is the route at the moment of closing.
+
+**How the sound keeps going.** `Controller.setListening` is the one switch.
+For the presentation contract the picture being off is the hidden page
+(`surfaceOwner.hidden`): no frame is owed, so the first-frame and
+presentation proofs, frame-drop telemetry (`autoDecodePressure`), quality
+adaptation and the continuous family's observation deadline are paused, as
+they are behind a stopped activity, and report no failure. The sound is
+still owed, so `audible()` (seen, or heard with the picture off) keeps the
+stall guard's open-stall tracker and its recovery, and the target
+presentation deadline, running; a seek or a recovery made with the picture
+off settles on the audio clock as an audio plan's does
+(`settleAudioPlaybackIntentIfPresented`), and playing establishes playback
+without a first frame. The server's session and its heartbeat see ordinary
+playback: the control reporter does not read visibility, and progress is
+reported every 10 s while playing. `lifecyclePlaybackTransition` takes
+`listening`: no owner pause, and an owner pause a close raced is lifted.
+
+The media service (`PlaybackService`) must be attached before the app is in
+the background, where a foreground service may not start. Listen attaches it
+when chosen, with the activity on screen; a viewer whose close preference is
+not Stop has it attached for the whole playback, so a video then shows the
+media notification while it plays. The player takes a network wake lock
+while listening, carried to a prepared successor. The decision is taken in
+the player's own lifecycle observer, before the controller hears of the
+stop, because a stopped activity's composition is paused.
+
+Opening the phone, or Watch on this screen, gives the picture back at once:
+the player never lost its session or its `PlayerView`, so nothing reopens
+and quality is not re-decided. The video track is not disabled while
+listening: decoding goes on into Media3's placeholder surface (or a warm
+output) with the screen off, which costs battery, but re-enabling a
+disabled track re-buffers from a key frame and goes through this player's
+own track and recipe ownership, which is neither the same moment nor safe.
+
+The listening view (`player/ListeningView.kt`) says where the sound is going
+("Picture off. Sound continues in your headphones." or "on the phone's
+speaker", from the live route), shows the poster, title and series, progress
+with times, back 10, a 72 dp accent pause and forward 10, and Watch on this
+screen and Sleep timer. On the cover the artwork sits beside the details;
+on a taller window it is one centred column. The screen may sleep while
+listening.
+
+**Autoplay.** With the window on screen (the cover's listening view, or
+Listen on an open phone) the next episode starts with the picture still off.
+With the screen off it does not start until the screen is on again: the next
+episode's player is created by composition, and Compose pauses composition
+while the activity is stopped. The episode ends, the sound stops, and the
+next one starts when the phone is opened or woken.
+
+**Downloads** behave the same through the same layer and a media session
+built only when listening needs it. The downloads player had no lifecycle
+handling at all and played on, without a service, when the app went to the
+background; it now pauses when stopped and resumes on return, like the
+library player, unless the viewer chose to listen.
+
+Live TV is unchanged; audiobooks already play on with the screen off.
+
+## 11. What an emulator cannot show
 
 Dolby Vision and HDR output, the real hinge's sensor timing, and the outer
-screen's exact density all need the phone. The emulator checks are listed in
+screen's exact density all need the phone. So do: whether the hinge sensor
+reports at all and how its readings, the fold readings and the activity stop
+are ordered when the phone shuts (the 1.5 s closing window is a guess);
+whether a foreground media service started while the activity was visible
+keeps a video's sound with the screen off on each maker's power management;
+the tent angles at which a clamshell's cover screen shows the app; the
+route a real Bluetooth device reports; and the battery cost of decoding
+video into no surface. The emulator checks are listed in
 the pull request that built this.

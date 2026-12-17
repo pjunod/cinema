@@ -238,6 +238,8 @@ private class Plan(
      * sends. HLS sessions describe theirs on the session status instead.
      */
     val decisionSentStream: kotlinx.serialization.json.JsonElement? = null,
+    /** The poster the listening view shows. */
+    val artwork: String? = null,
 ) : PlanLike {
     fun globalPosition(localPositionMs: Long): Long =
         audiobookGlobalPosition(localPositionMs, progressOffsetMs)
@@ -335,6 +337,7 @@ private suspend fun loadPlan(
             isAudioOnly = detail.item.isAudiobook,
             requestedQuality = requestedQuality,
             decisionSentStream = decision.sent_stream,
+            artwork = tv.plurx.app.ui.components.imageUrl(detail.item.poster ?: detail.item.backdrop),
         )
     }
 }
@@ -923,7 +926,7 @@ private fun PlayerContent(
     val controlFocus = remember { PlayerControlFocus() }
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
     val screenOn = remember(controller) {
-        PlayerScreenOn(view = { playerView }, player = { controller.player }, isVideo = !plan.isAudioOnly)
+        PlayerScreenOn(view = { playerView }, player = { controller.player }, isVideo = !plan.isAudioOnly, listening = { PlaybackCarry.listen != null })
     }
     var isInPip by remember(activity) {
         mutableStateOf(
@@ -974,6 +977,38 @@ private fun PlayerContent(
     // drag then never ends. Nothing was chosen, so the preview is dropped.
     LaunchedEffect(stage::class) { pendingMs = null }
     val shortOverlay = stage == PlayerStage.Overlay && stageNode != null && shortWindow(stageNode.width, stageNode.height, television)
+    // The sleep timer, the bedside view and listening (PlayerNight.kt).
+    val coverWindow = stageNode != null && shortWindow(stageNode.width, stageNode.height, television)
+    val night = rememberFoldNight(
+        target = remember(controller) {
+            object : ListenTarget {
+                override fun setListening(on: Boolean) {
+                    controller.setListening(on)
+                    screenOn.sync()
+                }
+                override fun holdBackground(hold: Boolean) = controller.holdBackgroundService(hold)
+            }
+        },
+        eligible = !television && !plan.isAudioOnly,
+        coverWindow = coverWindow,
+        pictureInPicture = isInPip,
+        behaviour = preferences.closeBehaviour,
+        bedsideOnTent = preferences.bedsideOnTent,
+    )
+    val bedsideUp = PlaybackCarry.bedside != null && coverWindow && PlaybackCarry.listen == null
+    val sleepItem = sleepItemNoun(episode = plan.subtitle != null, audio = plan.isAudioOnly)
+    val sleepTarget = remember(controller) {
+        object : SleepTarget {
+            override val positionMs get() = controller.realPosition()
+            override val durationMs get() = plan.durationMs
+            override val playing get() = controller.player.isPlaying
+            override var volume: Float
+                get() = controller.player.volume
+                set(value) { controller.player.volume = value }
+            override fun pause() { if (playbackIntent.playbackRequested) controller.playPause() }
+        }
+    }
+    if (!television) SleepTimerDriver(sleepTarget)
     val companionHidden = !stage.hasCompanion && stageFor(companionShown = true).hasCompanion
     // The transport is on screen while docked or while the viewer's chrome is
     // up. Read through a State, so a timer or callback started in another
@@ -1384,6 +1419,7 @@ private fun PlayerContent(
     DisposableEffect(controller, playbackLifecycleOwner, componentActivity) {
         val lifecycle = playbackLifecycleOwner.lifecycle
         fun updateForeground() {
+            night.beforeForeground(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
             controller.setPresentationForeground(
                 lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED),
                 inPictureInPicture = componentActivity?.let(::isInPictureInPicture) == true,
@@ -1411,7 +1447,9 @@ private fun PlayerContent(
                 if (state == Player.STATE_ENDED) {
                     vm.postProgress(itemId, plan.globalPosition(plan.durationMs), plan.progressDurationMs, method = controller.deliveryMode)
                     controlsVisible = true
-                    if (plan.nextAudiobookPartId != null) {
+                    // A sleep timer set for the end of this item stops here.
+                    if (PlaybackCarry.sleep.holdsNext) Unit
+                    else if (plan.nextAudiobookPartId != null) {
                         playNext(PlaybackTarget(itemId, plan.nextAudiobookPartId, 0))
                     } else if (autoplayNext && !findingNext) {
                         findingNext = true
@@ -1624,7 +1662,7 @@ private fun PlayerContent(
     val infoOpen = panel == PlayerPanel.Info && !isInPip && blockingFault == null
     // The phone sheet leaves the picture clear and the picture refits above it;
     // the television panel lies over the picture and only moves captions.
-    val stageInsets = stage.pictureInsets(stageNode?.height ?: 0.dp)
+    val stageInsets = if (bedsideUp) androidx.compose.foundation.layout.PaddingValues() else stage.pictureInsets(stageNode?.height ?: 0.dp)
     val pictureInsets = combinedInsets(stageInsets, playbackInfoPictureInsets(infoOpen, infoSurface))
     val captionInsets = playbackInfoCaptionInsets(infoOpen, infoSurface)
     // A progressive remux describes what it sends at /stream/{id}/status, keyed
@@ -1678,6 +1716,7 @@ private fun PlayerContent(
             .then(stageNodeModifier)
             .semantics { testTagsAsResourceId = true }
             .testTag(controller.lastTimeToFirstFrameMs?.let { "plurx-first-frame-$it" } ?: "plurx-first-frame-pending")
+            .sleepTimerTouches { sleepTarget }
             .focusRequester(surfaceFocusRequester)
             .focusable()
             .dockDimInput(dimmer)
@@ -1712,6 +1751,8 @@ private fun PlayerContent(
                 }
                 screenOn.sync(view)
                 playerView = view
+                // The bedside view's picture fills the window under its scrim.
+                view.resizeMode = if (bedsideUp) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
                 // On a television the panel covers the trailing 40%: the
                 // player's own captions move into what stays visible.
                 val captionEnd = (captionInsets.calculateEndPadding(LayoutDirection.Ltr).value * view.resources.displayMetrics.density).roundToInt()
@@ -1796,7 +1837,7 @@ private fun PlayerContent(
             }
         }
 
-        if (stage.docked && !isInPip) PlayerDockBackdrop(stage)
+        if (stage.docked && !isInPip && !bedsideUp) PlayerDockBackdrop(stage)
         if (stage.hasCompanion && !isInPip && panel == null && blockingFault == null) {
             PlayerCompanionPanel(
                 vm = vm,
@@ -1854,9 +1895,10 @@ private fun PlayerContent(
                 onDismiss = { enhancementJob = null },
             )
         }
-        if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null)) {
+        if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null) && !nightCovers(coverWindow)) {
             Controls(
                 stage = stage,
+                foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, night.propped, stage.docked && stage !is PlayerStage.Cover)),
                 window = stageNode?.let { DpSize(it.width, it.height) } ?: DpSize.Zero,
                 onNextEpisode = tabletopNext?.let { next -> { playNext(next) } },
                 onShowCompanion = if (companionHidden) { { vm.setPlayerCompanion(true) } } else null,
@@ -1963,13 +2005,24 @@ private fun PlayerContent(
             armed = dockDimArmed(
                 tabletop = stage is PlayerStage.Tabletop, playing = isPlaying,
                 waiting = findingNext || progressFault != null, failed = blockingFault != null,
-                panelOpen = panel != null || remoteTrackMenu != null || enhancementJob != null || stripPinned,
+                panelOpen = panel != null || PlaybackCarry.listen != null || remoteTrackMenu != null || enhancementJob != null || stripPinned,
                 scrubbing = pendingMs != null,
                 skipOffered = activeMarker != null && !(preferences.autoSkip && activeMarker.isAutoSkipEligible),
                 touchExploration = touchExplorationOn(),
             ),
             interaction = lastInteraction, stage = stage, title = playerHeading(plan.title, plan.subtitle),
             positionMs = positionMs, durationMs = plan.durationMs, touchpad = touchpad.on,
+        )
+        if (!isInPip && blockingFault == null && !television) PlayerNightLayer(
+            night = night,
+            coverWindow = coverWindow,
+            playback = NightPlayback(
+                title = plan.title, series = plan.subtitle, artwork = plan.artwork, item = sleepItem,
+                positionMs = positionMs, durationMs = plan.durationMs, isPlaying = isPlaying,
+                onPlayPause = { controller.playPause() }, onSeekBy = controller::seekBy,
+            ),
+            transportShown = controlsVisible && panel == null,
+            onRememberBedside = vm::setBedsideOnTent,
         )
 
         when (if (isInPip || blockingFault != null) null else panel) {
@@ -2030,6 +2083,19 @@ private fun PlayerContent(
                     panel = null
                     poke()
                     focus(panelOpener)
+                },
+                extra = {
+                    if (!television) NightSettings(
+                        hinge = night.hinge, item = sleepItem,
+                        behaviour = preferences.closeBehaviour, onBehaviour = vm::setCloseBehaviour,
+                        onTimerChosen = { choice ->
+                            if (bedsideAfterTimer(choice, night.hinge, coverWindow, PlaybackCarry.listen != null)) {
+                                PlaybackCarry.bedside = BedsideReason.Manual
+                                vm.setBedsideOnTent(true)
+                            }
+                        },
+                        onDismiss = { panel = null },
+                    )
                 },
             )
             PlayerPanel.Info -> if (playbackInfo != null) PlaybackInfoHost(
@@ -2175,6 +2241,8 @@ internal fun Controls(
     onNextEpisode: (() -> Unit)? = null,
     /** Tabletop: the switch to the touchpad and the pad's state (PlayerTouchpad.kt). */
     touchpad: DockTouchpad? = null,
+    /** A foldable's Listen and Bedside (PlayerNight.kt): in the overlay's options and the cover's buttons row. */
+    foldOptions: List<PlayerOption> = emptyList(),
     diagnosticGeneration: Long? = null,
     title: String,
     subtitle: String? = null,
@@ -2276,7 +2344,7 @@ internal fun Controls(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            (options + dockExtras).forEach { option ->
+            (options + dockExtras + foldOptions).forEach { option ->
                 TvIconButton(onClick = option.onClick, modifier = option.modifier) {
                     Icon(option.icon, contentDescription = option.description, tint = Color.White)
                 }
@@ -2365,7 +2433,7 @@ internal fun Controls(
                 }
             },
             timeline = { Timeline(it) },
-            buttons = { Buttons(it, filled = true) },
+            buttons = { if (stage is PlayerStage.Cover) ButtonsBetween(foldOptions) { Buttons(it, filled = true) } else Buttons(it, filled = true) },
             notice = notice,
             pad = pad?.takeIf { it.on }?.let { touch ->
                 { modifier ->
@@ -2392,7 +2460,7 @@ internal fun Controls(
                 onClose = onClose,
                 options = options,
                 timeline = { Timeline(it) },
-                buttons = { Buttons(it, filled = true) },
+                buttons = { ButtonsBetween(foldOptions) { Buttons(it, filled = true) } },
                 notice = notice,
                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(VideoChrome.background),
             )
@@ -2647,6 +2715,8 @@ private fun PlayerSettings(
     retainOutput: Boolean,
     onRetainOutput: (Boolean, () -> Unit) -> Unit,
     onDismiss: () -> Unit,
+    /** The sleep timer and, on a foldable, Listen and the close preference. */
+    extra: @Composable ColumnScope.() -> Unit = {},
 ) {
     val preferences by vm.preferences.collectAsStateWithLifecycle()
     var retain by remember(retainOutput) { mutableStateOf(retainOutput) }
@@ -2707,6 +2777,7 @@ private fun PlayerSettings(
         if (retainFailed) {
             Text("Could not update this playback. Playback continues.", color = Muted, style = MaterialTheme.typography.labelMedium)
         }
+        extra()
     }
 }
 

@@ -193,4 +193,19 @@ data class ViewerPreferences(
      * overrides the switch.
      */
     val preparedReplacement: Boolean = true,
+    /** On a foldable: what closing the phone during a video does (ANDROID-FOLDABLES.md). */
+    val closeBehaviour: CloseBehaviour = CloseBehaviour.Stop,
+    /** Propped like a tent, open the bedside view without asking; set by choosing it there. */
+    val bedsideOnTent: Boolean = false,
 )
+
+/** What closing a foldable during a video does. Stop is what it always did. */
+enum class CloseBehaviour(val storageValue: String, val label: String) {
+    Stop("stop", "Stop"),
+    Headphones("headphones", "Keep listening with headphones"),
+    Always("always", "Keep listening always");
+
+    companion object {
+        fun fromStorage(value: String?): CloseBehaviour = entries.firstOrNull { it.storageValue == value } ?: Stop
+    }
+}
