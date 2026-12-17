@@ -632,6 +632,11 @@ mod foreground_admission_tests {
     async fn foreground_subtitle_admission_timeout_releases_live_waiter() {
         let admissions = Admissions::new();
         let held = background(&admissions);
+        // Viewer work fills the budget, so a helper would take headroom;
+        // spend it first to exercise the bounded wait itself.
+        let headroom = admissions
+            .try_admit_helper_headroom(2, plurxd_admission::request_helpers::HELPER_HEADROOM_CAP)
+            .expect("headroom");
         let started = tokio::time::Instant::now();
         let deadline = started + crate::admission::QUEUE_WAIT;
         assert!(admit_foreground_helper(&admissions, 2, deadline)
@@ -639,7 +644,8 @@ mod foreground_admission_tests {
             .is_none());
         assert_eq!(started.elapsed(), crate::admission::QUEUE_WAIT);
         assert!(!admissions.live_is_waiting());
-        assert_eq!(admissions.software_in_use(), 2);
+        assert_eq!(admissions.software_in_use(), 3);
+        drop(headroom);
         drop(held);
         drop(background(&admissions));
     }
@@ -648,6 +654,11 @@ mod foreground_admission_tests {
     async fn cancelled_foreground_subtitle_admission_releases_live_waiter() {
         let admissions = Admissions::new();
         let held = background(&admissions);
+        // Viewer work fills the budget, so a helper would take headroom;
+        // spend it first to exercise the bounded wait itself.
+        let headroom = admissions
+            .try_admit_helper_headroom(2, plurxd_admission::request_helpers::HELPER_HEADROOM_CAP)
+            .expect("headroom");
         let shared = admissions.clone();
         let deadline = tokio::time::Instant::now() + crate::admission::QUEUE_WAIT;
         let waiting =
@@ -663,7 +674,8 @@ mod foreground_admission_tests {
             .expect_err("cancelled admission")
             .is_cancelled());
         assert!(!admissions.live_is_waiting());
-        assert_eq!(admissions.software_in_use(), 2);
+        assert_eq!(admissions.software_in_use(), 3);
+        drop(headroom);
         drop(held);
         drop(background(&admissions));
     }
