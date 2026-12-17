@@ -2601,9 +2601,13 @@ class Controller internal constructor(
     var confirmedSplitAudio by mutableStateOf<Long?>(null)
         private set
 
-    private fun splitAudioOptions(tracks: Tracks = player.currentTracks): List<SplitHlsAudio.Option>? {
-        val session = sessionId ?: return emptyList()
-        val master = (player.currentManifest as? HlsManifest)?.multivariantPlaylist ?: return emptyList()
+    private fun splitAudioOptions(
+        tracks: Tracks = player.currentTracks,
+        owner: ExoPlayer = player,
+        id: String? = sessionId,
+    ): List<SplitHlsAudio.Option>? {
+        val session = id ?: return emptyList()
+        val master = (owner.currentManifest as? HlsManifest)?.multivariantPlaylist ?: return emptyList()
         val origin = Session.playbackAuthorization().origin
         fun owns(url: String) = preparedPlaylistOwnership(url, origin, session) == PreparedPlaylistOwnership.Owned
         if (!owns(master.baseUri)) return emptyList()
@@ -2976,10 +2980,20 @@ class Controller internal constructor(
                 // A later seek or track switch won while this request was in
                 // flight. Release this now-stale server session instead of letting
                 // its older timeline replace the current one.
+                if (localRoute != null) {
+                    var promoted = false
+                    try {
+                        val timeline = sessionPlaybackTimeline(hls, positionForPlaybackIntent())
+                        if (hls.session_id in continuousPending) return@launch
+                        promoted = stageLocalRoute(localRoute, Session.url(hls.playlist_url),
+                            timeline.attachPositionMs, if (hls.vod) 0L else timeline.baseMs, !hls.vod, hls.session_id, ::stillOwned)
+                        if (!promoted) return@launch
+                    } finally {
+                        if (!promoted) releaseOwnedSession(hls.session_id)
+                    }
+                }
                 if (hls.session_id !in continuousPending) retireContinuousForReplacement()
                 sessionCreateCoordinator.attachIfCurrent(hls, ::stillOwned) { hls ->
-                    // Read the incumbent before changing the plan, owner or origin.
-                    val destination = if (localRoute == null) ms else positionForPlaybackIntent()
                     val accepted = attempt ?: beginPlaybackAttempt("route", observedAt)
                     if (localRoute != null) installLocalDecision(localRoute)
                     sessionId = hls.session_id
@@ -2999,14 +3013,14 @@ class Controller internal constructor(
                     // The owner reporting that its recovery produced this
                     // generation; `recovering` faults are retired by it.
                     surfaceOwner.ownerSuccess(mediaMutationEpoch)
-                    val timeline = sessionPlaybackTimeline(hls, requestedStartMs = destination)
+                    val timeline = sessionPlaybackTimeline(hls, requestedStartMs = ms)
                     baseMs = timeline.baseMs
                     activeMediaPath = relativeMediaPath(hls.playlist_url)
                     val owned = continuousPending.remove(hls.session_id)
                     if (owned != null) {
                         continuousAttachment = owned.owner
                         player.setMediaSource(owned.source, timeline.attachPositionMs)
-                    } else player.setMediaItem(
+                    } else if (localRoute == null) player.setMediaItem(
                         MediaItem.fromUri(Session.url(hls.playlist_url)),
                         timeline.attachPositionMs,
                     )
@@ -3014,7 +3028,7 @@ class Controller internal constructor(
                     executionSequence?.let { sequence ->
                         markIntentExecuted(sequence, recipe)
                     }
-                    player.prepare()
+                    if (localRoute == null) player.prepare()
                     playbackTelemetry.prepared(accepted)
                     applyEffectivePlayWhenReady()
                     armTrackSelections()
@@ -3370,7 +3384,7 @@ class Controller internal constructor(
      * whatever claim [decisionCaps] holds), so the comparison waits for it.
      */
     private fun audioRouteMustWait(): Boolean =
-        playbackIntent.pendingSeek != null || preparedPlayer != null ||
+        playbackIntent.pendingSeek != null || preparedPlayer != null || retiredPlayer != null ||
             directedChangeOutstanding(directedChange) ||
             stallGuard.defersPredecessorRecovery(recipeReplacementPending = false)
 
@@ -3436,7 +3450,11 @@ class Controller internal constructor(
             mediaMutationEpoch == route.epoch && autoPresentationTarget == route.target &&
             playbackIntent.pendingSeek == null && currentRecipe().recipe == route.incumbent
 
-    private fun installLocalDecision(route: LocalRoute) {
+    private fun installLocalDecision(route: LocalRoute, changedPlayer: Boolean = true) {
+        if (changedPlayer) {
+            mediaMutationEpoch++
+            attachSurfaceGeneration()
+        }
         plan = route.next
         autoCatalog = plan.qualityCandidates
         autoRouteProtocol = plan.displayAwareAutoProtocol
@@ -3506,17 +3524,172 @@ class Controller internal constructor(
                 PlaybackMediaTransport.Direct, PlaybackMediaTransport.ProgressiveRemux -> {
                     val keepFile = recipe.desiredTransport == PlaybackMediaTransport.Direct &&
                         recipeOwnership.attachedTransport == PlaybackMediaTransport.Direct
-                    installLocalDecision(route)
                     if (keepFile) {
                         // The same file and selection stay on the player. Media3 owns output routing.
+                        installLocalDecision(route, changedPlayer = false)
                         sessionAudioClaim = decisionCaps.audio_sinks
-                    } else restartAt(position, "route")
+                    } else {
+                        val progressive = recipe.desiredTransport == PlaybackMediaTransport.ProgressiveRemux
+                        val stream = UUID.randomUUID().toString()
+                        val uri = if (progressive) remuxUri(position, route.next, route.snapshot.legacyQuery, stream)
+                            else fileContext.translatedDeliveryPath(route.next.playUrl)
+                        val origin = if (progressive) position else 0L
+                        if (!stageLocalRoute(route, uri, position - origin, origin) { !audioRouteMustWait() }) {
+                            if (localRouteCurrent(route)) settleAudioRouteReopen(false)
+                            else if (audioRouteReopen.inFlight === attempt) {
+                                audioRouteReopen.withdraw()
+                                noteAudioRouteChange()
+                            }
+                            return@launch
+                        }
+                        installLocalDecision(route)
+                        leaveSessionPlayback(restoreDirectEnhancement = !progressive)
+                        progressiveStreamIdState = stream.takeIf { progressive }
+                        activeMediaPath = relativeMediaPath(uri)
+                        baseMs = origin
+                        attachRecipe(currentRecipe())
+                        playbackTelemetry.prepared(beginPlaybackAttempt("route"))
+                        applyEffectivePlayWhenReady()
+                        armTrackSelections()
+                    }
                     settleAudioRouteReopen(true)
                 }
                 PlaybackMediaTransport.HlsCopy, PlaybackMediaTransport.HlsTranscode ->
                     openSession(position, attempt = null, executionSequence = null, localRoute = route)
             }
         }
+    }
+
+    /** A muted candidate must have the requested group before it can take focus. */
+    private fun stagedAudioSelected(next: ExoPlayer, route: LocalRoute, id: String?): Boolean {
+        val tracks = next.currentTracks
+        val groups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+        if (groups.isEmpty()) return route.next.audio.isEmpty() && route.recipe.audioIndex == null
+        if (groups.sumOf { it.length } == 1 && route.recipe.desiredTransport != PlaybackMediaTransport.Direct) {
+            return groups.single().isTrackSelected(0)
+        }
+        val index = route.recipe.audioIndex
+        val target = if (route.recipe.desiredTransport == PlaybackMediaTransport.Direct) {
+            if (index == null) return groups.singleOrNull()?.let { it.length == 1 && it.isTrackSelected(0) } == true
+            val languages = groups.flatMap { g -> (0 until g.length).map { g.getTrackFormat(it).language } }
+            val ordinal = embeddedAudioTrackIndex(index, route.next.audio, languages) ?: return false
+            trackAt(C.TRACK_TYPE_AUDIO, ordinal, tracks) ?: return false
+        } else {
+            val option = splitAudioOptions(tracks, next, id)?.singleOrNull { it.sourceIndex == index }
+                ?: return false
+            option.group to option.index
+        }
+        if (groups.any { it.mediaTrackGroup == target.first && it.isTrackSelected(target.second) }) return true
+        val override = TrackSelectionOverride(target.first, target.second)
+        if (next.trackSelectionParameters.overrides[target.first] != override) {
+            next.trackSelectionParameters = next.trackSelectionParameters.buildUpon()
+                .setOverrideForType(override)
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .build()
+        }
+        return false
+    }
+
+    /** Only a current, ready client-owned pipeline may take the incumbent's focus. */
+    private suspend fun stageLocalRoute(
+        route: LocalRoute,
+        uri: String,
+        startMs: Long,
+        originMs: Long,
+        rolling: Boolean = false,
+        candidateSession: String? = null,
+        ownsRequest: () -> Boolean,
+    ): Boolean {
+        if (!localRouteCurrent(route) || !ownsRequest() || retiredPlayer != null || preparedPlayer != null) return false
+        val built = try {
+            buildSuccessorPlayer(context, vm, plan.isAudioOnly)
+        } catch (_: Exception) {
+            return false
+        }
+        val next = built.player
+        val previous = player
+        val progressive = route.recipe.desiredTransport == PlaybackMediaTransport.ProgressiveRemux
+        val deadline = monotonicNowMs() + PREPARED_OVERLAP_BOUND_MS
+        var accepted = false
+        try {
+            preparedVideoSurfaces?.stage(next)
+            next.addAnalyticsListener(preparedSwitchAnalytics(next))
+            if (progressive) built.progressiveMediaOrigin.begin(uri, originMs)
+            val item = if (route.recipe.desiredTransport == PlaybackMediaTransport.Direct)
+                directMediaItem(uri) else MediaItem.fromUri(uri)
+            next.playWhenReady = false
+            next.setMediaItem(item, startMs)
+            next.prepare()
+            while (monotonicNowMs() < deadline && player === previous && localRouteCurrent(route) &&
+                ownsRequest() && preparedPlayer == null && retiredPlayer == null) {
+                if (next.playerError != null || next.playbackState == Player.STATE_ENDED) return false
+                if (next.playbackState == Player.STATE_READY) {
+                    if (!stagedAudioSelected(next, route, candidateSession)) {
+                        delay(16)
+                        continue
+                    }
+                    val origin = when {
+                        progressive -> built.progressiveMediaOrigin.currentOriginMs()
+                        rolling -> originMs + rollingHlsWindowOffsetMs(next, false)
+                        else -> originMs
+                    }
+                    val target = successorAttachPositionMs(origin, positionForPlaybackIntent())
+                    val surfaces = preparedVideoSurfaces
+                    when (routeAlignment(target - next.currentPosition, next.isCurrentMediaItemSeekable,
+                        previous.isPlaying, surfaces?.ready(next, target) != false, surfaces?.alignmentWindowMs(next))) {
+                        RouteAlignment.Adopt -> {
+                            val installedEpoch = route.epoch + 1
+                            if (surfaces != null && !surfaces.expose(next) {
+                                    if (player === next && mediaMutationEpoch == installedEpoch &&
+                                        playbackControlBootstrapFence.isActive() && !establishedPlayback
+                                    ) listener.onRenderedFirstFrame()
+                                    collectRetiredPlayer()
+                                }) return false
+                            accepted = true
+                            break
+                        }
+                        RouteAlignment.Seek -> {
+                            next.playWhenReady = false
+                            surfaces?.invalidate(next)
+                            next.seekTo(target)
+                        }
+                        RouteAlignment.Advance -> {
+                            next.setPlaybackSpeed(2f)
+                            next.playWhenReady = true
+                        }
+                        RouteAlignment.Park -> next.playWhenReady = false
+                        RouteAlignment.Wait -> Unit
+                    }
+                }
+                delay(16)
+            }
+            if (!accepted) return false
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return false
+        } finally {
+            if (!accepted) {
+                preparedVideoSurfaces?.remove(next)
+                next.release()
+            }
+        }
+        videoDecodersByPlayer[next] = built.videoDecoderEvidence
+        autoTransfersByPlayer[next] = built.autoTransfers
+        previous.removeListener(listener)
+        externalListeners.forEach { previous.removeListener(it) }
+        previous.playWhenReady = false
+        handOverAudioFocus(previous.asAudioFocusOwner(), next.asAudioFocusOwner())
+        next.playWhenReady = false
+        next.playbackParameters = previous.playbackParameters
+        next.volume = previous.volume
+        next.addListener(listener)
+        externalListeners.forEach { next.addListener(it) }
+        progressiveMediaOrigin = built.progressiveMediaOrigin
+        retiredPlayer = previous
+        retiredParkedAtMs = monotonicNowMs()
+        player = next
+        return true
     }
 
     private fun settleAudioRouteReopen(attached: Boolean) {
@@ -3754,9 +3927,9 @@ class Controller internal constructor(
 
     private fun embeddedTextLanguages(): List<String?> = embeddedLanguages(C.TRACK_TYPE_TEXT)
 
-    private fun trackAt(type: Int, ordinal: Int): Pair<TrackGroup, Int>? {
+    private fun trackAt(type: Int, ordinal: Int, tracks: Tracks = player.currentTracks): Pair<TrackGroup, Int>? {
         var seen = 0
-        for (group in player.currentTracks.groups) {
+        for (group in tracks.groups) {
             if (group.type != type) continue
             for (i in 0 until group.length) {
                 if (seen == ordinal) return group.mediaTrackGroup to i
@@ -3864,19 +4037,24 @@ class Controller internal constructor(
         serverStatus.begin(null)
     }
 
-    private fun remuxUri(ms: Long): String = progressiveRemuxUri(
+    private fun remuxUri(
+        ms: Long,
+        requestPlan: PlanLike = plan,
+        requestCaps: Map<String, String> = caps,
+        id: String = UUID.randomUUID().toString().also { progressiveStreamIdState = it },
+    ): String = progressiveRemuxUri(
         // Each open is a new remux process, so it gets its own id, as the web
         // player's remuxUrl does; only this parameter is added to the request.
-        streamId = java.util.UUID.randomUUID().toString().also { progressiveStreamIdState = it },
-        plannedUrl = if (plan.mode == "direct") {
+        streamId = id,
+        plannedUrl = if (requestPlan.mode == "direct") {
             Session.url(fileContext.path("stream.mp4"))
         } else {
-            fileContext.translatedDeliveryPath(plan.playUrl)
+            fileContext.translatedDeliveryPath(requestPlan.playUrl)
         },
         startSeconds = ms / 1000.0,
         audioIndex = selectedAudio,
         audioOffsetMs = audioOffsetMs,
-        caps = caps,
+        caps = requestCaps,
         encode = Uri::encode,
     )
 

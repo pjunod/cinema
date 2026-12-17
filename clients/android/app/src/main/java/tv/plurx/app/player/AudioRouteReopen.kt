@@ -63,8 +63,12 @@ internal class AudioRouteReopenState {
      * installed claim, claims equal, an attempt already running, or this exact
      * attempt was just refused.
      */
-    fun decide(session: String?, installed: List<AudioSinkClaim>?, current: List<AudioSinkClaim>,
-               localRevision: Long? = null): Attempt? {
+    fun decide(
+        session: String?,
+        installed: List<AudioSinkClaim>?,
+        current: List<AudioSinkClaim>,
+        localRevision: Long? = null,
+    ): Attempt? {
         if (inFlight != null || (session == null) == (localRevision == null) || installed == null) return null
         if (!differs(installed, current)) return null
         val attempt = Attempt(session, current.canonicalPaths(), localRevision)
@@ -158,4 +162,25 @@ internal fun PlaybackMediaRecipe.forAudioRoute(
     val delivery = subtitleRoute(track, effectiveMode, subtitleDelivery, readiness, hasNativeTrack).delivery
     if (delivery == SubtitleDelivery.Burn && subtitleBurnWouldDiscardHdr(track, deliveredRange)) return null
     return copy(mode = effectiveMode, requiresHls = requiresHls, subtitleDelivery = delivery)
+}
+
+/** A seekable player can skip a long gap. A live progressive response must decode it muted. */
+internal enum class RouteAlignment { Wait, Seek, Advance, Park, Adopt }
+
+internal fun routeAlignment(
+    deltaMs: Long,
+    seekable: Boolean,
+    incumbentMoving: Boolean,
+    frameReady: Boolean,
+    frameWindowMs: Double?,
+): RouteAlignment {
+    val tolerance = (frameWindowMs ?: PREPARED_ALIGNMENT_SLACK_MS.toDouble())
+        .coerceAtMost(PREPARED_ALIGNMENT_SLACK_MS.toDouble())
+    return when {
+        kotlin.math.abs(deltaMs.toDouble()) <= tolerance ->
+            if (frameReady) RouteAlignment.Adopt else RouteAlignment.Wait
+        seekable && (!incumbentMoving || deltaMs > PREPARED_SWITCH_RUNWAY_MS) -> RouteAlignment.Seek
+        deltaMs > 0 -> RouteAlignment.Advance
+        else -> RouteAlignment.Park
+    }
 }
