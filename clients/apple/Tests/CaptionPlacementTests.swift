@@ -67,8 +67,16 @@ final class CaptionPlacementTests: XCTestCase {
         place(String(repeating: "Wrapped words ", count: 6), .large)
         XCTAssertGreaterThan(node.frame.height, single * 2)
         XCTAssertTrue(video.contains(node.frame))
-        place("Large\nCaptions", .accessibilityExtraExtraLarge)
-        XCTAssertGreaterThan(node.frame.height, 50)
+        // tvOS 26 can fit two lines in the 50-point bar even at this
+        // category. Force overflow without assuming a particular scale.
+        place("Large\nCaptions\nHere", .accessibilityExtraExtraLarge)
+        let preferred = UIFontMetrics(forTextStyle: .body).scaledFont(
+            for: .boldSystemFont(ofSize: 18),
+            compatibleWith: UITraitCollection(preferredContentSizeCategory: .accessibilityExtraExtraLarge))
+        let label = node.string as? NSAttributedString
+        let font = label?.attribute(.font, at: 0, effectiveRange: nil) as? UIFont
+        XCTAssertEqual(font?.pointSize, preferred.pointSize)
+        XCTAssertGreaterThan(node.frame.height, safeArea.maxY - video.maxY)
         XCTAssertTrue(video.contains(node.frame))
         XCTAssertTrue(safeArea.contains(node.frame))
     }
@@ -305,10 +313,9 @@ extension CaptionPlacementTests {
         let safe = CGRect(x: 20, y: 10, width: 640, height: 230)
         let traits = UITraitCollection(preferredContentSizeCategory: .accessibilityExtraExtraExtraLarge)
         #if os(tvOS)
-        // tvOS scales this category less than iOS. Make both logical lines
-        // long enough to force the same overflow at the preferred font.
-        let text = String(repeating: "The first line must remain visible. ", count: 7) + "\n" +
-                   String(repeating: "Keep the entire second line in view. ", count: 7)
+        // Force overflow even at the smaller tvOS 26 preferred size.
+        let text = String(repeating: "The first line must remain visible. ", count: 12) + "\n" +
+                   String(repeating: "Keep the entire second line in view. ", count: 12)
         #else
         let text = "A long sentence needs to wrap without losing the end of the first line.\n" +
                    "Every word of the second line must stay visible on a short screen."
@@ -333,6 +340,7 @@ extension CaptionPlacementTests {
         let short = try layout("Hello", video)
         let preferred = UIFontMetrics(forTextStyle: .body).scaledFont(
             for: .boldSystemFont(ofSize: 20), compatibleWith: traits)
+        XCTAssertLessThan(fitted.pointSize, preferred.pointSize)
         XCTAssertEqual(short.pointSize, preferred.pointSize)
         XCTAssertLessThan(node.frame.minY, video.maxY)
     }
