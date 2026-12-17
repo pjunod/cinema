@@ -3374,6 +3374,10 @@ Builds may differ.
 
 Strict envelope changes bump `PROTOCOL_VERSION` and need a dated note here.
 
+- 2026-12-16 · protocol 26 checks receiver evidence and revalidates the
+  programme when a split encoded session copies a different source track.
+  Drain these sessions before rolling back to workers that require the
+  selected track and the copied track to match.
 - 2026-12-16 · protocol 25 adds route limits and encoded VOD companions.
   Drain companion sessions before rollback.
 - 2026-12-10: protocol 24 reads claim `decode_max_channels`.

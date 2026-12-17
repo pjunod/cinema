@@ -7,7 +7,8 @@ The versioned claim and shared resolver landed in #2321. Split JOC
 signalling (#2410), object-aware prepared switches (#2411) and measured
 sibling selection (#2419) also landed. The [carrier matrix](AUDIO-CARRIER-QUALIFICATION.md)
 tracks outstanding player qualification. #2592 corrected fractional lag scoring.
-Sections 3.1 and 3.3 track the first encoded companions and per-path limits.
+#2594 added the first encoded companions and per-path limits. Sections 3.1
+and 3.3 cover measured substitution and current receiver evidence.
 
 Section 2 records the original survey at `7d0ccbebd` and `4239cc93f` (#2267).
 Device observations there come from sibling E-13ACC64C38.
@@ -149,6 +150,13 @@ the child and init alongside the projected video. Reopening an issued
 companion requires the same identities. A fresh request without proof
 retains the canonical fallback. Derivatives and other carriers remain open.
 
+Protocol 26 lets a versioned client take a proven same-program copy on
+this independent child when the selected track would require a lossy
+encode. The paired fallback keeps the selection. The master names the
+actual track, and the delivery records its index. A fresh request without
+proof falls back. Recovery refuses a sealed substitution when current
+evidence no longer selects that track.
+
 Force video encoding with subtitle burn and compare a copied 44.1 kHz AAC
 track against split copy. Check packet hashes and first and last presentation
 times across overlapping windows, cold and warm seeks, producer restart and
@@ -237,8 +245,8 @@ source. Not yet: rank 2 and rank 5 candidates wait for a recorded
 equivalence fact (measured content correlation with a confirmed lag), since
 language, role and duration do not prove the same program; `dca_core`
 (rank 4a) waits for a packet-parsed core-presence fact and lands as its own
-action variant; the split rendition and encoded VOD seal the selected index,
-so they take no companion yet. Rank 6 is today's ladder: FFmpeg's
+action variant; the original split rendition seals the selected index. The independent
+encoded child can now carry a proven sibling (§3.1). Rank 6 is today's ladder: FFmpeg's
 AC-3/E-AC-3 encoders stop at 5.1.
 
 **Built (slice 6b part 1, the equivalence fact as an input; decisions
@@ -339,7 +347,9 @@ on, so a probe republish drops the record.
   together. DTS-HD alone cannot authorize MA. Missing device evidence
   stays unclaimed. A detailed AAC claim must include 48 kHz mono and
   stereo for the canonical fallback. Other clients still need detailed
-  route reporting.
+  route reporting. A versioned sink’s decode and offload evidence takes
+  precedence over legacy codec names. Android refreshes those names with
+  each route and keeps receiver-only Dolby support in sink evidence.
 - **Decision and identity [F-8]:** `AudioDelivery` records essence
   provenance and whether objects survive. Byte identity includes everything
   that changes bytes. Decoder compatibility for prepared handoffs is
