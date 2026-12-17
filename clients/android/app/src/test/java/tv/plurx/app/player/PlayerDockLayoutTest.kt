@@ -19,10 +19,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
@@ -105,10 +108,24 @@ class PlayerDockLayoutTest {
             it.config.getOrNull(SemanticsProperties.Text) != null || it.config.getOrNull(SemanticsProperties.ContentDescription) != null
         },
         useUnmergedTree = true,
-    ).fetchSemanticsNodes().filter { it.children.isEmpty() }.map { node ->
+    ).fetchSemanticsNodes().filter { it.children.isEmpty() && it.layoutInfo.isPlaced }.map { node ->
         val text = node.config.getOrNull(SemanticsProperties.Text)?.joinToString()
             ?: node.config.getOrNull(SemanticsProperties.ContentDescription)!!.joinToString()
-        text to Rect(node.positionInRoot, androidx.compose.ui.geometry.Size(node.size.width.toFloat(), node.size.height.toFloat()))
+        text to bounds(node)
+    } + compose.onAllNodesWithTag("player-option-label", useUnmergedTree = true).fetchSemanticsNodes().map { "option label" to bounds(it) }
+
+    // Unclipped, unlike boundsInRoot, so what leaves the window is seen.
+    private fun bounds(node: SemanticsNode) =
+        Rect(node.positionInRoot, androidx.compose.ui.geometry.Size(node.size.width.toFloat(), node.size.height.toFloat()))
+
+    /** The season list scrolls, so its rows may run past the window. */
+    private fun inList(bounds: Rect): Boolean {
+        val density = compose.activity.resources.displayMetrics.density
+        return when (val stage = stage) {
+            is PlayerStage.Companion -> bounds.left >= stage.splitEnd.value * density
+            is PlayerStage.Tabletop -> stage.companionTop?.let { bounds.top >= it.value * density } ?: false
+            else -> false
+        }
     }
 
     private fun assertNothingOverlaps(name: String) {
@@ -117,7 +134,7 @@ class PlayerDockLayoutTest {
         val nodes = words()
         assertTrue("$name drew nothing", nodes.size > 5)
         nodes.forEachIndexed { i, (label, bounds) ->
-            if (stage.hasCompanion && bounds.bottom > window.bottom) return@forEachIndexed // a list scrolls
+            if (inList(bounds) && bounds.bottom > window.bottom) return@forEachIndexed
             assertTrue("$name: \"$label\" $bounds leaves the window $window", bounds.left >= 0 && bounds.top >= 0 && bounds.right <= window.right && bounds.bottom <= window.bottom)
             nodes.drop(i + 1).forEach { (other, otherBounds) ->
                 assertTrue("$name: \"$label\" $bounds overlaps \"$other\" $otherBounds", !bounds.overlaps(otherBounds))
@@ -127,12 +144,21 @@ class PlayerDockLayoutTest {
 
     private fun assertTargets(name: String) {
         val density = compose.activity.resources.displayMetrics.density
-        val targets = compose.onAllNodes(SemanticsMatcher("is tappable") { it.config.getOrNull(SemanticsActions.OnClick) != null }).fetchSemanticsNodes()
+        val timeline = compose.onNodeWithContentDescription("Playback position").fetchSemanticsNode()
+        assertTrue("$name: the timeline is ${timeline.size}", timeline.size.height >= 48 * density - 1)
+        val targets = (compose.onAllNodes(SemanticsMatcher("is tappable") { it.config.getOrNull(SemanticsActions.OnClick) != null }).fetchSemanticsNodes() + timeline)
+            .filter { !inList(bounds(it)) }
+            .map { (it.config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString()) to it.touchBoundsInRoot }
         assertTrue("$name has no controls", targets.size >= 8)
-        targets.forEach { node ->
-            val label = node.config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString()
-            val touch = node.touchBoundsInRoot
+        // Compose grows a small target's touch area to 48 dp, so the size alone
+        // always passes. Two grown areas that meet are the failure: the
+        // controls are too close for both to have 48 dp.
+        targets.forEachIndexed { i, (label, touch) ->
             assertTrue("$name: $label is $touch", touch.width >= 48 * density - 1 && touch.height >= 48 * density - 1)
+            targets.drop(i + 1).forEach { (other, otherTouch) ->
+                val shared = touch.intersect(otherTouch)
+                assertTrue("$name: $label $touch and $other $otherTouch share a touch area", shared.width <= 1.5f || shared.height <= 1.5f)
+            }
         }
     }
 
@@ -164,6 +190,7 @@ class PlayerDockLayoutTest {
                         positionMs = 121_000, durationMs = 3_726_000, isPlaying = true, requestInitialFocus = false,
                         mediaFacts = listOf(MediaFact(MediaFactKind.Resolution, "2160P"), MediaFact(MediaFactKind.DynamicRange, "Dolby Vision"), MediaFact(MediaFactKind.Audio, "DD 5.1")),
                         onNextEpisode = if (case.episode && !stage.hasCompanion) ({}) else null,
+                        onShowCompanion = if (!case.companionShown) ({}) else null,
                         onClose = {}, onPlayPause = {}, onSeekBack30 = {}, onSeekBack = {}, onSeekForward = {}, onSeekForward30 = {},
                         onScrub = {}, onScrubEnd = {}, onTracks = {}, onSettings = {}, onInfo = {}, onPip = {},
                         marquee = case.marquee,
@@ -187,6 +214,7 @@ class PlayerDockLayoutTest {
         check(Case("fold-tabletop-episode", table(426.dp), episode = true))
         check(Case("fold-tabletop-transcode-large-text", table(426.dp), fontScale = 1.5f, reasons = longReason))
         check(Case("fold-tabletop-shallow", table(590.dp)))
+        check(Case("fold-tabletop-shallow-large-text", table(600.dp), fontScale = 1.5f, reasons = longReason))
     }
 
     @Test
@@ -213,6 +241,14 @@ class PlayerDockLayoutTest {
         check(Case("clamshell-upright-standard", table(498.dp), marquee = false, episode = true))
         check(Case("clamshell-upright-large-text", table(498.dp), episode = true, fontScale = 1.5f, reasons = longReason))
         check(Case("clamshell-flat", null))
+    }
+
+    // A smaller clamshell with every option a dock can have.
+    @Test
+    @Config(qualifiers = "w384dp-h940dp-port-xxhdpi")
+    fun smallClamshellUpright() {
+        check(Case("clamshell-small-all-options", table(470.dp), episode = true, companionShown = false))
+        check(Case("clamshell-small-least-dock", table(690.dp), fontScale = 1.5f, reasons = longReason))
     }
 
     // Its cover screen: 1272 x 1080 px.

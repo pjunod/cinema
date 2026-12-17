@@ -12,7 +12,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
-import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
@@ -65,11 +64,11 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
     // download has no companion panel.
     val chromeRequest = remember { mutableStateOf(true) }
     val (stageNodeModifier, stageNode) = tv.plurx.app.ui.rememberNodeFold()
-    val stageCutout = WindowInsets.displayCutout.asPaddingValues()
+    val stageEdges = stageInsets.asPaddingValues()
     val stage = stageNode?.let { node ->
         playerStage(
             node.width, node.height, node.span, 16f / 9f, isTelevision(context), pictureInPicture = false, audioOnly = false, companionShown = false,
-            cutoutTop = stageCutout.calculateTopPadding(), cutoutBottom = stageCutout.calculateBottomPadding(),
+            cutoutTop = stageEdges.calculateTopPadding(), cutoutBottom = stageEdges.calculateBottomPadding(),
         )
     } ?: PlayerStage.Overlay
     val dockedNow = rememberUpdatedState(stage.docked)
@@ -78,6 +77,8 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
     LaunchedEffect(stage.docked) { if (!stage.docked) controlsVisible = true }
     var timelineFocused by remember { mutableStateOf(false) }
     var pendingMs by remember(player) { mutableStateOf<Long?>(null) }
+    // As in the library player: a stage change ends a drag without choosing.
+    LaunchedEffect(stage::class) { pendingMs = null }
     var positionMs by remember { mutableLongStateOf(record?.positionMs ?: 0L) }
     var durationMs by remember { mutableLongStateOf(record?.durationMs ?: 0L) }
     var isPlaying by remember { mutableStateOf(true) }

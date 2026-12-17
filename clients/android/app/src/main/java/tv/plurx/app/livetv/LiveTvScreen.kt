@@ -736,6 +736,11 @@ fun LiveTvScreen(
         // picture and what is on above the hinge and every control below it.
         // Full screen is remembered meanwhile and returns on unfolding.
         val wholeScreen = fullscreen && !tabletop
+        // In tabletop the playing channel is already on screen: choosing it
+        // must not stop it and tune it again.
+        fun watch(channel: LiveTvChannel) {
+            if (!tabletop || state.watching?.id != channel.id) controller.watch(channel)
+        }
         val nowBand = liveTvNowBand(tabletopPicture ?: 0.dp, androidx.compose.ui.platform.LocalDensity.current.fontScale)
         if (state.playing) {
             val tap = remember { MutableInteractionSource() }
@@ -934,6 +939,7 @@ fun LiveTvScreen(
                     onInfo = { showingInfo = true },
                     onCaptions = { if (television) remoteCaptions = true else showingCaptions = true },
                     onStop = { controller.stop() },
+                    onPip = if (tabletop && canUsePip) ::enterPip else null,
                 )
             }
         } else if (tabletopPicture != null) {
@@ -943,6 +949,7 @@ fun LiveTvScreen(
             }
             LiveTvHinge()
             phoneTopBar()
+            TextButton(onClick = { controller.stop() }) { Text("Stop / retry cleanup") }
         } else if (!isInPip) {
             TextButton(onClick = { controller.stop() }) { Text("Stop / retry cleanup") }
         }
@@ -950,7 +957,8 @@ fun LiveTvScreen(
             // One 48 dp toolbar: On now · Guide · Favorites, and the count.
             // The FlowRow of four buttons and the always-visible search field
             // were another 130 dp of chrome above a one-row list.
-            LiveTvStatusLine(state.message)
+            // Tuning in tabletop, the picture area already says this.
+            if (!tabletop || state.playing) LiveTvStatusLine(state.message)
             LiveTvPhoneToolbar(
                 browse = browse,
                 favoritesOnly = favoritesOnly,
@@ -1004,7 +1012,7 @@ fun LiveTvScreen(
                     playingChannelId = state.watching?.id,
                     marks = dvrState.marks,
                     now = now,
-                    onAiring = { controller.watch(it) },
+                    onAiring = { watch(it) },
                     onFuture = { channel, programme -> detail = channel to programme },
                     modifier = Modifier.weight(1f),
                 )
@@ -1025,7 +1033,7 @@ fun LiveTvScreen(
                     guide = state.guide,
                     now = now,
                     onChannel = { scheduleChannelId = it.id },
-                    onAiring = { channel -> controller.watch(channel) },
+                    onAiring = { channel -> watch(channel) },
                     onFuture = { channel, programme -> detail = channel to programme },
                     onGrid = {
                         mobileGuideGrid = true
@@ -1044,7 +1052,7 @@ fun LiveTvScreen(
                             logo = controller.stationLogo(channel),
                             airing = controller.airing(channel, now),
                             selected = state.watching?.id == channel.id,
-                            onWatch = { controller.watch(channel) },
+                            onWatch = { watch(channel) },
                         )
                     }
                 }
@@ -1282,6 +1290,7 @@ internal fun LiveTvPhoneCaption(
     onInfo: () -> Unit,
     onCaptions: () -> Unit,
     onStop: () -> Unit,
+    onPip: (() -> Unit)? = null,
 ) {
     val detail = listOfNotNull(
         airing.now?.let { "${liveTvTime(it.start)}–${liveTvTime(it.end)}" },
@@ -1326,6 +1335,11 @@ internal fun LiveTvPhoneCaption(
         }
         TvIconButton(onClick = onInfo, modifier = Modifier.size(target)) {
             Icon(Icons.Filled.Info, contentDescription = "Stream info")
+        }
+        onPip?.let {
+            TvIconButton(onClick = it, modifier = Modifier.size(target)) {
+                Icon(Icons.Filled.PictureInPictureAlt, contentDescription = "Picture-in-picture")
+            }
         }
         TvIconButton(onClick = onStop, modifier = Modifier.size(target)) {
             Icon(Icons.Filled.Stop, contentDescription = "Stop")

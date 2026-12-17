@@ -71,7 +71,7 @@ class LiveTvClamshellLayoutTest {
                         LiveTvNowBand(channel, null, airing, "Recording", now, Modifier.fillMaxWidth().height(band).testTag("band"))
                         LiveTvPhoneCaption(
                             actionsOnly = true, channel = channel, airing = airing, now = now, muted = false, paused = false,
-                            onTogglePause = {}, onToggleMute = {}, onInfo = {}, onCaptions = {}, onStop = {},
+                            onTogglePause = {}, onToggleMute = {}, onInfo = {}, onCaptions = {}, onStop = {}, onPip = {},
                         )
                     } }
                 }
@@ -100,9 +100,10 @@ class LiveTvClamshellLayoutTest {
             assertTrue("at $scale the progress bar is cut: $bar", bar.height >= 4 * density - 1 && bar.bottom <= band.bottom)
 
             val actions = compose.onAllNodes(SemanticsMatcher("action") { it.config.getOrNull(SemanticsActions.OnClick) != null }).fetchSemanticsNodes()
-            assertEquals(5, actions.size)
+            assertEquals(6, actions.size)
             actions.forEach {
-                assertTrue("at $scale ${it.boundsInRoot}", it.touchBoundsInRoot.width >= 48 * density - 1 && it.touchBoundsInRoot.height >= 48 * density - 1)
+                // The layout size: the touch area is grown to 48 dp whatever is drawn.
+                assertTrue("at $scale ${it.size}", it.size.width >= 48 * density - 1 && it.size.height >= 48 * density - 1)
                 assertTrue(it.boundsInRoot.top >= band.bottom)
             }
         }

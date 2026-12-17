@@ -40,7 +40,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -957,14 +956,18 @@ private fun PlayerContent(
     // padding changes.
     val (stageNodeModifier, stageNode) = tv.plurx.app.ui.rememberNodeFold()
     val television = isTelevision(context)
-    val stageCutout = WindowInsets.displayCutout.asPaddingValues()
+    val stageEdges = stageInsets.asPaddingValues()
     fun stageFor(companionShown: Boolean): PlayerStage = stageNode?.let { node ->
         playerStage(
             node.width, node.height, node.span, videoAspectRatio, television, isInPip, plan.isAudioOnly, companionShown,
-            cutoutTop = stageCutout.calculateTopPadding(), cutoutBottom = stageCutout.calculateBottomPadding(),
+            cutoutTop = stageEdges.calculateTopPadding(), cutoutBottom = stageEdges.calculateBottomPadding(),
         )
     } ?: PlayerStage.Overlay
     val stage = stageFor(preferences.playerCompanion)
+    // A stage change disposes the timeline a finger may be dragging, and the
+    // drag then never ends. Nothing was chosen, so the preview is dropped.
+    LaunchedEffect(stage::class) { pendingMs = null }
+    val shortOverlay = stage == PlayerStage.Overlay && stageNode != null && shortWindow(stageNode.width, stageNode.height, television)
     val companionHidden = !stage.hasCompanion && stageFor(companionShown = true).hasCompanion
     // The transport is on screen while docked or while the viewer's chrome is
     // up. Read through a State, so a timer or callback started in another
@@ -1818,7 +1821,14 @@ private fun PlayerContent(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(stageInsets)
-                    .padding(end = 28.dp, bottom = if (stage.docked) 16.dp else 112.dp)
+                    .padding(
+                        end = 28.dp,
+                        bottom = when {
+                            stage.docked -> 16.dp
+                            shortOverlay -> CoverTransportHeight + stageEdges.calculateBottomPadding() + 16.dp
+                            else -> 112.dp
+                        },
+                    )
                     .focusRequester(controlFocus.marker)
                     .onFocusChanged {
                         if (it.isFocused) lastFocusedControl = PlayerControlId.Marker
@@ -2289,6 +2299,9 @@ internal fun Controls(
     }
 
     val context = playerContextLine(releaseDate, runtimeLabel)
+    val notice: @Composable () -> Unit = {
+        enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, ringOnly = true, onViewJob = onViewJob) }
+    }
     if (stage.docked) {
         val report = PlayerOption(
             Icons.Filled.Flag, "Report a problem", "Report", Modifier.testTag("diagnostics-open"),
@@ -2318,6 +2331,7 @@ internal fun Controls(
             },
             timeline = { Timeline(it) },
             buttons = { Buttons(it, filled = true) },
+            notice = notice,
         )
         return
     }
@@ -2331,6 +2345,7 @@ internal fun Controls(
                 options = options,
                 timeline = { Timeline(it) },
                 buttons = { Buttons(it, filled = true) },
+                notice = notice,
                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(VideoChrome.background),
             )
         }

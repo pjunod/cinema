@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
@@ -77,13 +79,17 @@ internal val DockTarget = 48.dp
 
 private fun dockMargin(width: Dp): Dp = if (width >= WideDock) DockMargin else NarrowDockMargin
 
-/** A camera in the window's edge; zero on a television and on a plain edge. */
+/**
+ * A camera in the window's edge, and the system bars while they show (a split
+ * screen keeps them). Hidden bars and a plain edge are zero.
+ */
+internal val stageInsets: WindowInsets
+    @Composable get() = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+
 @Composable
-internal fun Modifier.cutoutPadding(sides: WindowInsetsSides): Modifier =
-    windowInsetsPadding(WindowInsets.displayCutout.only(sides))
+private fun Modifier.edgePadding(sides: WindowInsetsSides): Modifier = windowInsetsPadding(stageInsets.only(sides))
 
 /** What is playing: the same words and chips wherever a docked stage writes them. */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun DockHeading(
     title: String,
@@ -101,20 +107,11 @@ internal fun DockHeading(
             // The arrow's glyph, not its target, lines up with the text below.
             DockClose(onClose, Modifier.offset(x = (-12).dp))
             DockTitle(title, MaterialTheme.typography.titleLarge, Modifier.weight(1f).offset(x = (-8).dp))
-            if (wide && hasFacts) FlowRow(
-                Modifier.padding(start = 16.dp).widthIn(max = 400.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                itemVerticalAlignment = Alignment.CenterVertically,
-            ) { facts() }
+            if (wide && hasFacts) DockChips(Modifier.padding(start = 16.dp).widthIn(max = 400.dp), Alignment.End, facts)
         }
         // Everything under the title yields before the controls do.
         Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (!wide && hasFacts) FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                itemVerticalAlignment = Alignment.CenterVertically,
-            ) { facts() }
+            if (!wide && hasFacts) DockChips(Modifier, Alignment.Start, facts)
             context?.let {
                 FittedText(it, chrome.muted, MaterialTheme.typography.bodyMedium, maxLines = 1)
             }
@@ -145,6 +142,18 @@ private fun DockTitle(title: String, style: TextStyle, modifier: Modifier) {
     )
 }
 
+/** Chips in wrapped lines; a line the room does not hold is left out, and the info panel still says it. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DockChips(modifier: Modifier, align: Alignment.Horizontal, chips: @Composable () -> Unit) {
+    FlowRow(
+        modifier,
+        horizontalArrangement = Arrangement.spacedBy(8.dp, align),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) { chips() }
+}
+
 /** As many whole lines as the room holds, up to [maxLines]; nothing when not even one fits. */
 @Composable
 internal fun FittedText(text: String, color: Color, style: TextStyle, maxLines: Int, modifier: Modifier = Modifier) {
@@ -159,7 +168,8 @@ internal fun FittedText(text: String, color: Color, style: TextStyle, maxLines: 
 @Composable
 internal fun DockOptions(options: List<PlayerOption>, modifier: Modifier = Modifier) {
     val chrome = VideoChrome
-    Row(modifier.widthIn(max = 560.dp).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+    // No gaps: seven options at a small clamshell's width leave none to spare.
+    Row(modifier.widthIn(max = 560.dp).fillMaxWidth()) {
         options.forEach { option ->
             Column(
                 option.modifier
@@ -197,9 +207,10 @@ internal fun DockedTransport(
     heading: @Composable (Modifier, wide: Boolean) -> Unit,
     timeline: @Composable (touchHeight: Dp) -> Unit,
     buttons: @Composable (scale: Float) -> Unit,
+    notice: @Composable () -> Unit,
 ) {
     if (stage is PlayerStage.Cover) {
-        ShortTransport(title, onClose, options, timeline, buttons, stage.dockModifier())
+        ShortTransport(title, onClose, options, timeline, buttons, notice, stage.dockModifier())
         return
     }
     val width = if (stage is PlayerStage.Companion) stage.splitStart else window.width
@@ -208,14 +219,15 @@ internal fun DockedTransport(
         if (stage is PlayerStage.Tabletop && stage.headingAboveHinge) {
             heading(
                 Modifier.padding(top = stage.pictureBottom).fillMaxWidth().height(stage.hinge - stage.pictureBottom)
-                    .cutoutPadding(WindowInsetsSides.Horizontal)
+                    .edgePadding(WindowInsetsSides.Horizontal)
                     .padding(horizontal = margin).padding(bottom = 8.dp),
                 width >= WideDock,
             )
         }
         Column(
             stage.dockModifier()
-                .cutoutPadding(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+                // Over the season list the dock does not reach the window's edge.
+                .edgePadding(if (stage is PlayerStage.Tabletop && stage.hasCompanion) WindowInsetsSides.Horizontal else WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
                 .padding(horizontal = margin)
                 .padding(top = 8.dp, bottom = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -245,11 +257,13 @@ internal fun ShortTransport(
     options: List<PlayerOption>,
     timeline: @Composable (touchHeight: Dp) -> Unit,
     buttons: @Composable (scale: Float) -> Unit,
+    /** A pending enhancement's ring, where there is no room for its chip. */
+    notice: @Composable () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
         modifier
-            .cutoutPadding(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+            .edgePadding(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
             .padding(horizontal = NarrowDockMargin)
             .padding(bottom = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -257,6 +271,7 @@ internal fun ShortTransport(
         Row(Modifier.height(DockTarget), verticalAlignment = Alignment.CenterVertically) {
             DockClose(onClose, Modifier.offset(x = (-12).dp))
             DockTitle(title, MaterialTheme.typography.titleMedium, Modifier.weight(1f).offset(x = (-8).dp))
+            notice()
             options.forEach { option ->
                 TvIconButton(onClick = option.onClick, modifier = option.modifier) {
                     Icon(option.icon, contentDescription = option.description, tint = VideoChrome.text)

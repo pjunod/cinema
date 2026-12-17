@@ -77,12 +77,18 @@ The dock follows [UI-DESIGN-REFERENCE.md](UI-DESIGN-REFERENCE.md):
 - every target is at least 48 dp, the timeline's included;
 - the chips sit beside the title from 600 dp of dock width, under it below that.
 
-The cover screen's strip has room for the options' icons only, and leaves out
-Report; the inner screen has it.
+The cover screen's strip, and any other window that small (half of a phone's
+split screen), has room for the options' icons only. It leaves out Report, and
+a pending enhancement is its ring without the words.
+
+Docks keep clear of cameras and of any system bar that shows: a split screen
+keeps the bars, and the downloads player does not hide them. A stage change
+while a finger drags the timeline drops the preview and seeks nowhere.
 
 `PlayerDockLayoutTest` draws the real controls at each window size, in both
-themes, with large text and a long transcode reason, and fails when any two
-things written or tappable overlap, leave the window or are under 48 dp. With
+themes, with large text, a long transcode reason and every option at once. It
+fails when two things written overlap or leave the window, or when two controls
+are too close for both to have a 48 dp touch area. With
 `PLURX_SCREENSHOT_DIR` set it writes each case as a PNG.
 
 It never hides, which
@@ -155,8 +161,9 @@ the lease are not, and nothing is retuned.
 On a compact width (an upright clamshell, with at least 320 dp below the
 hinge) the phone's browser keeps its shape and the fold moves its parts: the
 picture and, under it, what is on (channel, programme, times, progress) above
-the hinge; the top bar, the five picture actions at 48 dp, the toolbar and the
-list below it. `LiveTvClamshellLayoutTest` checks that the programme's lines
+the hinge; the top bar, the picture's actions at 48 dp (picture-in-picture
+among them), the toolbar and the list below it. While a channel tunes, Stop
+stands in for the actions. `LiveTvClamshellLayoutTest` checks that the programme's lines
 fit above the hinge at normal and large text.
 
 ## 5. The series page

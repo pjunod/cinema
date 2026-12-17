@@ -145,7 +145,8 @@ internal fun fittedPictureHeight(width: Dp, height: Dp, videoAspect: Float): Dp 
  *
  * [fold] is the hinge inside the player's own box (null without one, on a
  * television and in picture-in-picture). Tabletop wins whenever the hinge is
- * half open across the screen and both halves can hold their part; otherwise
+ * half open across the screen and both halves can hold their part (the lower
+ * one clear of [cutoutBottom]: a camera, or a navigation bar that shows); otherwise
  * the companion panel when it fits and the viewer has it shown; otherwise the
  * overlay the player has always had.
  */
@@ -163,7 +164,7 @@ internal fun playerStage(
 ): PlayerStage {
     if (television || pictureInPicture) return PlayerStage.Overlay
     if (fold != null && fold.state == FoldState.HalfOpened && fold.axis == FoldAxis.Horizontal &&
-        fold.start >= TabletopMinPicture && height - fold.end >= DockMinHeight
+        fold.start >= TabletopMinPicture && height - fold.end - cutoutBottom >= DockMinHeight
     ) {
         return tabletopStage(width, height, fold, videoAspect, audioOnly, companionShown)
     }
