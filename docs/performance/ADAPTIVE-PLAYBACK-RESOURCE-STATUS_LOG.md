@@ -9,39 +9,45 @@ to keep that ledger within the doc size budget. Append new dated entries here.
 ## 2026-12-17 Subtitle extraction flight admission
 
 Subtitle extraction on the request path (the sidecar route, offline
-packages, session-start burn sources, translation input and warm-up) all
-join one detached flight per cache key (`subtitles::ensure_vtt_at`), and
-that flight ran ffmpeg with no CPU admission. The flight now takes one
-software thread inside its own task, before it runs the extractor:
+packages and offline recovery, session-start burn sources, translation
+input and warm-up) all join one detached flight per cache key
+(`subtitles::ensure_vtt_at`), and that flight ran ffmpeg with no CPU
+admission. Each ffmpeg step of a flight now takes one software thread:
 
-- A caller's class is the class it already gave its ffmpeg
-  (`ChildWork::class`). A realtime caller waits for capacity as foreground
-  work (`admit_foreground_helper`). A background caller (warm-up, an offline
-  package, translation) takes a thread only beside work that fits, as a
-  companion, and registers no viewer demand.
-- A viewer who joins a flight that a background caller started raises it.
-  The flight's admission re-reads that on every poll
-  (`admit_escalating_helper`), so the viewer is not parked behind a
-  companion wait.
-- The thread is held for the flight, not for any caller: waiters that time
-  out or walk away do not release it. It returns after the extractor has
-  finished.
-- When the extraction timeout drops ffmpeg, `BoundedDiagnosticChild`
-  reaps it on a detached task. That task now carries the spawning task's
-  original-work keeper, so the thread is released only after the reap, and
-  a failed reap is reported to the keeper. This also covers every other
-  owner that scopes a keeper around a bounded child.
-- A refusal (no thread within the extraction timeout) answers pending, and
-  is never remembered as a failure, so the next request tries again.
-  Callers with a join budget, such as session start, still get the pending
-  answer after their budget.
-- A published sidecar, a completed catalog asset and a store hit never
-  reach the flight's admission. They take no thread.
+- Only the step that spawns a child holds the thread
+  (`subtitles::on_flight_thread`, a task-local the flight's own task
+  scopes). A cluster wait, a store read, a downloaded track or a copied
+  stored burn track takes none. Before this rework the whole extractor held
+  it, which kept the local queue worker the cluster path waits on from
+  starting.
+- A caller's class is the class it gives its ffmpeg (`ChildWork::class`).
+  Realtime callers wait as foreground work: the sidecar route, offline
+  recovery (now realtime), session start and translation input (now
+  realtime). Background callers wait as companions and register no viewer
+  demand: warm-up and the offline package producer.
+- A viewer who joins a flight a background caller started raises it; the
+  wait re-reads that on every poll (`admit_escalating_helper`).
+- A step waits at most five seconds (`FLIGHT_ADMISSION_WAIT`). A refusal
+  answers pending, is never remembered as a failure, and every caller treats
+  it as retryable: 503 `subtitle_pending` with `Retry-After` on the sidecar,
+  offline recovery and translation routes, `startup_timeout` for a start, a
+  yielded offline package.
+- The step's keeper is scoped around the child alone. A timed-out ffmpeg is
+  reaped by `BoundedDiagnosticChild` on a detached task that now carries the
+  spawning task's original-work keeper, so the thread comes back only after
+  the reap, and a failed reap is reported to it.
+- When a viewer's own software transcode fills the budget, a foreground
+  helper takes one recorded thread of headroom
+  (`SwPool::take_helper_headroom`, `HELPER_HEADROOM_CAP` = 1). It is never
+  taken past background ownership or a trial, it is counted in
+  `software_used`, and `PoolSnapshot::helper_headroom` reports it. The
+  interim rule is in plan section 6.3; ask A-2F71A0F6 records the choice.
 
 Not covered: playhead window extraction (`ensure_window_owned`) runs in the
-caller's own task and is still unadmitted. Its cancellation already
-reaches the child. The same whole-budget maintenance gap as thumbnails
-applies until S1b.
+caller's own task and is still unadmitted. Its cancellation already reaches
+the child. Native HLS viewers reach the whole track only through the
+companion warm-up, which nothing escalates. The whole-budget maintenance gap
+that thumbnails have applies until S1b.
 
 ## 2026-12-17 Request helper admission (chapter thumbnails)
 

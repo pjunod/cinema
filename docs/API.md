@@ -3054,7 +3054,7 @@ No user credentials are forwarded and all discovery responses are uncacheable.
 
 | Method | Path | Auth | What it does |
 |---|---|---|---|
-| GET | `/api/v1/files/{id}/subs/{subtitle}` | bearer | Use a numeric track index with optional `.vtt` for WebVTT. Optional `revision` reads the ready representation named by playback control. Use `stored.vtt?track_id={downloaded_subtitle_id}` for a complete saved track by stable ID. This form returns 404 for a missing ID or a track absent from the current source revision, and 400 if combined with `revision`. |
+| GET | `/api/v1/files/{id}/subs/{subtitle}` | bearer | Use a numeric track index with optional `.vtt` for WebVTT. Optional `revision` reads the ready representation named by playback control. Use `stored.vtt?track_id={downloaded_subtitle_id}` for a complete saved track by stable ID. This form returns 404 for a missing ID or a track absent from the current source revision, and 400 if combined with `revision`. A track that must be extracted first and finds no CPU thread free within a few seconds answers 503 `subtitle_pending` with `Retry-After`; ask again. |
 | GET | `/api/v1/subtitle-provider` | admin bearer | Configured flags, account username, automatic mode and language codes; never the API key or password |
 | PUT | `/api/v1/subtitle-provider` | admin bearer | Update optional `api_key`, `username`, `password`, `automatic` and `languages`; omitted fields are retained, empty secrets clear them |
 | GET | `/api/v1/subtitle-transcription/jobs/{id}` | admin bearer | Safe exact-job stage, attempt, reason and successful result identity; no paths, raw payload or child stderr |
@@ -3376,7 +3376,9 @@ non-VOD playlist is 410 `package_corrupt`. Segment names must match
 `segNNNNN.ts` exactly. The subtitle route accepts exactly two names,
 `index.m3u8` and the literal `seg00000.vtt`, and re-extracts a pruned sidecar
 only when the current file row still names the same path, size and mtime the
-package snapshotted — otherwise 410 `source_changed`.
+package snapshotted — otherwise 410 `source_changed`. When no CPU thread is
+free for that re-extraction within a few seconds it answers 503
+`subtitle_pending` with `Retry-After`; ask again.
 
 ### 12.4 How to read a package
 

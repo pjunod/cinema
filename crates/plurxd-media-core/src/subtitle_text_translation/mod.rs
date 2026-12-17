@@ -162,7 +162,8 @@ pub async fn input_bytes(
         file,
         index,
         &state.source.open_access(),
-        crate::process_control::ChildWork::background("existing subtitle translation input"),
+        // Read while a person's translation request waits on the answer.
+        crate::process_control::ChildWork::realtime("existing subtitle translation input"),
     )
     .await?;
     if bytes.len() > MAX_INPUT {

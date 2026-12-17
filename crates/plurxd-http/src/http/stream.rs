@@ -2173,6 +2173,15 @@ pub(crate) async fn subtitle_vtt_for_file_revision(
     )
     .await
     .map_err(|why| {
+        // No CPU thread came free in time: the track is fine, ask again.
+        if crate::subtitles::is_sidecar_pending_error(&why) {
+            return ApiError::TypedRetry {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "subtitle_pending",
+                message: why,
+                retry_after_seconds: super::hls::SIDECAR_PENDING_RETRY_AFTER_SECS,
+            };
+        }
         // Keep the endpoint's existing diagnostic while sharing the
         // extraction/cache implementation with text subtitle burns.
         tracing::warn!(file_id = id, index, "subtitle extraction failed: {why}");

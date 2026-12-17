@@ -779,7 +779,7 @@
         "table": "review \u00a73 citation crates/plurxd/src/transcode/manager/produce.rs:2120",
         "scope": "item",
         "item": "impl TranscodeManager > fn produce_normalized",
-        "item_sha256": "d57d439a4889a79255bdad9850cfb080620150db97f479a394aa13bbb08a0843"
+        "item_sha256": "68d974e24be66c8bcc0643449ef392bd788f08e58aab8b89c016cb09d76532d9"
       },
       {
         "anchor": "does not have observable row output",

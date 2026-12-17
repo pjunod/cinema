@@ -1364,6 +1364,35 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
 }
 
+/// An extractor whose one child step (standing in for ffmpeg) runs on the
+/// flight's thread: it counts itself, waits for `release`, then publishes.
+fn child_step_extractor(
+    runs: Arc<std::sync::atomic::AtomicUsize>,
+    release: Arc<tokio::sync::Semaphore>,
+) -> impl FnOnce(PathBuf, MediaFile, i64) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+       + Send
+       + 'static {
+    move |tmp, _, _| {
+        Box::pin(async move {
+            on_flight_thread(async {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _go = release.acquire().await.expect("release");
+                tokio::fs::write(&tmp, b"WEBVTT\n")
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+            .await
+        })
+    }
+}
+
+fn admitted_limits(admission_wait: std::time::Duration) -> ExtractionLimits {
+    ExtractionLimits {
+        admission_wait,
+        ..ExtractionLimits::default()
+    }
+}
+
 #[tokio::test]
 async fn a_published_sidecar_takes_no_thread_even_when_none_is_free() {
     let dir = crate::test_tempdir().expect("cache");
@@ -1372,8 +1401,8 @@ async fn a_published_sidecar_takes_no_thread_even_when_none_is_free() {
     tokio::fs::write(&cached, b"WEBVTT\n").await.expect("sidecar");
     let (admissions, port) = flight_admission(1).await;
     let full = admissions
-        .try_admit_software(1, 1, crate::admission::Priority::Live)
-        .expect("viewer fills the budget");
+        .try_admit_software(1, 1, crate::admission::Priority::Background)
+        .expect("maintenance fills the budget");
     let answer = ensure_vtt_at(
         cached.clone(),
         dir.path(),
@@ -1390,7 +1419,58 @@ async fn a_published_sidecar_takes_no_thread_even_when_none_is_free() {
 }
 
 #[tokio::test]
-async fn waiters_share_one_thread_that_outlives_them_until_the_extraction_ends() {
+async fn only_the_child_step_holds_the_thread_not_the_rest_of_the_flight() {
+    let dir = crate::test_tempdir().expect("cache");
+    let file = media_file(dir.path().join("source.mkv"));
+    let cached = vtt_path(dir.path(), &file, 0);
+    let (admissions, port) = flight_admission(4).await;
+    let waiting = Arc::new(tokio::sync::Semaphore::new(0));
+    let in_child = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let flight = {
+        let (dir, file, cached) = (dir.path().to_owned(), file.clone(), cached.clone());
+        let (waiting, in_child, release) =
+            (Arc::clone(&waiting), Arc::clone(&in_child), Arc::clone(&release));
+        let claim = Some(FlightClaim::for_test(port, false));
+        tokio::spawn(async move {
+            ensure_vtt_at(
+                cached,
+                &dir,
+                &file,
+                0,
+                ExtractionLimits::default(),
+                claim,
+                move |tmp, _, _| async move {
+                    // A cluster wait or store read: no child, no thread.
+                    let _ = waiting.acquire().await.expect("leave the wait");
+                    on_flight_thread(async {
+                        in_child.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _go = release.acquire().await.expect("release");
+                        tokio::fs::write(&tmp, b"WEBVTT\n")
+                            .await
+                            .map_err(|error| error.to_string())
+                    })
+                    .await
+                },
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(admissions.software_in_use(), 0, "waiting takes no thread");
+    waiting.add_permits(1);
+    until("the child step runs", || {
+        in_child.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    assert_eq!(admissions.software_in_use(), 1);
+    release.add_permits(1);
+    assert_eq!(flight.await.expect("flight").expect("published"), cached);
+    until("the thread comes back", || admissions.software_in_use() == 0).await;
+}
+
+#[tokio::test]
+async fn waiters_share_one_thread_that_outlives_them_until_the_step_ends() {
     let dir = crate::test_tempdir().expect("cache");
     let file = media_file(dir.path().join("source.mkv"));
     let cached = vtt_path(dir.path(), &file, 0);
@@ -1400,28 +1480,14 @@ async fn waiters_share_one_thread_that_outlives_them_until_the_extraction_ends()
     let mut waiters = Vec::new();
     for _ in 0..3 {
         let (dir, file, cached) = (dir.path().to_owned(), file.clone(), cached.clone());
-        let (runs, release) = (Arc::clone(&runs), Arc::clone(&release));
+        let extract = child_step_extractor(Arc::clone(&runs), Arc::clone(&release));
         let claim = Some(FlightClaim::for_test(port.clone(), false));
         waiters.push(tokio::spawn(async move {
-            ensure_vtt_at(
-                cached,
-                &dir,
-                &file,
-                0,
-                ExtractionLimits::default(),
-                claim,
-                move |tmp, _, _| async move {
-                    runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let _go = release.acquire().await.expect("release");
-                    tokio::fs::write(tmp, b"WEBVTT\n")
-                        .await
-                        .map_err(|error| error.to_string())
-                },
-            )
-            .await
+            ensure_vtt_at(cached, &dir, &file, 0, ExtractionLimits::default(), claim, extract)
+                .await
         }));
     }
-    until("the extraction runs", || {
+    until("the child step runs", || {
         runs.load(std::sync::atomic::Ordering::SeqCst) == 1
     })
     .await;
@@ -1433,7 +1499,7 @@ async fn waiters_share_one_thread_that_outlives_them_until_the_extraction_ends()
     assert_eq!(
         admissions.software_in_use(),
         1,
-        "every waiter left, but the extraction still holds its thread"
+        "every waiter left, but the running step still holds its thread"
     );
     release.add_permits(1);
     until("the thread comes back", || admissions.software_in_use() == 0).await;
@@ -1442,7 +1508,7 @@ async fn waiters_share_one_thread_that_outlives_them_until_the_extraction_ends()
 }
 
 #[tokio::test]
-async fn a_refused_admission_answers_pending_and_the_next_request_extracts() {
+async fn a_refused_step_answers_pending_and_the_next_request_extracts() {
     let dir = crate::test_tempdir().expect("cache");
     let file = media_file(dir.path().join("source.mkv"));
     let cached = vtt_path(dir.path(), &file, 0);
@@ -1450,32 +1516,22 @@ async fn a_refused_admission_answers_pending_and_the_next_request_extracts() {
     let maintenance = admissions
         .try_admit_software(1, 1, crate::admission::Priority::Background)
         .expect("maintenance holds the whole budget");
-    let limits = ExtractionLimits {
-        timeout: std::time::Duration::from_millis(300),
-        ..ExtractionLimits::default()
-    };
     let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let attempt = |runs: Arc<std::sync::atomic::AtomicUsize>| {
-        ensure_vtt_at(
-            cached.clone(),
-            dir.path(),
-            &file,
-            0,
-            limits,
-            Some(FlightClaim::for_test(port.clone(), false)),
-            move |tmp, _, _| async move {
-                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                tokio::fs::write(tmp, b"WEBVTT\n")
-                    .await
-                    .map_err(|error| error.to_string())
-            },
-        )
-    };
-    let refused = attempt(Arc::clone(&runs))
-        .await
-        .expect_err("no thread is free");
+    let release = Arc::new(tokio::sync::Semaphore::new(tokio::sync::Semaphore::MAX_PERMITS));
+    let limits = admitted_limits(std::time::Duration::from_millis(300));
+    let refused = ensure_vtt_at(
+        cached.clone(),
+        dir.path(),
+        &file,
+        0,
+        limits,
+        Some(FlightClaim::for_test(port.clone(), false)),
+        child_step_extractor(Arc::clone(&runs), Arc::clone(&release)),
+    )
+    .await
+    .expect_err("no thread is free");
     assert!(
-        refused.starts_with(SIDECAR_PENDING_PREFIX),
+        is_sidecar_pending_error(&refused),
         "a refusal is pending, not a failure: {refused}"
     );
     assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -1484,9 +1540,19 @@ async fn a_refused_admission_answers_pending_and_the_next_request_extracts() {
         "a busy moment must not suppress the track"
     );
     drop(maintenance);
-    assert_eq!(attempt(Arc::clone(&runs)).await.expect("admitted"), cached);
+    let admitted = ensure_vtt_at(
+        cached.clone(),
+        dir.path(),
+        &file,
+        0,
+        limits,
+        Some(FlightClaim::for_test(port, false)),
+        child_step_extractor(Arc::clone(&runs), release),
+    )
+    .await;
+    assert_eq!(admitted.expect("admitted"), cached);
     assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(admissions.software_in_use(), 0);
+    until("the thread comes back", || admissions.software_in_use() == 0).await;
 }
 
 #[tokio::test]
@@ -1499,27 +1565,13 @@ async fn a_viewer_joining_a_background_flight_raises_its_wait_to_foreground() {
         .try_admit_software(1, 1, crate::admission::Priority::Background)
         .expect("maintenance holds the whole budget");
     let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(tokio::sync::Semaphore::MAX_PERMITS));
+    let limits = admitted_limits(std::time::Duration::from_secs(30));
     let start = |foreground: bool| {
         let (dir, file, cached) = (dir.path().to_owned(), file.clone(), cached.clone());
-        let runs = Arc::clone(&runs);
+        let extract = child_step_extractor(Arc::clone(&runs), Arc::clone(&release));
         let claim = Some(FlightClaim::for_test(port.clone(), foreground));
-        tokio::spawn(async move {
-            ensure_vtt_at(
-                cached,
-                &dir,
-                &file,
-                0,
-                ExtractionLimits::default(),
-                claim,
-                move |tmp, _, _| async move {
-                    runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    tokio::fs::write(tmp, b"WEBVTT\n")
-                        .await
-                        .map_err(|error| error.to_string())
-                },
-            )
-            .await
-        })
+        tokio::spawn(async move { ensure_vtt_at(cached, &dir, &file, 0, limits, claim, extract).await })
     };
     let warm = start(false);
     until("the warm-up owns the flight", || {
@@ -1540,4 +1592,39 @@ async fn a_viewer_joining_a_background_flight_raises_its_wait_to_foreground() {
     assert_eq!(warm.await.expect("warm-up").expect("owned"), cached);
     assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     until("the thread comes back", || admissions.software_in_use() == 0).await;
+}
+
+#[tokio::test]
+async fn a_viewers_track_is_extracted_while_their_own_transcode_fills_the_budget() {
+    let dir = crate::test_tempdir().expect("cache");
+    let file = media_file(dir.path().join("source.mkv"));
+    let cached = vtt_path(dir.path(), &file, 0);
+    let (admissions, port) = flight_admission(2).await;
+    let playing = admissions
+        .try_admit_software(2, 2, crate::admission::Priority::Live)
+        .expect("the viewer's software transcode holds the budget");
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let flight = {
+        let (dir, file, cached) = (dir.path().to_owned(), file.clone(), cached.clone());
+        let extract = child_step_extractor(Arc::clone(&runs), Arc::clone(&release));
+        let claim = Some(FlightClaim::for_test(port, true));
+        tokio::spawn(async move {
+            ensure_vtt_at(cached, &dir, &file, 0, ExtractionLimits::default(), claim, extract)
+                .await
+        })
+    };
+    until("the child step runs", || {
+        runs.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(admissions.snapshot().helper_headroom, 1, "recorded headroom");
+    assert_eq!(admissions.software_in_use(), 3);
+    release.add_permits(1);
+    assert_eq!(flight.await.expect("flight").expect("published"), cached);
+    until("the headroom comes back", || {
+        admissions.snapshot().helper_headroom == 0
+    })
+    .await;
+    drop(playing);
 }

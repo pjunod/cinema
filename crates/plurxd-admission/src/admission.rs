@@ -160,6 +160,9 @@ struct PermitState {
     software_companion_permits: usize,
     /// The companion share of `software_background_used`.
     software_companion_used: usize,
+    /// Threads granted over budget as foreground-helper headroom; counted in
+    /// `software_live_used` too. See [`SwPool::take_helper_headroom`].
+    software_helper_headroom: usize,
     /// Background permits held exclusively (idle-node maintenance, see
     /// [`TranscodePermit::hold_background_exclusively`]). While any is held,
     /// no other background work takes software threads, whatever fits.
@@ -349,6 +352,9 @@ pub struct PoolSnapshot {
     pub background_active: bool,
     /// Unclaimed handoff reservations (counted in the used figures above).
     pub reservations: usize,
+    /// Foreground-helper threads granted over budget (counted in
+    /// `software_used`), which is how `software_used` can exceed the budget.
+    pub helper_headroom: usize,
 }
 
 /// A held hardware slot. Releases on drop — which is what keeps the count
@@ -400,6 +406,10 @@ pub struct SwPermit {
     owner: PermitOwner,
     weight: usize,
     family: AtomicU64,
+    /// Granted as foreground-helper headroom over a live-full budget
+    /// ([`SwPool::take_helper_headroom`]); its release also returns the
+    /// headroom.
+    headroom: bool,
 }
 
 impl SwPermit {
@@ -428,6 +438,11 @@ impl Drop for SwPermit {
                 debug_assert!(permits.software_live_used >= self.weight);
                 permits.software_live_permits = permits.software_live_permits.saturating_sub(1);
                 permits.software_live_used = permits.software_live_used.saturating_sub(self.weight);
+                if self.headroom {
+                    debug_assert!(permits.software_helper_headroom >= self.weight);
+                    permits.software_helper_headroom =
+                        permits.software_helper_headroom.saturating_sub(self.weight);
+                }
             }
             PermitOwner::Background | PermitOwner::Companion => {
                 debug_assert!(permits.software_background_permits > 0);
@@ -505,6 +520,7 @@ impl SwPool {
             owner: priority.into(),
             weight,
             family: AtomicU64::new(0),
+            headroom: false,
         })
     }
 
@@ -580,6 +596,55 @@ impl SwPool {
             owner: PermitOwner::Live,
             weight,
             family: AtomicU64::new(0),
+            headroom: false,
+        })
+    }
+
+    /// Take one thread over a live-full budget for a foreground helper child
+    /// of an already-playing presentation: a text subtitle track a viewer
+    /// turned on while their own software transcode holds the whole budget.
+    ///
+    /// Interim until family accounting can charge helper children to their
+    /// presentation (plan §6.3). Like [`Self::take_forced`] the overcommit is
+    /// recorded, not hidden: the pool goes over budget, every later admission
+    /// sees it, and [`PoolSnapshot::helper_headroom`] reports it. Unlike it,
+    /// it is narrow:
+    ///
+    /// - only when live usage is what fills the budget — never past
+    ///   background ownership, which still yields through the queue;
+    /// - never across a playback trial or an exclusive family;
+    /// - at most `cap` threads node-wide, the core the software budget
+    ///   already leaves for the daemon and the OS.
+    pub fn take_helper_headroom(&self, budget: usize, cap: usize) -> Option<SwPermit> {
+        const WEIGHT: usize = 1;
+        let mut permits = self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        if permits.blocks_playback_trial(true) {
+            return None;
+        }
+        if permits.family_blocked(None) || permits.preempting_background_active() {
+            return None;
+        }
+        if permits.software_live_used + WEIGHT <= budget {
+            // Not live-full: the ordinary admission path decides.
+            return None;
+        }
+        if permits.software_helper_headroom + WEIGHT > cap {
+            return None;
+        }
+        permits.software_live_permits += 1;
+        permits.software_live_used += WEIGHT;
+        permits.software_helper_headroom += WEIGHT;
+        drop(permits);
+        Some(SwPermit {
+            permits: Arc::clone(&self.permits),
+            owner: PermitOwner::Live,
+            weight: WEIGHT,
+            family: AtomicU64::new(0),
+            headroom: true,
         })
     }
 
@@ -603,6 +668,7 @@ impl SwPool {
             owner: PermitOwner::Live,
             weight,
             family: AtomicU64::new(0),
+            headroom: false,
         }
     }
 }
@@ -1053,6 +1119,18 @@ impl Admissions {
         self.software.clone()
     }
 
+    /// One thread of foreground-helper headroom over a live-full budget, as a
+    /// permit; see [`SwPool::take_helper_headroom`].
+    pub fn try_admit_helper_headroom(&self, budget: usize, cap: usize) -> Option<TranscodePermit> {
+        self.software
+            .take_helper_headroom(budget, cap)
+            .map(|software| TranscodePermit {
+                hardware: None,
+                software: Some(software),
+                exclusive: None,
+            })
+    }
+
     /// Take a software permit if the pool has room, against `budget` threads.
     ///
     /// Background callers are refused while a live start is queuing or a live
@@ -1217,6 +1295,7 @@ impl Admissions {
                         owner: priority.into(),
                         weight: estimate.cpu_threads,
                         family: AtomicU64::new(0),
+                        headroom: false,
                     }),
                     exclusive: None,
                 })
@@ -1437,6 +1516,7 @@ impl Admissions {
                     owner: PermitOwner::Live,
                     weight: estimate.cpu_threads,
                     family: AtomicU64::new(id),
+                    headroom: false,
                 }
             });
             admitted.push(TranscodePermit {
@@ -1604,6 +1684,7 @@ impl Admissions {
             live_waiting: permits.live_waiting,
             background_active: permits.background_active(),
             reservations: permits.live_reservations(None).count(),
+            helper_headroom: permits.software_helper_headroom,
         }
     }
 
@@ -2770,7 +2851,8 @@ mod tests {
                 software_used: 0,
                 live_waiting: 0,
                 background_active: false,
-                reservations: 0
+                reservations: 0,
+                helper_headroom: 0,
             }
         );
     }

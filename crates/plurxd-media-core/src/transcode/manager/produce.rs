@@ -1955,7 +1955,7 @@ impl TranscodeManager {
                         .await,
                 );
                 let stored = self.subtitle_source_access();
-                crate::subtitles::ensure_vtt_with_store(
+                match crate::subtitles::ensure_vtt_with_store(
                     &self.subtitle_cache,
                     file,
                     index,
@@ -1964,7 +1964,16 @@ impl TranscodeManager {
                         "subtitle track for an offline package",
                     ),
                 )
-                .await?;
+                .await
+                {
+                    Ok(_) => {}
+                    // No CPU thread came free: the package is fine, and the
+                    // next attempt finds its video cached.
+                    Err(error) if crate::subtitles::is_sidecar_pending_error(&error) => {
+                        return Ok(OfflineProduceOutcome::Yielded("subtitle_pending"));
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(outcome)
@@ -2322,7 +2331,7 @@ impl TranscodeManager {
         if cancelled.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
             return Ok(OfflineProduceOutcome::Yielded("ownership_lost"));
         }
-        let subtitle_handle = self
+        let subtitle_handle = match self
             .ensure_text_subtitle(
                 file,
                 opts.subtitle_burn.as_ref(),
@@ -2330,7 +2339,14 @@ impl TranscodeManager {
                     "text subtitle for an offline package",
                 ),
             )
-            .await?;
+            .await
+        {
+            Ok(handle) => handle,
+            Err(error) if crate::subtitles::is_sidecar_pending_error(&error) => {
+                return Ok(OfflineProduceOutcome::Yielded("subtitle_pending"));
+            }
+            Err(error) => return Err(error),
+        };
         if cancelled.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
             return Ok(OfflineProduceOutcome::Yielded("ownership_lost"));
         }

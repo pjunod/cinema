@@ -23,6 +23,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
+/// Foreground-helper threads a node may run over a live-full software
+/// budget at once. One: the core the budget leaves for the daemon and OS.
+pub const HELPER_HEADROOM_CAP: usize = 1;
+
 /// How often a waiting admission retries.
 pub const ADMISSION_POLL: Duration = Duration::from_millis(250);
 
@@ -48,6 +52,11 @@ pub async fn admit_foreground_helper(
             return None;
         }
         if let Some(permit) = admissions.try_admit_bundle(0, budget, &ONE_THREAD, Priority::Live) {
+            return Some(permit);
+        }
+        // Viewers already fill the budget, so waiting would outlast the
+        // presentation the helper serves: take recorded headroom instead.
+        if let Some(permit) = admissions.try_admit_helper_headroom(budget, HELPER_HEADROOM_CAP) {
             return Some(permit);
         }
         waiting.mark_capacity_blocked();
@@ -222,8 +231,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn foreground_helper_waits_for_capacity_until_its_deadline() {
         let admissions = Admissions::new();
+        // Background work fills it: headroom never overcommits past it.
         let full = admissions
-            .try_admit_software(2, 2, Priority::Live)
+            .try_admit_software(2, 2, Priority::Background)
             .expect("fill");
         let deadline = Instant::now() + Duration::from_millis(600);
         let shared = admissions.clone();
@@ -259,5 +269,58 @@ mod tests {
         let permit = helper.await.expect("task").expect("admitted once freed");
         assert_eq!(admissions.software_in_use(), 1);
         drop(permit);
+    }
+
+    #[tokio::test]
+    async fn a_foreground_helper_takes_one_recorded_thread_over_a_viewer_full_budget() {
+        let admissions = Admissions::new();
+        let playing = admissions
+            .try_admit_software(2, 2, Priority::Live)
+            .expect("the viewer's own transcode fills the budget");
+        let soon = || Instant::now() + Duration::from_millis(50);
+        let helper = admit_foreground_helper(&admissions, 2, soon())
+            .await
+            .expect("the subtitle helper is not held hostage to its own viewer");
+        assert_eq!(admissions.software_in_use(), 3, "the overcommit is on the books");
+        assert_eq!(admissions.snapshot().helper_headroom, 1);
+        assert!(
+            admit_foreground_helper(&admissions, 2, soon())
+                .await
+                .is_none(),
+            "headroom is capped node-wide"
+        );
+        assert!(
+            admit_companion_helper(&admissions, 2, Instant::now())
+                .await
+                .is_none(),
+            "companions never take headroom"
+        );
+        drop(helper);
+        assert_eq!(admissions.snapshot().helper_headroom, 0);
+        assert_eq!(admissions.software_in_use(), 2);
+        drop(playing);
+    }
+
+    #[tokio::test]
+    async fn helper_headroom_is_only_for_a_budget_viewers_fill() {
+        let admissions = Admissions::new();
+        assert!(
+            admissions.try_admit_helper_headroom(2, 1).is_none(),
+            "with room the ordinary admission decides"
+        );
+        let maintenance = admissions
+            .try_admit_software(2, 2, Priority::Background)
+            .expect("maintenance");
+        assert!(
+            admissions.try_admit_helper_headroom(2, 1).is_none(),
+            "background ownership yields through the queue, never overcommitted past"
+        );
+        drop(maintenance);
+        let playing = admissions
+            .try_admit_software(2, 2, Priority::Live)
+            .expect("viewer");
+        assert!(admissions.try_admit_helper_headroom(2, 0).is_none(), "a zero cap");
+        assert!(admissions.try_admit_helper_headroom(2, 1).is_some());
+        drop(playing);
     }
 }
