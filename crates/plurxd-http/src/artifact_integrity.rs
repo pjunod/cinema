@@ -208,7 +208,8 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                     enqueue(&state.store, node, &candidate, now_ms()).await?;
                 }
             }
-            let Some(admission) = state.transcode.admit_fragment().await else {
+            // The scrub reads and hashes cache objects on one task.
+            let Some(admission) = state.transcode.admit_fragment(1).await else {
                 return Ok(false);
             };
             let page = state
