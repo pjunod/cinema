@@ -409,7 +409,8 @@ timer"; unanswered for a minute, the fade starts again and then stops.
 The timer is owned by `PlaybackCarry`, above any one player. Each player
 screen holds it from the moment it opens (`HoldPlaybackCarry`), so loading,
 a quality change, Retry and a new audio route keep the timer, the bedside
-view and listening. Moving on to the next episode or part hands it on
+view and listening. Moving on to the next episode or part, or picking
+another episode from the player's own list, hands it on
 (`PlaybackCarry.handOn`), however slowly the next one loads; any other
 title starts afresh, and when the last player screen leaves (loading, after
 a failure, or playing), playback is over and all three are reset. The
@@ -484,8 +485,9 @@ keeping the sound is the viewer's choice, in two ways:
 **What closing is** (`ClosingWatch`). A movement, never a state: the hinge
 reading falling to 10 degrees or less, or, without a reading, the fold
 moving toward shut (flat to half open, or half open to gone), within 1.5 s
-of the activity stopping (a hinge reading may also arrive up to 1.5 s after
-it) or of the fold leaving a window that stays on screen (the cover
+of the activity stopping (a hinge already under 90 degrees at the stop may
+also report shut up to 1.5 s after it; a phone locked open and then shut
+starts nothing) or of the fold leaving a window that stays on screen (the cover
 screen). A reading above 90 degrees rules a close out. The fold is seen
 only while the activity is started, so the first fold seen after a stop
 says where the hinge is, not that it moved.

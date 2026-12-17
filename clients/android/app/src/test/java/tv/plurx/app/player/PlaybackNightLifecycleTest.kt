@@ -268,6 +268,41 @@ class PlaybackNightLifecycleTest {
         assertEquals(false, target.listening)
     }
 
+    @Test fun lockingAnOpenPhoneThenShuttingItStartsNothing() {
+        withHingeSensor()
+        val target = FakeTarget()
+        compose.setContent { Night(target, flat) }
+        settle()
+        hinge(180f)
+        moveTo(Lifecycle.State.CREATED)
+        shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+        hinge(60f)
+        hinge(5f)
+        assertNull(PlaybackCarry.listen)
+        assertEquals(false, target.listening)
+    }
+
+    @Test fun aScreenThatGoesOffHalfWayDownIsStillAClose() {
+        withHingeSensor()
+        val target = FakeTarget()
+        compose.setContent { Night(target, flat) }
+        settle()
+        hinge(180f)
+        hinge(60f)
+        moveTo(Lifecycle.State.CREATED)
+        shadowOf(Looper.getMainLooper()).idleFor(300, TimeUnit.MILLISECONDS)
+        hinge(5f)
+        assertEquals(ListenReason.Closed, PlaybackCarry.listen)
+        assertEquals(true, target.listening)
+    }
+
+    @Test fun theBedsideViewKeepsShiftingWithNoTimer() {
+        assertTrue(nightTicks(shown = true, bedsideUp = true, SleepTimer.Off))
+        assertEquals(false, nightTicks(shown = true, bedsideUp = false, SleepTimer.Off))
+        assertTrue(nightTicks(shown = true, bedsideUp = false, armed))
+        assertEquals(false, nightTicks(shown = false, bedsideUp = false, armed))
+    }
+
     @Test fun onTheCoverScreenWithTheHingeShutTheListenStays() {
         withHingeSensor()
         val target = FakeTarget()

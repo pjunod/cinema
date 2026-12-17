@@ -151,7 +151,8 @@ internal fun PlayerNightLayer(
     val insets = stageInsets.asPaddingValues()
     val timer = PlaybackCarry.sleep
     val shown = PlaybackCarry.listen != null || PlaybackCarry.bedside != null && coverWindow
-    val now = rememberCountdownNow(shown && timer.countsDown)
+    val bedsideUp = PlaybackCarry.listen == null && PlaybackCarry.bedside != null && coverWindow
+    val now = rememberNightNow(nightTicks(shown, bedsideUp, timer))
     val pill = sleepPillLabel(timer, now, playback.positionMs, playback.durationMs, playback.item)
     when {
         PlaybackCarry.listen != null -> ListeningView(
@@ -211,17 +212,25 @@ internal fun PlayerNightLayer(
     SleepTimerOffer()
 }
 
+/**
+ * Whether a night view needs the clock to move: a countdown on screen, or the
+ * bedside view, which shifts against burn-in all night, timer or not.
+ */
+internal fun nightTicks(shown: Boolean, bedsideUp: Boolean, timer: SleepTimer): Boolean =
+    shown && (bedsideUp || timer.countsDown)
+
 /** Whether the timer counts down on the clock, paused or not. */
 private val SleepTimer.countsDown: Boolean
     get() = this is SleepTimer.Armed && deadlineMs != null || this is SleepTimer.Offer
 
 /**
- * The monotonic clock for a countdown on screen. A paused item recomposes
+ * The monotonic clock for a night view. A paused item recomposes
  * nothing, so this ticks by itself, and only while [ticking]: the pill reads
- * in minutes and the bedside scrim darkens over ten, so every 5 s is enough.
+ * in minutes, the bedside scrim darkens over ten and the burn-in shift is
+ * slower still, so every 5 s is enough.
  */
 @Composable
-private fun rememberCountdownNow(ticking: Boolean): Long {
+private fun rememberNightNow(ticking: Boolean): Long {
     var now by remember(ticking) { mutableLongStateOf(monotonicMs()) }
     LaunchedEffect(ticking) {
         while (ticking) {

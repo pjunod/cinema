@@ -21,6 +21,7 @@ import tv.plurx.app.ui.LocalWindowFold
 import tv.plurx.app.ui.hasHinge
 import tv.plurx.app.ui.proppedLikeTent
 import tv.plurx.app.ui.ClosedAngle
+import tv.plurx.app.ui.ClosingMaxAngle
 import tv.plurx.app.ui.ClosingWindowMs
 import tv.plurx.app.ui.rememberHingeReader
 
@@ -175,6 +176,9 @@ internal class FoldNight {
     private var started = true
     private var stoppedAtMs: Long? = null
 
+    /** The hinge was already on its way shut at the stop, so the stop may prove to be a close. */
+    private var closingAtStop = false
+
     /** Called before the player reacts to starting or stopping: a stop may be a close. */
     fun beforeForeground(started: Boolean, nowMs: Long = monotonicMs()) {
         if (started == this.started) return
@@ -186,6 +190,8 @@ internal class FoldNight {
         }
         stoppedAtMs = nowMs
         if (hinge && !pictureInPicture && watch.shut(nowMs)) close()
+        // Locked or left with the phone open, shutting it afterwards starts nothing.
+        closingAtStop = watch.angle.let { it != null && it < ClosingMaxAngle }
         watch.stopped()
     }
 
@@ -195,7 +201,7 @@ internal class FoldNight {
         updatePropped()
         // The sensor may report the hinge shutting just after the screen went off.
         val stopped = stoppedAtMs
-        if (!started && stopped != null && nowMs - stopped <= ClosingWindowMs && hinge && !pictureInPicture && watch.shut(nowMs)) close()
+        if (!started && closingAtStop && stopped != null && nowMs - stopped <= ClosingWindowMs && hinge && !pictureInPicture && watch.shut(nowMs)) close()
         checkOpen()
     }
 
