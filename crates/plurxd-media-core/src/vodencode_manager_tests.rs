@@ -5191,6 +5191,185 @@ async fn split_copy_admission_prepares_every_soundtrack_only_for_an_eligible_cop
         .is_err());
 }
 
+#[tokio::test]
+async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
+    use plurx_core::playback::audio::{resolve_audio, AudioAction};
+    use plurx_core::store::SqliteStore;
+
+    let base = crate::test_tempdir().expect("indexed split fixture");
+    let source = base.path().join("delayed-eac3.mp4");
+    let output = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24:duration=6",
+            "-itsoffset",
+            "0.120",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=5.8",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "48",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "eac3",
+            "-ac",
+            "6",
+        ])
+        .arg(&source)
+        .output()
+        .expect("make delayed E-AC-3 fixture");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let probe = plurx_core::scan::probe::probe(&source)
+        .await
+        .expect("source probe");
+    let file_id =
+        seed_file_with_probe_at(&store, source.to_str().expect("path"), probe.clone()).await;
+    let seeded = store
+        .get_file(file_id)
+        .await
+        .expect("catalog read")
+        .expect("seeded");
+    let metadata = std::fs::metadata(&source).expect("source metadata");
+    store
+        .upsert_file(
+            seeded.item_id,
+            source.to_str().expect("path"),
+            metadata.len() as i64,
+            crate::fragment_index_cluster::source_stamp(&metadata).mtime,
+            &probe,
+        )
+        .await
+        .expect("attested source metadata");
+    store
+        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "8")
+        .await
+        .expect("software pool");
+    let file = store
+        .get_file(file_id)
+        .await
+        .expect("catalog read")
+        .expect("attested file");
+    let crate::fragindex::IndexOutcome::Built(index) = crate::fragindex::build(
+        &file,
+        plurx_core::transcode::CopyVideoOptions::new(crate::ffmpeg::has_dovi_rpu().await, false),
+        base.path(),
+        Duration::from_secs(20),
+    )
+    .await
+    else {
+        panic!("delayed E-AC-3 fixture must have an AVC index");
+    };
+    store
+        .put_fragment_index(file_id, &index)
+        .await
+        .expect("copy index");
+    let manager = TranscodeManager::new(
+        Arc::clone(&store),
+        base.path().join("manager"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
+
+    let mut claim = plurx_core::playback::audio::canonical_producer_claim();
+    claim.decoders.push("eac3".into());
+    let mut sink = claim.sinks[0].clone();
+    sink.codec = "eac3".into();
+    sink.max_channels = 6;
+    claim.sinks.push(sink);
+    let delivery = resolve_audio(
+        file.audio_streams.first(),
+        &claim.profile(),
+        claim.muxed_copy_route(),
+        0,
+    );
+    assert_eq!(
+        delivery.action,
+        AudioAction::Copy {
+            codec: "eac3".into(),
+            channels: 6
+        }
+    );
+    let mut request = SessionRequest {
+        kind: SessionKind::Copy {
+            aac: false,
+            preserve_dolby_vision: false,
+            convert_dolby_vision: false,
+            dual_layer_as_copied: false,
+        },
+        split_audio: true,
+        audio_index: Some(0),
+        audio_claim: Some(claim),
+        audio_delivery: Some(delivery.clone()),
+        presentation: Presentation::Vod,
+        vod_only: true,
+        request_id: Some("delayed-eac3-fallback".into()),
+        previous_session_id: None,
+        reopen_reason: None,
+        automatic: false,
+        start_seconds: 0.0,
+        ..reopen_request(file_id, "delayed-eac3-fallback", "unused", "unused")
+    };
+    request.prepare_vod_copy_layout();
+    let started = create_local_vod(&manager, &request, "test")
+        .await
+        .expect("VOD fallback");
+    assert_eq!(
+        started.vod_copy_layout,
+        Some(crate::transcode::VodCopyLayout::Muxed)
+    );
+    assert!(started.playlist_url.ends_with("/index.m3u8"));
+    assert_eq!(started.audio_delivery, Some(delivery));
+
+    let init = base.path().join("delivered-init.mp4");
+    std::fs::write(
+        &init,
+        muxed_object(&manager, &started.session_id, "init.mp4").await,
+    )
+    .expect("save the served muxed init");
+    let report = std::process::Command::new(crate::ffmpeg::ffprobe_bin())
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=codec_name,codec_tag_string,channels",
+            "-of",
+            "json",
+        ])
+        .arg(init)
+        .output()
+        .expect("probe muxed audio");
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&report.stdout).expect("probe JSON");
+    let streams = report["streams"].as_array().expect("audio streams");
+    assert_eq!(streams.len(), 1);
+    assert_eq!(streams[0]["codec_name"], "eac3");
+    assert_eq!(streams[0]["codec_tag_string"], "ec-3");
+    assert_eq!(streams[0]["channels"], 6);
+    manager.stop_session(&started.session_id, "test").await;
+}
+
 /// A staged, ordinary (uncaptured) VOD successor on a node whose encoded
 /// rendition is a finite producer: a real file, a confirmed predecessor and
 /// the reserved successor route `vod_prepare_first_before` recovers.
