@@ -504,6 +504,9 @@ Client progress through protocol 27
 - Web probes native playback for direct decisions and the chosen MP4
   engine for HLS. A retry retains its claim until the request settles.
   Attachment rechecks the route in case the output changed during create.
+  Playback Info labels the default destination's reported maximum as
+  capacity. A failed probe leaves it unknown. Only negotiation defaults
+  to stereo. The next device change clears either cached answer.
 - Apple keeps route capacity in negotiation and shows the active session
   channels and rate in both playback panels. A spatial-enabled route
   alone cannot establish Atmos output. A direct item compares its installed
