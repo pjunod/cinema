@@ -2458,6 +2458,8 @@ mod tests {
                 "5.1(side)",
                 "-bits_per_raw_sample:a",
                 "24",
+                "-frame_size:a",
+                "4096",
                 "-ar",
                 "48000"
             ]
@@ -2664,13 +2666,29 @@ mod tests {
             *bitrate_kbps = 640;
         }
         assert!(!tampered.valid_snapshot());
-        // Production qualifies only the split audio rendition, so the
-        // progressive answer stands.
+        // Production qualifies FLAC beds on the muxed remux only: a client
+        // claiming ALAC alone keeps the lossy answer, one claiming FLAC gets
+        // the lossless bed, and the rolling pipe carries neither.
         assert!(crate::playback::carrier::LOSSLESS_ENCODE_CELLS
             .iter()
-            .all(|(packager, ..)| *packager == Packager::SplitAudioRendition));
+            .all(|(packager, codec, ..)| *packager == Packager::MuxedRemux && *codec == "flac"));
         assert_eq!(
             resolve_audio(Some(&truehd), &apple, AudioRoute::Progressive, 0).codec(),
+            Some("eac3")
+        );
+        let apple_flac = versioned(&[("aac", 8), ("eac3", 8), ("alac", 8), ("flac", 8)]);
+        let bed = resolve_audio(Some(&truehd), &apple_flac, AudioRoute::Progressive, 0);
+        assert_eq!(bed.codec(), Some("flac"));
+        assert!(matches!(
+            bed.action,
+            AudioAction::Encode {
+                channels: 8,
+                sample_rate: 48_000,
+                ..
+            }
+        ));
+        assert_eq!(
+            resolve_audio(Some(&truehd), &apple_flac, AudioRoute::RollingHls, 0).codec(),
             Some("eac3")
         );
     }
@@ -2828,7 +2846,8 @@ mod tests {
     /// The fallback ranks encode to what the client's decoder takes, not to
     /// what its output reproduces: a decoder on a stereo output is sent the
     /// source's surround layout and folds it itself. The muxed, split and
-    /// rolling packagers agree when the source needs the same fallback.
+    /// rolling packagers agree when the source needs the same fallback; the
+    /// muxed remux alone is qualified for a FLAC bed and keeps it.
     /// A claim that states no decode ceiling, and a
     /// receiver that only passes the bitstream through, keep their answers.
     #[test]
@@ -2847,7 +2866,16 @@ mod tests {
         ];
         for input in [&dts_ma, &truehd] {
             let split = resolve_audio(Some(input), &laptop, AudioRoute::SplitAudio, 0);
-            for route in routes {
+            // The muxed remux is qualified for a FLAC bed, so it keeps the
+            // source's eight channels for the decoder to fold.
+            assert_eq!(
+                resolve_audio(Some(input), &laptop, AudioRoute::Progressive, 0)
+                    .presentation_identity(),
+                Some(("flac", 8)),
+                "{}",
+                input.codec
+            );
+            for route in [AudioRoute::SplitAudio, AudioRoute::RollingHls] {
                 let delivery = resolve_audio(Some(input), &laptop, route, 0);
                 assert_eq!(
                     delivery.action,

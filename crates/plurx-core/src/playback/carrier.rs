@@ -114,10 +114,11 @@ pub const CARRIER_TABLE: &[CarrierCell] = &[
 /// cell for the codec still carries a qualified encode, and a cell here
 /// admits no source copy.
 pub const LOSSLESS_ENCODE_CELLS: &[(Packager, &str, &str, u32)] = &[
-    // FLAC beds on the split audio rendition: AVPlayer (tvOS) receipt in
-    // AUDIO-CARRIER-QUALIFICATION.md, effort E-292F8E56AD.
-    (SplitAudioRendition, "flac", "7.1", 48_000),
-    (SplitAudioRendition, "flac", "5.1(side)", 48_000),
+    // FLAC beds on the muxed fMP4 remux, the route Apple sessions take:
+    // AVPlayer (tvOS 27, Apple TV 4K) receipt in AUDIO-CARRIER-QUALIFICATION.md,
+    // effort E-292F8E56AD. Bit-exact against the source decode.
+    (MuxedRemux, "flac", "7.1", 48_000),
+    (MuxedRemux, "flac", "5.1(side)", 48_000),
 ];
 
 /// Each receipt covers one codec, speaker map and sample rate.

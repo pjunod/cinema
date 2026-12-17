@@ -1,6 +1,7 @@
 # Audio carrier qualification matrix
 
-**Status:** open — no new cell is qualified yet.
+**Status:** open. Qualified so far: encoded FLAC 7.1 and side 5.1 at 48 kHz on the
+muxed remux for AVPlayer on tvOS (receipt below, effort E-292F8E56AD).
 
 Effort E-7C1CCB6AAD, brief
 [AUDIO-TRANSPORT-PARITY-PLAN.md](AUDIO-TRANSPORT-PARITY-PLAN.md) 3.1.
@@ -43,7 +44,7 @@ MSE, mpv/libavformat (version).
 | encoded VOD companion | AAC-LC at 44.1 and 48 kHz, AC-3 and E-AC-3 at 48 kHz | audio-only | brief 3.1, encoded VOD | existing split writer, player receipts pending |
 | encoded VOD companion | other codecs | audio-only | brief 3.1, encoded VOD | needs a qualified writer |
 | muxed remux | encoded ALAC (lossless rank) | muxed HLS and progressive | TrueHD/DTS-HD MA at a verified speaker layout | standard 7.1 refused, see below |
-| muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | seek and speaker map failures below |
+| muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | 7.1 and 5.1(side) at 48 kHz qualified on AVPlayer tvOS 27 (receipt below); other players not run |
 
 The encoded companion reuses the split audio writer alongside projected
 video. The manager fixture compares every copied payload with FFmpeg
@@ -69,9 +70,49 @@ the input. With mpv 0.42.0, dump signed 32-bit PCM on cold starts at 0,
   maps and exact normal starts missed 512 and 3,328 samples on the two
   seeks. This control used FFmpeg's HLS muxer.
 
-Keep the qualification list empty. A future entry covers a specific
-writer, codec, speaker map and rate. It still needs player and device
-receipts for every route that would receive it.
+Each entry in `LOSSLESS_ENCODE_CELLS` covers a specific writer, codec,
+speaker map and rate, with player and device receipts for every route that
+would receive it.
+
+### Receipt: encoded FLAC on the muxed remux, AVPlayer tvOS (2026-12-17)
+
+Effort E-292F8E56AD. Cells `(MuxedRemux, flac, 7.1, 48000)` and
+`(MuxedRemux, flac, 5.1(side), 48000)`.
+
+- **Player and route:** AVPlayer, tvOS 27.3, Apple TV 4K (AppleTV14,1) over HDMI
+  into a Sonos Arc. The route reported 32 output channels; the Arc reports Dolby
+  Atmos (MAT) for all app audio.
+- **Server:** plurxd built from `effort/apple-lossless-audio`, FFmpeg 9.1. The
+  session was created with the Apple client's caps v2 document (versioned sink
+  claim including `flac` decode, max 8). The decision chose the lossless rank
+  on the muxed fMP4 VOD route.
+- **Sources (synthetic, 180 s, HEVC 1080p):**
+  - A: `pcm_s24le` 7.1 at 48 kHz in MOV; delivered as FLAC 7.1.
+  - B: TrueHD `5.1(side)` at 48 kHz in MKV; delivered as FLAC 5.1(side).
+- **Sample entry:** `fLaC`/`dfLa` with STREAMINFO 24-bit, 48 kHz, 8 or 6
+  channels. Blocks are 4096 samples.
+  - The first device run of B failed (AVFoundation -11829/-12848, "Cannot
+    Open"). Without `-frame_size`, FFmpeg's FLAC encoder took TrueHD's
+    40-sample frames as its block size, and Apple's decoder refuses that.
+  - The writer now passes `-frame_size:a 4096` for FLAC
+    (`push_audio_delivery_args`).
+- **Bit-exactness:** the complete delivered stream decodes to the source's
+  decoded PCM sample for sample over all 8,640,000 frames, for both A and B.
+  The low byte of the 24-bit samples is carried. Segments 1, 7, 15, 29 and 30,
+  each decoded on its own from the init segment, match the source exactly at
+  their `tfdt`. Seek starts lose no samples. This is unlike the FFmpeg HLS
+  muxer control above.
+- **Device:**
+  - Both titles played with video (`hvc1` 1920x1080) and audio (`fLaC` at 8
+    or 6 channels, 48 kHz) on the HDMI route.
+  - Three exact seeks (to 95 s, 30 s and 150 s) completed. Playback resumed
+    within 0.2 s, with no stalls and no dropped video frames.
+- **Not covered:** a listener check of the speaker order. FLAC and FFmpeg
+  share the 7.1 channel order (FL FR FC LFE BL BR SL SR), and the decoded PCM
+  is identical. The Arc has no discrete surrounds to confirm placement by ear.
+  Rolling HLS, the split audio rendition, other players, and FLAC above 8
+  channels (impossible) remain unqualified.
+- **Result:** pass.
 
 ## 3. Receipt template
 

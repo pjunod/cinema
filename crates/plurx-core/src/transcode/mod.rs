@@ -2796,6 +2796,14 @@ pub fn push_audio_delivery_args(
             // planning budget.
             if lossless {
                 args.extend(["-bits_per_raw_sample:a".into(), "24".into()]);
+                // FLAC otherwise takes its block size from the decoder's
+                // frames: TrueHD's are 40 samples, and Apple's FLAC decoder
+                // refuses such a stream outright (AVFoundation -12848 on the
+                // Bedroom Apple TV, E-292F8E56AD). 4096 is the reference
+                // encoder's block at 48 kHz.
+                if codec == "flac" {
+                    args.extend(["-frame_size:a".into(), "4096".into()]);
+                }
             } else {
                 args.extend(["-b:a".into(), format!("{bitrate_kbps}k")]);
             }
