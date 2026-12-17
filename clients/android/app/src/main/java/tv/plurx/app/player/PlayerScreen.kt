@@ -2213,6 +2213,8 @@ internal fun Controls(
 
     // The shared Tracks → Settings → Info → PiP transport order, once for
     // every arrangement.
+    // Keep the shared transport options contiguous in their contract
+    // order; reporting follows them without intercepting D-pad steps.
     val options = buildList {
         onTracks?.let { tracks ->
             add(PlayerOption(
@@ -2241,7 +2243,6 @@ internal fun Controls(
                     Icon(option.icon, contentDescription = option.description, tint = Color.White)
                 }
             }
-            // Reporting follows the shared options without intercepting D-pad steps.
             tv.plurx.app.diagnostics.DiagnosticReportButton(category="playback",positiveTitle=title,generation=diagnosticGeneration)
         }
     }
