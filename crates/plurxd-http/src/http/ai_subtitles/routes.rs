@@ -16,6 +16,7 @@ use plurx_core::{
     domain::{MediaFile, User},
     store::{
         ai_subtitles::{Intent, IntentAccess, IntentRoute, JoiningWork},
+        background_jobs::JobPayload,
         subtitle_translation::{digest, SourceRevision, SpeechTask},
         subtitle_translation_mutation::{TranslationAction, TranslationMutation},
         subtitle_translation_read::{TranslationQuery, TranslationRead},
@@ -517,6 +518,18 @@ async fn operation(
     file: &MediaFile,
     intent: &Intent,
 ) -> Result<Value, ApiError> {
+    Ok(operation_with_text_payload(state, user, file, intent)
+        .await?
+        .0)
+}
+
+async fn operation_with_text_payload(
+    state: &AppState,
+    user: &User,
+    file: &MediaFile,
+    intent: &Intent,
+) -> Result<(Value, Option<JobPayload>), ApiError> {
+    let mut text_payload = None;
     let producer = || {
         intent
             .producer_id
@@ -582,11 +595,20 @@ async fn operation(
             )
         }
         IntentRoute::Text => {
-            let row = crate::subtitle_text_translation::api::job(
+            // Receipt and job retention differ. A missing terminal job must
+            // not make the file's next subtitle choice return a 404.
+            let row = match crate::subtitle_text_translation::api::job_with_payload(
                 &crate::subtitle_translation_app::text_worker(state),
                 producer()?,
             )
-            .await?;
+            .await?
+            {
+                Some((row, payload)) => {
+                    text_payload = Some(payload);
+                    row
+                }
+                None => json!({"state":"failed","reason":"job_expired"}),
+            };
             let track = row["result"]["downloaded_subtitle_id"]
                 .as_str()
                 .and_then(|id| stored_track(file, id));
@@ -615,15 +637,18 @@ async fn operation(
             )
         }
     };
-    Ok(json!({
-        "id": intent.id, "route": intent.route, "state": status,
-        "ready_from_ms": if status == "complete" { Some(0) } else { None },
-        "ready_to_ms": if status == "complete" { duration } else { 0 },
-        "duration_ms": duration, "progress": if status == "complete" { 1.0 } else { progress.clamp(0.0, 1.0) },
-        "reason":reason, "track_index":track,
-        "track_id":track.and_then(|index| file.downloaded_subtitle(index)).map(|caption| caption.stable_id()),
-        "spoken_language":language,
-    }))
+    Ok((
+        json!({
+            "id": intent.id, "route": intent.route, "state": status,
+            "ready_from_ms": if status == "complete" { Some(0) } else { None },
+            "ready_to_ms": if status == "complete" { duration } else { 0 },
+            "duration_ms": duration, "progress": if status == "complete" { 1.0 } else { progress.clamp(0.0, 1.0) },
+            "reason":reason, "track_index":track,
+            "track_id":track.and_then(|index| file.downloaded_subtitle(index)).map(|caption| caption.stable_id()),
+            "spoken_language":language,
+        }),
+        text_payload,
+    ))
 }
 
 async fn resolved_intent(
@@ -744,7 +769,8 @@ pub(crate) async fn cues(
         ));
     }
     let (intent, file) = resolved_intent(&state, &user, id).await?;
-    let summary = operation(&state, &user, &file, &intent).await?;
+    let (summary, text_payload) =
+        operation_with_text_payload(&state, &user, &file, &intent).await?;
     let (cues, coverage): (Vec<Value>, Option<(i64, i64)>) = if summary["state"] == "complete" {
         let cues = match summary["track_index"].as_i64() {
             Some(index) if intent.route != IntentRoute::Download => {
@@ -783,15 +809,10 @@ pub(crate) async fn cues(
                 }
             }
             IntentRoute::Text => {
-                let job = state
-                    .store
-                    .background_job(producer()?)
-                    .await?
-                    .ok_or(ApiError::NotFound("text subtitle operation"))?;
-                let cues = state
-                    .store
-                    .read_text_translation_cues(job.supported_payload()?)
-                    .await?;
+                let cues = match text_payload {
+                    Some(payload) => state.store.read_text_translation_cues(payload).await?,
+                    None => Vec::new(),
+                };
                 let ready = cues
                     .iter()
                     .enumerate()
