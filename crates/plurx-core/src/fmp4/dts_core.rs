@@ -143,7 +143,7 @@ pub fn extract(mut source: &[u8]) -> Result<(u16, Vec<u8>), Fmp4Error> {
 
 /// Compare a bounded raw DTS-HD clip against a finished two-track FFmpeg
 /// fragmented MP4 from time zero. Return (core channels, matched packets).
-/// Input must include the muxer's final index to rule out a partial pipe.
+/// Require a terminal mfra box as a completion marker. Its index is not validated.
 pub fn verify(mut source: &[u8], mux: &[u8]) -> Result<(u16, u64), Fmp4Error> {
     let mut reader = FragmentReader::default();
     reader.reject_reinitialization();

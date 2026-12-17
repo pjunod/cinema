@@ -89,7 +89,7 @@ dts-core-proof source.dts mux.mp4
 
 The verifier requires one extension after each big-endian core, stable
 stereo or 5.1, a matching `mp4a.A9` entry, continuous timestamps from zero,
-exact core bytes and a final index. It rejects plain DTS and edit lists.
+exact core bytes and a terminal `mfra` box. The index contents are unchecked. It rejects plain DTS and edit lists.
 Raw extraction alone discards container timing. Check the same zero-origin
 excerpt with `dts-core-proof --source source.dts packets.json INDEX TIME_BASE`.
 Use the original stream index and time base and ffprobe's JSON packet list

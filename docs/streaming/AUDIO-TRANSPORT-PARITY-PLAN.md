@@ -303,9 +303,11 @@ for a versioned claim. Dispositions (`commentary`, `descriptions`) only
 exclude. The intent keeps the selected index; byte identity includes the
 source. Not yet: rank 2 and rank 5 candidates wait for a recorded
 equivalence fact (measured content correlation with a confirmed lag), since
-language, role and duration do not prove the same program; `dca_core`
-(rank 4a) waits for a packet-parsed core-presence fact and lands as its own
-action variant; the original split rendition seals the selected index. The independent
+language, role and duration do not prove the same program. Rank 4a has an
+[offline DTS core verifier](AUDIO-CARRIER-QUALIFICATION.md#dts-core-extraction-lab-2026-12-17).
+The five original excerpts exceeded the clock tolerance. The full-file
+fact and playback action remain open. The original split rendition seals
+the selected index. The independent
 encoded child can now carry a proven sibling (§3.1). Rank 6 is today's ladder: FFmpeg's
 AC-3/E-AC-3 encoders stop at 5.1.
 
@@ -413,8 +415,10 @@ on, so a probe republish drops the record.
   rear layouts. Android checks the single active HDMI output and Media3
   together. DTS-HD alone cannot authorize MA. Missing device evidence
   stays unclaimed. A detailed AAC claim must include 48 kHz mono and
-  stereo for the canonical fallback. Other clients still need detailed
-  route reporting. A versioned sink’s decode and offload evidence takes
+  stereo for the canonical fallback. Apple and mpv distinguish the
+  six-channel AC-3 and stereo MP3 decoder ceilings from route capacity.
+  The browser caps these formats on the route. MIME support alone does
+  not establish a decoder tuple. Detailed claims remain incomplete. A versioned sink’s decode and offload evidence takes
   precedence over legacy codec names. Android refreshes those names with
   each route and keeps receiver-only Dolby support in sink evidence.
 - **Decision and identity [F-8]:** `AudioDelivery` records essence
