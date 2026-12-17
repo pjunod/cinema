@@ -28040,6 +28040,97 @@ async fn binge_routes_say_why_plans_are_off() {
     assert_eq!(body["code"], "unsupported", "{body}");
 }
 
+/// Withdrawing consent never waits for Curator: leave and taking a skip
+/// back answer while Curator is unpaired, unreachable or without binge
+/// plans, where start still answers 409 or 502.
+#[tokio::test]
+async fn binge_consent_withdrawals_never_wait_for_curator() {
+    use plurx_core::store::binge::{BingeEpisode, BingePlanShow};
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    state
+        .store
+        .apply_metadata(
+            seed.show,
+            &plurx_core::domain::MetadataPatch {
+                tmdb_id: Some(95_396),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("tmdb");
+    let paul = state
+        .store
+        .get_user_by_username("paul")
+        .await
+        .expect("paul")
+        .expect("admin")
+        .id;
+    binge_wire(&state, paul).await;
+    state
+        .store
+        .replace_plan_shows(
+            &[BingePlanShow {
+                plan_id: 41,
+                tmdb: Some(95_396),
+                imdb: None,
+                requested_by: None,
+            }],
+            10,
+        )
+        .await
+        .expect("mirror");
+    let show = format!("/api/v1/binge/shows/{}", seed.show);
+    let skip = format!("/api/v1/binge/episodes/{}/skip", seed.ep);
+    let from = BingeEpisode {
+        season: 1,
+        episode: 1,
+    };
+
+    let (unsupported, _) = binge_curator(String::new(), false).await;
+    for (curator, start_status, start_code) in [
+        (None, StatusCode::CONFLICT, "no_curator"),
+        (
+            Some("http://127.0.0.1:1".to_owned()),
+            StatusCode::BAD_GATEWAY,
+            "curator_unreachable",
+        ),
+        (Some(unsupported), StatusCode::CONFLICT, "unsupported"),
+    ] {
+        if let Some(curator) = &curator {
+            pair_curator(&app, &admin, curator).await;
+        }
+        let (status, body) = call(
+            &app,
+            post(&format!("{show}/start"), Some(&admin), json!({})),
+        )
+        .await;
+        assert_eq!(status, start_status, "{curator:?}: {body}");
+        assert_eq!(body["code"], start_code, "{curator:?}: {body}");
+        assert!(state
+            .store
+            .binge_member_activate(41, paul, from, 20)
+            .await
+            .expect("member"));
+        let (status, body) = call(&app, delete(&skip, Some(&admin))).await;
+        assert_eq!(status, StatusCode::OK, "{curator:?}: {body}");
+        let (status, body) = call(
+            &app,
+            post(&format!("{show}/leave"), Some(&admin), json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{curator:?}: {body}");
+        assert_eq!(body["left"], true, "{curator:?}: {body}");
+        assert!(state
+            .store
+            .binge_members(41)
+            .await
+            .expect("members")
+            .is_empty());
+    }
+}
+
 /// Every binge route end to end: start with invitations (a missing invitee
 /// is the uniform 404), the plan opening, accept, join, skip and unskip,
 /// leave, end by the requester and by an admin, decline and withdraw; the

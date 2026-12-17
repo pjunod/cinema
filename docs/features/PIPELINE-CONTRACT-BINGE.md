@@ -171,8 +171,8 @@ SQL on SQLite (v162) and Hiqlite, versioned as one object set
   checks that the inviter may see the invitee and the show.
 - `binge_skip`, `binge_holder_ref` (precomputed HMACs) and
   `binge_holder_sent` complete the set. Deleting a user deletes every binge
-  row that names them. An import copies members, invitations and skips; the
-  mirror and holder rows are rebuilt by the poller.
+  row that names them. An import copies members, invitations, skips and
+  start intents; the mirror and holder rows are rebuilt by the poller.
 - Plan events go on the outbox in one transaction with the phase-1 `seq`
   formula and counter catch-up, so they are ordered with the person's watch
   events. The outbox row gains `plan_ref` and `consent` (`setting`, the
@@ -267,18 +267,32 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
   (absorbed). A start Curator refused (or ignored, below) expires its
   invitations. A withdrawn start no drain claimed is dropped; one Curator
   may have seen, or a deleted starter's, is left by wire id once the plan
-  is known. Starts no plan named expire after a week, on supported reads
-  only, and are not imported.
+  is known, and until then the person cannot join the show's plan (409
+  `already_starting`). Another person's start still waiting to be sent is
+  not absorbed. Starts no plan named expire after a week, on supported
+  reads only. An import copies them with the outbox, so a withdrawn start
+  keeps its leave.
 - **Join** asks the lowest open plan on the show and never downgrades an
   `active` member. **Leave** sends `binge_leave` only for a plan Curator
   may have seen the person in and drops a join no drain claimed. **Skip**
-  sends `skipped` once, for an active member's regular episode; taking it
-  back sends nothing. **End** is for the requester, or an admin, sent with
+  sends `skipped` once per membership, for an active member's regular
+  episode; taking it back sends nothing. **End** is for the requester, or an admin, sent with
   `"admin": true`; an admin's `binge_status` read says so too.
 - **Ignored plan events.** A plan event Curator answers `200 {"matched":
-  false}` fails for good, so nothing it ignored is recorded as delivered.
+  false}` fails for good (a leave: see below), so nothing it ignored is
+  recorded as delivered.
 - **Off.** Mid-upgrade, unpaired or unsupported: reads answer 200
-  `{supported: false, reason}`, writes 409 with the reason.
+  `{supported: false, reason}`, writes 409 with the reason. Consent
+  withdrawals (leave, taking a skip back, decline, withdraw) are exempt:
+  they wait only for the cluster upgrade, never for Curator; what Curator
+  must learn waits in the outbox.
+- **Consent at delivery.** A watch row queued under a member's consent is
+  sent by name only while the person is still an active member of that
+  plan (otherwise only under "Send watch state to Curator"). A
+  `binge_leave` Curator answers `{"matched": false}` waits while Curator
+  may be without plans (the last poll said so, or none has read it yet),
+  so a downgrade cannot lose it; from a Curator known to have plans it
+  fails for good (the plan is gone).
 - **Privacy.** Wire ids and `issuer` never leave the routes; `requested_by`
   is shown to the plan's members and admins only, an invitee to its inviter
   only.

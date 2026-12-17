@@ -48,7 +48,7 @@
 //! rotates with it (Fable Q1); the old refs are never finished, they lapse.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -600,7 +600,14 @@ pub struct BingePoller {
     timeout: Duration,
     woken: AtomicBool,
     state: Mutex<PollerState>,
+    /// What this node's last finished poll learned of Curator: one of the
+    /// `CURATOR_*` values, shared with the poll task.
+    curator: Arc<AtomicU8>,
 }
+
+const CURATOR_UNKNOWN: u8 = 0;
+const CURATOR_UNSUPPORTED: u8 = 1;
+const CURATOR_SUPPORTED: u8 = 2;
 
 #[derive(Default)]
 struct PollerState {
@@ -619,6 +626,33 @@ impl BingePoller {
             timeout,
             woken: AtomicBool::new(false),
             state: Mutex::new(PollerState::default()),
+            curator: Arc::new(AtomicU8::new(CURATOR_UNKNOWN)),
+        }
+    }
+
+    /// Whether this node's last poll read Curator's plans: `Some(false)`
+    /// when Curator answered without binge plans, `None` before any poll
+    /// read Curator (or when the last one could not: unpaired, mid-upgrade).
+    /// A poll that failed leaves the answer as it was.
+    pub fn curator_has_plans(&self) -> Option<bool> {
+        match self.curator.load(Ordering::Relaxed) {
+            CURATOR_SUPPORTED => Some(true),
+            CURATOR_UNSUPPORTED => Some(false),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_curator_has_plans(&self, plans: Option<bool>) {
+        self.curator
+            .store(Self::curator_value(plans), Ordering::Relaxed);
+    }
+
+    fn curator_value(plans: Option<bool>) -> u8 {
+        match plans {
+            Some(true) => CURATOR_SUPPORTED,
+            Some(false) => CURATOR_UNSUPPORTED,
+            None => CURATOR_UNKNOWN,
         }
     }
 
@@ -656,6 +690,7 @@ impl BingePoller {
         state.last_started = Some(now);
         let store = Arc::clone(store);
         let timeout = self.timeout;
+        let curator = Arc::clone(&self.curator);
         state.running = Some(tokio::spawn(async move {
             // Ended the moment the lease is lost, not on the next drain
             // tick, so an old owner's writes never follow the new owner's.
@@ -669,6 +704,12 @@ impl BingePoller {
             match polled {
                 Ok(Ok(outcome)) => {
                     tracing::debug!(target: "plurxd::integrate", ?outcome, "binge plan poll");
+                    let plans = match outcome {
+                        PollOutcome::Polled { .. } => Some(true),
+                        PollOutcome::Unsupported => Some(false),
+                        PollOutcome::Unconfigured | PollOutcome::Upgrading => None,
+                    };
+                    curator.store(BingePoller::curator_value(plans), Ordering::Relaxed);
                 }
                 Ok(Err(error)) => {
                     tracing::warn!(target: "plurxd::integrate", %error, "binge plan poll");

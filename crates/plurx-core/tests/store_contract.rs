@@ -21264,6 +21264,7 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "binge_join_queued",
             "binge_member",
             "binge_skip",
+            "binge_start_intent",
             "cache_consumer_pins",
             "cache_storage_members",
             "candidate_recovery",

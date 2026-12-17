@@ -27,8 +27,8 @@ use axum::http::StatusCode;
 use axum::Json;
 use plurx_core::domain::{Item, ItemKind, User};
 use plurx_core::store::binge::{
-    BingeEpisode, BingeInvitation, BingeLeaveOutcome, BingeMemberState, BingePlanEvent,
-    BingePlanShow, BingeStartOutcome, BingeStartRequest, InvitationAnswer,
+    BingeEpisode, BingeInvitation, BingeJoinOutcome, BingeLeaveOutcome, BingeMemberState,
+    BingePlanEvent, BingePlanShow, BingeStartOutcome, BingeStartRequest, InvitationAnswer,
 };
 use plurx_core::store::{keys, JellyfinEntityKind};
 use plurxd_app::binge::{BingeStatus, ShowIds};
@@ -73,8 +73,20 @@ fn off(reason: &'static str) -> ApiError {
     ApiError::typed(StatusCode::CONFLICT, reason, message)
 }
 
-/// The gate every write passes: the cluster is upgraded, Curator is paired,
-/// and Curator answers binge reads.
+/// The gate a consent withdrawal passes: only the cluster upgrade. Leaving,
+/// declining, withdrawing an invitation and taking a skip back are local
+/// writes that must work while Curator is unpaired, unreachable or without
+/// binge plans; whatever Curator must learn waits in the outbox.
+async fn withdrawable(state: &AppState) -> Result<(), ApiError> {
+    if state.store.binge_cluster_ready().await? {
+        Ok(())
+    } else {
+        Err(off("upgrading"))
+    }
+}
+
+/// The gate every other write passes: the cluster is upgraded, Curator is
+/// paired, and Curator answers binge reads.
 async fn writable(state: &AppState) -> Result<(), ApiError> {
     if let Some(reason) = off_reason(state).await? {
         return Err(off(reason));
@@ -600,7 +612,9 @@ pub async fn start(
 }
 
 /// POST /api/v1/binge/shows/{id}/join — ask to join the show's open plan
-/// (or resume in it). 409 `no_open_plan` when it has none.
+/// (or resume in it). 409 `no_open_plan` when it has none, and 409
+/// `already_starting` while a start the caller withdrew on it is still being
+/// taken back.
 pub async fn join(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
@@ -616,11 +630,16 @@ pub async fn join(
         .binge_join(user.id, item.id, from, now())
         .await?
     {
-        Some(plan_id) => {
+        BingeJoinOutcome::Asked { plan_id } => {
             changed(&state, &ids);
             Ok(Json(json!({"asked": true, "plan_id": plan_id})))
         }
-        None => Err(no_open_plan()),
+        BingeJoinOutcome::Leaving => Err(ApiError::typed(
+            StatusCode::CONFLICT,
+            "already_starting",
+            "your withdrawn plan for this show is still being taken back",
+        )),
+        BingeJoinOutcome::NoOpenPlan => Err(no_open_plan()),
     }
 }
 
@@ -647,7 +666,7 @@ pub async fn leave(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, ApiError> {
-    writable(&state).await?;
+    withdrawable(&state).await?;
     let (item, ids) = show(&state, id).await?;
     let answer = match state.store.binge_leave(user.id, item.id, now()).await? {
         BingeLeaveOutcome::Left { plans } => json!({"left": true, "plans": plans}),
@@ -780,7 +799,7 @@ pub async fn unskip(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, ApiError> {
-    writable(&state).await?;
+    withdrawable(&state).await?;
     let (item, ids) = episode(&state, id).await?;
     let cleared = state.store.binge_skip_clear(user.id, item.id).await?;
     if cleared {
@@ -853,7 +872,7 @@ pub async fn decline(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    writable(&state).await?;
+    withdrawable(&state).await?;
     let invitation = invitation_to(&state, user.id, &id).await?;
     let answer = state.store.binge_invitation_decline(&id, user.id).await?;
     if matches!(answer, InvitationAnswer::Done { .. }) {
@@ -869,7 +888,7 @@ pub async fn withdraw(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    writable(&state).await?;
+    withdrawable(&state).await?;
     if !state.store.binge_invitation_withdraw(&id, user.id).await? {
         return Err(ApiError::NotFound("invitation"));
     }

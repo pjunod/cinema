@@ -8,9 +8,9 @@
 use super::*;
 use plurx_core::domain::{ItemKind, MetadataPatch, NewItem};
 use plurx_core::store::binge::{
-    BingeEpisode, BingeHolderRef, BingeLeaveOutcome, BingeMember, BingeMemberState, BingePlanEvent,
-    BingePlanShow, BingeStartOutcome, BingeStartRequest, InvitationAnswer, NewBingeInvitation,
-    INVITATION_UNPLANNED_TTL_SECS, START_INTENT_TTL_SECS,
+    BingeEpisode, BingeHolderRef, BingeJoinOutcome, BingeLeaveOutcome, BingeMember,
+    BingeMemberState, BingePlanEvent, BingePlanShow, BingeStartOutcome, BingeStartRequest,
+    InvitationAnswer, NewBingeInvitation, INVITATION_UNPLANNED_TTL_SECS, START_INTENT_TTL_SECS,
 };
 use plurx_core::store::{JellyfinEntityKind, JellyfinIdentityStore};
 
@@ -911,7 +911,7 @@ async fn skips_are_set_and_cleared_and_a_deleted_users_binge_rows_go_with_them()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn import_copies_binge_choices_and_reset_clears_every_binge_table() {
     use plurx_core::store::binge::BingeInvitationState;
-    use plurx_core::store::BingeStore;
+    use plurx_core::store::{BingeStore, WatchedOutboxStore};
     let _case = HIQLITE_CASE.lock().await;
     let cluster = ContractCluster::start().await;
     let store = open_contract_hiqlite_store(&cluster).await;
@@ -960,6 +960,27 @@ async fn import_copies_binge_choices_and_reset_clears_every_binge_table() {
             }])
             .await
             .expect("ref");
+        // The guest withdrew a start a drain had claimed (Curator may have
+        // it): it still owes its leave.
+        let (withdrawn, _) = show(&sqlite, "Withdrawn", Some(1_399)).await;
+        wire(&sqlite, invitee).await;
+        sqlite
+            .binge_start(&start_of("s_import", invitee, withdrawn, &[], 25))
+            .await
+            .expect("start");
+        assert!(sqlite
+            .due_watched(500)
+            .await
+            .expect("claim")
+            .iter()
+            .any(|entry| entry.user_ref == Some(invitee)));
+        assert_eq!(
+            sqlite
+                .binge_leave(invitee, withdrawn, 26)
+                .await
+                .expect("withdraw"),
+            BingeLeaveOutcome::StartLeft
+        );
         assert!(sqlite
             .binge_invitation_create(&NewBingeInvitation {
                 id: "inv_import",
@@ -998,6 +1019,9 @@ async fn import_copies_binge_choices_and_reset_clears_every_binge_table() {
     assert_eq!(invitations.len(), 1);
     assert_eq!(invitations[0].state, BingeInvitationState::Pending);
     assert_eq!(invitations[0].plan_id, Some(41));
+    let intents = store.binge_start_intents(invitee).await.expect("intents");
+    assert_eq!(intents.len(), 1);
+    assert!(intents[0].left, "a withdrawn start keeps its leave");
     assert!(
         store.binge_plan_shows().await.expect("shows").is_empty(),
         "the mirror is rebuilt"
@@ -1027,6 +1051,11 @@ async fn import_copies_binge_choices_and_reset_clears_every_binge_table() {
     assert!(store.binge_plan_shows().await.expect("shows").is_empty());
     assert!(store.binge_members(41).await.expect("members").is_empty());
     assert!(store.binge_skips(user).await.expect("skips").is_empty());
+    assert!(store
+        .binge_start_intents(invitee)
+        .await
+        .expect("intents")
+        .is_empty());
     assert!(store
         .binge_invitation_list_for(invitee)
         .await
@@ -2365,7 +2394,7 @@ async fn join_and_leave_follow_the_lowest_plan_and_what_curator_saw() {
                 .binge_join(ada, show_id, FROM, 10)
                 .await
                 .expect("join"),
-            None,
+            BingeJoinOutcome::NoOpenPlan,
             "{backend}: no plan yet"
         );
         assert_eq!(store.watched_outbox_counts().await.expect("counts").0, 0);
@@ -2381,7 +2410,7 @@ async fn join_and_leave_follow_the_lowest_plan_and_what_curator_saw() {
                 .binge_join(ada, show_id, FROM, 30)
                 .await
                 .expect("join"),
-            Some(41),
+            BingeJoinOutcome::Asked { plan_id: 41 },
             "{backend}"
         );
         assert!(store
@@ -2397,7 +2426,7 @@ async fn join_and_leave_follow_the_lowest_plan_and_what_curator_saw() {
                 .binge_join(ada, show_id, later, 40)
                 .await
                 .expect("rejoin"),
-            Some(41)
+            BingeJoinOutcome::Asked { plan_id: 41 }
         );
         let members = store.binge_members(41).await.expect("members");
         assert_eq!(members.len(), 1, "{backend}");
@@ -2415,7 +2444,7 @@ async fn join_and_leave_follow_the_lowest_plan_and_what_curator_saw() {
         // bo asks and leaves before any drain claims the join.
         assert_eq!(
             store.binge_join(bo, show_id, FROM, 50).await.expect("bo"),
-            Some(41)
+            BingeJoinOutcome::Asked { plan_id: 41 }
         );
         assert_eq!(
             store.binge_leave(bo, show_id, 51).await.expect("bo leaves"),
@@ -2506,6 +2535,236 @@ async fn a_skip_is_sent_once_by_an_active_member_and_end_names_an_admin() {
         assert_eq!(ends.len(), 2, "{backend}");
         assert!(ends[0].get("admin").is_none(), "{backend}");
         assert_eq!(ends[1]["admin"], true, "{backend}");
+    })
+    .await;
+}
+
+/// A skip belongs to the membership it was made in: after leaving and
+/// joining again, skipping the same episode is new and is sent again.
+#[tokio::test]
+async fn a_skip_from_an_earlier_membership_is_sent_again_after_rejoining() {
+    for_each_backend(|store, backend| async move {
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        wire(store.as_ref(), ada).await;
+        let (show_id, episode) = show(store.as_ref(), "Reskipped", Some(95_396)).await;
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("mirror");
+        assert!(store
+            .binge_member_activate(41, ada, FROM, 20)
+            .await
+            .expect("ada"));
+        assert!(store.binge_skip(ada, episode, 30).await.expect("skip"));
+        assert_eq!(
+            store.binge_leave(ada, show_id, 40).await.expect("leave"),
+            BingeLeaveOutcome::Left { plans: 1 },
+            "{backend}"
+        );
+        let first = settle_all(store.as_ref(), "ok").await;
+        assert_eq!(
+            first
+                .iter()
+                .map(|body| body["event"].as_str().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>(),
+            ["skipped", "binge_leave"],
+            "{backend}"
+        );
+        assert!(store
+            .binge_member_activate(41, ada, FROM, 50)
+            .await
+            .expect("again"));
+        assert!(
+            store
+                .binge_skip(ada, episode, 60)
+                .await
+                .expect("skip again"),
+            "{backend}: new to this membership"
+        );
+        assert!(!store.binge_skip(ada, episode, 61).await.expect("repeat"));
+        let again = settle_all(store.as_ref(), "ok").await;
+        assert_eq!(again.len(), 1, "{backend}: {again:?}");
+        assert_eq!(again[0]["event"], "skipped", "{backend}");
+        assert_eq!(
+            store.binge_skips(ada).await.expect("skips"),
+            vec![(episode, 60)],
+            "{backend}"
+        );
+    })
+    .await;
+}
+
+/// A join while a withdrawn start still owes Curator its leave is refused:
+/// the leave, sent once the plan is known, would undo it. Once the leave is
+/// queued the join goes through.
+#[tokio::test]
+async fn a_join_waits_until_a_withdrawn_start_has_queued_its_leave() {
+    for_each_backend(|store, backend| async move {
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        let ada_wire = wire(store.as_ref(), ada).await;
+        let (show_id, _) = show(store.as_ref(), "Rejoined", Some(95_396)).await;
+        store
+            .binge_start(&start_of("s1", ada, show_id, &[], 100))
+            .await
+            .expect("start");
+        let due = store.due_watched(50).await.expect("claim");
+        assert_eq!(due.len(), 1, "{backend}");
+        assert_eq!(
+            store.binge_leave(ada, show_id, 101).await.expect("leave"),
+            BingeLeaveOutcome::StartLeft,
+            "{backend}"
+        );
+        for entry in due {
+            store
+                .settle_watched(&OutboxEntry {
+                    attempts: 1,
+                    status: "ok".into(),
+                    next_at: 0,
+                    ..entry
+                })
+                .await
+                .expect("delivered");
+        }
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 200)
+            .await
+            .expect("mirror");
+        assert_eq!(
+            store
+                .binge_join(ada, show_id, FROM, 201)
+                .await
+                .expect("join"),
+            BingeJoinOutcome::Leaving,
+            "{backend}"
+        );
+        assert!(store.binge_members(41).await.expect("members").is_empty());
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts").0,
+            0,
+            "{backend}: no join queued"
+        );
+        store
+            .binge_start_intents_resolve(41, &ada_wire, 210)
+            .await
+            .expect("resolve");
+        assert_eq!(
+            store
+                .binge_join(ada, show_id, FROM, 211)
+                .await
+                .expect("join"),
+            BingeJoinOutcome::Asked { plan_id: 41 },
+            "{backend}"
+        );
+        let bodies = settle_all(store.as_ref(), "ok").await;
+        assert_eq!(
+            bodies
+                .iter()
+                .map(|body| body["event"].as_str().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>(),
+            ["binge_leave", "binge_join"],
+            "{backend}: the leave goes first"
+        );
+    })
+    .await;
+}
+
+/// Another person's start that is still waiting to be sent is not absorbed
+/// into a plan someone else started: Curator may still answer it. Once it
+/// is delivered, it is.
+#[tokio::test]
+async fn absorbing_waits_for_another_persons_unsent_start() {
+    for_each_backend(|store, backend| async move {
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        let ada_wire = wire(store.as_ref(), ada).await;
+        wire(store.as_ref(), bo).await;
+        let (show_id, _) = show(store.as_ref(), "Pending", Some(95_396)).await;
+        store
+            .binge_start(&start_of("s_ada", ada, show_id, &[], 100))
+            .await
+            .expect("ada starts");
+        settle_all(store.as_ref(), "ok").await;
+        store
+            .binge_start(&start_of("s_bo", bo, show_id, &[], 150))
+            .await
+            .expect("bo starts");
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 200)
+            .await
+            .expect("mirror");
+        store
+            .binge_start_intents_resolve(41, &ada_wire, 200)
+            .await
+            .expect("resolve");
+        assert_eq!(
+            store.binge_start_intents(bo).await.expect("bo").len(),
+            1,
+            "{backend}: bo's start is still waiting to be sent"
+        );
+        settle_all(store.as_ref(), "ok").await;
+        store
+            .binge_start_intents_resolve(41, &ada_wire, 210)
+            .await
+            .expect("resolve");
+        assert!(
+            store.binge_start_intents(bo).await.expect("bo").is_empty(),
+            "{backend}: absorbed once delivered"
+        );
+    })
+    .await;
+}
+
+/// A row queued under a member's consent keeps it only while the person is
+/// an active member of that plan.
+#[tokio::test]
+async fn member_consent_lasts_only_while_the_member_stays() {
+    for_each_backend(|store, backend| async move {
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        wire(store.as_ref(), ada).await;
+        let (show_id, episode) = show(store.as_ref(), "Consented", Some(95_396)).await;
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("mirror");
+        assert!(store
+            .binge_member_activate(41, ada, FROM, 20)
+            .await
+            .expect("ada"));
+        store
+            .put_progress(ada, episode, 60_000, Some(100_000))
+            .await
+            .expect("started");
+        let due = store.due_watched(50).await.expect("claim");
+        assert_eq!(due.len(), 1, "{backend}");
+        assert_eq!(due[0].consent, "member", "{backend}");
+        assert!(store
+            .binge_member_consent_holds(due[0].id)
+            .await
+            .expect("holds"));
+        store.binge_leave(ada, show_id, 30).await.expect("leave");
+        assert!(
+            !store
+                .binge_member_consent_holds(due[0].id)
+                .await
+                .expect("holds"),
+            "{backend}: left since"
+        );
     })
     .await;
 }

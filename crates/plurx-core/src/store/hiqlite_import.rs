@@ -1203,9 +1203,11 @@ const TABLES: &[TablePlan] = &[
         parent_first: false,
     },
     // Binge plans (phase 2): who joined or asked to join which plan, who was
-    // invited, and what a member chose to skip are people's choices and are
-    // imported. The plan-show mirror and the holder refs and sends are
-    // rebuilt by the plan-show poller, so they are not.
+    // invited, what a member chose to skip, and the starts this server sent
+    // are people's choices and are imported. A start travels with its queued
+    // `binge_start` (the outbox is imported), and a withdrawn one still owes
+    // Curator its leave. The plan-show mirror and the holder refs and sends
+    // are rebuilt by the plan-show poller, so they are not.
     TablePlan {
         name: "binge_member",
         columns: &[
@@ -1255,6 +1257,27 @@ const TABLES: &[TablePlan] = &[
         columns: &["user_id", "item_id", "at"],
         order_by: "user_id, item_id",
         minimum_schema: super::binge::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "binge_start_intent",
+        columns: &[
+            "start_id",
+            "user_id",
+            "wire_id",
+            "show_item",
+            "show_tmdb",
+            "show_imdb",
+            "from_season",
+            "from_episode",
+            "at",
+            "settled",
+            "left_plan",
+        ],
+        order_by: "start_id",
+        minimum_schema: super::binge::SQLITE_V3_SCHEMA,
         import_filter: None,
         sealed_columns: &[],
         parent_first: false,

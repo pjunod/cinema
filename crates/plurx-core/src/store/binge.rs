@@ -619,6 +619,18 @@ pub enum BingeStartOutcome {
     NotStartable,
 }
 
+/// What a join did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BingeJoinOutcome {
+    /// Asked to join (or resumed in) this plan.
+    Asked { plan_id: i64 },
+    /// The show has no open plan, or the person no wire id.
+    NoOpenPlan,
+    /// This person withdrew a start on the show and its leave has not
+    /// reached Curator yet; a join now would be undone by that leave.
+    Leaving,
+}
+
 /// What a leave did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BingeLeaveOutcome {
@@ -861,6 +873,11 @@ pub trait BingeStore: Send + Sync {
     /// [`BINGE_CAPABILITY`] on its current heartbeat. A server with no
     /// cluster roster always does.
     async fn binge_cluster_ready(&self) -> Result<bool, StoreError>;
+    /// Whether the outbox row `outbox_id`, queued under `member` consent,
+    /// still has it: its person is an active member of its plan now. A
+    /// person who left (or whose plan went) since it was queued has not
+    /// consented to it being sent by name.
+    async fn binge_member_consent_holds(&self, outbox_id: i64) -> Result<bool, StoreError>;
 
     /// Start a plan on `show_item`: the start intent, the invitations and
     /// the `binge_start` (counting exactly the invitations made) in one
@@ -873,15 +890,15 @@ pub trait BingeStore: Send + Sync {
     /// Ask to join (or resume in) the show's open plan with the lowest id:
     /// the member row (a new one `requested`; an existing one keeps its
     /// state and moves its `from`) and the `binge_join`, in one transaction.
-    /// The plan joined, or `None` when the show has no open plan or the
-    /// person no wire id.
+    /// Refused while a start the person withdrew on this show still waits
+    /// to send its leave, which would undo the join.
     async fn binge_join(
         &self,
         user_id: i64,
         show_item: i64,
         from: BingeEpisode,
         at: i64,
-    ) -> Result<Option<i64>, StoreError>;
+    ) -> Result<BingeJoinOutcome, StoreError>;
     /// Leave every open plan on `show_item`, or withdraw a start, in one
     /// transaction whose conditions are SQL: `binge_leave` for a plan
     /// Curator may have seen the person in (active, a join it accepted, or a
@@ -895,7 +912,8 @@ pub trait BingeStore: Send + Sync {
     ) -> Result<BingeLeaveOutcome, StoreError>;
     /// An active member's *Skip this episode* on a regular episode of a
     /// show with an open plan: the skip and the `skipped` event in one
-    /// transaction, the event only when the skip is new. `true` when it was.
+    /// transaction, the event only when the skip is new to this membership
+    /// (a skip from before the member joined is replaced). `true` when it was.
     async fn binge_skip(
         &self,
         user_id: i64,
@@ -1051,6 +1069,11 @@ const PLANS_ON_SHOW_2: &str = "SELECT p.plan_id FROM binge_plan_show p JOIN item
 const START_IN_FLIGHT: &str = "EXISTS(SELECT 1 FROM watched_outbox o WHERE o.user_ref=$1 \
      AND o.event='binge_start' AND o.show_ref=$2 AND o.status='pending' \
      AND o.created_at>=binge_start_intent.at AND (o.claim_until<>0 OR o.attempts>0))";
+
+/// No start that user `u` withdrew on show `s` still waits to send its
+/// leave: a join before it is sent would be undone by it.
+const NOT_LEAVING: &str = "NOT EXISTS(SELECT 1 FROM binge_start_intent x WHERE x.user_id=u.id \
+     AND x.show_item=s.id AND x.left_plan=1)";
 
 /// An intent `x` that the plan `$1` is for, started by the wire id `$2`.
 const INTENT_FOR_PLAN: &str = "FROM binge_start_intent x JOIN binge_plan_show p ON p.plan_id=$1 \
@@ -1580,6 +1603,18 @@ impl<T: Backend> BingeStore for T {
         .collect()
     }
 
+    async fn binge_member_consent_holds(&self, outbox_id: i64) -> Result<bool, StoreError> {
+        let rows = self
+            .sharing_read(
+                "SELECT json_quote(EXISTS(SELECT 1 FROM watched_outbox o JOIN binge_member m \
+                 ON m.plan_id=o.plan_ref AND m.user_id=o.user_ref AND m.state='active' \
+                 WHERE o.id=$1)) AS payload",
+                vec![outbox_id.into()],
+            )
+            .await?;
+        Ok(decode::<i64>(rows.first().ok_or_else(invalid)?)? == 1)
+    }
+
     async fn binge_cluster_ready(&self) -> Result<bool, StoreError> {
         let flag = |sql: &'static str| async move {
             let rows = self
@@ -1740,17 +1775,18 @@ impl<T: Backend> BingeStore for T {
         show_item: i64,
         from: BingeEpisode,
         at: i64,
-    ) -> Result<Option<i64>, StoreError> {
+    ) -> Result<BingeJoinOutcome, StoreError> {
         let statements = vec![
             (
-                "INSERT INTO binge_member(plan_id,user_id,from_season,from_episode,joined_at,state) \
+                format!(
+                    "INSERT INTO binge_member(plan_id,user_id,from_season,from_episode,joined_at,state) \
                  SELECT p.plan_id,u.id,$4,$5,$2,'requested' FROM binge_plan_show p \
                  JOIN items s ON s.id=$3 AND s.kind='show' AND (p.tmdb=s.tmdb_id OR p.imdb=s.imdb_id) \
                  JOIN users u ON u.id=$1 JOIN jellyfin_entity_ids j ON j.entity_kind='user' \
-                 AND j.native_id=u.id AND j.retired=0 WHERE true ORDER BY p.plan_id LIMIT 1 \
+                 AND j.native_id=u.id AND j.retired=0 WHERE {NOT_LEAVING} ORDER BY p.plan_id LIMIT 1 \
                  ON CONFLICT(plan_id,user_id) DO UPDATE SET from_season=excluded.from_season,\
                  from_episode=excluded.from_episode"
-                    .into(),
+                ),
                 vec![
                     user_id.into(),
                     at.into(),
@@ -1766,7 +1802,7 @@ impl<T: Backend> BingeStore for T {
                     &format!(
                         "FROM binge_plan_show p JOIN items s ON s.id=$5 AND s.kind='show' \
                          AND (p.tmdb=s.tmdb_id OR p.imdb=s.imdb_id) JOIN users u ON u.id=$1 {USER_WIRE_JOIN} \
-                         WHERE j.wire_id IS NOT NULL ORDER BY p.plan_id LIMIT 1"
+                         WHERE j.wire_id IS NOT NULL AND {NOT_LEAVING} ORDER BY p.plan_id LIMIT 1"
                     ),
                 ),
                 vec![
@@ -1780,17 +1816,22 @@ impl<T: Backend> BingeStore for T {
             counter_catch_up(user_id),
         ];
         let counts = self.sharing_txn(statements).await?;
-        if counts.get(1) != Some(&1) {
-            return Ok(None);
-        }
+        let joined = counts.get(1) == Some(&1);
         let rows = self
             .sharing_read(
-                "SELECT json_quote(p.plan_id) AS payload FROM binge_plan_show p JOIN items s ON s.id=$1 \
-                 AND (p.tmdb=s.tmdb_id OR p.imdb=s.imdb_id) ORDER BY p.plan_id LIMIT 1",
-                vec![show_item.into()],
+                "SELECT json_array((SELECT p.plan_id FROM binge_plan_show p JOIN items s ON s.id=$1 \
+                 AND (p.tmdb=s.tmdb_id OR p.imdb=s.imdb_id) ORDER BY p.plan_id LIMIT 1),\
+                 EXISTS(SELECT 1 FROM binge_start_intent x WHERE x.user_id=$2 AND x.show_item=$1 \
+                 AND x.left_plan=1)) AS payload",
+                vec![show_item.into(), user_id.into()],
             )
             .await?;
-        rows.first().map(|row| decode(row)).transpose()
+        let (plan, leaving): (Option<i64>, i64) = decode(rows.first().ok_or_else(invalid)?)?;
+        Ok(match plan {
+            Some(plan_id) if joined => BingeJoinOutcome::Asked { plan_id },
+            _ if leaving == 1 => BingeJoinOutcome::Leaving,
+            _ => BingeJoinOutcome::NoOpenPlan,
+        })
     }
 
     async fn binge_leave(
@@ -1900,6 +1941,15 @@ impl<T: Backend> BingeStore for T {
         let episode = "i.id=$3 AND i.kind='episode' AND i.season_number>0";
         let params = || vec![user_id.into(), at.into(), episode_item.into()];
         let statements = vec![
+            // A skip kept from an earlier membership (a plan left or gone)
+            // says nothing about this one: it goes, so this skip is new.
+            (
+                format!(
+                    "DELETE FROM binge_skip WHERE user_id=$1 AND item_id=$3 AND at<=$2 \
+                     AND EXISTS(SELECT 1 {plan} WHERE {episode} AND m.joined_at>binge_skip.at)"
+                ),
+                params(),
+            ),
             // The event first, while the skip is still new: a repeat (even
             // in the same second) finds the skip row and sends nothing.
             (
@@ -1927,7 +1977,7 @@ impl<T: Backend> BingeStore for T {
             counter_catch_up(user_id),
         ];
         let counts = self.sharing_txn(statements).await?;
-        Ok(counts.get(1) == Some(&1))
+        Ok(counts.get(2) == Some(&1))
     }
 
     async fn binge_invitation_withdraw(&self, id: &str, inviter: i64) -> Result<bool, StoreError> {
@@ -2041,11 +2091,16 @@ impl<T: Backend> BingeStore for T {
                 pair(),
             ),
             // Someone else's plan on the show: a start made before the read
-            // was absorbed into it.
+            // was absorbed into it, once that start is no longer waiting to
+            // be sent (Curator may still answer it with a plan of its own).
             (
                 "DELETE FROM binge_start_intent WHERE wire_id<>$2 AND at<$3 \
                  AND EXISTS(SELECT 1 FROM binge_plan_show p WHERE p.plan_id=$1 \
-                 AND (p.tmdb=binge_start_intent.show_tmdb OR p.imdb=binge_start_intent.show_imdb))"
+                 AND (p.tmdb=binge_start_intent.show_tmdb OR p.imdb=binge_start_intent.show_imdb)) \
+                 AND (settled=1 OR NOT EXISTS(SELECT 1 FROM watched_outbox o \
+                 WHERE o.user_ref=binge_start_intent.user_id AND o.event='binge_start' \
+                 AND o.show_ref=binge_start_intent.show_item AND o.status='pending' \
+                 AND o.created_at>=binge_start_intent.at))"
                     .into(),
                 triple(),
             ),
