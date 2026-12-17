@@ -1566,6 +1566,48 @@ async fn encoded_companion_rechecks_measured_sibling_on_replay() {
     check_encoded_companion("eac3", 48000, "ec-3", true).await;
 }
 
+async fn companion_object(
+    manager: &TranscodeManager,
+    session_id: &str,
+    request: &crate::vodserve::ChildMediaRequest,
+) -> Vec<u8> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ready = manager
+        .vod_child_segment_before(session_id, request, deadline)
+        .await
+        .expect("child owner")
+        .result
+        .expect("media result")
+        .expect("published object");
+    ready
+        .file
+        .read_all_bounded(ready.len, deadline)
+        .await
+        .expect("read child bytes")
+        .to_vec()
+}
+
+async fn assert_companion_seek(
+    manager: &TranscodeManager,
+    session_id: &str,
+    reference: &[(crate::vodserve::ChildMediaRequest, Vec<u8>)],
+) {
+    // Compare complete fragments, including tfdt, sample durations and payloads.
+    // Visit the middle again after both a forward and a backward seek.
+    assert!(reference.len() >= 3, "need init and at least two segments");
+    let last = reference.len() - 1;
+    let middle = 1 + last / 2;
+    for index in [0, middle, last, 1, middle] {
+        let (request, expected) = &reference[index];
+        let actual = companion_object(manager, session_id, request).await;
+        assert!(
+            actual == *expected,
+            "changed audio object {}",
+            request.object
+        );
+    }
+}
+
 async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: bool) {
     use crate::transcode::VodCopyLayout;
     use plurx_core::fmp4::{FragmentReader, Unit};
@@ -1720,28 +1762,32 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
         .await
         .expect("video and soundtrack budget");
     let runtime = crate::test_runtime::for_finite_serving().await;
-    let manager = TranscodeManager::new(
-        Arc::clone(&store),
-        base.path().join("manager"),
-        EncoderCaps::default(),
-        Pipeline::Cpu,
-    )
-    .with_copy_test_vod(crate::vodserve::VodServe::new_with_runtime(
-        base.path().join("manager").join("renditions"),
-        Arc::clone(&store),
-        runtime
-            .as_ref()
-            .map(crate::test_runtime::RealRuntime::handle),
-    ));
-    // The daemon's global playback budget over the renditions it serves.
-    if let Some(runtime) = &runtime {
+    let new_manager = |root: &str| {
+        let manager = TranscodeManager::new(
+            Arc::clone(&store),
+            base.path().join(root),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        )
+        .with_copy_test_vod(crate::vodserve::VodServe::new_with_runtime(
+            base.path().join(root).join("renditions"),
+            Arc::clone(&store),
+            runtime
+                .as_ref()
+                .map(crate::test_runtime::RealRuntime::handle),
+        ));
+        // The daemon's global playback budget over the renditions it serves.
+        if let Some(runtime) = &runtime {
+            manager
+                .vod
+                .register_playback_cache(&runtime.playback_budget(
+                    Arc::clone(&store),
+                    vec![base.path().join(root).join("renditions")],
+                ));
+        }
         manager
-            .vod
-            .register_playback_cache(&runtime.playback_budget(
-                Arc::clone(&store),
-                vec![base.path().join("manager").join("renditions")],
-            ));
-    }
+    };
+    let manager = new_manager("manager");
     let mut req = SessionRequest {
         split_audio: true,
         subtitle_burn: Some(0),
@@ -1849,6 +1895,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
     let playlist = String::from_utf8(playlist).expect("playlist UTF-8");
     assert!(playlist.contains(&format!("init/{}.mp4", soundtrack.init_id)));
     let mut reader = FragmentReader::new();
+    let mut reference = Vec::new();
     let mut packets = Vec::new();
     let mut next = 0;
     for object in std::iter::once(format!("{}.mp4", soundtrack.init_id)).chain(
@@ -1868,20 +1915,9 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
             .into(),
             object,
         };
-        let mut ready = manager
-            .vod_child_segment_before(&start.session_id, &request, deadline)
-            .await
-            .expect("child owner")
-            .result
-            .expect("media result")
-            .expect("published object");
-        reader.push(
-            &ready
-                .file
-                .read_all_bounded(ready.len, deadline)
-                .await
-                .expect("read child bytes"),
-        );
+        let bytes = companion_object(&manager, &start.session_id, &request).await;
+        reader.push(&bytes);
+        reference.push((request, bytes));
         match reader
             .next_unit()
             .expect("parse media")
@@ -1930,7 +1966,21 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
         .await
         .expect("warm recovery");
     assert_eq!(warm.vod_copy_layout, start.vod_copy_layout);
+    assert_companion_seek(&manager, &warm.session_id, &reference).await;
     manager.stop_session(&warm.session_id, "warm").await;
+
+    // Another producer has the same immutable source and store but no
+    // process state or local cache. Its first media request skips the head.
+    let cold = new_manager("cold");
+    let mut seek = replay.clone();
+    seek.request_id = Some("cold-seek".into());
+    seek.start_seconds = 6.125;
+    let resumed = Box::pin(create_local_vod(&cold, &seek, "cold"))
+        .await
+        .expect("recreate from sealed recipe on a fresh producer");
+    assert_eq!(resumed.vod_copy_layout, start.vod_copy_layout);
+    assert_companion_seek(&cold, &resumed.session_id, &reference).await;
+    cold.stop_session(&resumed.session_id, "cold").await;
     replay.request_id = Some("changed-native".into());
     if let Some(VodCopyLayout::EncodedCompanionV1 { soundtrack, .. }) = &mut replay.vod_copy_layout
     {
