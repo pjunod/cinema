@@ -2891,3 +2891,47 @@ to = "crates/plurxd-app/src/plex_account.rs"
 [[moves]]
 from = "crates/plurxd/src/http/plex_account.rs"
 to = "crates/plurxd-http/src/http/plex_account.rs"
+
+[[moves]]
+from = "crates/plurxd/src/http/shared_source_playback/tests/captions.rs"
+to = "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs"
+
+[[moves]]
+from = "crates/plurxd/src/http/shared_source_playback/tests/resume.rs"
+to = "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs"
+
+[[moves]]
+from = "crates/plurxd/src/http/hls/source_start_rehearsal_plan.rs"
+to = "crates/plurxd-http/src/http/hls/source_start_rehearsal_plan.rs"
+
+[[moves]]
+from = "crates/plurxd/src/http/shared_start_qualifier.rs"
+to = "crates/plurxd-http/src/http/shared_start_qualifier.rs"
+
+[[moves]]
+from = "crates/plurxd/src/http/shared_start_qualifier/tests.rs"
+to = "crates/plurxd-http/src/http/shared_start_qualifier/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copyrange/start_window.rs"
+to = "crates/plurxd-media-core/src/copyrange/start_window.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copyrange/start_window_tests.rs"
+to = "crates/plurxd-media-core/src/copyrange/start_window_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/source_actor/start_rehearsal.rs"
+to = "crates/plurxd-media-core/src/transcode/source_actor/start_rehearsal.rs"
+
+[[moves]]
+from = "crates/plurxd/src/hevc_parameter_set_survey.rs"
+to = "crates/plurxd-media-core/src/hevc_parameter_set_survey.rs"
+
+[[moves]]
+from = "crates/plurxd/src/http/shared_source_playback/tests/census_order.rs"
+to = "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs"
+
+[[moves]]
+from = "crates/plurxd/src/http/shared_start_qualifier/clients/"
+to = "crates/plurxd-http/src/http/shared_start_qualifier/clients/"

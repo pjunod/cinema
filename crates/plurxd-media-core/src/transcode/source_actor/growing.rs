@@ -121,6 +121,28 @@ impl SourceCopyProductionFixture {
     pub fn reanchor_pending(&self) -> bool {
         self.0.reanchor_pending()
     }
+
+    /// The range's origin and its committed segments' summed duration, in ms.
+    pub async fn origin_and_produced_ms(&self) -> (Option<i64>, i64) {
+        let files = self.0.files.lock().await;
+        let produced = files
+            .segments()
+            .iter()
+            .map(|segment| segment.seconds)
+            .sum::<f64>();
+        (files.media_origin_ms(), (produced * 1000.0).round() as i64)
+    }
+
+    pub async fn wait_eligible(
+        &self,
+        requested_ms: i64,
+        forward_ms: u64,
+        deadline: Instant,
+    ) -> Result<i64, String> {
+        self.0
+            .wait_eligible(requested_ms, forward_ms, deadline)
+            .await
+    }
 }
 
 impl SourceGrowingBacking {
@@ -458,6 +480,9 @@ impl SourceViewerActor {
                 let video = files.playlist();
                 // Known once the copy's first landing is verified.
                 let origin = files.media_origin_ms().ok_or(pending)? as f64 / 1000.0;
+                // Captions are placed against the copy's own decode clock,
+                // which keeps the source's: its landing, not zero.
+                let mpegts_zero = backing.production.output_zero_90khz().ok_or(pending)?;
                 drop(files);
                 match (kind, tracks) {
                     (SharingHlsResourceKind::Master, tracks) => {
@@ -555,7 +580,14 @@ impl SourceViewerActor {
                             // Source uses; no separate whole-track extraction.
                             let bytes = tracks
                                 .segment(
-                                    &manager, index, &video, sequence, origin, &custody, deadline,
+                                    &manager,
+                                    index,
+                                    &video,
+                                    sequence,
+                                    origin,
+                                    mpegts_zero,
+                                    &custody,
+                                    deadline,
                                 )
                                 .await
                                 .map_err(subtitle_refusal)?
@@ -642,18 +674,6 @@ impl SourceViewerActor {
     }
 }
 
-/// Records why a start stage refused, for the one "Source producer startup
-/// failed" line, and answers with the refusal's class.
-fn refused_because<E: std::fmt::Display>(
-    reason: &mut Option<String>,
-    class: SourceWorkerError,
-) -> impl FnOnce(E) -> SourceWorkerError + '_ {
-    move |error| {
-        *reason = Some(error.to_string());
-        class
-    }
-}
-
 impl TranscodeManager {
     // `stage` and `reason` are the caller's one startup-failure record, kept
     // as two out-parameters so the owner's many stage assignments stay plain.
@@ -685,13 +705,39 @@ impl TranscodeManager {
         };
         *stage = "growing.preparation_authority";
         let authority = owner.gate.current_preparation(&owner.assignment).await?;
+        // The held object and the start's own foreground request come first:
+        // every read this start makes, the census's included, is registered
+        // as the start's, so background readers yield before its first byte.
+        // Neither holds anything until an input opens on it, so a start that
+        // then waits for memory or a copy slot holds no lease while it waits.
+        let file = Arc::new(prepared.file().clone());
+        *stage = "growing.playback_fence";
+        let source = crate::fragment_index_cluster::open_source_playback_fence(&file, None)
+            .await
+            .map_err(refused_because(reason, SourceWorkerError::Unavailable))?;
+        *stage = "growing.source_request";
+        let request = self
+            .foreground_source_request(
+                &file,
+                &owner.assignment.binding().incarnation_id().to_string(),
+                owner.assignment.binding().incarnation_id(),
+                plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Rolling,
+            )
+            .ok_or_else(|| {
+                *reason = Some("no foreground Source request for this file".to_owned());
+                SourceWorkerError::Unavailable
+            })?;
         // The copy's argv keeps or deletes the in-band parameter sets from
         // this probe's census; a Source-first play measures it here, under
         // this owner, without moving the witnessed revision.
         *stage = "growing.census";
         Box::pin(crate::hevc_census::ensure_source_census(
             self.store.as_ref(),
-            prepared.file(),
+            &file,
+            crate::hevc_census::CensusRead::Foreground {
+                request: &request,
+                fence: &source,
+            },
         ))
         .await
         .map_err(refused_because(reason, SourceWorkerError::Unresolved))?;
@@ -725,32 +771,14 @@ impl TranscodeManager {
         // Generated HDR10+ for a stripped copy whose viewer reported no peak:
         // the recipe names the scan, so this range is never the plain copy's.
         *stage = "growing.hdr10plus";
-        let (video, hdr10plus) = if prepared.wants_generated_hdr10plus() {
-            match crate::hdr10plus_copy_serving::rendition_generated(
-                self.store.as_ref(),
-                prepared.file(),
-                video,
-                true,
-            )
-            .await
-            {
-                // The scan must count the source stream's own ticks, or no pair
-                // could be timed: such a scan is never attached.
-                Ok((carrying, Some(generation)))
-                    if source_video_time_base(probe.as_deref()) == Some(generation.time_base) =>
-                {
-                    (carrying, Some(generation))
-                }
-                Ok(_) => (video.with_hdr10plus_generated(None), None),
-                Err(error) => {
-                    tracing::warn!(target: "plurxd::hdr10plus", %error,
-                        "reading the generated HDR10+ scan for a Source copy");
-                    (video.with_hdr10plus_generated(None), None)
-                }
-            }
-        } else {
-            (video, None)
-        };
+        let (video, hdr10plus) = crate::hdr10plus_copy_serving::source_generated(
+            self.store.as_ref(),
+            prepared.file(),
+            video,
+            probe.as_deref(),
+            prepared.wants_generated_hdr10plus(),
+        )
+        .await;
         // The copy's memory is admitted first, before it takes a copy slot or
         // reads its head: a start waiting for memory holds nothing another
         // copy needs and discards no work. A node whose copies hold their
@@ -815,23 +843,6 @@ impl TranscodeManager {
             }
             current.backing = SourceBacking::PreparingRange(Arc::clone(&preparing));
         }
-        let file = Arc::new(prepared.file().clone());
-        *stage = "growing.playback_fence";
-        let source = crate::fragment_index_cluster::open_source_playback_fence(&file, None)
-            .await
-            .map_err(refused_because(reason, SourceWorkerError::Unavailable))?;
-        *stage = "growing.source_request";
-        let request = self
-            .foreground_source_request(
-                &file,
-                &owner.assignment.binding().incarnation_id().to_string(),
-                owner.assignment.binding().incarnation_id(),
-                plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Rolling,
-            )
-            .ok_or_else(|| {
-                *reason = Some("no foreground Source request for this file".to_owned());
-                SourceWorkerError::Unavailable
-            })?;
         *stage = "growing.head_dispatch";
         // The stage alone cannot tell a dispatch capacity refusal from an
         // authority that could not be proven current; each names its reason.
@@ -1373,6 +1384,11 @@ impl TranscodeManager {
         // once, exactly as the indexed owner's does.
         if let Err(error) = &start {
             tracing::warn!(target: "plurxd::transcode", stage = startup_stage, error_class = ?error, reason = startup_reason.as_deref(), retirement_requested = owner.state.lock().expect("Source worker state").retirement_requested, "Source producer startup failed");
+            {
+                let mut current = owner.state.lock().expect("Source worker state");
+                current.startup_failure_stage = Some(startup_stage);
+                current.startup_failure_reason = startup_reason.clone();
+            }
         }
         owner.state.lock().expect("Source worker state").start = Some(start.clone());
         owner.changed.notify_waiters();
@@ -1465,19 +1481,6 @@ impl TranscodeManager {
         )
         .await;
     }
-}
-
-/// The first video stream's time base in a probe, as `(num, den)`.
-fn source_video_time_base(probe: Option<&str>) -> Option<(u32, u32)> {
-    let document: serde_json::Value = serde_json::from_str(probe?).ok()?;
-    let stream = crate::hdr10plus_generation::video_stream_index(probe?)?;
-    let (num, den) = document["streams"]
-        .as_array()?
-        .iter()
-        .find(|entry| entry["index"].as_u64() == Some(stream as u64))?["time_base"]
-        .as_str()?
-        .split_once('/')?;
-    Some((num.parse().ok()?, den.parse().ok()?))
 }
 
 #[cfg(test)]

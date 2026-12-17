@@ -175,6 +175,16 @@ pub(crate) struct CopyRangeFiles {
     current: Option<Arc<CopyRangeCheckpoint>>,
     old: Vec<OldManifest>,
 }
+/// Both stored ranges and rehearsals need an invariant, JavaScript-safe origin.
+pub(super) fn validate_origin(previous: Option<i64>, origin: i64) -> Result<(), String> {
+    if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&origin)
+        || previous.is_some_and(|old| old != origin)
+    {
+        return Err("copy_init_contract_changed".into());
+    }
+    Ok(())
+}
+
 impl CopyRangeFiles {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create(
@@ -399,11 +409,7 @@ impl CopyRangeFiles {
         self.committed_eof
     }
     pub(crate) fn set_origin(&mut self, origin: i64) -> Result<(), String> {
-        if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&origin)
-            || self.origin.is_some_and(|old| old != origin)
-        {
-            return Err("copy_init_contract_changed".into());
-        }
+        validate_origin(self.origin, origin)?;
         self.origin = Some(origin);
         Ok(())
     }

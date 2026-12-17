@@ -106,6 +106,9 @@ pub enum PeerError {
     /// carried as its code so the viewer is told the cause.
     SourceRefused {
         code: &'static str,
+        /// The stage the Source's start failed at, when it named one of
+        /// [`crate::sharing::start_decode::SOURCE_START_STAGES`].
+        stage: Option<&'static str>,
     },
     /// A Source's typed 503 `startup_timeout` to a Start that carried the
     /// viewer's start clock: its owned work goes on, and the same request
@@ -909,6 +912,11 @@ impl PeerConnection {
                 .header(
                     crate::sharing::receiver_presentation::PROCESSED_UPGRADE_RECEIVER_HEADER,
                     crate::sharing::receiver_presentation::PROCESSED_UPGRADE_RECEIVER_HEADER_VALUE,
+                )
+                // This receiver's refusal decoder reads an optional `stage`.
+                .header(
+                    crate::sharing::receiver_presentation::START_REFUSAL_RECEIVER_HEADER,
+                    crate::sharing::receiver_presentation::START_REFUSAL_RECEIVER_HEADER_VALUE,
                 );
             // Outside the canonical body: the Source's Start identity is the
             // digest of those bytes, so a re-post with less time left is
@@ -1947,6 +1955,9 @@ fn source_start_refusal(
     struct Refusal {
         code: String,
         message: String,
+        /// Named only to a receiver that affirmed it reads one (AC-7).
+        #[serde(default)]
+        stage: Option<String>,
     }
     if let Some(retry_after) = budgeted {
         let retry_after_secs = peer_retry_after_secs(retry_after);
@@ -1985,7 +1996,15 @@ fn source_start_refusal(
                     .iter()
                     .find(|code| **code == refusal.code)
                 {
-                    return PeerError::SourceRefused { code };
+                    // A stage outside the closed set is dropped, never
+                    // relayed: the code alone still says why.
+                    let stage = refusal.stage.as_deref().and_then(|stage| {
+                        crate::sharing::start_decode::SOURCE_START_STAGES
+                            .iter()
+                            .copied()
+                            .find(|known| *known == stage)
+                    });
+                    return PeerError::SourceRefused { code, stage };
                 }
             }
         }
@@ -2127,7 +2146,27 @@ mod source_start_refusal_tests {
         assert!(matches!(
             source_start_refusal(StatusCode::UNPROCESSABLE_ENTITY, body, None),
             PeerError::SourceRefused {
-                code: "copy_range_input_limit"
+                code: "copy_range_input_limit",
+                stage: None,
+            }
+        ));
+        // A Source that names its failing stage (AC-7) is decoded; a stage
+        // outside the closed set is dropped and the code still relayed.
+        let staged = br#"{"code":"source_declaration_unsupported","message":"x","stage":"growing.copy_head_caps"}"#;
+        assert!(matches!(
+            source_start_refusal(StatusCode::UNPROCESSABLE_ENTITY, staged, None),
+            PeerError::SourceRefused {
+                code: "source_declaration_unsupported",
+                stage: Some("growing.copy_head_caps"),
+            }
+        ));
+        let unknown_stage =
+            br#"{"code":"source_declaration_unsupported","message":"x","stage":"not_a_stage"}"#;
+        assert!(matches!(
+            source_start_refusal(StatusCode::UNPROCESSABLE_ENTITY, unknown_stage, None),
+            PeerError::SourceRefused {
+                code: "source_declaration_unsupported",
+                stage: None,
             }
         ));
         assert!(matches!(

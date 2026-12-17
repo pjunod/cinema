@@ -377,7 +377,10 @@ fn clone_error(error: &PeerError) -> PeerError {
         PeerError::InvalidResponse => PeerError::InvalidResponse,
         PeerError::Rejected(status) => PeerError::Rejected(*status),
         PeerError::DolbyVisionUnsupported => PeerError::DolbyVisionUnsupported,
-        PeerError::SourceRefused { code } => PeerError::SourceRefused { code },
+        PeerError::SourceRefused { code, stage } => PeerError::SourceRefused {
+            code,
+            stage: *stage,
+        },
         PeerError::SourceFailed { reason, credential } => PeerError::SourceFailed {
             reason: *reason,
             credential: *credential,

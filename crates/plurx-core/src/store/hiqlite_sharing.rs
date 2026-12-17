@@ -92,16 +92,16 @@ impl Backend for HiqliteAuthStore {
         sql: &str,
         params: Vec<Value>,
     ) -> Result<Vec<String>, StoreError> {
-        let (sql, params) = super::sharing::ordered(sql, params)?;
-        super::hiqlite::validate_sql(&sql)?;
-        Ok(self
-            .client()
-            // hint only: this node's replica, no leader round trip (see the trait).
-            .query_map::<Payload, _>("sharing_local_read", sql, values(params))
-            .await?
-            .into_iter()
-            .map(|r| r.0)
-            .collect())
+        self.sharing_replica_read("sharing_local_read", sql, params)
+            .await
+    }
+    async fn sharing_read_local(
+        &self,
+        sql: &str,
+        params: Vec<Value>,
+    ) -> Result<Vec<String>, StoreError> {
+        self.sharing_replica_read("source_start_refusal_stage_capable", sql, params)
+            .await
     }
     async fn sharing_txn(&self, statements: Vec<Statement>) -> Result<Vec<usize>, StoreError> {
         let mut stmts = Vec::new();
@@ -116,5 +116,25 @@ impl Backend for HiqliteAuthStore {
             .into_iter()
             .map(|r| r.map_err(super::hiqlite::database_error))
             .collect()
+    }
+}
+
+impl HiqliteAuthStore {
+    async fn sharing_replica_read(
+        &self,
+        method: &'static str,
+        sql: &str,
+        params: Vec<Value>,
+    ) -> Result<Vec<String>, StoreError> {
+        let (sql, params) = super::sharing::ordered(sql, params)?;
+        super::hiqlite::validate_sql(&sql)?;
+        Ok(self
+            .client()
+            // Advisory only. Read the local replica without a leader round trip.
+            .query_map::<Payload, _>(method, sql, values(params))
+            .await?
+            .into_iter()
+            .map(|r| r.0)
+            .collect())
     }
 }

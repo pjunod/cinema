@@ -67,6 +67,7 @@ pub(crate) const VIEWER_SENTENCES: &[(&str, &str)] = &[
     ("copy_observation_skew", "The sharing host could not keep this file's audio and video in step to stream it as it is. Convert it to play."),
     ("hevc_configuration_unsupported", "This file's HEVC video settings are ones the sharing host cannot stream as they are. Convert it to play."),
     ("source_declaration_unsupported", "This file's video header describes it differently from its pictures, so the sharing host cannot stream it as it is. Convert it to play."),
+    ("copy_recipe_disagrees", "The sharing host could not copy this file's video the way it planned to stream it. Convert it to play."),
     ("copy_target_exceeded", "This file's keyframes are too far apart for the sharing host to stream it as it is. Convert it to play."),
     ("copy_clock_unknown", "The sharing host could not read this file's timing to stream it."),
     ("copy_sync_unverified", "The sharing host could not line up this file's audio and video at that position."),
