@@ -42,14 +42,36 @@ MSE, mpv/libavformat (version).
 | split audio rendition | dts | audio-only | DTS-HD MA copy on split (AC-2) | not run |
 | encoded VOD companion | AAC-LC at 44.1 and 48 kHz, AC-3 and E-AC-3 at 48 kHz | audio-only | brief 3.1, encoded VOD | existing split writer, player receipts pending |
 | encoded VOD companion | other codecs | audio-only | brief 3.1, encoded VOD | needs a qualified writer |
-| muxed remux | encoded ALAC (lossless rank) | muxed HLS and progressive | TrueHD/DTS-HD MA at full layout for Apple, which decodes ALAC to 8 ch (`LOSSLESS_ENCODE_CELLS`) | not run |
-| muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | not run |
+| muxed remux | encoded ALAC (lossless rank) | muxed HLS and progressive | TrueHD/DTS-HD MA at a verified speaker layout | standard 7.1 refused, see below |
+| muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | seek and speaker map failures below |
 
 The encoded companion reuses the split audio writer alongside projected
 video. The manager fixture compares every copied payload with FFmpeg
 demux output, checks the native clock, burns PGS into video and exercises
 recovery. A player receipt also needs seek, sync, picture mode and output
 observations on the receiving device.
+
+### Lossless writer checks (2026-12-17)
+
+With FFmpeg 9.1, encode 12 seconds of independent seeded integer PCM per
+channel at 48 kHz, using the server arguments with a 25 fps AVC picture
+and two-second GOPs. Compare the decoded PCM and ffprobe speaker map with
+the input. With mpv 0.42.0, dump signed 32-bit PCM on cold starts at 0,
+4 and 10 seconds. Use matching output channels and no audio filters.
+
+- Standard 7.1 with `-c:a alac -ac 8` produced 7.1(wide) and changed PCM.
+  Specifying standard 7.1 or side 5.1 explicitly failed the encode.
+  Explicit back 5.1 preserved map and samples in fragmented MP4.
+- FLAC fragmented MP4 signalled back 5.1 as side and wide 7.1 as standard
+  even when the input map was explicitly requested. Standard 7.1 and side
+  5.1 preserved the map and PCM at all three starts with 24-bit encoding.
+- In the count-only muxed fMP4 HLS control, even the tracks with correct
+  maps and exact normal starts missed 512 and 3,328 samples on the two
+  seeks. This control used FFmpeg's HLS muxer.
+
+Keep the qualification list empty. A future entry covers a specific
+writer, codec, speaker map and rate. It still needs player and device
+receipts for every route that would receive it.
 
 ## 3. Receipt template
 
