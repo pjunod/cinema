@@ -190,7 +190,77 @@ bounds, and travel with the spread they were rendered for
 (`RenderedSpread`): while a page turn renders, the old bitmaps are never drawn
 under the new spread's layout or label. Without a hinge the reader is unchanged.
 
-## 7. What an emulator cannot show
+## 7. The TV remote on a cover screen
+
+The phone's remote for a Cinema TV (`remote/RemoteCompanionViews.kt`) is one
+scrolling column of buttons. `remoteLayout` gives a short window the remote
+in one view instead (`remote/RemoteShortViews.kt`): the player's
+`shortWindow` (under 600 dp wide, at most 480 dp tall, never a television),
+when what the cutouts and bars at its sides leave is at least 360 dp wide.
+A clamshell's cover screen gets it either way up, and so does half of a
+phone's split screen; everything else keeps the column.
+
+At 462 x 393 dp, inside the window's safe-drawing insets and a 16 dp margin:
+
+- **Heading.** What plays in bold 16 sp and "Playing on" the TV under it in
+  the muted colour; with nothing playing, the TV's focused label and its
+  name. Beside it a menu button.
+- **Pad.** A 208 dp circle on the surface colour: 56 dp arrows that repeat
+  while held, as the column's always did (`beginHolding` / `stopHolding`;
+  TalkBack's click sends one step), and the accent-filled 76 dp Select.
+- **Buttons.** 56 dp circles in a 3 x 2 grid: back 10 s, play or pause,
+  forward 10 s; Back, Home, and Subtitles, which opens the TV's track list
+  (the first kind there is when there are no subtitles). Under them a thin
+  progress line with the position and length; live TV has no length and
+  the grid centres instead.
+- **Status.** The last command's outcome, one line.
+
+`remotePadMetrics` sizes the body from the room it gets: a camera's or a
+bar's inset first shrinks the grid's buttons to 48 dp, then the pad, never
+under two 48 dp arrows and a 56 dp Select. A body too short for that (the
+keyboard is up) scrolls. Large text truncates the heading to one line each;
+icons carry the buttons, each with a spoken label.
+
+The wire protocol carries no artwork and no volume, so neither is drawn:
+there is no thumbnail hole, and the room a volume control would take goes to
+the progress line. Nothing in the protocol or the server changed.
+
+Everything the column offers is reachable here. The menu holds Stop, the
+other track kinds (Choose audio, Choose quality), "Type text for the TV",
+"Choose another screen" and Close. Three states stand in for the pad while
+they matter (`remotePanel`): not in control, who is and Use as remote or
+Take over; the TV's track list open, its choices by kind; the TV asking for
+text, the field with Send and "Show the pad", until the TV asks again or the
+menu brings it back. The grid stays beside them, disabled when it cannot
+act. Choosing a screen, pairing and an offline screen are the column's own
+content under a short heading with Close, scrolling when it must.
+
+Both layouts are drawn by one composable, `RemoteCompanion`, which owns what
+the viewer typed and the effect that closes the controller when the remote
+leaves the screen. Folding or unfolding with the remote open only switches
+the layout inside it, so the session, control of the TV and any typed text
+stay. When each layout owned that effect, the swap disposed one and closed
+the controller.
+
+The column shares the new pad; its other buttons and their order are as
+before.
+
+`RemoteShortLayoutTest` draws the real remote on the cover screen with and
+without a camera inset, on a split screen under its status bar, playing,
+live, idle, waiting, not in control, with no screen chosen, unpaired, with
+the track list and with text asked for, at 2x text and in both themes. It
+fails when two things written overlap or leave the window, when a control's
+48 dp touch area meets another's, or when a control lies under a camera or
+bar; with `PLURX_SCREENSHOT_DIR` set it writes each case as a PNG. It also
+presses every button and menu item and checks what is sent, and resizes the
+remote between the cover and the inner screen to check that the controller
+stays. `RemoteLayoutTest` covers the pure decisions.
+
+What is not proven: whether closing a Razr with the remote open pauses the
+activity on the way to the cover screen. A pause ends the remote's session
+by design (`sceneChanged`), and that has to be read off the phone.
+
+## 8. What an emulator cannot show
 
 Dolby Vision and HDR output, the real hinge's sensor timing, and the outer
 screen's exact density all need the phone. The emulator checks are listed in
