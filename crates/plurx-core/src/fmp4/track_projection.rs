@@ -64,7 +64,7 @@ impl CopyTrackProjection {
         Ok((projection, facts))
     }
 
-    fn project(multiplexed: Init) -> Result<Self, Fmp4Error> {
+    pub(super) fn project(multiplexed: Init) -> Result<Self, Fmp4Error> {
         let [first, second] = multiplexed.tracks.as_slice() else {
             return Err(unsupported("split copy needs exactly two tracks"));
         };

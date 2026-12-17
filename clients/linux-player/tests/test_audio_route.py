@@ -216,7 +216,19 @@ class Claims(unittest.TestCase):
         caps = device_caps("t", split_truehd=True, route=SPEAKERS)
         for sink in caps["audio_sinks"]:
             self.assertEqual(sink["max_channels"], 2)
-            self.assertEqual(sink["evidence"]["decode_max_channels"], 8)
+            self.assertEqual(sink["evidence"]["decode_max_channels"],
+                             {"ac3": 6, "mp3": 2}.get(sink["codec"], 8))
+
+    def test_codec_ceiling_bounds_receiver_and_pcm_claims(self):
+        for route in (Route("pcm", 16), Route("iec", 8, ("AC3", "MPEG"),
+                                               (("ac3", 48000), ("mp3", 48000)))):
+            sinks = {s["codec"]: s for s in device_caps("t", route=route)["audio_sinks"]}
+            for codec, limit in (("ac3", 6), ("mp3", 2)):
+                self.assertEqual(sinks[codec]["max_channels"], limit)
+                self.assertEqual(sinks[codec]["evidence"]["decode_max_channels"], limit)
+                self.assertEqual(sinks[codec]["passthrough"], route.sink == "iec")
+            self.assertEqual(sinks["truehd"]["evidence"]["decode_max_channels"], 8)
+            self.assertEqual(sinks["flac"]["max_channels"], route.pcm_channels)
 
     def test_companion_claim_requires_an_explicit_iec958_rate(self):
         unknown_rate = Route("receiver", 6, ("TrueHD",))
@@ -240,7 +252,8 @@ class Claims(unittest.TestCase):
                 # The output route never lowers what mpv decodes: on stereo
                 # speakers the server still sends the surround layout.
                 for sink in caps["audio_sinks"]:
-                    self.assertEqual(sink["evidence"]["decode_max_channels"], 8)
+                    self.assertEqual(sink["evidence"]["decode_max_channels"],
+                                     {"ac3": 6, "mp3": 2}.get(sink["codec"], 8))
                 if passthrough:
                     self.assertEqual(truehd["sample_rates_hz"], [48000])
 

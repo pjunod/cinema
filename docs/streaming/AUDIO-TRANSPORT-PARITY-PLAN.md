@@ -9,6 +9,7 @@ sibling selection (#2419) also landed. The [carrier matrix](AUDIO-CARRIER-QUALIF
 tracks outstanding player qualification. #2592 corrected fractional lag scoring.
 The first encoded companions and per-path limits landed in #2594 (3.1 and 3.3).
 The scanner retries queued measurements between discoveries (#2598).
+Cold seeks, writer limits, muxed tails and route recovery landed in #2607.
 
 Section 2 records the original survey at `7d0ccbebd` and `4239cc93f` (#2267).
 Device observations there come from sibling E-13ACC64C38.
@@ -217,6 +218,18 @@ even with exact playlist and edit durations and a shorter final sample
 in the fragment run. These are decoded PCM measurements. Physical receiver
 tests remain open.
 
+**Edited AAC experiment (2026-12-17).** Synthetic 44.1 and 48 kHz
+files primed by 1,024 samples (FFmpeg) or 2,112 (AudioToolbox) kept every
+packet hash across default fMP4 HLS stream copy. The first PTS became
+zero and the first impulse arrived late by the entire priming count.
+Preserving timestamps and the edit restored all four normal starts on
+mpv. A two-second seek on the 48 kHz AudioToolbox master was still
+1,921 samples late. Disabling clock rebasing fixed that seek but lost an
+impulse 31 samples after the seek on 44.1 kHz FFmpeg audio. Explicit
+preroll restored it with one sample of residual offset. In the E-AC-3
+experiment an explicit player end adjusted by the edit still cut off the
+last one or two samples. Keep the paired fallback for unproven edits.
+
 Force video encoding with subtitle burn and compare a copied 44.1 kHz AAC
 track against split copy. Check packet hashes and first and last presentation
 times across overlapping windows, cold and warm seeks, producer restart and
@@ -254,6 +267,11 @@ renderer*. Ranking, first admitted wins:
    allows), for a client that decodes it at that channel count, with the
    encoder qualified for that target layout. The channel count is the
    client's decode ceiling (below), not its output's.
+   The 24-bit FLAC and ALAC writers require a measured source map,
+   known channel count and source precision bounded by the codec.
+   The snapshot carries the map through to FFmpeg. The qualification
+   list remains empty after the speaker map and cold seek checks in
+   the [carrier matrix](AUDIO-CARRIER-QUALIFICATION.md).
 4. A core extracted without re-encoding where the bitstream really embeds
    one: `dca_core` for DTS-HD MA/DTS:X carrying a compatible DTS core.
    TrueHD has no embedded AC-3 core (`truehd_core` only strips Atmos
@@ -303,9 +321,11 @@ for a versioned claim. Dispositions (`commentary`, `descriptions`) only
 exclude. The intent keeps the selected index; byte identity includes the
 source. Not yet: rank 2 and rank 5 candidates wait for a recorded
 equivalence fact (measured content correlation with a confirmed lag), since
-language, role and duration do not prove the same program; `dca_core`
-(rank 4a) waits for a packet-parsed core-presence fact and lands as its own
-action variant; the original split rendition seals the selected index. The independent
+language, role and duration do not prove the same program. Rank 4a has an
+[offline DTS core verifier](AUDIO-CARRIER-QUALIFICATION.md#dts-core-extraction-lab-2026-12-17).
+The five original excerpts exceeded the clock tolerance. The full-file
+fact and playback action remain open. The original split rendition seals
+the selected index. The independent
 encoded child can now carry a proven sibling (§3.1). Rank 6 is today's ladder: FFmpeg's
 AC-3/E-AC-3 encoders stop at 5.1.
 
@@ -413,8 +433,10 @@ on, so a probe republish drops the record.
   rear layouts. Android checks the single active HDMI output and Media3
   together. DTS-HD alone cannot authorize MA. Missing device evidence
   stays unclaimed. A detailed AAC claim must include 48 kHz mono and
-  stereo for the canonical fallback. Other clients still need detailed
-  route reporting. A versioned sink’s decode and offload evidence takes
+  stereo for the canonical fallback. Apple and mpv distinguish the
+  six-channel AC-3 and stereo MP3 decoder ceilings from route capacity.
+  The browser caps these formats on the route. MIME support alone does
+  not establish a decoder tuple. Detailed claims remain incomplete. A versioned sink’s decode and offload evidence takes
   precedence over legacy codec names. Android refreshes those names with
   each route and keeps receiver-only Dolby support in sink evidence.
 - **Decision and identity [F-8]:** `AudioDelivery` records essence
