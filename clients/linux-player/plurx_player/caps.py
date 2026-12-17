@@ -30,9 +30,9 @@ PRESENT = ["sdr", "pq", "hlg"]
 AUDIO_CODECS = ["aac", "ac3", "eac3", "alac", "mp3", "opus", "flac", "vorbis", "truehd", "dts"]
 # Rates mpv's decoder and resampler reproduce on any PipeWire sink.
 SAMPLE_RATES_HZ = [32000, 44100, 48000, 88200, 96000, 176400, 192000]
-# Layouts up to 7.1 are what mpv decodes and folds to the output for every
-# listed codec (TrueHD, DTS-HD MA and FLAC end there).
-DECODE_MAX_CHANNELS = 8
+# mpv can fold 7.1 to stereo. A larger PCM device or an IEC carrier
+# cannot make MP3 or AC-3 carry more than stereo or 5.1 respectively.
+CODEC_CHANNEL_LIMITS = {"mp3": 2, "ac3": 6}
 MUXED_AUDIO_ENTRIES = {"truehd": "mlpa", "dts": "mp4a.A9"}
 # mpv ad_spdif sends these 48 kHz sources over 192 kHz IEC carriers.
 # PipeWire advertises the carrier rate, while the server needs the source rate.
@@ -88,11 +88,12 @@ def device_caps(build, native_dovi=False, split_truehd=False, route=None):
         ],
         "audio": list(AUDIO_CODECS),
         "audio_sinks": [
-            {"codec": codec, "max_channels": 8 if codec in encoded_48k else pcm_channels,
+            {"codec": codec, "max_channels": min(CODEC_CHANNEL_LIMITS.get(codec, 16),
+                                                  8 if codec in encoded_48k else pcm_channels),
              "passthrough": codec in encoded_48k,
              "sample_rates_hz": [48000] if codec in encoded_48k else list(SAMPLE_RATES_HZ),
              "evidence": {"decode": True, "offload": False, "passthrough": codec in encoded_48k,
-                          "objects": False, "decode_max_channels": DECODE_MAX_CHANNELS}}
+                          "objects": False, "decode_max_channels": CODEC_CHANNEL_LIMITS.get(codec, 8)}}
             for codec in AUDIO_CODECS
         ],
         "audio_sink_version": AUDIO_SINK_VERSION,

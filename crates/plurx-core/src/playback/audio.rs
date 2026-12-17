@@ -2605,6 +2605,36 @@ mod tests {
         profile
     }
 
+    #[test]
+    fn mixed_apple_decoder_ceilings_keep_paired_vod_stereo() {
+        let mut apple = stereo_output_decoder(&["aac", "ac3", "eac3", "alac", "mp3"], None);
+        for (codec, ceiling) in [("ac3", 6), ("mp3", 2)] {
+            apple
+                .audio_sink_claims
+                .get_mut(codec)
+                .expect("Apple codec fixture")
+                .evidence
+                .as_mut()
+                .expect("versioned sink evidence")
+                .decode_max_channels = Some(ceiling);
+        }
+        let input = source("truehd", 8);
+        for route in [
+            AudioRoute::Progressive,
+            AudioRoute::RollingHls,
+            AudioRoute::SplitAudio,
+        ] {
+            let delivery = resolve_audio(Some(&input), &apple, route, 0);
+            assert_eq!(
+                delivery.presentation_identity(),
+                Some(("ac3", 6)),
+                "{route:?}"
+            );
+        }
+        let paired = resolve_audio(Some(&input), &apple, AudioRoute::EncodedVod, 0);
+        assert_eq!(paired.presentation_identity(), Some(("aac", 2)));
+    }
+
     /// The fallback ranks encode to what the client's decoder takes, not to
     /// what its output reproduces: a decoder on a stereo output is sent the
     /// source's surround layout and folds it itself. The muxed, split and
