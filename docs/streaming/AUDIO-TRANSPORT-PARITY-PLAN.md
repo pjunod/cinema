@@ -491,8 +491,12 @@ evidence for the selected native or MSE path.
 
 On Android 13 and later, playback info follows the active media output
 even when paused or switching between two connected devices. The channel
-count is the output capacity. An unchanged claim keeps the current
-session. Older devices cannot establish the selected route from inventory.
+count next to the route is its capacity. An unchanged claim keeps the
+current session. Older devices cannot establish the selected route from
+inventory. A separate AudioTrack reading follows the installed Media3
+player through promotion and rollback. It reports encoding, sample rate,
+offload and PCM channel count. A compressed channel mask describes the
+carrier. The receiver can still process the signal further.
 
 Client progress through protocol 27
 
