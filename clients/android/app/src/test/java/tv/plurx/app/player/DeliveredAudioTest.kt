@@ -1,6 +1,7 @@
 package tv.plurx.app.player
 
 import android.media.AudioDeviceInfo
+import android.media.AudioFormat
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -13,6 +14,43 @@ import tv.plurx.app.data.deviceAudioSummary
 
 class DeliveredAudioTest {
     private fun parse(text: String) = DeliveredAudio.fromJson(Json.parseToJsonElement(text))
+
+    @Test
+    fun audioTrackOutputFollowsTheInstalledPlayerAndMatchingRelease() {
+        val outputs = AudioTrackOutputs<String>()
+        val pcm = AudioTrackOutput(AudioFormat.ENCODING_PCM_16BIT, 44100, AudioFormat.CHANNEL_OUT_STEREO, false)
+        val joc = AudioTrackOutput(AudioFormat.ENCODING_E_AC3_JOC, 48000, AudioFormat.CHANNEL_OUT_STEREO, true)
+        outputs.initialized("active", pcm)
+        outputs.initialized("prepared", joc)
+        assertEquals("HDMI · up to 8 ch · AudioTrack PCM 16-bit · 2 ch · 44100 Hz", outputs.summary("active", "HDMI · up to 8 ch"))
+        assertEquals("AudioTrack E-AC-3 JOC · 48000 Hz · offloaded", outputs.summary("prepared", null))
+        outputs.initialized("active", joc)
+        outputs.released("active", pcm.copy())
+        assertEquals(outputs.summary("prepared", null), outputs.summary("active", null))
+        outputs.initialized("active", joc)
+        outputs.released("active", joc.copy())
+        assertEquals(joc.summary(), outputs.summary("active", null))
+        outputs.released("active", joc)
+        assertNull(outputs.summary("active", null))
+        outputs.forget("prepared")
+        assertEquals("Speaker", outputs.summary("prepared", "Speaker"))
+    }
+
+    @Test
+    fun reverseReleaseOrderCannotRestoreAnOlderOutput() {
+        val outputs = AudioTrackOutputs<String>()
+        val a = AudioTrackOutput(AudioFormat.ENCODING_PCM_16BIT, 44100, AudioFormat.CHANNEL_OUT_STEREO, false)
+        val b = a.copy(sampleRate = 48000)
+        outputs.initialized("active", a)
+        outputs.initialized("active", b)
+        outputs.released("active", b)
+        assertNull(outputs.summary("active", null))
+        outputs.initialized("active", a)
+        outputs.released("active", a.copy())
+        assertEquals(a.summary(), outputs.summary("active", null))
+        outputs.released("active", a)
+        assertNull(outputs.summary("active", null))
+    }
 
     @Test
     fun switchingConnectedStereoOutputsRefreshesInfoWithoutReopening() {
