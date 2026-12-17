@@ -1401,6 +1401,17 @@ impl VodSourceAudio {
         self.rate
     }
 
+    /// Reject impossible candidates before ranking. Packet timing, profile
+    /// and the held source still need independent verification.
+    pub fn supports_format(codec: &str, channels: u16, rate: u32) -> bool {
+        (1..=8).contains(&channels)
+            && match codec {
+                "aac" => matches!(rate, VOD_AUDIO_RATE | 44100),
+                "ac3" | "eac3" => rate == VOD_AUDIO_RATE,
+                _ => false,
+            }
+    }
+
     pub fn at_rate(
         codec: &str,
         channels: u16,
@@ -1408,7 +1419,7 @@ impl VodSourceAudio {
         clock_tolerance: u32,
         packets: Vec<([u8; 32], u32)>,
     ) -> Option<Self> {
-        if rate != VOD_AUDIO_RATE && !(codec == "aac" && rate == 44100) {
+        if !Self::supports_format(codec, channels, rate) {
             return None;
         }
         let codec = match codec {
@@ -1417,8 +1428,7 @@ impl VodSourceAudio {
             "eac3" => SourceAudioCodec::Eac3,
             _ => return None,
         };
-        if !(1..=8).contains(&channels)
-            || clock_tolerance > rate.div_ceil(1000)
+        if clock_tolerance > rate.div_ceil(1000)
             || packets.is_empty()
             || packets.iter().any(|(_, size)| !(1..=16_384).contains(size))
         {

@@ -7534,11 +7534,17 @@ test("the browser claims its output's channels for the codecs it decodes, never 
   });
   assert.equal(surround.browserOutputChannels(), 6);
   assert.equal(closed, 1, "the probe context is closed again");
-  assert.equal(helpers({}).browserOutputChannels(), 2, "no AudioContext is stereo");
+  assert.equal(helpers({}).browserOutputChannels(), null, "an absent context gives no measurement");
   assert.equal(
     helpers({ AudioContext: function () { throw new Error("blocked"); } }).browserOutputChannels(),
-    2,
+    null,
   );
+  const unavailable=helpers({AudioContext:function(){
+    this.destination={get maxChannelCount(){throw new Error("unavailable");}};
+    this.close=()=>{closed+=1;};
+  }});
+  assert.equal(unavailable.browserOutputChannels(),null);
+  assert.equal(closed,2,"a failed reading also closes its context");
   const sinks = surround.browserAudioSinks("aac,mp3,opus,flac,eac3", 6);
   assert.deepEqual(sinks.map((sink) => sink.codec), ["aac", "mp3", "opus", "flac", "eac3"]);
   for (const sink of sinks) {
@@ -7972,9 +7978,24 @@ test("output channels are the browser's count, and delivered audio is the server
   // model; the older delivered_audio reader is gone with the old panel.
   assert.doesNotMatch(SHIPPED_UI, /function statsDeliveredAudio\(/);
   const device=new PlaybackContextFunction(`const browserOutputChannelsCached=()=>6;\n${shippedSource("statsDeviceAudio")}\nreturn statsDeviceAudio;`)();
-  assert.equal(device(),"6");
+  assert.equal(device(),"Up to 6 channels");
   const none=new PlaybackContextFunction(`const browserOutputChannelsCached=()=>null;\n${shippedSource("statsDeviceAudio")}\nreturn statsDeviceAudio;`)();
   assert.equal(none(),null);
+});
+
+test("an unavailable output stays unknown in diagnostics while negotiation uses stereo",()=>{
+  let probes=0;
+  const read=new Function("window",[
+    "let BROWSER_OUTPUT_CHANNELS;",
+    shippedSource("browserOutputChannels"),
+    shippedSource("browserOutputChannelsCached"),
+    shippedSource("browserAudioSinks"),
+    shippedSource("statsDeviceAudio"),
+    "return ()=>[statsDeviceAudio(),browserAudioSinks('aac',browserOutputChannelsCached())[0].max_channels];"
+  ].join("\n"))({AudioContext:function(){ probes++; throw new Error("blocked"); }});
+  assert.deepEqual(read(),[null,2]);
+  assert.deepEqual(read(),[null,2]);
+  assert.equal(probes,1);
 });
 
 // Drained last, in registration order, after every synchronous case has run.

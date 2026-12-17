@@ -219,33 +219,34 @@ async function hevcTiersMediaCapabilities(){
   }
   return answered?{passed, pqPassed}:null;
 }
-// Channels this browser's audio output reaches. The destination of an
-// AudioContext is the only public answer; the context is closed again at once
-// so a page that never plays sound keeps no audio device open. Unknown is
-// stereo, never a guessed surround claim.
+// maxChannelCount is the default destination's capacity. A missing
+// reading stays unknown in Playback Info. Only negotiation defaults to stereo.
 function browserOutputChannels(){
+  let context;
   try{
-    // Safari before 14.1 named it webkitAudioContext; TypeScript knows only the standard name.
     const Ctx=window.AudioContext||/** @type {any} */ (window).webkitAudioContext;
-    if(!Ctx) return 2;
-    const context=new Ctx();
-    const channels=Number(context.destination&&context.destination.maxChannelCount);
-    try{ const closing=context.close(); if(closing&&closing.catch) closing.catch(()=>{}); }catch(e){}
-    return Number.isFinite(channels)&&channels>0?channels:2;
-  }catch(e){ return 2; }
+    if(!Ctx) return null;
+    context=new Ctx();
+    const channels=Number(context.destination?.maxChannelCount);
+    return Number.isInteger(channels)&&channels>0?channels:null;
+  }catch(e){ return null; }
+  finally{
+    try{ context?.close()?.catch(()=>{}); }catch(e){}
+  }
 }
 // Read when a caps document is first built for a request (after the viewer
 // has interacted, so no autoplay warning at page load) and again after an
 // output device change, never on every document.
-let BROWSER_OUTPUT_CHANNELS=null;
+/** @type {number|null|undefined} */
+let BROWSER_OUTPUT_CHANNELS;
 function browserOutputChannelsCached(){
-  if(BROWSER_OUTPUT_CHANNELS===null) BROWSER_OUTPUT_CHANNELS=browserOutputChannels();
+  if(BROWSER_OUTPUT_CHANNELS===undefined) BROWSER_OUTPUT_CHANNELS=browserOutputChannels();
   return BROWSER_OUTPUT_CHANNELS;
 }
 try{
   if(navigator.mediaDevices&&navigator.mediaDevices.addEventListener){
     navigator.mediaDevices.addEventListener("devicechange",()=>{
-      BROWSER_OUTPUT_CHANNELS=null;
+      BROWSER_OUTPUT_CHANNELS=undefined;
       PLAY_CAPS.acodec=browserAudioCodecs("direct");
       CAPS_Q=capsQuery(PLAY_CAPS);
       scheduleAudioRouteCheck();

@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.audio-track-output"
+commits = ["d7d093fa30f0ec7336aff5c7a498ebebe152a216"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/AudioTrackOutput.kt"
+source_anchor = "if (current[player] == output) current.remove(player)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/DeliveredAudioTest.kt"
+test_anchor = "fun reverseReleaseOrderCannotRestoreAnOlderOutput()"

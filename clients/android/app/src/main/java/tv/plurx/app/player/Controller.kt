@@ -300,6 +300,21 @@ class Controller internal constructor(
                 }
             }
 
+            private fun AudioSink.AudioTrackConfig.output() =
+                AudioTrackOutput(encoding, sampleRate, channelConfig, offload)
+
+            override fun onAudioTrackInitialized(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
+                audioTrackOutputs.initialized(pipeline, audioTrackConfig.output())
+            }
+
+            override fun onAudioTrackReleased(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
+                audioTrackOutputs.released(pipeline, audioTrackConfig.output())
+            }
+
+            override fun onPlayerReleased(eventTime: AnalyticsListener.EventTime) {
+                audioTrackOutputs.forget(pipeline)
+            }
+
             override fun onAudioUnderrun(
                 eventTime: AnalyticsListener.EventTime,
                 bufferSize: Int,
@@ -863,6 +878,10 @@ class Controller internal constructor(
     val presentationProgressAgeMs: Long?
         get() = openStallTracker.progressAgeMs(monotonicNowMs())
     val currentSessionId: String? get() = sessionId
+    // Playback info can outlive a route switch that changes no codec claim.
+    private val audioTrackOutputs = AudioTrackOutputs<ExoPlayer>()
+    private var activeRouteSummary by mutableStateOf(tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context)))
+    val currentDeviceAudio: String? get() = audioTrackOutputs.summary(player, activeRouteSummary)
     val currentSessionIsVod: Boolean get() = sessionIsVod
 
     private var currentMediaSessionTransport: Player? = null
@@ -3375,6 +3394,8 @@ class Controller internal constructor(
             delay(AudioRouteReopenState.QUIET_MS)
             if (!audioRouteReopen.isCurrent(generation)) return@launch
             routeQuietJob = null
+            // A paused player has no advancing clock to refresh an open info panel.
+            activeRouteSummary = tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context))
             evaluateAudioRoute(generation)
         }
     }
