@@ -169,6 +169,9 @@ fun SettingsScreen(
                 )
                 PreferenceSwitch("Autoplay next episode", preferences.autoplayNext, vm::setAutoplayNext)
                 PreferenceSwitch("Skip intros and credits", preferences.autoSkip, vm::setAutoSkip)
+                // A foldable only: Stop keeps what closing always did.
+                if (hasHinge(LocalContext.current)) ChoicePicker("When you close the phone", preferences.closeBehaviour,
+                    tv.plurx.app.data.CloseBehaviour.entries, { it.label }, vm::setCloseBehaviour)
                 // Graduated from Developer: a finished, device-local switch with
                 // its advisory rows. Every form factor draws it — televisions
                 // included, which is where the requirements differ most.

@@ -51,7 +51,7 @@ import tv.plurx.app.ui.components.formatTime
 
 /** Cache-only playback with the same reducer, timeline, and key adapter as online playback. */
 @Composable
-fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
+fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app.ui.AppViewModel? = null) {
     val records by OfflineDownloads.records.collectAsStateWithLifecycle()
     val record = records.firstOrNull { it.id == downloadId }
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -79,6 +79,55 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
     var pendingMs by remember(player) { mutableStateOf<Long?>(null) }
     // As in the library player: a stage change ends a drag without choosing.
     LaunchedEffect(stage::class) { pendingMs = null }
+    // The sleep timer, the bedside view and listening, as in the library player (PlayerNight.kt).
+    val television = isTelevision(context)
+    val preferences = vm?.preferences?.collectAsStateWithLifecycle()?.value
+    val coverWindow = stageNode != null && shortWindow(stageNode.width, stageNode.height, television)
+    val listen = remember(player) { OfflineListen(context, player, downloadId) }
+    DisposableEffect(listen) { onDispose(listen::release) }
+    val night = rememberFoldNight(
+        target = listen,
+        eligible = !television,
+        coverWindow = coverWindow,
+        pictureInPicture = false,
+        behaviour = preferences?.closeBehaviour ?: tv.plurx.app.data.CloseBehaviour.Stop,
+        bedsideOnTent = preferences?.bedsideOnTent ?: false,
+    )
+    val bedsideUp = PlaybackCarry.bedside != null && coverWindow && PlaybackCarry.listen == null
+    var settingsOpen by remember { mutableStateOf(false) }
+    val sleepTarget = remember(player) {
+        object : SleepTarget {
+            override val positionMs get() = player.currentPosition
+            override val durationMs get() = player.duration.coerceAtLeast(0L)
+            override val playing get() = player.isPlaying
+            override var volume: Float
+                get() = player.volume
+                set(value) { player.volume = value }
+            override fun pause() = player.pause()
+        }
+    }
+    if (!television) SleepTimerDriver(sleepTarget)
+    // Stopped, a download pauses as the library player does, unless the
+    // picture is off on purpose; it resumes on return if it was playing.
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, player) {
+        var ownerPaused = false
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, _ ->
+            val started = lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+            night.beforeForeground(started)
+            val wanted = player.playWhenReady || ownerPaused
+            val step = lifecyclePlaybackTransition(ownerPaused, started, false, audioOnly = false, viewerRequested = wanted,
+                listening = PlaybackCarry.listen != null)
+            ownerPaused = step.ownerPaused
+            when (step.effect) {
+                LifecyclePlaybackEffect.PauseVideo -> player.pause()
+                LifecyclePlaybackEffect.ResumeVideo -> player.play()
+                LifecyclePlaybackEffect.None -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     var positionMs by remember { mutableLongStateOf(record?.positionMs ?: 0L) }
     var durationMs by remember { mutableLongStateOf(record?.durationMs ?: 0L) }
     var isPlaying by remember { mutableStateOf(true) }
@@ -340,6 +389,7 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
         Modifier
             .fillMaxSize()
             .then(stageNodeModifier)
+            .sleepTimerTouches { sleepTarget }
             .background(Color.Black)
             .focusRequester(surfaceFocus)
             .focusable()
@@ -354,13 +404,15 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
         AndroidView(
             factory = { PlayerView(it).apply { useController = false; this.player = player } },
             update = { view ->
+                view.resizeMode = if (bedsideUp) androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM else androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
                 // The television panel covers the trailing 40%; captions move clear of it.
                 val end = (captionInsets.calculateEndPadding(LayoutDirection.Ltr).value * view.resources.displayMetrics.density).roundToInt()
                 view.subtitleView?.let { if (it.paddingEnd != end) it.setPaddingRelative(0, 0, end, 0) }
             },
             // The phone sheet leaves the picture clear; the picture refits above it.
             modifier = Modifier.fillMaxSize().padding(
-                combinedInsets(stage.pictureInsets(stageNode?.height ?: 0.dp), playbackInfoPictureInsets(panelOpen, infoSurface)),
+                combinedInsets(if (bedsideUp) androidx.compose.foundation.layout.PaddingValues() else stage.pictureInsets(stageNode?.height ?: 0.dp),
+                    playbackInfoPictureInsets(panelOpen, infoSurface)),
             ),
         )
         if (failure == null) {
@@ -377,10 +429,11 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
                     },
             )
         }
-        if (stage.docked) PlayerDockBackdrop(stage)
-        if (controlsVisible && !infoOpen && failure == null) {
+        if (stage.docked && !bedsideUp) PlayerDockBackdrop(stage)
+        if (controlsVisible && !infoOpen && failure == null && !nightCovers(coverWindow)) {
             Controls(
                 stage = stage,
+                foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, night.propped, stage.docked && stage !is PlayerStage.Cover)),
                 window = stageNode?.let { DpSize(it.width, it.height) } ?: DpSize.Zero,
                 title = record?.title ?: "Downloaded video",
                 subtitle = record?.context,
@@ -408,13 +461,42 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
                 onScrub = { pendingMs = it },
                 onScrubEnd = { pendingMs?.let(player::seekTo); pendingMs = null; poke() },
                 onTracks = null,
-                onSettings = null,
+                // The sleep timer and the foldable's choices; a television has neither.
+                onSettings = if (television) null else ({ settingsOpen = true }),
                 onInfo = {
                     infoNavigator = PlaybackInfoNavigator(InfoPage.Overview)
                     infoOpen = true
                 },
                 onPip = null,
             )
+        }
+        if (failure == null && !television) PlayerNightLayer(
+            night = night,
+            coverWindow = coverWindow,
+            playback = NightPlayback(
+                title = record?.title ?: "Downloaded video", series = record?.context, artwork = null, item = "video",
+                positionMs = positionMs, durationMs = durationMs, isPlaying = isPlaying,
+                onPlayPause = { if (player.isPlaying) player.pause() else player.play() },
+                onSeekBy = { player.seekTo(clampToKnownDuration(player.currentPosition + it, durationMs)) },
+            ),
+            transportShown = controlsVisible && !infoOpen && !settingsOpen,
+            onRememberBedside = { vm?.setBedsideOnTent(it) },
+        )
+        if (settingsOpen && failure == null) {
+            PlayerPanelSurface("Playback settings", onDismiss = { settingsOpen = false; poke() }) {
+                NightSettings(
+                    hinge = night.hinge, item = "video",
+                    behaviour = preferences?.closeBehaviour ?: tv.plurx.app.data.CloseBehaviour.Stop,
+                    onBehaviour = { vm?.setCloseBehaviour(it) },
+                    onTimerChosen = { choice ->
+                        if (bedsideAfterTimer(choice, night.hinge, coverWindow, PlaybackCarry.listen != null)) {
+                            PlaybackCarry.bedside = BedsideReason.Manual
+                            vm?.setBedsideOnTent(true)
+                        }
+                    },
+                    onDismiss = { settingsOpen = false },
+                )
+            }
         }
         val info = if (failure == null && (infoOpen || stripPinned)) {
             val startingMs = (android.os.SystemClock.elapsedRealtime() - openedAtMs).takeIf { !firstFrame }
@@ -484,3 +566,41 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
  */
 internal fun clampToKnownDuration(positionMs: Long, durationMs: Long): Long =
     if (durationMs > 0L) positionMs.coerceIn(0L, durationMs) else positionMs.coerceAtLeast(0L)
+
+/**
+ * Listening for a download: the player has no controller, so the media
+ * session the service needs is built here, only once something asks for it.
+ */
+private class OfflineListen(
+    private val context: android.content.Context,
+    private val player: androidx.media3.exoplayer.ExoPlayer,
+    private val downloadId: String,
+) : ListenTarget {
+    private var session: androidx.media3.session.MediaSession? = null
+    private var listening = false
+    private var held = false
+
+    private fun session() = session ?: androidx.media3.session.MediaSession.Builder(context.applicationContext, player)
+        .setId("offline-$downloadId").build().also { session = it }
+
+    override fun setListening(on: Boolean) {
+        if (on == listening) return
+        listening = on
+        player.setWakeMode(if (on) androidx.media3.common.C.WAKE_MODE_NETWORK else androidx.media3.common.C.WAKE_MODE_NONE)
+        if (on) PlaybackService.attach(context, session()) else if (!held) session?.let { PlaybackService.detach(context, it) }
+    }
+
+    override fun holdBackground(hold: Boolean) {
+        if (hold == held) return
+        held = hold
+        if (hold) PlaybackService.attach(context, session()) else if (!listening) session?.let { PlaybackService.detach(context, it) }
+    }
+
+    fun release() {
+        session?.let {
+            PlaybackService.detach(context, it)
+            it.release()
+        }
+        session = null
+    }
+}
