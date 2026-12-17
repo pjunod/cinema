@@ -7820,6 +7820,51 @@ impl Segmenter {
             .map(|track| track.base_decode_time)
     }
 
+    /// Only the final indexed video entry may absorb a short overhang
+    /// that the immutable playlist has no separate audio entry for. Keep
+    /// the ordinary split for long tails, incomplete grids and strict limits.
+    pub(crate) fn finish_copy_video(
+        &mut self,
+        planned: u64,
+        target_seconds: u32,
+    ) -> Result<Vec<Published>, Fmp4Error> {
+        if self.next_index.checked_add(1) != Some(planned)
+            || self.boundaries.is_none()
+            || self.policy.strict_max_ticks.is_some()
+            || self.pending_ticks == 0
+            || self.encoded_audio_boundaries
+        {
+            return self.finish();
+        }
+        let scale = u128::from(self.video_timescale);
+        let video = u128::from(self.pending_ticks);
+        let fits = self.init.tracks.iter().all(|track| {
+            if track.kind == TrackKind::Video {
+                return true;
+            }
+            let rate = u128::from(track.timescale);
+            let ticks: u128 = self.pending.iter()
+                .filter_map(|fragment| fragment.track(track.id))
+                .map(|data| u128::from(data.duration()))
+                .sum();
+            let overhang = (ticks * scale).saturating_sub(video * rate);
+            track.kind == TrackKind::Audio && rate != 0
+                && overhang * 1000 <= crate::segplan::COPY_AUDIO_TAIL_TOLERANCE_MS as u128 * rate * scale
+                && ticks * scale <= u128::from(self.policy.max_ticks) * rate
+                // The nearest whole second must fit EXT-X-TARGETDURATION.
+                && ticks * 2 < (2 * u128::from(target_seconds) + 1) * rate
+        });
+        if !fits {
+            return self.finish();
+        }
+        // No video boundary remains. Let both splitters use the same
+        // duration ceiling, including the finite memory preflight.
+        let boundaries = self.boundaries.take();
+        let result = self.finish();
+        self.boundaries = boundaries;
+        result
+    }
+
     /// End of stream: whatever is still pending becomes the final segment(s).
     ///
     /// A muxed fragment can contain the last video frame followed by a much
@@ -8238,6 +8283,7 @@ pub fn segment_name(index: u64) -> String {
     format!("seg{index:05}.m4s")
 }
 
+pub mod dts_core;
 pub mod track_projection;
 pub mod video_splice;
 mod video_splice_format;

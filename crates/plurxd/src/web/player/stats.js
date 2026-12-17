@@ -250,7 +250,7 @@ const PI_TOPIC_GROUPS=Object.freeze({
       ["stream_pixel_aspect","Sent pixel aspect"],["aspect_comparison","Shape"]]}
   ],
   audio:[
-    {title:"Player",rows:[["decode_audio","Selected track"],["device_audio","Output channels"]]},
+    {title:"Player",rows:[["decode_audio","Selected track"],["device_audio","Output capacity"]]},
     {title:"Subtitles",rows:[["subtitles","Track"]]}
   ],
   health:[
@@ -891,11 +891,10 @@ function playbackSamplingTick(v,p){
   updatePlaybackQualityChrome(v,p);
   updatePlayerMediaSession(v,p);
 }
-// What the browser reports about its audio output: only the channel count of
-// the default output device. It cannot name the device or see a receiver.
+// The browser exposes a maximum, not the format playing at the receiver.
 function statsDeviceAudio(){
   const channels=typeof browserOutputChannelsCached==="function"?Math.floor(Number(browserOutputChannelsCached())):NaN;
-  return Number.isFinite(channels)&&channels>0?String(channels):null;
+  return Number.isFinite(channels)&&channels>0?`Up to ${channels} ${channels===1?"channel":"channels"}`:null;
 }
 function statsRefitCurves(player){
   const report=player?.sessionId&&player.health?.id===player.sessionId?player.health.dolby_vision_refit:null;

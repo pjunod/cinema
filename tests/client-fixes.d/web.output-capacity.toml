@@ -1,0 +1,7 @@
+[[fixes]]
+id = "web.output-capacity"
+commits = ["a6453c560aa8c24943b355da3990a6b843f897d7"]
+source = "crates/plurxd/src/web/player/decode-tiers.js"
+source_anchor = "if(BROWSER_OUTPUT_CHANNELS===undefined) BROWSER_OUTPUT_CHANNELS=browserOutputChannels();"
+test = "tests/playback/web-policy.test.js"
+test_anchor = "an unavailable output stays unknown in diagnostics while negotiation uses stereo"

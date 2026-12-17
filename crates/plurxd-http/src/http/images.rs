@@ -1071,10 +1071,25 @@ fn derivative_command(
     extension: &str,
     codec: &str,
 ) -> tokio::process::Command {
+    // One thread for the decoder, the scale filter and the encoder: the
+    // background admission that runs this child (`images_worker`) claims
+    // exactly one, and FFmpeg's default would use every core.
     let mut command = tokio::process::Command::new(ffmpeg_bin);
-    command.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"]);
+    command.args([
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-filter_threads",
+        "1",
+        "-threads",
+        "1",
+        "-i",
+    ]);
     command.arg(source_path);
     command.args([
+        "-threads",
+        "1",
         "-vf",
         &format!(
             "scale='min({},iw)':-2:flags=lanczos",

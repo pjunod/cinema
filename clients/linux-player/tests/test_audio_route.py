@@ -216,7 +216,19 @@ class Claims(unittest.TestCase):
         caps = device_caps("t", split_truehd=True, route=SPEAKERS)
         for sink in caps["audio_sinks"]:
             self.assertEqual(sink["max_channels"], 2)
-            self.assertEqual(sink["evidence"]["decode_max_channels"], 8)
+            self.assertEqual(sink["evidence"]["decode_max_channels"],
+                             {"ac3": 6, "mp3": 2}.get(sink["codec"], 8))
+
+    def test_codec_ceiling_bounds_receiver_and_pcm_claims(self):
+        for route in (Route("pcm", 16), Route("iec", 8, ("AC3", "MPEG"),
+                                               (("ac3", 48000), ("mp3", 48000)))):
+            sinks = {s["codec"]: s for s in device_caps("t", route=route)["audio_sinks"]}
+            for codec, limit in (("ac3", 6), ("mp3", 2)):
+                self.assertEqual(sinks[codec]["max_channels"], limit)
+                self.assertEqual(sinks[codec]["evidence"]["decode_max_channels"], limit)
+                self.assertEqual(sinks[codec]["passthrough"], route.sink == "iec")
+            self.assertEqual(sinks["truehd"]["evidence"]["decode_max_channels"], 8)
+            self.assertEqual(sinks["flac"]["max_channels"], route.pcm_channels)
 
     def test_companion_claim_requires_an_explicit_iec958_rate(self):
         unknown_rate = Route("receiver", 6, ("TrueHD",))
@@ -240,7 +252,8 @@ class Claims(unittest.TestCase):
                 # The output route never lowers what mpv decodes: on stereo
                 # speakers the server still sends the surround layout.
                 for sink in caps["audio_sinks"]:
-                    self.assertEqual(sink["evidence"]["decode_max_channels"], 8)
+                    self.assertEqual(sink["evidence"]["decode_max_channels"],
+                                     {"ac3": 6, "mp3": 2}.get(sink["codec"], 8))
                 if passthrough:
                     self.assertEqual(truehd["sample_rates_hz"], [48000])
 
@@ -569,6 +582,61 @@ class RouteRenegotiation(LauncherCase):
         claims = [s["passthrough"] for c in creates for s in c["body"]["caps"]["audio_sinks"]
                   if s["codec"] == "eac3"]
         self.assertEqual(claims, [False, True, False])
+
+    def test_route_reversal_while_deciding_skips_creation(self):
+        routes = support.FakeRoutes(SPEAKERS)
+        self.burst_to(routes, 4, PROVED)
+        self.close_at(14)
+        decide = SessionPlayback.decide
+
+        def deciding(player):
+            decide(player)
+            if player.changing:
+                routes.current = SPEAKERS
+
+        with patch.object(SessionPlayback, "decide", deciding):
+            self.assertEqual(self.run_scoped(routes), 0)
+        self.assertEqual(len(self.server.calls("POST", pattern=r"/decision$")), 2)
+        self.assertEqual(len(self.server.sessions), 1)
+        self.assertEqual(sum(c[0] == "loadfile" for c in self.mpv.commands()), 1)
+
+    def test_reversed_route_during_create_discards_candidate_before_load(self):
+        self.check_reversal("create", 1)
+
+    def test_reversed_route_at_restart_restores_incumbent_without_refusal(self):
+        self.check_reversal("restart", 3)
+
+    def check_reversal(self, when, loads):
+        routes = support.FakeRoutes(SPEAKERS)
+        self.burst_to(routes, 4, PROVED)
+        self.close_at(14)
+        create = SessionPlayback.create_session
+        settle = SessionPlayback.settle_quality
+        attempts = []
+
+        def creating(player, position):
+            result = create(player, position)
+            if player.changing:
+                attempts.append(player)
+                if when == "create":
+                    routes.current = SPEAKERS
+            return result
+
+        def settling(player, error=None):
+            if when == "restart" and player.pending_quality and not error:
+                routes.current = SPEAKERS
+            return settle(player, error)
+
+        with patch.object(SessionPlayback, "create_session", creating), patch.object(
+                SessionPlayback, "settle_quality", settling):
+            self.assertEqual(self.run_scoped(routes), 0)
+        self.assertEqual(len(attempts), 1)
+        self.assertIsNone(attempts[0].route_refused)
+        self.assertEqual(len(self.server.sessions), 2)
+        deletes = self.server.calls("DELETE", pattern=r"/hls/[^/]+$")
+        self.assertEqual([c["path"].rsplit("/", 1)[-1] for c in deletes],
+                         [s["session_id"] for s in reversed(self.server.sessions)])
+        self.assertEqual(sum(c[0] == "loadfile" for c in self.mpv.commands()), loads)
 
     def test_a_refused_replacement_keeps_the_incumbent_and_is_not_retried(self):
         routes = support.FakeRoutes(SPEAKERS)

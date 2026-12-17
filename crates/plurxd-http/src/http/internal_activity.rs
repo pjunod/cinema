@@ -654,7 +654,9 @@ async fn local_workers_with_details(state: &AppState, detailed: bool) -> Activit
         accepting_work,
         hardware_used: runtime.hardware_slots_used,
         hardware_limit: runtime.hardware_slots_max,
-        software_used: runtime.software_threads_used,
+        // The threads actually reserved, not the placement figure, which
+        // counts the whole budget busy while maintenance runs.
+        software_used: state.transcode.admissions().software_in_use(),
         software_limit: runtime.software_threads_max,
         copy_memory_used: Some(runtime.copy_memory_used),
         copy_memory_limit: Some(runtime.copy_memory_max),

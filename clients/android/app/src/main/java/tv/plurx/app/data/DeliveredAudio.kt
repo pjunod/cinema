@@ -57,22 +57,11 @@ data class DeliveredAudio(
     }
 }
 
-/**
- * The audio output the platform reported for the snapshotted route, shown as
- * "HDMI · 8 ch" or "Speaker · 2 ch". Null when no route is known. Channel
- * count is the device's largest reported channel count and is dropped when the
- * platform reports none; it is capability, not what the player negotiated.
- */
+/** Name only an unambiguous active media route. The maximum is a capability. */
 internal fun deviceAudioSummary(route: AudioOutputRoute?): String? {
-    val devices = route?.devices?.takeIf { it.isNotEmpty() } ?: return null
-    val device = devices.minByOrNull { audioOutputRank(it.type) }!!
-    return listOfNotNull(audioOutputLabel(device.type), device.channels.takeIf { it > 0 }?.let { "$it ch" })
+    val device = route?.takeIf { it.activeMediaRoute }?.devices?.singleOrNull() ?: return null
+    return listOfNotNull(audioOutputLabel(device.type), device.channels.takeIf { it > 0 }?.let { "up to $it ch" })
         .joinToString(" · ")
-}
-
-private fun audioOutputRank(type: Int): Int = when (type) {
-    AudioDeviceInfo.TYPE_HDMI, AudioDeviceInfo.TYPE_HDMI_ARC, AudioDeviceInfo.TYPE_HDMI_EARC -> 0
-    else -> 1
 }
 
 private fun audioOutputLabel(type: Int): String = when (type) {

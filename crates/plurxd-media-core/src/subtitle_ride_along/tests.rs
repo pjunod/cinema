@@ -94,7 +94,7 @@ fn ass_double_map_has_webvtt_and_matroska_slaves_after_the_index_pipe() {
     let spec = args.last().expect("tee spec");
     assert!(spec.contains("[select=0:f=webvtt:onfail=ignore]"));
     assert!(spec.contains("[select=1:f=webvtt:onfail=ignore]"));
-    assert!(spec.contains("[select=2:f=matroska:onfail=ignore]"));
+    assert!(spec.contains("[select=2:f=matroska:fflags=+bitexact:onfail=ignore]"));
     assert!(spec.contains("[select=3:f=sup:onfail=ignore]"));
     assert!(spec.ends_with("|[f=null]-"));
 }

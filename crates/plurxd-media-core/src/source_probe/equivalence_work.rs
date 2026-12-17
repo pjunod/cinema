@@ -39,6 +39,8 @@ const MAX_WINDOW_BYTES: usize =
 const RETRY_FIRST: Duration = Duration::from_secs(15 * 60);
 const RETRY_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 const PAGE: i64 = 1;
+// Bound store work even if the queue contains only obsolete generations.
+const RETRY_INSPECTIONS: usize = 4;
 
 fn retry_delay(failed_attempts: i64) -> Duration {
     RETRY_FIRST
@@ -86,12 +88,30 @@ impl Cursor {
         store: &dyn Store,
         node_id: &str,
     ) -> Result<Option<(MediaFile, BackgroundJob)>, StoreError> {
+        // Old algorithm keys can outlive an upgrade. Spend a retry turn on
+        // the first current generation within a small budget. Fetch one at a
+        // time so the store cursor never skips a second eligible neighbour.
+        for _ in 0..RETRY_INSPECTIONS {
+            let candidate = self.retry_one(store, node_id).await?;
+            if candidate.is_some() || self.after_job.is_none() {
+                return Ok(candidate);
+            }
+        }
+        Ok(None)
+    }
+
+    async fn retry_one(
+        &mut self,
+        store: &dyn Store,
+        node_id: &str,
+    ) -> Result<Option<(MediaFile, BackgroundJob)>, StoreError> {
         let now_ms = super::now_ms();
         // A wall-clock rollback invalidates the queue's ordering snapshot.
         let after = self
             .after_job
-            .take()
-            .filter(|cursor| cursor.selected_at_ms <= now_ms);
+            .as_ref()
+            .filter(|cursor| cursor.selected_at_ms <= now_ms)
+            .cloned();
         let page = store
             .job_candidates(CandidateQuery {
                 node_id: node_id.to_owned(),
@@ -715,6 +735,69 @@ mod tests {
         Ok(())
     }
 
+    async fn queue_obsolete(store: &dyn Store, files: &[MediaFile]) -> Result<(), StoreError> {
+        for file in files {
+            let key = format!("audio-equivalence-v1:{}:100:1:algorithm1", file.id);
+            let mut old = request(file, key);
+            old.now_ms -= 1000;
+            old.not_before_ms = old.now_ms;
+            old.request.deadline_ms = Some(old.now_ms + REQUEST_RETENTION_MS);
+            assert!(matches!(
+                store.enqueue_job(old).await?,
+                EnqueueOutcome::Accepted { .. }
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn obsolete_keys_share_one_retry_turn_without_skipping_current_jobs(
+    ) -> Result<(), StoreError> {
+        let (store, files) = catalogue().await;
+        let store = store.as_ref();
+        queue_obsolete(store, &files[..2]).await?;
+        let a = candidate(store, &files[2])
+            .await?
+            .expect("first current job");
+        let b = candidate(store, &files[3])
+            .await?
+            .expect("second current job");
+        let mut cursor = Cursor {
+            retry_first: true,
+            ..Default::default()
+        };
+        let (_, retry) = cursor.select(store, "node").await?.expect("first retry");
+        let first = retry.expect("pass both obsolete keys").id;
+        let (fresh, retry) = cursor.select(store, "node").await?.expect("discovery");
+        assert!(retry.is_none());
+        assert_eq!(fresh.id, files[0].id);
+        let (_, retry) = cursor.select(store, "node").await?.expect("next retry");
+        let second = retry.expect("unvisited neighbour").id;
+        let ids = [first, second];
+        assert!(ids.contains(&a.id) && ids.contains(&b.id));
+        assert!(cursor.after_job.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn obsolete_retry_budget_yields_to_discovery_then_resumes() -> Result<(), StoreError> {
+        let (store, files) = catalogue().await;
+        let store = store.as_ref();
+        queue_obsolete(store, &files[..RETRY_INSPECTIONS]).await?;
+        let live = candidate(store, &files[0]).await?.expect("current job");
+        let mut cursor = Cursor {
+            retry_first: true,
+            ..Default::default()
+        };
+        let (_, retry) = cursor.select(store, "node").await?.expect("discovery");
+        assert!(retry.is_none());
+        assert!(cursor.after_job.is_some());
+        let (_, retry) = cursor.select(store, "node").await?.expect("retry");
+        assert_eq!(retry.expect("resume after obsolete jobs").id, live.id);
+        assert!(cursor.after_job.is_none());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn equivalence_retries_require_due_current_missing_sources() -> Result<(), StoreError> {
         let (store, files) = catalogue().await;
@@ -785,6 +868,9 @@ mod tests {
         for _ in 0..4 {
             if let Some((file, job)) = cursor.retry(store, "node").await? {
                 retries.push((file.id, job.id));
+            }
+            if cursor.after_job.is_none() {
+                break;
             }
         }
         assert!(cursor.after_job.is_none());

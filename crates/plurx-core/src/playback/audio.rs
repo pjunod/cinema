@@ -610,6 +610,78 @@ pub struct AudioDelivery {
 }
 
 impl AudioDelivery {
+    /// Shared by the reserved response and the verified split attachment.
+    /// The worker must check the latter before publishing the former.
+    pub fn encoded_companion(stream: &AudioStream, selected: i64) -> Option<Self> {
+        let sibling = stream.index != selected;
+        Some(AudioDelivery {
+            source_index: sibling.then_some(stream.index),
+            action: AudioAction::Copy {
+                codec: stream.codec.clone(),
+                channels: u8::try_from(stream.channels?).ok()?,
+            },
+            downmix: None,
+            reason: if sibling {
+                "verified same-program companion copied on the encoded video timeline"
+            } else {
+                "verified source packets on the encoded video timeline"
+            }
+            .into(),
+        })
+    }
+
+    /// At a discontinuity the encoder and bitrate may change. Keep the
+    /// decoder clock and source profile in addition to the master contract.
+    pub fn splice_compatible(
+        incumbent: Option<&Self>,
+        current: Option<i64>,
+        successor: Option<&Self>,
+        next: Option<i64>,
+        streams: &[AudioStream],
+    ) -> bool {
+        let identity = |delivery: Option<&Self>, selected| {
+            let audio = delivery?;
+            let (codec, count, objects) = audio.presentation_identity_in(streams, selected)?;
+            let (rate, profile, unclassified) = match &audio.action {
+                AudioAction::None => return None,
+                AudioAction::Encode { sample_rate, .. } => {
+                    (Some(i64::from(*sample_rate)), String::new(), None)
+                }
+                AudioAction::Copy { .. } => {
+                    let track = match audio.delivered_index(selected) {
+                        Some(index) => streams.iter().find(|t| t.index == index),
+                        None => streams.first(),
+                    };
+                    let profile = track
+                        .and_then(|t| t.profile.as_deref())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase();
+                    // Missing AAC profile is not evidence of LC. It can
+                    // match another copy of this exact stream only.
+                    let unclassified = (codec == "aac" && profile.is_empty())
+                        .then(|| track.map(|stream| stream.index));
+                    let profile = match (codec, profile.as_str()) {
+                        ("aac", "lc" | "aac lc")
+                        | ("ac3", "ac-3" | "dolby digital")
+                        | ("eac3", "e-ac-3" | "dolby digital plus") => String::new(),
+                        _ => profile,
+                    };
+                    (track.and_then(|t| t.sample_rate), profile, unclassified)
+                }
+            };
+            Some((
+                codec.to_owned(),
+                count,
+                objects,
+                rate,
+                profile,
+                unclassified,
+            ))
+        };
+        identity(incumbent, current) == identity(successor, next)
+    }
+
     /// Requested capacities retained by this delivery's variable fields.
     pub fn requested_heap_bytes(&self) -> Option<usize> {
         let mut bytes = self.reason.capacity();
@@ -855,12 +927,16 @@ pub fn resolve_program_audio(
     route: AudioRoute,
     audio_offset_ms: i64,
 ) -> AudioDelivery {
+    let delivery = resolve_audio(source, profile, route, audio_offset_ms);
+    let Some(source) = source else {
+        return delivery;
+    };
     if matches!(route, AudioRoute::SplitAudio | AudioRoute::EncodedVod) {
-        return resolve_audio(source, profile, route, audio_offset_ms);
+        return delivery;
     }
     rank_program_audio(
-        streams,
-        equivalence,
+        delivery,
+        same_program_companions(streams, equivalence, source),
         source,
         profile,
         route,
@@ -877,10 +953,19 @@ pub fn encoded_copy_index(
     offset_ms: i64,
 ) -> Option<i64> {
     let stream = file.audio_streams.iter().find(|s| s.index == selected)?;
+    // A decoder may accept more clocks than the indexed writer. An
+    // unwritable first choice must not hide a proven, writable sibling.
+    let companions = same_program_companions(&file.audio_streams, &file.audio_equivalence, stream)
+        .filter(|candidate| encoded_copy_format(candidate));
+    let selected_route = if encoded_copy_format(stream) {
+        AudioRoute::SplitAudio
+    } else {
+        AudioRoute::EncodedVod
+    };
     let delivery = rank_program_audio(
-        &file.audio_streams,
-        &file.audio_equivalence,
-        Some(stream),
+        resolve_audio(Some(stream), profile, selected_route, offset_ms),
+        companions,
+        stream,
         profile,
         AudioRoute::SplitAudio,
         offset_ms,
@@ -889,28 +974,28 @@ pub fn encoded_copy_index(
         .then_some(delivery.source_index.unwrap_or(selected))
 }
 
-fn rank_program_audio(
-    streams: &[AudioStream],
-    equivalence: &[AudioEquivalence],
-    source: Option<&AudioStream>,
+fn encoded_copy_format(stream: &AudioStream) -> bool {
+    let Some(channels) = stream.channels.and_then(|n| u16::try_from(n).ok()) else {
+        return false;
+    };
+    let Some(rate) = stream.sample_rate.and_then(|n| u32::try_from(n).ok()) else {
+        return false;
+    };
+    crate::transcode::VodSourceAudio::supports_format(&stream.codec, channels, rate)
+}
+
+fn rank_program_audio<'a>(
+    delivery: AudioDelivery,
+    companions: impl Iterator<Item = &'a AudioStream>,
+    source: &AudioStream,
     profile: &DeviceProfile,
     route: AudioRoute,
     audio_offset_ms: i64,
 ) -> AudioDelivery {
-    let delivery = resolve_audio(source, profile, route, audio_offset_ms);
-    let Some(source) = source else {
-        return delivery;
-    };
     if !profile.audio_sink_version_claimed() || !delivery.transcodes() || audio_offset_ms != 0 {
         return delivery;
     }
-    rank_companions(
-        same_program_companions(streams, equivalence, source),
-        source,
-        profile,
-        route,
-        delivery,
-    )
+    rank_companions(companions, source, profile, route, delivery)
 }
 
 fn rank_companions<'a>(
@@ -2011,6 +2096,29 @@ mod tests {
     }
 
     #[test]
+    fn encoded_ranking_skips_unwritable_clocks_before_selecting_a_companion() {
+        let (mut file, tv) = atmos_program();
+        file.audio_streams[2].sample_rate = Some(44100);
+        assert!(matches!(
+            resolve_audio(Some(&file.audio_streams[2]), &tv, AudioRoute::SplitAudio, 0).action,
+            AudioAction::Copy { .. }
+        ));
+        assert_eq!(encoded_copy_index(&file, 0, &tv, 0), Some(1));
+        file.audio_streams[1].sample_rate = Some(32000);
+        assert_eq!(encoded_copy_index(&file, 0, &tv, 0), None);
+        file.audio_streams[2].sample_rate = Some(48000);
+        file.audio_equivalence.push(AudioEquivalence {
+            a: 1,
+            b: 2,
+            lag_us: 0,
+        });
+        assert_eq!(encoded_copy_index(&file, 1, &tv, 0), Some(2));
+        assert_eq!(encoded_copy_index(&file, 1, &tv, 1), None);
+        file.audio_equivalence.clear();
+        assert_eq!(encoded_copy_index(&file, 1, &tv, 0), None);
+    }
+
+    #[test]
     fn joc_priority_requires_objects_proof_and_an_admitted_copy() {
         let (mut file, mut tv) = atmos_program();
         let legacy = claimed(&[("ac3", 6), ("eac3", 6)]);
@@ -2495,6 +2603,36 @@ mod tests {
             }
         }
         profile
+    }
+
+    #[test]
+    fn mixed_apple_decoder_ceilings_keep_paired_vod_stereo() {
+        let mut apple = stereo_output_decoder(&["aac", "ac3", "eac3", "alac", "mp3"], None);
+        for (codec, ceiling) in [("ac3", 6), ("mp3", 2)] {
+            apple
+                .audio_sink_claims
+                .get_mut(codec)
+                .expect("Apple codec fixture")
+                .evidence
+                .as_mut()
+                .expect("versioned sink evidence")
+                .decode_max_channels = Some(ceiling);
+        }
+        let input = source("truehd", 8);
+        for route in [
+            AudioRoute::Progressive,
+            AudioRoute::RollingHls,
+            AudioRoute::SplitAudio,
+        ] {
+            let delivery = resolve_audio(Some(&input), &apple, route, 0);
+            assert_eq!(
+                delivery.presentation_identity(),
+                Some(("ac3", 6)),
+                "{route:?}"
+            );
+        }
+        let paired = resolve_audio(Some(&input), &apple, AudioRoute::EncodedVod, 0);
+        assert_eq!(paired.presentation_identity(), Some(("aac", 2)));
     }
 
     /// The fallback ranks encode to what the client's decoder takes, not to

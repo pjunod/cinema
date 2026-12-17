@@ -219,33 +219,34 @@ async function hevcTiersMediaCapabilities(){
   }
   return answered?{passed, pqPassed}:null;
 }
-// Channels this browser's audio output reaches. The destination of an
-// AudioContext is the only public answer; the context is closed again at once
-// so a page that never plays sound keeps no audio device open. Unknown is
-// stereo, never a guessed surround claim.
+// maxChannelCount is the default destination's capacity. A missing
+// reading stays unknown in Playback Info. Only negotiation defaults to stereo.
 function browserOutputChannels(){
+  let context;
   try{
-    // Safari before 14.1 named it webkitAudioContext; TypeScript knows only the standard name.
     const Ctx=window.AudioContext||/** @type {any} */ (window).webkitAudioContext;
-    if(!Ctx) return 2;
-    const context=new Ctx();
-    const channels=Number(context.destination&&context.destination.maxChannelCount);
-    try{ const closing=context.close(); if(closing&&closing.catch) closing.catch(()=>{}); }catch(e){}
-    return Number.isFinite(channels)&&channels>0?channels:2;
-  }catch(e){ return 2; }
+    if(!Ctx) return null;
+    context=new Ctx();
+    const channels=Number(context.destination?.maxChannelCount);
+    return Number.isInteger(channels)&&channels>0?channels:null;
+  }catch(e){ return null; }
+  finally{
+    try{ context?.close()?.catch(()=>{}); }catch(e){}
+  }
 }
 // Read when a caps document is first built for a request (after the viewer
 // has interacted, so no autoplay warning at page load) and again after an
 // output device change, never on every document.
-let BROWSER_OUTPUT_CHANNELS=null;
+/** @type {number|null|undefined} */
+let BROWSER_OUTPUT_CHANNELS;
 function browserOutputChannelsCached(){
-  if(BROWSER_OUTPUT_CHANNELS===null) BROWSER_OUTPUT_CHANNELS=browserOutputChannels();
+  if(BROWSER_OUTPUT_CHANNELS===undefined) BROWSER_OUTPUT_CHANNELS=browserOutputChannels();
   return BROWSER_OUTPUT_CHANNELS;
 }
 try{
   if(navigator.mediaDevices&&navigator.mediaDevices.addEventListener){
     navigator.mediaDevices.addEventListener("devicechange",()=>{
-      BROWSER_OUTPUT_CHANNELS=null;
+      BROWSER_OUTPUT_CHANNELS=undefined;
       PLAY_CAPS.acodec=browserAudioCodecs("direct");
       CAPS_Q=capsQuery(PLAY_CAPS);
       scheduleAudioRouteCheck();
@@ -254,8 +255,8 @@ try{
 }catch(e){}
 // The route claim the server negotiates audio from (AUDIO-RESOLVED-
 // INDEPENDENTLY.md §3.1). A browser decodes every codec it lists itself and
-// never passes a bitstream through, so each decoded codec reaches exactly the
-// output's channel count, and the browser resamples anything it decodes. Only
+// never passes a bitstream through. Bound the output by the codec itself.
+// A MIME answer alone cannot establish a higher decoder input ceiling. Only
 // codecs the server's negotiation understands are claimed. The evidence is the
 // versioned claim (`audio_sink_version` 2, AUDIO-TRANSPORT-PARITY-PLAN.md
 // §3.3): decode only, no offload, no passthrough, and no object audio, because
@@ -264,7 +265,8 @@ function browserAudioSinks(acodec, outputChannels){
   const raw=Math.floor(Number(outputChannels));
   const channels=Number.isFinite(raw)?Math.min(8,Math.max(2,raw)):2;
   return String(acodec||"").split(",").filter(codec=>["aac","mp3","opus","flac","ac3","eac3"].includes(codec))
-    .map(codec=>({codec, max_channels:channels, passthrough:false, sample_rates_hz:[44100,48000],
+    .map(codec=>({codec, max_channels:Math.min(channels,codec==="mp3"?2:codec==="ac3"?6:8),
+      passthrough:false, sample_rates_hz:[44100,48000],
       evidence:{decode:true, offload:false, passthrough:false, objects:false}}));
 }
 // The decision and progressive query describe <video src>. Only an HLS

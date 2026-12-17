@@ -143,7 +143,7 @@ pub async fn probe_capacity_refusal_preserves_a_nonfinal_candidate_cursor<A>(
     assert!(expected.next.is_some(), "tested page is nonfinal");
     let before = serde_json::to_value(&cursor).expect("cursor");
     #[cfg(not(target_os = "linux"))]
-    let admission = state.transcode.admit_fragment().await.expect("busy slot");
+    let admission = state.transcode.admit_fragment(1).await.expect("busy slot");
     #[cfg(target_os = "linux")]
     let admission = {
         state
@@ -200,7 +200,7 @@ pub async fn probe_capacity_refusal_preserves_a_nonfinal_candidate_cursor<A>(
         .expect("resume");
     assert_eq!(resumed.jobs[0].id, expected.jobs[0].id);
     #[cfg(not(target_os = "linux"))]
-    assert!(state.transcode.admit_fragment().await.is_some());
+    assert!(state.transcode.admit_fragment(1).await.is_some());
     #[cfg(target_os = "linux")]
     {
         state

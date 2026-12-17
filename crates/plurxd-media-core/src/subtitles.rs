@@ -1342,7 +1342,7 @@ async fn ensure_burn_source_with(
         .map(BurnSource::File);
     }
     let version = hex::encode(Sha256::digest(source.object_version().as_bytes()));
-    let cached = dir.join(format!("f{}-s{index}-{version}-burn-v2.mks", file.id));
+    let cached = dir.join(format!("f{}-s{index}-{version}-burn-v3.mks", file.id));
     // A sidecar already published for this exact object is served before any
     // store work at all — no setting read, no manifest, no `fstat` — and
     // without entering the flight machinery, whose first step is this same
@@ -1859,6 +1859,10 @@ async fn extract_burn_from_source(
             "copy",
             "-avoid_negative_ts",
             "disabled",
+            // The encoded rendition hashes the entire burn sidecar. Random
+            // Matroska UIDs would invalidate a seek after cache eviction.
+            "-fflags",
+            "+bitexact",
             "-f",
             "matroska",
             "-fs",
