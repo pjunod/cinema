@@ -2788,7 +2788,7 @@ private fun playerPlaybackInfo(
         // plan's track label: that names the source track, and before the
         // first audio format it would stand in for what is delivered.
         playerAudio = selectedAudio,
-        deviceAudio = tv.plurx.app.data.deviceAudioSummary(plan.audioOutputRoute),
+        deviceAudio = controller.currentDeviceAudio,
         deliveredAudio = controller.deliveredAudio,
         subtitles = selectedSubtitle,
         subtitlesShownBy = when {

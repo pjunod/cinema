@@ -113,10 +113,9 @@ cell is carried, carried only with a named sample-entry claim (`mlpa`,
 `mp4a.A9`), or refused. The four codec lists that lived at call sites
 (`route_admits_copy`, the muxed TrueHD/DTS claim, the split copy predicate
 and the split TrueHD predicate) now read it, with exactly their previous
-answers. `carrier::refusal_reason` names the excluding packager; it is not
-yet written into `AudioDelivery.reason`, because prepared intents compare
-whole deliveries and a changed reason would orphan in-flight ones. It joins
-the diagnostics in 3b. The sample-entry writers are not yet unified.
+answers. `carrier::refusal_reason` names the excluding packager.
+The resolver includes it in `AudioDelivery.reason` when the current sink
+could reproduce the source but this route cannot carry it. The sample-entry writers are not yet unified.
 
 **Carrier qualification [F-2].** A carrier-table cell is advertised only
 after it is qualified on a versioned player build, separately for muxed and
@@ -152,7 +151,10 @@ retains the canonical fallback. Derivatives and other carriers remain open.
 
 Protocol 26 lets a versioned client take a proven same-program copy on
 this independent child when the selected track would require a lossy
-encode. The paired fallback keeps the selection. The master names the
+encode. Check the indexed writer's codec, channel and sample rate limits
+before ranking these copies. A decoder that takes E-AC-3 at 44.1 kHz can
+still use a proven 48 kHz sibling if the writer cannot copy the first
+track. A changed winner invalidates the sealed selection on replay. The paired fallback keeps the selection. The master names the
 actual track, and the delivery records its index. A fresh request without
 proof falls back. Recovery refuses a sealed substitution when current
 evidence no longer selects that track.
@@ -161,6 +163,39 @@ Protocol 27 ranks a proven JOC track ahead of a plain companion or
 lossless bed for TrueHD Atmos when the renderer claims objects and the
 carrier admits the exact copy. A source copy still wins. The worker
 protocol keeps the ranking consistent across placement and recovery.
+
+**Cold recovery.** The video producer hashes every byte of its subtitle
+input. FFmpeg used to assign fresh Matroska identifiers after eviction.
+Make source extraction, stored PGS derivation and styled text capture
+deterministic. Use the v3 burn cache while keeping the existing digest
+check. Distinct inputs or engines can still require a fresh decision.
+
+The prepared TrueHD copy path binds its proof to the indexed video
+artifact and the full plan. New timelines also bind the timescale, entry
+indices, starts and durations. An encoded rendition needs its own proof
+of presentation origin, composition offsets, cuts and init before it
+can carry that track. Equal segment counts cannot establish alignment.
+
+**Muxed copy end of stream.** The 12 s AVC fixture exposed an audio
+difference at 48 kHz. The encoded companion kept all 564 AAC packets.
+Indexed muxed HLS kept the first 563 and dropped the last 298 bytes at
+12.011 s. Its segmenter split off a tail too short to get a playlist entry.
+
+Protocol 28 keeps up to 50 ms of extra audio in the last video entry
+when the plan names no audio tail and the policy ceiling and advertised
+target permit it. This applies only after complete indexed output.
+Separate planned tails, encoded grids and strict rolling bounds retain
+their existing cuts. A new muxed rendition key isolates earlier outputs.
+
+**Prepared switches.** Compare the proposed source clock and profile
+as well as codec, channels and object signalling with the incumbent.
+An unknown AAC profile cannot establish an LC transition. The paired
+encoder stays in the recipe. Reserve the proposed copy in the unpublished
+response and allow the paired answer only when it also matches. The worker
+checks the actual delivery under the attachment owner fence. The store
+seals the chosen response and layout together, dropping the alternative.
+When neither answer fits, reopen. These checks do not cover every
+codec-specific initialization field.
 
 **Independent E-AC-3 encoding experiment.** At 48 kHz, six channels
 and 640 kb/s, FFmpeg 9.1 delayed synthetic impulses by 256 samples.
@@ -172,6 +207,15 @@ One preceding packet restored it. Four lengths required 0, 223, 1 and
 1,280 samples of end trim. A derivative needs its own timing identity,
 preroll and end trim proven on each player. Keep the paired fallback
 until those checks pass.
+
+With mpv 0.42.0 and libavformat 63.16.100, a synthetic audio-only HLS
+playlist started 1,536 samples late. Its boundary seek reproduced the
+impulse loss. A master with 25 fps AVC preserved that impulse. At 6.048 s
+it started audio at the 6.040 s video frame. On-frame seeks lined up.
+The master still emitted the extra 223, 1 and 1,280 samples at the end,
+even with exact playlist and edit durations and a shorter final sample
+in the fragment run. These are decoded PCM measurements. Physical receiver
+tests remain open.
 
 Force video encoding with subtitle burn and compare a copied 44.1 kHz AAC
 track against split copy. Check packet hashes and first and last presentation
@@ -313,6 +357,9 @@ on, so a probe republish drops the record.
     A blocked file can get another turn before discovery reaches the end
     of the library. A retry checks the algorithm, source generation and
     outstanding demand before using the ordinary admission and claim path.
+    Each turn inspects at most four queue entries, stopping at the first
+    current source. An obsolete key advances the cursor without claiming
+    or cancelling its job. The next eligible job keeps its place.
   - The graft and the job's completion commit atomically under the claim.
   - Each pair and window is one admitted, source-fenced FFmpeg run; a pair
     the decoder refuses is recorded inconclusive. An accurate input
@@ -428,7 +475,9 @@ is admitted with it, and the split master writes `CHANNELS="{n}/JOC"` (Apple
 HLS Authoring Specification) instead of the bed channel count; before this a
 selected Atmos E-AC-3 track failed the split generation outright. Rolling
 native split still refuses a JOC init at projection (its one rendition is an
-encode), and encoded VOD stays AAC. #2411 protects the object contract across
+encode). Encoded VOD can publish an independently verified E-AC-3
+companion alongside encoded video. The paired fallback stays AAC.
+#2411 protects the object contract across
 prepared switches. #2419 supplies measured sibling evidence where companion
 copy is supported. A failed measurement leaves the selected program in place.
 
@@ -440,15 +489,28 @@ TrueHD; Linux sends its route claim on any mpv; Apple replaces the HDMI
 heuristic with the best evidence AVFoundation offers; web reports decode
 evidence for the selected native or MSE path.
 
+On Android 13 and later, playback info follows the active media output
+even when paused or switching between two connected devices. The channel
+count next to the route is its capacity. An unchanged claim keeps the
+current session. Older devices cannot establish the selected route from
+inventory. A separate AudioTrack reading follows the installed Media3
+player through promotion and rollback. It reports encoding, sample rate,
+offload and PCM channel count. A compressed channel mask describes the
+carrier. The receiver can still process the signal further.
+
 Client progress through protocol 27
 
 - Stock and scoped mpv use the current PipeWire route. A changed claim
   replaces a server session after the route settles. A direct file keeps
   playing and refreshes its next decision. Generic DTS-HD grants no MA
-  passthrough claim.
+  passthrough claim. A route reversal during replacement discards the
+  pending session and restores the incumbent if necessary.
 - Web probes native playback for direct decisions and the chosen MP4
   engine for HLS. A retry retains its claim until the request settles.
   Attachment rechecks the route in case the output changed during create.
+  Playback Info labels the default destination's reported maximum as
+  capacity. A failed probe leaves it unknown. Only negotiation defaults
+  to stereo. The next device change clears either cached answer.
 - Apple keeps route capacity in negotiation and shows the active session
   channels and rate in both playback panels. A spatial-enabled route
   alone cannot establish Atmos output. A direct item compares its installed

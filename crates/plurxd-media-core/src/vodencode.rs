@@ -2268,7 +2268,7 @@ impl Encoding {
         };
         let channels = u16::try_from(stream.channels?).ok()?;
         let rate = u32::try_from(stream.sample_rate?).ok()?;
-        if !(rate == 48000 || codec == "aac" && rate == 44100)
+        if !plurx_core::transcode::VodSourceAudio::supports_format(codec, channels, rate)
             || observed.get("codec_name")?.as_str()? != codec
             || observed.get("sample_rate")?.as_str()?.parse::<u32>().ok()? != rate
             || observed.get("channels")?.as_u64()? != u64::from(channels)

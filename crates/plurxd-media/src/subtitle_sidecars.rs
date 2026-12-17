@@ -394,6 +394,10 @@ pub fn burn_derivation_args(input: &Path) -> Vec<std::ffi::OsString> {
             "copy",
             "-avoid_negative_ts",
             "disabled",
+            // The encoded rendition hashes the entire burn sidecar. Random
+            // Matroska UIDs would invalidate a seek after cache eviction.
+            "-fflags",
+            "+bitexact",
             "-f",
             "matroska",
             "pipe:1",
