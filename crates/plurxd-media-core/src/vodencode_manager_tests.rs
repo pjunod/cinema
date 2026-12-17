@@ -2204,6 +2204,25 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
     let mut replay = req.clone();
     replay.request_id = Some("replay-native".into());
     replay.vod_copy_layout = start.vod_copy_layout.clone();
+    if sibling {
+        // Exercise the index fence in isolation with the actual sealed
+        // layout. Vary the selected clock while holding programme proof
+        // fixed in memory. Never publish these synthetic probe facts.
+        let mut program = store
+            .get_file(file_id)
+            .await
+            .expect("read measured file")
+            .expect("measured file");
+        let mut selected_track = program.audio_streams[1].clone();
+        selected_track.index = 0;
+        selected_track.sample_rate = Some(44100);
+        program.audio_streams[0] = selected_track;
+        assert_eq!(req.encoded_copy_index(&program), Some(1));
+        assert_eq!(replay.encoded_copy_index(&program), Some(1));
+        program.audio_streams[0].sample_rate = Some(48000);
+        assert_eq!(req.encoded_copy_index(&program), Some(0));
+        assert_eq!(replay.encoded_copy_index(&program), None);
+    }
     let warm = Box::pin(create_local_vod(&manager, &replay, "warm"))
         .await
         .expect("warm recovery");
