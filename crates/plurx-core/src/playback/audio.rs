@@ -2612,10 +2612,10 @@ mod tests {
             apple
                 .audio_sink_claims
                 .get_mut(codec)
-                .unwrap()
+                .expect("Apple codec fixture")
                 .evidence
                 .as_mut()
-                .unwrap()
+                .expect("versioned sink evidence")
                 .decode_max_channels = Some(ceiling);
         }
         let input = source("truehd", 8);
