@@ -101,9 +101,9 @@ object Caps {
         val video = videoCodecCaps(videoLimits)
 
         val encodings = sinkEncodings(context)
-        val audio = audioCodecClaims(decoderMimes, encodings)
         val sinkFacts = liveSinkFacts(context)
         val audioSinks = audioSinkClaims(decoderMimes, encodings, sinkFacts.aacChannels, dtsPaths(context))
+        val audio = audioCodecClaims(audioSinks)
 
         val hdrTypes = displayHdrTypes(context)
         // Ask the same Media3 decoder selector that ExoPlayer uses. The raw
