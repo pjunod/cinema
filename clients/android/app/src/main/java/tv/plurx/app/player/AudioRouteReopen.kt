@@ -1,5 +1,7 @@
 package tv.plurx.app.player
 
+import tv.plurx.app.data.SubTrack
+import tv.plurx.app.data.SubtitleReadiness
 import tv.plurx.app.data.AudioSinkClaim
 import tv.plurx.app.data.CreateSessionReq
 import tv.plurx.app.data.ReopenReason
@@ -30,10 +32,8 @@ import tv.plurx.app.data.withAudioClaim
  *    same claim: only a new session or a new claim can make a second attempt
  *    answer differently, and anything else would be a hot loop.
  *
- * Only a server session is reopened. Direct play and progressive remux have
- * no session to replace, and Live TV runs its own player; both keep the
- * claim they started with until their next ordinary open (the same known
- * limitation the Apple client has).
+ * Direct and progressive streams have a local attachment revision instead
+ * of a server session. That revision never crosses the wire.
  */
 internal class AudioRouteReopenState {
     var generation: Long = 0L
@@ -42,7 +42,14 @@ internal class AudioRouteReopenState {
         private set
     private var refused: Attempt? = null
 
-    data class Attempt(val session: String, val claim: List<AudioSinkClaim>)
+    data class Attempt(
+        val session: String?,
+        val claim: List<AudioSinkClaim>,
+        val localRevision: Long? = null,
+    ) {
+        fun owns(server: String?, revision: Long?): Boolean =
+            session == server && localRevision == revision && (session == null) != (localRevision == null)
+    }
 
     /** A route notification arrived; returns the generation a quiet-period timer must still hold. */
     fun noteRouteChange(): Long = ++generation
@@ -52,14 +59,15 @@ internal class AudioRouteReopenState {
 
     /**
      * Decide whether to reopen now. Returns the attempt to start (and marks it
-     * in flight), or null when nothing should happen: no server session, no
+     * in flight), or null when nothing should happen: no attachment, no
      * installed claim, claims equal, an attempt already running, or this exact
      * attempt was just refused.
      */
-    fun decide(session: String?, installed: List<AudioSinkClaim>?, current: List<AudioSinkClaim>): Attempt? {
-        if (inFlight != null || session == null || installed == null) return null
+    fun decide(session: String?, installed: List<AudioSinkClaim>?, current: List<AudioSinkClaim>,
+               localRevision: Long? = null): Attempt? {
+        if (inFlight != null || (session == null) == (localRevision == null) || installed == null) return null
         if (!differs(installed, current)) return null
-        val attempt = Attempt(session, current.canonicalPaths())
+        val attempt = Attempt(session, current.canonicalPaths(), localRevision)
         if (attempt == refused) return null
         inFlight = attempt
         return attempt
@@ -71,11 +79,12 @@ internal class AudioRouteReopenState {
         session: String?,
         installed: List<AudioSinkClaim>?,
         current: List<AudioSinkClaim>,
+        localRevision: Long? = null,
     ): Attempt? {
         val attempt = inFlight ?: return null
         inFlight = null
         refused = if (attached) null else attempt
-        return decide(session, installed, current)
+        return decide(session, installed, current, localRevision)
     }
 
     /**
@@ -89,6 +98,7 @@ internal class AudioRouteReopenState {
 
     /** Playback ended: nothing in flight survives. */
     fun reset() {
+        generation++
         inFlight = null
         refused = null
     }
@@ -128,4 +138,24 @@ internal fun applyRouteReopen(
         reopen_reason = ReopenReason.Route,
         request_id = ticket.requestId,
     )
+}
+
+/** Re-evaluate subtitle carriage before leaving the original container. */
+internal fun PlaybackMediaRecipe.forAudioRoute(
+    mode: String,
+    requiresHls: Boolean,
+    compatibilityRemux: Boolean,
+    track: SubTrack?,
+    readiness: SubtitleReadiness,
+    hasNativeTrack: Boolean,
+    deliveredRange: String?,
+): PlaybackMediaRecipe? {
+    val effectiveMode = when {
+        compatibilityTranscode -> "transcode"
+        mode == "direct" && (compatibilityRemux || audioOffsetMs != 0L) -> "remux"
+        else -> mode
+    }
+    val delivery = subtitleRoute(track, effectiveMode, subtitleDelivery, readiness, hasNativeTrack).delivery
+    if (delivery == SubtitleDelivery.Burn && subtitleBurnWouldDiscardHdr(track, deliveredRange)) return null
+    return copy(mode = effectiveMode, requiresHls = requiresHls, subtitleDelivery = delivery)
 }
