@@ -258,7 +258,7 @@ internal fun DetailContent(
     val tabletop = if (split == null) paneNode?.let {
         detailTabletop(it.height, it.span, item.kind, television = formFactor == FormFactor.Television)
     } else null
-    // Whether the synopsis above the hinge was cut short; the list then has it whole.
+    // Whether the synopsis above the hinge was cut short; the list then ends with it whole.
     var synopsisClipped by remember(item.id) { mutableStateOf(false) }
     val childList = rememberLazyListState()
     // Seasons (or other poster children) fill the right pane as a grid.
@@ -337,7 +337,6 @@ internal fun DetailContent(
                     annotations = annotations,
                     selection = if (marquee) selection else null,
                     onSelection = onSelection,
-                    overview = item.overview?.takeIf { synopsisClipped && it.isNotBlank() },
                     onOpenItem = onOpenItem,
                     actions = { movableActions(true) },
                     tags = movableTags,
@@ -557,6 +556,9 @@ internal fun DetailContent(
                 childrenSection()
                 // Marquee: technical detail sits below the episodes, as "Info".
                 if (marquee) mediaSection()
+                if (tabletop != null && synopsisClipped) item.overview?.takeIf { it.isNotBlank() }?.let { overview ->
+                    item(key = "detail:synopsis") { DetailTabletopSynopsis(overview, side) }
+                }
                 item { Spacer(Modifier.height(32.dp)) }
             }
             tabletop?.let { arrangement ->

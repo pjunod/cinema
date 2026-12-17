@@ -37,6 +37,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.pressKey
@@ -327,6 +328,21 @@ class DetailTabletopLayoutTest {
     @Config(qualifiers = "w408dp-h997dp-port-xxhdpi")
     fun clamshellPropped() {
         check(Case("clamshell-series-marquee", season, 498, resume = resume))
+        // The episodes follow the actions: the first row is whole in the first
+        // view, and the synopsis is not repeated there.
+        val window = compose.activity.window.decorView.height
+        val first = bounds(compose.onNode(hasText("1. Slack Tide"), useUnmergedTree = true).fetchSemanticsNode())
+        assertTrue("the first episode row ends at ${first.bottom / density} dp of ${window / density}", first.bottom <= window)
+        assertEquals("the synopsis shows once", 1, words().count { it.first == overview })
+        // The whole synopsis is the list's last item, after the episodes.
+        val list = compose.onNode(hasScrollAction().and(SemanticsMatcher("vertical") { it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange) != null }))
+        list.performScrollToNode(hasText("8. High Water"))
+        list.performScrollToNode(hasText("About"))
+        val about = bounds(compose.onNodeWithText("About").fetchSemanticsNode())
+        compose.onAllNodes(hasText("8. High Water"), useUnmergedTree = true).fetchSemanticsNodes().forEach {
+            assertTrue("the synopsis comes after the last episode", bounds(it).bottom <= about.top)
+        }
+        list.performScrollToIndex(0)
         assertEquals("Resume S1 E4", compose.onNode(hasText("Resume S1 E4", substring = true)).fetchSemanticsNode().config[SemanticsProperties.Text].joinToString().trim())
         // The episode under way, with its time left (further down the list).
         compose.onNode(hasScrollAction().and(SemanticsMatcher("vertical") { it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange) != null }))
