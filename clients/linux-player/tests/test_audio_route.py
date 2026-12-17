@@ -570,6 +570,61 @@ class RouteRenegotiation(LauncherCase):
                   if s["codec"] == "eac3"]
         self.assertEqual(claims, [False, True, False])
 
+    def test_route_reversal_while_deciding_skips_creation(self):
+        routes = support.FakeRoutes(SPEAKERS)
+        self.burst_to(routes, 4, PROVED)
+        self.close_at(14)
+        decide = SessionPlayback.decide
+
+        def deciding(player):
+            decide(player)
+            if player.changing:
+                routes.current = SPEAKERS
+
+        with patch.object(SessionPlayback, "decide", deciding):
+            self.assertEqual(self.run_scoped(routes), 0)
+        self.assertEqual(len(self.server.calls("POST", pattern=r"/decision$")), 2)
+        self.assertEqual(len(self.server.sessions), 1)
+        self.assertEqual(sum(c[0] == "loadfile" for c in self.mpv.commands()), 1)
+
+    def test_reversed_route_during_create_discards_candidate_before_load(self):
+        self.check_reversal("create", 1)
+
+    def test_reversed_route_at_restart_restores_incumbent_without_refusal(self):
+        self.check_reversal("restart", 3)
+
+    def check_reversal(self, when, loads):
+        routes = support.FakeRoutes(SPEAKERS)
+        self.burst_to(routes, 4, PROVED)
+        self.close_at(14)
+        create = SessionPlayback.create_session
+        settle = SessionPlayback.settle_quality
+        attempts = []
+
+        def creating(player, position):
+            result = create(player, position)
+            if player.changing:
+                attempts.append(player)
+                if when == "create":
+                    routes.current = SPEAKERS
+            return result
+
+        def settling(player, error=None):
+            if when == "restart" and player.pending_quality and not error:
+                routes.current = SPEAKERS
+            return settle(player, error)
+
+        with patch.object(SessionPlayback, "create_session", creating), patch.object(
+                SessionPlayback, "settle_quality", settling):
+            self.assertEqual(self.run_scoped(routes), 0)
+        self.assertEqual(len(attempts), 1)
+        self.assertIsNone(attempts[0].route_refused)
+        self.assertEqual(len(self.server.sessions), 2)
+        deletes = self.server.calls("DELETE", pattern=r"/hls/[^/]+$")
+        self.assertEqual([c["path"].rsplit("/", 1)[-1] for c in deletes],
+                         [s["session_id"] for s in reversed(self.server.sessions)])
+        self.assertEqual(sum(c[0] == "loadfile" for c in self.mpv.commands()), loads)
+
     def test_a_refused_replacement_keeps_the_incumbent_and_is_not_retried(self):
         routes = support.FakeRoutes(SPEAKERS)
         self.server.create_status = [200, 503]
