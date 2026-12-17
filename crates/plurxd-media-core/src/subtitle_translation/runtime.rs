@@ -1512,6 +1512,26 @@ fn language_probe_windows(
         .collect()
 }
 
+// A detector deadline leaves no confident answer. Only a supported tag
+// from the selected soundtrack can substitute for that missing evidence.
+#[cfg(unix)]
+fn language_probe_result<T>(
+    result: Result<T, StoreError>,
+    hint: Option<&str>,
+) -> Result<Option<T>, StoreError> {
+    match result {
+        Err(StoreError::Task(reason))
+            if reason == "inference_timeout"
+                && hint.is_some_and(
+                    plurx_core::store::background_jobs_transcription::whisper_language,
+                ) =>
+        {
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
+}
+
 #[cfg(unix)]
 pub(crate) async fn detect_spoken_language(
     execution: Execution<'_>,
@@ -1620,7 +1640,11 @@ pub(crate) async fn detect_spoken_language(
             "/dev/fd/3",
         ]);
         configure_recognizer(&mut command, &decoded, &model, &engine, vad.as_ref())?;
-        let output = child_output(&mut command, Duration::from_secs(45), 64 * 1024, true).await?;
+        let output = language_probe_result(
+            child_output(&mut command, Duration::from_secs(45), 64 * 1024, true).await,
+            hint.as_deref(),
+        )?;
+        interrupted(cancel)?;
         check_vad(vad.as_ref())?;
         if !invocation.unchanged()
             || local_file_identity(&decoded.file).ok() != Some(decoded.identity)
@@ -1629,6 +1653,10 @@ pub(crate) async fn detect_spoken_language(
         }
         crate::subtitle_transcription::managed_artifacts_unchanged(&engine, &model)?;
         source.recheck(execution.store, file, cancel).await?;
+        let Some(output) = output else {
+            interrupted(cancel)?;
+            break;
+        };
         if vad.is_some() && vad_reports_no_speech(&output.stderr) {
             continue;
         }
@@ -2146,6 +2174,22 @@ pub(crate) async fn self_test_translation(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_supported_language_hint_can_survive_a_detector_timeout() {
+        let timeout = || Err::<(), _>(failure("inference_timeout"));
+        assert_eq!(language_probe_result(timeout(), Some("en")).unwrap(), None);
+        for tag in [None, Some("und"), Some("not-a-tag")] {
+            assert!(matches!(language_probe_result(timeout(), tag),
+                Err(StoreError::Task(reason)) if reason == "inference_timeout"));
+        }
+        assert!(language_probe_result::<()>(Err(failure("inference_failed")), Some("en")).is_err());
+        assert_eq!(
+            language_probe_result(Ok("de"), Some("en")).unwrap(),
+            Some("de")
+        );
+    }
 
     #[cfg(unix)]
     #[test]
