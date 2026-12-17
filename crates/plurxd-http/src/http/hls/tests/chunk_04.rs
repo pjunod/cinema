@@ -2883,6 +2883,20 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
         "a full-encode VOD successor encodes its audio"
     );
     assert_eq!(audio.presentation_identity(), Some(("aac", 2)));
+
+    source.audio_streams[0].profile = Some("HE-AAC".into());
+    assert!(preserve_prepared_audio(&predecessor, &mut candidate, &source).is_err());
+    source.audio_streams[0].profile = Some("LC".into());
+    source.audio_streams[0].sample_rate = Some(44_100);
+    assert!(preserve_prepared_audio(&predecessor, &mut candidate, &source).is_err());
+    predecessor.split_audio = true;
+    preserve_prepared_audio(&predecessor, &mut candidate, &source)
+        .expect("the matching native companion preserves the decoder clock");
+    assert!(candidate.audio_delivery.as_ref().expect("paired fallback").transcodes());
+    assert_eq!(
+        candidate.prepared_audio_delivery(&source).expect("reserved copy").action,
+        predecessor.audio_delivery.expect("incumbent").action
+    );
 }
 
 #[test]

@@ -1017,6 +1017,22 @@ impl SessionRequest {
         }
     }
 
+    /// The parent still needs the paired encode in its recipe. Reserve
+    /// the independently ranked child only in the unpublished response.
+    pub fn prepared_audio_delivery(
+        &self,
+        file: &plurx_core::domain::MediaFile,
+    ) -> Option<plurx_core::playback::audio::AudioDelivery> {
+        if let Some(index) = self.encoded_copy_index(file) {
+            let selected = self
+                .audio_index
+                .or_else(|| file.audio_streams.first().map(|s| s.index))?;
+            let track = file.audio_streams.iter().find(|s| s.index == index)?;
+            return plurx_core::playback::audio::AudioDelivery::encoded_companion(track, selected);
+        }
+        self.audio_delivery.clone()
+    }
+
     #[cfg(feature = "test-support")]
     pub fn native_fel_split_requested_for_test(&self) -> bool {
         self.native_fel_split_requested()

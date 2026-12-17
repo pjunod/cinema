@@ -7095,6 +7095,9 @@ impl TranscodeManager {
                 {
                     return false;
                 }
+                if !facts.matches_prepared_audio(&route.response_json) {
+                    return false;
+                }
                 let output = preparation_owner.retained_output_facts();
                 self.hooks
                     .get()

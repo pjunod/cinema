@@ -610,6 +610,67 @@ pub struct AudioDelivery {
 }
 
 impl AudioDelivery {
+    /// Shared by the reserved response and the verified split attachment.
+    /// The worker must check the latter before publishing the former.
+    pub fn encoded_companion(stream: &AudioStream, selected: i64) -> Option<Self> {
+        let sibling = stream.index != selected;
+        Some(AudioDelivery {
+            source_index: sibling.then_some(stream.index),
+            action: AudioAction::Copy {
+                codec: stream.codec.clone(),
+                channels: u8::try_from(stream.channels?).ok()?,
+            },
+            downmix: None,
+            reason: if sibling {
+                "verified same-program companion copied on the encoded video timeline"
+            } else {
+                "verified source packets on the encoded video timeline"
+            }
+            .into(),
+        })
+    }
+
+    /// At a discontinuity the encoder and bitrate may change. Keep the
+    /// decoder clock and source profile in addition to the master contract.
+    pub fn splice_compatible(
+        incumbent: Option<&Self>,
+        current: Option<i64>,
+        successor: Option<&Self>,
+        next: Option<i64>,
+        streams: &[AudioStream],
+    ) -> bool {
+        let identity = |delivery: Option<&Self>, selected| {
+            let audio = delivery?;
+            let (codec, count, objects) = audio.presentation_identity_in(streams, selected)?;
+            let (rate, profile) = match &audio.action {
+                AudioAction::None => return None,
+                AudioAction::Encode { sample_rate, .. } => {
+                    (Some(i64::from(*sample_rate)), String::new())
+                }
+                AudioAction::Copy { .. } => {
+                    let track = match audio.delivered_index(selected) {
+                        Some(index) => streams.iter().find(|t| t.index == index),
+                        None => streams.first(),
+                    };
+                    let profile = track
+                        .and_then(|t| t.profile.as_deref())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase();
+                    let profile = match (codec, profile.as_str()) {
+                        ("aac", "lc" | "aac lc")
+                        | ("ac3", "ac-3" | "dolby digital")
+                        | ("eac3", "e-ac-3" | "dolby digital plus") => String::new(),
+                        _ => profile,
+                    };
+                    (track.and_then(|t| t.sample_rate), profile)
+                }
+            };
+            Some((codec.to_owned(), count, objects, rate, profile))
+        };
+        identity(incumbent, current) == identity(successor, next)
+    }
+
     /// Requested capacities retained by this delivery's variable fields.
     pub fn requested_heap_bytes(&self) -> Option<usize> {
         let mut bytes = self.reason.capacity();

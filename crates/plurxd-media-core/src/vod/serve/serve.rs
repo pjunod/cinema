@@ -443,21 +443,7 @@ impl VodServe {
                 .recipe
                 .audio_index
                 .or_else(|| rendition.recipe.file.audio_streams.first().map(|s| s.index))?;
-            let sibling = index != selected;
-            Some(plurx_core::playback::audio::AudioDelivery {
-                source_index: sibling.then_some(index),
-                action: plurx_core::playback::audio::AudioAction::Copy {
-                    codec: stream.codec.clone(),
-                    channels: u8::try_from(stream.channels?).ok()?,
-                },
-                downmix: None,
-                reason: if sibling {
-                    "verified same-program companion copied on the encoded video timeline"
-                } else {
-                    "verified source packets on the encoded video timeline"
-                }
-                .into(),
-            })
+            Some(plurx_core::playback::audio::AudioDelivery::encoded_companion(stream, selected)?)
         } else {
             audio_recipe.audio_delivery.clone()
         };

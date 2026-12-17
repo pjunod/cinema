@@ -2009,6 +2009,25 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
     };
     assert!(soundtrack.source_copy);
     assert_eq!(soundtrack.source_index, i64::from(two_tracks));
+    let facts = manager
+        .vod
+        .hls_facts(&start.session_id)
+        .await
+        .expect("attached child");
+    let reserved = req.prepared_audio_delivery(&facts.file);
+    assert!(
+        facts.matches_prepared_audio(&serde_json::json!({"delivered_audio": reserved}).to_string())
+    );
+    assert!(!facts.matches_prepared_audio("{}"));
+    let fallback = plurx_core::playback::audio::resolve_audio(
+        facts.file.audio_streams.first(),
+        &req.audio_claim.as_ref().expect("claim").profile(),
+        plurx_core::playback::audio::AudioRoute::EncodedVod,
+        0,
+    );
+    assert!(fallback.transcodes());
+    assert!(!facts
+        .matches_prepared_audio(&serde_json::json!({"delivered_audio": fallback}).to_string()));
     assert_eq!(
         start
             .audio_delivery
