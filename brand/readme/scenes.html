@@ -1,0 +1,72 @@
+<!doctype html>
+<!-- Source for docs/img/readme/*.webp. Render with: node brand/readme/render.mjs
+     Every picture inside a frame is a capture from docs/img: cropped, never retouched. -->
+<meta charset="utf-8">
+<title>README scenes</title>
+<link rel="stylesheet" href="../tokens.css">
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { background: transparent; }
+  .scene { position: relative; width: 1280px; overflow: hidden; border-radius: 20px;
+           background: var(--noirr-bg); margin-bottom: 40px; }
+  .scene > * { position: absolute; }
+  /* light thrown by the picture onto the room: a blurred copy of the same capture */
+  .spill { filter: blur(80px) saturate(2) brightness(1.5); opacity: .75; object-fit: cover; }
+  .frame { overflow: hidden; background: #050506; border: 1px solid rgba(255,255,255,.15);
+           box-shadow: 0 34px 80px rgba(0,0,0,.65); }
+  .frame img { display: block; width: 100%; }
+  .screen { border-radius: 14px; }
+  .phone  { border-radius: 38px; border: 7px solid #1b1b20; outline: 1px solid rgba(255,255,255,.2); }
+  .tablet { border-radius: 26px; border: 10px solid #1b1b20; outline: 1px solid rgba(255,255,255,.2); }
+  .fade { left: 0; right: 0; bottom: 0; height: 150px;
+          background: linear-gradient(transparent, var(--noirr-bg)); }
+
+  #hero { height: 800px; }
+  #hero .lockup { left: 60px; top: 52px; height: 44px; }
+  #hero h1 { left: 64px; top: 128px; font: 700 62px/1.08 JBM, monospace; letter-spacing: -.045em;
+             color: var(--noirr-ink); }
+  #hero .dash { left: 68px; top: 290px; width: 62px; height: 7px; border-radius: 4px;
+                background: var(--noirr-accent); }
+  #hero .fade { height: 70px; }
+  #screens { height: 680px; }
+  #television { height: 720px; }
+  #playback { height: 634px; }
+  #looks { height: 600px; }
+</style>
+
+<section class="scene" id="hero">
+  <img class="spill" src="../../docs/img/layout-theater.png" style="left:300px;top:60px;width:960px;height:620px">
+  <img class="lockup" src="../lockup.svg">
+  <h1>Your library.<br>Every screen.</h1>
+  <i class="dash"></i>
+  <div class="frame screen" style="left:64px;top:344px;width:980px"><img src="../../docs/img/layout-theater.png"></div>
+  <div class="fade"></div>
+  <div class="frame phone" style="left:920px;top:150px;width:292px"><img src="../../docs/img/ios-home.png"></div>
+</section>
+
+<section class="scene" id="screens">
+  <img class="spill" src="../../docs/img/ipad-home.png" style="left:240px;top:80px;width:800px;height:460px">
+  <div class="frame tablet" style="left:372px;top:56px;width:536px"><img src="../../docs/img/ipad-home.png"></div>
+  <div class="frame phone" style="left:80px;top:112px;width:272px"><img src="../../docs/img/ios-home.png"></div>
+  <div class="frame phone" style="left:928px;top:112px;width:272px;border-radius:30px"><img src="../../docs/img/android-home.png"></div>
+  <div class="fade"></div>
+</section>
+
+<section class="scene" id="television">
+  <img class="spill" src="../../docs/img/live-tv-grid.png" style="left:100px;top:100px;width:900px;height:520px">
+  <div class="frame screen" style="left:64px;top:56px;width:980px"><img src="../../docs/img/live-tv-grid.png"></div>
+  <div class="fade"></div>
+  <div class="frame phone" style="left:934px;top:150px;width:282px"><img src="../../docs/img/ios-live-tv.png"></div>
+</section>
+
+<section class="scene" id="playback">
+  <img class="spill" src="../../docs/img/player-stats.png" style="left:150px;top:90px;width:980px;height:540px">
+  <div class="frame screen" style="left:110px;top:52px;width:1060px;height:530px"><img src="../../docs/img/player-stats.png" style="width:1600px;margin-left:-542px"></div>
+</section>
+
+<section class="scene" id="looks">
+  <img class="spill" src="../../docs/img/layout-catalog.png" style="left:200px;top:80px;width:880px;height:440px;opacity:.45">
+  <div class="frame screen" style="left:48px;top:56px;width:640px"><img src="../../docs/img/layout-catalog.png"></div>
+  <div class="frame screen" style="left:600px;top:56px;width:632px"><img src="../../docs/img/theme-terminal.png"></div>
+  <div class="frame screen" style="left:236px;top:150px;width:660px"><img src="../../docs/img/layout-theater.png"></div>
+</section>

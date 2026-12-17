@@ -177,6 +177,11 @@ fn log_source_peer_failure(
     error: crate::sharing_client::PeerError,
 ) {
     use crate::sharing_client::PeerError;
+    // The Source's failing stage, a closed identifier, when it named one.
+    let source_stage = match &error {
+        PeerError::SourceRefused { stage, .. } => *stage,
+        _ => None,
+    };
     let (error_class, http_status) = match error {
         PeerError::Unavailable => ("unavailable", None),
         PeerError::IdentityMismatch => ("identity_mismatch", None),
@@ -186,11 +191,11 @@ fn log_source_peer_failure(
         PeerError::Rejected(status) => ("rejected", Some(status.as_u16())),
         PeerError::Busy { .. } => ("busy", Some(429)),
         PeerError::DolbyVisionUnsupported => ("dolby_vision_unsupported", None),
-        PeerError::SourceRefused { code } => (code, Some(422)),
+        PeerError::SourceRefused { code, .. } => (code, Some(422)),
         PeerError::StartNotYet { .. } => ("start_not_yet", Some(503)),
         PeerError::StartNotPrepared { .. } => ("source_not_prepared", Some(503)),
     };
-    tracing::warn!(target: "plurx::sharing", operation, stage, error_class, http_status, "receiver Source exchange refused");
+    tracing::warn!(target: "plurx::sharing", operation, stage, error_class, http_status, source_stage, "receiver Source exchange refused");
 }
 
 #[derive(Default)]
@@ -1991,8 +1996,10 @@ async fn run_owner(
     }
     entry.state.lock().expect("receiver owner").claim =
         ReceiverClaimStage::Assigned(state.node_id.clone());
-    // Full-film Source copy is anchored at zero; requested resume is retained
-    // only in the actual complete client request, never invented as an origin.
+    // This row's origin is the receiver session's own, not the Source copy's:
+    // the resume travels only in the client's complete request, and the
+    // Source's declared `media_origin_ms` (a seeked copy's landing) reaches
+    // the client in the Start response unchanged.
     let now = clock_ms();
     let activation = MediaSessionActivation {
         incarnation_id: incarnation.to_string(),
@@ -2116,7 +2123,7 @@ async fn run_owner(
         tokio::select! {
             result = &mut start => break result.map_err(|error| match error {
                 crate::sharing_client::PeerError::DolbyVisionUnsupported => ReceiverStartError::DolbyVisionUnsupported,
-                crate::sharing_client::PeerError::SourceRefused { code } => {
+                crate::sharing_client::PeerError::SourceRefused { code, .. } => {
                     log_source_peer_failure("start", "start_exchange", error);
                     ReceiverStartError::SourceRefused(code)
                 }

@@ -811,20 +811,18 @@ impl NodeResourceRuntime {
                                             )
                                     );
                                     let claims_match = claims.is_some_and(|claims| {
-                                        claims == [entry.memory_claim].as_slice()
+                                        matches!(claims, [claim] if ledger.rebound_claim_matches(
+                                            entry, role.demand, *claim, grant.proposed_containment, contained,
+                                        ))
                                     });
                                     if !resources_fit || !claims_match {
-                                        let normalized = claims.and_then(|claims| {
-                                            let [claim] = claims else {
-                                                return None;
-                                            };
-                                            ledger.producer_claims(role.demand, *claim, contained).ok()
-                                        });
                                         tracing::warn!(
                                             wanted_resources = ?role.demand.resources,
                                             admitted_resources = ?entry.resources,
                                             wanted_claims = ?claims,
-                                            normalized_claims = ?normalized,
+                                            wanted_containment = ?contained,
+                                            granted_containment = ?grant.proposed_containment,
+                                            admitted_containment = ?entry.contained,
                                             admitted_memory_claim = ?entry.memory_claim,
                                             admitted_task_claim = ?entry.task_claim,
                                             "finite successor demand does not match its rebound charge"
@@ -1585,7 +1583,7 @@ impl NodeResourceRuntime {
                                     .native_factory
                                     .as_ref()
                                     .ok_or(OperationError::State)?,
-                                command: crate::process::contained_launch::FiniteNativeCommand::SoftwareAvc(&finite.command),
+                                command: finite.command.native_command(),
                                 descriptors: native_descriptors.ok_or(OperationError::State)?,
                                 allowance: plan.allowance,
                                 limits: plan.limits,

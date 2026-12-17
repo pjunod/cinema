@@ -398,6 +398,7 @@ fn probe_duration_ms(stream: &Value) -> Option<i64> {
 pub struct SourceClock {
     pub(crate) origin_samples: i64,
     pub(crate) audio_start_samples: i64,
+    pub(crate) input_tolerance_samples: i64,
     pub duration_ms: i64,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) source_index: Option<i64>,
@@ -485,6 +486,27 @@ fn stream_start_samples(stream: &Value) -> Result<i64, &'static str> {
     }
     probe_samples(&stream["start_time"])
 }
+// A timestamp may differ from the underlying sample clock by one container
+// tick. Comparing it to the first timestamp spends that uncertainty at both
+// ends, plus one sample for FFmpeg's conversion to the 16 kHz timebase.
+fn input_clock_tolerance(stream: &Value) -> i64 {
+    let Some((Ok(numerator), Ok(denominator))) = stream["time_base"]
+        .as_str()
+        .and_then(|base| base.split_once('/'))
+        .map(|(n, d)| (n.parse::<u32>(), d.parse::<u32>()))
+    else {
+        return 1;
+    };
+    let numerator = u64::from(numerator);
+    let denominator = u64::from(denominator);
+    // Use the strict sample-clock check for missing, finer, or unqualified
+    // coarse timebases. Only measured granularities up to 1 ms are supported.
+    if numerator * 16_000 <= denominator || numerator * 1_000 > denominator {
+        return 1;
+    }
+    (numerator * 32_000).div_ceil(denominator) as i64 + 1
+}
+
 pub(crate) fn source_clock(
     value: &Value,
     ordinal: i64,
@@ -516,6 +538,7 @@ pub(crate) fn source_clock(
     Ok(SourceClock {
         origin_samples,
         audio_start_samples,
+        input_tolerance_samples: input_clock_tolerance(audio),
         duration_ms,
         #[cfg(any(test, feature = "test-support"))]
         source_index: audio["index"].as_i64().filter(|n| *n >= 0),

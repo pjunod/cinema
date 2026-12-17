@@ -435,6 +435,42 @@ pub struct VodHlsFacts {
     pub(crate) response_owner: ResponseOwner,
 }
 
+impl VodHlsFacts {
+    /// A pending encoded reservation may have predicted an independent
+    /// child. Never publish that response over the paired output, or vice
+    /// versa. Replays pass through the same comparison before reactivation.
+    pub(crate) fn matches_prepared_audio(&self, response: &str) -> bool {
+        use crate::transcode::VodCopyLayout;
+        use plurx_core::playback::audio::AudioDelivery;
+        if !matches!(
+            self.vod_copy_layout,
+            Some(
+                VodCopyLayout::EncodedCompanionV1 { .. }
+                    | VodCopyLayout::EncodedSplitV1 { .. }
+                    | VodCopyLayout::EncodedMuxed
+            )
+        ) {
+            return true;
+        }
+        #[derive(serde::Deserialize)]
+        struct Reservation {
+            delivered_audio: Option<AudioDelivery>,
+            prepared_paired_audio: Option<AudioDelivery>,
+        }
+        serde_json::from_str::<Reservation>(response).is_ok_and(|expected| {
+            let reserved = if matches!(
+                self.vod_copy_layout,
+                Some(VodCopyLayout::EncodedCompanionV1 { .. })
+            ) {
+                expected.delivered_audio
+            } else {
+                expected.prepared_paired_audio.or(expected.delivered_audio)
+            };
+            AudioDelivery::same_bytes_opt(reserved.as_ref(), self.audio_delivery.as_ref())
+        })
+    }
+}
+
 /// Opaque identity of one VOD session incarnation. A response resolved from
 /// an old rendition cannot commit liveness or frontier state to a resurrected
 /// session that reused the durable session id.
@@ -1753,7 +1789,7 @@ pub(crate) use background_artifact::{
 // split: begin vod-plan
 #[path = "vod/index_refusal.rs"]
 pub mod index_refusal;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(any(test, feature = "test-support"), feature = "cluster"))]
 #[path = "vod/tests/source_store.rs"]
 pub mod source_store;
 

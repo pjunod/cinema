@@ -37,7 +37,7 @@ impl GenerationMemoryLimits {
             .and_then(|n| {
                 n.checked_add(
                     self.retained_fragments
-                        .checked_mul(std::mem::size_of::<u64>())?,
+                        .checked_mul(std::mem::size_of::<u32>())?,
                 )
             })
             .filter(|n| *n <= self.retained_fragment_memory_bytes)
@@ -133,7 +133,7 @@ impl<S: Sink> GenerationRun<'_, S> {
                 n.checked_add(
                     self.observed
                         .capacity()
-                        .checked_mul(std::mem::size_of::<u64>())?,
+                        .checked_mul(std::mem::size_of::<u32>())?,
                 )
             })
             .ok_or_else(|| refusal("inventory capacity overflow"))?;

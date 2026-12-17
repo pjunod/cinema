@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.local-audio-route"
+commits = ["443f4b3947de61eed09072f07120a583e9d97fb6"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "private fun decideLocalAudioRoute("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AudioRouteReopenTest.kt"
+test_anchor = "fun aLocalRevisionCannotBecomeAServerPredecessor()"

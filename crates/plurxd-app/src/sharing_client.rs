@@ -106,6 +106,9 @@ pub enum PeerError {
     /// carried as its code so the viewer is told the cause.
     SourceRefused {
         code: &'static str,
+        /// The stage the Source's start failed at, when it named one of
+        /// [`crate::sharing::start_decode::SOURCE_START_STAGES`].
+        stage: Option<&'static str>,
     },
     /// A Source's typed 503 `startup_timeout` to a Start that carried the
     /// viewer's start clock: its owned work goes on, and the same request
@@ -816,6 +819,11 @@ impl PeerConnection {
                 .header(
                     crate::sharing::receiver_presentation::PROCESSED_UPGRADE_RECEIVER_HEADER,
                     crate::sharing::receiver_presentation::PROCESSED_UPGRADE_RECEIVER_HEADER_VALUE,
+                )
+                // This receiver's refusal decoder reads an optional `stage`.
+                .header(
+                    crate::sharing::receiver_presentation::START_REFUSAL_RECEIVER_HEADER,
+                    crate::sharing::receiver_presentation::START_REFUSAL_RECEIVER_HEADER_VALUE,
                 );
             // Outside the canonical body: the Source's Start identity is the
             // digest of those bytes, so a re-post with less time left is
@@ -1665,20 +1673,63 @@ mod tests {
     }
 }
 
-// The receipt counts an exact socket descriptor, which only Unix exposes.
+// The receipt reads an exact socket's addresses, which only Unix exposes.
 #[cfg(all(test, unix))]
 mod driver_lifetime_tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+    type SockaddrBytes = [u8; std::mem::size_of::<libc::sockaddr_storage>()];
+    /// The connected socket itself, not its descriptor number: its local and
+    /// peer addresses. Other tests in this process run in parallel and may
+    /// reopen the number once the client socket closes, so "the number is
+    /// open" proves nothing. No other socket can carry this pair while the
+    /// connection lives, because its peer is this test's unshared listener.
+    /// The inode can't be used: Darwin reports 0 for every socket.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct SocketIdentity {
+        local: (libc::socklen_t, SockaddrBytes),
+        peer: (libc::socklen_t, SockaddrBytes),
+    }
+    type AddressCall =
+        unsafe extern "C" fn(libc::c_int, *mut libc::sockaddr, *mut libc::socklen_t) -> libc::c_int;
+    fn address(fd: i32, call: AddressCall) -> Option<(libc::socklen_t, SockaddrBytes)> {
+        let mut bytes: SockaddrBytes = [0; std::mem::size_of::<libc::sockaddr_storage>()];
+        let mut len = bytes.len() as libc::socklen_t;
+        // SAFETY: the buffer is writable for `len` bytes, and the call
+        // only reads the descriptor; it never closes or keeps it.
+        let ok = unsafe { call(fd, bytes.as_mut_ptr().cast(), &mut len) } == 0;
+        ok.then_some((len, bytes))
+    }
+    /// `None` once the descriptor no longer names a connected socket
+    /// (closed, reused for a file, or reused for an unconnected socket).
+    fn socket_identity(fd: i32) -> Option<SocketIdentity> {
+        Some(SocketIdentity {
+            local: address(fd, libc::getsockname)?,
+            peer: address(fd, libc::getpeername)?,
+        })
+    }
+    /// Whether `fd` still names `socket`'s open descriptor. A socket whose
+    /// connection was reset or shut down stays open but loses its peer
+    /// address, so a failed peer read counts as open when the local address
+    /// still matches; only a closed or reused number counts as closed.
+    fn still_names(fd: i32, socket: &SocketIdentity) -> bool {
+        let Some(local) = address(fd, libc::getsockname) else {
+            return false;
+        };
+        local == socket.local
+            && address(fd, libc::getpeername).is_none_or(|peer| peer == socket.peer)
+    }
     struct LifetimeReceipt {
         socket_fd: i32,
+        socket: SocketIdentity,
         done: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
     }
     impl Drop for LifetimeReceipt {
         fn drop(&mut self) {
-            // No await/open/allocation separates the descriptor census from
-            // observing the guard's actual Drop after the Hyper driver.
-            let closed = unsafe { libc::fcntl(self.socket_fd, libc::F_GETFD) } == -1;
+            // No await/open/allocation separates the census from observing
+            // the guard's actual Drop after the Hyper driver. The socket
+            // has closed unless its number still names this exact socket.
+            let closed = !still_names(self.socket_fd, &self.socket);
             if let Some(done) = self.done.get_mut().expect("receipt").take() {
                 let _ = done.send(closed);
             }
@@ -1694,6 +1745,7 @@ mod driver_lifetime_tests {
             .await
             .expect("client");
         let fd = stream.as_raw_fd();
+        let socket = socket_identity(fd).expect("connected client socket");
         let (server, _) = listener.accept().await.expect("server");
         let served = tokio::spawn(async move {
             hyper::server::conn::http1::Builder::new()
@@ -1710,6 +1762,7 @@ mod driver_lifetime_tests {
         let (done, mut receipt) = tokio::sync::oneshot::channel();
         let lifetime: Arc<dyn Send + Sync> = Arc::new(LifetimeReceipt {
             socket_fd: fd,
+            socket,
             done: Mutex::new(Some(done)),
         });
         let mut peer =
@@ -1740,6 +1793,9 @@ mod driver_lifetime_tests {
             ),
             "body EOF must retain driver guard"
         );
+        // The census recognizes the live socket, so a closed verdict below
+        // is the socket's own close, not a comparison that never matches.
+        assert_eq!(socket_identity(fd), Some(socket), "socket open before drop");
         drop(peer);
         assert!(
             tokio::time::timeout(Duration::from_secs(5), receipt)
@@ -1753,6 +1809,30 @@ mod driver_lifetime_tests {
             .expect("server closure")
             .expect("server task")
             .is_ok());
+    }
+    /// A parallel test that reopens the closed socket's number must not read
+    /// as that socket still open. `dup2` onto the test's own number forces
+    /// the reuse, which an open-descriptor check alone took for the socket.
+    #[test]
+    fn socket_identity_rejects_a_reused_descriptor_number() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let connect = || std::net::TcpStream::connect(listener.local_addr().expect("address"));
+        let fd = connect().expect("first socket").into_raw_fd();
+        let first = socket_identity(fd).expect("connected socket");
+        assert_eq!(socket_identity(fd), Some(first));
+        let second = connect().expect("second socket");
+        let file = std::fs::File::open("/dev/null").expect("file");
+        for replacement in [second.as_raw_fd(), file.as_raw_fd()] {
+            // SAFETY: `fd` is this test's own descriptor (released from its
+            // stream above); dup2 closes what it named and reuses the number.
+            assert_eq!(unsafe { libc::dup2(replacement, fd) }, fd);
+            assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+            assert_ne!(socket_identity(fd), Some(first));
+            assert!(!still_names(fd, &first));
+        }
+        // SAFETY: still this test's own descriptor, closed exactly once.
+        assert_eq!(unsafe { libc::close(fd) }, 0);
     }
 }
 
@@ -1782,6 +1862,9 @@ fn source_start_refusal(
     struct Refusal {
         code: String,
         message: String,
+        /// Named only to a receiver that affirmed it reads one (AC-7).
+        #[serde(default)]
+        stage: Option<String>,
     }
     if let Some(retry_after) = budgeted {
         let retry_after_secs = peer_retry_after_secs(retry_after);
@@ -1820,7 +1903,15 @@ fn source_start_refusal(
                     .iter()
                     .find(|code| **code == refusal.code)
                 {
-                    return PeerError::SourceRefused { code };
+                    // A stage outside the closed set is dropped, never
+                    // relayed: the code alone still says why.
+                    let stage = refusal.stage.as_deref().and_then(|stage| {
+                        crate::sharing::start_decode::SOURCE_START_STAGES
+                            .iter()
+                            .copied()
+                            .find(|known| *known == stage)
+                    });
+                    return PeerError::SourceRefused { code, stage };
                 }
             }
         }
@@ -1962,7 +2053,27 @@ mod source_start_refusal_tests {
         assert!(matches!(
             source_start_refusal(StatusCode::UNPROCESSABLE_ENTITY, body, None),
             PeerError::SourceRefused {
-                code: "copy_range_input_limit"
+                code: "copy_range_input_limit",
+                stage: None,
+            }
+        ));
+        // A Source that names its failing stage (AC-7) is decoded; a stage
+        // outside the closed set is dropped and the code still relayed.
+        let staged = br#"{"code":"source_declaration_unsupported","message":"x","stage":"growing.copy_head_caps"}"#;
+        assert!(matches!(
+            source_start_refusal(StatusCode::UNPROCESSABLE_ENTITY, staged, None),
+            PeerError::SourceRefused {
+                code: "source_declaration_unsupported",
+                stage: Some("growing.copy_head_caps"),
+            }
+        ));
+        let unknown_stage =
+            br#"{"code":"source_declaration_unsupported","message":"x","stage":"not_a_stage"}"#;
+        assert!(matches!(
+            source_start_refusal(StatusCode::UNPROCESSABLE_ENTITY, unknown_stage, None),
+            PeerError::SourceRefused {
+                code: "source_declaration_unsupported",
+                stage: None,
             }
         ));
         assert!(matches!(

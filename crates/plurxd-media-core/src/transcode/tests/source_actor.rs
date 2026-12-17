@@ -109,6 +109,16 @@ async fn source_preparing_bootstrap_outlives_the_retained_ingress_observation() 
     Box::pin(source_copy_preadmission_fixture(64)).await;
 }
 
+/// A non-growing Source start that is refused at a stage whose error used to
+/// be discarded records the stage and the underlying error it logs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_non_growing_source_start_records_its_stage_and_reason() {
+    Box::pin(source_copy_preadmission_fixture(
+        SOURCE_FIXTURE_REFUSED_START_BUDGET,
+    ))
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_retained_permission_survives_zero_open_connections_and_reconnect() {
     Box::pin(source_copy_preadmission_fixture(54)).await;
@@ -271,6 +281,8 @@ const SOURCE_FIXTURE_PROFILE5_PROOF: u8 = 66;
 const SOURCE_FIXTURE_PROCESSED_SETTLEMENT: u8 = 67;
 const SOURCE_FIXTURE_PROCESSED_DEADLINE: u8 = 68;
 const SOURCE_FIXTURE_PROCESSED_ADMIN_STOP: u8 = 69;
+/// The non-growing owner's start budget read fails (VOD presentation off).
+const SOURCE_FIXTURE_REFUSED_START_BUDGET: u8 = 70;
 
 /// Activity is visible under the admitted Source owner before any processed
 /// Start publishes, and its admin Stop waits for the owned child and reader.
@@ -464,17 +476,19 @@ async fn source_copy_preadmission_fixture_with_video(
         .expect("actual Source startup coordinator"));
     eprintln!("Source fixture: Source schema prepared");
     #[cfg(target_os = "linux")]
-    let fixed_runtime =
-        if fixed_case.is_some() || (12..=20).contains(&mode) || (80..=83).contains(&mode) {
-            Some(
-                crate::resource_runtime::open_before_cleanup(&mut selected, &config)
-                    .await
-                    .expect("real Source custody startup")
-                    .expect("Linux Source runtime"),
-            )
-        } else {
-            None
-        };
+    let fixed_runtime = if fixed_case.is_some()
+        || (12..=20).contains(&mode)
+        || (80..=83).contains(&mode)
+    {
+        Some(
+            crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected, &config)
+                .await
+                .expect("real Source custody startup")
+                .expect("Linux Source runtime"),
+        )
+    } else {
+        None
+    };
     #[cfg(not(target_os = "linux"))]
     assert!(
         fixed_case.is_none(),
@@ -988,7 +1002,7 @@ async fn source_copy_preadmission_fixture_with_video(
         panic!("intent")
     };
     let members = membership
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("actual observation")
         .expect("actual floor");
@@ -1276,7 +1290,7 @@ async fn source_copy_preadmission_fixture_with_video(
             panic!("second intent");
         };
         let fresh_members = membership
-            .observe_source_admission_members()
+            .observe_source_authority()
             .await
             .expect("actual second members")
             .expect("actual second floor");
@@ -1452,7 +1466,7 @@ async fn source_actual_copy_attachment(
     assert_eq!(info.media_origin_seconds, 0.0);
     assert_eq!(info.encoder, "vod");
     let members = membership
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("fresh first observation")
         .expect("current floor");
@@ -1530,7 +1544,7 @@ async fn source_actual_copy_attachment(
     .expect("actual registered init readiness");
     assert!(physical.matches(assignment));
     let members = membership
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("fresh publication observation")
         .expect("current publication floor");
@@ -1708,7 +1722,7 @@ async fn source_actual_actor(
     let members = state
         .cluster
         .test_membership()
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("actual members")
         .expect("actual floor");
@@ -2038,6 +2052,13 @@ async fn source_actual_actor(
     } else {
         None
     };
+    if mode == SOURCE_FIXTURE_REFUSED_START_BUDGET {
+        state
+            .store
+            .put_setting(keys::VOD_PRESENTATION, " 0 ")
+            .await
+            .expect("VOD presentation off");
+    }
     let admitted = Box::pin(manager.start_source_worker(
         crate::http::transcode_deps::shared(&state),
         assignment.clone(),
@@ -2061,6 +2082,18 @@ async fn source_actual_actor(
         return;
     }
     let actor = admitted.expect("owned Source task");
+    if mode == SOURCE_FIXTURE_REFUSED_START_BUDGET {
+        assert!(actor
+            .wait_ready(Instant::now() + Duration::from_secs(15))
+            .await
+            .is_err());
+        assert_eq!(actor.startup_failure_stage(), Some("startup_budget"));
+        let reason = actor
+            .startup_failure_reason()
+            .expect("the budget error is kept");
+        assert!(!reason.is_empty(), "{reason}");
+        return;
+    }
     if mode == 54 {
         actor
             .wait_ready(Instant::now() + Duration::from_secs(15))
@@ -2070,7 +2103,7 @@ async fn source_actual_actor(
         let fresh = state
             .cluster
             .test_membership()
-            .observe_source_admission_members()
+            .observe_source_authority()
             .await
             .expect("gap members")
             .expect("gap floor");
@@ -2224,10 +2257,11 @@ async fn source_actual_actor(
                 .await
         }));
         let held = pause.reached().await;
+        // The window rides on its session: it charges no copy slot.
         assert_eq!(
             manager.admissions().software_in_use(),
-            4,
-            "real window work owns CPU admission"
+            0,
+            "a caption window takes no copy slot of its own"
         );
         let route = state
             .store
@@ -2267,11 +2301,14 @@ async fn source_actual_actor(
             assert!(matches!(call.await, Err(error) if error.is_cancelled()));
             actor.request_source_retirement_for_test();
             tokio::time::sleep(Duration::from_millis(100)).await;
+            // What holds retirement here is the window's custody of the held
+            // source and its child until the reap, not a copy slot: it has
+            // none.
             assert!(
                 actor.settlement_status().is_none(),
                 "actual child/readers retain Source retirement"
             );
-            assert_eq!(manager.admissions().software_in_use(), 4);
+            assert_eq!(manager.admissions().software_in_use(), 0);
             drop(held);
         } else {
             drop(held);
@@ -2536,54 +2573,35 @@ async fn source_actual_actor(
         .expect("actual published actor");
     assert!(response.control.is_some());
     if mode == 28 {
+        // A node with no copy slot left at all (three threads, a copy needs
+        // four): the playing session's caption window is still served,
+        // because it rides on that session rather than taking a slot.
         state
             .store
             .put_setting(keys::SW_POOL_THREADS, "3")
             .await
-            .expect("remove window capacity after publication");
-        let busy = actor
+            .expect("no copy slot left after publication");
+        let caption = actor
             .open_resource(
                 &SharingHlsResource::parse("subs/0/seg00000.vtt").expect("native window"),
                 Instant::now() + Duration::from_secs(5),
             )
-            .await;
+            .await
+            .expect("the session's caption window needs no copy slot");
+        let (payload, guard) = caption.into_parts();
         assert!(
-            matches!(
-                busy,
-                Err(crate::transcode::source_actor::LiveRefusal {
-                    error: SourceWorkerError::Capacity,
-                    ..
-                })
-            ),
-            "caption capacity remains typed"
+            matches!(payload, SourceResourcePayload::SubtitleText(bytes) if String::from_utf8_lossy(&bytes).contains("Actual Source caption"))
         );
-        assert_eq!(manager.source_native_hooks_for_test().spawned_pid(), 0);
+        drop(guard);
+        assert_eq!(manager.admissions().software_in_use(), 0);
         let movie = actor
             .open_resource(
                 &SharingHlsResource::parse("index.m3u8").expect("movie resource"),
                 Instant::now() + Duration::from_secs(5),
             )
             .await
-            .expect("movie survives caption capacity refusal");
+            .expect("the movie is served beside it");
         let (_, guard) = movie.into_parts();
-        drop(guard);
-        state
-            .store
-            .put_setting(keys::SW_POOL_THREADS, "4")
-            .await
-            .expect("restore window capacity");
-        let caption = actor
-            .open_resource(
-                &SharingHlsResource::parse("subs/0/seg00000.vtt")
-                    .expect("same-owner caption retry"),
-                Instant::now() + Duration::from_secs(5),
-            )
-            .await
-            .expect("same Source owner serves retried window");
-        let (payload, guard) = caption.into_parts();
-        assert!(
-            matches!(payload, SourceResourcePayload::SubtitleText(bytes) if String::from_utf8_lossy(&bytes).contains("Actual Source caption"))
-        );
         drop(guard);
         actor
             .retire_for_test()
@@ -4051,7 +4069,7 @@ async fn source_native_refuses_disabled_before_child() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_native_retains_permit_through_actual_reap_retry() {
+async fn source_native_retains_source_custody_and_child_through_actual_reap_retry() {
     Box::pin(source_copy_preadmission_fixture(24)).await;
 }
 
@@ -4076,7 +4094,7 @@ async fn source_native_refuses_lost_purpose_floor() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_native_requires_actual_cpu_admission() {
+async fn source_native_caption_window_rides_on_its_session_without_a_copy_slot() {
     Box::pin(source_copy_preadmission_fixture(28)).await;
 }
 
@@ -4343,7 +4361,7 @@ impl SourceFactoryIngressFixture {
         let members = state
             .cluster
             .test_membership()
-            .observe_source_admission_members()
+            .observe_source_authority()
             .await
             .expect("fresh registration members")
             .expect("fresh registration floor");
@@ -4378,7 +4396,7 @@ impl SourceFactoryIngressFixture {
             .state
             .cluster
             .test_membership()
-            .observe_source_admission_members()
+            .observe_source_authority()
             .await
             .expect("actual ingress members")
             .expect("actual ingress floor");
@@ -4512,7 +4530,7 @@ async fn source_two_owner_generation_fixture(
     let members = state
         .cluster
         .test_membership()
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("first members")
         .expect("first floor");
@@ -4548,7 +4566,7 @@ async fn source_two_owner_generation_fixture(
     let members = state
         .cluster
         .test_membership()
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("second members")
         .expect("second floor");
@@ -4712,7 +4730,7 @@ async fn source_actual_unknown_register_reconciliation(
     let members = state
         .cluster
         .test_membership()
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("current members")
         .expect("actual floor");
@@ -4932,6 +4950,7 @@ fn delivery_policy_file(
     bl_compat_id: Option<i64>,
 ) -> plurx_core::domain::MediaFile {
     plurx_core::domain::MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,

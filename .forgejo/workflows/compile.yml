@@ -130,6 +130,9 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: compile
+          # Workspace-scope checks publish adoptable receipts, which keep the
+          # wrapper-free cache policy of the lanes they stand in for.
+          compiler-cache: ${{ inputs.units_scope != 'workspace' }}
       # A development check: the lane shard's harness on the named tests. Every
       # file these steps run from the snapshot is a key input of every crate.
       # Crate sources are downloaded and checked against Cargo.lock afresh, not
@@ -157,7 +160,7 @@ jobs:
           done
           echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           echo "CARGO_BUILD_RUSTC_WRAPPER=" >> "$GITHUB_ENV"
-      - name: Reuse cached Rust compiler outputs when the target is on scratch
+      - name: Reuse Rust compiler outputs across this runner's jobs
         id: compiler-cache
         if: ${{ inputs.units_scope != 'workspace' && steps.cargo-cache.outputs.compiler-cache-dir != '' }}
         # Keep adoptable workspace evidence on its existing cache policy.
@@ -165,6 +168,7 @@ jobs:
         continue-on-error: true
         env:
           CACHE_DIR: ${{ steps.cargo-cache.outputs.compiler-cache-dir }}
+          CACHE_GB: ${{ steps.cargo-cache.outputs.compiler-cache-gb }}
         run: |
           set -euo pipefail
           test ! -L "$CACHE_DIR"
@@ -179,21 +183,22 @@ jobs:
           printf '%s  %s\n' "$SCCACHE_SHA256" "$dir/sccache.tar.gz" | sha256sum --check --status
           tar -xzf "$dir/sccache.tar.gz" -C "$dir" --strip-components=1 -- "$asset/sccache"
           rm -- "$dir/sccache.tar.gz"
-          # Keep this within the 24 GiB slot's reserve and let the normal Cargo
-          # pruner account for the directory under the compile lane's target.
+          # The cargo-cache action sized this from what the runner cache can
+          # spare, and its pruner counts and removes the directory.
+          [[ "$CACHE_GB" =~ ^[1-9][0-9]*$ ]]
           socket="$RUNNER_TEMP/plurx-sccache.sock"
           env -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u ACTIONS_RUNTIME_TOKEN \
-            SCCACHE_DIR="$CACHE_DIR" SCCACHE_CACHE_SIZE=6G SCCACHE_SERVER_UDS="$socket" \
+            SCCACHE_DIR="$CACHE_DIR" SCCACHE_CACHE_SIZE="${CACHE_GB}G" SCCACHE_SERVER_UDS="$socket" \
             "$dir/sccache" --start-server
           {
             echo "SCCACHE_DIR=$CACHE_DIR"
             echo "SCCACHE_SERVER_UDS=$socket"
-            echo "SCCACHE_CACHE_SIZE=6G"
+            echo "SCCACHE_CACHE_SIZE=${CACHE_GB}G"
             echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1"
             echo "RUSTC_WRAPPER=$dir/sccache"
           } >> "$GITHUB_ENV"
           echo "tool=$dir/sccache" >> "$GITHUB_OUTPUT"
-          echo 'Cargo compiler cache: runner-local sccache (6 GiB)'
+          echo "Cargo compiler cache: runner-local sccache shared across lanes (${CACHE_GB} GiB)"
       - name: Run the command
         if: ${{ inputs.command != '' }}
         shell: bash

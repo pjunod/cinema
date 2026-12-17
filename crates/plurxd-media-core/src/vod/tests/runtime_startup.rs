@@ -24,12 +24,20 @@ pub(crate) fn canonicalize_storage_roots(
 }
 
 pub(crate) mod resource_runtime {
-    pub(crate) async fn open_before_cleanup(
+    #[cfg(feature = "cluster")]
+    pub(crate) async fn open_cluster_fixture_before_cleanup(
         selected: &mut plurx_core::cluster::migration::SelectedStore,
         config: &plurx_core::config::Config,
     ) -> anyhow::Result<
         Option<std::sync::Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
     > {
-        crate::vodserve::resource_startup::open_before_cleanup(selected, config, Vec::new).await
+        crate::vodserve::resource_startup::open_before_cleanup(
+            config,
+            Vec::new,
+            |data_dir, excluded_roots, installation| {
+                selected.resource_custody_options(data_dir, excluded_roots, installation)
+            },
+        )
+        .await
     }
 }

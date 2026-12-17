@@ -10,7 +10,8 @@ name: Rust units
 # select   -> which crates' inputs differ from the merge-base, minus tests that
 #             already passed under the same content key (receipts).
 # archive  -> one cargo-nextest archive of those crates' test binaries.
-# shard    -> `nextest run --partition slice:i/N` on idle x64 runners; each pass
+# shard    -> `nextest run --partition slice:i/N` in one-job CI Fleet
+#             Firecracker VMs; each pass
 #             is checkpointed in the job log as it happens.
 # verdict  -> proves every planned test ran exactly once, publishes receipts.
 # baseline -> only when something failed: runs the failures at the merge-base;
@@ -193,10 +194,10 @@ jobs:
           path: target/rust-units
       - name: Check the selector's workspace graph against cargo metadata
         run: |
-          cargo metadata --locked --format-version 1 > target/rust-units/metadata.json
+          cargo metadata --locked --format-version 1 --features plurxd/cluster > target/rust-units/metadata.json
           python3 -m validation.rust_units check-graph --metadata target/rust-units/metadata.json
       # The whole unit workspace is built so feature unification is exactly
-      # `make unit`'s (plurx-core gets hiqlite-store from plurxd); the archive
+      # `make unit`'s (which selects plurxd/cluster); the archive
       # holds only the due crates' test binaries. On the compile pool unchanged
       # crates are fresh in the persistent target directory, so this costs what
       # changed; the archive VM starts empty and builds everything.
@@ -205,7 +206,7 @@ jobs:
           filter="$(python3 -m validation.rust_units archive-filter)"
           echo "archive filterset: $filter"
           started="$(date +%s)"
-          cargo nextest archive --locked --workspace --exclude plurx-cluster-check \
+          RUST_MIN_STACK=16777216 cargo nextest archive --locked --workspace --exclude plurx-cluster-check --features plurxd/cluster \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst
           ls -l target/rust-units/archive.tar.zst
           # Each build measures the rule that sized it (scripts/ci-cargo-jobs). The line is
@@ -262,29 +263,59 @@ jobs:
     name: "Rust units shard ${{ matrix.shard }}"
     needs: rust_units_archive
     if: github.server_url != 'https://github.com' && (needs.rust_units_archive.outputs.shards != '[]')
-    # Any idle x64 `general` runner. The container caps each shard at the
-    # fleet's general-job budget, so a shard on a production voter host is
-    # bounded exactly like every other general job (docs/ci/RUNNER-DISK.md).
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    # Each shard in a fresh one-job CI Fleet Firecracker VM (3 vCPU, 9 GiB)
+    # on the non-voter slots the shards policy lists, not on the shared
+    # `general` pool: sixteen shards a lane there queued behind every other
+    # general job and ran up to 55 minutes on its slowest hosts. The guest
+    # gives the container the VM's vCPUs and its memory less 2 GiB, which the
+    # options and the bounds check below say again.
+    runs-on: [ci-fleet-plurx-shards-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 7168m --memory-swap 7168m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     defaults:
       run:
         shell: bash
-    # About 700 tests: 10 to 16 minutes of tests on a 3-CPU runner and up to
-    # about 55 on the slowest general runner (2-CPU quota, slower cores), plus
-    # two minutes to fetch the archive. The rest is room for one hung test,
+    # About 700 tests: 10 to 16 minutes of tests on 3 whole vCPUs, plus two
+    # minutes to fetch the archive. The rest is room for one hung test,
     # which nextest ends after 20 minutes (docs/ci/RUST-UNIT-FANOUT.md §8).
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.rust_units_archive.outputs.shards) }}
+        # Keep a matrix row for Forgejo to mark skipped when the plan is empty.
+        shard: ${{ fromJSON(needs.rust_units_archive.outputs.shards != '[]' && needs.rust_units_archive.outputs.shards || '[0]') }}
     steps:
+      - name: Verify the container bounds the VM's guest set
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=7516192768 memory.swap.max=0 'cpu.max=300000 100000' cpuset.cpus.effective=0-2 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -743,8 +774,11 @@ jobs:
           # durable filesystem; run on the checkout's disk as the shards do
           # (validation.rust_units.use_checkout_test_tmp), or every custody
           # test reads as failing at the merge-base.
-          mkdir -p target/rust-units
-          TMPDIR="$(mktemp -d "$PWD/target/rust-units/shard-tmp-XXXXXX")"
+          # Named through a symlink, as the shards name theirs
+          # (validation.rust_units.make_test_tmp), so a fixture that needs
+          # the canonical temporary root fails here the same way.
+          scratch_parent="$PWD/target/rust-units"
+          TMPDIR="$(cd "$RUST_UNITS_TOOLS" && python3 -m validation.rust_units test-tmp --under "$scratch_parent")"
           export TMPDIR
           args=()
           for expression in "${filters[@]}"; do args+=(-E "$expression"); done
@@ -753,6 +787,9 @@ jobs:
             # unfiltered run would run everything instead.
             echo "no failing test's binary exists at the merge-base" | tee "$output"
           else
+            if grep -q '^cluster =' crates/plurxd/Cargo.toml; then
+              args+=(--features plurxd/cluster)
+            fi
             set +e
             cargo nextest run --locked --workspace --exclude plurx-cluster-check \
               --config-file "$RUST_UNITS_TOOLS/nextest.toml" --profile ci --no-fail-fast \
@@ -760,7 +797,7 @@ jobs:
             echo "merge-base nextest exited ${PIPESTATUS[0]}"
             set -e
           fi
-          rm -rf -- "$TMPDIR"
+          rm -rf -- "$(dirname -- "$TMPDIR")"
           cd "$RUST_UNITS_TOOLS"
           python3 -m validation.rust_units classify \
             --failures "$RUST_UNITS_TOOLS/failures.json" --log "$output" "${base[@]}"

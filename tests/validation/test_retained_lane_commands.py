@@ -172,18 +172,24 @@ class NativeCommandCase(unittest.TestCase):
             native.record_contract(lane, suite, record, CANDIDATE, raw, source)
 
     def test_android_whole_command_reuses_only_reviewed_makefile_digests(self):
-        before = '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e'
-        after = 'b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0'
+        transitions = (
+            ("1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e",
+             "b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0"),
+            ("fe74c2db29e569e655d1380a21e5f0769e8fc5cac796cdb46a4cb624ef4ea3ee",
+             "d55ce38c1033752385b63775663b110e77dcd06ae9f8c42196bd748c359bad7c"),
+        )
         raw, lane, suite, record = fixture(native.DEVICE_FORMAT)
-        original = {'make-complete': before, 'make-android': 'same'}
-        reviewed = {'make-complete': after, 'make-android': 'same'}
-        with patch.object(retention, 'android_device_inputs', side_effect=[original, reviewed]):
-            native.record_contract(lane, suite, record, CANDIDATE, raw, source)
-        for changed in ({'make-complete': 'f' * 64, 'make-android': 'same'},
-                        {'make-complete': after, 'make-android': 'changed'}):
-            with patch.object(retention, 'android_device_inputs', side_effect=[original.copy(), changed]):
-                with self.assertRaisesRegex(ReceiptError, 'consumed inputs changed'):
-                    native.record_contract(lane, suite, record, CANDIDATE, raw, source)
+        for before, after in transitions:
+            original = {'make-complete': before, 'make-android': 'same'}
+            reviewed = {'make-complete': after, 'make-android': 'same'}
+            with self.subTest(after=after), patch.object(
+                    retention, 'android_device_inputs', side_effect=[original, reviewed]):
+                native.record_contract(lane, suite, record, CANDIDATE, raw, source)
+            for changed in ({'make-complete': 'f' * 64, 'make-android': 'same'},
+                            {'make-complete': after, 'make-android': 'changed'}):
+                with patch.object(retention, 'android_device_inputs', side_effect=[original.copy(), changed]):
+                    with self.assertRaisesRegex(ReceiptError, 'consumed inputs changed'):
+                        native.record_contract(lane, suite, record, CANDIDATE, raw, source)
 
     def test_authentication_requires_canonical_workflow_job_success_and_first_attempt(self):
         for fmt, name in ((native.DEVICE_FORMAT, 'Android instrumented UI tests'),
@@ -251,6 +257,15 @@ class NativeJvmResourceCommentCase(unittest.TestCase):
                     self.assertEqual(native.same_jvm_fixture_tree(
                         PRIOR, CANDIDATE, path, lambda ref, _: b'count=2080' if ref == PRIOR else data),
                         accepted)
+
+
+    def test_vod_node_only_change_retains_jvm_fixture_bytes(self):
+        prior = 'c9c4badb71f0ce5d384842d1b70b806e5f316f16'
+        candidate = '557926fe95fe52f7b0d164001577270ddc923eaa'
+        fixture = 'tests/playback'
+        self.assertTrue(native.same_jvm_fixture_tree(prior, candidate, fixture, retention.git_bytes))
+        self.assertFalse(native.same_jvm_fixture_tree(prior, candidate, fixture, lambda *_: b'different Node source'))
+        self.assertFalse(native.same_jvm_fixture_tree(candidate, prior, fixture, retention.git_bytes))
 
 
 class NativeWorkflowScopeCase(unittest.TestCase):
@@ -342,6 +357,65 @@ class NativeJvmSourceOnlyPlaybackCase(unittest.TestCase):
                     return raw + b'\nother change\n' if commit == merged and path == ledger else raw
 
                 self.assertFalse(native.same_jvm_fixture_tree(prior, merged, 'tests/playback', altered))
+
+    def test_desktop_child_reaping_retains_the_exact_android_fixture_tree(self):
+        trees = native.JVM_PLAYBACK_DESKTOP_CHILDREN_TREES
+
+        def read_ledger(revision, path):
+            tree = trees[0] if revision == PRIOR else trees[1]
+            return retention.git_bytes(tree, path.removeprefix('tests/playback/'))
+
+        with patch.object(native, 'tree_id', side_effect=trees):
+            self.assertTrue(native.same_jvm_fixture_tree(PRIOR, CANDIDATE, 'tests/playback', read_ledger))
+
+        def altered_ledger(revision, path):
+            raw = read_ledger(revision, path)
+            return raw + b'\n' if revision == CANDIDATE else raw
+
+        with patch.object(native, 'tree_id', side_effect=trees):
+            self.assertFalse(native.same_jvm_fixture_tree(PRIOR, CANDIDATE, 'tests/playback', altered_ledger))
+
+    def test_ffmpeg_ownership_counts_preserve_only_the_reviewed_android_fixture_tree(self):
+        trees = native.JVM_PLAYBACK_FFMPEG_OWNERSHIP_TREES
+        fixture_path = 'tests/playback'
+
+        def read_ledger(revision, path):
+            tree = trees[0] if revision == PRIOR else trees[1]
+            return retention.git_bytes(tree, path.removeprefix(f'{fixture_path}/'))
+
+        with patch.object(native, 'tree_id', side_effect=trees):
+            self.assertTrue(native.same_jvm_fixture_tree(PRIOR, CANDIDATE, fixture_path, read_ledger))
+
+        def altered_ledger(revision, path):
+            raw = read_ledger(revision, path)
+            return raw + b'\n' if revision == CANDIDATE else raw
+
+        with patch.object(native, 'tree_id', side_effect=trees):
+            self.assertFalse(native.same_jvm_fixture_tree(PRIOR, CANDIDATE, fixture_path, altered_ledger))
+        with patch.object(native, 'tree_id', side_effect=(trees[0], 'unknown-resource-tree')):
+            self.assertFalse(native.same_jvm_fixture_tree(PRIOR, CANDIDATE, fixture_path, read_ledger))
+
+    def test_index_readiness_changes_preserve_only_the_reviewed_android_fixture_tree(self):
+        trees = native.JVM_PLAYBACK_INDEX_READINESS_TREES
+        fixture_path = 'tests/playback'
+
+        def read_fixture(revision, path):
+            tree = trees[0] if revision == PRIOR else trees[1]
+            return retention.git_bytes(tree, path.removeprefix(f'{fixture_path}/'))
+
+        with patch.object(native, 'tree_id', side_effect=trees):
+            self.assertTrue(native.same_jvm_fixture_tree(PRIOR, CANDIDATE, fixture_path, read_fixture))
+        for filename in native.JVM_PLAYBACK_INDEX_READINESS_FILES:
+            def altered_fixture(revision, path):
+                raw = read_fixture(revision, path)
+                if revision == CANDIDATE and path == f'{fixture_path}/{filename}':
+                    return raw + b'\n'
+                return raw
+
+            with self.subTest(filename=filename), patch.object(native, 'tree_id', side_effect=trees):
+                self.assertFalse(native.same_jvm_fixture_tree(PRIOR, CANDIDATE, fixture_path, altered_fixture))
+        with patch.object(native, 'tree_id', side_effect=(trees[0], 'unknown-resource-tree')):
+            self.assertFalse(native.same_jvm_fixture_tree(PRIOR, CANDIDATE, fixture_path, read_fixture))
 
     def test_unknown_resource_tree_or_modified_reviewed_file_is_refused(self):
         import subprocess

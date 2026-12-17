@@ -1,5 +1,6 @@
 """Only actual, applicable target-qualified passes can skip a Rust body."""
 from validation import mirror_guard
+from hashlib import sha256
 import json
 from types import SimpleNamespace
 import unittest
@@ -229,6 +230,39 @@ test deliberately_skipped ... ignored
                 current.replace(guard, b'/(?:var/lib/docker|another-disk)/volumes/', 1),
             )
 
+    def test_exact_cluster_doctest_step_reuses_only_a_reviewed_workflow(self):
+        raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        explicit = proof.EXPLICIT_CLUSTER_DOCTEST_STEP
+        implicit = explicit.replace(proof.CLUSTER_DOCTEST_FEATURE, b'', 1)
+        self.assertEqual(raw.count(explicit), 1)
+        known = dict(proof.COVERAGE_WORKFLOW_BASES)
+        known.pop(sha256(mirror_guard.historical_recipe(raw)).hexdigest(), None)
+
+        with patch.object(proof, 'COVERAGE_WORKFLOW_BASES', known):
+            self.assertEqual(
+                proof.continuation_preflight_recipe(raw),
+                proof.continuation_preflight_recipe(raw.replace(explicit, implicit, 1)),
+            )
+
+            wrong_step = explicit.replace(b'Run the non-coverage Rust qualification checks', b'Run other checks')
+            unrelated_change = raw + b'\n# Extra unreviewed workflow content\n'
+            for variant in (raw.replace(explicit, wrong_step, 1), raw + explicit, unrelated_change):
+                with self.subTest(size=len(variant)), self.assertRaisesRegex(
+                    receipts.ReceiptError, 'Unreviewed ordinary source-gate continuation workflow',
+                ):
+                    proof.continuation_preflight_recipe(variant)
+
+    def test_full_rust_fixture_storage_preserves_only_the_reviewed_fallback(self):
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        projected = proof.without_full_rust_fixture_storage(current)
+        self.assertNotIn(b'Prepare durable storage for Rust fixtures', projected)
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(projected))
+        changed = current.replace(b'TMPDIR: ${{ steps.rust-fixture-storage.outputs.path }}',
+                                  b'TMPDIR: /tmp', 1)
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(changed)
+
     def test_web_budget_projection_preserves_reviewed_preflight(self):
         previous = proof.retention.git_bytes(
             '07ec6898e42ce829c513b05e618b38e9cdff58fd', '.forgejo/workflows/ci.yml',
@@ -302,6 +336,18 @@ test deliberately_skipped ... ignored
             with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
                 proof.selected_preflight_projection(changed)
 
+    def test_apk_retention_preserves_reviewed_preflight(self):
+        path = '.forgejo/workflows/ci.yml'
+        before = proof.retention.git_bytes('0f2c51078801934fc751ecf5d202a12691ffe753', path)
+        marker = b'          name: android-tv-instrumentation-apks\n'
+        prefix, upload, rest = before.partition(marker)
+        self.assertTrue(upload)
+        step, boundary, tail = rest.partition(b'\n  android_device:')
+        self.assertEqual(step.count(b'retention-days: 1\n'), 1)
+        after = prefix + upload + step.replace(b'retention-days: 1\n', b'retention-days: 2\n') + boundary + tail
+        self.assertEqual(proof.selected_preflight_projection(after),
+                         proof.selected_preflight_projection(before))
+
     def test_combined_structure_gate_and_playback_info_workflow_is_only_both_reviewed_changes(self):
         import hashlib
         path = '.forgejo/workflows/ci.yml'
@@ -346,8 +392,9 @@ test deliberately_skipped ... ignored
         previous = proof.retention.git_bytes(
             'ce77e3f151f60692f9cba6a1a08c5cbb49d648a8', '.forgejo/workflows/ci.yml',
         )
-        self.assertEqual(proof.job_body(current, 'check', 'cluster_store_legacy'),
-                         proof.job_body(previous, 'check', 'cluster_store_legacy'))
+        # The projection itself pins the reviewed check job digest
+        # ('Unreviewed official Rust partition job'), so equal projections
+        # mean the partition change left the selected recipe untouched.
         self.assertEqual(proof.selected_preflight_projection(current),
                          proof.selected_preflight_projection(previous))
         marker = b'{ [ "$mode" = promotion ] && [ -z "$WORKSPACE_RUST_EVIDENCE" ]; }'

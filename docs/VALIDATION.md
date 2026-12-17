@@ -239,8 +239,8 @@ their normal build flags.
 The coverage job retains its line report and receipt as Forgejo artifacts.
 After merge, [coverage.yml](../.forgejo/workflows/coverage.yml) checks the
 qualification run, the artifact's originating job and the landed Git tree.
-Only a complete matching report updates Forgejo's dated badge. Both READMEs
-use the mirrored GitHub SVG. A merge without matching evidence keeps the
+Only a complete matching report updates Forgejo's dated badge. The
+[build status page](ci/BUILD-STATUS.md) uses the mirrored GitHub SVG. A merge without matching evidence keeps the
 previous measurement date. Manually dispatch `coverage.yml` on current
 `main` to retry publication without running Rust tests.
 [CI_TEST_OVERHAUL_PLAN.md](ci/CI_TEST_OVERHAUL_PLAN.md)
@@ -457,10 +457,12 @@ qualification evidence, and `Main promotion gate` depends directly on the
 complete matrix.
 
 At least one `ci-arm64` VM must therefore remain online for self-hosted
-qualification. The ARM package row shares the `plurx-apple-silicon-heavy`
-concurrency group with Apple tests so laptop capacity is not oversubscribed;
-`queue: max` preserves every pending required job instead of replacing an
-older pending candidate.
+qualification. The ARM package row and the Apple tests run on the same laptop
+and are not serialized: Forgejo enforces a concurrency group on a run, not on
+a job, so the job-level group they used to name never held one back
+([RUST-TOOLCHAIN-IMAGE.md](ci/RUST-TOOLCHAIN-IMAGE.md)). The package build
+takes its Rust toolchain from a digest-pinned image in the fleet registry
+and downloads no compiler.
 
 Persistent lab runners verify their pinned ffmpeg, Playwright, XcodeGen, KVM,
 and cross-compiler dependencies but do not mutate themselves; Ansible remains

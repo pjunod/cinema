@@ -18,6 +18,33 @@ const THREADS: usize = 2;
 const MAX_BATCH: usize = 8;
 const INPUT_TOKENS: usize = 256;
 const OUTPUT_TOKENS: usize = 512;
+
+// A short greedy cycle can consume the entire slice deadline. Leave ordinary
+// repetition alone and retry only after four copies of a short suffix, with
+// at least twelve tokens of evidence.
+fn repeating_suffix(tokens: &[u32]) -> bool {
+    (1..=8).any(|period| {
+        let span = (4 * period).max(12);
+        if tokens.len() < span {
+            return false;
+        }
+        let suffix = &tokens[tokens.len() - span..];
+        suffix[period..] == suffix[..span - period]
+    })
+}
+
+fn suppress_repeated_fourgrams(tokens: &[u32], scores: &mut [f32]) {
+    if tokens.len() < 4 {
+        return;
+    }
+    let prefix = &tokens[tokens.len() - 3..];
+    for prior in tokens.windows(4) {
+        if &prior[..3] == prefix {
+            scores[prior[3] as usize] = f32::NEG_INFINITY;
+        }
+    }
+}
+
 fn checked<T, E: std::fmt::Display>(result: Result<T, E>, code: &'static str) -> Result<T, String> {
     result.map_err(|error| {
         tracing::warn!(reason=code, error=%error, "Text translation engine failed");
@@ -131,20 +158,25 @@ fn run(
             let mut last = config.decoder_start_token_id;
             let mut translated = Vec::new();
             let mut ended = false;
-            for position in 0..OUTPUT_TOKENS {
+            let mut retry = false;
+            // Both passes share the token budget, cancellation and deadline.
+            for _ in 0..OUTPUT_TOKENS {
                 active(cancel, deadline)?;
                 let token = checked(
                     Tensor::new(&[last], &Device::Cpu).and_then(|v| v.unsqueeze(0)),
                     "text_inference_failed",
                 )?;
-                let logits = checked(
+                let mut logits = checked(
                     model
-                        .decode(&token, &encoder, position)
+                        .decode(&token, &encoder, translated.len())
                         .and_then(|v| v.squeeze(0))
                         .and_then(|v| v.squeeze(0))
                         .and_then(|v| v.to_vec1::<f32>()),
                     "text_inference_failed",
                 )?;
+                if retry {
+                    suppress_repeated_fourgrams(&translated, &mut logits);
+                }
                 let next = logits
                     .iter()
                     .enumerate()
@@ -158,6 +190,12 @@ fn run(
                 }
                 translated.push(next);
                 last = next;
+                if !retry && repeating_suffix(&translated) {
+                    retry = true;
+                    model.reset_kv_cache();
+                    translated.clear();
+                    last = config.decoder_start_token_id;
+                }
             }
             if !ended {
                 return Err("text_output_limit".into());
@@ -226,6 +264,16 @@ pub(crate) async fn self_test(
 #[cfg(test)]
 mod qualification {
     use super::*;
+    #[test]
+    fn greedy_caption_cycle_retries_without_repeating_fourgrams() {
+        assert!(!repeating_suffix(&[1, 2, 1, 2, 1, 2]));
+        assert!(!repeating_suffix(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]));
+        assert!(repeating_suffix(&[9, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2]));
+        let mut scores = [1.0, 2.0, 3.0, 4.0];
+        suppress_repeated_fourgrams(&[1, 2, 1, 2, 1], &mut scores);
+        assert_eq!(scores, [1.0, 2.0, f32::NEG_INFINITY, 4.0]);
+    }
+
     /// Explicit runtime qualification: the caller owns a persistent model cache.
     /// Ordinary unit runs must never download hundreds of megabytes implicitly.
     #[tokio::test]

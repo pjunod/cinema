@@ -33,8 +33,8 @@ impl crate::fragment_admission::FragmentWorker for TranscodeManager {
 
 #[async_trait::async_trait]
 impl crate::fragment_admission::SubtitleCapacity for TranscodeManager {
-    async fn admit_fragment(&self) -> Option<FragmentAdmission> {
-        TranscodeManager::admit_fragment(self).await
+    async fn admit_fragment(&self, threads: usize) -> Option<FragmentAdmission> {
+        TranscodeManager::admit_fragment(self, threads).await
     }
 
     async fn admit_speech(&self) -> Option<FragmentAdmission> {
@@ -55,8 +55,11 @@ impl crate::fragment_admission::SubtitleCapacity for TranscodeManager {
         TranscodeManager::admit_progressive_speech(self, cancel).await
     }
 
-    async fn admit_background_progressive_speech(&self) -> Option<FragmentAdmission> {
-        TranscodeManager::admit_background_progressive_speech(self).await
+    async fn admit_background_progressive_speech_queued(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<FragmentAdmission> {
+        TranscodeManager::admit_background_progressive_speech_queued(self, cancel).await
     }
 
     async fn speech_capacity_observation(&self) -> (usize, usize, bool) {
@@ -103,8 +106,8 @@ impl crate::background_jobs::BackgroundAdmission for TranscodeManager {
         self.admit_encoded_preparation()
     }
 
-    async fn admit_fragment(&self) -> Option<FragmentAdmission> {
-        self.admit_fragment().await
+    async fn admit_fragment(&self, threads: usize) -> Option<FragmentAdmission> {
+        self.admit_fragment(threads).await
     }
 
     async fn admit_interactive_library(&self) -> Option<FragmentAdmission> {
@@ -955,7 +958,9 @@ impl TranscodeManager {
         let capabilities = self.pretranscode_capabilities();
         let (hardware_slots_used, hardware_slots_max) = self.hardware_slots().await;
         let software_threads_max = self.software_budget().await;
-        let software_threads_used = self.admissions.software_in_use();
+        let software_threads_used = self
+            .admissions
+            .software_in_use_for_live(software_threads_max);
         let (copy_memory_used, copy_memory_max) = self.admissions.copy_memory().usage();
         let mut tone_map_pipelines = if capabilities.tone_map {
             vec![self.pipeline.name().to_owned()]
@@ -1199,7 +1204,7 @@ impl TranscodeManager {
                 (used, max, self.software_budget().await)
             }
         };
-        let software_used = self.admissions.software_in_use();
+        let software_used = self.admissions.software_in_use_for_live(software_max);
         let workload = Workload::of(file, target_height);
         Ok(MediaOfferProbe {
             scratch_bytes_free: u64::try_from(capabilities.scratch_bytes.max(0)).unwrap_or(0),
@@ -1513,10 +1518,6 @@ impl TranscodeManager {
         self.admit_background_speech_with_limit(2).await
     }
 
-    pub(crate) async fn admit_background_progressive_speech(&self) -> Option<FragmentAdmission> {
-        self.admit_background_speech_with_limit(4).await
-    }
-
     async fn admit_background_speech_with_limit(&self, limit: usize) -> Option<FragmentAdmission> {
         if self.admissions.background_paused()
             || self.admissions.live_is_waiting()
@@ -1622,6 +1623,34 @@ impl TranscodeManager {
         self.admit_speech_with_heavy(heavy, 2).await
     }
 
+    /// A requested finish has no viewer, so it never asks running background
+    /// work to yield. A single try at the lone heavy slot loses every time to
+    /// a producer that re-takes the slot at each title boundary, so the finish
+    /// queues for the next safe heavy turn as other queued maintenance does.
+    /// Awaiting the turn holds no CPU reservation; live and offline demand
+    /// still win, both before queueing and when the turn is granted.
+    pub(crate) async fn admit_background_progressive_speech_queued(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<FragmentAdmission> {
+        if self.admissions.live_is_waiting()
+            || self
+                .offline_waiting
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        let heavy = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return None,
+            permit = self.queued_maintenance_turn() => permit?,
+        };
+        if cancel.is_cancelled() {
+            return None;
+        }
+        self.admit_speech_with_heavy(heavy, 4).await
+    }
+
     async fn admit_speech_with_heavy(
         &self,
         heavy: tokio::sync::OwnedSemaphorePermit,
@@ -1632,8 +1661,12 @@ impl TranscodeManager {
         let threads = budget
             .checked_sub(self.admissions.software_in_use())?
             .min(limit);
+        let max_hw_sessions = self.max_hw_sessions().await;
+        // An upgrade can pause background work while we wait for the heavy
+        // turn or admission inputs. Check again after the last await.
         // This work may never use the pool's lone-job oversized exception.
         if threads < 2
+            || self.admissions.background_paused()
             || self.admissions.live_is_waiting()
             || self
                 .offline_waiting
@@ -1643,7 +1676,7 @@ impl TranscodeManager {
         }
         self.admissions
             .try_admit_bundle(
-                self.max_hw_sessions().await,
+                max_hw_sessions,
                 budget,
                 &TranscodeResourceEstimate {
                     hardware_slot: false,
@@ -1685,9 +1718,18 @@ impl TranscodeManager {
                 .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub async fn admit_fragment(&self) -> Option<FragmentAdmission> {
-        self.admit_source_work(self.software_budget().await.max(1))
-            .await
+    /// Admit one idle-node maintenance job for the CPU threads its own work
+    /// is bounded to: the explicit `-threads` of the children it spawns, or
+    /// its in-process pool. Work with no such bound passes
+    /// `fragment_admission::UNBOUNDED_MAINTENANCE_THREADS` and is charged
+    /// the whole budget.
+    /// The idle-node start, the one heavy lane, the live-start refusal
+    /// (`PermitState::preempting_background_active`) and exclusive use of
+    /// the background share of the pool still keep it alone; the honest
+    /// count leaves room only for bounded companion work beside it.
+    pub async fn admit_fragment(&self, threads: usize) -> Option<FragmentAdmission> {
+        let threads = threads.min(self.software_budget().await).max(1);
+        self.admit_source_work(threads).await
     }
 
     /// The queued leaf probe runs one reporter or one single-threaded
@@ -1896,12 +1938,15 @@ impl TranscodeManager {
             })
     }
 
-    /// A queued maintenance turn on the heavy lane, for tests of the lane's
-    /// FIFO order. It waits behind the holder and any earlier waiter, and is
-    /// still refused when foreground work holds the pool once its turn
-    /// comes. Dropping the future leaves the queue.
-    #[cfg(test)]
-    pub(crate) async fn admit_fragment_queued(&self) -> Option<FragmentAdmission> {
+    /// A queued maintenance turn on the heavy lane. It waits in the lane's
+    /// FIFO queue behind the holder (a Dolby Vision title scan) and any
+    /// earlier waiter, and is still refused when foreground work holds the
+    /// pool once its turn comes. Workers that only try-acquire never get
+    /// ahead of a waiter. The shared-start qualifier takes one per title
+    /// (`http::shared_start_qualifier`), so a qualification run
+    /// yields to playback instead of competing with it. Dropping the future
+    /// leaves the queue.
+    pub async fn admit_fragment_queued(&self) -> Option<FragmentAdmission> {
         let heavy = self.queued_maintenance_turn().await?;
         self.admit_source_work_with_heavy(self.software_budget().await.max(1), heavy)
             .await
@@ -1944,7 +1989,8 @@ impl TranscodeManager {
                 },
                 Priority::Background,
             )
-            .map(|permit| {
+            .map(|mut permit| {
+                permit.hold_background_exclusively();
                 FragmentAdmission::admitted(
                     restart_admission,
                     permit,
@@ -1977,7 +2023,7 @@ impl TranscodeManager {
         }
         let hardware_max = self.max_hw_sessions().await;
         let software_budget = self.software_budget().await;
-        let Some(permit) = self.admissions.try_admit_bundle(
+        let Some(mut permit) = self.admissions.try_admit_bundle(
             hardware_max,
             software_budget,
             &TranscodeResourceEstimate {
@@ -1989,6 +2035,9 @@ impl TranscodeManager {
         ) else {
             return false;
         };
+        if admission.is_maintenance() && !admission.coexists() {
+            permit.hold_background_exclusively();
+        }
         admission.unpark(permit);
         true
     }
@@ -2022,19 +2071,30 @@ impl TranscodeManager {
         if !self.fragment_worker_idle(admission) {
             return Err("foreground work is waiting for this node's capacity".into());
         }
-        let permit = crate::vodencode::try_admit_frozen_bundle(
-            &self.admissions,
-            self.max_hw_sessions().await,
-            self.software_budget().await,
-            resources,
-            software_threads,
-            if admission.playback_qualification() {
-                Priority::Companion
-            } else {
-                Priority::Background
-            },
-            None,
-        )
+        let hardware_max = self.max_hw_sessions().await;
+        let software_budget = self.software_budget().await;
+        let admit = || {
+            crate::vodencode::try_admit_frozen_bundle(
+                &self.admissions,
+                hardware_max,
+                software_budget,
+                resources,
+                software_threads,
+                if admission.playback_qualification() {
+                    Priority::Companion
+                } else {
+                    Priority::Background
+                },
+                None,
+            )
+        };
+        // A maintenance job's own step is not refused by its own exclusive
+        // hold on background work.
+        let permit = if admission.holds_background_exclusively() {
+            crate::admission::admit_as_exclusive_holder(admit)
+        } else {
+            admit()
+        }
         .map_err(|_| "the GPU slot or CPU this step needs is in use".to_owned())?;
         let retained = permit.retained_resources();
         let hardware = usize::from(retained.hardware.is_some());
@@ -2146,9 +2206,10 @@ impl TranscodeManager {
                     .load(std::sync::atomic::Ordering::Acquire);
         }
         let (hardware, threads) = admission.claimed();
+        let (hardware_used, software_used) = self.admissions.in_use_beside_companions();
         !self.admissions.live_is_waiting()
-            && self.admissions.in_use() <= hardware
-            && self.admissions.software_in_use() <= threads
+            && hardware_used <= hardware
+            && software_used <= threads
             && !self
                 .offline_waiting
                 .load(std::sync::atomic::Ordering::Acquire)

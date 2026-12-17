@@ -528,17 +528,100 @@ async fn heavy_background_admission_is_shared_and_released_with_its_guard() {
         .expect("heavy slot");
     assert!(manager.background_worker_in_use());
     assert_eq!(manager.admissions.software_in_use(), 0);
-    assert!(manager.admit_fragment().await.is_none());
+    assert!(manager.admit_fragment(1).await.is_none());
     drop(heavy);
     assert!(!manager.background_worker_in_use());
-    let first = manager.admit_fragment().await.expect("index admission");
+    let first = manager.admit_fragment(1).await.expect("index admission");
     assert!(Arc::clone(&manager.background_heavy)
         .try_acquire_owned()
         .is_err());
-    assert!(manager.admit_fragment().await.is_none());
+    assert!(manager.admit_fragment(1).await.is_none());
     drop(first);
     assert_eq!(manager.admissions.software_in_use(), 0);
-    assert!(manager.admit_fragment().await.is_some());
+    assert!(manager.admit_fragment(1).await.is_some());
+}
+
+/// A maintenance job claims the threads its children are bounded to, not
+/// the whole budget. Bounded companion work fits beside it without
+/// cancelling it, and a live start still waits it out.
+#[tokio::test]
+async fn bounded_maintenance_claims_declared_threads_beside_companions() {
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    store
+        .put_setting(keys::SW_POOL_THREADS, "4")
+        .await
+        .expect("budget");
+    let (manager, _work, _cache) = cached_manager(&store);
+    assert_eq!(manager.software_budget().await, 4);
+    let scan = manager.admit_fragment(1).await.expect("maintenance");
+    assert_eq!(manager.admissions.software_in_use(), 1);
+    assert!(manager.fragment_worker_idle(&scan));
+
+    let companion = manager
+        .admissions
+        .try_admit_software(4, 1, crate::admission::Priority::Companion)
+        .expect("a companion fits beside bounded maintenance");
+    assert_eq!(manager.admissions.software_in_use(), 2);
+    assert!(
+        manager.fragment_worker_idle(&scan),
+        "companion work beside the scan does not cancel it"
+    );
+    assert!(
+        manager
+            .admissions
+            .try_admit_software(4, 1, crate::admission::Priority::Live)
+            .is_none(),
+        "a live start still waits out maintenance"
+    );
+    assert!(
+        manager
+            .admissions
+            .try_admit_software(4, 1, crate::admission::Priority::Background)
+            .is_none(),
+        "other background work still waits out maintenance"
+    );
+    assert_eq!(
+        manager.media_node_runtime().await.software_threads_used,
+        4,
+        "placement still sees the node as busy for a live start"
+    );
+    drop(companion);
+    drop(scan);
+    assert_eq!(manager.admissions.software_in_use(), 0);
+    assert_eq!(manager.media_node_runtime().await.software_threads_used, 0);
+
+    // A maintenance job's own CPU step still fits beside it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let title = manager.admit_fragment(1).await.expect("title scan");
+        manager
+            .extend_fragment_admission(
+                &title,
+                &crate::admission::TranscodeResourceEstimate {
+                    hardware_slot: false,
+                    cpu_threads: 2,
+                    decoder_threads: None,
+                },
+                None,
+            )
+            .await
+            .expect("the scan's own step is admitted beside its exclusive hold");
+        assert_eq!(manager.admissions.software_in_use(), 3);
+        drop(title);
+        assert_eq!(manager.admissions.software_in_use(), 0);
+    }
+
+    let unbounded = manager
+        .admit_fragment(crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS)
+        .await
+        .expect("unbounded maintenance");
+    assert_eq!(
+        manager.admissions.software_in_use(),
+        4,
+        "work with no thread bound stays charged the whole budget"
+    );
+    drop(unbounded);
 }
 
 #[tokio::test]
@@ -584,7 +667,7 @@ async fn manual_library_turn_precedes_waiting_maintenance_and_yields_to_playback
     let store: Arc<dyn Store> =
         Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
     let (manager, _work, _cache) = cached_manager(&store);
-    let current = manager.admit_fragment().await.expect("running worker");
+    let current = manager.admit_fragment(1).await.expect("running worker");
     let mut maintenance = Box::pin(manager.admit_fragment_queued());
     let mut manual = Box::pin(manager.admit_interactive_library());
     std::future::poll_fn(|cx| {
@@ -607,7 +690,7 @@ async fn manual_library_turn_precedes_waiting_maintenance_and_yields_to_playback
     })
     .await;
     let scan = manual.await.expect("manual scan gets the released lane");
-    assert!(manager.admit_fragment().await.is_none());
+    assert!(manager.admit_fragment(1).await.is_none());
     drop(scan);
     let next = maintenance.await.expect("maintenance resumes");
 
@@ -625,7 +708,7 @@ async fn manual_library_turn_precedes_waiting_maintenance_and_yields_to_playback
     );
     drop(viewer);
     assert!(
-        manager.admit_fragment().await.is_some(),
+        manager.admit_fragment(1).await.is_some(),
         "declined turn released the lane"
     );
 }
@@ -638,7 +721,7 @@ async fn queued_background_admission_keeps_its_turn_without_bypassing_foreground
         Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
     let (manager, _work, _cache) = cached_manager(&store);
     let first = manager
-        .admit_fragment()
+        .admit_fragment(1)
         .await
         .expect("existing background work");
     let cancel = CancellationToken::new();
@@ -651,15 +734,15 @@ async fn queued_background_admission_keeps_its_turn_without_bypassing_foreground
     drop(first);
     // A newly arriving scanner cannot beat the already queued operation,
     // even before that operation is polled again by its worker.
-    assert!(manager.admit_fragment().await.is_none());
+    assert!(manager.admit_fragment(1).await.is_none());
     let next = queued.await.expect("FIFO successor");
     assert!(manager.speech_capacity_available(&next));
-    assert!(manager.admit_fragment().await.is_none());
+    assert!(manager.admit_fragment(1).await.is_none());
     drop(next);
     assert_eq!(manager.admissions.software_in_use(), 0);
 
     let held = manager
-        .admit_fragment()
+        .admit_fragment(1)
         .await
         .expect("another background job");
     let mut queued = Box::pin(manager.admit_speech_queued(&cancel));
@@ -677,7 +760,7 @@ async fn queued_background_admission_keeps_its_turn_without_bypassing_foreground
     assert_eq!(manager.admissions.software_in_use(), 0);
     assert!(!manager.background_worker_in_use());
     drop(viewer);
-    assert!(manager.admit_fragment().await.is_some());
+    assert!(manager.admit_fragment(1).await.is_some());
 }
 
 #[tokio::test]
@@ -688,7 +771,7 @@ async fn cancelled_background_admission_removes_its_queued_turn() {
         Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
     let (manager, _work, _cache) = cached_manager(&store);
     let held = manager
-        .admit_fragment()
+        .admit_fragment(1)
         .await
         .expect("existing background work");
     let cancel = CancellationToken::new();
@@ -702,10 +785,126 @@ async fn cancelled_background_admission_removes_its_queued_turn() {
     assert!(queued.await.is_none());
     drop(held);
     let next = manager
-        .admit_fragment()
+        .admit_fragment(1)
         .await
         .expect("cancelled waiter left no gate reservation");
     assert!(manager.fragment_worker_idle(&next));
+}
+
+/// The pre-transcode producer re-takes the lone heavy slot with a single try
+/// at every title boundary. A requested finish queued for the next heavy turn
+/// still wins the release, so the producer cannot starve it title after title.
+#[tokio::test]
+async fn queued_finish_wins_the_heavy_turn_from_a_try_acquire_retaker() {
+    use std::{future::Future, task::Poll};
+    use tokio_util::sync::CancellationToken;
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let (manager, _work, _cache) = cached_manager(&store);
+    let mut title = Arc::clone(&manager.background_heavy)
+        .try_acquire_owned()
+        .expect("producer holds the heavy slot");
+    // With no queued turn, the producer re-takes the slot at each boundary.
+    for _ in 0..3 {
+        drop(title);
+        title = Arc::clone(&manager.background_heavy)
+            .try_acquire_owned()
+            .expect("re-taken at the title boundary");
+    }
+    let cancel = CancellationToken::new();
+    let mut finish = Box::pin(manager.admit_background_progressive_speech_queued(&cancel));
+    std::future::poll_fn(|cx| {
+        assert!(finish.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(title);
+    assert!(
+        Arc::clone(&manager.background_heavy)
+            .try_acquire_owned()
+            .is_err(),
+        "the producer's next-title try cannot jump the queued finish"
+    );
+    let admission = finish.await.expect("the finish takes the released turn");
+    assert!(manager.speech_capacity_available(&admission));
+    assert!(manager.background_worker_in_use());
+    drop(admission);
+    assert_eq!(manager.admissions.software_in_use(), 0);
+    assert!(
+        Arc::clone(&manager.background_heavy)
+            .try_acquire_owned()
+            .is_ok(),
+        "the producer resumes once the finish is done"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn upgrade_pause_blocks_a_queued_finish_at_its_heavy_turn() {
+    use std::{future::Future, task::Poll};
+    use tokio_util::sync::CancellationToken;
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let (manager, _work, _cache) = cached_manager(&store);
+    let held = manager
+        .admit_fragment(1)
+        .await
+        .expect("existing background work");
+    let cancel = CancellationToken::new();
+    let mut finish = Box::pin(manager.admit_background_progressive_speech_queued(&cancel));
+    std::future::poll_fn(|cx| {
+        assert!(finish.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let pause = manager.pause_background_for_upgrade();
+    drop(held);
+    assert!(finish.await.is_none());
+    assert_eq!(manager.admissions.software_in_use(), 0);
+    assert!(!manager.background_worker_in_use());
+    drop(pause);
+    assert!(manager.admit_fragment(1).await.is_some());
+}
+
+#[tokio::test]
+async fn live_waiter_beats_a_queued_finish_at_its_heavy_turn() {
+    use std::{future::Future, task::Poll};
+    use tokio_util::sync::CancellationToken;
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let (manager, _work, _cache) = cached_manager(&store);
+    let held = manager
+        .admit_fragment(1)
+        .await
+        .expect("existing background work");
+    let cancel = CancellationToken::new();
+    let mut finish = Box::pin(manager.admit_background_progressive_speech_queued(&cancel));
+    std::future::poll_fn(|cx| {
+        assert!(finish.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let viewer = manager.admissions.wait_for_slot();
+    drop(held);
+    assert!(
+        finish.await.is_none(),
+        "the queued finish cannot take a waiting viewer's capacity"
+    );
+    assert_eq!(manager.admissions.software_in_use(), 0);
+    assert!(
+        !manager.background_worker_in_use(),
+        "the declined turn released the heavy slot"
+    );
+    assert!(
+        manager
+            .admit_background_progressive_speech_queued(&cancel)
+            .await
+            .is_none(),
+        "a finish requested while the viewer waits does not queue"
+    );
+    assert!(!manager.background_worker_in_use());
+    drop(viewer);
+    assert!(manager.admit_fragment(1).await.is_some());
 }
 
 #[tokio::test]
@@ -720,7 +919,7 @@ async fn progressive_caption_admission_requests_cooperative_background_yield() {
         .expect("two-thread budget");
     let (manager, _work, _cache) = cached_manager(&store);
     let held = manager
-        .admit_fragment()
+        .admit_fragment(1)
         .await
         .expect("real background holder");
     let cancel = CancellationToken::new();
@@ -771,7 +970,7 @@ async fn progressive_caption_admission_does_not_bypass_viewers_offline_work_or_c
         .await
         .expect("two-thread budget");
     let (manager, _work, _cache) = cached_manager(&store);
-    let held = manager.admit_fragment().await.expect("background holder");
+    let held = manager.admit_fragment(1).await.expect("background holder");
     let cancel = CancellationToken::new();
     let mut queued = Box::pin(manager.admit_progressive_speech(&cancel));
     std::future::poll_fn(|cx| {
@@ -819,7 +1018,7 @@ async fn progressive_caption_admission_timeout_and_cancellation_release_waiter()
     let store: Arc<dyn Store> =
         Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
     let (manager, _work, _cache) = cached_manager(&store);
-    let held = manager.admit_fragment().await.expect("background holder");
+    let held = manager.admit_fragment(1).await.expect("background holder");
     let cancel = CancellationToken::new();
     let started = tokio::time::Instant::now();
     assert!(manager.admit_progressive_speech(&cancel).await.is_none());
@@ -858,7 +1057,7 @@ async fn progressive_caption_admission_timeout_and_cancellation_release_waiter()
     assert!(!manager.admissions.live_is_waiting());
     drop(held);
     assert!(
-        manager.admit_fragment().await.is_some(),
+        manager.admit_fragment(1).await.is_some(),
         "no admission or heavy permit leaked"
     );
 }
@@ -1947,6 +2146,7 @@ async fn what_the_producer_makes_is_what_a_playback_finds() {
         sinks: ["aac", "mp3"]
             .into_iter()
             .map(|codec| plurx_core::playback::audio::AudioSink {
+                limits: None,
                 evidence: None,
                 codec: codec.into(),
                 max_channels: 2,

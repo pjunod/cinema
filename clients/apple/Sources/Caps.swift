@@ -53,6 +53,9 @@ struct AudioSinkEvidence: Codable, Equatable {
     let offload: Bool
     let passthrough: Bool
     let objects: Bool
+    /// A codec input ceiling stays constant when the same decoder mixes down
+    /// for a smaller route. Leave unmeasured ceilings absent.
+    var decodeMaxChannels: Int? = nil
 }
 
 /// What the active audio route can reproduce, read once per capability
@@ -83,12 +86,21 @@ struct AudioRouteFacts: Equatable {
         )
     }
 
-    /// The panel's "Device audio output" value: port, channels, and Spatial
-    /// only when the route reports it (`"HDMI · 8 ch · Spatial"`).
-    var displayText: String {
-        let name = port.map(Self.portName) ?? "No output"
-        var parts = [name, "\(max(0, outputChannels)) ch"]
-        if spatial { parts.append("Spatial") }
+    /// Only the panel reads the active format. It can change with the
+    /// soundtrack and must never renegotiate the route that produced it.
+    static func currentOutputText() -> String {
+        let session = AVAudioSession.sharedInstance()
+        return current().outputText(channels: session.outputNumberOfChannels, sampleRate: session.sampleRate)
+    }
+
+    func outputText(channels: Int, sampleRate: Double) -> String {
+        guard let port else { return "No output" }
+        var parts = [Self.portName(port)]
+        if channels > 0 { parts.append("\(channels) ch") }
+        if sampleRate.isFinite && (1...999_999).contains(sampleRate) {
+            parts.append("\(Int(sampleRate.rounded())) Hz")
+        }
+        if spatial { parts.append("Spatial enabled") }
         return parts.joined(separator: " · ")
     }
 
@@ -355,18 +367,22 @@ enum Caps {
         let channels = min(8, max(2, route.outputChannels))
         let decoded = [44_100, 48_000, 88_200, 96_000]
         let dolby = [32_000, 44_100, 48_000]
-        func sink(_ codec: String, _ maxChannels: Int, _ rates: [Int], objects: Bool = false) -> AudioSinkClaim {
+        func sink(_ codec: String, _ rates: [Int], decodeLimit: Int? = nil, objects: Bool = false) -> AudioSinkClaim {
             AudioSinkClaim(
-                codec: codec, maxChannels: maxChannels, passthrough: false, sampleRatesHz: rates,
-                evidence: AudioSinkEvidence(decode: true, offload: false, passthrough: false, objects: objects)
+                codec: codec, maxChannels: min(channels, decodeLimit ?? channels),
+                passthrough: false, sampleRatesHz: rates,
+                evidence: AudioSinkEvidence(
+                    decode: true, offload: false, passthrough: false, objects: objects,
+                    decodeMaxChannels: decodeLimit
+                )
             )
         }
         return [
-            sink("aac", channels, decoded),
-            sink("ac3", min(6, channels), dolby),
-            sink("eac3", channels, dolby, objects: route.spatial),
-            sink("alac", channels, decoded),
-            sink("mp3", min(2, channels), [32_000, 44_100, 48_000]),
+            sink("aac", decoded),
+            sink("ac3", dolby, decodeLimit: 6),
+            sink("eac3", dolby, objects: route.spatial),
+            sink("alac", decoded),
+            sink("mp3", [32_000, 44_100, 48_000], decodeLimit: 2),
         ]
     }
 

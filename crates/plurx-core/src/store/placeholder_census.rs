@@ -172,8 +172,11 @@ const SQLITE_SOURCES: &[(&str, &str)] = &[
         "live_tv_resource.rs",
         include_str!("sqlite/live_tv_resource.rs"),
     ),
+    ("lifecycle.rs", include_str!("sqlite/lifecycle.rs")),
     ("media.rs", include_str!("sqlite/media.rs")),
     ("mod.rs", include_str!("sqlite/mod.rs")),
+    ("native_backup.rs", include_str!("sqlite/native_backup.rs")),
+    ("native_source.rs", include_str!("sqlite/native_source.rs")),
     ("offline.rs", include_str!("sqlite/offline.rs")),
     ("outbox.rs", include_str!("sqlite/outbox.rs")),
     (
@@ -2314,7 +2317,10 @@ fn is_sqlite_candidate(text: &str) -> bool {
 // preview plan regression prepares both backend spellings with one parameter.
 // 107 -> 106: with_recording_page now keeps each DVR page query beside its
 // bindings, including the default partial-index path.
-const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 106;
+// 106 -> 107: media::files_missing_audio_equivalence (audio equivalence pass)
+// prepares its ?1/?2 page SELECT, then binds exactly [after_id, limit] in the
+// following query_map call, the same shape as its files_missing_* siblings.
+const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 107;
 
 #[test]
 fn every_sqlite_placeholder_and_local_binding_arity_is_valid() {

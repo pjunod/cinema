@@ -1405,7 +1405,12 @@ impl Session {
         ResponseOwner {
             original_subtitle_catalog: self.original_subtitle_catalog,
             preferred_start_ms: self.preferred_start_ms,
-            scalar_playlist: self.children.is_empty() && !self.encoded_split_only(),
+            scalar_playlist: (self.children.is_empty()
+                || matches!(
+                    self.vod_copy_layout,
+                    Some(crate::transcode::VodCopyLayout::EncodedMuxed)
+                ))
+                && !self.encoded_split_only(),
             encoded_split_only: self.encoded_split_only(),
             lifecycle: Arc::clone(&self.lifecycle),
             incarnation: Arc::clone(&self.incarnation),

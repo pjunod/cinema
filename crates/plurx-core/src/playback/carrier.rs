@@ -111,13 +111,11 @@ pub const CARRIER_TABLE: &[CarrierCell] = &[
 /// lossless re-encode would reach every TrueHD and DTS-HD MA title, so each
 /// cell here needs its own receipt in AUDIO-CARRIER-QUALIFICATION.md. None
 /// has one yet.
-pub const LOSSLESS_ENCODE_CELLS: &[(Packager, &str)] = &[];
+pub const LOSSLESS_ENCODE_CELLS: &[(Packager, &str, &str, u32)] = &[];
 
-/// Whether `packager` is qualified to carry a lossless re-encode to `codec`.
-pub fn carries_lossless_encode(packager: Packager, codec: &str) -> bool {
-    LOSSLESS_ENCODE_CELLS
-        .iter()
-        .any(|(qualified, name)| *qualified == packager && name.eq_ignore_ascii_case(codec.trim()))
+/// Each receipt covers one codec, speaker map and sample rate.
+pub fn carries_lossless_encode(packager: Packager, codec: &str, layout: &str, rate: u32) -> bool {
+    LOSSLESS_ENCODE_CELLS.contains(&(packager, codec, layout, rate))
 }
 
 /// How `packager` carries `codec` (any case, surrounding space ignored).

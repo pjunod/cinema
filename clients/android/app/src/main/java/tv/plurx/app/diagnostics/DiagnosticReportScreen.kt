@@ -23,12 +23,15 @@ import tv.plurx.app.player.isTelevision
 import tv.plurx.app.remote.RemoteRuntime
 import tv.plurx.app.ui.AuthTextField
 
+/** Starts a report about [category]; a title is attached only for the playback that owns [generation]. */
+internal fun openDiagnosticReport(category: String, positiveTitle: String?, generation: Long?) {
+    val owned = generation != null && generation == tv.plurx.app.data.Session.playbackAuthorization().generation
+    DiagnosticRuntime.open(category,if (owned) positiveTitle else null)
+}
+
 @Composable
 internal fun DiagnosticReportButton(category: String = "other", positiveTitle: String? = null, generation: Long? = null) {
-    TextButton(onClick = {
-        val owned = generation != null && generation == tv.plurx.app.data.Session.playbackAuthorization().generation
-        DiagnosticRuntime.open(category,if (owned) positiveTitle else null)
-    },modifier=Modifier.testTag("diagnostics-open")) { Text("Report a problem") }
+    TextButton(onClick = { openDiagnosticReport(category,positiveTitle,generation) },modifier=Modifier.testTag("diagnostics-open")) { Text("Report a problem") }
 }
 
 /** A native focusable dialog owns only report actions. Cinema companion

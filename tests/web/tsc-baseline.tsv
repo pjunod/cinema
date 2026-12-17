@@ -58,7 +58,7 @@ crates/plurxd/src/web/pages/users-admin.js	TS2363	1
 crates/plurxd/src/web/player/autoplay-next.js	TS2339	1
 crates/plurxd/src/web/player/autoplay-next.js	TS2551	1
 crates/plurxd/src/web/player/decode-tiers.js	TS2322	1
-crates/plurxd/src/web/player/decode-tiers.js	TS2339	6
+crates/plurxd/src/web/player/decode-tiers.js	TS2339	4
 crates/plurxd/src/web/player/directed-change.js	TS2339	1
 crates/plurxd/src/web/player/measurements.js	TS2339	4
 crates/plurxd/src/web/player/measurements.js	TS2345	1
@@ -67,9 +67,9 @@ crates/plurxd/src/web/player/player.js	TS2339	1
 crates/plurxd/src/web/player/prepared-switch-measurement.js	TS2721	1
 crates/plurxd/src/web/player/projection-chrome.js	TS2339	1
 crates/plurxd/src/web/player/projection-chrome.js	TS2551	1
-crates/plurxd/src/web/player/stall-diagnosis.js	TS2339	10
+crates/plurxd/src/web/player/stall-diagnosis.js	TS2339	7
 crates/plurxd/src/web/player/stall-diagnosis.js	TS2551	2
-crates/plurxd/src/web/player/stats.js	TS2339	35
+crates/plurxd/src/web/player/stats.js	TS2339	32
 crates/plurxd/src/web/player/stats.js	TS2345	2
 crates/plurxd/src/web/player/stats.js	TS2551	2
 crates/plurxd/src/web/player/surface.js	TS2339	5

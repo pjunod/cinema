@@ -8733,9 +8733,11 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(byCodec["eac3"]?.sampleRatesHz.contains(48_000) == true)
         // AVPlayer decodes AC-3/E-AC-3 itself and sends LPCM or Dolby MAT, so
         // even a multichannel HDMI receiver is never a passthrough claim.
+        let ceilings = ["ac3": 6, "mp3": 2]
         for sink in receiver {
             XCTAssertEqual(sink.evidence,
-                           AudioSinkEvidence(decode: true, offload: false, passthrough: false, objects: false),
+                           AudioSinkEvidence(decode: true, offload: false, passthrough: false,
+                                             objects: false, decodeMaxChannels: ceilings[sink.codec]),
                            sink.codec)
             XCTAssertFalse(sink.passthrough, sink.codec)
             XCTAssertEqual(sink.passthrough, sink.evidence?.passthrough, sink.codec)
@@ -8750,6 +8752,9 @@ final class AppleClientTests: XCTestCase {
         // at stereo, never a guessed surround claim.
         for channels in [2, 1, 0] {
             let route = Caps.audioSinks(route: AudioRouteFacts(outputChannels: channels))
+            for sink in route {
+                XCTAssertEqual(sink.evidence?.decodeMaxChannels, ceilings[sink.codec], sink.codec)
+            }
             XCTAssertTrue(route.allSatisfy { $0.maxChannels == 2 && !$0.passthrough }, "\(channels)")
         }
         XCTAssertEqual(
@@ -8780,7 +8785,10 @@ final class AppleClientTests: XCTestCase {
         XCTAssertNotNil(sinks.first?["sample_rates_hz"] as? [Int])
         for sink in sinks {
             let codec = try XCTUnwrap(sink["codec"] as? String)
-            let evidence = try XCTUnwrap(sink["evidence"] as? [String: Bool], codec)
+            var fields = try XCTUnwrap(sink["evidence"] as? [String: Any], codec)
+            let ceiling = ["ac3": 6, "mp3": 2][codec]
+            XCTAssertEqual(fields.removeValue(forKey: "decode_max_channels") as? Int, ceiling, codec)
+            let evidence = try XCTUnwrap(fields as? [String: Bool], codec)
             XCTAssertEqual(Set(evidence.keys), ["decode", "offload", "passthrough", "objects"], codec)
             XCTAssertTrue(evidence["decode"] == true || evidence["offload"] == true
                           || evidence["passthrough"] == true, codec)
@@ -8803,11 +8811,15 @@ final class AppleClientTests: XCTestCase {
     }
 
     func testDeviceAudioOutputNamesThePortChannelsAndSpatialOnlyWhenReported() {
-        XCTAssertEqual(AudioRouteFacts(outputChannels: 8, port: AVAudioSession.Port.HDMI.rawValue, spatial: true)
-            .displayText, "HDMI · 8 ch · Spatial")
-        XCTAssertEqual(AudioRouteFacts(outputChannels: 2, port: AVAudioSession.Port.builtInSpeaker.rawValue)
-            .displayText, "Built-in speaker · 2 ch")
-        XCTAssertEqual(AudioRouteFacts(outputChannels: 0).displayText, "No output · 0 ch")
+        let route = AudioRouteFacts(outputChannels: 8, port: AVAudioSession.Port.HDMI.rawValue, spatial: true)
+        let claim = Caps.audioSinks(route: route)
+        XCTAssertEqual(route.outputText(channels: 2, sampleRate: 48_000), "HDMI · 2 ch · 48000 Hz · Spatial enabled")
+        XCTAssertEqual(route.outputText(channels: 6, sampleRate: 44_100), "HDMI · 6 ch · 44100 Hz · Spatial enabled")
+        XCTAssertEqual(claim, Caps.audioSinks(route: route))
+        XCTAssertEqual(claim.first { $0.codec == "eac3" }?.maxChannels, 8)
+        let speaker = AudioRouteFacts(outputChannels: 2, port: AVAudioSession.Port.builtInSpeaker.rawValue)
+        XCTAssertEqual(speaker.outputText(channels: 0, sampleRate: .nan), "Built-in speaker")
+        XCTAssertEqual(AudioRouteFacts(outputChannels: 0).outputText(channels: 2, sampleRate: 48_000), "No output")
     }
 
     func testDeliveryRequiresHLSDecodesAndDefaultsForOldResponses() throws {

@@ -181,6 +181,10 @@ impl<'a> WireSource<'a> {
                     ..AudioStream::default()
                 })
                 .collect(),
+            // The worker resolves only the encoded VOD route, which seals the
+            // selected index and never copies a measured companion, so the
+            // equivalence facts would not change its answer.
+            audio_equivalence: Vec::new(),
             subtitle_streams: Vec::new(),
             downloaded_subtitles: Vec::new(),
             scanned_at: 0,

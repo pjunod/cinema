@@ -1,0 +1,7 @@
+[[fixes]]
+id = "apple.codec-input-ceiling"
+commits = ["48acb522e29b97d763e9675f46539570dc700c72"]
+source = "clients/apple/Sources/Caps.swift"
+source_anchor = "decodeMaxChannels: decodeLimit"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testAudioSinkClaimIsSpelledAsTheVersionedEvidenceClaim() throws"

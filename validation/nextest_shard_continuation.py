@@ -143,6 +143,7 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # prints one report frame per batch from the executors' checked results; validation/fanout/**
 # joins every crate's key. Without the variable every command, filter, image and bound is
 # unchanged, and a fan-out log still yields exactly its report frames.
+# The effort's archive and merge-base jobs select cluster support explicitly.
 # rust-units.yml re-reviewed: the merge-base check of failures now gives its tests a temp
 # directory on the checkout's filesystem, as the shards do (rust_units.py above), instead of
 # the container overlay that resource custody refuses; its nextest command, filters, image
@@ -189,6 +190,8 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # rust_units.py re-reviewed for package-scoped development checks: only a
 # workspace-scope dispatch can supply merge evidence. The lane's archive,
 # shard, verdict and merge-base commands and the continuation schema are unchanged.
+# The archive compiler uses a 16 MiB stack. Shards and merge-base tests retain
+# their existing 8 MiB test stack.
 # #2509 extends archive retention to two days to cover Forgejo rounding.
 # The archive command, selected tests, runner bounds and verdict are unchanged.
 # main-fast-lane.yml re-reviewed for the structural gate: a `structure` job
@@ -199,13 +202,25 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # nextest event stream and nextest runner move unchanged into validation/evidence.py, which
 # joins this harness and the manifest's; the frame prefixes, error class and every select,
 # shard, verdict, merge-base and archive command, filter, image and bound are unchanged.
+# rust_units.py and rust-units.yml re-reviewed for the symlinked test temp root: a shard and
+# the merge-base check now name their checkout-backed temp directory through a same-disk
+# symlink alias (rust_units.py test-tmp), so Linux runs see a symlinked TMPDIR as macOS does
+# and fixtures that skip the canonical temp root fail here instead of on a developer's Mac.
+# The nextest commands, filters, image, bounds and continuation schema are unchanged.
+# rust-units.yml re-reviewed for unit shards in one-job CI Fleet Firecracker VMs: only the shard
+# job's runs-on (ci-fleet-plurx-shards-v1), its container options (7168m, no swap, 3 CPUs,
+# cpuset 0-2) and the matching first-step cgroup bounds check change, plus comments. The image,
+# every select, shard, verdict, merge-base and archive command, filter and partition are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '73b9a3bbcc2aad573541cf6477c7942d29322f540bf791e114b3f0b4a7307e48',
- '.github/workflows/rust-units.yml': 'd3f86a4a885fb4a074aca2b7e86afe07220f882f7e8d9aef555b8e06f5e0b5d1',
+ # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
+ # matrix expansion. The job condition still skips that plan and every
+ # nonempty plan supplies the original shard list and runner steps.
+ '.github/workflows/rust-units.yml': '064b7be2833bb63f3b8a56dba3aea851de905c230d28f716d9f49c47fdf0b81b',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': '3dc2457cf49d519d39ad0914b270a2805a64973dc54f4ff705167be916acdadf'}
+ 'validation/rust_units.py': '14f4c5627e81edf969c7433c1dc6a46d5f1329cba0dfd04a3c93824f6f2ef93a'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
@@ -665,8 +680,14 @@ def authenticate_observed(api, record, repository, prior, run_id, selected, *, c
     r.require(plan_meta['name'] == f'rust-units-plan-{run_id}' and plan_meta['run_id'] == run_id,
               'Original nextest plan identity differs')
     plan = artifact(api, plan_meta, 'plan.json')
-    r.require(set(plan) == {'schema', 'run', 'head', 'base', 'shards', 'crates',
-                            'filters', 'serial_filters'}, 'Unknown original nextest plan fields')
+    plan_fields = {'schema', 'run', 'head', 'base', 'shards', 'crates',
+                   'filters', 'serial_filters'}
+    r.require(set(plan) in (plan_fields, plan_fields | {'executor'}),
+              'Unknown original nextest plan fields')
+    # This continuation authenticates the runner's local execution. A fan-out
+    # controller's log does not authenticate the separate executor runtime.
+    r.require(plan.get('executor', 'shards') == 'shards',
+              'Original nextest continuation requires the local shard executor')
     r.require(plan['run'] == run_id and plan['head'] == prior and set(plan['crates']) == selected
               and all(not row['adopted'] and not row.get('only') and not row.get('exact')
                       for row in plan['crates'].values()), 'Incomplete original selected-crate census')

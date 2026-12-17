@@ -488,6 +488,7 @@ async fn local_direct_play_prepares_on_the_real_node_runtime() {
     std::fs::write(&path, vec![0x5a_u8; 256 * 1024]).expect("direct play source");
     let metadata = std::fs::metadata(&path).expect("direct play metadata");
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,

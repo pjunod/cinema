@@ -30,6 +30,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use plurx_core::auth;
+use plurx_core::cluster::membership_types::OutstandingJoinToken;
 use plurx_core::domain::scopes;
 use plurx_core::store::access_tokens::{
     ApiKeyUpdate, FingerprintOutcome, NewPersonalAccessToken, PersonalAccessToken, SignIn,
@@ -595,7 +596,7 @@ pub struct AccessTokensOverview {
     pub app_connections: Vec<AppConnectionDto>,
     /// `None` on a server that is not a cluster, where there is nothing to
     /// join.
-    pub join_tokens: Option<Vec<plurx_core::cluster::membership::OutstandingJoinToken>>,
+    pub join_tokens: Option<Vec<OutstandingJoinToken>>,
     pub sign_ins: Vec<SignInDto>,
     /// The idle window while sign-ins expire, in days.
     pub sign_in_idle_days: Option<i64>,
@@ -752,7 +753,7 @@ pub async fn replace_app_connection_secret(
 pub async fn list_join_tokens(
     AdminUser(_admin): AdminUser,
     State(state): State<AppState>,
-) -> Result<Json<Vec<plurx_core::cluster::membership::OutstandingJoinToken>>, ApiError> {
+) -> Result<Json<Vec<OutstandingJoinToken>>, ApiError> {
     let operations = state.cluster.operations();
     if !operations.clustered() {
         return Ok(Json(Vec::new()));

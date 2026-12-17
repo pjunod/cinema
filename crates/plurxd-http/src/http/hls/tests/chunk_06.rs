@@ -507,6 +507,18 @@ async fn a_created_playback_points_at_the_ask_its_create_recorded() {
     );
 }
 
+/// How long one overlapping create may keep answering "not yet" before the
+/// test calls it a hang. Not a latency claim: on a loaded runner the ownership
+/// transition the other create holds can take tens of seconds.
+const OVERLAPPING_CREATE_TEST_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+/// The player's create-retry ladder (`CREATE_RETRY.backoff_ms` in
+/// `web/playback-policy.js`): three retries, then the owner is exhausted.
+const OVERLAPPING_CREATE_TEST_RETRY_LADDER: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+];
+
 /// Two creates for one playback, with the control protocol off.
 ///
 /// The configuration §1 singles out, and the one where nothing else can
@@ -543,22 +555,49 @@ async fn overlapping_creates_with_control_off_settle_on_one_ask() {
     let spawn_create = |quality| {
         let state = state.clone();
         let user = user.clone();
+        // A 503 carrying a start "not yet" code (here `media_owner_transition`
+        // while the other create holds the ownership transition on a loaded
+        // runner) is the client contract's `create_503_not_yet`: the player
+        // re-posts the same ask on its 1/2/4 s ladder and stops after the
+        // third retry. The test does exactly that, under a hang guard, and
+        // then asserts on what the two asks settled on. Any other answer,
+        // including a typed retry with another code, is returned at once.
         tokio::spawn(async move {
-            create(
-                crate::http::extract::AuthUser(user),
-                State(state),
-                AxPath(file_id),
-                HeaderMap::new(),
-                super::super::network::RemoteAddress(None),
-                Json(CreateSession {
-                    processed_upgrade: None,
-                    playback_id: playback.into(),
-                    intent: Some(envelope(1, quality)),
-                    copy: Some(true),
-                    ..bare_create()
-                }),
-            )
+            tokio::time::timeout(OVERLAPPING_CREATE_TEST_HANG_GUARD, async {
+                let mut ladder = OVERLAPPING_CREATE_TEST_RETRY_LADDER.iter();
+                loop {
+                    let answer = create(
+                        crate::http::extract::AuthUser(user.clone()),
+                        State(state.clone()),
+                        AxPath(file_id),
+                        HeaderMap::new(),
+                        super::super::network::RemoteAddress(None),
+                        Json(CreateSession {
+                            processed_upgrade: None,
+                            playback_id: playback.into(),
+                            intent: Some(envelope(1, quality)),
+                            copy: Some(true),
+                            ..bare_create()
+                        }),
+                    )
+                    .await;
+                    match (answer, ladder.next()) {
+                        (
+                            Err(ApiError::TypedRetry {
+                                status: StatusCode::SERVICE_UNAVAILABLE,
+                                code,
+                                ..
+                            }),
+                            Some(delay),
+                        ) if crate::playstart::START_NOT_YET_CODES.contains(&code) => {
+                            tokio::time::sleep(*delay).await
+                        }
+                        (settled, _) => break settled,
+                    }
+                }
+            })
             .await
+            .expect("a create settles: answered or refused, not retried for a minute")
         })
     };
     let first = spawn_create(DesiredQuality::Original);
@@ -4098,13 +4137,13 @@ fn subtitle_playlist_and_vtt_mirror_video_segments_at_resume_timeline() {
     );
 
     let source = b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\npast\n\ncue-id\n00:00:09.000 --> 00:00:11.000 align:start\ncrossing\n\n00:00:15.250 --> 00:00:16.500\nfuture\n";
-    let first = String::from_utf8(slice_webvtt(source, 10.0, 0.0, 4.0)).expect("utf8");
+    let first = String::from_utf8(slice_webvtt(source, 10.0, 0.0, 4.0, 0)).expect("utf8");
     assert!(first.contains("X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000"));
     assert!(!first.contains("past"));
     assert!(first.contains("00:00:00.000 --> 00:00:01.000 align:start"));
     assert!(!first.contains("future"));
 
-    let second = String::from_utf8(slice_webvtt(source, 10.0, 4.0, 10.0)).expect("utf8");
+    let second = String::from_utf8(slice_webvtt(source, 10.0, 4.0, 10.0, 0)).expect("utf8");
     assert!(second.contains("X-TIMESTAMP-MAP=MPEGTS:360000,LOCAL:00:00:00.000"));
     assert!(!second.contains("crossing"));
     assert!(second.contains("00:00:01.250 --> 00:00:02.500"));
@@ -4407,8 +4446,8 @@ fn the_master_says_it_has_no_captions_and_its_one_rung_stays_inert() {
 fn a_cue_spanning_a_segment_boundary_keeps_its_authored_end() {
     // 6 s windows; the cue runs 5.0 → 8.0, straddling the boundary.
     let source = b"WEBVTT\n\nspan\n00:00:05.000 --> 00:00:08.000\ncrossing\n";
-    let first = String::from_utf8(slice_webvtt(source, 0.0, 0.0, 6.0)).expect("utf8");
-    let second = String::from_utf8(slice_webvtt(source, 0.0, 6.0, 12.0)).expect("utf8");
+    let first = String::from_utf8(slice_webvtt(source, 0.0, 0.0, 6.0, 0)).expect("utf8");
+    let second = String::from_utf8(slice_webvtt(source, 0.0, 6.0, 12.0, 0)).expect("utf8");
 
     // It appears in both windows it intersects...
     assert!(first.contains("crossing"), "{first}");
@@ -4431,13 +4470,13 @@ fn cue_shifting_is_relative_to_the_media_origin_not_the_request() {
     // start at 12.3 s whose media actually begins at the 10 s keyframe.
     // A cue authored at 14.0 s belongs 4.0 s into the session, not 1.7.
     let source = b"WEBVTT\n\n00:00:14.000 --> 00:00:16.000\nline\n";
-    let correct = String::from_utf8(slice_webvtt(source, 10.0, 0.0, 6.0)).expect("utf8");
+    let correct = String::from_utf8(slice_webvtt(source, 10.0, 0.0, 6.0, 0)).expect("utf8");
     assert!(
         correct.contains("00:00:04.000 --> 00:00:06.000"),
         "{correct}"
     );
 
-    let by_request = String::from_utf8(slice_webvtt(source, 12.3, 0.0, 6.0)).expect("utf8");
+    let by_request = String::from_utf8(slice_webvtt(source, 12.3, 0.0, 6.0, 0)).expect("utf8");
     assert!(by_request.contains("00:00:01.700"), "{by_request}");
     assert!(
         !by_request.contains("00:00:04.000 -->"),
@@ -8521,6 +8560,7 @@ async fn legacy_manual_to_auto_preparation_binds_a_real_non_upgrading_candidate(
     // initial playback claim supplies audio authority during a quality replan.
     let mut initial_caps = caps.clone();
     initial_caps.audio_sinks = vec![plurx_core::playback::AudioSink {
+        limits: None,
         evidence: None,
         codec: "aac".into(),
         max_channels: 2,

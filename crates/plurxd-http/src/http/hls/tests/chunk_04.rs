@@ -2530,7 +2530,7 @@ fn staged_predecessor_recipe(route: &MediaSessionRoute) -> RemoteStartRequest {
 /// "this placement never saw the file" sentinel and would refuse the
 /// successor a takeover forever, so the fixture carries a readable one.
 fn staged_source_file() -> plurx_core::domain::MediaFile {
-    plurx_core::domain::MediaFile {
+    plurx_core::domain::MediaFile { audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 11,
         item_id: 1,
@@ -2832,6 +2832,7 @@ fn prepared_audio_inherits_the_snapshot_and_refuses_channel_changes() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            limits: None,
             evidence: None,
             codec: "aac".into(),
             max_channels: 6,
@@ -2892,6 +2893,7 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
     let mut source = staged_source_file();
     source.audio_streams = vec![plurx_core::domain::AudioStream {
         index: 0,
+        profile: Some("LC".into()),
         codec: "aac".into(),
         channels: Some(2),
         sample_rate: Some(48_000),
@@ -2910,6 +2912,7 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            limits: None,
             evidence: None,
             codec: "aac".into(),
             max_channels: 2,
@@ -2939,6 +2942,24 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
         "a full-encode VOD successor encodes its audio"
     );
     assert_eq!(audio.presentation_identity(), Some(("aac", 2)));
+
+    source.audio_streams[0].profile = None;
+    assert!(preserve_prepared_audio(&predecessor, &mut candidate, &source).is_err());
+    source.audio_streams[0].profile = Some("HE-AAC".into());
+    assert!(preserve_prepared_audio(&predecessor, &mut candidate, &source).is_err());
+    source.audio_streams[0].profile = Some("LC".into());
+    source.audio_streams[0].sample_rate = Some(44_100);
+    assert!(preserve_prepared_audio(&predecessor, &mut candidate, &source).is_err());
+    predecessor.split_audio = true;
+    preserve_prepared_audio(&predecessor, &mut candidate, &source)
+        .expect("the matching native companion preserves the decoder clock");
+    assert!(candidate.audio_delivery.as_ref().expect("paired fallback").transcodes());
+    assert_eq!(
+        candidate.prepared_audio_delivery(&source).expect("reserved copy").action,
+        predecessor.audio_delivery.as_ref().expect("incumbent").action
+    );
+    candidate.finite_bitrate_limit_bps = Some(3_000_000);
+    assert!(preserve_prepared_audio(&predecessor, &mut candidate, &source).is_err());
 }
 
 #[test]

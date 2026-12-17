@@ -48,6 +48,15 @@ pub(crate) fn authenticated_receiver_processed_upgrade(headers: &axum::http::Hea
         && values.next().is_none()
 }
 
+/// Exactly one affirmation with the exact value; a duplicate is absent.
+pub(crate) fn authenticated_receiver_start_refusal_stage(headers: &axum::http::HeaderMap) -> bool {
+    let mut values = headers.get_all(START_REFUSAL_RECEIVER_HEADER).iter();
+    values
+        .next()
+        .is_some_and(|value| value.as_bytes() == START_REFUSAL_RECEIVER_HEADER_VALUE.as_bytes())
+        && values.next().is_none()
+}
+
 pub(crate) fn authenticated_receiver_dolby_vision(headers: &axum::http::HeaderMap) -> bool {
     let mut values = headers.get_all(DOLBY_VISION_RECEIVER_HEADER).iter();
     values
@@ -528,6 +537,7 @@ mod dolby_vision_relay_tests {
         let withheld = typed(&normalize_wire(&raw, false, false).expect("unaffirmed"));
         let affirmed = typed(&normalize_wire(&raw, false, true).expect("affirmed"));
         let mut file = plurx_core::domain::MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 9,
             item_id: 7,

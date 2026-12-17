@@ -2,33 +2,52 @@
 
 ARG PLURX_MEDIA_RUNTIME_REPOSITORY=ghcr.io/pjunod/cinema-media-runtime
 
-# Pinned by digest: `1-bookworm` floats, and what floats with it is this
-# image's Debian system libraries and its own rustup. The compiler is not
-# pinned here -- the toolchain layer below installs what rust-toolchain.toml
-# names -- so this digest is the system-library
-# pin, nothing more. `scripts/image-base-drift` prints this digest beside
-# the current upstream one; the weekly Rust dependency audit runs it.
-FROM rust:1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS build
+# The compiler the daemon is built with: the pinned Debian base plus the
+# toolchain rust-toolchain.toml names, and nothing of the source tree. It is a
+# stage of its own so that it can be published once and pulled, instead of
+# downloaded from static.rust-lang.org inside a build. `1-bookworm` floats, and
+# what floats with it is this image's Debian system libraries and its own
+# rustup, so the base is pinned by digest; `scripts/image-base-drift` prints
+# that digest beside the current upstream one and the weekly Rust dependency
+# audit runs it.
+#
+# Full CI's `package and smoke` does not execute this stage. It passes the
+# published copy as the named build context `build-toolchain`, which BuildKit
+# substitutes for the stage, so that build downloads no compiler and pulls no
+# base from docker.io. A runner's BuildKit cache cannot be what keeps the
+# toolchain: the arm64 packaging guest prunes its builder to a budget smaller
+# than one build, and the prune evicted this layer after every job
+# (docs/ci/RUST-TOOLCHAIN-IMAGE.md). A build given no such context (the
+# release publisher, `make docker-up` on a node, the public mirror) runs the
+# stage as written.
+#
+# The two lines below are the pin: the sha256 of this stage's instructions and
+# rust-toolchain.toml, and the index published from them. Change either input
+# and a contract fails until a pin made for the new sha256 is recorded;
+# `scripts/rust-toolchain-image pin` takes that sha256 from the publish run
+# and refuses any other. The image records it too, and the job compares the
+# pulled image's record with this tree before it compiles.
+# build-toolchain-recipe-sha256: 97d92d63413179e968a5a4c4bd4d85e3ec0753125404707454b147dd05f8f9ee
+# build-toolchain-image: noirr/plurx-rust-toolchain@sha256:9a21aba629df31b047e725d034c7df5acf0b0c330f5b079d2c7fd7e1712c29ed
+FROM rust:1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS build-toolchain
 WORKDIR /src
-# The pinned compiler is fetched here, in a layer keyed only on
-# rust-toolchain.toml, and never by the compile below. The base image's own
-# toolchain is whatever `1-bookworm` shipped; without this layer the first
-# `cargo` in the compile RUN saw rust-toolchain.toml name 1.97.1 plus
-# rustfmt/clippy, and rustup downloaded them from static.rust-lang.org inside
-# every build whose source changed (CI run 9051 failed on one network blip
-# there). BuildKit reuses this layer from the runner's persistent builder
-# (.github/actions/buildx-cache) until the toolchain file or the base digest
-# changes, so a source change no longer touches static.rust-lang.org at all.
-# It comes before every ARG and ENV below: those carry the commit (its SHA,
-# ref and time), and an instruction after a changed one misses the cache.
 COPY rust-toolchain.toml ./
 # Keep the manager provided by the pinned image while installing the toolchain.
 RUN rustup toolchain install --profile minimal --no-self-update \
     && rustc --version | grep -F "rustc $(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml) "
+
+FROM build-toolchain AS build
 # From here a missing toolchain or component is a build error, not a silent
-# download (rustup 1.28+). `COPY . .` re-copies the identical file, so the
-# toolchain installed above is the one every later cargo resolves.
+# download (rustup 1.28+).
 ENV RUSTUP_AUTO_INSTALL=0
+# The stage above, or the published image standing in for it, must carry the
+# compiler this checkout names. Checked here, offline, before any per-commit
+# ARG or ENV: those carry the commit (its SHA, ref and time), and an
+# instruction after a changed one misses the cache.
+COPY rust-toolchain.toml ./
+RUN rustc --version | grep -F "rustc $(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml) " \
+    || { echo 'FATAL: the build-toolchain stage does not carry the compiler rust-toolchain.toml names.' >&2; \
+         echo 'Publish and pin a new toolchain image: docs/ci/RUST-TOOLCHAIN-IMAGE.md.' >&2; exit 1; }
 # `.git` is not in the build context (see .dockerignore), so the build script
 # can't derive the commit itself — CI passes it in, e.g.
 #   docker build --build-arg PLURX_BUILD_REF="$(git describe --tags --always --dirty)"
@@ -63,9 +82,9 @@ RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/
     --mount=type=cache,id=plurx-target-plurxd-${TARGETARCH},sharing=locked,target=/src/target-plurxd \
     --mount=type=cache,id=plurx-target-cluster-check-${TARGETARCH},sharing=locked,target=/src/target-cluster-check \
     find crates vendor -type f -exec touch {} + \
-    && ! cargo tree --locked -p plurxd -e features \
+    && ! cargo tree --locked -p plurxd -e features --features cluster \
         | grep -q 'cluster-read-cost-validation' \
-    && CARGO_TARGET_DIR=/src/target-plurxd cargo build --locked --release -p plurxd \
+    && CARGO_TARGET_DIR=/src/target-plurxd cargo build --locked --release -p plurxd --features cluster \
     && cp target-plurxd/release/plurxd /plurxd \
     && cp target-plurxd/release/plurxd.dwp /plurxd.dwp \
     && CARGO_TARGET_DIR=/src/target-cluster-check cargo build --locked --release -p plurx-cluster-check \

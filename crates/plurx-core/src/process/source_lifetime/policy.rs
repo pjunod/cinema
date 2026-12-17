@@ -1030,7 +1030,7 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Self {
-            let root = tempfile::tempdir().expect("fixture");
+            let root = crate::test_tempdir().expect("fixture");
             let data = root.path().join("data");
             let media = root.path().join("media");
             let tools = root.path().join("tools");

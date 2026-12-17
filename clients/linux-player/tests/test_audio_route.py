@@ -35,7 +35,7 @@ def sink(node_id, name, formats):
 
 
 RECEIVER = Route("hdmi", 8, ["AC3", "EAC3", "DTS", "TrueHD", "DTS-HD"])
-# The same receiver with the IEC carrier rates that let scoped Cinema claim passthrough.
+# The same receiver with the IEC carrier rates that let mpv claim passthrough.
 PROVED = Route("hdmi", 8, ["AC3", "EAC3", "DTS", "TrueHD"],
                [("ac3", 48000), ("eac3", 192000), ("dts", 48000), ("truehd", 192000)])
 SPEAKERS = Route("speakers", 2, [])
@@ -58,11 +58,11 @@ class RouteReading(unittest.TestCase):
 
     def test_iec958_ranges_select_only_supported_muxed_carriers(self):
         for rate, expected in (
-            ({"default": 48000, "min": 32000, "max": 192000}, {"truehd", "dts", "dts-hd-ma"}),
+            ({"default": 48000, "min": 32000, "max": 192000}, {"truehd", "dts"}),
             ({"default": 48000, "min": 32000, "max": 96000}, {"dts"}),
             ({"default": 48000, "min": 48000, "max": 192000, "step": 32000}, {"dts"}),
             ({"default": 48000, "alt1": 96000}, {"dts"}),
-            ({"default": 48000, "alt1": 192000}, {"truehd", "dts", "dts-hd-ma"}),
+            ({"default": 48000, "alt1": 192000}, {"truehd", "dts"}),
         ):
             with self.subTest(rate=rate):
                 objects = [metadata("receiver"), sink(6, "receiver", [RAW_8, dict(IEC, rate=rate)])]
@@ -216,7 +216,19 @@ class Claims(unittest.TestCase):
         caps = device_caps("t", split_truehd=True, route=SPEAKERS)
         for sink in caps["audio_sinks"]:
             self.assertEqual(sink["max_channels"], 2)
-            self.assertEqual(sink["evidence"]["decode_max_channels"], 8)
+            self.assertEqual(sink["evidence"]["decode_max_channels"],
+                             {"ac3": 6, "mp3": 2}.get(sink["codec"], 8))
+
+    def test_codec_ceiling_bounds_receiver_and_pcm_claims(self):
+        for route in (Route("pcm", 16), Route("iec", 8, ("AC3", "MPEG"),
+                                               (("ac3", 48000), ("mp3", 48000)))):
+            sinks = {s["codec"]: s for s in device_caps("t", route=route)["audio_sinks"]}
+            for codec, limit in (("ac3", 6), ("mp3", 2)):
+                self.assertEqual(sinks[codec]["max_channels"], limit)
+                self.assertEqual(sinks[codec]["evidence"]["decode_max_channels"], limit)
+                self.assertEqual(sinks[codec]["passthrough"], route.sink == "iec")
+            self.assertEqual(sinks["truehd"]["evidence"]["decode_max_channels"], 8)
+            self.assertEqual(sinks["flac"]["max_channels"], route.pcm_channels)
 
     def test_companion_claim_requires_an_explicit_iec958_rate(self):
         unknown_rate = Route("receiver", 6, ("TrueHD",))
@@ -240,7 +252,8 @@ class Claims(unittest.TestCase):
                 # The output route never lowers what mpv decodes: on stereo
                 # speakers the server still sends the surround layout.
                 for sink in caps["audio_sinks"]:
-                    self.assertEqual(sink["evidence"]["decode_max_channels"], 8)
+                    self.assertEqual(sink["evidence"]["decode_max_channels"],
+                                     {"ac3": 6, "mp3": 2}.get(sink["codec"], 8))
                 if passthrough:
                     self.assertEqual(truehd["sample_rates_hz"], [48000])
 
@@ -336,6 +349,18 @@ class MuxedSession(unittest.TestCase):
         controller._call = Mock(side_effect=replies)
         return controller
 
+    def test_direct_route_refreshes_the_next_decision_without_a_reload(self):
+        controller = self.playback("eac3", [])
+        controller.mode = "direct"
+        controller.caps_for = lambda route: device_caps("stock", route=route)
+        controller.routes = support.FakeRoutes(PROVED)
+        controller.clock = Mock(side_effect=[0, 10])
+        controller.replace_session = Mock()
+        controller.follow_route_claim()
+        controller.follow_route_claim()
+        controller.replace_session.assert_not_called()
+        self.assertEqual(controller.caps, device_caps("stock", route=PROVED))
+
     def test_muxed_hls_requests_copy_for_the_selected_soundtrack(self):
         for codec in ("truehd", "dts"):
             with self.subTest(codec=codec):
@@ -409,7 +434,8 @@ class Playback(LauncherCase):
         self.close_at(6)
         self.assertEqual(self.run_launcher(routes=support.FakeRoutes(RECEIVER)), 0)
         caps = self.server.calls("POST", pattern=r"/decision$")[0]["body"]["caps"]
-        self.assertEqual(caps, device_caps(caps["client"]["build"], native_dovi=caps["display"]["dolby_vision"]))
+        self.assertEqual(caps, device_caps(caps["client"]["build"], native_dovi=caps["display"]["dolby_vision"], route=RECEIVER))
+        self.assertFalse(any(s["passthrough"] for s in caps["audio_sinks"]))
         self.assertEqual(self.spdif_before_loads(), ["ac3,eac3,dts,dts-hd,truehd"])
         self.assertTrue(self.routes.started and self.routes.stopped)
 
@@ -449,7 +475,11 @@ class Playback(LauncherCase):
         self.close_at(8)
         with patch.object(Mpv, "set", set_property):
             self.assertEqual(self.run_launcher(routes=routes), 0)
-        self.assertEqual(attempts, ["", ""])
+        # The failed write is retried locally. Once the new PCM width
+        # settles, the replacement load applies the output policy again.
+        self.assertEqual(attempts, ["", "", ""])
+        self.assertEqual(self.spdif_before_loads(), [RECEIVER.mpv_audio_spdif, ""])
+        self.assertEqual(len(self.server.calls("POST", pattern=r"/hls/sessions$")), 2)
         self.assertFalse(any(c[:3] == ["set_property", "aid", "no"] for c in self.mpv.commands()))
 
     def test_audio_policy_is_reasserted_if_a_timed_out_write_applied(self):
@@ -482,7 +512,9 @@ class Playback(LauncherCase):
         self.assertTrue(self.server.revoked)
 
     def test_hls_follows_output_without_reselecting_audio_or_recreating_session(self):
-        routes = support.FakeRoutes(SPEAKERS)
+        # Equal PCM widths and no proven IEC rates keep the server claim
+        # unchanged even though mpv can now use the receiver locally.
+        routes = support.FakeRoutes(Route("speakers", 8))
         self.mpv.state.setdefault("props", {})["aid"] = 2
         self.mpv._write_state()
         self.clock.at(4, lambda: setattr(routes, "current", RECEIVER))
@@ -501,7 +533,7 @@ class Playback(LauncherCase):
 
 
 class RouteRenegotiation(LauncherCase):
-    """Scoped Cinema replaces its session once when a settled route changes its claim."""
+    """The launcher replaces its session once when a settled route changes its claim."""
 
     def run_scoped(self, routes):
         with patch("plurx_player.launcher.scoped_cinema", return_value=True):
@@ -551,6 +583,61 @@ class RouteRenegotiation(LauncherCase):
                   if s["codec"] == "eac3"]
         self.assertEqual(claims, [False, True, False])
 
+    def test_route_reversal_while_deciding_skips_creation(self):
+        routes = support.FakeRoutes(SPEAKERS)
+        self.burst_to(routes, 4, PROVED)
+        self.close_at(14)
+        decide = SessionPlayback.decide
+
+        def deciding(player):
+            decide(player)
+            if player.changing:
+                routes.current = SPEAKERS
+
+        with patch.object(SessionPlayback, "decide", deciding):
+            self.assertEqual(self.run_scoped(routes), 0)
+        self.assertEqual(len(self.server.calls("POST", pattern=r"/decision$")), 2)
+        self.assertEqual(len(self.server.sessions), 1)
+        self.assertEqual(sum(c[0] == "loadfile" for c in self.mpv.commands()), 1)
+
+    def test_reversed_route_during_create_discards_candidate_before_load(self):
+        self.check_reversal("create", 1)
+
+    def test_reversed_route_at_restart_restores_incumbent_without_refusal(self):
+        self.check_reversal("restart", 3)
+
+    def check_reversal(self, when, loads):
+        routes = support.FakeRoutes(SPEAKERS)
+        self.burst_to(routes, 4, PROVED)
+        self.close_at(14)
+        create = SessionPlayback.create_session
+        settle = SessionPlayback.settle_quality
+        attempts = []
+
+        def creating(player, position):
+            result = create(player, position)
+            if player.changing:
+                attempts.append(player)
+                if when == "create":
+                    routes.current = SPEAKERS
+            return result
+
+        def settling(player, error=None):
+            if when == "restart" and player.pending_quality and not error:
+                routes.current = SPEAKERS
+            return settle(player, error)
+
+        with patch.object(SessionPlayback, "create_session", creating), patch.object(
+                SessionPlayback, "settle_quality", settling):
+            self.assertEqual(self.run_scoped(routes), 0)
+        self.assertEqual(len(attempts), 1)
+        self.assertIsNone(attempts[0].route_refused)
+        self.assertEqual(len(self.server.sessions), 2)
+        deletes = self.server.calls("DELETE", pattern=r"/hls/[^/]+$")
+        self.assertEqual([c["path"].rsplit("/", 1)[-1] for c in deletes],
+                         [s["session_id"] for s in reversed(self.server.sessions)])
+        self.assertEqual(sum(c[0] == "loadfile" for c in self.mpv.commands()), loads)
+
     def test_a_refused_replacement_keeps_the_incumbent_and_is_not_retried(self):
         routes = support.FakeRoutes(SPEAKERS)
         self.server.create_status = [200, 503]
@@ -561,12 +648,20 @@ class RouteRenegotiation(LauncherCase):
         self.assertEqual(len(self.server.sessions), 1)
         self.assertEqual(sum(1 for c in self.mpv.commands() if c[0] == "loadfile"), 1)
 
-    def test_an_unscoped_player_only_follows_the_route_locally(self):
+    def test_unscoped_mpv_refreshes_the_route_without_claiming_scoped_carriers(self):
         routes = support.FakeRoutes(SPEAKERS)
         self.burst_to(routes, 4, PROVED)
         self.close_at(14)
         self.assertEqual(self.run_launcher(routes=routes), 0)
-        self.assertEqual(len(self.server.calls("POST", pattern=r"/hls/sessions$")), 1)
+        creates = self.server.calls("POST", pattern=r"/hls/sessions$")
+        self.assertEqual(len(creates), 2)
+        caps = creates[1]["body"]["caps"]
+        self.assertEqual(caps, self.server.calls("POST", pattern=r"/decision$")[-1]["body"]["caps"])
+        self.assertNotIn("hls_truehd_sample_entry", caps)
+        self.assertNotIn("hls_audio_sample_entries", caps)
+        self.assertNotIn("hls_audio_sinks", caps)
+        self.assertEqual({s["codec"] for s in caps["audio_sinks"] if s["passthrough"]},
+                         {"ac3", "eac3", "dts", "truehd"})
         writes = [c[2] for c in self.mpv.commands() if c[:2] == ["set_property", "audio-spdif"]]
         self.assertEqual(writes[-1], PROVED.mpv_audio_spdif)
 

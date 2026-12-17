@@ -1150,6 +1150,10 @@ fn ms_to_ticks(ms: i64, timescale: u32) -> u64 {
     ms.saturating_mul(u64::from(timescale)) / 1000
 }
 
+/// A shorter overhang belongs to the final video segment. The copy
+/// segmenter must use the same threshold when it sees the actual samples.
+pub(crate) const COPY_AUDIO_TAIL_TOLERANCE_MS: i64 = 50;
+
 fn append_audio_tail(
     entries: &mut Vec<PlanEntry>,
     tracks: &TrackDurations,
@@ -1157,8 +1161,7 @@ fn append_audio_tail(
     timescale: u32,
 ) {
     let tail_ms = tracks.audio_ms - tracks.video_ms;
-    // A tail under one grid tick is rounding, not a tail.
-    if tail_ms <= 50 || entries.is_empty() {
+    if tail_ms <= COPY_AUDIO_TAIL_TOLERANCE_MS || entries.is_empty() {
         return;
     }
     let ceiling = policy.max_ticks.max(1);

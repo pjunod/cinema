@@ -7,7 +7,13 @@ use crate::adaptive_resources::physical_graph::finite_pipes::FiniteRootPipes;
 use crate::adaptive_resources::{FamilyIdentity, ResourceLedger};
 use crate::fmp4::{CutPolicy, PromotionInputs, VideoCodec};
 use crate::process::priority::RegisteredChildControl;
-use crate::segplan::{PlanEntry, SegmentPlan};
+use crate::resource_custody::codec_v2::scratch::indexed_recovery::{
+    indexed_output_commitment, IndexedFileDigest,
+};
+use crate::segplan::SegmentPlan;
+use crate::vod_generation::indexed_avc::{
+    is_indexed_avc_promotion, run_bounded_indexed_avc, IndexedAvc, IndexedAvcRun,
+};
 use crate::vod_generation::{
     self, identity::InitIdentity, Failure, Generation, GenerationMemoryLimits, Outcome, Sink,
 };
@@ -33,24 +39,51 @@ pub(in crate::adaptive_resources::runtime) use telemetry::{history_basis, Histor
 
 /// Planning data only. Its fields cannot carry callbacks or native close facts.
 pub struct SoftwareAvcPumpPlan {
-    plan: SegmentPlan,
-    start_entry: u32,
-    audio_anchor: Option<u64>,
-    frame_ticks: u32,
-    video_origin: Option<u64>,
-    policy: CutPolicy,
-    memory: GenerationMemoryLimits,
+    mode: PumpMode,
     diagnostic_bytes: usize,
     metadata_bytes: usize,
-    encoded_process: String,
 }
+
+enum PumpMode {
+    Encoded(EncodedPumpPlan),
+    Indexed(IndexedAvc),
+}
+
+enum PumpExecution {
+    Encoded(EncodedPumpPlan, InitIdentity),
+    Indexed(IndexedAvcRun),
+}
+
+impl PumpExecution {
+    fn identity(&self) -> &InitIdentity {
+        match self {
+            Self::Encoded(_, identity) => identity,
+            Self::Indexed(run) => run.identity(),
+        }
+    }
+}
+
+struct EncodedPumpPlan {
+    plan: SegmentPlan,
+    start_entry: u32,
+    audio_anchor: u64,
+    frame_ticks: u32,
+    policy: CutPolicy,
+    memory: GenerationMemoryLimits,
+    process: String,
+}
+
 impl SoftwareAvcPumpPlan {
     /// Planning allocations already owned by this request. Parser, segmenter,
     /// and future output workspaces are accounted separately at admission.
     pub(in crate::adaptive_resources::runtime) fn requested_heap_bytes(&self) -> Option<usize> {
-        self.plan
-            .requested_heap_bytes()?
-            .checked_add(self.encoded_process.capacity())
+        match &self.mode {
+            PumpMode::Encoded(encoded) => encoded
+                .plan
+                .requested_heap_bytes()?
+                .checked_add(encoded.process.capacity()),
+            PumpMode::Indexed(indexed) => indexed.requested_heap_bytes(),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -101,25 +134,64 @@ impl SoftwareAvcPumpPlan {
             .start_ticks as f64
             / f64::from(plan.timescale);
         let result = Self {
-            plan,
-            start_entry,
-            audio_anchor: Some(crate::transcode::vod_audio_anchor(start_seconds)),
-            frame_ticks: grid.denominator,
-            video_origin: None,
-            policy,
-            memory,
+            mode: PumpMode::Encoded(EncodedPumpPlan {
+                plan,
+                start_entry,
+                audio_anchor: crate::transcode::vod_audio_anchor(start_seconds),
+                frame_ticks: grid.denominator,
+                policy,
+                memory,
+                process: encoded_process,
+            }),
             diagnostic_bytes,
             metadata_bytes,
-            encoded_process,
         };
         result.minimum_memory_bytes()?;
         Ok(result)
     }
 
+    pub(super) fn new_indexed(
+        indexed: IndexedAvc,
+        diagnostic_bytes: usize,
+        metadata_bytes: usize,
+    ) -> io::Result<Self> {
+        if !(1..=64 * 1024).contains(&diagnostic_bytes)
+            || !(1024..=64 * 1024).contains(&metadata_bytes)
+        {
+            return Err(invalid("invalid finite indexed AVC writer partitions"));
+        }
+        let result = Self {
+            mode: PumpMode::Indexed(indexed),
+            diagnostic_bytes,
+            metadata_bytes,
+        };
+        result.minimum_memory_bytes()?;
+        Ok(result)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn bind_indexed_command(
+        &mut self,
+        source: &crate::segplan::SourceIdentity,
+        binding: [u8; 32],
+    ) -> io::Result<[u8; 32]> {
+        match &mut self.mode {
+            PumpMode::Indexed(indexed) => indexed.bind_command(source, binding),
+            PumpMode::Encoded(_) => Err(invalid("an indexed command requires an indexed pump")),
+        }
+    }
+
+    pub(super) fn matches_indexed_command(&self, binding: [u8; 32]) -> bool {
+        matches!(&self.mode, PumpMode::Indexed(indexed) if indexed.matches_command(binding))
+    }
+
     /// The plan entry this producer starts at. A nonzero entry produces
     /// only the suffix from it; such output is never a complete title.
     pub fn start_entry(&self) -> u32 {
-        self.start_entry
+        match &self.mode {
+            PumpMode::Encoded(encoded) => encoded.start_entry,
+            PumpMode::Indexed(_) => 0,
+        }
     }
 
     pub(super) fn matches_clock(
@@ -127,17 +199,32 @@ impl SoftwareAvcPumpPlan {
         grid: crate::transcode::VodFrameGrid,
         start_seconds: f64,
     ) -> bool {
-        self.plan.timescale == grid.numerator
-            && self.frame_ticks == grid.denominator
-            && self.video_origin.is_none()
-            && self.plan.entry(self.start_entry).is_some_and(|entry| {
-                entry.start_ticks as f64 / f64::from(self.plan.timescale) == start_seconds
-            })
-            && self.audio_anchor == Some(crate::transcode::vod_audio_anchor(start_seconds))
+        let PumpMode::Encoded(encoded) = &self.mode else {
+            return false;
+        };
+        encoded.plan.timescale == grid.numerator
+            && encoded.frame_ticks == grid.denominator
+            && encoded
+                .plan
+                .entry(encoded.start_entry)
+                .is_some_and(|entry| {
+                    entry.start_ticks as f64 / f64::from(encoded.plan.timescale) == start_seconds
+                })
+            && encoded.audio_anchor == crate::transcode::vod_audio_anchor(start_seconds)
+    }
+
+    fn memory(&self) -> GenerationMemoryLimits {
+        match &self.mode {
+            PumpMode::Encoded(encoded) => encoded.memory,
+            PumpMode::Indexed(indexed) => indexed.limits(),
+        }
     }
 
     pub(super) fn segment_count(&self) -> usize {
-        self.plan.entries.len()
+        match &self.mode {
+            PumpMode::Encoded(encoded) => encoded.plan.entries.len(),
+            PumpMode::Indexed(indexed) => indexed.plan().entries.len(),
+        }
     }
 
     /// Runtime/allocator overhead and the producer peak outside the
@@ -153,38 +240,39 @@ impl SoftwareAvcPumpPlan {
     /// one fixed event mailbox and both identity copies. This is requested
     /// storage, not an upper bound on task/native memory.
     pub(in crate::adaptive_resources) fn minimum_memory_bytes(&self) -> io::Result<u64> {
+        let memory = self.memory();
+        let marker = match &self.mode {
+            PumpMode::Encoded(encoded) => encoded.process.len() + 1,
+            PumpMode::Indexed(_) => 0,
+        };
         let total = size_of::<SoftwarePump>()
             .checked_add(size_of::<SoftwareVodEvents>())
-            .and_then(|n| {
-                n.checked_add(
-                    self.plan
-                        .entries
-                        .capacity()
-                        .checked_mul(size_of::<PlanEntry>())?,
-                )
-            })
-            .and_then(|n| n.checked_add(self.encoded_process.capacity()))
-            .and_then(|n| n.checked_add(self.memory.reader.buffer_bytes))
-            .and_then(|n| n.checked_add(self.memory.read_chunk_bytes))
-            .and_then(|n| n.checked_add(self.memory.retained_fragment_memory_bytes))
+            .and_then(|n| n.checked_add(self.requested_heap_bytes()?))
+            .and_then(|n| n.checked_add(memory.reader.buffer_bytes))
+            .and_then(|n| n.checked_add(memory.read_chunk_bytes))
+            .and_then(|n| n.checked_add(memory.retained_fragment_memory_bytes))
             // Muxer init, served init and engine replay can coexist. The
             // initial parser itself is dropped before the engine is entered.
-            .and_then(|n| n.checked_add(self.memory.init_memory_bytes))
-            .and_then(|n| n.checked_add(self.memory.segmenter.merge.workspace_bytes))
-            .and_then(|n| n.checked_add(self.memory.segmenter.merge.output_bytes))
-            .and_then(|n| n.checked_add(self.memory.segmenter.prefix_memory_bytes))
-            .and_then(|n| n.checked_add(self.memory.segmenter.split_memory_bytes))
-            .and_then(|n| n.checked_add(self.memory.segmenter.published_batch_bytes))
-            .and_then(|n| {
-                self.plan
-                    .entries
-                    .len()
-                    .checked_mul(size_of::<u64>())
-                    .and_then(|b| n.checked_add(b))
-            })
+            .and_then(|n| n.checked_add(memory.init_memory_bytes))
+            .and_then(|n| n.checked_add(memory.segmenter.merge.workspace_bytes))
+            .and_then(|n| n.checked_add(memory.segmenter.merge.output_bytes))
+            .and_then(|n| n.checked_add(memory.segmenter.prefix_memory_bytes))
+            .and_then(|n| n.checked_add(memory.segmenter.split_memory_bytes))
+            .and_then(|n| n.checked_add(memory.segmenter.published_batch_bytes))
+            .and_then(|n| n.checked_add(self.segment_count().checked_mul(size_of::<u64>())?))
+            .and_then(|n| n.checked_add(marker))
             .and_then(|n| n.checked_add(self.diagnostic_bytes))
             .and_then(|n| n.checked_add(self.metadata_bytes))
             .and_then(|n| n.checked_add(initial_event_requested_bytes()?))
+            // In-flight indexed digests, the synced segment slot, and
+            // commitment carried by the task result and compact summaries.
+            .and_then(|n| {
+                n.checked_add(size_of::<
+                    Option<([u8; 32], IndexedFileDigest, IndexedFileDigest)>,
+                >())
+            })
+            .and_then(|n| n.checked_add(size_of::<std::sync::Mutex<Option<IndexedFileDigest>>>()))
+            .and_then(|n| n.checked_add(3 * size_of::<Option<[u8; 32]>>()))
             .ok_or_else(overflow)?;
         u64::try_from(total).map_err(|_| overflow())
     }
@@ -204,9 +292,9 @@ pub enum SoftwareVodEvent {
     },
 }
 
-// identity::digest formats two SHA-256 digests as 64-byte hex strings. AVC
-// always establishes with empty/default promotion facts. The original and one
-// Initialized clone coexist; no parameter-set Vec backing may enter this path.
+// identity::digest formats two SHA-256 digests as 64-byte hex strings. The
+// original and one Initialized clone coexist. Indexed AVC can carry the
+// sealed scan bit, with no backing storage for promotion facts.
 const IDENTITY_DIGEST_BYTES: usize = 64;
 const LIVE_IDENTITY_COPIES: usize = 2;
 
@@ -220,13 +308,13 @@ fn initial_event_requested_bytes() -> Option<usize> {
         )
 }
 
-fn initialized_event(identity: &InitIdentity) -> io::Result<SoftwareVodEvent> {
+fn initialized_event(identity: &InitIdentity, encoded: bool) -> io::Result<SoftwareVodEvent> {
     if identity.muxer_init.len() != IDENTITY_DIGEST_BYTES
         || identity.served_init.len() != IDENTITY_DIGEST_BYTES
         || identity.muxer_init.capacity() != IDENTITY_DIGEST_BYTES
         || identity.served_init.capacity() != IDENTITY_DIGEST_BYTES
-        || identity.promotion != PromotionInputs::default()
-        || identity.promotion.requested_heap_bytes() != Some(0)
+        || !is_indexed_avc_promotion(&identity.promotion)
+        || (encoded && identity.promotion.indexed_hdr10_metadata)
     {
         return Err(invalid(
             "finite AVC event identity exceeds its requested partition",
@@ -247,6 +335,7 @@ pub(in crate::adaptive_resources) struct SoftwarePump {
 }
 pub(in crate::adaptive_resources) struct PumpFinished {
     pub outcome: Outcome,
+    indexed_output: Option<[u8; 32]>,
     pub diagnostics: Diagnostics,
     pub completed_output: bool,
     pub kill_error: Option<io::ErrorKind>,
@@ -275,6 +364,7 @@ pub enum FiniteWriterFailureKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FiniteWriterCompletion {
     pub outcome: FiniteWriterOutcome,
+    pub(crate) indexed_output: Option<[u8; 32]>,
     pub produced_through: Option<u32>,
     pub completed_output: bool,
     pub diagnostic_bytes: usize,
@@ -306,6 +396,7 @@ impl PumpFinished {
         };
         FiniteWriterCompletion {
             outcome,
+            indexed_output: self.indexed_output,
             produced_through,
             completed_output: self.completed_output,
             diagnostic_bytes: self.diagnostics.bytes.len(),
@@ -330,16 +421,16 @@ impl SoftwarePump {
         if !output.has_encoded_process_metadata() {
             return Err(invalid("ordinary AVC requires encoded-process metadata"));
         }
-        Ok(Self::from_encoded_output(
+        Ok(Self::from_validated_output(
             output,
             plan,
             Arc::new(FiniteControl::new()),
         ))
     }
 
-    /// The fixed preparation builder validates the encoded marker before R
+    /// The fixed preparation builder validates the output marker before R
     /// acceptance. Binding that same output performs no fallible validation.
-    pub(in crate::adaptive_resources::runtime) fn from_encoded_output(
+    pub(in crate::adaptive_resources::runtime) fn from_validated_output(
         output: FiniteOutput,
         plan: SoftwareAvcPumpPlan,
         stop: Arc<FiniteControl>,
@@ -379,9 +470,10 @@ impl SoftwarePump {
             self.produce(pipes.stdout, control),
             drain(pipes.stderr, diagnostic_bytes, control)
         );
-        let (outcome, completed_output, kill_error) = production;
+        let (outcome, indexed_output, completed_output, kill_error) = production;
         PumpFinished {
             outcome,
+            indexed_output,
             diagnostics,
             completed_output,
             kill_error,
@@ -391,12 +483,13 @@ impl SoftwarePump {
         self,
         mut stdout: super::super::super::physical_graph::finite_pipes::FinitePipeReader,
         control: RegisteredChildControl,
-    ) -> (Outcome, bool, Option<io::ErrorKind>) {
+    ) -> (Outcome, Option<[u8; 32]>, bool, Option<io::ErrorKind>) {
         let complete = AtomicBool::new(false);
-        let outcome = match self.produce_inner(&mut stdout, &complete, control).await {
-            Ok(outcome) => outcome,
-            Err(error) => Outcome::Failed(Failure::Sink(error)),
-        };
+        let (outcome, indexed_output) =
+            match self.produce_inner(&mut stdout, &complete, control).await {
+                Ok(result) => result,
+                Err(error) => (Outcome::Failed(Failure::Sink(error)), None),
+            };
         // Signal the original launcher registration before waiting for stderr.
         // The original ChildJob stays in graph custody; a PID lookup is absent.
         let kill_error =
@@ -405,14 +498,19 @@ impl SoftwarePump {
             } else {
                 None
             };
-        (outcome, complete.load(Ordering::Acquire), kill_error)
+        (
+            outcome,
+            indexed_output,
+            complete.load(Ordering::Acquire),
+            kill_error,
+        )
     }
     async fn produce_inner(
         self,
         stdout: &mut crate::adaptive_resources::physical_graph::finite_pipes::FinitePipeReader,
         complete: &AtomicBool,
         control: RegisteredChildControl,
-    ) -> io::Result<Outcome> {
+    ) -> io::Result<(Outcome, Option<[u8; 32]>)> {
         #[cfg(target_os = "linux")]
         let telemetry = FiniteTelemetry::new(
             self.history_context,
@@ -427,52 +525,60 @@ impl SoftwarePump {
             blocked_since: None,
             first_output_seen: false,
         };
-        let mut muxer = super::initial_unit::read_initial_unit(
-            &mut stdout,
-            self.plan.memory.reader,
-            self.plan.memory.read_chunk_bytes,
-        )
-        .await?;
+        let memory = self.plan.memory();
+        let indexed_binding = match &self.plan.mode {
+            PumpMode::Encoded(_) => None,
+            PumpMode::Indexed(indexed) => Some(indexed.command_binding().ok_or_else(|| {
+                invalid("indexed writer is missing its approved command binding")
+            })?),
+        };
+        let encoded = indexed_binding.is_none();
+        if self.output.has_encoded_process_metadata() != encoded {
+            return Err(invalid("finite output marker differs from writer mode"));
+        }
+        let mut muxer = read_avc_init(&mut stdout, memory).await?;
         tracing::debug!(
             target: "plurx_core::adaptive_resources::finite_startup",
             phase = "init_read",
             "original finite producer startup"
         );
-        if muxer
-            .resident_memory_bytes()
-            .ok()
-            .and_then(|n| n.checked_mul(4))
-            .is_none_or(|n| n > self.plan.memory.init_memory_bytes)
-        {
-            return Err(invalid("finite AVC init partition exceeded"));
-        }
-        if muxer
-            .video()
-            .is_none_or(|video| video.codec != Some(VideoCodec::H264))
-        {
-            return Err(invalid(
-                "software AVC pump received a different video codec",
-            ));
-        }
-        let identity = InitIdentity::establish(&muxer, PromotionInputs::default())
-            .map_err(io::Error::other)?;
+        let first_entry = self.plan.start_entry();
+        let execution = match self.plan.mode {
+            PumpMode::Encoded(encoded) => PumpExecution::Encoded(
+                encoded,
+                InitIdentity::establish(&muxer, PromotionInputs::default())
+                    .map_err(io::Error::other)?,
+            ),
+            PumpMode::Indexed(indexed) => match indexed.with_init(&muxer) {
+                Ok(checked) => PumpExecution::Indexed(checked),
+                Err(error) => {
+                    return Ok((
+                        Outcome::Failed(Failure::SealedInit(error.to_string())),
+                        None,
+                    ))
+                }
+            },
+        };
+        let identity = execution.identity();
         let mut served = identity
             .served_init_for(&muxer)
             .map_err(|error| io::Error::other(error.to_string()))?;
-        let mut marker = Vec::with_capacity(self.plan.encoded_process.len() + 1);
-        marker.extend_from_slice(self.plan.encoded_process.as_bytes());
-        marker.push(b'\n');
-        self.output
-            .validate_sources()
-            .await
-            .map_err(io::Error::other)?;
-        publish_file(
-            &self.output,
-            FiniteFile::EncodedProcessMetadata,
-            &mut marker,
-            deadline()?,
-        )
-        .await?;
+        if let PumpExecution::Encoded(encoded, _) = &execution {
+            let mut marker = Vec::with_capacity(encoded.process.len() + 1);
+            marker.extend_from_slice(encoded.process.as_bytes());
+            marker.push(b'\n');
+            self.output
+                .validate_sources()
+                .await
+                .map_err(io::Error::other)?;
+            publish_file(
+                &self.output,
+                FiniteFile::EncodedProcessMetadata,
+                &mut marker,
+                deadline()?,
+            )
+            .await?;
+        }
         self.output
             .validate_sources()
             .await
@@ -493,6 +599,13 @@ impl SoftwarePump {
             },
         )
         .map_err(io::Error::other)?;
+        let indexed_headers = indexed_binding.map(|binding| {
+            (
+                binding,
+                IndexedFileDigest::from_bytes(&served.bytes),
+                IndexedFileDigest::from_bytes(&metadata.bytes),
+            )
+        });
         publish_file(
             &self.output,
             FiniteFile::IdentityMetadata,
@@ -524,67 +637,81 @@ impl SoftwarePump {
         let deferred_init = if defer_init {
             // The trial is private until it verifies service. Its first
             // segment can sync the same init files before either event.
-            Some(initialized_event(&identity)?)
+            Some(initialized_event(identity, encoded)?)
         } else {
-            sync_files(
-                &self.output,
-                [
-                    FiniteFile::EncodedProcessMetadata,
-                    FiniteFile::IdentityMetadata,
-                    FiniteFile::Init,
-                ],
-                init_deadline,
-            )
-            .await?;
+            if encoded {
+                sync_files(
+                    &self.output,
+                    [
+                        FiniteFile::EncodedProcessMetadata,
+                        FiniteFile::IdentityMetadata,
+                        FiniteFile::Init,
+                    ],
+                    init_deadline,
+                )
+                .await?;
+            } else {
+                sync_files(
+                    &self.output,
+                    [FiniteFile::IdentityMetadata, FiniteFile::Init],
+                    init_deadline,
+                )
+                .await?;
+            }
             self.output
                 .validate_sources()
                 .await
                 .map_err(io::Error::other)?;
-            announce_init(&self.events, initialized_event(&identity)?).await?;
+            announce_init(&self.events, initialized_event(identity, encoded)?).await?;
             None
         };
-        let generation = Generation {
-            plan: self.plan.plan,
-            index: None,
-            landing_clock: None,
-            encoded_audio_anchor: self.plan.audio_anchor,
-            source_audio: None,
-            encoded_frame_ticks: Some(self.plan.frame_ticks),
-            encoded_video_origin: self.plan.video_origin,
-            identity,
-            convert_dolby_vision: false,
-            dv_refit: None,
-            // An H.264 writer: HDR10+ rides in HEVC, so none is carried.
-            hdr10plus: None,
-            hdr10plus_copy: None,
-            retain_hevc_parameter_sets: false,
-            start_entry: self.plan.start_entry,
-            policy: self.plan.policy,
-            // The finite reader is bounded by its explicit partition.
-            parser_input_bytes: self.plan.memory.reader.buffer_bytes,
-        };
-        // Replay precisely the actual init; the bounded initial reader has not
-        // consumed the first fragment. No reopened source or reconstructed init.
-        let replay = std::io::Cursor::new(std::mem::take(&mut muxer.bytes)).chain(stdout);
+        let replay = replay_avc_init(&mut muxer, stdout);
         drop(muxer);
         let sink = FiniteSink {
             output: &self.output,
             events: &self.events,
             stop: &self.stop,
             complete,
-            first_entry: self.plan.start_entry,
+            first_entry,
+            encoded,
             deferred_init: std::sync::Mutex::new(deferred_init),
+            segment_zero: std::sync::Mutex::new(None),
             #[cfg(target_os = "linux")]
             telemetry: std::sync::Mutex::new(telemetry),
         };
-        let outcome = vod_generation::run_bounded(
-            replay,
-            generation,
-            &sink,
-            "finite-software-vod",
-            self.plan.memory,
-        )
-        .await;
+        let outcome = match execution {
+            PumpExecution::Encoded(encoded, identity) => {
+                let generation = Generation {
+                    plan: encoded.plan,
+                    index: None,
+                    landing_clock: None,
+                    encoded_audio_anchor: Some(encoded.audio_anchor),
+                    source_audio: None,
+                    encoded_frame_ticks: Some(encoded.frame_ticks),
+                    encoded_video_origin: None,
+                    identity,
+                    convert_dolby_vision: false,
+                    dv_refit: None,
+                    hdr10plus: None,
+                    hdr10plus_copy: None,
+                    retain_hevc_parameter_sets: false,
+                    start_entry: encoded.start_entry,
+                    policy: encoded.policy,
+                    parser_input_bytes: memory.reader.buffer_bytes,
+                };
+                vod_generation::run_bounded(
+                    replay,
+                    generation,
+                    &sink,
+                    "finite-software-vod",
+                    memory,
+                )
+                .await
+            }
+            PumpExecution::Indexed(indexed) => {
+                run_bounded_indexed_avc(replay, indexed, &sink, "finite-indexed-avc").await
+            }
+        };
         #[cfg(target_os = "linux")]
         let recorded_history = {
             sink.telemetry
@@ -596,8 +723,65 @@ impl SoftwarePump {
         if let Some(history) = recorded_history {
             telemetry::persist_history(history).await;
         }
-        Ok(outcome)
+        let indexed_output = match (indexed_headers, &outcome) {
+            (
+                Some((binding, init, identity)),
+                Outcome::Ran {
+                    produced_through: Some(0),
+                },
+            ) if complete.load(Ordering::Acquire) => {
+                let segment = sink
+                    .segment_zero
+                    .into_inner()
+                    .map_err(|_| io::Error::other("indexed segment evidence unavailable"))?
+                    .ok_or_else(|| {
+                        invalid("indexed output completed without synced segment evidence")
+                    })?;
+                Some(indexed_output_commitment(binding, init, identity, segment))
+            }
+            _ => None,
+        };
+        Ok((outcome, indexed_output))
     }
+}
+
+async fn read_avc_init(
+    stdout: &mut (impl tokio::io::AsyncRead + Unpin),
+    memory: GenerationMemoryLimits,
+) -> io::Result<crate::fmp4::Init> {
+    let muxer =
+        super::initial_unit::read_initial_unit(stdout, memory.reader, memory.read_chunk_bytes)
+            .await?;
+    if muxer
+        .resident_memory_bytes()
+        .ok()
+        .and_then(|n| n.checked_mul(4))
+        .is_none_or(|n| n > memory.init_memory_bytes)
+    {
+        return Err(invalid("finite AVC init partition exceeded"));
+    }
+    if muxer
+        .video()
+        .is_none_or(|video| video.codec != Some(VideoCodec::H264))
+        || muxer.tracks.iter().any(|track| {
+            track.kind == crate::fmp4::TrackKind::Video
+                && (track.codec != Some(VideoCodec::H264) || track.dolby_vision_config)
+        })
+    {
+        return Err(invalid(
+            "software AVC pump received a different video codec",
+        ));
+    }
+    Ok(muxer)
+}
+
+/// Replay exactly what was read from the original pipe. The bounded initial
+/// reader stops before consuming any of its first media fragment.
+fn replay_avc_init<R: tokio::io::AsyncRead + Unpin>(
+    muxer: &mut crate::fmp4::Init,
+    stdout: R,
+) -> tokio::io::Chain<std::io::Cursor<Vec<u8>>, R> {
+    std::io::Cursor::new(std::mem::take(&mut muxer.bytes)).chain(stdout)
 }
 
 struct FiniteSink<'a> {
@@ -606,13 +790,18 @@ struct FiniteSink<'a> {
     stop: &'a FiniteControl,
     complete: &'a AtomicBool,
     first_entry: u32,
+    encoded: bool,
     deferred_init: std::sync::Mutex<Option<SoftwareVodEvent>>,
+    segment_zero: std::sync::Mutex<Option<IndexedFileDigest>>,
     #[cfg(target_os = "linux")]
     telemetry: std::sync::Mutex<FiniteTelemetry>,
 }
 impl Sink for FiniteSink<'_> {
     async fn materialize(&self, entry: u32, mut bytes: Vec<u8>) -> io::Result<()> {
         use sha2::Digest as _;
+        if !self.encoded && entry != 0 {
+            return Err(invalid("indexed writer only publishes segment zero"));
+        }
         let count = u64::try_from(bytes.len()).map_err(|_| overflow())?;
         let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
         let entered_publish = Instant::now();
@@ -628,22 +817,43 @@ impl Sink for FiniteSink<'_> {
                     "finite init cannot sync with a different first segment",
                 ));
             }
-            publish(
-                self.output,
-                segment,
-                &mut bytes,
-                self.stop,
-                [
-                    FiniteFile::EncodedProcessMetadata,
-                    FiniteFile::IdentityMetadata,
-                    FiniteFile::Init,
+            if self.encoded {
+                publish(
+                    self.output,
                     segment,
-                ],
-            )
-            .await?;
+                    &mut bytes,
+                    self.stop,
+                    [
+                        FiniteFile::EncodedProcessMetadata,
+                        FiniteFile::IdentityMetadata,
+                        FiniteFile::Init,
+                        segment,
+                    ],
+                )
+                .await?;
+            } else {
+                publish(
+                    self.output,
+                    segment,
+                    &mut bytes,
+                    self.stop,
+                    [FiniteFile::IdentityMetadata, FiniteFile::Init, segment],
+                )
+                .await?;
+            }
             announce_init(self.events, initialized).await?;
         } else {
             publish(self.output, segment, &mut bytes, self.stop, [segment]).await?;
+        }
+        if !self.encoded {
+            let mut evidence = self
+                .segment_zero
+                .lock()
+                .map_err(|_| io::Error::other("indexed segment evidence unavailable"))?;
+            *evidence = Some(IndexedFileDigest {
+                len: count,
+                sha256: digest,
+            });
         }
         if entry == self.first_entry {
             #[cfg(target_os = "linux")]
@@ -900,3 +1110,6 @@ fn overflow() -> io::Error {
 
 #[cfg(test)]
 mod memory_tests;
+
+#[cfg(test)]
+mod indexed_tests;
