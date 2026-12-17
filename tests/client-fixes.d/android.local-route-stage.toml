@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.local-route-stage"
+commits = ["e4a6bce7718db58072c567c8c1f6df5354208e9b"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "private suspend fun stageLocalRoute("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AudioRouteReopenTest.kt"
+test_anchor = "fun aLocalHandoffWaitsForTheAlignedFrameAndHonoursSeekability()"
