@@ -253,7 +253,7 @@ struct PlayerPlaybackInfoSource {
             // Drawn as the comparison's Sent column from `sent_stream`.
             return nil
         case "device_audio":
-            let route = AudioRouteFacts.current().displayText
+            let route = AudioRouteFacts.currentOutputText()
             return route.isEmpty ? nil : PlaybackInfoReading(value: route, note: "Reported by the device")
         case "delivered_audio":
             let row = PlayerView.deliveredAudioRow(controller.deliveredAudioForSelectedTrack)
