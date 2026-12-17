@@ -1,0 +1,7 @@
+[[fixes]]
+id = "apple.synchronized-caption-visibility"
+commits = ["44e027cde39fa30eadbd5486dc5749299ca9d12a"]
+source = "clients/apple/Sources/PlayerSurface.swift"
+source_anchor = "visibility.isRemovedOnCompletion = false"
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "func testSynchronizedTextRebindsToSuccessorOriginAndTeardownRemovesIt()"

@@ -2678,6 +2678,14 @@ struct PlaybackRecoveryMonitor: Equatable {
 struct SubtitleRenditionOption: Equatable {
     var languageTag: String?
     var displayName: String
+    var authoredTitles: [String] = []
+
+    // AVFoundation can localize displayName and omit the identifying suffix.
+    // An ambiguous authored name cannot prove a saved track's identity.
+    var renditionName: String? {
+        if authoredTitles.isEmpty { return displayName }
+        return authoredTitles.count == 1 ? authoredTitles.first : nil
+    }
 }
 
 /// What one subtitle selection costs: media selection inside the current item,

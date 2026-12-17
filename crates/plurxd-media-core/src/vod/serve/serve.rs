@@ -471,7 +471,7 @@ impl VodServe {
             .or(audio_delivery);
         Some(VodHlsFacts {
             vod_copy_layout,
-            file: rendition.recipe.file.clone(),
+            file: self.response_owner_file(&owner),
             audio_index: audio_recipe.audio_index,
             aac: audio_recipe.aac
                 && !audio_recipe

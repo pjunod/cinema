@@ -9271,7 +9271,7 @@ final class PlayerController: ObservableObject {
         let name = quotedAttributeValue(names[ordinal])
         let tag = languageCode(subtitleLanguageTag(track.language))
         let named = options.indices.filter {
-            options[$0].displayName == name && languageCode(options[$0].languageTag) == tag
+            options[$0].renditionName == name && languageCode(options[$0].languageTag) == tag
         }
         // A saved track retains its identity after the AI viewer releases its
         // overlay. A same-language fallback during a later prepared replacement
@@ -9562,7 +9562,9 @@ final class PlayerController: ObservableObject {
         let descriptors = options.map {
             SubtitleRenditionOption(
                 languageTag: $0.extendedLanguageTag,
-                displayName: $0.displayName
+                displayName: $0.displayName,
+                authoredTitles: $0.commonMetadata.filter { $0.commonKey == .commonKeyTitle }
+                    .map { $0.stringValue ?? "" }
             )
         }
         var resolved = false
