@@ -9,7 +9,8 @@ use plurx_core::cluster::coordination::{
 };
 use plurx_core::domain::{ItemKind, LibraryKind, MetadataPatch, NewItem, NewLibrary};
 use plurx_core::store::binge::{
-    BingeEpisode, BingePlanEvent, NewBingeInvitation, BINGE_CAPABILITY,
+    BingeEpisode, BingeMemberState, BingePlanEvent, BingeStartOutcome, BingeStartRequest,
+    NewBingeInvitation, BINGE_CAPABILITY, START_INTENT_TTL_SECS,
 };
 use plurx_core::store::{OutboxEntry, SqliteStore};
 use serde_json::{json, Value};
@@ -740,4 +741,186 @@ async fn the_mirror_waits_for_every_node_to_advertise_binge() {
         vec![mirror(41, Some(95_396), None)],
         "a rollback stops the poller but clears nothing"
     );
+}
+
+/// Deliver every due row as Curator accepting it.
+async fn deliver_all(store: &dyn Store) {
+    for entry in store.due_watched(50).await.expect("claim") {
+        store
+            .settle_watched(&OutboxEntry {
+                attempts: 1,
+                status: "ok".into(),
+                next_at: 0,
+                ..entry
+            })
+            .await
+            .expect("settle");
+    }
+}
+
+/// A delivered start becomes membership when the per-show read names its
+/// sender as the requester of the plan: the poller makes the requested
+/// member with its join marker and, the same poll, reads them by id and
+/// activates them. Someone else's earlier start on the show is absorbed.
+#[tokio::test]
+async fn the_poller_turns_a_delivered_start_into_membership() {
+    let store = memory_store();
+    let (show, _) = planned_show(store.as_ref()).await;
+    let starter = user(store.as_ref(), "sam", false).await;
+    let other = user(store.as_ref(), "mia", false).await;
+    let starter_wire = wire(store.as_ref(), starter).await;
+    wire(store.as_ref(), other).await;
+    let at = now() - 60;
+    for (id, who) in [("s_sam", starter), ("s_mia", other)] {
+        assert_eq!(
+            store
+                .binge_start(&BingeStartRequest {
+                    start_id: id,
+                    user_id: who,
+                    show_item: show,
+                    from: FROM,
+                    invitations: &[],
+                    at,
+                })
+                .await
+                .expect("start"),
+            BingeStartOutcome::Started { invitations: 0 }
+        );
+    }
+    deliver_all(store.as_ref()).await;
+    let requester = starter_wire.clone();
+    let received = Received::default();
+    let base = curator_fake(
+        script(move |body| {
+            if body.get("kind").is_none() {
+                ok(json!({"plans": [], "plan_shows": [{"plan_id": 41, "tmdb": 95_396}]}))
+            } else if body.get("user_id").is_some() {
+                ok(json!({"matched": true, "plan_id": 41, "state": "active",
+                          "requested_by": {"user_id": requester},
+                          "members": [{"user_id": requester, "state": "active"}]}))
+            } else {
+                ok(json!({"matched": true, "plan_id": 41, "state": "active",
+                          "requested_by": {"user_id": requester}}))
+            }
+        }),
+        Arc::clone(&received),
+        false,
+    )
+    .await;
+    pair(store.as_ref(), &base).await;
+
+    poll_once(store.as_ref()).await.expect("poll");
+    let members = store.binge_members(41).await.expect("members");
+    assert_eq!(members.len(), 1);
+    assert_eq!(
+        (members[0].user_id, members[0].state),
+        (starter, BingeMemberState::Active)
+    );
+    assert!(store
+        .binge_start_intents(starter)
+        .await
+        .expect("intents")
+        .is_empty());
+    assert!(
+        store
+            .binge_start_intents(other)
+            .await
+            .expect("intents")
+            .is_empty(),
+        "an earlier start on the show was absorbed"
+    );
+}
+
+/// Starts expire only after a supported poll: an older Curator's answer
+/// leaves them alone.
+#[tokio::test]
+async fn starts_expire_only_on_a_supported_poll() {
+    let store = memory_store();
+    let (show, _) = planned_show(store.as_ref()).await;
+    let starter = user(store.as_ref(), "sam", false).await;
+    wire(store.as_ref(), starter).await;
+    store
+        .binge_start(&BingeStartRequest {
+            start_id: "s_old",
+            user_id: starter,
+            show_item: show,
+            from: FROM,
+            invitations: &[],
+            at: now() - START_INTENT_TTL_SECS - 60,
+        })
+        .await
+        .expect("start");
+    let supported = Arc::new(AtomicBool::new(false));
+    let answers = Arc::clone(&supported);
+    let base = curator_fake(
+        script(move |_| {
+            if answers.load(Ordering::SeqCst) {
+                ok(json!({"plans": [], "plan_shows": []}))
+            } else {
+                ok(json!({"matched": false}))
+            }
+        }),
+        Received::default(),
+        false,
+    )
+    .await;
+    pair(store.as_ref(), &base).await;
+    poll_once(store.as_ref()).await.expect("unsupported poll");
+    assert_eq!(
+        store
+            .binge_start_intents(starter)
+            .await
+            .expect("kept")
+            .len(),
+        1
+    );
+    supported.store(true, Ordering::SeqCst);
+    poll_once(store.as_ref()).await.expect("poll");
+    assert!(store
+        .binge_start_intents(starter)
+        .await
+        .expect("expired")
+        .is_empty());
+}
+
+/// An admin's read says `"admin": true`; a member's does not, and the cache
+/// can be told to forget a show after a write.
+#[tokio::test]
+async fn an_admins_read_says_so_and_a_forgotten_show_is_read_again() {
+    let store = memory_store();
+    planned_show(store.as_ref()).await;
+    let member = user(store.as_ref(), "mia", false).await;
+    let admin = user(store.as_ref(), "paul", true).await;
+    store
+        .replace_plan_shows(&[mirror(41, Some(95_396), None)], 10)
+        .await
+        .expect("plan");
+    store
+        .binge_member_activate(41, member, FROM, 20)
+        .await
+        .expect("active");
+    let received = Received::default();
+    let base = curator_fake(
+        script(|_| ok(json!({"matched": true, "plan_id": 41, "state": "active"}))),
+        Arc::clone(&received),
+        false,
+    )
+    .await;
+    pair(store.as_ref(), &base).await;
+    let client = BingeClient::new(Arc::clone(&store));
+    let show = show_ids();
+    for asker in [member, admin] {
+        client.status(Some(asker), Some(&show)).await.expect("read");
+    }
+    let flags = sent(&received)
+        .iter()
+        .map(|body| body.get("admin").cloned())
+        .collect::<Vec<_>>();
+    assert_eq!(flags, vec![None, Some(json!(true))]);
+    client.forget(&show);
+    client
+        .status(Some(member), Some(&show))
+        .await
+        .expect("read");
+    assert_eq!(sent(&received).len(), 3, "forgotten, so read again");
 }

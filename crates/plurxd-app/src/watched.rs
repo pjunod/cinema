@@ -399,7 +399,19 @@ impl WatchedNotifier {
                     Err(msg) => Some(Failure::new(msg, false)),
                     // Curator answers a `seq` it has already applied with
                     // `200 {"matched":true,"applied":false}`: delivered.
-                    Ok(payload) => post(url, key, &payload).await.err(),
+                    Ok(payload) if !is_plan_event(&payload) => post(url, key, &payload).await.err(),
+                    // A Curator without binge plans answers a plan event
+                    // `200 {"matched":false}`: it ignored it. Settling that
+                    // as delivered would record a join or start Curator
+                    // never took, so it fails for good instead.
+                    Ok(payload) => match post_answer(url, key, &payload).await {
+                        Ok(answer) if ignored(&answer) => Some(Failure::new(
+                            "Curator does not support binge plans (matched: false)",
+                            true,
+                        )),
+                        Ok(_) => None,
+                        Err(failure) => Some(failure),
+                    },
                 },
             }
         };
@@ -585,6 +597,22 @@ fn is_scheme(s: &str) -> bool {
 
 /// POST one event. `Err((message, permanent))` — permanent means retrying
 /// cannot help, so the queue should stop rather than spend its schedule.
+/// A binge plan event (`binge_start`, `binge_join`, `binge_leave`,
+/// `binge_end`, and later `binge_sync`).
+fn is_plan_event(payload: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(payload)
+        .ok()
+        .and_then(|body| body.get("event")?.as_str().map(|e| e.starts_with("binge_")))
+        .unwrap_or(false)
+}
+
+/// Curator's `{"matched": false}`: the event was not for anything it has.
+fn ignored(answer: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(answer)
+        .ok()
+        .is_some_and(|answer| answer.get("matched") == Some(&serde_json::Value::Bool(false)))
+}
+
 async fn post(url: &str, key: &str, payload: &str) -> Result<(), Failure> {
     post_answer(url, key, payload).await.map(drop)
 }
@@ -1317,6 +1345,50 @@ mod tests {
             store.watched_outbox_counts().await.expect("counts"),
             (1, 0, 0),
             "a fifth 5xx left the plan-show row pending"
+        );
+    }
+
+    /// A Curator without binge plans answers a plan event `200
+    /// {"matched":false}`: that fails the row for good, so a start or join it
+    /// ignored is never recorded as delivered. Any other event answered so
+    /// is delivered, as before.
+    #[tokio::test]
+    async fn a_plan_event_curator_did_not_match_fails_for_good() {
+        let (store, notifier, _, _) = seeded_notifier().await;
+        consent(&store).await;
+        let base = serve_answer(
+            StatusCode::OK,
+            r#"{"matched":false}"#,
+            Arc::new(Mutex::new(vec![])),
+        )
+        .await;
+        store
+            .put_setting(keys::MONARR_URL, &base)
+            .await
+            .expect("url");
+        store
+            .put_setting(keys::MONARR_API_KEY, "secret")
+            .await
+            .expect("key");
+        store
+            .enqueue_watched(r#"{"event":"binge_join","plan_id":41}"#)
+            .await
+            .expect("plan event");
+        notifier.deliver_due().await;
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts"),
+            (0, 0, 1),
+            "an ignored plan event failed"
+        );
+        store
+            .enqueue_watched(r#"{"event":"watched"}"#)
+            .await
+            .expect("watch event");
+        notifier.deliver_due().await;
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts"),
+            (0, 1, 1),
+            "a watch event is delivered whatever Curator matched"
         );
     }
 
