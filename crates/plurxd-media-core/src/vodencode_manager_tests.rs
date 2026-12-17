@@ -2310,7 +2310,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
         .is_none_or(|p| matches!(p.result, Ok(None))));
     manager.stop_session(&fallback.session_id, "fallback").await;
 
-    if rate == 44100 {
+    if codec == "aac" {
         store
             .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "2")
             .await
@@ -2329,6 +2329,18 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
             .as_ref()
             .expect("small pool AAC")
             .transcodes());
+        let paired = manager
+            .vod
+            .hls_facts(&small.session_id)
+            .await
+            .expect("paired attachment");
+        let mut reservation = serde_json::json!({"delivered_audio":reserved});
+        assert!(!paired.matches_prepared_audio(&reservation.to_string()));
+        if rate == 48000 {
+            reservation["prepared_paired_audio"] = serde_json::json!(small.audio_delivery);
+            assert!(paired.matches_prepared_audio(&reservation.to_string()));
+            assert!(facts.matches_prepared_audio(&reservation.to_string()));
+        }
         manager.stop_session(&small.session_id, "small").await;
         req.vod_copy_layout = start.vod_copy_layout.clone();
         req.request_id = Some("small-pool-recovery".into());

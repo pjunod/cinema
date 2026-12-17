@@ -5313,14 +5313,7 @@ impl TranscodeManager {
     ) -> Result<Vec<(SessionRequest, Arc<crate::vodencode::Encoding>)>, String> {
         // A paired encode keeps its canonical AAC. Only a verified same-program
         // copy can replace that audio in the projected split presentation.
-        let encoded = encoding.is_some()
-            && req.finite_bitrate_limit_bps.is_none()
-            && req.split_audio
-            && req.continuous_media.is_none()
-            && matches!(
-                req.vod_copy_layout,
-                Some(VodCopyLayout::PendingEncodedV1 | VodCopyLayout::EncodedCompanionV1 { .. })
-            );
+        let encoded = encoding.is_some() && req.can_project_encoded_copy();
         // No amount of waiting can admit the independent copy worker
         // below its fixed floor. Avoid the packet census and init wait.
         // Recovery requires one child and will refuse this empty set.

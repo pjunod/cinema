@@ -455,12 +455,18 @@ impl VodHlsFacts {
         #[derive(serde::Deserialize)]
         struct Reservation {
             delivered_audio: Option<AudioDelivery>,
+            prepared_paired_audio: Option<AudioDelivery>,
         }
         serde_json::from_str::<Reservation>(response).is_ok_and(|expected| {
-            AudioDelivery::same_bytes_opt(
-                expected.delivered_audio.as_ref(),
-                self.audio_delivery.as_ref(),
-            )
+            let reserved = if matches!(
+                self.vod_copy_layout,
+                Some(VodCopyLayout::EncodedCompanionV1 { .. })
+            ) {
+                expected.delivered_audio
+            } else {
+                expected.prepared_paired_audio.or(expected.delivered_audio)
+            };
+            AudioDelivery::same_bytes_opt(reserved.as_ref(), self.audio_delivery.as_ref())
         })
     }
 }

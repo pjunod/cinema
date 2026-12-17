@@ -642,10 +642,10 @@ impl AudioDelivery {
         let identity = |delivery: Option<&Self>, selected| {
             let audio = delivery?;
             let (codec, count, objects) = audio.presentation_identity_in(streams, selected)?;
-            let (rate, profile) = match &audio.action {
+            let (rate, profile, unclassified) = match &audio.action {
                 AudioAction::None => return None,
                 AudioAction::Encode { sample_rate, .. } => {
-                    (Some(i64::from(*sample_rate)), String::new())
+                    (Some(i64::from(*sample_rate)), String::new(), None)
                 }
                 AudioAction::Copy { .. } => {
                     let track = match audio.delivered_index(selected) {
@@ -657,16 +657,27 @@ impl AudioDelivery {
                         .unwrap_or_default()
                         .trim()
                         .to_ascii_lowercase();
+                    // Missing AAC profile is not evidence of LC. It can
+                    // match another copy of this exact stream only.
+                    let unclassified = (codec == "aac" && profile.is_empty())
+                        .then(|| track.map(|stream| stream.index));
                     let profile = match (codec, profile.as_str()) {
                         ("aac", "lc" | "aac lc")
                         | ("ac3", "ac-3" | "dolby digital")
                         | ("eac3", "e-ac-3" | "dolby digital plus") => String::new(),
                         _ => profile,
                     };
-                    (track.and_then(|t| t.sample_rate), profile)
+                    (track.and_then(|t| t.sample_rate), profile, unclassified)
                 }
             };
-            Some((codec.to_owned(), count, objects, rate, profile))
+            Some((
+                codec.to_owned(),
+                count,
+                objects,
+                rate,
+                profile,
+                unclassified,
+            ))
         };
         identity(incumbent, current) == identity(successor, next)
     }

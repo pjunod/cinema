@@ -3572,6 +3572,28 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         );
     }
     if captures_output {
+        // The independent copy can fail packet verification or admission.
+        // Reserve the exact paired answer as an alternative only when its
+        // decoder configuration also matches the incumbent.
+        if matches!(
+            staged_request.vod_copy_layout,
+            Some(crate::transcode::VodCopyLayout::PendingEncodedV1)
+        ) && staged_request
+            .audio_delivery
+            .as_ref()
+            .is_some_and(|audio| audio.transcodes())
+            && response_value["delivered_audio"]["action"]["kind"] == "copy"
+            && plurx_core::playback::audio::AudioDelivery::splice_compatible(
+                predecessor.request.audio_delivery.as_ref(),
+                predecessor.request.audio_index,
+                staged_request.audio_delivery.as_ref(),
+                staged_request.audio_index,
+                &source.audio_streams,
+            )
+        {
+            response_value["prepared_paired_audio"] =
+                serde_json::json!(staged_request.audio_delivery);
+        }
         response_value
             .as_object_mut()
             .expect("StartResponse object")
