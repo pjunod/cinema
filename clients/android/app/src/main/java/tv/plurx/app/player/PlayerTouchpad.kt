@@ -58,7 +58,9 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -100,6 +102,19 @@ internal const val PadSpanMs = 5 * 60_000L
 
 /** Each edge strip's width; a finger landing in it adjusts a level. */
 internal val PadStripWidth = 72.dp
+
+/** What the middle of the pad keeps when the strips widen for their words. */
+internal val PadMiddleMin = 360.dp
+
+/**
+ * The strips' width for words [labelWidth] wide: a pad with room to spare
+ * gives the words their natural width; otherwise the strip keeps its own,
+ * and a word wider than that is left out (the strip still says it aloud).
+ */
+internal fun padStripWidth(padWidth: Dp, labelWidth: Dp): Dp =
+    if (labelWidth > PadStripWidth && padWidth - labelWidth * 2 >= PadMiddleMin) labelWidth else PadStripWidth
+
+private val StripWords = listOf("Brightness", "Volume")
 
 private val PadCorner = 24.dp
 private val PadMargin = 16.dp
@@ -270,7 +285,8 @@ internal fun TouchpadDock(
                 Modifier.padding(top = stage.pictureBottom).fillMaxWidth().height(stage.hinge - stage.pictureBottom)
                     .edgePadding(WindowInsetsSides.Horizontal)
                     .padding(horizontal = margin).padding(bottom = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                // Words above keep clear of the times; the overview gives up a line first.
+                verticalArrangement = Arrangement.spacedBy(TimesClearance),
             ) {
                 heading(Modifier.fillMaxWidth().weight(1f), wide)
                 timeline(Modifier)
@@ -284,13 +300,16 @@ internal fun TouchpadDock(
         ) {
             if (!stage.headingAboveHinge) {
                 heading(Modifier.padding(horizontal = margin).fillMaxWidth().heightIn(max = 128.dp), wide)
-                timeline(Modifier.padding(horizontal = margin))
+                timeline(Modifier.padding(horizontal = margin).padding(top = TimesClearance))
             }
             pad(Modifier.weight(1f).fillMaxWidth().padding(PadMargin))
             DockOptions(options, Modifier.padding(horizontal = margin))
         }
     }
 }
+
+/** What is written above the thin timeline keeps this clear of its times. */
+private val TimesClearance = 8.dp
 
 /** Elapsed, a thin line and the total: where the film is, with nothing to grab. */
 @Composable
@@ -351,16 +370,24 @@ internal fun TouchPad(
     val cancel by rememberUpdatedState(onScrubCancel)
     val toggle by rememberUpdatedState(onPlayPause)
     val shape = RoundedCornerShape(PadCorner)
+    val labelStyle = MaterialTheme.typography.labelMedium
+    val measurer = rememberTextMeasurer()
+    val labelWidth = with(LocalDensity.current) {
+        StripWords.maxOf { measurer.measure(it, labelStyle, softWrap = false).size.width }.toDp()
+    } + StripLabelPadding * 2
+    BoxWithConstraints(modifier) {
+    val stripWidth = padStripWidth(maxWidth, labelWidth)
+    val labelled = labelWidth <= stripWidth
     Box(
-        modifier
+        Modifier.fillMaxSize()
             .clip(shape)
             .background(chrome.surface)
             .border(1.dp, chrome.outline, shape)
             // The strips run along the screen's edges, where Back's swipe starts.
             .systemGestureExclusion()
-            .pointerInput(gestures) {
+            .pointerInput(gestures, stripWidth) {
                 if (!gestures) return@pointerInput
-                val strip = PadStripWidth.toPx()
+                val strip = stripWidth.toPx()
                 awaitEachGesture {
                     val down = awaitFirstDown()
                     val zone = padZone(down.position.x, size.width.toFloat(), strip)
@@ -415,12 +442,12 @@ internal fun TouchPad(
                 }
             },
     ) {
-        PadStrip(Icons.Filled.BrightnessMedium, "Brightness", light, Modifier.align(Alignment.CenterStart)) {
+        PadStrip(Icons.Filled.BrightnessMedium, "Brightness", light, stripWidth, labelled, Modifier.align(Alignment.CenterStart)) {
             light = it
             brightness.set(it)
         }
         Box(
-            Modifier.fillMaxSize().padding(horizontal = PadStripWidth)
+            Modifier.fillMaxSize().padding(horizontal = stripWidth)
                 .then(focusModifier)
                 .semantics {
                     contentDescription = "Touchpad"
@@ -446,21 +473,25 @@ internal fun TouchPad(
                 Modifier.padding(horizontal = 8.dp).clearAndSetSemantics {},
             )
         }
-        PadStrip(Icons.Filled.VolumeUp, "Volume", sound, Modifier.align(Alignment.CenterEnd)) {
+        PadStrip(Icons.Filled.VolumeUp, "Volume", sound, stripWidth, labelled, Modifier.align(Alignment.CenterEnd)) {
             sound = it
             volume.set(it)
         }
     }
+    }
 }
 
-/** An edge strip: its icon, its level and its word; a slider to a screen reader. */
+private val StripLabelPadding = 4.dp
+
+/** An edge strip: its icon, its level and, when it fits whole, its word; a slider to a screen reader. */
 @Composable
-private fun PadStrip(icon: ImageVector, word: String, level: Float, modifier: Modifier, onSet: (Float) -> Unit) {
+private fun PadStrip(icon: ImageVector, word: String, level: Float, width: Dp, labelled: Boolean, modifier: Modifier, onSet: (Float) -> Unit) {
     val chrome = VideoChrome
     val accent = chrome.accent
     Column(
-        modifier.width(PadStripWidth).fillMaxHeight().padding(vertical = 12.dp)
+        modifier.width(width).fillMaxHeight().padding(vertical = 12.dp)
             .semantics(mergeDescendants = true) {
+                if (!labelled) contentDescription = word
                 stateDescription = "${(level * 100).roundToInt()}%"
                 progressBarRangeInfo = ProgressBarRangeInfo(level, 0f..1f)
                 setProgress(word) { onSet(it.coerceIn(0f, 1f)); true }
@@ -475,9 +506,9 @@ private fun PadStrip(icon: ImageVector, word: String, level: Float, modifier: Mo
             val filled = size.height * level
             drawRoundRect(accent, topLeft = Offset(0f, size.height - filled), size = size.copy(height = filled), cornerRadius = radius)
         }
-        Text(
+        if (labelled) Text(
             word, color = chrome.muted, style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center,
-            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 4.dp),
+            maxLines = 1, modifier = Modifier.padding(horizontal = StripLabelPadding),
         )
     }
 }

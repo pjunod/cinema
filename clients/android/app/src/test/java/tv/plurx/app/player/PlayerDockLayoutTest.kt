@@ -117,11 +117,61 @@ class PlayerDockLayoutTest {
         if (case.dimmed) {
             assertTrue("${case.name} is not dark", compose.onAllNodesWithTag(DockDimTag).fetchSemanticsNodes().isNotEmpty())
             assertNothingOverlaps(case.name, dark = true)
+            assertWordsWhole(case.name)
             return
         }
         if (case.scrubMs != null) assertTrue("${case.name} has no preview", compose.onAllNodesWithTag(ScrubPreviewTag).fetchSemanticsNodes().isNotEmpty())
         assertNothingOverlaps(case.name)
+        assertWordsWhole(case.name)
+        assertRoomAboveTheTimes(case.name)
+        if (case.touchpad) assertEdgesNamed(case.name)
         if (stage.docked) assertTargets(case.name, case.touchpad)
+    }
+
+    /** Words that are always the same and must never lose a letter. */
+    private val fixedLabels = setOf("Brightness", "Volume", "Touch anywhere to bring the controls back")
+
+    /**
+     * No text is cut by the room it was given, and a fixed label is never
+     * ellipsised: one that does not fit is left out instead.
+     */
+    private fun assertWordsWhole(name: String) {
+        compose.onAllNodes(SemanticsMatcher("has text") { it.config.getOrNull(SemanticsProperties.Text) != null }, useUnmergedTree = true)
+            .fetchSemanticsNodes().filter { it.layoutInfo.isPlaced }.forEach { node ->
+                val text = node.config[SemanticsProperties.Text].joinToString()
+                val results = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+                node.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(results)
+                val layout = results.firstOrNull() ?: return@forEach
+                // Lines left out by maxLines are the text's own choice; a laid-out line cut short is not.
+                assertTrue("$name: \"$text\" is cut at its foot", layout.multiParagraph.height <= layout.size.height + 0.5f)
+                if (text in fixedLabels) {
+                    // A label on one line has all its letters when it is as wide as the text.
+                    val whole = layout.lineCount > 1 || layout.multiParagraph.intrinsics.maxIntrinsicWidth <= layout.size.width + 0.5f
+                    assertTrue("$name: \"$text\" is ellipsised", whole)
+                }
+            }
+    }
+
+    /** The timeline's times keep 8 dp clear above them: nothing written sits on them. */
+    private fun assertRoomAboveTheTimes(name: String) {
+        val density = compose.activity.resources.displayMetrics.density
+        val times = compose.onAllNodesWithTag(TimelineElapsedTag, useUnmergedTree = true).fetchSemanticsNodes()
+            .filter { it.layoutInfo.isPlaced }.map(::bounds)
+        times.forEach { time ->
+            words().filter { (_, it) -> it.bottom <= time.top + 1 && it.left < time.right && it.right > time.left }
+                .forEach { (label, above) ->
+                    assertTrue("$name: \"$label\" $above is ${(time.top - above.bottom) / density} dp above the times $time",
+                        time.top - above.bottom >= 8 * density - 1)
+                }
+        }
+    }
+
+    /** An edge strip with its word left out still says what it is. */
+    private fun assertEdgesNamed(name: String) {
+        listOf("Brightness", "Volume").forEach { word ->
+            assertTrue("$name: the $word strip has no name",
+                compose.onAllNodes(androidx.compose.ui.test.hasText(word) or androidx.compose.ui.test.hasContentDescription(word)).fetchSemanticsNodes().isNotEmpty())
+        }
     }
 
     private fun words(dark: Boolean = false) = compose.onAllNodes(
@@ -153,7 +203,7 @@ class PlayerDockLayoutTest {
         val root = compose.activity.window.decorView
         val window = Rect(0f, 0f, root.width.toFloat(), root.height.toFloat())
         val nodes = words(dark)
-        assertTrue("$name drew nothing", nodes.size > if (dark) 2 else 5)
+        assertTrue("$name drew nothing", nodes.size > if (dark) 1 else 5)
         nodes.forEachIndexed { i, (label, bounds) ->
             if (inList(bounds) && bounds.bottom > window.bottom) return@forEachIndexed
             assertTrue("$name: \"$label\" $bounds leaves the window $window", bounds.left >= 0 && bounds.top >= 0 && bounds.right <= window.right && bounds.bottom <= window.bottom)

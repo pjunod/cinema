@@ -44,6 +44,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import tv.plurx.app.ui.components.formatTime
@@ -242,19 +244,21 @@ internal fun DockDimLayer(
 
 internal const val DockDimTag = "dock-dim"
 
-/** What stays readable in the dark: the title, the time left, a thin line, the pause (or pad) outline. */
+/**
+ * What stays readable in the dark: the title, the time left, a thin line,
+ * the pause (or pad) outline and the hint. Nothing is clipped: where the
+ * dock is too short, the hint goes first and then the outline.
+ */
 @Composable
 private fun DarkDock(modifier: Modifier, title: String, positionMs: Long, durationMs: Long, touchpad: Boolean) {
-    Column(
-        modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
-    ) {
+    val known = durationMs > 0L
+    @Composable
+    fun Facts() {
         Text(
             title, color = DimInk, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
-        if (durationMs > 0L) {
+        if (known) {
             Text(
                 "${formatTime((durationMs - positionMs).coerceAtLeast(0L))} left",
                 color = DimInk, style = MaterialTheme.typography.bodyMedium,
@@ -265,15 +269,22 @@ private fun DarkDock(modifier: Modifier, title: String, positionMs: Long, durati
                 drawRect(DimLine, size = size.copy(width = size.width * fraction))
             }
         }
-        if (touchpad) {
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+    }
+    val inset = modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 16.dp)
+    if (touchpad) {
+        Column(inset, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)) {
+            Facts()
+            Box(Modifier.weight(1f).fillMaxWidth()) {
                 Canvas(Modifier.fillMaxSize()) {
                     val corner = 24.dp.toPx()
                     drawRoundRect(DimLine, cornerRadius = CornerRadius(corner, corner), style = Stroke(1.dp.toPx()))
                 }
-                DimHint(Modifier.padding(24.dp))
+                FittingColumn(Modifier.fillMaxSize().padding(24.dp), keep = 0) { DimHint() }
             }
-        } else {
+        }
+    } else {
+        FittingColumn(inset, keep = if (known) 3 else 1) {
+            Facts()
             Canvas(Modifier.size(72.dp)) {
                 val stroke = Stroke(1.5.dp.toPx())
                 drawCircle(DimLine, style = stroke)
@@ -285,8 +296,33 @@ private fun DarkDock(modifier: Modifier, title: String, positionMs: Long, durati
                     drawRoundRect(DimLine, Offset(left, top), androidx.compose.ui.geometry.Size(bar, tall), CornerRadius(bar / 3f), style = stroke)
                 }
             }
-            Spacer(Modifier.height(4.dp))
-            DimHint()
+            DimHint(Modifier.padding(top = 4.dp))
+        }
+    }
+}
+
+/**
+ * A centred column, 12 dp apart, that leaves out its last children one by
+ * one until the rest fit, never fewer than the first [keep]; nothing in it
+ * is clipped or squeezed.
+ */
+@Composable
+private fun FittingColumn(modifier: Modifier, keep: Int, content: @Composable () -> Unit) {
+    Layout(content, modifier) { measurables, constraints ->
+        val gap = 12.dp.roundToPx()
+        val loose = constraints.copy(minWidth = 0, minHeight = 0, maxHeight = Constraints.Infinity)
+        val placeables = measurables.map { it.measure(loose) }
+        fun height(count: Int) = placeables.take(count).sumOf { it.height } + gap * (count - 1).coerceAtLeast(0)
+        var count = placeables.size
+        while (count > keep && height(count) > constraints.maxHeight) count--
+        val width = constraints.maxWidth
+        val height = constraints.maxHeight
+        layout(width, height) {
+            var y = ((height - height(count)) / 2).coerceAtLeast(0)
+            placeables.take(count).forEach {
+                it.placeRelative((width - it.width) / 2, y)
+                y += it.height + gap
+            }
         }
     }
 }

@@ -83,4 +83,10 @@ class PlayerTouchpadTest {
         assertEquals(companion, companion.withTouchpad(true))
         assertEquals(PlayerStage.Overlay, PlayerStage.Overlay.withTouchpad(true))
     }
+
+    @Test fun theStripsWidenForTheirWordsOnlyWhereThePadHasRoom() {
+        assertEquals("a word that fits keeps the strip", PadStripWidth, padStripWidth(376.dp, 70.dp))
+        assertEquals("a narrow pad keeps its strips; the word is left out", PadStripWidth, padStripWidth(376.dp, 96.dp))
+        assertEquals("the Fold's wide pad gives the word its width", 96.dp, padStripWidth(840.dp, 96.dp))
+    }
 }

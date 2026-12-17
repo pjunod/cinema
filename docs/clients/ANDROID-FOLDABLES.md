@@ -102,7 +102,9 @@ unchanged, and Back still leaves at once. After 5 s without a touch or key
 while the film plays, everything outside the picture fades to black in
 600 ms (back up in 150 ms; at once with animations off), leaving the title,
 the time left, a thin progress line and the pause button's outline (or the
-pad's) very dim, with "Touch anywhere to bring the controls back". The
+pad's) very dim, with "Touch anywhere to bring the controls back". Nothing
+there is clipped: in a dock too short for all of it the hint is left out
+first, then the pause outline. The
 picture's own brightness never changes. The first touch anywhere, the
 picture included, and the first key (its repeats and release too) only
 bring the controls back; Back and the volume keys keep their meaning.
@@ -122,7 +124,8 @@ it (a book foldable's row holds eight); on a clamshell, whose row already
 holds up to seven in 376 dp, it sits at the end of the title's line, where
 the heading band above the hinge has the height (`touchpadSwitchInRow`).
 In touchpad mode the heading and a thin timeline (elapsed, a line, the
-total; nothing to grab) stay above the hinge on an upright clamshell and at
+total; nothing to grab) keep 8 dp clear of each other (the overview gives up
+a line first) and stay above the hinge on an upright clamshell and at
 the top of the dock on a wide screen; below them one rounded pad fills the
 dock, and Subtitles, Next episode where offered and Buttons sit under it.
 The season list gives its room to the pad (`withTouchpad`).
@@ -133,12 +136,16 @@ minutes per pad width (under a second per dp on a clamshell's pad: a line of
 dialogue can be found again; long jumps are the timeline's), through the
 same pending seek the timeline uses, seeking once on lift; a cancelled
 gesture or a second finger seeks nowhere. A tap plays or pauses. Up or down
-the 72 dp left strip sets this window's brightness (never the system
+the left strip sets this window's brightness (never the system
 setting; the window's own value is put back when the player leaves or the
 table ends), the right strip the media volume. The pad is excluded from the
 system Back swipe. To TalkBack the pad is one node whose click plays or
 pauses, with Back and Forward 10 seconds as actions, and the strips are
-adjustable sliders; with touch exploration on the pad takes no gestures.
+adjustable sliders, named whether or not their word is shown. Each strip is
+72 dp with its word under it; a word that does not fit whole is left out
+(the icon stays), and a pad wide enough to keep 360 dp between the strips
+(a book foldable's) widens them to the words' natural width
+(`padStripWidth`); with touch exploration on the pad takes no gestures.
 
 While a seek is pending on a table, from the pad, the timeline or a key, a
 card over the picture shows the target time and how far it is (+3:10).
