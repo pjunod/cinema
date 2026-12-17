@@ -1413,8 +1413,11 @@ fn lossless_budget_kbps(channels: u8, sample_rate: u32) -> u32 {
 /// Rank 3 of the ranked fallback: FLAC or ALAC at the source's own channel
 /// count and rate, for a client whose versioned claim says it decodes that
 /// codec at that channel count (its decode ceiling, not its output's) and
-/// rate, on a packager that carries the codec and
-/// is `qualified` to carry the encoded stream.
+/// rate, on a packager `qualified` to carry the encoded stream. The
+/// qualification is its own receipt (`carrier::LOSSLESS_ENCODE_CELLS`), not
+/// the copy table: carrying a FLAC *source* unchanged and carrying the
+/// server's own FLAC encode are separate claims about separate bytes, and
+/// qualifying one must not admit the other.
 fn lossless_at_layout(
     source: &AudioStream,
     profile: &DeviceProfile,
@@ -1442,7 +1445,6 @@ fn lossless_at_layout(
         (input
             && (sink.max_channels >= source_channels
                 || !receiver_outreaches(profile.audio_sink_claims.values(), sink.max_channels))
-            && carriage(route.packager(), codec) == Carriage::Carried
             && lossless_layout(codec, source_channels, layout)
             && qualified(route.packager(), codec, layout, rate))
         .then(|| AudioDelivery {
@@ -1455,9 +1457,14 @@ fn lossless_at_layout(
                 sample_rate: rate,
             },
             downmix: None,
-            reason: format!(
-                "lossless {codec} keeps the source's {source_channels} channels at {rate} Hz"
-            ),
+            reason: if source.object_audio().is_some_and(|o| o != ObjectAudio::None) {
+                format!(
+                    "lossless {codec} keeps the source's {source_channels}-channel bed at {rate} Hz; \
+                     its objects are not carried"
+                )
+            } else {
+                format!("lossless {codec} keeps the source's {source_channels} channels at {rate} Hz")
+            },
         })
     })
 }
@@ -2492,16 +2499,60 @@ mod tests {
         .is_some());
     }
 
+    /// The encoded-lossless receipt is the only gate on rank 3: a packager
+    /// that has no copy cell for FLAC still carries the server's own FLAC
+    /// encode once that encode is qualified, and qualifying the encode admits
+    /// no FLAC source copy.
+    #[test]
+    fn a_qualified_lossless_encode_does_not_need_or_grant_a_copy_cell() {
+        assert_eq!(
+            carriage(Packager::SplitAudioRendition, "flac"),
+            Carriage::Refused
+        );
+        let apple = versioned(&[("aac", 8), ("eac3", 8), ("flac", 8)]);
+        let mut truehd = source("truehd", 8);
+        truehd.channel_layout = Some("7.1".into());
+        let split_flac = |packager, codec: &str, layout: &str, rate| {
+            (packager, codec, layout, rate) == (Packager::SplitAudioRendition, "flac", "7.1", 48000)
+        };
+        let delivery =
+            lossless_at_layout(&truehd, &apple, AudioRoute::SplitAudio, 8, split_flac).expect("FLAC 7.1");
+        assert_eq!(delivery.codec(), Some("flac"));
+        assert!(delivery.valid_snapshot());
+        assert!(delivery.reason.contains("8 channels"), "{}", delivery.reason);
+        // Unqualified elsewhere: the rolling pipe keeps the lossy ladder.
+        assert!(lossless_at_layout(&truehd, &apple, AudioRoute::RollingHls, 8, split_flac).is_none());
+        // A FLAC source on the split rendition is still not copied.
+        let mut flac = source("flac", 8);
+        flac.channel_layout = Some("7.1".into());
+        assert_ne!(
+            resolve_audio(Some(&flac), &apple, AudioRoute::SplitAudio, 0).action,
+            AudioAction::Copy {
+                codec: "flac".into(),
+                channels: 8
+            }
+        );
+        // An Atmos source delivers its lossless bed and says so.
+        truehd.profile = Some("Dolby TrueHD + Dolby Atmos".into());
+        assert_eq!(truehd.object_audio(), Some(ObjectAudio::TruehdAtmos));
+        let bed = lossless_at_layout(&truehd, &apple, AudioRoute::SplitAudio, 8, split_flac)
+            .expect("FLAC bed");
+        assert!(bed.reason.contains("objects are not carried"), "{}", bed.reason);
+        assert!(bed.valid_snapshot());
+    }
+
     /// Ranked fallback, rank 3: a lossless source the route cannot copy keeps
     /// every sample as FLAC or ALAC at its own layout, only for a versioned
     /// claim that decodes it there, and only where the packager carries it.
     #[test]
     fn a_lossless_source_stays_lossless_at_its_layout_where_the_claim_and_carrier_allow() {
         // Rank 3 as it will run once a packager is qualified for the encoded
-        // stream: every carrying packager stands in as qualified here.
+        // stream: every packager that copies the codec stands in as qualified
+        // to carry its encode here.
         let lossless = |input: &AudioStream, profile: &DeviceProfile, route: AudioRoute| {
             let channels = super::channels(input);
-            lossless_at_layout(input, profile, route, channels, |_, _, _, _| true)
+            let copies = |packager, codec: &str, _: &str, _| carriage(packager, codec) == Carriage::Carried;
+            lossless_at_layout(input, profile, route, channels, copies)
                 .unwrap_or_else(|| resolve_audio(Some(input), profile, route, 0))
         };
         let apple = versioned(&[("aac", 8), ("eac3", 8), ("alac", 8)]);

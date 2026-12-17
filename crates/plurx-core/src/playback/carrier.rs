@@ -109,8 +109,10 @@ pub const CARRIER_TABLE: &[CarrierCell] = &[
 /// fallback's FLAC or ALAC re-encode, brief 3.2 rank 3). A copied cell above
 /// does not qualify the encoded one: copying an ALAC source is rare, while a
 /// lossless re-encode would reach every TrueHD and DTS-HD MA title, so each
-/// cell here needs its own receipt in AUDIO-CARRIER-QUALIFICATION.md. None
-/// has one yet.
+/// cell here needs its own receipt in AUDIO-CARRIER-QUALIFICATION.md. These
+/// cells are the only carriage gate on the encode: a packager with no copy
+/// cell for the codec still carries a qualified encode, and a cell here
+/// admits no source copy. None has a receipt yet.
 pub const LOSSLESS_ENCODE_CELLS: &[(Packager, &str, &str, u32)] = &[];
 
 /// Each receipt covers one codec, speaker map and sample rate.
