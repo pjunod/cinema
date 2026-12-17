@@ -7,8 +7,7 @@ The versioned claim and shared resolver landed in #2321. Split JOC
 signalling (#2410), object-aware prepared switches (#2411) and measured
 sibling selection (#2419) also landed. The [carrier matrix](AUDIO-CARRIER-QUALIFICATION.md)
 tracks outstanding player qualification. #2592 corrected fractional lag scoring.
-#2594 added the first encoded companions and per-path limits. Sections 3.1
-and 3.3 cover measured substitution and current receiver evidence.
+The first encoded companions and per-path limits landed in #2594 (3.1 and 3.3).
 
 Section 2 records the original survey at `7d0ccbebd` and `4239cc93f` (#2267).
 Device observations there come from sibling E-13ACC64C38.
@@ -420,7 +419,22 @@ TrueHD; Linux sends its route claim on any mpv; Apple replaces the HDMI
 heuristic with the best evidence AVFoundation offers; web reports MSE decode
 only.
 
-Route changes replace the running generation, not patch it:
+Protocol 26 progress on clients
+
+- Stock and scoped mpv use the current PipeWire route. A changed claim
+  replaces a server session after the route settles. A direct file keeps
+  playing and refreshes its next decision. Generic DTS-HD grants no MA
+  passthrough claim.
+- Web probes native playback for direct decisions and the chosen MP4
+  engine for HLS. A retry retains its claim until the request settles.
+  Attachment rechecks the route in case the output changed during create.
+- Apple keeps route capacity in negotiation and shows the active session
+  channels and rate in both playback panels. A spatial-enabled route
+  alone cannot establish Atmos output.
+- Android keeps receiver-only Dolby formats out of decoder names. Direct
+  and progressive playback still need a staged client-owned handoff.
+
+Route changes replace the running generation:
 
 - The client canonicalises and deduplicates its evidence and coalesces
   churn (HDMI and Bluetooth notifications arrive in bursts) before
