@@ -89,7 +89,7 @@ A client that decodes FLAC but declares nothing keeps the lossy ladder, so a
 cell's receipt never extends to a player it did not cover. Today only the
 Apple tvOS build declares a layout, `5.1(side)` and `7.1` on FLAC (receipt
 below). iOS, Android, web and the Linux player declare none. Media pool
-protocol 29 carries the field (docs/OPERATIONS.md).
+protocol 29 carries the field (`media_pool.rs`, with its rollback note).
 
 The cells name the muxed remux, which both the HLS muxed copy and the
 progressive `stream.mp4` use. The tvOS client sends its claim only with HLS

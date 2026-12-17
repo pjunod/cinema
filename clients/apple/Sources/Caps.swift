@@ -379,7 +379,11 @@ enum Caps {
     static let isTVOS = false
     #endif
 
-    static func audioSinks(route: AudioRouteFacts, tvOS: Bool = isTVOS) -> [AudioSinkClaim] {
+    static func audioSinks(route: AudioRouteFacts) -> [AudioSinkClaim] {
+        audioSinks(route: route, tvOS: isTVOS)
+    }
+
+    static func audioSinks(route: AudioRouteFacts, tvOS: Bool) -> [AudioSinkClaim] {
         let channels = min(8, max(2, route.outputChannels))
         let decoded = [44_100, 48_000, 88_200, 96_000]
         let dolby = [32_000, 44_100, 48_000]
