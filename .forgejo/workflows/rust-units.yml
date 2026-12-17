@@ -286,7 +286,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.rust_units_archive.outputs.shards) }}
+        # Keep a matrix row for Forgejo to mark skipped when the plan is empty.
+        shard: ${{ fromJSON(needs.rust_units_archive.outputs.shards != '[]' && needs.rust_units_archive.outputs.shards || '[0]') }}
     steps:
       - name: Verify the container bounds the VM's guest set
         shell: sh
