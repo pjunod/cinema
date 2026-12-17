@@ -3287,9 +3287,10 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         staged_request.vod_copy_layout = None;
     }
     // Early refusal of processed work the commit fence would retire anyway.
-    // Currency is decided by decoder constraints and presentation target, not
-    // by revisions, which create and control number independently. Without an
-    // accepted snapshot the commit fence decides.
+    // Decoder constraints are compared without their revisions, which create
+    // and control number independently; the presentation target is compared
+    // whole, revision included, exactly as the commit fence compares it.
+    // Without an accepted snapshot the commit fence decides.
     if processing.is_some() && candidate.candidate_context.is_some() {
         let accepted = tokio::time::timeout(
             PREPARATION_STORE_BUDGET,

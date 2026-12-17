@@ -768,10 +768,7 @@ async fn prepare_fragment_index_on_voter(
         if status == StatusCode::ACCEPTED {
             break response;
         }
-        let gate_retry = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .is_some_and(|value| value == "1");
+        let gate_retry = positive_retry_after(response.headers()).is_some();
         let body = response.text().await.expect("read analysis refusal");
         let fenced = status == StatusCode::SERVICE_UNAVAILABLE
             && gate_retry
