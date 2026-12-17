@@ -54,7 +54,7 @@ class CapsTests(unittest.TestCase):
                 for sink in caps["audio_sinks"]:
                     self.assertEqual(sink["evidence"], {"decode": True, "offload": False,
                                                         "passthrough": sink["passthrough"], "objects": False,
-                                                        "decode_max_channels": 8})
+                                                        "decode_max_channels": {"ac3": 6, "mp3": 2}.get(sink["codec"], 8)})
                 for sink in caps.get("hls_audio_sinks", []):
                     self.assertNotIn("evidence", sink)
         scoped = device_caps("t", split_truehd=True, route=proved)
@@ -87,7 +87,8 @@ class CapsTests(unittest.TestCase):
         for sink in caps["audio_sinks"]:
             self.assertFalse(sink["passthrough"])
             self.assertEqual(sink["max_channels"], 2)
-            self.assertEqual(sink["evidence"]["decode_max_channels"], 8)
+            self.assertEqual(sink["evidence"]["decode_max_channels"],
+                             {"ac3": 6, "mp3": 2}.get(sink["codec"], 8))
         self.assertEqual({s["codec"] for s in caps["audio_sinks"]}, set(caps["audio"]))
         self.assertIn("hls", caps["transports"])
 
