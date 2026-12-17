@@ -6,6 +6,40 @@ Dated qualification entries moved out of
 [ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md](ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md)
 to keep that ledger within the doc size budget. Append new dated entries here.
 
+## 2026-12-17 Request helper admission (chapter thumbnails)
+
+Chapter thumbnails were the last request-driven FFmpeg helper with no CPU
+admission; artwork derivatives already run as admitted durable jobs. A
+thumbnail now takes one software thread as companion work
+(`plurxd_admission::request_helpers::admit_companion_helper`):
+
+- It runs beside work that fits and counts in the background totals.
+- It is refused while a viewer waits for capacity, and registers no viewer
+  demand of its own.
+- The private two-at-a-time semaphore stays as the feature's fan-out cap.
+- A refusal answers 503 with `Retry-After: 5` after at most one second. It
+  writes no failure marker, so the next page view tries again.
+- The extraction runs in its own task that owns the thread and the fan-out
+  slot, under a `HelperPermitKeeper` original-work keeper. A viewer who
+  navigates away cannot release the thread while ffmpeg still runs.
+
+The foreground subtitle admission moved into the same module
+(`admit_foreground_helper`, with the shared keeper) for the subtitle slice
+to reuse.
+
+Known gap: while a maintenance pass still charged the whole budget runs
+(the fragment index pass and copy preparation), thumbnails answer busy for
+the length of that pass. Before this they ran unaccounted beside it. The gap
+closes when those passes are measured and claim their real threads (S1b);
+ask A-D366E524 records the choice.
+
+Not covered yet: subtitle extraction requested by offline packages, the
+sidecar route, burn-in sources, translation and warm-up. All of these join
+one detached extraction flight (`subtitles::ensure_vtt_at`) that no
+admission owns. That needs its own slice: admit inside the flight with an
+explicit foreground or companion class, escalate a companion flight when a
+viewer joins it, and never memo an admission refusal as a failure.
+
 ## 2026-12-16 Bounded maintenance admission (incomplete adapter)
 
 Idle-node maintenance work (`TranscodeManager::admit_fragment`) used to claim

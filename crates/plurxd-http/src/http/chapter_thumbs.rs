@@ -45,6 +45,11 @@ pub(crate) const EXTRACT_CONCURRENCY: usize = 2;
 /// page loads thumbnails two at a time and retries a refusal once, so a
 /// viewer rarely sees this; it bounds what several viewers can pile up.
 const PERMIT_WAIT: Duration = Duration::from_secs(10);
+/// How long a request that holds a fan-out slot waits for the node's CPU.
+/// Short: the usual blocker is maintenance holding the whole budget, which
+/// does not clear within a page view.
+const CPU_ADMISSION_WAIT: Duration = Duration::from_secs(1);
+const BUSY_RETRY_AFTER_SECS: &str = "5";
 /// One seek plus one decoded frame. A remux on a slow disk still finishes in a
 /// few seconds; anything longer is a stuck child and is killed.
 pub(crate) const EXTRACT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -219,14 +224,12 @@ async fn thumb_for_file(
         return Err(ApiError::NotFound("chapter thumbnail could not be made"));
     }
 
-    let permit = tokio::time::timeout(PERMIT_WAIT, EXTRACT_PERMITS.acquire())
-        .await
-        .map_err(|_| {
-            ApiError::ServiceUnavailable(
-                "chapter thumbnail extraction is busy; try again shortly".to_owned(),
-            )
-        })?
-        .map_err(|_| ApiError::ServiceUnavailable("extraction is shut down".to_owned()))?;
+    let waited_from = tokio::time::Instant::now();
+    let Ok(permit) = tokio::time::timeout(PERMIT_WAIT, EXTRACT_PERMITS.acquire()).await else {
+        return Ok(busy());
+    };
+    let permit =
+        permit.map_err(|_| ApiError::ServiceUnavailable("extraction is shut down".to_owned()))?;
     // A request that queued behind the one that made this thumbnail finds it
     // on disk now. Two requests for one chapter that hold the two permits at
     // once both extract; the rename is atomic and the second simply replaces
@@ -236,16 +239,34 @@ async fn thumb_for_file(
         SERVED_CACHED.fetch_add(1, Ordering::Relaxed);
         return Ok(jpeg_response(bytes, &etag, read_pin));
     }
-    let result = extract(
-        &crate::ffmpeg::ffmpeg_bin(),
-        &file.path,
-        seek_ms(chapter),
-        &dir,
-        &path,
-        &state.runtime_cache_dir,
+    // The semaphore only caps this feature's fan-out. The node's CPU is
+    // admitted like any other companion work: one thread, beside whatever
+    // fits, refused while a viewer waits. A refusal answers quickly, without
+    // a failure marker, so a grid of chapters does not stall behind one
+    // fan-out slot while maintenance holds the node; the page retries.
+    let Some(cpu) = plurxd_admission::request_helpers::admit_companion_helper(
+        &state.transcode.admissions(),
+        state.transcode.software_budget().await,
+        (waited_from + PERMIT_WAIT).min(tokio::time::Instant::now() + CPU_ADMISSION_WAIT),
     )
-    .await;
-    drop(permit);
+    .await
+    else {
+        drop(permit);
+        return Ok(busy());
+    };
+    let extraction = spawn_extraction(
+        cpu,
+        permit,
+        crate::ffmpeg::ffmpeg_bin(),
+        file.path.clone(),
+        seek_ms(chapter),
+        dir.clone(),
+        path.clone(),
+        state.runtime_cache_dir.clone(),
+    );
+    let result = extraction
+        .await
+        .unwrap_or_else(|error| Err(format!("chapter thumbnail extraction stopped: {error}")));
     match result {
         Ok(bytes) => {
             GENERATED.fetch_add(1, Ordering::Relaxed);
@@ -274,6 +295,50 @@ async fn thumb_for_file(
             Err(ApiError::NotFound("chapter thumbnail could not be made"))
         }
     }
+}
+
+/// The extraction owns both permits in its own task, so a viewer who
+/// navigates away cannot hand the thread back while ffmpeg still runs: the
+/// task ends only after the child has exited or been killed by the timeout.
+#[allow(clippy::too_many_arguments)]
+fn spawn_extraction(
+    cpu: plurxd_admission::admission::TranscodePermit,
+    fan_out: tokio::sync::SemaphorePermit<'static>,
+    ffmpeg_bin: String,
+    source: PathBuf,
+    seek_ms: i64,
+    dir: PathBuf,
+    target: PathBuf,
+    runtime_cache: PathBuf,
+) -> tokio::task::JoinHandle<Result<Vec<u8>, String>> {
+    tokio::spawn(async move {
+        // Bounded children spawned here report unproven cleanup to the
+        // keeper, which then keeps the thread charged.
+        let keeper = plurxd_admission::request_helpers::HelperPermitKeeper::new(cpu);
+        let result = plurx_core::process::bounded::with_original_work_keeper(
+            keeper,
+            extract(&ffmpeg_bin, &source, seek_ms, &dir, &target, &runtime_cache),
+        )
+        .await;
+        drop(fan_out);
+        result
+    })
+}
+
+/// Busy is not a failure: no marker is written, nothing is cached, and the
+/// page is told when to ask again.
+fn busy() -> Response {
+    let mut response = ApiError::ServiceUnavailable(
+        "chapter thumbnail extraction is busy; try again shortly".to_owned(),
+    )
+    .into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_static(BUSY_RETRY_AFTER_SECS),
+    );
+    response
 }
 
 async fn recent_failure(marker: &FsPath) -> bool {
@@ -528,6 +593,81 @@ mod tests {
         drop(response);
         assert_eq!(budget.sweep().await.expect("idle sweep").evicted, 1);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn busy_answers_retry_without_caching() {
+        let response = busy();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get(header::RETRY_AFTER),
+            Some(&HeaderValue::from_static(BUSY_RETRY_AFTER_SECS))
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_abandoned_request_keeps_its_thread_until_the_encoder_exits() {
+        static FAN_OUT: Semaphore = Semaphore::const_new(1);
+        let temporary = tempfile::tempdir().expect("temporary");
+        let runtime = std::fs::canonicalize(temporary.path()).expect("canonical runtime");
+        let store =
+            std::sync::Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let budget = crate::playback_cache::authority_budget_fixture(store, vec![runtime.clone()]);
+        crate::playback_cache::chapter_thumbs::register_playback_cache(&budget, &runtime);
+        budget.configure_for_test(64 * 1024 * 1024);
+        // A stand-in encoder that takes a moment and then writes a frame.
+        let encoder = runtime.join("encoder");
+        crate::write_test_executable(&encoder, "#!/bin/sh\nsleep 1\nprintf frame\n", 0o700);
+        let admissions = plurxd_admission::admission::Admissions::new();
+        let cpu = plurxd_admission::request_helpers::admit_companion_helper(
+            &admissions,
+            4,
+            tokio::time::Instant::now(),
+        )
+        .await
+        .expect("one thread fits");
+        let fan_out = FAN_OUT.acquire().await.expect("fan-out slot");
+        let directory = title_dir(&runtime, 1, 2, 3);
+        let target = directory.join("0.jpg");
+        let extraction = spawn_extraction(
+            cpu,
+            fan_out,
+            encoder.to_string_lossy().into_owned(),
+            runtime.join("source.mkv"),
+            0,
+            directory.clone(),
+            target.clone(),
+            runtime.clone(),
+        );
+        // The viewer navigates away: nobody awaits the extraction any more.
+        drop(extraction);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            admissions.software_in_use(),
+            1,
+            "the thread stays charged while the encoder runs"
+        );
+        assert!(
+            FAN_OUT.try_acquire().is_err(),
+            "and so does the fan-out slot"
+        );
+        let released = tokio::time::timeout(Duration::from_secs(10), async {
+            while admissions.software_in_use() != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            released.is_ok(),
+            "the thread returns once the encoder exits"
+        );
+        assert!(FAN_OUT.try_acquire().is_ok());
+        assert_eq!(std::fs::read(&target).expect("thumbnail"), b"frame");
     }
 
     #[test]
