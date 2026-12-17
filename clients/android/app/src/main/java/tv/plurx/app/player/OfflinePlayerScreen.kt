@@ -52,6 +52,7 @@ import tv.plurx.app.ui.components.formatTime
 /** Cache-only playback with the same reducer, timeline, and key adapter as online playback. */
 @Composable
 fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app.ui.AppViewModel? = null) {
+    HoldPlaybackCarry()
     val records by OfflineDownloads.records.collectAsStateWithLifecycle()
     val record = records.firstOrNull { it.id == downloadId }
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -114,20 +115,11 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
     // Stopped, a download pauses as the library player does, unless the
     // picture is off on purpose; it resumes on return if it was playing.
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, player) {
-        var ownerPaused = false
+    DisposableEffect(lifecycleOwner, listen) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, _ ->
             val started = lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
             night.beforeForeground(started)
-            val wanted = player.playWhenReady || ownerPaused
-            val step = lifecyclePlaybackTransition(ownerPaused, started, false, audioOnly = false, viewerRequested = wanted,
-                listening = PlaybackCarry.listen != null)
-            ownerPaused = step.ownerPaused
-            when (step.effect) {
-                LifecyclePlaybackEffect.PauseVideo -> player.pause()
-                LifecyclePlaybackEffect.ResumeVideo -> player.play()
-                LifecyclePlaybackEffect.None -> Unit
-            }
+            listen.owner.started = started
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
@@ -332,6 +324,8 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
 
             override fun onPlaybackStateChanged(state: Int) {
                 playbackState = state
+                // A sleep timer set for the end of this item stops here.
+                if (state == Player.STATE_ENDED) sleepTarget.take(sleepItemEnded(PlaybackCarry.sleep))
             }
 
             override fun onRenderedFirstFrame() {
@@ -584,14 +578,50 @@ internal fun clampToKnownDuration(positionMs: Long, durationMs: Long): Long =
     if (durationMs > 0L) positionMs.coerceIn(0L, durationMs) else positionMs.coerceAtLeast(0L)
 
 /**
+ * The downloads player's owner pause, as the library controller's: stopped
+ * and not listening, a video stays paused whatever asks it to play (the media
+ * notification, a headset, a car kit), and that wish is kept for the return.
+ */
+internal class DownloadOwnerPause(private val player: Player) : Player.Listener {
+    private var ownerPaused = false
+    private var requested = player.playWhenReady
+
+    var started = true
+        set(value) { field = value; apply() }
+    var listening = false
+        set(value) { field = value; apply() }
+
+    init {
+        player.addListener(this)
+    }
+
+    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+        // The owner's own pause is not the viewer's.
+        if (playWhenReady || !ownerPaused) requested = playWhenReady
+        if (playWhenReady) apply()
+    }
+
+    private fun apply() {
+        val step = lifecyclePlaybackTransition(ownerPaused, started, false, audioOnly = false, viewerRequested = requested, listening = listening)
+        ownerPaused = step.ownerPaused
+        val play = requested && !ownerPaused
+        if (player.playWhenReady != play) player.playWhenReady = play
+    }
+
+    fun release() = player.removeListener(this)
+}
+
+/**
  * Listening for a download: the player has no controller, so the media
  * session the service needs is built here, only once something asks for it.
+ * The session drives the raw player, so [owner] keeps a stopped video paused.
  */
 private class OfflineListen(
     private val context: android.content.Context,
     private val player: androidx.media3.exoplayer.ExoPlayer,
     private val downloadId: String,
 ) : ListenTarget {
+    val owner = DownloadOwnerPause(player)
     private var session: androidx.media3.session.MediaSession? = null
     private var listening = false
     private var held = false
@@ -602,6 +632,7 @@ private class OfflineListen(
     override fun setListening(on: Boolean) {
         if (on == listening) return
         listening = on
+        owner.listening = on
         player.setWakeMode(if (on) androidx.media3.common.C.WAKE_MODE_NETWORK else androidx.media3.common.C.WAKE_MODE_NONE)
         if (on) PlaybackService.attach(context, session()) else if (!held) session?.let { PlaybackService.detach(context, it) }
     }
@@ -613,6 +644,7 @@ private class OfflineListen(
     }
 
     fun release() {
+        owner.release()
         session?.let {
             PlaybackService.detach(context, it)
             it.release()

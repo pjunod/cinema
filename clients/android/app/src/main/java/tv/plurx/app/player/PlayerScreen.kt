@@ -529,6 +529,9 @@ fun PlayerScreen(
             detail = playbackExitDetail(origin), ua = "Android Media3"))
         onExit()
     }
+    // The sleep timer, listening and the bedside view live as long as this
+    // screen, through loading and every replan; the next item continues them.
+    HoldPlaybackCarry()
     val presentationLifecycle = LocalLifecycleOwner.current
     var presentationTarget by remember(itemId, fileId) { mutableStateOf<PresentationTarget?>(null) }
     var presentationRevision by remember(itemId, fileId) { mutableLongStateOf(0L) }
@@ -685,7 +688,10 @@ fun PlayerScreen(
                     plan = null
                     generation++
                 },
-                onPlayNext = onPlayNext,
+                onPlayNext = { target ->
+                    PlaybackCarry.handOn()
+                    onPlayNext(target)
+                },
                 onExit = onExit,
             )
         }
@@ -1000,7 +1006,9 @@ private fun PlayerContent(
     val sleepTarget = remember(controller) {
         object : SleepTarget {
             override val positionMs get() = controller.realPosition()
-            override val durationMs get() = plan.durationMs
+            // The player's own length where it knows it: the plan's is the
+            // catalogue's, and an end-of-item timer must stop where the item does.
+            override val durationMs get() = controller.knownDurationMs() ?: plan.durationMs
             override val playing get() = controller.player.isPlaying
             override var volume: Float
                 get() = controller.player.volume
@@ -1448,6 +1456,7 @@ private fun PlayerContent(
                     vm.postProgress(itemId, plan.globalPosition(plan.durationMs), plan.progressDurationMs, method = controller.deliveryMode)
                     controlsVisible = true
                     // A sleep timer set for the end of this item stops here.
+                    sleepTarget.take(sleepItemEnded(PlaybackCarry.sleep))
                     if (PlaybackCarry.sleep.holdsNext) Unit
                     else if (plan.nextAudiobookPartId != null) {
                         playNext(PlaybackTarget(itemId, plan.nextAudiobookPartId, 0))

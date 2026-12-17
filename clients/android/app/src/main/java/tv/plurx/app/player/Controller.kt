@@ -1987,6 +1987,18 @@ class Controller internal constructor(
         }
     }
 
+    /**
+     * The item's length on [realPosition]'s clock, from the player itself:
+     * known only for a whole file or a finished VOD session, where the
+     * player's timeline is the film's. A growing playlist's length is not the
+     * item's, so it is null there, as it is before the player knows.
+     */
+    fun knownDurationMs(): Long? = filmDurationMs(
+        playerDurationMs = player.duration,
+        filmClock = directTransport || sessionIsVod,
+        dynamic = player.isCurrentMediaItemDynamic,
+    )
+
     fun realPosition(): Long {
         return realMediaPositionMs(
             playerPositionMs = player.currentPosition,

@@ -2,6 +2,7 @@ package tv.plurx.app.player
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -81,5 +82,43 @@ class SleepTimerTest {
             SleepChoice.entries.map { it.label(sleepItemNoun(episode = true, audio = false)) })
         assertEquals("End of this film", SleepChoice.EndOfItem.label(sleepItemNoun(episode = false, audio = false)))
         assertEquals("End of this part", SleepChoice.EndOfItem.label(sleepItemNoun(episode = false, audio = true)))
+    }
+
+    @Test fun anItemThatEndsShortOfItsCatalogueLengthStillSpendsTheTimer() {
+        val timer = sleepTimerFor(SleepChoice.EndOfItem, start)
+        // The catalogue says 60 minutes, the file ends at 58 with the volume
+        // half faded: the timer's own clock never reaches zero.
+        val faded = sleepStep(timer, start, 3_600_000 - 5_000, 3_600_000, playing = true)
+        assertFalse(faded.stop)
+        val ended = sleepItemEnded(timer)
+        assertEquals(SleepStep(SleepTimer.Spent, 1f, true), ended)
+        assertTrue("the next item waits", ended.timer.holdsNext)
+        assertEquals(SleepTimer.Spent, sleepItemEnded(SleepTimer.Offer(SleepChoice.EndOfItem, start)).timer)
+        val minutes = sleepTimerFor(SleepChoice.Minutes30, start)
+        assertEquals("a minute timer is not about the item", SleepStep(minutes, 1f, false), sleepItemEnded(minutes))
+        assertEquals(SleepStep(SleepTimer.Off, 1f, false), sleepItemEnded(SleepTimer.Off))
+    }
+
+    @Test fun takingTheEndRestoresTheVolumeAsAViewersPause() {
+        var paused = false
+        val player = object : SleepTarget {
+            override val positionMs = 0L
+            override val durationMs = 0L
+            override val playing = false
+            override var volume = 0.4f
+            override fun pause() { paused = true }
+        }
+        player.take(sleepItemEnded(sleepTimerFor(SleepChoice.EndOfItem, start)))
+        assertEquals(1f, player.volume)
+        assertTrue(paused)
+        assertEquals(SleepTimer.Spent, PlaybackCarry.sleep)
+        PlaybackCarry.sleep = SleepTimer.Off
+    }
+
+    @Test fun thePlayersLengthCountsOnlyWhereItIsTheItems() {
+        assertEquals(3_480_000L, filmDurationMs(3_480_000, filmClock = true, dynamic = false))
+        assertNull("a session that starts part way has its own clock", filmDurationMs(3_480_000, filmClock = false, dynamic = false))
+        assertNull("a playlist still growing", filmDurationMs(600_000, filmClock = true, dynamic = true))
+        assertNull(filmDurationMs(androidx.media3.common.C.TIME_UNSET, filmClock = true, dynamic = false))
     }
 }

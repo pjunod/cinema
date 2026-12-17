@@ -37,8 +37,8 @@ import tv.plurx.app.ui.theme.VideoChrome
  *
  * A pure state machine on the monotonic clock: a paused film keeps counting,
  * because the viewer who fell asleep is not watching the pause either. Its
- * one owner is [PlaybackCarry], above any one player screen, so it outlives
- * moving to the next episode and dies with playback.
+ * one owner is [PlaybackCarry], above any one player, so it outlives a
+ * replan and moving to the next episode, and dies with playback.
  */
 
 /** What the viewer can choose. [EndOfItem] counts the item's own clock instead. */
@@ -153,34 +153,47 @@ internal interface SleepTarget {
     fun pause()
 }
 
+/** A player's length when it is the item's: on the film's own clock, final, and known. */
+internal fun filmDurationMs(playerDurationMs: Long, filmClock: Boolean, dynamic: Boolean): Long? =
+    playerDurationMs.takeIf { filmClock && !dynamic && it != androidx.media3.common.C.TIME_UNSET && it > 0 }
+
 internal fun monotonicMs(): Long = android.os.SystemClock.elapsedRealtime()
 
+/** Applies one step to the player: its volume, or the viewer's pause at full volume. */
+internal fun SleepTarget.take(step: SleepStep) {
+    PlaybackCarry.sleep = step.timer
+    if (step.stop) {
+        pause()
+        volume = 1f
+    } else if (volume != step.volume) {
+        volume = step.volume
+    }
+}
+
 /**
- * Runs the timer for the player on screen and holds [PlaybackCarry] for as
- * long as it is composed. The sampler keeps running while the activity is
- * stopped: Compose pauses frames, not coroutines.
+ * The item ended. A timer for the end of this item is spent here even when
+ * the item's clock never reached the length it was given, so the volume
+ * comes back and the next item waits for the viewer.
+ */
+internal fun sleepItemEnded(timer: SleepTimer): SleepStep =
+    if (timer.choice == SleepChoice.EndOfItem) SleepStep(SleepTimer.Spent, 1f, true) else SleepStep(timer, 1f, false)
+
+/**
+ * Runs the timer for the player on screen. [PlaybackCarry] is held by the
+ * screen around it ([HoldPlaybackCarry]). The sampler keeps running while the
+ * activity is stopped: Compose pauses frames, not coroutines.
  */
 @Composable
 internal fun SleepTimerDriver(target: SleepTarget) {
     val current = rememberUpdatedState(target)
     DisposableEffect(Unit) {
-        PlaybackCarry.hold()
-        onDispose {
-            if (PlaybackCarry.sleep != SleepTimer.Off) current.value.volume = 1f
-            PlaybackCarry.release()
-        }
+        onDispose { if (PlaybackCarry.sleep != SleepTimer.Off) current.value.volume = 1f }
     }
     LaunchedEffect(Unit) {
         while (true) {
             val player = current.value
             val step = sleepStep(PlaybackCarry.sleep, monotonicMs(), player.positionMs, player.durationMs, player.playing)
-            PlaybackCarry.sleep = step.timer
-            if (step.stop) {
-                player.pause()
-                player.volume = 1f
-            } else if (player.volume != step.volume) {
-                player.volume = step.volume
-            }
+            player.take(step)
             delay(if (step.volume < 1f) 100 else 500)
         }
     }
