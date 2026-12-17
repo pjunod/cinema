@@ -50,13 +50,16 @@ class DeliveredAudioTest {
     }
 
     @Test
-    fun deviceAudioNamesTheRouteAndPrefersHdmi() {
+    fun deviceAudioNamesOnlyAnUnambiguousActiveRouteAndLabelsCapacity() {
         assertNull(deviceAudioSummary(null))
         assertNull(deviceAudioSummary(AudioOutputRoute(emptySet())))
         val speaker = AudioOutputDevice(1, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 2)
         val hdmi = AudioOutputDevice(2, AudioDeviceInfo.TYPE_HDMI, 8)
-        assertEquals("Speaker · 2 ch", deviceAudioSummary(AudioOutputRoute(setOf(speaker))))
-        assertEquals("HDMI · 8 ch", deviceAudioSummary(AudioOutputRoute(setOf(speaker, hdmi))))
+        assertNull(deviceAudioSummary(AudioOutputRoute(setOf(hdmi), activeMediaRoute = false)))
+        assertNull(deviceAudioSummary(AudioOutputRoute(setOf(speaker, hdmi))))
+        assertEquals("Speaker · up to 2 ch", deviceAudioSummary(AudioOutputRoute(setOf(speaker))))
+        assertEquals("HDMI · up to 2 ch", deviceAudioSummary(AudioOutputRoute(setOf(hdmi.copy(channels = 2)))))
+        assertEquals("HDMI · up to 8 ch", deviceAudioSummary(AudioOutputRoute(setOf(hdmi))))
         assertEquals("HDMI", deviceAudioSummary(AudioOutputRoute(setOf(hdmi.copy(channels = 0)))))
     }
 
