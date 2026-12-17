@@ -7456,20 +7456,6 @@ asyncTest("browser_prediction_fences_representations_and_attachments",async()=>{
   assert.equal(h.player.decodeInfo,null,"detached player cannot publish an answer");
 });
 
-// Drained last, in registration order, after every synchronous case has run.
-(async () => {
-  for (const [name, run] of ASYNC_TESTS) {
-    try {
-      await run();
-    } catch (error) {
-      error.message = `${name}: ${error.message}`;
-      throw error;
-    }
-    process.stdout.write(`PASS ${name}\n`);
-  }
-})();
-
-
 test("recovery allowance rearms only after continuous observed health",()=>{
   let state=null,rearm=false;
   for(let now=0;now<=30000;now+=500){
@@ -7758,6 +7744,85 @@ test("a route reopen sends the typed reason only with a session to replace on a 
   );
 });
 
+asyncTest("native attachment follows the outgoing clock through route decision and HLS creation", async () => {
+  const attach=new Function("state",[
+    "const PLAY_OPEN_GATE={acceptResource:()=>true},PLAYER={};",
+    "function raisePlaybackSurface(){} function transcodeReason(){} function armStall(){}",
+    "function releaseSession(){} function playbackCreateRetryContext(){}",
+    "function transcodeOpts(sec){state.requested=sec;return {};}",
+    "async function openSessionRetryingNotYet(){state.video.currentTime+=state.advance;return {session_id:'next'};}",
+    "function attachSession(v,p,info,sec){state.attached=sec;}",
+    shippedSource("positionForPlaybackIntent"),shippedSource("attachPlayRoute"),
+    "return attachPlayRoute;"
+  ].join("\n"));
+  for(const [advance,followLocalClock] of [[0,true],[3.25,true],[3.25,false]]){
+    const video={currentTime:8.5},state={video,advance};
+    const attempt={video,followLocalClock,fileId:11,requestedAttemptReason:"audio-route",predecessor:{fileId:followLocalClock?11:42,offset:40},
+      preparation:{run:run=>run(null)}};
+    const prepared={startSec:46,retireOutgoing:()=>{video.currentTime=0;}};
+    assert.equal(await attach(state)(attempt,{},prepared,{},()=>true,1,"transcode_hls"),true);
+    assert.equal(state.requested,followLocalClock?48.5:46);
+    assert.equal(state.attached,followLocalClock?48.5+advance:46);
+  }
+});
+
+asyncTest("native attachment redecides once without inventing a session or adopting MSE", async () => {
+  const state={channels:2,calls:[],generation:0};
+  const build=new Function("PlaybackPolicy","state",[
+    "let PLAYER=null,PENDING_ATTEMPT_REASON=null;const PLAY_CAPS={acodec:'aac,eac3'};",
+    "const PLAY_OPEN_GATE={begin:()=>({token:++state.generation}),current:t=>t.token===state.generation};",
+    "const video={currentSrc:'/film',getAttribute:()=>'/film'},document={getElementById:()=>video};",
+    "function scheduleAudioRouteCheck(){state.recheck=()=>checkAudioRoute(PLAYER);}",
+    "function positionForPlaybackIntent(){return 52.125;}",
+    "function playbackOwnsAttachedMedia(p){return PLAYER===p;}",
+    "function browserOutputChannelsCached(){return state.channels;}",
+    "function browserAudioCodecs(){throw Error('must not probe MSE');}",
+    shippedSource("browserAudioSinks"),
+    "async function play(file,title,resume,duration,meta,ticket){",
+    "state.calls.push({file,resume,ticket,reason:PENDING_ATTEMPT_REASON,preplay:PLAYER.preplay,offset:PLAYER.aoffset});",
+    "if(state.wait)await state.wait;if(!PLAY_OPEN_GATE.current(ticket))return;",
+    "if(state.refuse){play.failedPreparation={predecessor:PLAYER};",
+    "PLAYER.retainedCaptionAttachment=PLAYER.mediaAttachment;PLAYER.mediaAttachment=null;",
+    "PLAYER.pendingOpenAttempt=ticket;PLAYER.retiringOpenAttempt=ticket;return;}",
+    "PLAYER={...PLAYER,openToken:ticket.token,mediaAttachment:{id:7},audioRoute:null,",
+    "capsSnapshot:{audio_sinks:browserAudioSinks(PLAY_CAPS.acodec,state.channels)}};}",
+    shippedSource("checkAudioRoute"),
+    "return {set:p=>{PLAYER=p;},get:()=>PLAYER,check:checkAudioRoute,sinks:browserAudioSinks};",
+  ].join("\n"));
+  const h=build(policy,state);
+  const p={fileId:11,fileContext:{source_ref:{kind:"local"}},method:"direct_play",started:true,
+    mediaAttachment:{id:1},preplay:{audio:2,subtitle:4},aoffset:120,
+    capsSnapshot:{audio_sinks:h.sinks("aac,eac3",2)}};
+  h.set(p);
+  assert.equal(await h.check(p),false);
+  state.channels=6;
+  for(const blocker of [{sharedDirect:true},{controlSeek:{}},{_seekPreview:0},{_seekPending:0},{pendingMediaChange:{}},
+      {pendingOpenAttempt:{token:0}},{mediaAttachment:{id:1,naturalEndMs:19}}]){
+    h.set({...p,...blocker});assert.equal(await h.check(h.get()),false);
+  }
+  assert.equal(state.calls.length,0);
+  h.set(p);
+  assert.equal(await h.check(p),true);
+  assert.deepEqual(state.calls[0],{file:11,resume:52125,ticket:{token:1},reason:"audio-route",
+    preplay:p.preplay,offset:120});
+  assert.equal(await h.check(h.get()),false);
+  const progressive={...p,method:"remux",audioRoute:null};
+  h.set(progressive);state.refuse=true;
+  assert.equal(await h.check(progressive),false);
+  assert.equal(await state.recheck(),false);
+  assert.equal(state.calls.length,2);
+  assert.equal(progressive.mediaAttachment.id,1);
+  assert.equal(progressive.pendingOpenAttempt,null);
+  state.refuse=false;state.channels=8;
+  let finish;state.wait=new Promise(resolve=>{finish=resolve;});
+  const stale=state.recheck();
+  assert.equal(await h.check(progressive),false);
+  const newer={fileId:42};++state.generation;h.set(newer);finish();
+  assert.equal(await stale,false);
+  assert.equal(h.get(),newer);
+  assert.equal(state.calls.length,3);
+});
+
 asyncTest("a quiet devicechange reopens the running session once with the new claim", async () => {
   const build = new Function("PlaybackPolicy", "PLAY_CAPS", "state", [
     "let PLAYER=null; const timers=[];",
@@ -7911,3 +7976,16 @@ test("output channels are the browser's count, and delivered audio is the server
   const none=new PlaybackContextFunction(`const browserOutputChannelsCached=()=>null;\n${shippedSource("statsDeviceAudio")}\nreturn statsDeviceAudio;`)();
   assert.equal(none(),null);
 });
+
+// Drained last, in registration order, after every synchronous case has run.
+(async () => {
+  for (const [name, run] of ASYNC_TESTS) {
+    try {
+      await run();
+    } catch (error) {
+      error.message = `${name}: ${error.message}`;
+      throw error;
+    }
+    process.stdout.write(`PASS ${name}\n`);
+  }
+})();

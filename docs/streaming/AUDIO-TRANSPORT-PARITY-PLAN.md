@@ -1,6 +1,6 @@
 # Audio: pass through when possible, best supported quality otherwise, on every transport
 
-**Status** In progress · Review R-A5127D4B round 2 · Updated 2026-12-16 · Effort E-7C1CCB6AAD
+**Status** In progress · Review R-A5127D4B round 2 · Updated 2026-12-17 · Effort E-7C1CCB6AAD
 
 The [original audio design](AUDIO-RESOLVED-INDEPENDENTLY.md) covers M1–M5.
 The versioned claim and shared resolver landed in #2321. Split JOC
@@ -8,6 +8,7 @@ signalling (#2410), object-aware prepared switches (#2411) and measured
 sibling selection (#2419) also landed. The [carrier matrix](AUDIO-CARRIER-QUALIFICATION.md)
 tracks outstanding player qualification. #2592 corrected fractional lag scoring.
 The first encoded companions and per-path limits landed in #2594 (3.1 and 3.3).
+The scanner retries queued measurements between discoveries (#2598).
 
 Section 2 records the original survey at `7d0ccbebd` and `4239cc93f` (#2267).
 Device observations there come from sibling E-13ACC64C38.
@@ -155,6 +156,22 @@ encode. The paired fallback keeps the selection. The master names the
 actual track, and the delivery records its index. A fresh request without
 proof falls back. Recovery refuses a sealed substitution when current
 evidence no longer selects that track.
+
+Protocol 27 ranks a proven JOC track ahead of a plain companion or
+lossless bed for TrueHD Atmos when the renderer claims objects and the
+carrier admits the exact copy. A source copy still wins. The worker
+protocol keeps the ranking consistent across placement and recovery.
+
+**Independent E-AC-3 encoding experiment.** At 48 kHz, six channels
+and 640 kb/s, FFmpeg 9.1 delayed synthetic impulses by 256 samples.
+Adding 1,280 silent samples makes the first packet preroll. Dropping it
+lost an impulse at sample zero. Decoding it and discarding its 1,536
+output samples preserved the impulse. A cold seek 32 samples before an
+impulse reduced its amplitude from 22,022 to 11 in signed 16-bit PCM.
+One preceding packet restored it. Four lengths required 0, 223, 1 and
+1,280 samples of end trim. A derivative needs its own timing identity,
+preroll and end trim proven on each player. Keep the paired fallback
+until those checks pass.
 
 Force video encoding with subtitle burn and compare a copied 44.1 kHz AAC
 track against split copy. Check packet hashes and first and last presentation
@@ -420,10 +437,10 @@ copy is supported. A failed measurement leaves the selected program in place.
 Each client reports the three kinds of evidence for its current route in the
 versioned claim. Android adds TrueHD/DTS/JOC claims and qualifies Media3 fMP4
 TrueHD; Linux sends its route claim on any mpv; Apple replaces the HDMI
-heuristic with the best evidence AVFoundation offers; web reports MSE decode
-only.
+heuristic with the best evidence AVFoundation offers; web reports decode
+evidence for the selected native or MSE path.
 
-Protocol 26 progress on clients
+Client progress through protocol 27
 
 - Stock and scoped mpv use the current PipeWire route. A changed claim
   replaces a server session after the route settles. A direct file keeps
@@ -434,9 +451,18 @@ Protocol 26 progress on clients
   Attachment rechecks the route in case the output changed during create.
 - Apple keeps route capacity in negotiation and shows the active session
   channels and rate in both playback panels. A spatial-enabled route
-  alone cannot establish Atmos output.
+  alone cannot establish Atmos output. A direct item compares its installed
+  claim with the settled route. A new decision can keep that item or prepare
+  an unbound HLS session. The client releases a stale response and restores
+  the incumbent decision before replaying any queued seek. Simulator tests
+  cover both outcomes. Receiver output still needs physical verification.
 - Android keeps receiver-only Dolby formats out of decoder names. Direct
-  and progressive playback still need a staged client-owned handoff.
+  and progressive attachments own a local revision. On a changed claim
+  they request a fresh decision with the current selection. An unchanged
+  direct file stays attached. A replacement plays muted until the selected
+  track and timeline are ready. A first HLS create has no predecessor ID.
+  The player discards stale decisions and releases refused candidates.
+  Device overlap, audio focus and output still need physical verification.
 
 Route changes replace the running generation:
 
@@ -476,8 +502,12 @@ HLS session is replaced through the ordinary media-change path with
 `previous_session_id` and `reopen_reason = "route"`, keeping position and
 tracks, one at a time, re-compared after each settles, and a refused
 (session, claim) is not retried. An open still waiting for its session asks
-its decision again. Direct play and progressive remux are not renegotiated
-(the same limitation as Apple); Live TV never enters the VOD player.
+its decision again. Local direct play and progressive remux use
+a same-file decision with native decode evidence and no previous session ID.
+The old element supplies the current position until attachment. An unresolved
+seek defers the change. A refusal restores ownership only for the same
+element, source and open generation. Shared direct and Live TV are outside
+this replacement path. Browser output still needs a physical route test.
 
 ### 3.6 Relation to #2267 [F-11]
 
