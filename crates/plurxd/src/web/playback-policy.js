@@ -838,6 +838,14 @@
       list
         .map((sink) => {
           const evidence = sink && sink.evidence;
+          const limits = sink && sink.limits;
+          // Preserve the association between profile, path, layout and rate.
+          // Independent sets would lose changes such as two swapped rates.
+          const paths = (limits?.paths || []).map((row) =>
+            JSON.stringify([
+              row.path, row.profile, row.layout, row.sample_rate_hz, !!row.objects,
+            ]),
+          );
           return [
             String((sink && sink.codec) || "").trim().toLowerCase(),
             Number(sink && sink.max_channels) || 0,
@@ -853,8 +861,10 @@
                   !!evidence.offload,
                   !!evidence.passthrough,
                   !!evidence.objects,
+                  evidence.decode_max_channels ?? null,
                 ]
               : null,
+            limits ? [limits.version, [...new Set(paths)].sort()] : null,
           ];
         })
         .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),

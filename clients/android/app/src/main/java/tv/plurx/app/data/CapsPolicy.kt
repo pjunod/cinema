@@ -100,7 +100,7 @@ data class AudioSinkEvidence(
  */
 internal fun DeviceCaps.withAudioClaim(claim: List<AudioSinkClaim>): DeviceCaps =
     copy(
-        audio = audio - "dts",
+        audio = audioCodecClaims(claim),
         audio_sinks = claim.canonicalPaths(),
         audio_sink_version = AUDIO_SINK_EVIDENCE_VERSION.takeIf { claim.isNotEmpty() },
     )
@@ -481,28 +481,17 @@ internal fun dolbyVisionProfiles(decoderProfiles: Iterable<Int>): List<Int> {
 }
 
 /**
- * The audio codecs to report, merging what this box can *decode* with what the
- * active route will take as a *bitstream*.
- *
- * A Shield feeding an AVR has no TrueHD decoder and never will — the receiver
- * does that job — so decoder-only probing is why lossless Atmos came back as
- * `transcode_audio` → AAC 256k. Sink support is route-dependent and must be
- * recomputed per decision; see [Caps.query].
+ * Legacy codec names describe decoders only. Build them from the same probe
+ * on first open and every route change. A DTS path proves just one profile.
  */
-internal fun audioCodecClaims(
-    decoders: Set<String>,
-    sinkEncodings: Set<Int>,
-): List<String> {
-    val claimed = linkedSetOf("aac", "mp3", "opus", "flac")
-    fun claim(codec: String, decoderMime: Boolean, vararg encodings: Int) {
-        if (decoderMime || encodings.any { it in sinkEncodings }) claimed.add(codec)
+internal fun audioCodecClaims(sinks: List<AudioSinkClaim>): List<String> = buildList {
+    addAll(listOf("aac", "mp3", "opus", "flac"))
+    for (sink in sinks) {
+        val evidence = sink.evidence ?: continue
+        if ((evidence.decode || evidence.offload) && sink.codec in setOf("ac3", "eac3", "truehd")) {
+            add(sink.codec)
+        }
     }
-    claim("ac3", "audio/ac3" in decoders, AudioSinkEncoding.AC3)
-    claim("eac3", "audio/eac3" in decoders, AudioSinkEncoding.E_AC3, AudioSinkEncoding.E_AC3_JOC)
-    // A generic DTS MIME or HDMI encoding does not prove every DTS profile.
-    // Report only verified tuples on the active route through audio_sinks.
-    claim("truehd", "audio/true-hd" in decoders, AudioSinkEncoding.DOLBY_TRUEHD)
-    return claimed.toList()
 }
 
 /**
@@ -511,10 +500,9 @@ internal fun audioCodecClaims(
  * A codec this device decodes reaches the route's PCM channel count
  * ([LiveSinkFacts.aacChannels]: the HDMI sink's advertised PCM channels on a
  * television, stereo on a handset or the panel's own speakers); Media3
- * resamples whatever it decodes. AC-3/E-AC-3 that the *sink* accepts as a
+ * resamples whatever it decodes. Dolby codecs that the *sink* accepts as a
  * bitstream are claimed as passthrough at the format's own channel count —
- * the receiver decodes them. Only codecs the server's negotiation
- * understands are claimed. TrueHD stays in the legacy codec list.
+ * the receiver decodes them.
  */
 internal fun audioSinkClaims(
     decoders: Set<String>,
@@ -535,12 +523,13 @@ internal fun audioSinkClaims(
         AudioSinkClaim("flac", channels, false, decodedRates, decoded),
     )
     fun dolby(codec: String, decoderMime: String, formatChannels: Int, encoding: Int, objectsEncoding: Int? = null) {
+        val rates = if (codec == "truehd") listOf(48_000) else dolbyRates
         val bitstream = encoding in sinkEncodings
         val decoder = decoderMime in decoders
         // Offload stays false: nothing here proves a qualified offload path.
         when {
             bitstream -> claims += AudioSinkClaim(
-                codec, formatChannels, true, dolbyRates,
+                codec, formatChannels, true, rates,
                 AudioSinkEvidence(
                     decode = decoder,
                     offload = false,
@@ -551,7 +540,7 @@ internal fun audioSinkClaims(
                 ),
             )
             decoder -> claims += AudioSinkClaim(
-                codec, minOf(formatChannels, channels), false, dolbyRates,
+                codec, minOf(formatChannels, channels), false, rates,
                 AudioSinkEvidence(decode = true, offload = false, passthrough = false, objects = false),
             )
         }
@@ -562,6 +551,7 @@ internal fun audioSinkClaims(
     // no plain E-AC-3 passthrough claim. When it advertises both, the JOC
     // encoding is the evidence that it renders the objects.
     dolby("eac3", "audio/eac3", 8, AudioSinkEncoding.E_AC3, objectsEncoding = AudioSinkEncoding.E_AC3_JOC)
+    dolby("truehd", "audio/true-hd", 8, AudioSinkEncoding.DOLBY_TRUEHD)
     if (dtsPaths.isNotEmpty()) {
         claims += AudioSinkClaim(
             codec = "dts",

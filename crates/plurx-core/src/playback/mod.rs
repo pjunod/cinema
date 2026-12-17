@@ -281,7 +281,7 @@ impl DeviceProfile {
         if sink.limits.is_some() {
             return sink.source_path(stream).is_some();
         }
-        if sink.sample_rates_hz.is_empty() {
+        if sink.evidence.is_none() && sink.sample_rates_hz.is_empty() {
             return self.allows_audio(&stream.codec) && channels <= sink.max_channels;
         }
         if self.claimed_audio_decoders.contains(&codec) && sink.decoder_takes(channels) {
@@ -916,7 +916,15 @@ fn evaluate(file: &MediaFile, profile: &DeviceProfile) -> (Checks, Vec<String>) 
         let codec = audio_stream
             .map(|stream| stream.codec.as_str())
             .unwrap_or("unknown");
-        reasons.push(if profile.allows_audio(codec) {
+        let rejection = audio_stream.and_then(|stream| {
+            profile
+                .audio_sink_claims
+                .get(&codec.to_ascii_lowercase())?
+                .rejection(stream)
+        });
+        reasons.push(if let Some(reason) = rejection {
+            format!("audio {codec}: {reason}")
+        } else if profile.allows_audio(codec) {
             format!("audio layout for {codec} exceeds the current sink")
         } else {
             // Keep the established reason byte-for-byte for existing clients

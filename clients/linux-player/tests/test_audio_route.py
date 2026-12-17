@@ -35,7 +35,7 @@ def sink(node_id, name, formats):
 
 
 RECEIVER = Route("hdmi", 8, ["AC3", "EAC3", "DTS", "TrueHD", "DTS-HD"])
-# The same receiver with the IEC carrier rates that let scoped Cinema claim passthrough.
+# The same receiver with the IEC carrier rates that let mpv claim passthrough.
 PROVED = Route("hdmi", 8, ["AC3", "EAC3", "DTS", "TrueHD"],
                [("ac3", 48000), ("eac3", 192000), ("dts", 48000), ("truehd", 192000)])
 SPEAKERS = Route("speakers", 2, [])
@@ -58,11 +58,11 @@ class RouteReading(unittest.TestCase):
 
     def test_iec958_ranges_select_only_supported_muxed_carriers(self):
         for rate, expected in (
-            ({"default": 48000, "min": 32000, "max": 192000}, {"truehd", "dts", "dts-hd-ma"}),
+            ({"default": 48000, "min": 32000, "max": 192000}, {"truehd", "dts"}),
             ({"default": 48000, "min": 32000, "max": 96000}, {"dts"}),
             ({"default": 48000, "min": 48000, "max": 192000, "step": 32000}, {"dts"}),
             ({"default": 48000, "alt1": 96000}, {"dts"}),
-            ({"default": 48000, "alt1": 192000}, {"truehd", "dts", "dts-hd-ma"}),
+            ({"default": 48000, "alt1": 192000}, {"truehd", "dts"}),
         ):
             with self.subTest(rate=rate):
                 objects = [metadata("receiver"), sink(6, "receiver", [RAW_8, dict(IEC, rate=rate)])]
@@ -336,6 +336,18 @@ class MuxedSession(unittest.TestCase):
         controller._call = Mock(side_effect=replies)
         return controller
 
+    def test_direct_route_refreshes_the_next_decision_without_a_reload(self):
+        controller = self.playback("eac3", [])
+        controller.mode = "direct"
+        controller.caps_for = lambda route: device_caps("stock", route=route)
+        controller.routes = support.FakeRoutes(PROVED)
+        controller.clock = Mock(side_effect=[0, 10])
+        controller.replace_session = Mock()
+        controller.follow_route_claim()
+        controller.follow_route_claim()
+        controller.replace_session.assert_not_called()
+        self.assertEqual(controller.caps, device_caps("stock", route=PROVED))
+
     def test_muxed_hls_requests_copy_for_the_selected_soundtrack(self):
         for codec in ("truehd", "dts"):
             with self.subTest(codec=codec):
@@ -409,7 +421,8 @@ class Playback(LauncherCase):
         self.close_at(6)
         self.assertEqual(self.run_launcher(routes=support.FakeRoutes(RECEIVER)), 0)
         caps = self.server.calls("POST", pattern=r"/decision$")[0]["body"]["caps"]
-        self.assertEqual(caps, device_caps(caps["client"]["build"], native_dovi=caps["display"]["dolby_vision"]))
+        self.assertEqual(caps, device_caps(caps["client"]["build"], native_dovi=caps["display"]["dolby_vision"], route=RECEIVER))
+        self.assertFalse(any(s["passthrough"] for s in caps["audio_sinks"]))
         self.assertEqual(self.spdif_before_loads(), ["ac3,eac3,dts,dts-hd,truehd"])
         self.assertTrue(self.routes.started and self.routes.stopped)
 
@@ -449,7 +462,11 @@ class Playback(LauncherCase):
         self.close_at(8)
         with patch.object(Mpv, "set", set_property):
             self.assertEqual(self.run_launcher(routes=routes), 0)
-        self.assertEqual(attempts, ["", ""])
+        # The failed write is retried locally. Once the new PCM width
+        # settles, the replacement load applies the output policy again.
+        self.assertEqual(attempts, ["", "", ""])
+        self.assertEqual(self.spdif_before_loads(), [RECEIVER.mpv_audio_spdif, ""])
+        self.assertEqual(len(self.server.calls("POST", pattern=r"/hls/sessions$")), 2)
         self.assertFalse(any(c[:3] == ["set_property", "aid", "no"] for c in self.mpv.commands()))
 
     def test_audio_policy_is_reasserted_if_a_timed_out_write_applied(self):
@@ -482,7 +499,9 @@ class Playback(LauncherCase):
         self.assertTrue(self.server.revoked)
 
     def test_hls_follows_output_without_reselecting_audio_or_recreating_session(self):
-        routes = support.FakeRoutes(SPEAKERS)
+        # Equal PCM widths and no proven IEC rates keep the server claim
+        # unchanged even though mpv can now use the receiver locally.
+        routes = support.FakeRoutes(Route("speakers", 8))
         self.mpv.state.setdefault("props", {})["aid"] = 2
         self.mpv._write_state()
         self.clock.at(4, lambda: setattr(routes, "current", RECEIVER))
@@ -501,7 +520,7 @@ class Playback(LauncherCase):
 
 
 class RouteRenegotiation(LauncherCase):
-    """Scoped Cinema replaces its session once when a settled route changes its claim."""
+    """The launcher replaces its session once when a settled route changes its claim."""
 
     def run_scoped(self, routes):
         with patch("plurx_player.launcher.scoped_cinema", return_value=True):
@@ -561,12 +580,20 @@ class RouteRenegotiation(LauncherCase):
         self.assertEqual(len(self.server.sessions), 1)
         self.assertEqual(sum(1 for c in self.mpv.commands() if c[0] == "loadfile"), 1)
 
-    def test_an_unscoped_player_only_follows_the_route_locally(self):
+    def test_unscoped_mpv_refreshes_the_route_without_claiming_scoped_carriers(self):
         routes = support.FakeRoutes(SPEAKERS)
         self.burst_to(routes, 4, PROVED)
         self.close_at(14)
         self.assertEqual(self.run_launcher(routes=routes), 0)
-        self.assertEqual(len(self.server.calls("POST", pattern=r"/hls/sessions$")), 1)
+        creates = self.server.calls("POST", pattern=r"/hls/sessions$")
+        self.assertEqual(len(creates), 2)
+        caps = creates[1]["body"]["caps"]
+        self.assertEqual(caps, self.server.calls("POST", pattern=r"/decision$")[-1]["body"]["caps"])
+        self.assertNotIn("hls_truehd_sample_entry", caps)
+        self.assertNotIn("hls_audio_sample_entries", caps)
+        self.assertNotIn("hls_audio_sinks", caps)
+        self.assertEqual({s["codec"] for s in caps["audio_sinks"] if s["passthrough"]},
+                         {"ac3", "eac3", "dts", "truehd"})
         writes = [c[2] for c in self.mpv.commands() if c[:2] == ["set_property", "audio-spdif"]]
         self.assertEqual(writes[-1], PROVED.mpv_audio_spdif)
 

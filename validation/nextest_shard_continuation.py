@@ -217,6 +217,9 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # every select, shard, verdict, merge-base and archive command, filter and partition are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '73b9a3bbcc2aad573541cf6477c7942d29322f540bf791e114b3f0b4a7307e48',
+ # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
+ # matrix expansion. The job condition still skips that plan and every
+ # nonempty plan supplies the original shard list and runner steps.
  '.github/workflows/rust-units.yml': '04d19e3d7695c5453bc40646849bd4563e2fd37fe71ce45c0472720ec5d77051',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
