@@ -136,7 +136,9 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(
         prog="plurx-player",
         description="Play a plurx title handed over by the plurx web app (plurx-player://play?...).")
-    parser.add_argument("url", help="the plurx-player:// URL the web app opened")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check-setup", action="store_true", help="check speakers and picture using local clips")
+    mode.add_argument("url", nargs="?", help="the plurx-player:// URL the web app opened")
     parser.add_argument("--ca", metavar="FILE",
                         help="extra CA certificate for a server with a private certificate; "
                              "remembered for that server")
@@ -153,6 +155,23 @@ def main(argv=None, deps=None):
     adopted = adopt_session_display(os.environ, deps.session_environment)
     if adopted:
         log(f"no display in this process's environment; using the desktop session's {', '.join(adopted)}")
+    if args.check_setup:
+        return _with_signals(deps, lambda gate: _check_setup(args, deps, gate))
+    return _open_link(args, deps)
+
+
+def _check_setup(args, deps, gate):
+    from . import setup_guide
+    gate.arm()
+    try:
+        setup_guide.run(args.mpv, _runtime_base(deps), deps)
+    except (PlaybackError, OSError):
+        deps.error("Cinema setup needs Zenity, a desktop session and a writable runtime directory.")
+        return EXIT_PLAYBACK
+    return EXIT_OK
+
+
+def _open_link(args, deps):
     try:
         handoff = parse_handoff_url(args.url)
     except HandoffUrlError as error:
@@ -168,12 +187,16 @@ def main(argv=None, deps=None):
         return EXIT_UNTRUSTED
     ca = args.ca or (store.entry(handoff.server) or {}).get("ca")
     http = Http(handoff.server, ca_file=ca, user_agent=f"plurx-player/{VERSION}")
+    return _with_signals(deps, lambda gate: _redeem_and_play(args, deps, handoff, http, gate))
+
+
+def _with_signals(deps, run):
     gate = SignalGate()
     previous = {}
     if deps.install_signals and threading.current_thread() is threading.main_thread():
         previous = {sig: signal.signal(sig, gate.handler) for sig in SIGNALS}
     try:
-        code = _redeem_and_play(args, deps, handoff, http, gate)
+        code = run(gate)
         if gate.deferred is not None and not gate.armed:
             # Stopped during a redeem that gave no token: nothing to revoke.
             log(f"stopped by signal {gate.deferred}")
@@ -241,6 +264,7 @@ def _redeem_and_play(args, deps, handoff, http, gate):
                 break
             redeemed = playback.next_handoff
             playback.finish()
+            playback.title.prepare_next()
     except (PlaybackError, MpvError) as error:
         if playback is not None and playback.failure is None:
             playback.failure = str(error)

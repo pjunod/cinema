@@ -82,6 +82,7 @@ const CUE_TRACK_POSITIONS: u32 = 0xB7;
 const CUE_TRACK: u32 = 0xF7;
 const CUE_CLUSTER_POSITION: u32 = 0xF1;
 const CUE_RELATIVE_POSITION: u32 = 0xF0;
+const CUE_DURATION: u32 = 0xB2;
 const CLUSTER: u32 = 0x1F43_B675;
 const CLUSTER_TIMESTAMP: u32 = 0xE7;
 const SIMPLE_BLOCK: u32 = 0xA3;
@@ -323,6 +324,7 @@ struct Reference {
     cluster: u64,
     relative: u64,
     time: u64,
+    duration: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -487,11 +489,13 @@ pub fn read_index_cancellable<R: ReadAt + ?Sized>(
                 continue;
             }
             let (mut track, mut cluster, mut relative) = (None, None, None);
+            let mut duration = None;
             for (child, _, value) in children(positions)? {
                 match child {
                     CUE_TRACK => track = uint(value),
                     CUE_CLUSTER_POSITION => cluster = uint(value),
                     CUE_RELATIVE_POSITION => relative = uint(value),
+                    CUE_DURATION => duration = uint(value),
                     _ => {}
                 }
             }
@@ -505,6 +509,7 @@ pub fn read_index_cancellable<R: ReadAt + ?Sized>(
                         cluster,
                         relative,
                         time,
+                        duration,
                     });
                     total += 1;
                     if total > MAX_REFERENCES {
@@ -652,8 +657,9 @@ pub struct Subset {
 }
 
 /// Copy the blocks of `ordinals` into a subtitle-only Matroska file. `span`
-/// keeps only blocks whose cue time lies inside it, in nanoseconds of the
-/// file's own timeline. Past `deadline` the reads stop and the caller keeps
+/// is in nanoseconds of the file's timeline. Earlier overlaps and one
+/// earlier candidate without a duration per track reach the final cue filter.
+/// Past `deadline` the reads stop and the caller keeps
 /// its demux: a fast path that has stopped being fast is not one.
 #[cfg(test)]
 fn subset<R: ReadAt + ?Sized>(
@@ -695,11 +701,35 @@ pub fn subset_cancellable<R: ReadAt + ?Sized>(
                 "cue references do not account for every frame",
             ));
         }
-        for reference in &track.references {
-            let time = i128::from(reference.time) * i128::from(index.scale);
-            if span.is_none_or(|(from, to)| time >= from && time <= to) {
-                wanted.push((*reference, track.number));
+        let mut predecessor: Option<Reference> = None;
+        for &reference in &track.references {
+            if let Some((from, to)) = span {
+                // CueTime and CueDuration are in segment ticks. Preserve
+                // overlapping dialogue and signs, even before the preroll.
+                let scale = i128::from(index.scale);
+                let time = i128::from(reference.time).saturating_mul(scale);
+                if time > to {
+                    continue;
+                }
+                if time < from {
+                    let Some(ticks) = reference.duration else {
+                        // CueDuration is optional. Bound extra reads to one
+                        // prior candidate per track. The absolute VTT filter
+                        // checks the decoded end before publishing it.
+                        if predecessor.is_none_or(|p| reference.time > p.time) {
+                            predecessor = Some(reference);
+                        }
+                        continue;
+                    };
+                    if time.saturating_add(i128::from(ticks).saturating_mul(scale)) <= from {
+                        continue;
+                    }
+                }
             }
+            wanted.push((reference, track.number));
+        }
+        if let Some(reference) = predecessor {
+            wanted.push((reference, track.number));
         }
     }
     // File order, which is the order the full demux hands packets over.
@@ -1091,6 +1121,9 @@ pub mod fixture {
                         positions_body
                             .extend(uint_element(CUE_RELATIVE_POSITION, positions[pc].1[pb]));
                     }
+                    if let Some(duration) = block.duration {
+                        positions_body.extend(uint_element(CUE_DURATION, duration));
+                    }
                     let mut point = uint_element(CUE_TIME, time);
                     point.extend(element(CUE_TRACK_POSITIONS, &positions_body));
                     points.extend(element(CUE_POINT, &point));
@@ -1348,6 +1381,67 @@ mod tests {
             vec![(5250, b"second line".to_vec())]
         );
         assert_eq!(subset.blocks, 1);
+    }
+
+    #[test]
+    fn a_cold_seek_reads_active_subtitles_from_before_the_preroll() {
+        use fixture::Block;
+
+        // Seek at 130s. The 60s preroll starts at 70s, after both
+        // overlapping signs. A later keyframe cannot supply either one.
+        let file = Fixture {
+            clusters: vec![
+                (
+                    0,
+                    vec![Block::media(0), Block::text(2, 100, "first sign", 135_000)],
+                ),
+                (40_000, vec![Block::text(2, 0, "second sign", 92_000)]),
+                (50_000, vec![Block::text(2, 0, "expired", 20_000)]),
+                (128_000, vec![Block::media(0)]),
+                (150_000, vec![Block::text(2, 0, "later", 500)]),
+            ],
+            frames: vec![(2, 4)],
+            ..Fixture::default()
+        }
+        .build();
+        let index = index(&file);
+        let selected = subset(
+            file.as_slice(),
+            &index,
+            &[0],
+            Some((70_000_000_000, 140_000_000_000)),
+            later(),
+        )
+        .expect("cold seek");
+        assert_eq!(
+            blocks_of(&selected.bytes, 2),
+            vec![
+                (100, b"first sign".to_vec()),
+                (40_000, b"second sign".to_vec())
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_cue_durations_cost_one_predecessor_per_selected_track() {
+        let file = Fixture::default().build();
+        let mut index = index(&file);
+        for reference in &mut index.tracks[0].references {
+            reference.duration = None;
+        }
+        let selected = subset(
+            file.as_slice(),
+            &index,
+            &[0],
+            Some((6_000_000_000, 9_000_000_000)),
+            later(),
+        )
+        .expect("missing duration");
+        assert_eq!(
+            blocks_of(&selected.bytes, 2),
+            vec![(5250, b"second line".to_vec())]
+        );
+        assert_eq!(selected.blocks, 1);
     }
 
     #[test]
