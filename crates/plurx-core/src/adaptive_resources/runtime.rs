@@ -354,6 +354,20 @@ impl NodeResourceRuntime {
         Ok(())
     }
 
+    /// The daemon's startup step after open: reconcile every supported exact
+    /// recovery, then refuse to start while anything stays unreconciled. Only
+    /// exact positively imported/committed dormant S can re-enter serving;
+    /// unknown producers, partial effects and unsupported old domains keep
+    /// every charge and cannot be bypassed through legacy startup. The daemon
+    /// and the restart tests both call exactly this.
+    pub async fn finish_daemon_startup(&self) -> Result<(), RuntimeOpenError> {
+        self.reconcile_startup_recovery().await?;
+        if self.has_unreconciled_custody() {
+            return Err(RuntimeOpenError::Unreconciled);
+        }
+        Ok(())
+    }
+
     pub fn protected_paths(&self) -> impl Iterator<Item = &Path> {
         self.recovered.protected_paths.iter().map(|p| p.as_path())
     }
@@ -385,6 +399,8 @@ pub enum RuntimeOpenError {
     Custody(#[from] CustodyError),
     #[error("resource custody accounting reconstruction unavailable")]
     Accounting(AdmissionRefusal),
+    #[error("unreconciled physical resource custody prevents cleanup and competing startup work")]
+    Unreconciled,
 }
 
 impl From<AdmissionRefusal> for RuntimeOpenError {
