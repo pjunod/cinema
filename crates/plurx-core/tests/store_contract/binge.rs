@@ -10,7 +10,8 @@ use plurx_core::domain::{ItemKind, MetadataPatch, NewItem};
 use plurx_core::store::binge::{
     BingeEpisode, BingeHolderRef, BingeJoinOutcome, BingeLeaveOutcome, BingeMember,
     BingeMemberState, BingePlanEvent, BingePlanShow, BingeStartOutcome, BingeStartRequest,
-    InvitationAnswer, NewBingeInvitation, INVITATION_UNPLANNED_TTL_SECS, START_INTENT_TTL_SECS,
+    InvitationAnswer, NewBingeInvitation, WiredHolderRef, INVITATION_UNPLANNED_TTL_SECS,
+    START_INTENT_TTL_SECS,
 };
 use plurx_core::store::{JellyfinEntityKind, JellyfinIdentityStore};
 
@@ -38,6 +39,29 @@ async fn wire<S: JellyfinIdentityStore + ?Sized>(store: &S, user: i64) -> String
         .expect("allocated")
         .wire_id
         .to_string()
+}
+
+/// `refs` with each user's live wire id (allocated if missing; empty for
+/// a user that does not exist), as `merge_holder_refs` takes them.
+async fn wired<S: JellyfinIdentityStore + ?Sized>(
+    store: &S,
+    refs: &[BingeHolderRef],
+) -> Vec<WiredHolderRef> {
+    let mut out = Vec::new();
+    for holder in refs {
+        let wire_id = store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[holder.user_id])
+            .await
+            .expect("user wire id")
+            .pop()
+            .map(|id| id.wire_id.to_string())
+            .unwrap_or_default();
+        out.push(WiredHolderRef {
+            holder: holder.clone(),
+            wire_id,
+        });
+    }
+    out
 }
 
 /// A show with the given TMDB id (or none), with one season and one
@@ -184,29 +208,36 @@ async fn the_plan_show_mirror_is_replaced_whole_and_ends_what_left() {
             .await
             .expect("b in 42"));
         store
-            .replace_holder_refs(&[
-                BingeHolderRef {
-                    plan_id: 41,
-                    user_id: b,
-                    holder_ref: "h_41b".into(),
-                },
-                BingeHolderRef {
-                    plan_id: 42,
-                    user_id: a,
-                    holder_ref: "h_42a".into(),
-                },
-                // Not an open plan, and not a user: dropped.
-                BingeHolderRef {
-                    plan_id: 43,
-                    user_id: a,
-                    holder_ref: "h_43a".into(),
-                },
-                BingeHolderRef {
-                    plan_id: 41,
-                    user_id: b + 1_000,
-                    holder_ref: "h_gone".into(),
-                },
-            ])
+            .merge_holder_refs(
+                &wired(
+                    store.as_ref(),
+                    &[
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: b,
+                            holder_ref: "h_41b".into(),
+                        },
+                        BingeHolderRef {
+                            plan_id: 42,
+                            user_id: a,
+                            holder_ref: "h_42a".into(),
+                        },
+                        // Not an open plan, and not a user: dropped.
+                        BingeHolderRef {
+                            plan_id: 43,
+                            user_id: a,
+                            holder_ref: "h_43a".into(),
+                        },
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: b + 1_000,
+                            holder_ref: "h_gone".into(),
+                        },
+                    ],
+                )
+                .await,
+                0,
+            )
             .await
             .expect("holder refs");
         assert_eq!(
@@ -842,18 +873,25 @@ async fn skips_are_set_and_cleared_and_a_deleted_users_binge_rows_go_with_them()
                 .expect("member"));
         }
         store
-            .replace_holder_refs(&[
-                BingeHolderRef {
-                    plan_id: 41,
-                    user_id: keeper,
-                    holder_ref: "h_k".into(),
-                },
-                BingeHolderRef {
-                    plan_id: 41,
-                    user_id: leaver,
-                    holder_ref: "h_l".into(),
-                },
-            ])
+            .merge_holder_refs(
+                &wired(
+                    store.as_ref(),
+                    &[
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: keeper,
+                            holder_ref: "h_k".into(),
+                        },
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: leaver,
+                            holder_ref: "h_l".into(),
+                        },
+                    ],
+                )
+                .await,
+                0,
+            )
             .await
             .expect("refs");
         for (id, inviter, invitee) in [("inv_a", keeper, leaver), ("inv_b", leaver, keeper)] {
@@ -953,11 +991,18 @@ async fn import_copies_binge_choices_and_reset_clears_every_binge_table() {
             .await
             .expect("skip");
         sqlite
-            .replace_holder_refs(&[BingeHolderRef {
-                plan_id: 41,
-                user_id: user,
-                holder_ref: "h".into(),
-            }])
+            .merge_holder_refs(
+                &wired(
+                    &sqlite,
+                    &[BingeHolderRef {
+                        plan_id: 41,
+                        user_id: user,
+                        holder_ref: "h".into(),
+                    }],
+                )
+                .await,
+                0,
+            )
             .await
             .expect("ref");
         // The guest withdrew a start a drain had claimed (Curator may have
@@ -1037,11 +1082,18 @@ async fn import_copies_binge_choices_and_reset_clears_every_binge_table() {
         .await
         .expect("plan");
     store
-        .replace_holder_refs(&[BingeHolderRef {
-            plan_id: 41,
-            user_id: user,
-            holder_ref: "h".into(),
-        }])
+        .merge_holder_refs(
+            &wired(
+                &store,
+                &[BingeHolderRef {
+                    plan_id: 41,
+                    user_id: user,
+                    holder_ref: "h".into(),
+                }],
+            )
+            .await,
+            0,
+        )
         .await
         .expect("ref");
     store
@@ -1155,11 +1207,18 @@ async fn the_consent_table_decides_who_is_named_on_a_plan_show() {
             holder_ref: holder_ref.into(),
         };
         store
-            .replace_holder_refs(&[
-                holder_ref(active, "h_active"),
-                holder_ref(asked, "h_asked"),
-                holder_ref(other, "h_other"),
-            ])
+            .merge_holder_refs(
+                &wired(
+                    store.as_ref(),
+                    &[
+                        holder_ref(active, "h_active"),
+                        holder_ref(asked, "h_asked"),
+                        holder_ref(other, "h_other"),
+                    ],
+                )
+                .await,
+                0,
+            )
             .await
             .expect("holder refs");
         let watch = |user, item, positions: &'static [i64]| {
@@ -1270,18 +1329,25 @@ async fn holder_rows_keep_their_lane_and_go_with_their_user() {
             .await
             .expect("plan");
         store
-            .replace_holder_refs(&[
-                BingeHolderRef {
-                    plan_id: 41,
-                    user_id: ash,
-                    holder_ref: "h_ash".into(),
-                },
-                BingeHolderRef {
-                    plan_id: 41,
-                    user_id: bo,
-                    holder_ref: "h_bo".into(),
-                },
-            ])
+            .merge_holder_refs(
+                &wired(
+                    store.as_ref(),
+                    &[
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: ash,
+                            holder_ref: "h_ash".into(),
+                        },
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: bo,
+                            holder_ref: "h_bo".into(),
+                        },
+                    ],
+                )
+                .await,
+                0,
+            )
             .await
             .expect("holder refs");
         for position in [60_000, 96_000] {
@@ -1407,18 +1473,25 @@ async fn plan_shows_match_by_either_id_never_a_movie_and_any_plan_the_member_is_
                 .expect("active"));
         }
         store
-            .replace_holder_refs(&[
-                BingeHolderRef {
-                    plan_id: 41,
-                    user_id: mia,
-                    holder_ref: "h_mia".into(),
-                },
-                BingeHolderRef {
-                    plan_id: 41,
-                    user_id: ola,
-                    holder_ref: "h_ola".into(),
-                },
-            ])
+            .merge_holder_refs(
+                &wired(
+                    store.as_ref(),
+                    &[
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: mia,
+                            holder_ref: "h_mia".into(),
+                        },
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: ola,
+                            holder_ref: "h_ola".into(),
+                        },
+                    ],
+                )
+                .await,
+                0,
+            )
             .await
             .expect("holder refs");
         for (user, item) in [
@@ -1549,11 +1622,18 @@ async fn deleting_a_user_leaves_the_plans_curator_has_seen_them_in() {
             .await
             .expect("invitation"));
         store
-            .replace_holder_refs(&[BingeHolderRef {
-                plan_id: 41,
-                user_id: held,
-                holder_ref: "h_held".into(),
-            }])
+            .merge_holder_refs(
+                &wired(
+                    store.as_ref(),
+                    &[BingeHolderRef {
+                        plan_id: 41,
+                        user_id: held,
+                        holder_ref: "h_held".into(),
+                    }],
+                )
+                .await,
+                0,
+            )
             .await
             .expect("holder ref");
         store
@@ -1766,7 +1846,7 @@ async fn the_watch_sync_epoch_rotates_holder_refs_and_activation_waits_for_the_j
             async move { store.get_setting(key).await.expect("setting") }
         };
         assert!(store
-            .replace_holder_refs_for_epoch(&refs("h_0"), 0)
+            .merge_holder_refs(&wired(store.as_ref(), &refs("h_0")).await, 0)
             .await
             .expect("epoch 0"));
         assert!(
@@ -1800,14 +1880,14 @@ async fn the_watch_sync_epoch_rotates_holder_refs_and_activation_waits_for_the_j
         );
         assert!(
             !store
-                .replace_holder_refs_for_epoch(&refs("h_old"), 0)
+                .merge_holder_refs(&wired(store.as_ref(), &refs("h_old")).await, 0)
                 .await
                 .expect("stale"),
             "{backend}: refs from before the change are refused"
         );
         assert_eq!(store.binge_holder_ref(41, ada).await.expect("ref"), None);
         assert!(store
-            .replace_holder_refs_for_epoch(&refs("h_1"), 1)
+            .merge_holder_refs(&wired(store.as_ref(), &refs("h_1")).await, 1)
             .await
             .expect("epoch 1"));
         assert!(!store
@@ -1866,11 +1946,14 @@ async fn the_watch_sync_epoch_rotates_holder_refs_and_activation_waits_for_the_j
             "{backend}"
         );
         assert!(
-            !store.binge_member_confirm_active(41, cy).await.expect("cy"),
+            !store
+                .binge_member_confirm_active(41, cy, 50)
+                .await
+                .expect("cy"),
             "{backend}: no accepted join, no activation"
         );
         assert!(store
-            .binge_member_confirm_active(41, bo)
+            .binge_member_confirm_active(41, bo, 50)
             .await
             .expect("active"));
         assert_eq!(
@@ -1886,7 +1969,7 @@ async fn the_watch_sync_epoch_rotates_holder_refs_and_activation_waits_for_the_j
         assert!(store.binge_member_leave(41, bo).await.expect("leave"));
         assert!(
             !store
-                .binge_member_confirm_active(41, bo)
+                .binge_member_confirm_active(41, bo, 50)
                 .await
                 .expect("late confirm"),
             "{backend}"
@@ -2764,6 +2847,442 @@ async fn member_consent_lasts_only_while_the_member_stays() {
                 .await
                 .expect("holds"),
             "{backend}: left since"
+        );
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots, holder refreshes and new-member history (PR5)
+// ---------------------------------------------------------------------------
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64
+}
+
+/// Claim every due row, returning `(body, entry)` for those whose event is
+/// `event`, and settle them all `ok`.
+async fn take(store: &dyn Store, event: &str) -> Vec<(serde_json::Value, OutboxEntry)> {
+    deliver_rows(store)
+        .await
+        .into_iter()
+        .filter(|(body, _)| body["event"] == event)
+        .collect()
+}
+
+/// One `binge_sync` per open plan with an active member, written in one
+/// statement on both backends: each active member with a wire id, in wire
+/// id order, with their latest `seq` and their state from `from` on. At
+/// most one row per plan younger than 14 minutes; one that stopped being
+/// true is dropped and the next enqueue replaces it; a clear (mid-upgrade)
+/// deletes the pending ones; a plan that left takes its row with it.
+#[tokio::test]
+async fn a_snapshot_is_one_row_per_plan_rebuilt_when_it_stops_being_true() {
+    for_each_backend(|store, backend| async move {
+        let issuer = store.instance_id().await.expect("issuer");
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        let ada_wire = wire(store.as_ref(), ada).await;
+        wire(store.as_ref(), bo).await;
+        let (_, episode) = show(store.as_ref(), "Synced", Some(95_396)).await;
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("mirror");
+        assert!(store
+            .binge_member_activate(41, ada, FROM, 20)
+            .await
+            .expect("ada"));
+        assert!(store
+            .binge_member_request(41, bo, FROM, 20)
+            .await
+            .expect("bo asked"));
+        let t0 = unix_now() - 2_000;
+        assert_eq!(
+            store.binge_sync_enqueue(t0).await.expect("first"),
+            1,
+            "{backend}"
+        );
+        assert_eq!(
+            store.binge_sync_enqueue(t0).await.expect("again"),
+            0,
+            "{backend}: one row per plan"
+        );
+        assert_eq!(
+            store.binge_sync_enqueue(t0 + 839).await.expect("young"),
+            0,
+            "{backend}: under 14 minutes old"
+        );
+        store
+            .set_watched_tree(ada, episode, true)
+            .await
+            .expect("ada watched");
+        let seq = take(store.as_ref(), "watched").await[0].0["seq"]
+            .as_i64()
+            .expect("seq");
+        assert_eq!(
+            store.binge_sync_enqueue(t0 + 840).await.expect("due"),
+            1,
+            "{backend}: the old row went, a new one came"
+        );
+        let mut due = store.due_watched(50).await.expect("claim");
+        assert_eq!(due.len(), 1, "{backend}: {due:?}");
+        let entry = due.remove(0);
+        assert_eq!(
+            entry.payload,
+            format!(
+                r#"{{"event":"binge_sync","plan_id":41,"at":{},"issuer":"{issuer}","members":[{{"user_id":"{ada_wire}","seq":{seq},"from":{{"season":1,"episode":1}},"watched":[[1,1]],"skipped":[],"in_progress":[]}}]}}"#,
+                t0 + 840
+            ),
+            "{backend}"
+        );
+        assert_eq!(entry.user_ref, None, "{backend}");
+        assert_eq!(entry.consent, "member", "{backend}");
+        assert!(entry.plan_show, "{backend}");
+        assert!(store.binge_sync_current(entry.id).await.expect("current"));
+
+        store
+            .set_watched_tree(ada, episode, false)
+            .await
+            .expect("ada unmarked");
+        assert!(
+            !store.binge_sync_current(entry.id).await.expect("current"),
+            "{backend}: ada has a newer event"
+        );
+        assert!(
+            store.binge_sync_drop(entry.id).await.expect("drop"),
+            "{backend}: the stale row goes"
+        );
+        assert!(!store.binge_sync_drop(entry.id).await.expect("again"));
+        assert_eq!(
+            store.binge_sync_enqueue(t0 + 841).await.expect("rebuild"),
+            1,
+            "{backend}"
+        );
+        assert_eq!(
+            store.binge_sync_clear().await.expect("clear"),
+            1,
+            "{backend}: mid-upgrade, pending snapshots go"
+        );
+        assert_eq!(
+            store.binge_sync_enqueue(t0 + 841).await.expect("rebuild"),
+            1,
+            "{backend}"
+        );
+        let rebuilt = deliver_rows(store.as_ref())
+            .await
+            .into_iter()
+            .filter(|(body, _)| body["event"] == "binge_sync")
+            .collect::<Vec<_>>();
+        assert_eq!(rebuilt.len(), 1, "{backend}: the stale row went");
+        assert_ne!(rebuilt[0].1.id, entry.id, "{backend}");
+        assert_eq!(
+            rebuilt[0].0["members"][0]["watched"],
+            serde_json::json!([]),
+            "{backend}"
+        );
+        assert!(
+            rebuilt[0].0["members"][0]["seq"].as_i64() > Some(seq),
+            "{backend}"
+        );
+
+        assert!(store.binge_member_leave(41, ada).await.expect("left"));
+        assert!(
+            !store
+                .binge_sync_current(rebuilt[0].1.id)
+                .await
+                .expect("current"),
+            "{backend}: names someone who left"
+        );
+        assert_eq!(
+            store.binge_sync_enqueue(t0 + 2_000).await.expect("none"),
+            0,
+            "{backend}: no active member, no snapshot"
+        );
+    })
+    .await;
+}
+
+/// The holder reconcile queues a `holder` for an episode someone is
+/// watching through that never had one (their ref came after they
+/// started), and again once the last is a day old and their progress moved
+/// since; never for an active member, and a repeat queues nothing. The body
+/// is the trigger's: anonymous, in the person's lane.
+#[tokio::test]
+async fn the_holder_reconcile_catches_up_and_refreshes_a_day_old_hold() {
+    for_each_backend(|store, backend| async move {
+        store.instance_id().await.expect("issuer");
+        let ash = store
+            .create_user("ash", "hash", false)
+            .await
+            .expect("ash")
+            .id;
+        let cy = store.create_user("cy", "hash", false).await.expect("cy").id;
+        wire(store.as_ref(), cy).await;
+        let (_, episode) = show(store.as_ref(), "Held", Some(95_396)).await;
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("mirror");
+        assert!(store
+            .binge_member_activate(41, cy, FROM, 20)
+            .await
+            .expect("cy"));
+        // Three days back, so every reconcile below, a day and two later,
+        // is still in the past and the rows it queues are due now.
+        let now = unix_now() - 3 * 86_400;
+        for user in [ash, cy] {
+            store
+                .put_progress_at(user, episode, 60_000, Some(100_000), Some(now - 100))
+                .await
+                .expect("started");
+        }
+        deliver_rows(store.as_ref()).await;
+        let refs = |user, plan_id, holder_ref: &str| BingeHolderRef {
+            plan_id,
+            user_id: user,
+            holder_ref: holder_ref.into(),
+        };
+        assert!(store
+            .merge_holder_refs(
+                &wired(
+                    store.as_ref(),
+                    &[
+                        refs(ash, 41, "h_ash"),
+                        refs(cy, 41, "h_cy"),
+                        refs(ash, 99, "h_gone")
+                    ]
+                )
+                .await,
+                0
+            )
+            .await
+            .expect("merge"));
+        let mut stored = store.binge_holder_refs().await.expect("refs");
+        stored.sort_by_key(|r| r.user_id);
+        assert_eq!(
+            stored,
+            vec![refs(ash, 41, "h_ash"), refs(cy, 41, "h_cy")],
+            "{backend}: no ref for a plan that is not open"
+        );
+
+        assert_eq!(
+            store.binge_holder_reconcile(now).await.expect("catch up"),
+            1,
+            "{backend}: ash's missing first holder, not cy (a member)"
+        );
+        assert_eq!(
+            store.binge_holder_reconcile(now).await.expect("repeat"),
+            0,
+            "{backend}"
+        );
+        let mut due = store.due_watched(50).await.expect("claim");
+        assert_eq!(due.len(), 1, "{backend}: {due:?}");
+        let entry = due.remove(0);
+        let body: serde_json::Value = serde_json::from_str(&entry.payload).expect("body");
+        assert_eq!(body["event"], "holder", "{backend}");
+        assert_eq!(body["holder_ref"], "h_ash", "{backend}");
+        assert_eq!(body["finished"], false, "{backend}");
+        assert_eq!(body["at"], now - 100, "{backend}");
+        for absent in ["user", "user_id", "seq"] {
+            assert!(body.get(absent).is_none(), "{backend}: {absent} in {body}");
+        }
+        assert_eq!(entry.user_ref, None, "{backend}");
+        assert_eq!(entry.consent, "anonymous", "{backend}");
+        // Settle the claimed row itself: a claimed row is not due again
+        // until its claim lapses, and while it is pending it holds the
+        // person's lane, so the refreshed holder below could not be claimed.
+        store
+            .settle_watched(&OutboxEntry {
+                attempts: 1,
+                status: "ok".into(),
+                next_at: 0,
+                ..entry
+            })
+            .await
+            .expect("settle the catch-up");
+
+        store
+            .put_progress_at(ash, episode, 70_000, Some(100_000), Some(now - 50))
+            .await
+            .expect("a beat");
+        assert_eq!(
+            store
+                .binge_holder_reconcile(now + 86_400 - 101)
+                .await
+                .expect("under a day"),
+            0,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .binge_holder_reconcile(now + 86_400 - 100)
+                .await
+                .expect("a day old"),
+            1,
+            "{backend}"
+        );
+        let refreshed = take(store.as_ref(), "holder").await;
+        assert_eq!(refreshed.len(), 1, "{backend}");
+        assert_eq!(refreshed[0].0["at"], now - 50, "{backend}");
+        assert_eq!(
+            store
+                .binge_holder_reconcile(now + 2 * 86_400)
+                .await
+                .expect("no progress since"),
+            0,
+            "{backend}: refreshed only while progress moves"
+        );
+    })
+    .await;
+}
+
+/// When a requested member becomes active, what they had already watched
+/// on the plan's show from their `from` on is queued as `watched` events
+/// under their consent, each with the next `seq`, in the same transaction;
+/// a confirmation that activates nothing queues nothing.
+#[tokio::test]
+async fn activation_queues_the_new_members_history() {
+    for_each_backend(|store, backend| async move {
+        store.instance_id().await.expect("issuer");
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        wire(store.as_ref(), bo).await;
+        let (show_id, episode) = show(store.as_ref(), "History", Some(95_396)).await;
+        store
+            .set_watched_tree(bo, episode, true)
+            .await
+            .expect("watched before joining");
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts").0,
+            0,
+            "{backend}: nothing sent without consent"
+        );
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("mirror");
+        assert!(store
+            .binge_member_request(41, bo, FROM, 30)
+            .await
+            .expect("asked"));
+        let join = BingePlanEvent::Join {
+            plan_id: 41,
+            from: FROM,
+            invitation: None,
+        };
+        assert!(store
+            .enqueue_plan_event(bo, show_id, &join, 31)
+            .await
+            .expect("join"));
+        let join_seq = take(store.as_ref(), "binge_join").await[0].0["seq"]
+            .as_i64()
+            .expect("join seq");
+        assert!(store
+            .binge_member_confirm_active(41, bo, 40)
+            .await
+            .expect("active"));
+        let history = deliver_rows(store.as_ref()).await;
+        assert_eq!(history.len(), 1, "{backend}: {history:?}");
+        let (body, entry) = &history[0];
+        assert_eq!(body["event"], "watched", "{backend}");
+        assert_eq!(body["source"], "mark", "{backend}");
+        assert_eq!(
+            (body["season"].as_i64(), body["episode"].as_i64()),
+            (Some(1), Some(1))
+        );
+        assert_eq!(entry.consent, "member", "{backend}");
+        assert!(entry.plan_show, "{backend}");
+        assert!(
+            body["seq"].as_i64().expect("seq") > join_seq,
+            "{backend}: after the join"
+        );
+        assert!(
+            !store
+                .binge_member_confirm_active(41, bo, 41)
+                .await
+                .expect("again"),
+            "{backend}"
+        );
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts").0,
+            0,
+            "{backend}: queued once"
+        );
+    })
+    .await;
+}
+
+/// A holder ref is stored only under the wire id it was computed from
+/// while that is the user's live one: a ref computed for someone else's
+/// wire id, or for a user deleted since (whose local id a new user may
+/// get), never lands, and never overwrites the right one.
+#[tokio::test]
+async fn a_holder_ref_lands_only_on_the_wire_id_it_was_computed_for() {
+    for_each_backend(|store, backend| async move {
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        let ada_wire = wire(store.as_ref(), ada).await;
+        let bo_wire = wire(store.as_ref(), bo).await;
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("mirror");
+        let wired = |holder_ref: &str, wire_id: &str| {
+            vec![WiredHolderRef {
+                holder: BingeHolderRef {
+                    plan_id: 41,
+                    user_id: ada,
+                    holder_ref: holder_ref.into(),
+                },
+                wire_id: wire_id.into(),
+            }]
+        };
+        assert!(store
+            .merge_holder_refs(&wired("h_other", &bo_wire), 0)
+            .await
+            .expect("other wire"));
+        assert_eq!(
+            store.binge_holder_ref(41, ada).await.expect("ref"),
+            None,
+            "{backend}: not ada's wire id"
+        );
+        assert!(store
+            .merge_holder_refs(&wired("h_ada", &ada_wire), 0)
+            .await
+            .expect("ada's wire"));
+        assert!(store
+            .merge_holder_refs(&wired("h_stale", &bo_wire), 0)
+            .await
+            .expect("stale"));
+        assert_eq!(
+            store
+                .binge_holder_ref(41, ada)
+                .await
+                .expect("ref")
+                .as_deref(),
+            Some("h_ada"),
+            "{backend}: a ref for another wire id does not overwrite"
+        );
+        assert!(store.delete_user(ada).await.expect("delete"));
+        assert!(store
+            .merge_holder_refs(&wired("h_ada", &ada_wire), 0)
+            .await
+            .expect("deleted user"));
+        assert_eq!(
+            store.binge_holder_refs().await.expect("refs"),
+            vec![],
+            "{backend}: nothing for a deleted user's wire id"
         );
     })
     .await;
