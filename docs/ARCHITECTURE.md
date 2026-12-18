@@ -1,17 +1,13 @@
 # Architecture — how plurx is built, and why
 
-Companion to [FEATURES.md](FEATURES.md) (everything the server does) and
-[OPERATIONS.md](OPERATIONS.md) (how to run it) — this is *how it's built and
-why it's built that way*. One Rust binary, `plurxd`: run one for a normal
+Companion to [FEATURES.md](FEATURES.md) and [OPERATIONS.md](OPERATIONS.md): this
+is *how it's built and why*. One Rust binary, `plurxd`: run one for a normal
 server, run three and they form an active-active HA cluster with no external
 infrastructure. The founding decisions are recorded here with their rationale
 and their scars, because a decision without its reason gets "cleaned up" by the
-next person who reads the code. Ecosystem facts and versions were verified
-2026-07.
+next person who reads the code.
 
-Diagrams are ASCII on purpose: they render identically in a terminal, on
-GitHub, and in the in-app docs viewer, and they diff cleanly in a PR instead of
-rotting in a separate asset pipeline.
+Diagrams are ASCII on purpose: they render everywhere and diff cleanly in a PR.
 
 ## 1. System overview
 
@@ -22,11 +18,13 @@ relay but hold no vote and may not open a tuner.
 
 ```
         ┌──────────────────────── clients ─────────────────────────┐
-        │  web / Tizen / webOS      tvOS · Android TV · Roku        │
+        │  web app (served by       iOS · tvOS · Android phone ·  │
+        │  the node itself)         Android TV · Linux player       │
         │  (native /api/v1)         (native /api/v1)                │
         │  Kodi-family Plex clients ──▶ Plex-compat façade + GDM    │
+        │  Infuse · Jellyfin Android TV ─▶ Jellyfin façade (opt-in) │
         └───────────────┬───────────────────────────┬──────────────┘
-                        │ native JSON               │ Plex XML/JSON
+                        │ native JSON               │ Plex / Jellyfin
                         ▼                           ▼
         ┌──────────────────────── plurxd node (×1 or ×3+) ─────────────────┐
         │                                                                   │
@@ -35,9 +33,10 @@ relay but hold no vote and may not open a tuner.
         │      ├──▶ decision engine ─▶ stream server ─┬─ range (direct)    │
         │      │      (pure fn)                        ├─ remux  (fMP4)     │
         │      │                                       └─ transcode ─▶ HLS  │
+        │      │                                          (muxed or split)  │
         │      │                                            │               │
         │      │                                     ffmpeg (child proc)    │
-        │      ├──▶ scanner + metadata agents                               │
+        │      ├──▶ scanner + metadata agents · Live TV/DVR · jobs          │
         │      └──▶ Store trait ──▶ Hiqlite: voters + non-voting learners   │
         └───────────────┬───────────────────────────────┬──────────────────┘
                         │ read-only                      │ HTTPS
@@ -46,20 +45,46 @@ relay but hold no vote and may not open a tuner.
               (NFS / SMB / cephfs)            cached locally, then offline
 ```
 
-The human-visible server name follows the **`Store` boundary** too.
-`server.name` in TOML seeds a new store once; the durable replicated setting is
-authoritative thereafter. Existing installs therefore retain their configured
-name on upgrade, while a joining node cannot silently rename the logical server.
-Cluster discovery keeps that logical identity while making each voter
-addressable: Bonjour publishes the replicated id and name plus a local node id;
-Plex GDM uses the node id as `Resource-Identifier` to avoid client-side
-deduplication and carries the replicated id separately as `Logical-Identifier`.
-Legacy single-node discovery remains byte-for-byte unchanged.
+The human-visible server name follows the **`Store` boundary** too:
+`server.name` in TOML seeds a new store once, and the replicated setting is
+authoritative thereafter, so a joining node cannot silently rename the logical
+server. Bonjour and Plex GDM publish the replicated id and name plus a per-node
+id, so each voter stays addressable without client-side deduplication; legacy
+single-node discovery is byte-for-byte unchanged.
 
 The load-bearing boundary is the **`Store` trait**: every read and write goes
 through it, so one-voter and multi-voter stores use the same call sites. That
 is what made HA a backend swap (Phase 4) instead of a rewrite — the boundary
 existed from the first commit specifically so this promise could be kept.
+
+### 1.1 Process model and crate map
+
+`plurxd` is one process per node; ffmpeg and ffprobe run as children. The
+workspace is split by dependency direction, so the daemon crate stays thin and a
+low layer cannot reach up into HTTP or the daemon:
+
+| Crate | Owns |
+|---|---|
+| `plurxd` | The binary and startup: CLI, signals, store activation, listeners, the web app's source files (`src/web/`) |
+| `plurxd-http` | The axum HTTP and HLS service: `/api/v1`, the Plex and Jellyfin routes, the web asset table |
+| `plurxd-app` | HTTP-independent application state and services |
+| `plurxd-media-core` | The media runtime: transcode, Live TV and DVR, job execution, scanner, probes |
+| `plurxd-media` | Media processing and decoder diagnostics independent of the daemon |
+| `plurxd-playback`, `plurxd-admission`, `plurxd-telemetry` | Playback control, worker capacity and lanes, playback observations |
+| `plurxd-cluster` | The cluster facade, the serving fence and offline WAL tools |
+| `plurxd-catalog-http`, `plurxd-base`, `plurxd-version` | Catalog wire codecs, daemon-independent leaf modules, the build stamp |
+| `plurx-core` | `Store` and both backends, configuration, membership, the decision engine, transcode recipes |
+| `plurx-compat-plex`, `plurx-compat-jellyfin` | Pure protocol forms for the two façades; no I/O or media planning |
+| `plurx-plex` | Plex account linking and Plex Media Server protocol client |
+| `plurx-pgs`, `plurx-worker-control`, `plurx-notification-broker`, `plurx-support` | PGS parsing, worker lifecycle, notifications, diagnostic upload |
+| `plurx-tray`, `plurx-desktop-control` | Linux tray; headless native controller |
+| `plurx-cluster-check` | A separate-process clustering failure harness |
+
+The hiqlite and openraft forks live in `vendor/`, outside the workspace, as do
+the clients: `clients/apple` (iOS, tvOS), `clients/android` (phone and
+TV), `clients/linux-player` (mpv-based), `clients/desktop-remote` (CEC) and
+`clients/server-tray/macos`. Tizen, webOS and Roku apps are planned in
+[CLIENTS.md](CLIENTS.md), not built.
 
 ## 2. Cluster & state (the differentiator)
 
@@ -84,16 +109,12 @@ one internal `Store` trait; openraft is an implementation dependency, not a
 second ready-to-select backend.
 
 Above the store, feature code asks the cluster its questions through one
-facade, `state.cluster` (`crates/plurxd/src/cluster.rs`, whose module doc is
-the contract): `authority()`, `role()` and `peers(purpose)` today, with
-`read`, `watch` and `call` reserved. `peers()` answers from one cached roster
-snapshot, kept current by the applied mark and the applied Raft membership
-rather than a timer; `/metrics` counts its reads as
-`plurx_cluster_directory_reads_total{outcome}` — `hit` from the snapshot,
-`reload` and `uncached` one local read each. The raw membership, replication and serving handles
-are still on `AppState` while callers move; the census in
-`crates/plurxd/src/cluster/census.rs` pins every remaining reach-around and
-only lets the count fall
+facade, `state.cluster` (`crates/plurxd-cluster/src/cluster.rs`, whose module
+doc is the contract): `authority()`, `role()`, `peers(purpose)` and `watch()`,
+with `read` and `call` reserved. `peers()` answers from one cached roster
+snapshot (`plurx_cluster_directory_reads_total{outcome}` counts its reads). The
+census in `crates/plurxd-http/src/cluster/census.rs` pins every remaining
+reach-around and only lets the count fall
 ([CLUSTER-FACADE-BUILD.md](cluster/CLUSTER-FACADE-BUILD.md)).
 
 Single-node mode is the same code path with a 1-voter raft (a supported
@@ -120,36 +141,24 @@ The earlier replicated KV/cache tier was designed and not built. The shipped
 hiqlite dependency does not enable its `cache` feature; adding an ephemeral
 tier is a separate decision, not a property of session or membership state.
 
-Write rates must be safe for raft. Each active-player heartbeat still reads
-the item and durable watch state, but the M1d server coalescer now bounds
-steady-state writes to one commit per ten seconds per user/item stream. The
-first beat and a newly crossed 95% watched transition commit synchronously;
-intermediate beats replace one pending newest value. A progress response never
-pretends that pending value is durable: it returns the last committed
-`WatchState`, while the active-player soft acknowledgement means only that the
-coalescer accepted the beat. Manual unwatches and timestamped offline imports
-invalidate or outrank pending values through compare-and-set flushes. Graceful
-shutdown makes one bounded drain attempt; a storage outage can still lose an
-unflushed intermediate beat, so this endpoint is the explicit exception to an
-HTTP-level acknowledged-write durability promise. Store-method success itself
-remains durable. Session state updates on segment boundaries, not per-chunk.
+Write rates must be safe for raft. A server-side coalescer bounds
+steady-state progress writes to one commit per ten seconds per user/item
+stream: the first beat and a newly crossed 95% watched transition commit
+synchronously, intermediate beats replace one pending newest value, and a
+progress response returns the last committed `WatchState`, never the pending
+one. Manual unwatches and timestamped offline imports win through
+compare-and-set flushes. Shutdown makes one bounded drain attempt, so a storage
+outage can lose an unflushed intermediate beat: this endpoint is the explicit
+exception to an acknowledged-write durability promise. Session state updates on
+segment boundaries, not per-chunk.
 On Unix, the SIGTERM and SIGINT streams are installed before store activation,
-hardware probing, and listener binding, then watched for the whole of startup
-rather than only from the point `serve` first polls the drain. Installing the
-streams keeps a signal off its default action; watching them is what lets
-startup answer one. A signal observed before the server is built stops startup
-at its next cancel-safe boundary and exits cleanly instead of binding a listener
-the operator has already asked to go away. One stage is deliberately not
-cancellable: `select_daemon_store` renames directories and fsyncs activation
-markers in a fixed order, so a signal arriving inside it is acted on at the
-boundary immediately after it rather than interrupting it, and an operator stop
-grace period shorter than a single activation is still resolved by killing the
-process — which the next boot recovers as an interrupted activation. Two
-shipped-binary failpoints hold both halves: one raises SIGTERM after the
-listener binds but before the drain future is first polled, so restoring lazy
-registration fails deterministically instead of depending on a sub-millisecond
-race; the other raises it as activation returns, so restoring the
-buffer-until-serve behavior is caught by the daemon booting anyway.
+hardware probing and listener binding, and watched for the whole of startup: a
+signal seen before the server is built stops startup at its next cancel-safe
+boundary and exits cleanly. `select_daemon_store` is deliberately not
+cancellable, so a signal inside it is acted on right after it returns; a stop
+grace period shorter than one activation is resolved by killing the process,
+which the next boot recovers as an interrupted activation. Shipped-binary
+failpoints hold both halves of this.
 This matters because raft commits every write to a quorum — a naive "save
 position on every timeupdate" would put hundreds of writes/second through
 consensus and melt it.
@@ -237,7 +246,7 @@ contract and numerical limits live in
 The [admission controller](../crates/plurxd-admission/src/background_jobs.rs)
 owns claim renewal and the job fence. Its [source read budget](../crates/plurxd-admission/src/background_jobs/source.rs)
 tracks how many bytes each lease owner can still spend. The
-[daemon adapter](../crates/plurxd/src/background_jobs.rs) exposes the controller
+[daemon adapter](../crates/plurxd-media-core/src/background_jobs.rs) exposes the controller
 alongside analysis reconciliation.
 Idle consumers poll with local jitter and make no empty-queue writes. Metrics
 read cached observations; Activity exposes paged work and attempt history.
@@ -337,7 +346,7 @@ case). The prepublication actor exclusively commits the start verdict:
 `` `ACTOR_SOFTWARE_STARTUP_BUDGET` = 30 ``, while a running producer gets
 `` `PROGRESS_STALL` = 10 `` seconds without output-timestamp progress. The
 values are defined in
-[`transcode.rs`](../crates/plurxd/src/transcode.rs); HTTP-side values are
+[`transcode.rs`](../crates/plurxd-media-core/src/transcode.rs); HTTP-side values are
 compatibility mirrors that size playlist waiting and own no timer or recovery
 decision. The ownership change is recorded in
 [PLAYBACK-CONTROL-PROTOCOL-M4-WATCHDOG-REMOVAL.md](playback-control/PLAYBACK-CONTROL-PROTOCOL-M4-WATCHDOG-REMOVAL.md).
@@ -347,6 +356,19 @@ linked: crash isolation, license cleanliness, and drop-in support for the user's
 ffmpeg build — **jellyfin-ffmpeg explicitly supported** and recommended for its
 extra hwaccel/tone-mapping patches (and required for GPUs newer than the distro's
 VA driver, e.g. Intel Arrow Lake on the `xe` kernel driver).
+
+**Split HLS.** A transcode or copy session can publish video and audio as
+separate fMP4 renditions with one `audio` group in a single master, so viewers
+who pick different soundtracks share one packaged video and a soundtrack change
+needs no new session. It is negotiated per client and covers VOD, Live TV, Shared
+Source and the Jellyfin façade, with a muxed fallback chosen before anything is
+published. One writer produces the master, so rendition ids are the same on
+every node. [PLAYBACK.md](PLAYBACK.md) lists which clients take which layout.
+
+**Media runtime.** Linux packaging ships a private Jellyfin FFmpeg runtime
+(ffmpeg and ffprobe, patched for TrueHD, hwaccel and tone mapping), used by
+default when installed; `PLURX_FFMPEG` or any ffmpeg on `PATH` still works.
+macOS installs carry the same package.
 
 This section is the *server's* verdict. The client half — which transport each
 browser actually uses to play a verdict, why Safari and Chromium diverge on
@@ -397,7 +419,7 @@ the system by adding one idea: **ownership**.
 - **The window is the bound.** The checked `LIVE_HLS_OUTPUT_ARGS` fields are
   `` `LIVE_HLS_OUTPUT_ARGS_HLS_TIME` = 1 `` and
   `` `LIVE_HLS_OUTPUT_ARGS_HLS_LIST_SIZE` = 24 `` in
-  [`live_tv.rs`](../crates/plurxd/src/live_tv.rs): a 24-second encode window or
+  [`live_tv.rs`](../crates/plurxd-media-core/src/live_tv.rs): a 24-second encode window or
   24 source GOPs on a copy route, deleted behind the frontier. §3's live-HLS
   reaper reasons about a file that has an end; a channel does not, so Live TV
   bounds its scratch by construction instead and reserves its own namespace
@@ -493,7 +515,7 @@ that found nothing tells you immediately, instead of looking like it's still
 working. Enrichment runs as a second phase and is leader-coordinated so a cluster
 doesn't triple-hit the providers.
 
-## 5. API design — one service, two façades
+## 5. API design — one service, three façades
 
 **Native API** (`/api/v1`) — JSON over HTTP or optional native HTTPS, enumerated route by route in
 [API.md](API.md). Auth: opaque bearer tokens from local login, plus scoped
@@ -540,15 +562,32 @@ Infuse/official apps is deferred Tier 2 (see [CLIENTS.md](CLIENTS.md) §3).
 
 The opposite direction, Cinema as a Plex *client*, is the Plex source connector
 (REQ-PLEX-4): `plurx-plex` links a user's Plex account through plex.tv and reads
-an imported Plex Media Server, and `plurxd`'s `plex_source` serves that server as
+an imported Plex Media Server, and `plurxd-http`’s `plex_source` serves that server as
 a Shared Libraries source kind (`ImportKind::Plex`) through the same catalogue,
 decision and Start surfaces as a Cinema peer. It is the only component that talks
 to plex.tv. Its tokens stay server-side, and its failures reach generic surfaces
 only as neutral reasons ([features/PLEX-SOURCE-CONNECTOR-PLAN.md](features/PLEX-SOURCE-CONNECTOR-PLAN.md)).
 
+**Jellyfin-compat façade** (Tier 3, off by default) — the same idea for two
+pinned clients, Infuse and Jellyfin for Android TV: a `/jellyfin` route group
+plus a listener on port 8096 (`server.jellyfin_port`). `plurx-compat-jellyfin`
+holds the protocol forms; `plurxd-http/src/http/jellyfin/` maps them onto the
+same decision engine and HLS service. It covers sign-in, browsing, direct play,
+VOD over HLS, subtitles and watch state, not Live TV, music or downloads. It is
+enabled by **Settings → Developer → Allow Jellyfin clients** and served by voters only. Run steps: [OPERATIONS.md](OPERATIONS.md#jellyfin-client-compatibility).
+
 It's a façade over shared services rather than a fork so that a bug fixed in the
-decision engine is fixed for both a native client and Kodi at once — there is one
+decision engine is fixed for a native client, Kodi and Infuse at once — there is one
 source of truth for "how does this file play," not two.
+
+**Sharing between Cinemas** — one server (the Source) can share chosen
+libraries with an independent server (the receiver) over a private Tailscale
+connection: no port forwarding, no hosted relay, and the two servers' clusters,
+accounts and databases never join. Receiver users keep local accounts and watch
+progress; the Source transcodes and the receiver relays, under one fenced
+playback claim per stream. Design record:
+[SHARED-LIBRARIES-DESIGN.md](features/SHARED-LIBRARIES-DESIGN.md); setup:
+[OPERATIONS.md](OPERATIONS.md#sharing-cinema-addresses--set-up-before-creating-invitations).
 
 ## 6. Tech stack (verified 2026-07)
 
@@ -564,7 +603,7 @@ source of truth for "how does this file play," not two.
 | Discovery | mDNS `_plurx._tcp` + Plex GDM responder | LAN only |
 | Passwords / tokens | Argon2id (at rest) · SHA-256 (token lookup) | §5 |
 | Observability | `tracing` + Prometheus exporter | REQ-OPS-1 |
-| Web app | embedded static app, `` `WEB_ASSETS` = 108 `` files, no bundler or framework | [shell layout](clients/WEB-SHELL-LAYOUT.md), [source table](../crates/plurxd/src/http/web.rs) |
+| Web app | embedded static app, `` `WEB_ASSETS` = 108 `` files, no bundler or framework | [shell layout](clients/WEB-SHELL-LAYOUT.md), [source table](../crates/plurxd-http/src/http/web.rs) |
 | Avoided | sled (stalled), rocksdb (C++ dep), external DBs, ffmpeg linking | — |
 
 The web app is a deliberate non-choice: a hand-written shell loads the checked
@@ -634,7 +673,7 @@ never version-skew against the API it talks to.
    dedicated `dvr.root` outside every library, a free-space floor, a tuner
    reserve, `dvr.enabled` off by default, and
    `` `DVR_TICK` = 15 `` seconds as defined in
-   [`dvr.rs`](../crates/plurxd/src/live_tv/dvr.rs). §8's read-only rule is
+   [`dvr.rs`](../crates/plurxd-media-core/src/live_tv/dvr.rs). §8's read-only rule is
    unchanged: plurx still never writes into media storage.
 10. **Own the tested Hiqlite patch stack and upstream generic repairs; do not
     rename the crate, decided 2026-09-21.** Paul Junod owns the fork. The

@@ -4,7 +4,7 @@
 
 plurx carries **one version for the whole workspace**. `plurx-core`,
 `plurx-compat-plex`, and `plurxd` are not published to crates.io and are never
-useful apart from each other, so a single number is what "a plurx release"
+useful apart from each other, so a single number is what "a Cinema release"
 means. It lives in exactly one place:
 
 ```toml
@@ -21,7 +21,7 @@ take one number derived at build time by
 count of the `main` commit a build is based on — so it rises with every
 commit that lands on `main` and no pull request ever raises a counter.
 
-plurx follows [semantic versioning](https://semver.org/) under the 0.x rules,
+Cinema follows [semantic versioning](https://semver.org/) under the 0.x rules,
 which are worth stating plainly because they are not what 1.x users expect:
 
 | Change | While `0.x` | After `1.0` |
@@ -221,7 +221,7 @@ builds and publishes the GitHub release for that tag:
 
 The Linux binary is built in AlmaLinux 8, so it needs only glibc 2.28; the
 distribution list is set by the packages' ffmpeg dependency instead: 5.1 is
-the floor plurx paces streams on (`-readrate`; 6.1 adds the initial burst, see
+the floor Cinema paces streams on (`-readrate`; 6.1 adds the initial burst, see
 [OPERATIONS.md](OPERATIONS.md)), which Debian 12 and Ubuntu 24.04 ship and
 Ubuntu 22.04 does not. Both packages come from one nfpm description,
 [`deploy/packaging/nfpm.yaml`](../deploy/packaging/nfpm.yaml), assembled by

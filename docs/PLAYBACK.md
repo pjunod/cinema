@@ -12,6 +12,34 @@ repeating because every fork below inherits it: **the server's best move is to
 send the file untouched.** Transcoding is the last resort, not the default —
 and the player says so out loud in `/decision`.
 
+## What Cinema does today, in short
+
+- **Copy first.** Direct play, then a remux that copies the video, then a
+  transcode. A numbered quality rung, a subtitle burn, or a failed capability
+  is what forces new video bytes.
+- **Split HLS by default.** Compatible browser, Apple, Android and Linux
+  clients ask for HLS with video and audio as separate renditions and keep a
+  muxed fallback. Each source soundtrack becomes a named rendition (for example
+  "English · E-AC-3 5.1"), so a language or track switch reuses the video. See
+  the [rendition contract](streaming/SPLIT-HLS-RENDITION-CONTRACT.md).
+- **Audio is sent untouched when the device plays it.** Passthrough is decided
+  per track from the client's reported decoders and audio sink; when a title
+  carries the same soundtrack in two formats, the server sends the one the
+  device plays and does not re-encode the other. Browsers cannot decode
+  DTS/TrueHD, so those become AAC for them; qualified native clients can get
+  the original TrueHD or DTS-family track.
+- **Dolby Vision is preserved, converted or stripped by profile.** Profile 8
+  and compatible profiles pass through; Profile 7 converts to 8.1 in the HLS
+  copy path when the client needs it, and an enhancement layer is applied only
+  where a client proves support. Profile 5 has no HDR base and is tone-mapped
+  on its own graph. Newer RPU metadata (CM4+ extension levels) is kept.
+- **HDR10 and HDR10+.** HDR10+ titles keep their per-scene metadata through
+  copy and re-encode, and Dolby Vision titles delivered as HDR10 can carry
+  generated HDR10+ metadata.
+- **Tone mapping is the last step.** HDR is tone-mapped to SDR only when the
+  display or the chosen route cannot show it, and the delivered grade is
+  reported in `delivered_dynamic_range` and the Playback info panel.
+
 ## HEVC header correctness
 
 Copied HEVC normally requires a complete original-header proof showing one
@@ -519,7 +547,7 @@ The three outcomes and what they cost:
   burn-in). The expensive path, taken only when the *video itself* won't decode
   (codec / resolution / bitrate / HDR mismatch). Delivered as HLS.
 
-`reasons[]` names every dimension that failed, so the stats overlay can explain
+`reasons[]` names every dimension that failed, so the Playback info panel can explain
 itself. An empty `reasons[]` means direct play.
 
 ## Dynamic range — source, delivered, rendered
@@ -848,7 +876,7 @@ make.
 | Server plan / override | Apple AVPlayer | Android Media3 |
 |---|---|---|
 | Direct, no override | Raw `/direct`; supported DV is normalized through copy HLS | Raw `/direct` |
-| Remux, no override | Copy-video HLS; AVPlayer does not take plurx's progressive fMP4 reliably | Progressive `/stream.mp4`, unless `delivery.requires_hls` selects copy-video HLS |
+| Remux, no override | Copy-video HLS; AVPlayer does not take Cinema's progressive fMP4 reliably | Progressive `/stream.mp4`, unless `delivery.requires_hls` selects copy-video HLS |
 | Transcode | HLS session | HLS session |
 | Native text subtitle needs a session | Copy HLS for a direct/remux plan; existing rendition switches stay in AVPlayer | Direct keeps an embedded text track; remux/transcode opens a native-rendition HLS session |
 | PGS with recognized `pgs-v1` capability | Authenticated application overlay synchronized to the unchanged player item; PiP/external playback unavailable while active | Authenticated PNG composition scheduled from `realPosition()` and drawn in the video content rectangle; PiP unavailable while active |
@@ -891,9 +919,9 @@ browser can't take the source codec. It is a remux, packaged as HLS.
                                                   # non-HEVC/H.264 sources keep ffmpeg's HLS muxer
 ```
 
-**Who cuts the segments.** On an HEVC or H.264 source plurx does, not ffmpeg:
+**Who cuts the segments.** On an HEVC or H.264 source Cinema does, not ffmpeg:
 ffmpeg writes one continuous fragmented stream down a pipe and
-[`copyseg`](../crates/plurxd/src/copyseg.rs) publishes a boundary only in front
+[`copyseg`](../crates/plurxd-media-core/src/copyseg.rs) publishes a boundary only in front
 of a keyframe a player will not discard a leading picture at, because on an
 open-GOP remux every ordinary boundary costs exactly one frame
 ([STUTTER-4K.md](streaming/STUTTER-4K.md) §5.6). Everything downstream is unchanged —
@@ -1247,7 +1275,7 @@ repair a disconnected link.
 This is a good safety net and a bad first choice. The trap it created, worth
 documenting because the symptom is confusing: the fallback flips
 `PLAYER.method` to `'transcode'` but **does not rewrite `PLAYER.reasons`.** So
-the stats overlay would read `Method: Transcode` next to the *remux* reasons
+the Playback info panel would read `Method: Transcode` next to the *remux* reasons
 ("container mkv…; audio codec dts…") and a 720p picture — which looks like a
 decision-engine bug but is actually "the remux failed and we re-encoded." On
 Safari that fired every time, on every HEVC remux.
@@ -1574,9 +1602,14 @@ Player navigation follows the shared
 it can seek, the timeline previews Left/Right and commits only on Select, and
 Back resolves by the same state precedence on web, Android, and Apple.
 
-Press `i` in the player. The fields, and what each is telling you:
+Press `i` in the player to open **Playback info**, a paged panel: Overview
+(the playback method and what changed), Picture, Audio and subtitles, Playback
+health, Live TV (live sessions only) and Diagnostics. It docks beside a wide
+player and can be pinned as a one-line strip. Readings a session cannot supply
+are listed once under Data availability rather than shown as blanks. The
+readings below are the ones to start with:
 
-| Field | Meaning |
+| Reading | Meaning |
 |---|---|
 | **Method** | The delivery verdict *as currently running* — `Direct play`, `Remux`, `Transcode`, or `Transcode · cached`. Encoder and rung follow as clauses when applicable, for example `Transcode · nvenc · 1080p`. If it disagrees with the reasons, see [the fallback](#the-error-fallback--and-the-stale-reason-trap). |
 | **Reason** | Why it isn't direct play, one clause per failed dimension. Empty ⇒ direct. |
@@ -1588,7 +1621,7 @@ resolution.** Equal ⇒ you're getting the original video (direct or remux/copy)
 Lower ⇒ the video is being re-encoded down — expected for a true transcode
 verdict, a red flag if the reason is only container/audio.
 
-The overlay closes when *you* close it — the `i` key or its own ✕ — and stays
+The panel closes when *you* close it — the `i` key or its own ✕ — and stays
 open while you use the Quality, Audio, Subtitles and Sync menus, which is the
 point: the reason to have it open during a quality change is to watch what the
 change does to it. The menu slides clear of the panel rather than sitting on
@@ -1607,7 +1640,7 @@ enter the routing inventory at all — it is its own path, with its own
 refusals — and the parts of it that belong here are what a *client* has to do
 differently.
 
-**One shape, three players.** The owner node publishes a rolling six-segment
+**One shape, three players.** The worker node serving the tuner publishes a rolling six-segment
 HLS window (see [ARCHITECTURE.md §3a](ARCHITECTURE.md)) and every first-party
 client consumes exactly that: the web app through a live-only controller of its
 own, Apple through AVPlayer, Android through a dedicated Media3 player. Live TV never invokes the finite-media controller on any client — no
@@ -1804,9 +1837,11 @@ encoder, timer or background task.
   lives there). Whether a given box holds realtime on a 2160p burn remains a
   measurement, not a promise. Direct/remux/copy carry text subs as selectable
   `<track>`s, which toggle for free.
-- **DTS/TrueHD never passthrough to a browser.** No browser decodes them, so a
-  remux/copy always transcodes that audio to AAC. Passthrough is a
-  native-client concern (see [CLIENTS.md](CLIENTS.md)).
+- **DTS/TrueHD are never passed through to a browser.** No browser decodes
+  them, so a remux/copy always transcodes that audio to AAC for the web.
+  Native clients can receive qualified original TrueHD and DTS-family audio in
+  split or muxed HLS where their reported decoders and sink allow it (see
+  [CLIENTS.md](CLIENTS.md)); where they cannot, it falls back as above.
 
 Run the fast playback policy checks without FFmpeg or a browser.
 

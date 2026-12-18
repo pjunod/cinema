@@ -6,7 +6,7 @@
 
 - **What this is:** Every endpoint plurxd serves and which credential authorizes it; the specification is this file (no OpenAPI document exists), written from the routers and handlers on 2026-10-26.
 - **Where it stands:**
-  - Live reference; maintained with behavior changes. The intro states the merged route inventory as of 2026-12-10.
+  - Live reference; maintained with behavior changes. The intro states the merged route inventory as of 2026-12-18.
 - **Read further only for:**
   - the five surfaces and credentials: `## 1. Surfaces — five things on one port`; `## 2. Authentication — two bearer kinds and five capabilities`
   - error envelopes: `## 3. Errors — three envelopes, and the gates that answer first`
@@ -23,13 +23,13 @@ implement, and [INTEGRATION.md](INTEGRATION.md) for the Curator seam in
 particular.
 
 **There is no OpenAPI document.** The native API was designed to have one and
-does not: `crates/plurxd/src/http/mod.rs` still says a description "will be
+does not: `crates/plurxd-http/src/http/mod.rs` still says a description "will be
 generated from these routes as they stabilize", and nothing generates it yet.
 This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-10, plurx has 497 routes declared by the ordinary listener's
+As of 2026-12-18, Cinema has 497 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -81,7 +81,7 @@ Five surfaces, five different rules:
   for the pinned Infuse and Android TV clients, using shared native authentication
   and permanent item identities. Implementation and qualification remain open (§25).
 - **Plex-compat** — XML at Plex's own absolute paths, `X-Plex-Token` carrying
-  a plurx token. Tier 1: the endpoint set the Kodi-family clients actually
+  a Cinema token. Tier 1: the endpoint set the Kodi-family clients actually
   use. The façade never contacts plex.tv (REQ-PLEX-3); only the Plex source
   connector does, server-side (REQ-PLEX-4).
 - **Web app and health** — unauthenticated static assets, plus the three
@@ -97,7 +97,7 @@ Five surfaces, five different rules:
 ### 2.1 One carrier chain, two credential kinds
 
 Every bearer credential travels through one function, `token_from_parts`
-(`crates/plurxd/src/http/extract.rs`), which checks three carriers in this
+(`crates/plurxd-http/src/http/extract.rs`), which checks three carriers in this
 fixed order and takes the first hit:
 
 1. `Authorization: Bearer <secret>` — the `Bearer ` prefix is stripped and the
@@ -1403,7 +1403,7 @@ The optional `wait_ms` query parameter limits how long to wait for completion.
 
 `POST /api/v1/scan` is how Curator says "index exactly this path". It is
 deliberately **not** under `/libraries/{id}`: the caller knows a filesystem
-path, not a plurx library id, and plurx resolving it is one less thing for two
+path, not a Cinema library id, and Cinema resolving it is one less thing for two
 applications to keep in sync. The seam's contract is
 [PIPELINE-CONTRACT.md](features/PIPELINE-CONTRACT.md) §4–§5; this section is
 the wire as built.
@@ -1550,7 +1550,7 @@ series hint once per resolved show. A series-ID conflict does not fail or roll
 back playable placement; it is a bounded diagnostic and never overwrites the
 known provider ID. Every call increments the integration
 notification counter *before* path resolution, so a request rejected for a
-path-mapping mistake still proves the caller reached plurx with a working key;
+path-mapping mistake still proves the caller reached Cinema with a working key;
 a `probe_paths` test counts there too and never as a scan.
 
 `GET /api/v1/scan/requests/{id}` returns the record. A `status:read` key reads
@@ -2045,7 +2045,7 @@ qualification; the design is
 - **Advertisement.** `GET /api/v1/server` (§4.1) carries
   `display_aware_auto_protocol: "route-v1"` and `playback_display_aware_auto`
   and `playback_auto_abr`, both always `true`
-  (`crates/plurxd/src/http/system.rs`). The native clients enter their
+  (`crates/plurxd-http/src/http/system.rs`). The native clients enter their
   recovery paths only when both are true and the protocol is `route-v1`.
 - **Capabilities.** The v2 capabilities document (§7.1) may carry the
   display's `presentation_target` (`DisplayCaps`) and `audio_sinks`
@@ -2059,14 +2059,14 @@ qualification; the design is
   the fold to the client; without the field an encode stops at `max_channels`
   and a copy has no ceiling.
 - **Decision and session responses.** `DecisionResponse`
-  (`crates/plurxd/src/http/stream.rs`) and the session-create `StartResponse`
-  (`crates/plurxd/src/http/hls/session_guard.rs`) may carry
+  (`crates/plurxd-http/src/http/stream.rs`) and the session-create `StartResponse`
+  (`crates/plurxd-http/src/http/hls/session_guard.rs`) may carry
   `display_aware_auto_protocol`, `quality_candidate_id` and
   `quality_candidates` (`QualityCandidate`,
   `crates/plurx-core/src/playback/candidate.rs`); all three are omitted when
   absent. `quality_candidates` lists each candidate ID once, however many
   workers offer that recipe. Create sets the protocol only when a quality owner was negotiated
-  (`crates/plurxd/src/http/hls/create.rs`). An optional candidate
+  (`crates/plurxd-http/src/http/hls/create.rs`). An optional candidate
   `planned_codec` describes its actual immutable output contract, such as
   `h264`, `h264-constrained-baseline` or `hevc`; it is not selection authority. Absent values preserve
   legacy handling. Candidate lookup still requires full recipe equality,
@@ -2076,14 +2076,14 @@ qualification; the design is
   recovery names its
   predecessor with `previous_session_id` and `reopen_reason`, one of `stall`,
   `link`, `encode`, `decode`, `hold`, `authority` or `route` (`ReopenReason`,
-  `crates/plurxd/src/transcode/session_request.rs`; an unknown value is
+  `crates/plurxd-media-core/src/transcode/session_request.rs`; an unknown value is
   refused). `stall` is the legacy untyped reopen. `route` replaces the session
   because the client's audio output route changed: its `caps` carry the new
   audio claim, it keeps position and track, it is not a failure cause, and
   like every activation it takes the playback pointer only from the exact
   predecessor it names, so a stale route reopen is refused. For the other five the
   server tries to authenticate the cause against the incumbent candidate
-  (`authenticate_cause`, `crates/plurxd/src/http/hls/candidate_recovery.rs`):
+  (`authenticate_cause`, `crates/plurxd-http/src/http/hls/candidate_recovery.rs`):
   `link` needs a fresh negative link proof for that incumbent, `encode` live
   producer pressure, `decode` accepted decoder evidence, and `hold` and
   `authority` must not change the candidate. A cause that cannot be
@@ -2095,10 +2095,10 @@ qualification; the design is
   (`seg*.m4s` / `seg*.ts`) for a bound session may carry
   `X-Plurx-Link-Receipt` (a UUID nonce, valid 30 s) and
   `X-Plurx-Link-Media-Duration-Ms`
-  (`crates/plurxd/src/http/hls/segment.rs`). The client may echo one nonce
+  (`crates/plurxd-http/src/http/hls/segment.rs`). The client may echo one nonce
   back as the request header `X-Plurx-Link-Receipt` on a create; a missing,
   duplicated or malformed header is treated as no receipt
-  (`requested_receipt`, `crates/plurxd/src/http/hls/link_receipts.rs`).
+  (`requested_receipt`, `crates/plurxd-http/src/http/hls/link_receipts.rs`).
 - **Samples on `POST /api/v1/client-log` (§5.5).** Two optional objects,
   each refusing unknown fields:
   - `link_sample` (`ClientLinkSample`, `link_receipts.rs`): `receipt`,
@@ -2117,7 +2117,7 @@ qualification; the design is
     IPv6 client still get no receipts, so they are never acknowledged.
     Anything else gets the ordinary `204` with no header.
   - `candidate_recovery` (`ClientRecoverySample`,
-    `crates/plurxd/src/http/hls/candidate_recovery.rs`): `cause`, `event_id`
+    `crates/plurxd-http/src/http/hls/candidate_recovery.rs`): `cause`, `event_id`
     (a UUID), `candidate_id`, `recipe_digest`, `age_ms` (at most 15 s),
     `decoder_failed`, `rendered_elapsed_ms`, `position_progress_ms`,
     `dropped_frames`, `runway_ms`. Only `cause: "decode"` is accepted, and
@@ -2424,7 +2424,7 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   row: `{delivered: {carried, text}, for_display: {carried, text}}`.
   `delivered` says whether the stream carries ST 2094-40 metadata: copied from
   the file, carried into a re-encode (VOD encodings of the HDR10 grade),
-  generated by plurx from a Dolby Vision title's base-layer pictures (one set
+  generated by Cinema from a Dolby Vision title's base-layer pictures (one set
   per shot, for a display that reported no peak), or not carried with the
   reason.
   `for_display` follows the client's `display.hdr10plus`, and never claims the
@@ -2505,7 +2505,7 @@ used only when `SUPPLEMENTAL-CODECS` is declared, because advertising that
 from a version-7 master makes AVPlayer reject an otherwise valid Profile
 8.1/8.4 rendition.
 
-Before a master is published, plurx reads the exact initialization object for
+Before a master is published, Cinema reads the exact initialization object for
 that session and validates its fMP4/HEVC codec description. The inspection is
 part of the existing five-second response-publication budget and is fenced to
 the same owner as the playlist response. It never falls back to scanner-guessed
@@ -4085,12 +4085,12 @@ An absent or malformed format field is omitted, not guessed from the virtual
 channel number or from whether the channel is ATSC 1.0 or 3.0.
 
 Nothing else from the device's lineup survives. In particular, these fields
-describe the broadcast source, not the stream plurx delivers. The device URL
+describe the broadcast source, not the stream Cinema delivers. The device URL
 is validated and then **discarded** — a client never receives one, and the
 server never follows a lineup-supplied URL.
 
 **DRM channels are marked, not hidden.** A household that can see channel 2.1
-on the TV should see why plurx will not play it rather than wonder where it
+on the TV should see why Cinema will not play it rather than wonder where it
 went. The DRM marker fails **closed**: `true`/`1` is protected, `false`/`0`
 and absent are not, and *anything else* — a string, a null, an unfamiliar
 number — is protected. The favorite marker uses the same parser with
@@ -4393,9 +4393,9 @@ it is real — but it stands on `POST /api/v1/scan` and
 accepts a scoped key, and a `plx_` key on them is a 401.
 
 That is the direction of the data, not an oversight: scan is Curator calling
-**into** plurx and needs a narrow credential Curator can hold, whereas these
-two are plurx calling **out** to Curator, holding Curator's key server-side. The
-credential that matters here is Curator's key in plurx's settings, and keeping
+**into** Cinema and needs a narrow credential Curator can hold, whereas these
+two are Cinema calling **out** to Curator, holding Curator's key server-side. The
+credential that matters here is Curator's key in Cinema's settings, and keeping
 it off the client is the whole reason both routes exist.
 
 ---
@@ -4989,7 +4989,7 @@ listed in [README.md](README.md) or if any link here stops resolving; and the
 repository's rule that a change to behavior changes the docs in the same
 commit. Nothing yet asserts that every route in the router appears in a table
 here — that is the obvious next test, and until it exists, treat
-`crates/plurxd/src/http/mod.rs` as the authority and this file as its
+`crates/plurxd-http/src/http/mod.rs` as the authority and this file as its
 description.
 
 
@@ -5106,7 +5106,7 @@ Configuration does not prove reachability. See
 for the private Serve port and trusted pin source.
 
 The separate listener mounts only the peer router in
-[sharing.rs](../crates/plurxd/src/http/sharing.rs). It accepts the dedicated
+[sharing.rs](../crates/plurxd-http/src/http/sharing.rs). It accepts the dedicated
 `CinemaShare` credential after pinned TLS, never household account tokens or
 cluster credentials. It serves no local login, web, metrics or cluster routes.
 Read the [sharing build contract](features/SHARED-LIBRARIES-IMPLEMENTATION.md)

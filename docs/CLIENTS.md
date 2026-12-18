@@ -1,25 +1,30 @@
-# plurx — Client Strategy & Platform Matrix
+# Cinema — Client Strategy & Platform Matrix
 
-Hybrid approach: one shared TypeScript core wherever a platform runs web tech; native where the platform demands it. Hardware video decode is available on every path below — the split is about codebase economics, not performance. Platform facts verified 2026-07.
+One server, several first-party players. Cinema ships a browser app that is also the admin UI, native Apple and Android apps, a Linux player for Dolby Vision, and a Raspberry Pi setup that turns a Pi 5 into server plus HDMI player. Hardware video decode is available on every path below; where a platform needs its own code, the reason is the platform, not performance. Platform facts about TV vendors were researched 2026-07 and have not been rechecked.
 
-## 1. Codebases (4 total)
+## 1. Platform matrix (December 2026)
 
-| # | Codebase | Covers | Player tech |
-|---|---|---|---|
-| 1 | **TypeScript web core** | Browser (+ admin UI), Samsung Tizen, LG webOS — later portable to Titan OS (Philips) | MSE/EME + HTML5 `<video>`; AVPlay interop on Tizen where needed |
-| 2 | **Swift / tvOS** | Apple TV | AVPlayer for fMP4/HLS; server remux makes MKV a non-issue (see §2) |
-| 3 | **Kotlin / Media3** | Android TV & Google TV (= Sony TVs, Nvidia Shield, Fire TV *Android* devices), Android phones/tablets | ExoPlayer/Media3 — true MKV direct play, HEVC/AV1/DV per device |
-| 4 | **BrightScript / SceneGraph** | Roku | Roku Video node — strict envelope, leans hardest on server remux/transcode |
+What each first-party client is and what it supports today. The detailed, dated status of the two native apps is in [Apple client parity](clients/APPLE-CLIENT-PARITY.md) and [Android client parity](clients/ANDROID-CLIENT-PARITY.md); per-build notes are in the READMEs under [`clients/`](../clients/apple/README.md). Physical-device acceptance is often still open; those records say which rows are device-proven.
 
-Shared across all: the native API as [API.md](API.md) specifies it and
-`tests/contracts/native-api.json` pins it (there is no OpenAPI document and
-no generated types — see API.md §23), the device-profile definitions, a
-common design language, and the
-[player input contract](clients/PLAYER-INPUT-CONTRACT.md). Each first-party player maps
-platform events through one adapter into the same state/input routing table;
-its playback-info panel follows the companion shared field list.
+| Client | Source | Player | Layouts | Live TV + DVR | Offline | Books |
+|---|---|---|---|---|---|---|
+| **Web** (Chrome, Edge, Firefox, Safari; installable) | [`crates/plurxd/src/web/`](../crates/plurxd/src/web/), embedded in `plurxd` | MSE/HLS in an HTML5 `<video>`; split HLS by default with muxed fallback; Safari uses its native path | Classic, Catalog, Theater, Meridian, Marquee | Yes, with picture-in-picture where the browser allows | No | EPUB read; PDF and other formats open externally |
+| **iPhone / iPad** | [`clients/apple/`](../clients/apple/README.md) (SwiftUI) | AVPlayer | Standard, Meridian, Marquee | Yes | Yes: app-managed HLS downloads | EPUB read online and offline; PDF read online |
+| **Apple TV** (tvOS) | same source tree, second target | AVPlayer | Standard, Meridian, Marquee; Home Classic or Theater | Yes | No (hidden) | No reader |
+| **Android phone / tablet / foldable** | [`clients/android/`](../clients/android/README.md) (Kotlin, Compose) | Media3 / ExoPlayer | Standard, Meridian, Marquee | Yes | Yes: Media3 downloads | EPUB read online and offline; PDF opens externally |
+| **Android TV / Google TV** | same APK | Media3 / ExoPlayer | Standard, Meridian, Marquee, with TV top tabs | Yes | No (hidden) | No reader |
+| **Linux player** | [`clients/linux-player/`](../clients/linux-player/README.md) (Python launcher) | the system mpv, with Cinema's Jellyfin FFmpeg runtime when installed | The web app's | No; started from the web app | No | No |
+| **Raspberry Pi 5** | `deploy/pi-setup`, `deploy/pi-player` | Chromium on the Pi desktop, V4L2 hardware decode | The web app's | Through the web app | No | Through the web app |
 
-**Ship order:** Web first (it's also the admin UI and the Tizen/webOS seed). Then Android TV (cheapest native win, trivial sideload, biggest device coverage), then tvOS, then Tizen/webOS ports, then Roku. Kodi-family Plex clients (§3) cover living rooms in the meantime.
+- **Web** is the reference viewer and the only admin surface (Settings, Activity, Cluster, Maintenance). It is plain JavaScript type-checked with `checkJs`, served by the daemon, so it upgrades with the server. The five web layouts are chosen from the header's look menu and independent of theme; choosing another restores the same page and playback.
+- **Apple** is one source tree and two targets, driven by `xcodegen`. There is no native macOS viewer app; on a Mac use the web app. macOS appears only on the server side (the installer in [`deploy/macos/`](../deploy/macos/README.md) and the menu-bar tray in [`clients/server-tray/macos/`](../clients/server-tray/macos/)).
+- **Android** is one adaptive APK. Foldables are handled from the window and hinge, never the device model: a tabletop player, an episode panel beside the controls when open flat, and separate clamshell layouts ([record](clients/ANDROID-FOLDABLES.md)). Televisions deliberately omit offline controls and the reader.
+- **Linux player** exists for Dolby Vision, including Profile 7 FEL, that a Linux browser cannot show. When Settings → Playback → *Dolby Vision playback on Linux* names it, a cold Play in a Linux browser hands off through a one-time `plurx-player://` code. **Cinema Setup** guides a speaker and picture check. It is packaged for Debian and Ubuntu (the APT publishing pipeline is still being qualified); browsing stays in the web app. Release and physical acceptance are tracked in [its ledger](clients/LINUX-PLAYER-CINEMA-UI.md).
+- **Raspberry Pi 5** runs the same server and the same web player on the HDMI display from one `make pi-setup`. Bounded physical acceptance passed for direct 1080p Main10, a software-transcode family and GPU tone mapping; sustained real-time throughput, HDR HDMI output and Dolby Vision output are not established ([status](clients/RASPBERRY-PI-STATUS.md), [installation](clients/RASPBERRY-PI-INSTALLATION.md)).
+- **Desktop CEC remote** ([`clients/desktop-remote/`](../clients/desktop-remote/README.md)): a Chromium extension and native-messaging host that deliver TV-remote input to one bound Cinema tab. Source and injected-protocol tests are built; physical acceptance, libCEC interoperability and packaging remain open.
+- **Not built:** Samsung Tizen, LG webOS and Roku. Nothing for them is in the repository; §2 keeps the platform research. Fire TV *Android* devices run the Android app; Vega OS, Vidaa/Hisense and Vizio are explicit non-targets.
+
+Common to every first-party client: the native API as [API.md](API.md) specifies it and `tests/contracts/native-api.json` pins it (there is no OpenAPI document and no generated types, see API.md §23), the device-profile definitions, one design language, and the [player input contract](clients/PLAYER-INPUT-CONTRACT.md). Each player maps platform events through one adapter into the same state and input routing table; its playback-info panel follows the shared field list. Apple, Android, the web and Linux each report what the device and its audio output can play, and the server picks the delivery ([PLAYBACK.md](PLAYBACK.md)).
 
 ### Shared track facts — clients render the server's answer
 
@@ -112,45 +117,21 @@ existing native decoders retain their original wire shape and behavior.
 
 ## 2. Per-platform notes
 
-**Web** — MSE playback of direct/remuxed fMP4 + HLS; capability probing via `MediaCapabilities` API feeds the decision engine. HDR in browsers is inconsistent → the profile system, not wishful thinking, decides (tone-mapped stream when the browser can't attest HDR output).
+Notes on what each platform's player can and cannot do, and why the server delivers what it does. Platforms marked *not built* have no code here; their notes are the constraints a port would meet.
 
-**Samsung Tizen** — Web app (HTML5/JS is still the official app model through Tizen 10 / 2026 sets). MSE caveat: H.264 over MSE caps at 1080p — 4K needs HEVC/AV1 (fine: that's what 4K files are). **No Samsung TV supports Dolby Vision** (HDR10/HDR10+ house); DV files → serve HDR10 base layer (P8) or tone-map (P5). 2024+ sets dropped DTS decode → audio policy handles. Private install is the fussiest: Developer Mode binds to your PC's IP, distributor cert must embed each TV's DUID (Tizen 7+ enforced), certs ~1 yr, and firmware updates have wiped sideloaded apps. Verdict: fine for our own TVs, annoying; the Jellyfin community's installer tooling shows it's automatable.
+**Web** — MSE playback of direct, remuxed and HLS fMP4, with capability probing through the `MediaCapabilities` API feeding the decision engine. Compatible browsers request split HLS (separate video and audio renditions) by default and fall back to muxed. Safari chooses its path from the prepared stream's format and plays Dolby Vision enhancement upgrades natively; Firefox's video HDR support is recognized. HDR in browsers is inconsistent, so the profile system, not the browser's claims, decides: a tone-mapped stream when the browser cannot attest HDR output. Playback info is a set of pages (Overview, Picture, Audio and subtitles, Playback health, Live TV, Diagnostics) that docks beside a wide player.
 
-**LG webOS** — Web app on Chromium (webOS 24=Cr108 → webOS 26=Cr132; older sets run Cr79/87 — the web core must budget for that floor). Solid HEVC/AV1 4K decode from web apps; MKV container OK. Dolby Vision from web apps: P5 mostly works, P8 flaky (often silently falls back) → treat HDR10 as the reliable path, DV as best-effort per profile. Dev Mode session = 1000 hours, renewable indefinitely (automatable) but lapse uninstalls dev apps; rooting via webOS Homebrew Channel is the "install once, forever" option for a personal TV.
+**Samsung Tizen** — *Not built.* A web app (HTML5/JS is the official app model through Tizen 10) would reuse the web client. MSE caveat: H.264 over MSE caps at 1080p, so 4K needs HEVC/AV1. **No Samsung TV supports Dolby Vision** (HDR10/HDR10+ house), so DV files would serve the HDR10 base layer (P8) or tone-map (P5). 2024+ sets dropped DTS decode, which the audio policy handles. Private install is the fussiest: Developer Mode binds to your PC's IP, the distributor certificate must embed each TV's DUID, certificates last about a year, and firmware updates have wiped sideloaded apps.
 
-**Apple (iOS + tvOS)** — AVPlayer doesn't do MKV, and we don't fight it: the
-server's on-the-fly remux to fMP4/HLS (`-c copy`) delivers the same streams
-AVPlayer loves, with zero video re-encode. DV P5 is the reliable profile;
-Apple TV never bitstreams TrueHD, so the profile routes TrueHD to (E)AC3 or
-LPCM. Distribution requires the Apple Developer program; TestFlight builds
-last 90 days and development profiles last one year. **The iOS + tvOS
-implementation lives in [`clients/apple/`](../clients/apple/README.md)** — one
-SwiftUI/AVPlayer source tree, two targets, wired to the runtime-caps →
-`/decision` flow. iPhone and iPad also use `AVAssetDownloadURLSession` for
-app-managed background offline downloads of server-prepared HLS; the action
-stays hidden on tvOS. `xcodegen generate` builds both targets.
+**LG webOS** — *Not built.* A web app on Chromium (webOS 24 is Chromium 108, webOS 26 is 132; older sets run 79/87, which is the floor a port must budget for). Solid HEVC/AV1 4K decode and MKV container support. Dolby Vision from web apps: P5 mostly works, P8 is flaky and often falls back silently, so HDR10 is the reliable path and DV best-effort per profile. A Developer Mode session lasts 1000 hours and is renewable; a lapse uninstalls dev apps.
 
-On Apple TV, backgrounding the on-demand player (including automatic sleep
-while paused) closes playback and hands the last position back to the title
-screen. Waking returns there; Resume opens a fresh stream. Temporary inactive
-states such as system controls keep the player attached.
+**Apple (iOS + tvOS)** — AVPlayer does not do MKV, and Cinema does not fight it: the server's on-the-fly remux to fMP4/HLS (`-c copy`) delivers the same streams AVPlayer takes, with no video re-encode. DV P5 is the reliable profile; Apple TV never bitstreams TrueHD, so the profile routes TrueHD to (E)AC3 or LPCM, and Blu-ray TrueHD tracks play their built-in AC-3 copy untouched. The apps report the audio route as decode evidence and replace the session, keeping position and tracks, when the output changes. iOS and tvOS can send a viewer-selected HDR display peak. Text subtitles use native HLS renditions; PGS can use the default-off `pgs-v1` overlay, which has not been released. Distribution needs the Apple Developer program; TestFlight builds last 90 days. **The implementation lives in [`clients/apple/`](../clients/apple/README.md)**: one SwiftUI/AVPlayer source tree, two targets, wired to the runtime-caps → `/decision` flow. `xcodegen generate` builds both. iPhone and iPad also use `AVAssetDownloadURLSession` for app-managed background offline downloads of server-prepared HLS; the action stays hidden on tvOS. The playback info panel is an Overview with Picture, Audio, Playback health, Live TV and Diagnostics pages comparing the source with what the server sends.
 
-**Android/Google TV** — The easy one. Media3/ExoPlayer direct-plays MKV
-natively; HEVC/AV1/DV ride device decoders (Shield, 2019+ Sonys fine;
-Media3's dav1d module covers AV1-less SoCs). Sideloading via adb/APK remains
-trivial; Google's 2026–27 developer-verification rollout explicitly exempts
-adb and offers a free 20-device tier — private path safe. Sony's entire current
-lineup is Google TV, so this codebase *is* the Sony story. **The native viewer
-lives in [`clients/android/`](../clients/android/README.md)** — one adaptive
-Compose APK for phones, foldables/tablets, Android TV, and Google TV, with
-search, browse, photos, watched state, three web-matched themes, and the full
-runtime-caps → `/decision` playback flow. Run
-`./gradlew :app:assembleDebug` to build it.
+On Apple TV, backgrounding the on-demand player (including automatic sleep while paused) closes playback and hands the last position back to the title screen. Waking returns there; Resume opens a fresh stream. Temporary inactive states such as system controls keep the player attached.
 
-Phones and tablets also use Media3's `DownloadService`, a non-evicting
-app-private cache, and a cache-only player for offline viewing. Android TV and
-Google TV deliberately hide offline controls; a television is expected to
-remain attached to the server and keeps the existing streaming path.
+**Android/Google TV** — Media3/ExoPlayer direct-plays MKV natively; HEVC/AV1/DV ride device decoders (Shield and 2019+ Sonys are fine; Media3's dav1d module covers AV1-less SoCs). The decoder probe covers Dolby Vision profiles 4, 5, 7 and 8 and the active audio route, so a Shield feeding a receiver keeps lossless TrueHD, and the claim is recomputed when HDMI changes. Dolby Vision FEL enhancement upgrades are prepared by the server and handed off on supported devices. Sideloading via adb/APK stays trivial and the Play listing is not flagged incompatible with Google TV. Sony's current lineup is all Google TV, so this app is the Sony story. **The native viewer lives in [`clients/android/`](../clients/android/README.md)**: one adaptive Compose APK for phones, tablets, foldables, Android TV and Google TV, with browse, search, photos, books, Live TV and DVR, the same layouts and themes as the web, and the full runtime-caps → `/decision` playback flow. Run `./gradlew :app:assembleDebug` to build it.
+
+Phones and tablets also use Media3's `DownloadService`, a non-evicting app-private cache, and a cache-only player for offline viewing. Android TV and Google TV deliberately hide offline controls; a television is expected to remain attached to the server and keeps the existing streaming path.
 
 **Native EPUB reading** — iPhone/iPad and Android phone/tablet use their native
 detail/navigation shells around the same bounded web publication core as the
@@ -247,37 +228,44 @@ replay of that recovery, and a bound create refused with `400` is re-posted
 once unbound under a fresh identity, because a claim that was normalized before
 a retryable failure replays as `invalid stall reopen` for the original id.
 
-**Roku** — Hardest constraints, embraced rather than fought: SceneGraph Video node only (no custom demux/decoders). Envelope: HLS/DASH preferred; HEVC 4K@40Mbps, **AVC capped 1080p/10Mbps**, AV1 only newer devices/DASH-only; DV/HDR10+ device-tier-dependent; AC3/EAC3/DTS passthrough-only with an AAC stereo fallback track required; subs TTML/WebVTT/SRT only → **PGS/VobSub must burn in server-side**. plurx's remux/transcode pipeline makes Roku a well-behaved HLS client. Distribution reality: private channels are dead (since 2022); dev mode sideloads exactly one app; beta channels last 120 days/20 users. Roku ships last, and public store certification is the eventual real path there.
+**Roku** — *Not built.* The hardest constraints: SceneGraph Video node only (no custom demux or decoders). Envelope: HLS/DASH preferred; HEVC 4K@40Mbps, **AVC capped 1080p/10Mbps**, AV1 on newer devices (DASH-only); DV/HDR10+ depend on device tier; AC3/EAC3/DTS are passthrough-only with an AAC stereo fallback track required; subtitles TTML/WebVTT/SRT only, so **PGS/VobSub must burn in server-side**. Cinema's remux/transcode pipeline would make Roku a well-behaved HLS client. Distribution: private channels are gone (since 2022), dev mode sideloads exactly one app, and beta channels last 120 days and 20 users.
 
-**Explicit non-targets (2026):** Fire TV's new Vega OS devices (no sideloading at all — Android Fire TVs still work via codebase 3), Vidaa/Hisense and Vizio (no private install path), Titan OS (web-app platform — port candidate if it ever opens self-serve).
+**Linux and Raspberry Pi** — The Linux player exists because a Linux browser cannot show Dolby Vision. It is a small launcher around the system mpv (with Cinema's Jellyfin FFmpeg libraries when the companion package is installed), so it renders what the server prepares, including Profile 7 FEL, and keeps E-AC-3 audio in sync through enhanced HDR10 picture switches. The Pi 5 path uses the browser's V4L2 hardware decode and the server's software or GPU tone mapping; see the matrix above for what is and is not proven.
+
+**Explicit non-targets (2026):** Fire TV's Vega OS devices (no sideloading at all; Android Fire TVs still work with the Android app), Vidaa/Hisense and Vizio (no private install path), a native macOS or Windows viewer (use the web app), and Titan OS (a web-app platform; a port candidate only if it ever opens self-serve).
 
 ## 3. Third-party Plex clients — compatibility tiers
 
-The founding assumption "point Infuse at plurx" turned out to be **false** — verified 2026-07: Infuse (like VidHub, Symfonium, and all official Plex apps) requires plex.tv sign-in and has no manual-server option for Plex sources (open feature request since 2020). What actually works with a direct connection, and what it costs:
+The founding assumption "point Infuse at Cinema" turned out to be **false** (verified 2026-07): Infuse (like VidHub, Symfonium, and all official Plex apps) requires plex.tv sign-in and has no manual-server option for Plex sources (open feature request since 2020). What actually works with a direct connection, and what it costs:
 
 | Tier | Clients | What they need | Status |
 |---|---|---|---|
-| **1 — direct connect (v1 target)** | Composite for Kodi (best reference client), PlexKodiConnect, python-plexapi tools, Home Assistant | PMS HTTP API subset + GDM discovery + token or LAN-whitelist auth | Committed — REQ-PLEX-1 |
+| **1 — direct connect** | Composite for Kodi (best reference client), PlexKodiConnect, python-plexapi tools, Home Assistant | PMS HTTP API subset + GDM discovery + token or LAN-whitelist auth | **Built** (`plurx-compat-plex`, GDM responder on the LAN); validated end to end with python-plexapi. REQ-PLEX-1 |
 | **2 — plex.tv-dependent** | Infuse, VidHub, Symfonium, official Plex apps | Emulating plex.tv itself (PIN link flow, `/api/v2/resources`) **plus DNS redirection of plex.tv on the client's network** | **Deferred.** Fragile (Plex controls both ends and ships breaking auth changes), adversarial posture, and Plex's 2025–26 remote-streaming enforcement makes their client behavior a moving target |
-| **3 — Jellyfin-compat (built, off by default)** | Infuse 8.5.6 and Jellyfin for Android TV 0.19.10 (the two pinned clients); other Jellyfin clients untested | A Jellyfin-compatible façade at `/jellyfin` alongside the Plex one — **Infuse supports direct manual connections for Jellyfin servers** | On `main` behind Settings → Developer → *Allow Jellyfin clients*. Sign-in, movie/TV browsing, direct play, native VOD over HLS, sidecar subtitles and watch state. Physical qualification on both clients is still open. Contract and evidence: [JELLYFIN-COMPATIBILITY-BUILD.md](clients/JELLYFIN-COMPATIBILITY-BUILD.md), [status](clients/JELLYFIN-COMPATIBILITY-STATUS.md) |
+| **3 — Jellyfin-compat (built, off by default)** | Infuse 8.5.6 and Jellyfin for Android TV 0.19.10 (the two pinned clients); other Jellyfin clients untested | A Jellyfin-compatible façade at `/jellyfin` alongside the Plex one — **Infuse supports direct manual connections for Jellyfin servers** | Built and experimental, behind Settings → Integrations → *Allow Jellyfin clients*. Sign-in, movie/TV browsing, direct play, native VOD over HLS, sidecar subtitles and watch state. Physical qualification on both clients is still open. Contract and evidence: [JELLYFIN-COMPATIBILITY-BUILD.md](clients/JELLYFIN-COMPATIBILITY-BUILD.md), [status](clients/JELLYFIN-COMPATIBILITY-STATUS.md) |
 | Dead | MrMC | — | Project abandoned |
 
-Tier 1 is honest old-Plex compatibility on day one: a Kodi box or the `plexapi` ecosystem sees plurx as a Plex server on the LAN with zero cloud anywhere. Tier 3 turned "emulate a hostile cloud" into "implement a documented open API", and is now built for two named clients; connect with `http://<voter>:32400/jellyfin` (see [OPERATIONS.md](OPERATIONS.md#jellyfin-client-compatibility)).
+Tier 1 is honest old-Plex compatibility: a Kodi box or the `plexapi` ecosystem sees Cinema as a Plex server on the LAN with zero cloud anywhere. Tier 3 turned "emulate a hostile cloud" into "implement a documented open API" and is built for two named clients; connect with `http://<voter>:32400/jellyfin` (see [OPERATIONS.md](OPERATIONS.md#jellyfin-client-compatibility)).
 
-## 4. Living-room coverage timeline
+## 4. Living-room coverage today
 
-| Stage | Apple TV | Sony/Shield/Android | Samsung | LG | Roku |
-|---|---|---|---|---|---|
-| Server + web only | Kodi/Composite (Tier 1) | Kodi or browser | web browser app | web browser app | — |
-| + Android TV app | Kodi/Composite | **plurx native** | — | — | — |
-| + tvOS app | **plurx native** | plurx native | — | — | — |
-| + TV web ports | plurx native | plurx native | **plurx web** | **plurx web** | — |
-| + Roku app | plurx native | plurx native | plurx web | plurx web | **plurx** |
+| Screen | Use |
+|---|---|
+| Apple TV | Cinema for tvOS; Kodi/Composite (Tier 1) as an alternative |
+| Sony, Nvidia Shield, Google TV, Android Fire TV | Cinema for Android TV |
+| Samsung, LG | The TV's own browser is the only route; there is no Cinema app |
+| Roku | No Cinema route |
+| A Linux or Raspberry Pi box on HDMI | The web app, or the Linux player for Dolby Vision |
+| Phones and tablets | Cinema for iPhone/iPad and for Android; the web app on anything else |
+
+The original plan sequenced web, then Android TV, tvOS, the Tizen/webOS ports and Roku. The first three shipped; the TV web ports and Roku have not started and are not in [the backlog](features/PROJECT-BACKLOG.md) as scheduled work.
 
 ## Quiet library pages
 
+The web app's five layouts are Classic, Catalog, Theater, Meridian and Marquee.
 Classic, Catalog and Theater retain their original web Home compositions.
-Native Home also uses its original featured cards, media shelves and platform
+Meridian and Marquee are also available on Apple and Android, beside Standard,
+which is the native original (see the matrix). Native Home also uses its original featured cards, media shelves and platform
 navigation. Apple TV retains its shared card-clipping repairs and defaults to
 **Classic**, the existing media shelves. Settings → Appearance → Home layout
 also offers **Theater**: a wide backdrop, title, synopsis, Play/Resume and
