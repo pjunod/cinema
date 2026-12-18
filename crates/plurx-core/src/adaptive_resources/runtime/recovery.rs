@@ -1120,6 +1120,22 @@ impl NodeResourceRuntime {
     /// A known native holder and committed adoption replace only that exact
     /// restored S's uncertainty. Every other original obligation remains held.
     pub fn has_unreconciled_custody(&self) -> bool {
+        self.has_unreconciled_custody_outside_quarantine(None)
+    }
+
+    /// Check if unresolved custody extends beyond positively extinct
+    /// rolling-copy graphs whose exact output is protected in the configured
+    /// rendition namespace. This query keeps all original charges and grants
+    /// no capability to reopen or remove scratch.
+    pub fn has_unreconciled_custody_outside_rolling_copy_quarantine(&self) -> bool {
+        let root = self
+            .rendition_root
+            .as_deref()
+            .filter(|_| self.rendition_root_is_canonical);
+        self.has_unreconciled_custody_outside_quarantine(root)
+    }
+
+    fn has_unreconciled_custody_outside_quarantine(&self, quarantine_root: Option<&Path>) -> bool {
         let Ok(state) = self.ledger.inner.lock() else {
             return true;
         };
@@ -1141,6 +1157,13 @@ impl NodeResourceRuntime {
             return true;
         };
         active.iter().any(|id| {
+            if quarantine_root.is_some_and(|root| {
+                self.journal
+                    .extinct_copy_output_path(*id)
+                    .is_some_and(|path| path.parent() == Some(root))
+            }) {
+                return false;
+            }
             let Some(operation) = adoptions.get(id) else {
                 return true;
             };
@@ -1309,5 +1332,30 @@ impl NodeResourceRuntime {
             #[cfg(test)]
             verification_close_unknown: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+}
+
+// The cache sweeper uses the canonical root. An aliased root must never
+// exempt custody fenced under a different path spelling.
+pub(super) fn canonical_quarantine_root(root: &Path) -> bool {
+    std::fs::canonicalize(root).is_ok_and(|canonical| canonical == root)
+}
+
+#[cfg(test)]
+mod quarantine_root_tests {
+    use super::*;
+
+    #[test]
+    fn rolling_copy_quarantine_requires_the_canonical_sweep_root() {
+        let fixture = tempfile::tempdir().unwrap();
+        let fixture = fixture.path().canonicalize().unwrap();
+        let actual = fixture.join("renditions");
+        let alias = fixture.join("alias");
+        std::fs::create_dir(&actual).unwrap();
+        std::os::unix::fs::symlink(&actual, &alias).unwrap();
+
+        assert!(canonical_quarantine_root(&actual));
+        assert!(!canonical_quarantine_root(&alias));
+        assert!(!canonical_quarantine_root(&fixture.join("missing")));
     }
 }

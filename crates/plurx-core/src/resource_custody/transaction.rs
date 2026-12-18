@@ -969,6 +969,13 @@ pub(super) fn fingerprint(command: &Command) -> Result<String, CustodyError> {
         Command::ClosePreviousPlanning { claim, proof } => planning_exit::fingerprint(claim, proof),
         #[cfg(target_os = "linux")]
         Command::ClosePreviousBootEndedS { claim, proof } => reboot_exit::fingerprint(claim, proof),
+        Command::ClosePreviousRollingCopyReaders { claim, .. } => {
+            scratch::bootstrap::reader_extinction_fingerprint(
+                claim.obligation,
+                claim.graph,
+                &claim.change,
+            )
+        }
         #[cfg(target_os = "linux")]
         Command::RecoverRetainedS { proof, exit } => serde_json::json!({
             "recover_retained_s_v1": {
@@ -1116,6 +1123,15 @@ pub(super) fn execute(
             #[cfg(target_os = "linux")]
             Command::ClosePreviousBootEndedS { claim, proof } => {
                 reboot_exit::close(&tx, &storage.witness, owner, operation.id, claim, proof)?
+            Command::ClosePreviousRollingCopyReaders { claim, proof } => {
+                scratch::bootstrap::close_previous_readers(
+                    &tx,
+                    &storage.witness,
+                    owner,
+                    operation.id,
+                    claim,
+                    proof,
+                )?
             }
             #[cfg(target_os = "linux")]
             Command::RecoverRetainedS { proof, exit } => {
@@ -1170,6 +1186,7 @@ pub(super) fn execute(
             | Command::ClosePreviousDirect { .. }
             | Command::ClosePreviousPlanning { .. }
             | Command::ClosePreviousBootEndedS { .. }
+            | Command::ClosePreviousRollingCopyReaders { .. }
     ) {
         snapshot(&storage.connection, &storage.witness).map_err(|mut error| {
             error.certainty = CommitCertainty::Unknown;
@@ -1177,6 +1194,19 @@ pub(super) fn execute(
         })?;
     }
     match (&operation.command, disk_result) {
+        #[cfg(target_os = "linux")]
+        (
+            Command::ClosePreviousRollingCopyReaders { claim, .. },
+            DiskResult::AssetChangedV3(record),
+        ) if record.ack.operation_id == operation.id
+            && record.ack.obligation_id == claim.obligation
+            && record.ack.graph_id == claim.graph
+            && record.ack.sequence > claim.prior_sequence
+            && record.change == claim.change =>
+        {
+            record.validate()?;
+            Ok(OperationResult::Changed(record.ack))
+        }
         #[cfg(target_os = "linux")]
         (Command::ClosePreviousDirect { claim, .. }, DiskResult::Changed(ack))
             if ack.operation_id == operation.id
@@ -1364,6 +1394,15 @@ fn check_memory_claim_combination(
             ) {
                 return Err(codec::invalid());
             }
+        }
+        #[cfg(target_os = "linux")]
+        if claim == MemoryClaim::UnknownProducerPeak
+            && version >= 7
+            && scratch::bootstrap::extinct_rolling_copy_admission_path(tx, id)?.is_some()
+        {
+            // Preserve the original durable vector and scratch authority.
+            // A positively extinct local graph no longer owns a live peak.
+            continue;
         }
         if !claim.is_processless_known(resources.processes) {
             include_memory_claim(claim, &mut active, &mut unknown)?;

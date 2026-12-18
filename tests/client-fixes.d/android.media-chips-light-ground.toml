@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.media-chips-light-ground"
+commits = ["ea1ca610619a614bfc1f02b75b7a1977ac889b17"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/MediaFacts.kt"
+source_anchor = "private fun MediaFact.brandColor("
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TrackListContrastTest.kt"
+test_anchor = "fun theDetailPagesMediaChipsReadInEveryTheme()"

@@ -38,6 +38,13 @@ fn observe_asset(
 }
 
 fn producer_open(plan: &ScratchPlanV3, with_reader: bool) -> (BootstrapFold, Id, NativeObject) {
+    producer_open_with_readers(plan, usize::from(with_reader))
+}
+
+fn producer_open_with_readers(
+    plan: &ScratchPlanV3,
+    readers: usize,
+) -> (BootstrapFold, Id, NativeObject) {
     let mut fold = parent_ready(plan);
     let parent_id = fold
         .bootstrap
@@ -121,7 +128,7 @@ fn producer_open(plan: &ScratchPlanV3, with_reader: bool) -> (BootstrapFold, Id,
         },
     );
 
-    if with_reader {
+    for _ in 0..readers {
         let open_io = id();
         let lease = ReaderLeaseV1 {
             lease_id: open_io,
@@ -162,6 +169,64 @@ fn producer_open(plan: &ScratchPlanV3, with_reader: bool) -> (BootstrapFold, Id,
     }
 
     (fold, file_id, native)
+}
+
+#[test]
+fn rolling_copy_reader_extinction_clears_the_exact_pending_read_and_preserves_disk_charge() {
+    let mut plan = plan();
+    plan.outputs.naming = OutputNamingV1::CopyRollingV1;
+    let fixture = || {
+        let (fold, ..) = producer_open_with_readers(&plan, 2);
+        let lease_id = fold.output.readers()[0].lease_id;
+        let io_id = id();
+        let fold = output_event(
+            fold,
+            &plan,
+            io_id,
+            AssetEventV1::ArmIo {
+                io_id,
+                operation: AssetIoV1::ReadRange {
+                    lease_id,
+                    range: ByteRangeV1 {
+                        start: 0,
+                        end_exclusive: 4096,
+                    },
+                },
+            },
+        )
+        .unwrap();
+        (fold, io_id)
+    };
+    let event = |pending_read_id| AssetEventV3::RollingCopyReadersExtinctV1 {
+        owner_id: plan.filesystem_domain.daemon_owner_id,
+        witness_owner_id: id(),
+        closing_owner_id: id(),
+        pending_read_id,
+    };
+    let (fold, _) = fixture();
+    assert!(apply(fold, &plan, id(), event(id())).is_err());
+
+    let (fold, io_id) = fixture();
+    let before = fold.state();
+    assert_eq!(before.asset.totals.readers, 2);
+    assert_eq!(before.asset.totals.pending_jobs, 1);
+    let mut files = fold.files().to_vec();
+    for file in &mut files {
+        file.held_copy_ids.clear();
+    }
+    let fold = apply(fold, &plan, id(), event(io_id)).unwrap();
+    let after = fold.state();
+    assert_eq!(after.asset.totals.readers, 0);
+    assert_eq!(after.asset.totals.pending_jobs, 0);
+    assert_eq!(after.asset.lifecycle, ScratchLifecycleV1::Open);
+    assert_eq!(
+        after.asset.totals.charged_storage_bytes,
+        before.asset.totals.charged_storage_bytes
+    );
+    assert_eq!(after.asset.directory, before.asset.directory);
+    assert_eq!(after.bootstrap, before.bootstrap);
+    assert_eq!(fold.files(), files);
+    assert!(apply(fold, &plan, id(), event(io_id)).is_err());
 }
 
 fn retained(plan: &ScratchPlanV3, with_reader: bool) -> (BootstrapFold, Id, NativeObject) {

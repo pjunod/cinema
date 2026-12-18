@@ -110,5 +110,11 @@ pub async fn open_before_cleanup(
         .finish_daemon_startup()
         .await
         .context("reconciling exact recovered resource custody")?;
+    if runtime.has_unreconciled_custody() {
+        tracing::warn!(
+            target: "plurxd::resource_runtime",
+            "serving with protected scratch custody from an exited rolling-copy job"
+        );
+    }
     Ok(Some(Arc::new(runtime)))
 }

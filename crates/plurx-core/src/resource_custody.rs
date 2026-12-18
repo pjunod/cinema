@@ -22,6 +22,8 @@ mod planning_exit;
 mod reboot_exit;
 #[cfg(target_os = "linux")]
 pub(crate) mod recovery;
+#[cfg(target_os = "linux")]
+mod rolling_copy_reader_exit;
 mod schema;
 mod storage;
 pub(crate) use storage::verify_settled_legacy_installation;
@@ -46,6 +48,23 @@ use uuid::Uuid;
 #[cfg(target_os = "linux")]
 pub(crate) use worker::owned_operation_requested_bytes;
 pub use worker::{CustodyJournal, PendingOperation};
+
+// Numeric projection only. A caller must separately hold the validated
+// extinction proof for this exact local rolling-copy graph.
+pub(crate) fn extinct_rolling_copy_capacity(
+    mut resources: ResourceVector,
+) -> Option<ResourceVector> {
+    if resources.cpu_ns_per_second == 0
+        || resources.processes != 1
+        || resources.hardware_slots != 0
+        || resources.tuner_slots != 0
+    {
+        return None;
+    }
+    resources.cpu_ns_per_second = 0;
+    resources.processes = 0;
+    Some(resources)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -672,6 +691,9 @@ enum Command {
     ClosePreviousBootEndedS {
         claim: reboot_exit::Claim,
         proof: recovery::PositivePreviousBootEnd,
+    ClosePreviousRollingCopyReaders {
+        claim: rolling_copy_reader_exit::Claim,
+        proof: recovery::PositivePreviousNamespaceExtinction,
     },
     #[cfg(target_os = "linux")]
     RecoverRetainedS {

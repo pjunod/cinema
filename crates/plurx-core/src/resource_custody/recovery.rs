@@ -1,7 +1,7 @@
 //! Narrow, cleanup-only recovery selection. These values are minted from the
 //! validated journal under its original installation lock; none is a receipt.
 use super::*;
-use crate::resource_custody::codec_v2::scratch::bootstrap::BootstrapFold;
+use crate::resource_custody::codec_v2::scratch::bootstrap::{rolling_copy_scratch, BootstrapFold};
 use crate::resource_custody::codec_v2::{self as v2, scratch::bootstrap::FrozenScratchV3};
 use rusqlite::Connection;
 use std::io::Read;
@@ -513,7 +513,133 @@ fn fixed_root_task_relation(
         && slot.depends_on.iter().any(|id| id.uuid() == root.member_id)
         && task.root_member_id.uuid() == root.member_id
         && task.graph_id == graph_id
-        && matches!(&task.actor, v2::VodActor::VodGenerationV1)
+}
+
+/// Evidence that all work represented by this manifest was local to the
+/// original daemon's PID namespace. The caller must additionally prove that
+/// namespace extinct. No directory identity or cleanup capability is minted.
+#[cfg(target_os = "linux")]
+pub(crate) fn rolling_copy_quarantine_path<'a>(
+    record: &'a ObligationRecord,
+    snapshot: &RecoverySnapshot,
+) -> Option<&'a std::path::Path> {
+    if record.trial_group_id.is_some()
+        || snapshot
+            .recovered_r_holders
+            .iter()
+            .any(|holder| holder.obligation_id == record.obligation_id)
+        || snapshot
+            .recovered_s_holders
+            .iter()
+            .any(|holder| holder.obligation_id == record.obligation_id)
+        || snapshot
+            .retained_assets
+            .iter()
+            .any(|asset| asset.obligation_id == record.obligation_id)
+    {
+        return None;
+    }
+    let ObligationInventory::TypedV2 { manifest, .. } = &record.inventory else {
+        return None;
+    };
+    let owner = snapshot
+        .owners
+        .iter()
+        .find(|owner| owner.owner_id == record.owner_id)?;
+    rolling_copy_local_output(manifest, owner, record.graph_id, snapshot.installation_id)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn rolling_copy_local_output<'a>(
+    manifest: &'a v2::Manifest,
+    owner: &OwnerIdentity,
+    graph_id: Uuid,
+    installation_id: Uuid,
+) -> Option<&'a std::path::Path> {
+    let (scratch_member, scratch) = rolling_copy_scratch(manifest)?;
+    if manifest.graph_id.uuid() != graph_id
+        || manifest.owner_id.uuid() != owner.owner_id
+        || manifest.attempt_id.is_some()
+        || scratch.filesystem_domain.os_boot != owner.os_boot
+        || scratch.bootstrap().authority.installation_id.uuid() != installation_id
+    {
+        return None;
+    }
+    let root = manifest.members.iter().find_map(|member| match member {
+        v2::MemberPlan::LegacyV1 { planned }
+            if planned.kind == MemberKind::Root && planned.adapter == Adapter::ProcessRoot =>
+        {
+            Some(planned)
+        }
+        _ => None,
+    })?;
+    let RecoveryMethod::TrustedFixedSoftwareSameBootV1 {
+        pid_namespace,
+        executable_binding,
+    } = &root.recovery
+    else {
+        return None;
+    };
+    if root.maximum_cardinality != 1
+        || root.domain != "local_process_observation_v1"
+        || root.owned_by.is_some()
+        || !root.depends_on.is_empty()
+        || owner.platform_domain.namespace.as_ref() != Some(pid_namespace)
+        || !fixed_executable_binding(executable_binding)
+    {
+        return None;
+    }
+    let task = manifest.members.iter().find_map(|member| match member {
+        v2::MemberPlan::VodOutputTaskV1 { slot, task }
+            if task.actor == v2::VodActor::RollingCopyV1
+                && fixed_root_task_relation(root, slot, task, manifest.graph_id)
+                && slot.depends_on.contains(&scratch_member) =>
+        {
+            Some(task)
+        }
+        _ => None,
+    })?;
+    let (mut media, mut executable) = (0, 0);
+    for member in &manifest.members {
+        match member {
+            v2::MemberPlan::LegacyV1 { planned } if planned.member_id == root.member_id => {}
+            v2::MemberPlan::VodOutputTaskV1 {
+                task: candidate, ..
+            } if candidate.member_id == task.member_id => {}
+            v2::MemberPlan::ScratchAssetsV3 { slot, .. } if slot.member_id == scratch_member => {}
+            v2::MemberPlan::SourceV1 { slot, source }
+                if slot.owned_by.is_none()
+                    && slot.depends_on.is_empty()
+                    && source.filesystem_domain == scratch.filesystem_domain =>
+            {
+                let [parent, child] = source.planned_copies.as_slice() else {
+                    return None;
+                };
+                if !matches!(&parent.owner, v2::CopyOwner::DaemonSourceCell { owner_id, graph_id, member_id }
+                    if *owner_id == manifest.owner_id && *graph_id == manifest.graph_id && *member_id == source.member_id)
+                    || parent.parent_copy_id.is_some()
+                    || !matches!(&child.owner, v2::CopyOwner::OwnedRoot { graph_id, root_member_id }
+                        if *graph_id == manifest.graph_id && root_member_id.uuid() == root.member_id)
+                    || child.parent_copy_id != Some(parent.copy_id)
+                {
+                    return None;
+                }
+                if source.source_association == task.source_association {
+                    media += 1;
+                } else if source.source_association.media_file_id == *executable_binding
+                    && source.source_association.recipe_source_binding == *executable_binding
+                    && slot.protected_paths.as_slice() == [root.locator.as_str()]
+                {
+                    executable += 1;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    (media == 1 && executable == 1)
+        .then(|| std::path::Path::new(&scratch.bootstrap().protected_child_path))
 }
 
 fn fixed_root_namespace_matches(
@@ -649,7 +775,9 @@ pub(crate) fn prove_previous_fixed_root_exit(
                 slot,
                 task: planned,
             } if task.is_none() => {
-                if !fixed_root_task_relation(root, slot, planned, manifest.graph_id) {
+                if planned.actor != v2::VodActor::VodGenerationV1
+                    || !fixed_root_task_relation(root, slot, planned, manifest.graph_id)
+                {
                     return Err(unavailable());
                 }
                 task = Some(planned);
@@ -1291,6 +1419,102 @@ pub(crate) fn select_dormant_retained_s(
 mod namespace_tests {
     use super::*;
     use crate::adaptive_resources::ResourceVector;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rolling_copy_local_output_follows_exact_graph_with_independent_recipe_key() {
+        let (mut manifest, _, _) = v2::tests::never_acquired_v3_fixture();
+        let namespace = "5:4026532533";
+        let owner = owner(
+            manifest.owner_id.uuid(),
+            1,
+            Uuid::new_v4(),
+            Some(namespace.into()),
+        );
+        let graph_id = manifest.graph_id;
+        let v2::MemberPlan::LegacyV1 { planned } = &mut manifest.members[0] else {
+            unreachable!();
+        };
+        let root_id = v2::Id::new(planned.member_id).unwrap();
+        planned.locator = "/fixture/ffmpeg".into();
+        let root_path = planned.locator.clone();
+        let binding = format!("software-avc-executable-sha256:{}", "1".repeat(64));
+        planned.domain = "local_process_observation_v1".into();
+        planned.recovery = RecoveryMethod::TrustedFixedSoftwareSameBootV1 {
+            pid_namespace: namespace.into(),
+            executable_binding: binding.clone(),
+        };
+        let v2::MemberPlan::ScratchAssetsV3 { slot, plan } = &mut manifest.members[2] else {
+            unreachable!();
+        };
+        let scratch = slot.member_id;
+        plan.outputs.naming = v2::scratch::OutputNamingV1::CopyRollingV1;
+        plan.filesystem_domain.os_boot = owner.os_boot.clone();
+        let filesystem = plan.filesystem_domain.clone();
+        let installation = plan.bootstrap().authority.installation_id.uuid();
+        let v2::MemberPlan::VodOutputTaskV1 { slot, task } = &mut manifest.members[3] else {
+            unreachable!();
+        };
+        slot.owned_by = Some(root_id);
+        slot.depends_on = vec![root_id, scratch];
+        task.actor = v2::VodActor::RollingCopyV1;
+        let v2::MemberPlan::SourceV1 { slot, source } = &mut manifest.members[1] else {
+            unreachable!();
+        };
+        source.filesystem_domain = filesystem.clone();
+        source.recovery = v2::SourceRecovery::LocalSourceHandlesV1 {
+            owner_id: manifest.owner_id,
+            graph_id,
+            filesystem_domain: filesystem,
+        };
+        let acquisition_operation_id = v2::Id::new(Uuid::new_v4()).unwrap();
+        let root_copy = |parent: v2::Id| v2::SourceCopy {
+            copy_id: v2::Id::new(Uuid::new_v4()).unwrap(),
+            owner: v2::CopyOwner::OwnedRoot {
+                graph_id,
+                root_member_id: root_id,
+            },
+            acquisition_operation_id,
+            parent_copy_id: Some(parent),
+        };
+        source
+            .planned_copies
+            .push(root_copy(source.planned_copies[0].copy_id));
+        let mut executable_slot = slot.clone();
+        executable_slot.member_id = v2::Id::new(Uuid::new_v4()).unwrap();
+        executable_slot.protected_paths = vec![root_path];
+        let mut executable = source.clone();
+        executable.member_id = executable_slot.member_id;
+        executable.source_association.media_file_id = binding.clone();
+        executable.source_association.recipe_source_binding = binding;
+        executable.planned_copies[0].copy_id = v2::Id::new(Uuid::new_v4()).unwrap();
+        executable.planned_copies[0].owner = v2::CopyOwner::DaemonSourceCell {
+            owner_id: manifest.owner_id,
+            graph_id,
+            member_id: executable.member_id,
+        };
+        executable.planned_copies[1] = root_copy(executable.planned_copies[0].copy_id);
+        manifest.members.push(v2::MemberPlan::SourceV1 {
+            slot: executable_slot,
+            source: executable,
+        });
+
+        v2::validate_manifest(&manifest).expect("local rolling-copy graph");
+        assert_eq!(
+            rolling_copy_local_output(&manifest, &owner, graph_id.uuid(), installation),
+            Some(std::path::Path::new("/cache/film")),
+        );
+        let v2::MemberPlan::SourceV1 { source, .. } = &mut manifest.members[4] else {
+            unreachable!();
+        };
+        source.planned_copies[1].owner = v2::CopyOwner::RetainedAssets {
+            asset_id: v2::Id::new(Uuid::new_v4()).unwrap(),
+            source_member_id: source.member_id,
+        };
+        assert!(
+            rolling_copy_local_output(&manifest, &owner, graph_id.uuid(), installation).is_none()
+        );
+    }
 
     #[test]
     fn prior_r_exit_proof_cannot_follow_a_drifted_latest_holder() {
