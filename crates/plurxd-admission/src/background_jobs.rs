@@ -2590,7 +2590,7 @@ impl JobFence {
 /// the whole budget until that argv is bounded and measured.
 const COPY_PREPARATION_THREADS: usize = crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS;
 /// A fragment index pass runs the shared index argv with subtitle
-/// ride-along outputs, and for HEVC parses `trace_headers` in process. Its
+/// ride-along outputs, and for HEVC scans the source tap in process. Its
 /// cost is unmeasured and the argv is part of every cluster cache key, so it
 /// stays charged the whole budget. The same claim covers artifact hydrates.
 const FRAGMENT_JOB_THREADS: usize = crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS;

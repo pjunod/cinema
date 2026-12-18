@@ -853,28 +853,81 @@ async fn hevc_incomplete_stderr_cannot_publish_a_proofless_index() {
             std::task::Poll::Ready(Err(std::io::Error::other("failed stderr")))
         }
     }
-    let (_, _, trace) = read_stderr_tail(
+    let (_, _, faults, trace) = read_stderr_tail(
         FailedRead,
         None,
+        Some(plurx_core::hevc_configuration::SourceFaults::default()),
         Some(plurx_core::hevc_configuration::Trace::default()),
     )
     .await;
+    assert!(faults.is_none());
     assert!(trace.is_none());
-    let mut outcome = IndexOutcome::Built(Box::new(FragmentIndex::new(
+    let mut outcome = built_for_proof();
+    finish_header_scan(&mut outcome, true, faults, trace.map(|trace| HevcEvidence::Trace(Box::new(trace))), &proof_expectation());
+    assert!(matches!(outcome, IndexOutcome::Failed(_)));
+}
+
+fn built_for_proof() -> IndexOutcome {
+    IndexOutcome::Built(Box::new(FragmentIndex::new(
         90_000,
         vec![],
         "init",
         identity(),
-    )));
-    let expectation = VideoCompletionExpectation {
+    )))
+}
+
+fn proof_expectation() -> VideoCompletionExpectation {
+    VideoCompletionExpectation {
         stream_index: 0,
         duration_num: 1,
         duration_den: 1,
         provenance: CompletionProvenance::StreamSeconds,
         source_object_version: "source".into(),
+    }
+}
+
+/// A tap that broke off says nothing about the source: the pass fails as
+/// transient and stores no refusal, so the next read decides.
+#[tokio::test]
+async fn a_short_source_tap_is_a_transient_failure_never_a_stored_refusal() {
+    let tap = include_bytes!(
+        "../../../plurx-core/tests/fixtures/hevc-configuration/x265-repeated-headers.tap.mp4"
+    );
+    let whole = read_source_tap(Some(&tap[..]), false).await.expect("a tap");
+    let mut outcome = built_for_proof();
+    finish_header_scan(
+        &mut outcome,
+        true,
+        Some(Default::default()),
+        Some(HevcEvidence::SourceTap(whole)),
+        &proof_expectation(),
+    );
+    let IndexOutcome::Built(index) = &outcome else {
+        panic!("{outcome:?}")
     };
-    finish_header_scan(&mut outcome, true, trace, &expectation);
-    assert!(matches!(outcome, IndexOutcome::Failed(_)));
+    assert!(index
+        .promotion
+        .hevc_configuration
+        .as_ref()
+        .expect("proof")
+        .permits("source"));
+
+    let short = read_source_tap(Some(&tap[..tap.len() - 100]), false)
+        .await
+        .expect("a tap");
+    assert!(short.is_err(), "{short:?}");
+    let mut outcome = built_for_proof();
+    finish_header_scan(
+        &mut outcome,
+        true,
+        Some(Default::default()),
+        Some(HevcEvidence::SourceTap(short)),
+        &proof_expectation(),
+    );
+    let IndexOutcome::Failed(failure) = &outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(failure.transient_allowlisted, "{failure:?}");
 }
 
 /// A real encode, rather than fabricated PromotionInputs: the second
@@ -2627,4 +2680,31 @@ fn source_index_accepts_a_dolby_vision_converting_pass() {
         identity_for(&profile7, output.video),
         "the Source pass indexes the identity its copy is cut with"
     );
+}
+
+/// The HEVC pass ends with its source tap, on the fd after the identity
+/// pipes; an AVC pass has none. The tap is never part of the identity argv.
+#[test]
+fn an_hevc_pass_ends_with_its_source_tap_on_the_fd_after_its_identities() {
+    let video = transcode::CopyVideoOptions::new(false, false);
+    let hevc = hevc_file(None, None);
+    let pass = index_pass(&hevc, video, Some("/dev/fd/3"), proof_expectation(), None)
+        .expect("an HEVC pass");
+    let unix = transcode::HevcProofReader::NATIVE == transcode::HevcProofReader::SourceTap;
+    assert_eq!(pass.source_tap, unix);
+    if unix {
+        let tap = transcode::hevc_source_tap_args(&format!("pipe:{}", source_tap_fd(1)));
+        assert_eq!(source_tap_fd(1), 4);
+        assert!(pass.args.ends_with(&tap), "{:?}", pass.args);
+        assert_eq!(pass.args.iter().filter(|arg| *arg == "-i").count(), 1);
+    }
+    let identity = transcode::copy_index_pipe_args_with_input(&hevc, "/dev/fd/3", video);
+    assert!(pass.args.starts_with(&identity));
+
+    let mut avc = hevc_file(None, None);
+    avc.video_codec = Some("h264".into());
+    let pass = index_pass(&avc, video, Some("/dev/fd/3"), proof_expectation(), None)
+        .expect("an AVC pass");
+    assert!(!pass.source_tap);
+    assert!(!pass.args.iter().any(|arg| arg == "hev1"), "{:?}", pass.args);
 }

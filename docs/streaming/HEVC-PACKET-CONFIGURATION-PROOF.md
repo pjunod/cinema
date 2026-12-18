@@ -1,0 +1,250 @@
+# HEVC copy admission from packets, not FFmpeg's log
+
+Status: **building** (effort E-1DB29C8723). The index pass's full-source
+proof reads the source's packets (`hevc_configuration::Scan`). The live
+copy's range reader and the M7 check still read `trace_headers` until §7
+lands. The design was reviewed by Fable on 2026-12-17; its corrections are
+folded in.
+
+## 1. Why the trace has to go
+
+An immutable HEVC copy writes one decoder configuration (`hvcC`). Most
+recipes also delete the in-band VPS/SPS/PPS
+(`filter_units=remove_types=32-34`). That is safe only if the source never
+changes those sets and every slice refers to the one set plurx ships. The
+proof was FFmpeg's `trace_headers` filter, printed at `-loglevel info` and
+parsed back from stderr.
+
+stderr is one stream shared by every thread of the child. Another output's
+muxer writes its header dump in pieces from its own thread: the TrueHD
+transcode in a live copy, or the subtitle ride-along's `tee` in the index
+pass. A trace line printed between two pieces loses its
+`[trace_headers @ …]` prefix and is glued onto the piece. Generation 2 of the
+reader (#1996, Avatar) and the interim #2626 (Gran Turismo) each recover one
+gluing pattern. No FFmpeg option gives the trace its own stream, so the next
+pattern would need another generation. The cause is the transport: a safety
+proof is being scraped from a log.
+
+## 2. Decision: read the source's packets in Rust, before the filters
+
+The proof describes **the source's** configuration, which every identity of
+the file shares. It has to see the packets before the copy's bitstream
+filters:
+
+- After `filter_units=remove_types=32-34` (every non-retaining recipe), a
+  mid-stream SPS change has already been deleted. A post-filter reader would
+  admit exactly the file the proof exists to refuse.
+- A promoting recipe (`hevc_mp4toannexb,extract_extradata`) rebuilds `hvcC`
+  from the first packet. The post-filter record no longer says whether the
+  source's extradata was complete.
+- Dolby Vision recipes strip or rewrite units 62/63.
+
+The trace was already first in the chain for these reasons. The new reader
+keeps its vantage point and changes only the transport.
+
+### The tap
+
+On Unix the index child gets one more output after every other one
+(`transcode::hevc_source_tap_args`):
+
+```
+-map 0:v:0 -c:v copy -tag:v hev1 -an -sn -dn -map_chapters -1
+-frag_duration 2000000
+-movflags frag_keyframe+empty_moov+default_base_moof+delay_moov -f mp4 pipe:<3 + identities>
+```
+
+It has no `-bsf:v`. It is a byte channel with packet framing. It is read by
+`fmp4::BoundedFragmentReader`, so plurx adds no container parser.
+
+- **Record.** For a source whose extradata is already an `hvcC` (Matroska,
+  MP4), the tap's `hvcC` is that extradata verbatim; a 23-byte record stays 23
+  bytes. For Annex B extradata (MPEG-TS, raw), the muxer rebuilds the record
+  from the same NAL bytes. FFmpeg 7.1 and later leave `nuh_layer_id > 0` sets
+  out of a rebuilt record, so for those sources the multilayer rule rests on
+  in-band units.
+- **Samples.** Each sample is one demuxed source packet, in decode order.
+- **`hev1`.** This tag turns off the MOV muxer's parameter-set filter, which
+  applies only to `hvc1`, so Annex B packets keep their in-band sets too.
+- **Flags.** The muxer flags are the identity block's own (`delay_moov`
+  included), so the tap has no failure mode that the identity lacks.
+  `frag_duration` bounds a fragment when a source has a single keyframe. The
+  tap's reader refuses anything larger than 128 MiB.
+
+This was checked on FFmpeg 9.1 with three captures, now committed as
+fixtures under `crates/plurx-core/tests/fixtures/hevc-configuration/`:
+
+- an x265 stream with repeated headers keeps every in-band VPS/SPS/PPS
+  byte-identical to its `hvcC`;
+- the same stream concatenated with a different resolution shows the second
+  SPS as new bytes;
+- an MPEG-TS source keeps its sets in band under a rebuilt record.
+
+**Single-read rule kept.** The tap is one more output of the child that
+already demuxes the file once (see the header of `subtitle_ride_along.rs`).
+It is appended outside `copy_index_pipe_args*` and outside
+`shared_index_argv`, which the ride-along self-test runs without inherited
+fds. Its fd follows the identity pipes. It is drained concurrently with the
+other outputs, so a stalled tap cannot deadlock the child. Once the scan
+refuses, the rest is drained unparsed.
+
+**No `tee`, no `onfail`.** The proof is mandatory, unlike the ride-along. A
+tap that dies gives no proof, and the pass fails as transient (§3).
+
+**Cost.** The video bytes cross one more pipe. Per sample, the Rust work is
+the NAL length prefixes, the 2-byte NAL headers, and a few bytes of each slice
+header. Parameter sets are compared byte for byte, and they are rare. Against
+that, `trace_headers` at `info` printed every slice field, and that log is
+gone. The pass stays bound by reading the source.
+
+## 3. The rules
+
+`Scan` reads the tap's `hvcC` and then one sample at a time:
+
+| Check | Refusal (unchanged text) | Kind |
+|---|---|---|
+| A VPS, SPS or PPS differs from the first one of its kind (extradata or in band) | `HEVC parameter sets change; immutable copy is unsafe` | configuration |
+| `nuh_layer_id ≠ 0` on a parameter set or slice | `multilayer HEVC configuration is not qualified for copy` | configuration |
+| A slice's `slice_pic_parameter_set_id` is not the proved PPS, or the PPS→SPS→VPS chain does not hold | `slice references an unproved decoder configuration` | configuration |
+| A non-promoting copy's `hvcC` lacks a VPS, SPS or PPS at the first packet | `source extradata lacks a complete decoder configuration` | configuration |
+| A packet has no slice; a NAL overruns its sample; a header or id fails to parse or is out of range; a reserved picture type (10–15, 22–31) appears; a bound is exceeded | specific text | inspection |
+
+**Comparison.** "Differs" compares the NAL unit's bytes with trailing zero
+bytes removed. This is stricter than the trace's field-by-field comparison,
+with one exception. The trace refused a set that CBS could not decode to its
+`rbsp_stop_one_bit`. `Scan` admits a malformed set that is constant. The proof
+is about constancy, and the decoder still sees that set.
+
+**Ids.** Ids are read from the RBSP, with emulation-prevention bytes removed,
+and bounded (VPS and SPS below 16, PPS below 64):
+
+- VPS: `vps_video_parameter_set_id`.
+- SPS: `sps_video_parameter_set_id`, and `sps_seq_parameter_set_id` after
+  `profile_tier_level`.
+- PPS: its own id and its SPS id.
+- Slice header: `first_slice_segment_in_pic_flag`,
+  `no_output_of_prior_pics_flag` (IRAP 16–23), then
+  `slice_pic_parameter_set_id`, which comes before anything that needs PPS
+  state.
+
+AUD, SEI, 62/63 and the non-picture reserved types are not inspected, as the
+trace at `info` did not inspect them. A promoting copy takes its sets from
+in-band units before the first slice, as `Trace::for_copy(true)` did.
+
+**What a verdict means in the index pass.** A proof (permit or refusal) is
+stored only when four things hold:
+
+- the tap reached end of stream with a complete init and no partial unit;
+- the child exited 0;
+- the index was built;
+- the damaged-read scan read stderr to its end and found nothing.
+
+A stored refusal becomes `hevc_configuration_unsupported`. A short,
+unreadable or malformed tap is not evidence about the source either way. It
+fails the pass as transient (`finish_header_scans`), so it can never become a
+stored refusal. The trace's damaged-read class of permanent refusals ("trace
+line lost its prefix") ends here: nothing another thread writes can reach the
+verdict.
+
+## 4. What stderr is still read for
+
+On Unix, stderr is read only for the damaged-read scan
+(`hevc_configuration::SourceFaults`): `corrupt input packet`,
+`Packet corrupt`, and demux errors. It is a substring search over every byte,
+so gluing cannot hide a marker, and a hit can only fail the index, never admit
+anything. The HEVC index keeps `-loglevel info` so this scan sees what it saw
+before. Its `Error applying bitstream filters` marker still catches a copy
+filter that drops a packet. A malformed packet that `trace_headers` used to
+drop is now refused by `Scan` itself.
+
+## 5. `REVISION` 1 → 2
+
+`hevc_configuration::REVISION` is part of every HEVC index identity:
+`{plurx-hevc-proof:N}` in `pipeline_digest_for_transform`, and
+`--plurx-hevc-proof=N` in the local recipe. The Unix index argv also loses
+`trace_headers`, which changes the identity by itself; carrying old indexes
+forward would need a legacy-argv shim. The bump keeps one revision to one
+evidence regime.
+
+Revision-1 permits were sound, because that reader could only refuse
+wrongly, never permit. They are retired with the identity, not because they
+are suspect. Until a title is indexed again:
+
+- VOD answers `hevc_configuration_unverified` and queues preparation
+  (`vod/serve/create.rs`);
+- the title plays on the rolling path (`live_recovery.rs`).
+
+There is no background sweep. Each HEVC title is read once more when it is
+next prepared, with an index job charged the whole thread budget.
+
+`PARSER` becomes 3 and keeps its meaning: the reader generation stamped on a
+node-local refusal. An older refusal is analysed again. If #2626 lands first,
+this change takes the next number.
+
+## 6. Where the trace remains, and why that is bounded
+
+`transcode::HevcProofReader::NATIVE` picks the reader per build:
+
+- **Unix: `SourceTap`.**
+- **Other platforms (the Windows release): `Trace`.** The index child there
+  cannot inherit an extra pipe (it already refuses multi-identity passes). It
+  writes one output and has no subtitle ride-along
+  (`configure_stage_file_limit` is Unix-only), so no other muxer writes into
+  the log the trace reads. The generation-2 glue recovery stays on this
+  path. The argv keeps `trace_headers`, so a Windows index has a different
+  identity from a Unix one and the two never share an index.
+
+Fable's ruling on 2026-12-17 was to keep the trace here as a declared stage.
+A named-pipe transport would put Windows code that has never run on the
+proof path, and no pull-request job compiles for Windows. The follow-up is
+one extra-output transport in `producer_spawn`: Unix fds, and named pipes on
+Windows. That transport also lifts the one-identity limit. It must land
+before `Trace` is deleted.
+
+Other readers of `trace_headers`:
+
+| Reader | Where | Retired by |
+|---|---|---|
+| Live-copy range inspection | `copyrange/observed.rs`, `transcode::copy_pipe_args_with_index_measurement*` | §7 |
+| M7 authored-clip check | `source_probe/m7_candidate/production.rs`; fixture in `process/source_lifetime/policy.rs` | §7 |
+| Windows index pass | `HevcProofReader::Trace` | the transport above |
+| Developer advice | `ffmpeg::hevc_header_trace_available` | with the last of these |
+
+The AVC qualification trace (`transcode/avc_qualification.rs`) is a separate
+reader. It is not part of this work.
+
+## 7. Second pull request: the live copy
+
+The live copy's range children emit one `PacketInspection` per source
+packet, matched to output packets by sequence. Avatar's refusal came from
+this path, through the header dump of its TrueHD transcode. The same tap and
+`Scan` replace that trace:
+
+- `Scan` gains per-packet emission;
+- the configuration digest moves to a `v2` domain over the scanned bytes;
+- the M7 check follows.
+
+It is a separate pull request because it changes the live-copy start path
+and needs that path's before and after `/metrics` readings. The effort is
+complete only once `Trace` is deleted.
+
+## 8. Tests
+
+- `hevc_configuration::scan::tests` covers the three real captures (admitted,
+  changed SPS refused, Annex B source admitted) and edits of them:
+  - an incomplete record, refused for a plain copy and admitted for a
+    promoting one;
+  - a promoting copy whose first packet lost its sets;
+  - trailing zero bytes;
+  - a layer-1 slice;
+  - a slice on an undefined PPS;
+  - a truncated NAL, a packet with no slice, and a reserved picture type;
+  - emulation-prevention bytes.
+- `transcode::index_pipe_tests` runs the real index argv plus the tap through
+  FFmpeg on a corrected-DTS-head file. The proof comes from the tap bytes, and
+  nothing reads stderr except the fault scan. It also checks that no index
+  block carries `trace_headers` and that the Trace-reader argv keeps the old
+  shape.
+- `fragindex::tests` checks:
+  - the end-to-end PPS-change fixture is refused through the tap;
+  - a short tap fails the pass as transient and stores no refusal;
+  - incomplete stderr publishes no proof.

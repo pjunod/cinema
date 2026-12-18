@@ -158,24 +158,10 @@ fn the_index_pipe_carries_the_production_pipes_video_arguments() {
                 contains_run(&production, &video),
                 "production pipe lost the video arguments: {production:?}"
             );
-            // Header tracing is observational and must precede the
-            // exact production filters. Compare after removing only
-            // that explicitly asserted prefix, not the filter itself.
-            let mut observed = index.clone();
-            let filter = observed
-                .iter()
-                .position(|arg| arg == "-bsf:v")
-                .expect("HEVC analysis filter")
-                + 1;
-            if observed[filter] == "trace_headers" {
-                // Preserved DV may need no production bitstream filter.
-                observed.drain(filter - 1..=filter);
-            } else {
-                observed[filter] = observed[filter]
-                    .strip_prefix("trace_headers,")
-                    .expect("observe original headers before destructive filtering")
-                    .to_owned();
-            }
+            // The index carries the production filters and nothing else:
+            // the configuration proof reads the source tap, not a trace.
+            assert!(!index.iter().any(|arg| arg.contains("trace_headers")));
+            let observed = index.clone();
             assert!(
                 contains_run(&observed, &video),
                 "index pipe changed production video arguments: {index:?}"
@@ -711,10 +697,10 @@ fn contains_run(haystack: &[String], needle: &[String]) -> bool {
     (0..=haystack.len() - needle.len()).any(|i| &haystack[i..i + needle.len()] == needle)
 }
 
-/// The one-identity argv as it stood before the shared builder existed,
-/// frozen. `pipeline_digest_for_transform` hashes the live builder's
-/// output into every cluster cache key, so a drift here would re-key
-/// every index on the fleet.
+/// The one-identity argv, frozen. `pipeline_digest_for_transform` hashes
+/// the live builder's output into every cluster cache key, so a drift here
+/// would re-key every index on the fleet. It moved once on purpose: the
+/// HEVC proof's revision 2 dropped `trace_headers` from it.
 fn frozen_copy_index_pipe_args_with_input(
     source: &MediaFile,
     input: &str,
@@ -747,12 +733,6 @@ fn frozen_copy_index_pipe_args_with_input(
     );
     if matches!(source.video_codec.as_deref(), Some("hevc" | "h265")) {
         args[2] = "info".to_owned();
-        if let Some(index) = args.iter().position(|arg| arg == "-bsf:v") {
-            args[index + 1] = format!("trace_headers,{}", args[index + 1]);
-        } else {
-            let at = args.len() - 1;
-            args.splice(at..at, ["-bsf:v".to_owned(), "trace_headers".to_owned()]);
-        }
     }
     args
 }
@@ -818,31 +798,20 @@ fn a_shared_index_pass_is_one_input_then_each_identitys_own_block() {
             // The lead is today's whole argv, byte for byte.
             assert_eq!(shared[..lead.len()], lead[..]);
             // Each sibling is its own one-identity block after `-i`, with
-            // its own pipe and no header trace.
+            // its own pipe.
             let mut at = lead.len();
             for (n, video) in pair.iter().enumerate().skip(1) {
                 let alone = frozen_copy_index_pipe_args_with_input(&file, "/dev/fd/3", *video);
                 let input = alone.iter().position(|arg| arg == "-i").expect("-i") + 2;
                 let mut block: Vec<String> = alone[input..].to_vec();
                 *block.last_mut().expect("url") = format!("pipe:{}", 3 + n);
-                if let Some(bsf) = block.iter().position(|arg| arg == "-bsf:v") {
-                    if block[bsf + 1] == "trace_headers" {
-                        block.drain(bsf..bsf + 2);
-                    } else if let Some(rest) = block[bsf + 1].strip_prefix("trace_headers,") {
-                        block[bsf + 1] = rest.to_owned();
-                    }
-                }
                 assert_eq!(shared[at..at + block.len()], block[..], "{video:?}");
                 at += block.len();
             }
             assert_eq!(at, shared.len());
-            assert_eq!(
-                shared
-                    .iter()
-                    .filter(|arg| arg.contains("trace_headers"))
-                    .count(),
-                usize::from(matches!(file.video_codec.as_deref(), Some("hevc"))),
-                "one trace, on the lead"
+            assert!(
+                !shared.iter().any(|arg| arg.contains("trace_headers")),
+                "the proof reads the source tap, never a trace"
             );
             assert_eq!(shared.iter().filter(|arg| *arg == "-i").count(), 1);
         }
@@ -853,9 +822,11 @@ fn a_shared_index_pass_is_one_input_then_each_identitys_own_block() {
 /// the mp4 muxer's correctable `Non-monotonic DTS` at a reordered head into
 /// a fatal exit, which left 262 fleet titles unindexable while rolling copy
 /// (no `-xerror`) played them. What the header proof must refuse is refused
-/// by the trace parser, which this test also runs on the real stderr.
+/// by `hevc_configuration::Scan` reading the pass's own source tap, which
+/// this test runs with the real argv; nothing in it reads the proof from
+/// stderr.
 #[test]
-fn the_hevc_index_pass_survives_a_correctable_dts_head_and_still_proves_the_trace() {
+fn the_hevc_index_pass_survives_a_correctable_dts_head_and_still_proves_the_tap() {
     use std::process::{Command, Stdio};
 
     let dir = tempfile::tempdir().expect("fixture dir");
@@ -905,12 +876,16 @@ fn the_hevc_index_pass_survives_a_correctable_dts_head_and_still_proves_the_trac
     source.hdr_format = None;
     source.video_profile = Some("Main".into());
     source.bit_depth = Some(8);
-    let argv = copy_index_pipe_args_with_input(
+    let tap = dir.path().join("tap.mp4");
+    let mut argv = copy_index_pipe_args_with_input(
         &source,
         head.to_str().expect("UTF-8 corrected-head fixture path"),
         CopyVideoOptions::new(false, false),
     );
     assert!(!argv.iter().any(|arg| arg == "-xerror"), "{argv:?}");
+    argv.extend(hevc_source_tap_args(
+        tap.to_str().expect("UTF-8 tap fixture path"),
+    ));
 
     let run = |argv: &[String]| {
         Command::new("ffmpeg")
@@ -925,18 +900,40 @@ fn the_hevc_index_pass_survives_a_correctable_dts_head_and_still_proves_the_trac
         "index pass must survive the corrected head: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let mut trace = crate::hevc_configuration::Trace::default();
-    trace.feed(&out.stderr);
+    let mut faults = crate::hevc_configuration::SourceFaults::default();
+    faults.feed(&out.stderr);
     assert_eq!(
-        trace.source_fault(),
+        faults.fault(),
         None,
         "a correctable DTS head is not a damaged source: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        trace.finish("source".into(), 0).permits("source"),
-        "a clean trace must still be proven"
-    );
+    let mut reader = crate::fmp4::FragmentReader::new();
+    reader.push(&std::fs::read(&tap).expect("tap written"));
+    let mut scan = crate::hevc_configuration::Scan::for_copy(false);
+    let mut track = 0;
+    while let Some(unit) = reader.next_unit().expect("tap parses") {
+        match unit {
+            crate::fmp4::Unit::Init(init) => {
+                track = init.video().expect("tap video").id;
+                scan.configuration_record(
+                    crate::fmp4::hevc_configuration_record(&init)
+                        .expect("one hvcC")
+                        .expect("hvcC"),
+                );
+            }
+            crate::fmp4::Unit::Fragment(fragment) => {
+                for (_, bytes) in fragment.samples_with_bytes(track) {
+                    scan.packet(bytes.expect("sample inside mdat"));
+                }
+            }
+            crate::fmp4::Unit::Trailer => {}
+        }
+    }
+    let proof = scan.finish("source".into(), 0);
+    assert_eq!(proof.refusal, None);
+    assert_eq!(proof.slices, 75, "every picture of the 3 s, 25 fps source");
+    assert!(proof.permits("source"), "a clean source must still be proven");
 
     // Control: the old argv aborts on this very file.
     let mut strict = argv.clone();
@@ -945,7 +942,7 @@ fn the_hevc_index_pass_survives_a_correctable_dts_head_and_still_proves_the_trac
 }
 
 #[test]
-fn index_pipe_allows_timestamp_repair_and_keeps_the_hevc_header_proof() {
+fn index_pipe_allows_timestamp_repair_and_keeps_the_damaged_read_scan() {
     for codec in ["hevc", "h265"] {
         let mut file = hevc_dv();
         file.video_codec = Some(codec.to_owned());
@@ -956,11 +953,13 @@ fn index_pipe_allows_timestamp_repair_and_keeps_the_hevc_header_proof() {
                 "the muxer must be able to correct a reordered DTS head: {args:?}"
             );
             assert!(
-                args.windows(2).any(|pair| {
-                    pair[0] == "-bsf:v"
-                        && pair[1].split(',').any(|filter| filter == "trace_headers")
-                }),
-                "timestamp repair must not remove the HEVC proof: {args:?}"
+                !args.iter().any(|arg| arg.contains("trace_headers")),
+                "the HEVC proof reads the source tap: {args:?}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "-loglevel" && pair[1] == "info"),
+                "the damaged-read scan keeps its log level: {args:?}"
             );
         }
     }
@@ -1594,4 +1593,48 @@ fn rolling_copy_clock_maps_every_later_sample(kind: &str) {
         next_decode = Some(dts);
     }
     assert_eq!(index, observed.len(), "every picture was checked");
+}
+
+/// Both proof readers' shapes, whatever this build's `NATIVE` is: the tap
+/// reader traces nothing, and the trace reader traces the lead block alone,
+/// first in its chain, so it sees the source's parameter sets.
+#[test]
+fn each_hevc_proof_reader_has_its_own_index_argv() {
+    for file in index_fixture_files() {
+        let hevc = matches!(file.video_codec.as_deref(), Some("hevc"));
+        for pair in every_copy_option().windows(2) {
+            let traced = |reader| {
+                copy_index_shared_args_with_reader(&file, "/dev/fd/3", pair, reader)
+                    .iter()
+                    .filter(|arg| arg.contains("trace_headers"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert!(traced(HevcProofReader::SourceTap).is_empty());
+            let trace = traced(HevcProofReader::Trace);
+            assert_eq!(trace.len(), usize::from(hevc), "{trace:?}");
+            assert!(trace
+                .iter()
+                .all(|chain| chain == "trace_headers" || chain.starts_with("trace_headers,")));
+        }
+    }
+    assert_eq!(
+        HevcProofReader::NATIVE,
+        if cfg!(unix) {
+            HevcProofReader::SourceTap
+        } else {
+            HevcProofReader::Trace
+        }
+    );
+}
+
+#[test]
+fn the_source_tap_copies_the_source_video_unfiltered() {
+    let tap = hevc_source_tap_args("pipe:5");
+    assert!(!tap.iter().any(|arg| arg.starts_with("-bsf")), "{tap:?}");
+    assert!(contains_run(&tap, &["-c:v".into(), "copy".into()]));
+    assert!(contains_run(&tap, &["-tag:v".into(), "hev1".into()]));
+    assert!(contains_run(&tap, &["-map".into(), "0:v:0".into()]));
+    assert!(tap.ends_with(&["-f".to_owned(), "mp4".to_owned(), "pipe:5".to_owned()]));
+    assert!(!tap.contains(&"-i".to_owned()), "an output, never a second read");
 }

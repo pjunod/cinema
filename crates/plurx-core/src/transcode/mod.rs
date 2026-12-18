@@ -3046,22 +3046,58 @@ pub fn copy_index_pipe_args_with_input(
     copy_index_shared_args_with_input(source, input, &[video])
 }
 
+/// How an index pass proves an HEVC source's decoder configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HevcProofReader {
+    /// `hevc_configuration::Scan` over the source tap
+    /// ([`hevc_source_tap_args`]) on an inherited pipe.
+    SourceTap,
+    /// `hevc_configuration::Trace` over `trace_headers` on stderr, prepended
+    /// to the lead block's filters. A platform with no extra-output transport
+    /// keeps it; its pass has one output and no subtitle ride-along, so no
+    /// other muxer writes into the log the trace is read from
+    /// (`docs/streaming/HEVC-PACKET-CONFIGURATION-PROOF.md` §6).
+    Trace,
+}
+
+impl HevcProofReader {
+    /// This build's reader: the tap where the index pass can inherit pipes.
+    pub const NATIVE: Self = if cfg!(unix) {
+        Self::SourceTap
+    } else {
+        Self::Trace
+    };
+}
+
 /// One index pass that writes several copy identities from one read of the
 /// input: the global options and `-i` once, then one output block per
-/// identity. `videos[0]` writes to `pipe:1` and carries the HEVC header trace;
-/// `videos[i]` writes to `pipe:{3 + i}` — fds 4, 5, … — and carries none.
+/// identity. `videos[0]` writes to `pipe:1`; `videos[i]` writes to
+/// `pipe:{3 + i}` — fds 4, 5, …
 ///
 /// Every option after `-i` is an output option, so each block is byte for
 /// byte what the one-identity argv emits after `-i`, with only its URL
-/// changed and, on every block but the first, no `trace_headers`. The trace
-/// reads the packets before any other filter in the chain, so it describes
-/// the source's parameter sets, which every identity of the file shares; one
-/// trace on stderr is one proof. A trace per block would interleave N traces
-/// into one parser.
+/// changed. With [`HevcProofReader::SourceTap`] no block traces its headers:
+/// the proof reads the source's packets from [`hevc_source_tap_args`], an
+/// output the pass appends after these blocks. HEVC keeps `-loglevel info`
+/// so the damaged-read scan (`hevc_configuration::SourceFaults`) sees what it
+/// did.
 pub fn copy_index_shared_args_with_input(
     source: &MediaFile,
     input: &str,
     videos: &[CopyVideoOptions],
+) -> Vec<String> {
+    copy_index_shared_args_with_reader(source, input, videos, HevcProofReader::NATIVE)
+}
+
+/// [`copy_index_shared_args_with_input`] for an explicit proof reader. With
+/// [`HevcProofReader::Trace`] the lead block alone carries `trace_headers`,
+/// before any other filter, so it sees the source's parameter sets; a trace
+/// per block would interleave N traces into one parser.
+pub fn copy_index_shared_args_with_reader(
+    source: &MediaFile,
+    input: &str,
+    videos: &[CopyVideoOptions],
+    reader: HevcProofReader,
 ) -> Vec<String> {
     let hevc = matches!(source.video_codec.as_deref(), Some("hevc" | "h265"));
     let mut args: Vec<String> = vec![
@@ -3081,10 +3117,57 @@ pub fn copy_index_shared_args_with_input(
         } else {
             format!("pipe:{}", 3 + at)
         };
-        args.extend(copy_index_output_args(source, *video, &url, at == 0));
+        let trace = at == 0 && reader == HevcProofReader::Trace;
+        args.extend(copy_index_output_args(source, *video, &url, trace));
     }
     args
 }
+
+/// The index pass's source tap: the source's video copied with no bitstream
+/// filter, as fragmented MP4 to `url`, for `hevc_configuration::Scan`.
+///
+/// The proof is about the source's own decoder configuration, so it reads
+/// the packets before any copy filter: most recipes delete in-band parameter
+/// sets (`filter_units=remove_types=32-34`), and a promoting one rebuilds
+/// `hvcC`, either of which would hide what the proof must see. `hev1` keeps
+/// the MOV muxer from filtering parameter sets out of the samples (it does
+/// that only for `hvc1`), and the record it writes is the source's
+/// extradata. The muxer flags are the identity block's; `frag_duration`
+/// bounds a fragment when a source has a single keyframe, because nothing
+/// else in the pass bounds this output. Its packets are framed, so plurx
+/// reads them with the index's own `fmp4::FragmentReader` and reads nothing
+/// from FFmpeg's log. See `docs/streaming/HEVC-PACKET-CONFIGURATION-PROOF.md`.
+///
+/// Appended outside `copy_index_pipe_args*`, like the subtitle ride-along:
+/// it is evidence about the output, not part of what the output is.
+pub fn hevc_source_tap_args(url: &str) -> Vec<String> {
+    [
+        "-map",
+        "0:v:0",
+        "-c:v",
+        "copy",
+        "-tag:v",
+        "hev1",
+        "-an",
+        "-sn",
+        "-dn",
+        "-map_chapters",
+        "-1",
+        "-frag_duration",
+        HEVC_SOURCE_TAP_FRAGMENT_MICROSECONDS,
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+        "-f",
+        "mp4",
+        url,
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect()
+}
+
+/// Two seconds: a tap fragment of a 100 Mbit/s source stays near 25 MB.
+const HEVC_SOURCE_TAP_FRAGMENT_MICROSECONDS: &str = "2000000";
 
 #[derive(Clone, Copy)]
 enum CopyMp4Timeline {
@@ -3095,8 +3178,9 @@ enum CopyMp4Timeline {
 }
 
 /// One identity's output block of the index pipe, writing to `url`. `trace`
-/// prepends `trace_headers` to an HEVC block's bitstream filters; see
-/// [`copy_index_shared_args_with_input`] for why only one block carries it.
+/// prepends `trace_headers` to an HEVC block's bitstream filters. The live
+/// copy's measurement output asks for it, and the index pass where its
+/// [`HevcProofReader`] is the trace.
 pub fn copy_index_output_args(
     source: &MediaFile,
     video: CopyVideoOptions,

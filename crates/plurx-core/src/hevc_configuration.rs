@@ -1,20 +1,29 @@
-//! Fail-closed, bounded analysis of FFmpeg's pre-filter HEVC trace.
+//! Fail-closed, bounded proof of a source's HEVC decoder configuration.
 //!
 //! A proof is issued only by the caller after full-source completion and a
 //! successful child exit. Missing/older proofs are never inferred from an
-//! empty post-filter observation. The initial contract supports one VPS,
-//! SPS and PPS, including identical repetitions, not configuration switches.
+//! empty post-filter observation. The contract supports one VPS, SPS and
+//! PPS, including identical repetitions, not configuration switches.
+//!
+//! The index pass proves it with [`Scan`], from the source's own packets
+//! (`docs/streaming/HEVC-PACKET-CONFIGURATION-PROOF.md`). [`Trace`], the
+//! reader of FFmpeg's `trace_headers` log, remains only for the live copy's
+//! range children and the M7 authored-clip check until they read packets too.
 use serde::{Deserialize, Serialize};
 
-pub const REVISION: u32 = 1;
-/// The generation of the trace reader used for a node-local refusal. It is not part
-/// of [`REVISION`], which feeds every HEVC index identity: raising that would
-/// re-index every HEVC file. Generation 2 reads trace lines glued onto another
-/// thread's message and a promoting copy's in-band sets; generation 1 (absent
-/// on stored proofs) dropped the first and refused the second, so its
-/// refusals are not facts about the source and are analysed again. Its
-/// permits stay valid: it could only refuse wrongly, never permit.
-pub const PARSER: u32 = 2;
+mod scan;
+pub use scan::Scan;
+
+/// The proof's evidence regime, part of every HEVC index identity. Revision 2
+/// reads the source's packets ([`Scan`]); revision 1 read FFmpeg's log. The
+/// index argv lost `trace_headers` with it, so every HEVC index has a new
+/// identity either way, and one revision keeps one kind of evidence.
+pub const REVISION: u32 = 2;
+/// The generation of the reader used for a node-local refusal. It is not part
+/// of [`REVISION`]. A refusal from an older generation is not a fact about the
+/// source and is analysed again; generation 3 is [`Scan`]. Permits are never
+/// stamped: a reader could only refuse wrongly, never permit.
+pub const PARSER: u32 = 3;
 const MAX_LINE: usize = 8192;
 const MAX_PARAMETER: usize = 65536;
 /// What makes a stderr line part of the trace. The index child shares one
@@ -74,21 +83,29 @@ const FAULT_CHUNK: usize = 1024;
 /// across two searches is still whole in the next.
 const FAULT_KEEP: usize = 64;
 
-/// Line-oriented, bounded scan of all stderr for [`SOURCE_FAULTS`]. It sees
-/// every byte, including after the trace has been refused.
-#[derive(Default)]
-struct FaultScan {
+/// Line-oriented, bounded scan of the child's stderr for [`SOURCE_FAULTS`].
+/// It sees every byte. This is the only thing the index pass still reads
+/// from FFmpeg's log: a substring search, so another thread's output glued
+/// onto a line cannot hide a marker, and a hit can only fail a read, never
+/// admit one.
+#[derive(Debug, Default)]
+pub struct SourceFaults {
     line: Vec<u8>,
     fault: Option<&'static str>,
 }
 
-impl FaultScan {
+impl SourceFaults {
+    /// The first FFmpeg message showing the pass read a damaged source.
+    pub fn fault(&self) -> Option<&'static str> {
+        self.fault
+    }
+
     fn search(&mut self) {
         let text = String::from_utf8_lossy(&self.line);
         self.fault = SOURCE_FAULTS.iter().copied().find(|m| text.contains(m));
     }
 
-    fn feed(&mut self, bytes: &[u8]) {
+    pub fn feed(&mut self, bytes: &[u8]) {
         if self.fault.is_some() {
             return;
         }
@@ -282,7 +299,7 @@ pub struct Trace {
     /// content anywhere in it still fails closed.
     evidence: Evidence,
     refusal: Option<String>,
-    faults: FaultScan,
+    faults: SourceFaults,
     /// A copy whose filter builds its decoder configuration from the first
     /// packet's in-band parameter sets ([`Trace::for_copy`]).
     in_band_first: bool,
