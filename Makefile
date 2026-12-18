@@ -1746,6 +1746,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/dv-provenance-rows.test.js
 	# The HDR10+ metadata row shows the server's two sub-rows, or nothing.
 	@node --test tests/web/hdr10plus-row.test.js
+	@node --test tests/web/hdr10plus-delivered.test.js
 	# Playback info's page model: applies_to, no placeholder rows, folds, Data availability, sent_stream binding.
 	@node --test tests/web/playback-info-panel.test.js
 	@node --test tests/web/hdr-display-peak.test.js
