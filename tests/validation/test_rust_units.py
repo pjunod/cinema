@@ -323,6 +323,18 @@ class ReceiptAuthenticationTests(unittest.TestCase):
     def test_dispatch_cannot_impersonate_the_main_lane_stage(self):
         self.assertEqual(self.adopted(self.forge(workflow="main-fast-lane.yml")), set())
 
+    def test_receipts_from_a_ci_yml_caller_of_the_stage_are_adopted(self):
+        # ci.yml starts only by dispatch, so its stage jobs log that event.
+        self.assertIn("ci.yml", ru.RECEIPT_WORKFLOWS)
+        self.assertEqual(self.adopted(self.forge(workflow="ci.yml")), set(self.passes))
+        for event in ("workflow_call", "pull_request"):
+            with self.subTest(event=event):
+                self.assertEqual(self.adopted(self.forge(workflow="ci.yml", event=event)), set())
+
+    def test_ci_yml_is_not_a_key_input(self):
+        harness = ru.Config.load((ROOT / ru.CONFIG).read_text()).harness
+        self.assertNotIn(".forgejo/workflows/ci.yml", harness)
+
     def test_malformed_artifact_lookup_json_runs_tests_instead_of_adopting(self):
         forge = ru.Forge("https://forge.invalid/api/v1", "owner/repo", "fixture-token")
         authenticator = mock.Mock()

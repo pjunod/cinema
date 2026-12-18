@@ -93,12 +93,16 @@ ARTIFACT_SHARD = "rust-units-shard-{run}-{index}"
 ARTIFACT_ARCHIVE = "rust-units-archive-{run}"
 # Runs whose jobs may carry receipts, and the job ids (as the runner names them
 # in a log's first line) that may publish or evidence one.
-RECEIPT_WORKFLOWS = ("rust-units.yml", "main-fast-lane.yml")
+RECEIPT_WORKFLOWS = ("rust-units.yml", "main-fast-lane.yml", "ci.yml")
 # A development check: one job of plurx's compile workflow, dispatched on main
 # by `ci-fleet compile submit --units` (docs/ci/RUST-UNIT-FANOUT.md §4a).
 COMPILE_WORKFLOW = "compile.yml"
 COMPILE_PATH = ".forgejo/workflows/compile.yml"
 JOB_COMPILE = "compile"
+# Workflows whose runs start only by dispatch, so their stage jobs log that
+# event: the stage itself, the compile workflow and ci.yml (manual only). The
+# main lane calls the stage from a pull request, which never logs a dispatch.
+DISPATCHED_WORKFLOWS = ("rust-units.yml", COMPILE_WORKFLOW, "ci.yml")
 COMPILE_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{7}-[0-9a-f]{6}")
 TASK_LINE = re.compile(r"received task \d+ of job (?:rust_units\.)?([A-Za-z0-9_-]+), "
                        r"triggered by event: (workflow_dispatch|workflow_call|pull_request)\b")
@@ -801,7 +805,7 @@ class Authenticator:
         head = self.log(found[0]["id"])[:4096]
         task = TASK_LINE.search(head)
         require(task is not None and task.group(1) == job_id and (task.group(2) == "workflow_dispatch") ==
-                (self._workflows[run] in ("rust-units.yml", COMPILE_WORKFLOW)),
+                (self._workflows[run] in DISPATCHED_WORKFLOWS),
                 f"{name!r} in run {run} was not the stage's {job_id} job", NotAdopted)
         return found[0]
 

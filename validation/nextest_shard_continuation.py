@@ -212,6 +212,9 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # cpuset 0-2) and the matching first-step cgroup bounds check change, plus comments. The image,
 # every select, shard, verdict, merge-base and archive command, filter and partition are unchanged.
 # TV diagnostics upload separately. Rust compile and test steps are unchanged.
+# rust_units.py re-reviewed for ci.yml as a receipt workflow: its runs are authenticated like the
+# stage's own, with the dispatch trigger ci.yml starts by. Every select, shard, verdict,
+# merge-base and archive command, filter, image and bound is unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '5677e9fd2bb049b4bbd9e6926cb3f853a0132ca51c1a07a7fd85ca7478e33f82',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
@@ -221,7 +224,7 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': '14f4c5627e81edf969c7433c1dc6a46d5f1329cba0dfd04a3c93824f6f2ef93a'}
+ 'validation/rust_units.py': 'a441898f8f917696fe5f5b1ffc289d7abebed19fc8ce00ccc89a0457b09bce24'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
