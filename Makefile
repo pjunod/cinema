@@ -1835,7 +1835,7 @@ docker: ## Build the application on its pinned media runtime
 	@set -eu; platform="$${DOCKER_DEFAULT_PLATFORM:-linux/$$(uname -m)}"; \
 	case "$$platform" in linux/amd64|linux/x86_64) arch=amd64 ;; linux/arm64|linux/aarch64) arch=arm64 ;; \
 	*) echo "Unsupported container platform $$platform" >&2; exit 1 ;; esac; \
-	docker build --target runtime --platform "linux/$$arch" --build-arg PLURX_MEDIA_RUNTIME_REPOSITORY="$(PLURX_MEDIA_RUNTIME_REPOSITORY)" --build-arg PLURX_BUILD_REF="$(BUILD_REF)" --build-arg PLURX_BUILD_SHA="$(BUILD_SHA)" --build-arg SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" -t plurx/plurxd:latest .
+	docker build --target runtime --platform "linux/$$arch" --build-arg PLURXD_VARIANT="$${PLURXD_VARIANT:-standalone}" --build-arg PLURX_MEDIA_RUNTIME_REPOSITORY="$(PLURX_MEDIA_RUNTIME_REPOSITORY)" --build-arg PLURX_BUILD_REF="$(BUILD_REF)" --build-arg PLURX_BUILD_SHA="$(BUILD_SHA)" --build-arg SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" -t plurx/plurxd:latest .
 
 .PHONY: container-smoke
 container-smoke: docker ## Build, start, probe, restart, re-probe, then back up and restore the container
@@ -1924,6 +1924,8 @@ docker-up: ## Build + (re)start Compose after its startup budget passes
 	  && period="$$(python3 ../scripts/validate-docker-startup-budget --emit-start-period)" \
 	  && compose_files="$$(python3 ../scripts/docker-hardware --prepare-pi --output "$$hardware")" \
 	  && export COMPOSE_FILE="$$compose_files" COMPOSE_PATH_SEPARATOR=: \
+	  && variant="$$(python3 ../scripts/plurxd-variant --compose)" \
+	  && export PLURXD_VARIANT="$$variant" \
 	  && shared="$$(python3 ../scripts/shared-image pull)" \
 	  && case "$$shared" in "use "*) export PLURX_IMAGE="$${shared#use }" ;; esac \
 	  && PLURX_HEALTH_START_PERIOD="$$period" python3 ../scripts/validate-docker-startup-budget \

@@ -126,10 +126,15 @@ and redoes the daemon wiring at the facade.
   can tell an admitted voter from a private single node it may retire. The
   source installers (`deploy/install`, `deploy/install.ps1`,
   `scripts/install-linux-source-runtime`, `scripts/build-macos-source-runtime`)
-  follow it. Fleet containers and Linux/macOS/Windows release packages still
-  select `--features cluster` so they can replace an existing cluster member
-  in place, until the image and update manifest carry the variant (the next
-  slices of E-1E278B9432). Cluster builds also choose native SQLite for
+  follow it, and so does `make docker-up` (`--compose`), which passes the
+  answer to the Dockerfile's `PLURXD_VARIANT` build argument. A standalone
+  image carries no `plurx-cluster-check`; the `tv.plurx.plurxd-variant`
+  label names the variant and `scripts/shared-image` keys shared builds by
+  it. Fleet images (`scripts/registry-push`) and Linux/macOS/Windows release
+  packages (`validation/release_dockerfile.py` `RELEASE_VARIANT`) still
+  build cluster so they can replace an existing cluster member in place,
+  until the update manifest carries the variant (the next slice of
+  E-1E278B9432). Cluster builds also choose native SQLite for
   unconfigured roots without cluster admission. A standalone build given
   cluster configuration refuses to start (`CLUSTER_BUILD_REQUIRED`) rather
   than opening the wrong store. The effort and promotion gates compile both

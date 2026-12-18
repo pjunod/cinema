@@ -144,6 +144,14 @@ $EDITOR docker-compose.override.yml   # your media mounts (host:container:ro)
 cd .. && make docker-up                  # builds from source; stamps the commit into the build
 ```
 
+The image `make docker-up` builds is the SQLite-only daemon unless this host
+is configured for a cluster: `scripts/plurxd-variant --compose` picks the
+cluster build only for `[cluster]` settings in the mounted plurx.toml,
+`PLURX_CLUSTER_*` in the service environment, or cluster storage already in
+the data directory, and prints why. Set `PLURXD_VARIANT=standalone` or
+`PLURXD_VARIANT=cluster` in `.env` to choose yourself. The image's
+`tv.plurx.plurxd-variant` label says which one it carries.
+
 Open `http://<host>:32400` and create your admin account. If Plex still owns
 TCP 32400, set `PLURX_HTTP_PORT` in `.env` and use that port instead.
 Library paths in
@@ -1092,7 +1100,8 @@ conversion Off until a real pod proves the filesystem contract above.
 Docker health check uses it so a voter without usable quorum is not marked
 healthy. `GET /metrics` includes process, playback, cached cluster membership,
 quorum, leader, commit, and apply-lag state without performing a Store read on
-scrape. The same image also contains the read-only `plurx-cluster-check
+scrape. Cluster images (`tv.plurx.plurxd-variant=cluster`, which fleet and
+release images are) also contain the read-only `plurx-cluster-check
 inspect-wal` stopped-node tool; the safe preservation and interpretation
 runbook is in
 [`docs/OPERATIONS.md`](../docs/OPERATIONS.md#inspecting-a-stopped-voter-without-changing-it).

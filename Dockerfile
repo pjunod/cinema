@@ -70,6 +70,13 @@ ARG TARGETARCH
 # passes `--build-arg CARGO_BUILD_JOBS=N` (ARG values reach RUN as environment).
 # CI does not build this stage; its compiles are bounded in the workflows.
 ARG CARGO_BUILD_JOBS
+# Which daemon this image carries. `standalone` is SQLite-only: no Hiqlite,
+# Hiqlite-WAL or OpenRaft, and no plurx-cluster-check. `cluster` compiles in
+# cluster support and the stopped-node tooling, for an installation that is
+# configured for a cluster. `make docker-up` asks scripts/plurxd-variant;
+# release, CI and fleet images pass `cluster` explicitly
+# (docs/cluster/STANDALONE-SQLITE-PORT.md §3).
+ARG PLURXD_VARIANT=standalone
 COPY . .
 # The target dirs below are cache mounts that outlive any one checkout, and
 # cargo decides a path crate is fresh from file mtimes, not contents. A node
@@ -84,12 +91,20 @@ RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/
     find crates vendor -type f -exec touch {} + \
     && ! cargo tree --locked -p plurxd -e features --features cluster \
         | grep -q 'cluster-read-cost-validation' \
-    && CARGO_TARGET_DIR=/src/target-plurxd cargo build --locked --release -p plurxd --features cluster \
+    && case "$PLURXD_VARIANT" in \
+         standalone) set -- ;; \
+         cluster) set -- --features cluster ;; \
+         *) echo "FATAL: PLURXD_VARIANT must be standalone or cluster, not '$PLURXD_VARIANT'." >&2; exit 1 ;; \
+       esac \
+    && CARGO_TARGET_DIR=/src/target-plurxd cargo build --locked --release -p plurxd "$@" \
     && cp target-plurxd/release/plurxd /plurxd \
     && cp target-plurxd/release/plurxd.dwp /plurxd.dwp \
-    && CARGO_TARGET_DIR=/src/target-cluster-check cargo build --locked --release -p plurx-cluster-check \
-    && cp target-cluster-check/release/plurx-cluster-check /plurx-cluster-check \
-    && cp target-cluster-check/release/plurx-cluster-check.dwp /plurx-cluster-check.dwp
+    && mkdir /cluster-tools \
+    && if [ "$PLURXD_VARIANT" = cluster ]; then \
+         CARGO_TARGET_DIR=/src/target-cluster-check cargo build --locked --release -p plurx-cluster-check \
+         && cp target-cluster-check/release/plurx-cluster-check /cluster-tools/plurx-cluster-check \
+         && cp target-cluster-check/release/plurx-cluster-check.dwp /cluster-tools/plurx-cluster-check.dwp; \
+       fi
 
 # The DV helper bundle is application source: plurxd compiles the identity of
 # tools/dv_processing into itself and refuses a bundle built from any other
@@ -297,6 +312,9 @@ ENV PLURX_MEDIA_RUNTIME_DIGEST=${PLURX_MEDIA_RUNTIME_DIGEST}
 # Docker build args are stage-scoped, and a label inherited only by the build
 # stage would leave the shipped runtime unverifiable.
 LABEL org.opencontainers.image.revision="${PLURX_BUILD_SHA}"
+# Which daemon is inside; scripts/shared-image and the fleet rollout match it.
+ARG PLURXD_VARIANT=standalone
+LABEL tv.plurx.plurxd-variant="${PLURXD_VARIANT}"
 # Apache-2.0 sec. 4(a)/4(d) and the OFL both condition redistribution on the
 # license text and notices travelling with the work. The web UI is compiled
 # into the binary, fonts and all, so an image carrying only /plurxd
@@ -314,11 +332,11 @@ COPY LICENSE NOTICE THIRD-PARTY-NOTICES.md /usr/share/doc/plurx/
 COPY licenses/ /usr/share/doc/plurx/licenses/
 COPY --from=build /plurxd /usr/local/bin/plurxd
 COPY --from=build /plurxd.dwp /usr/local/bin/plurxd.dwp
-# Stopped-node recovery and cluster validation tooling. The WAL inspector is
-# read-only, refuses a live lock, and lets an operator diagnose the same image
-# that produced the on-disk state without installing Rust on the host.
-COPY --from=build /plurx-cluster-check /usr/local/bin/plurx-cluster-check
-COPY --from=build /plurx-cluster-check.dwp /usr/local/bin/plurx-cluster-check.dwp
+# Stopped-node recovery and cluster validation tooling, in cluster images
+# only (empty for standalone). The WAL inspector is read-only, refuses a live
+# lock, and lets an operator diagnose the same image that produced the
+# on-disk state without installing Rust on the host.
+COPY --from=build /cluster-tools/ /usr/local/bin/
 # The DV helper bundle built above from this context's tools/dv_processing.
 # This stage owns the directory outright: a media base that still carries a
 # bundle of its own contributes no file to it. Each helper must then load
