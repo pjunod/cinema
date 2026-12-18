@@ -6998,6 +6998,7 @@ pub(super) async fn stop_offline_here(
 pub(crate) struct MetricsState {
     clock: Arc<plurx_core::cluster::clock::ClusterClockGuard>,
     started_at: Instant,
+    startup_job_quarantine: bool,
     transcode: crate::transcode::TranscodeMetrics,
     integration: Arc<IntegrationMetrics>,
     offline: Arc<crate::offline::OfflineMetrics>,
@@ -7020,6 +7021,7 @@ impl FromRef<AppState> for MetricsState {
         Self {
             clock: state.cluster.clock(),
             started_at: state.started_at,
+            startup_job_quarantine: state.startup_job_quarantine,
             transcode: state.transcode.metrics_handle(),
             integration: state.jobs.metrics_handle(),
             offline: state.offline.metrics_handle(),
@@ -7722,12 +7724,16 @@ pub(crate) async fn metrics(
          # HELP plurx_uptime_seconds Seconds since this node started.\n\
          # TYPE plurx_uptime_seconds gauge\n\
          plurx_uptime_seconds {uptime}\n\
+         # HELP plurx_startup_job_quarantine Whether unresolved job custody prevents local media work.\n\
+         # TYPE plurx_startup_job_quarantine gauge\n\
+         plurx_startup_job_quarantine {job_quarantine}\n\
          # HELP plurx_transcode_sessions_active Live transcode sessions.\n\
          # TYPE plurx_transcode_sessions_active gauge\n\
          plurx_transcode_sessions_active {sessions}\n\
         {scans}{store_metrics}{analysis_runtime_metrics}{membership_metrics}{raft_metrics}{process_metrics}{codec_qualification_metrics}{decode_fact_metrics}{auth_revocation_metrics}{login_metrics}{live_tv_metrics}{backup_metrics}{library_channel_metrics}{jellyfin_metrics}{takeover_metrics}{control_metrics}{playback_metrics}{availability_metrics}{blocked_get_metrics}{live_recovery_metrics}{probe_reporter_metrics}{interlace_metrics}{artwork_metrics}",
         version = crate::version::SEMVER,
         build = crate::version::BUILD,
+        job_quarantine = u8::from(state.startup_job_quarantine),
         // The takeover statics, then this node's route-cache instrumentation
         // (C-07 M5): atomics on the coordinator, so no lock and no Store read.
         takeover_metrics = crate::media_sessions::prometheus()
