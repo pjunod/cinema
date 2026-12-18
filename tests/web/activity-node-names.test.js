@@ -65,10 +65,24 @@ test("a viewer's row leads with the machine name, never the id", () => {
   assert.doesNotMatch(html.replace(/(data-key|data-row-key|data-open-key|onclick|aria-label)=("[^"]*"|'[^']*')/g, ""), new RegExp(NODE_A), "no visible text carries the id");
 });
 
-test("without a roster map the row still shows the id it always showed", () => {
-  const html = watching(load(baseDetail()));
+test("a cluster member whose reader has no roster map still shows the id", () => {
+  const html = watching(load(baseDetail({clustered: true})));
   assert.match(nodeCell(html), new RegExp(`^${NODE_A}`));
   assert.doesNotMatch(html, /undefined/);
+});
+
+// One machine and no roster: an id there tells nothing apart, and it printed
+// as a UUID wrapped over three lines beside every row.
+test("a standalone server names no node on a row or in a sentence", () => {
+  const h = load(baseDetail({clustered: false, local_node_id: NODE_A}));
+  const html = watching(h);
+  assert.equal(nodeCell(html), "HLS copy", "the cell keeps how the stream is delivered and names no machine");
+  assert.doesNotMatch(html.replace(/(data-key|data-row-key|data-open-key|onclick|aria-label)=("[^"]*"|'[^']*')/g, ""), new RegExp(NODE_A));
+  assert.equal(h.run(`activityNodeName(${j(NODE_A)})`), "");
+  assert.equal(h.run(`activityOnNode(${j(NODE_A)})`), "");
+  assert.equal(h.run(`activityCauseWhere({code:"x",nodes:[${j(NODE_A)}]})`).includes(NODE_A), false);
+  assert.doesNotMatch(h.run(`activityCauseWhere({code:"x",nodes:[${j(NODE_A)}]})`), /^All on/);
+  assert.equal(h.run(`activityJobWaitText({state:"queued",target_node_id:${j(NODE_A)}})`), "Waiting for this server");
 });
 
 test("a node the roster could not name keeps its id while its neighbours are named", () => {
@@ -110,7 +124,7 @@ test("a non-string name is refused rather than printed", () => {
 test("names never survive into a snapshot that did not carry them", () => {
   const h = load(baseDetail({node_hostnames: {[NODE_A]: "lab3"}}));
   assert.match(watching(h), /lab3/);
-  h.run(`ACTIVITY_DATA.detail = ${j(baseDetail())}; ACTIVITY_DATA.overview = null`);
+  h.run(`ACTIVITY_DATA.detail = ${j(baseDetail({clustered: true}))}; ACTIVITY_DATA.overview = null`);
   const html = watching(h);
   assert.doesNotMatch(html, /lab3/);
   assert.match(nodeCell(html), new RegExp(`^${NODE_A}`));
