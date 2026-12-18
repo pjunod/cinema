@@ -360,6 +360,7 @@ pub(super) mod retained_support {
             failed: StdMutex::new(None),
             unplaced: StdMutex::new(HashMap::new()),
             landing_origin: tokio::sync::OnceCell::new(),
+            copied_audio: tokio::sync::OnceCell::new(),
             capacity_hold: StdMutex::new(None),
             ahead_hold: AtomicBool::new(false),
             init_notify: Notify::new(),

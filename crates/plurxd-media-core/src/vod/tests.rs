@@ -24,6 +24,7 @@ include!("tests/encoded_preparation.rs");
 
 include!("tests/preparation_storage.rs");
 include!("tests/split_copy.rs");
+include!("tests/copied_audio.rs");
 #[cfg(all(target_os = "linux", feature = "cluster-integration-tests"))]
 include!("tests/finite_software.rs");
 #[cfg(all(target_os = "linux", feature = "cluster-integration-tests"))]

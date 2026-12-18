@@ -1761,6 +1761,8 @@ mod generation;
 #[cfg(any(test, feature = "test-support"))]
 pub use generation::copy_video_pipeline;
 use generation::*;
+#[path = "vod/copied_audio.rs"]
+mod copied_audio;
 #[path = "vod/stream_format.rs"]
 mod stream_format;
 

@@ -160,21 +160,33 @@ pub(super) fn copy_landing_probe(production: &[String]) -> Option<LandingProbe> 
     let source = production.get(input + 1)?;
     let seek = production[..input].iter().position(|arg| arg == "-ss")?;
     production.get(seek + 1)?.parse::<f64>().ok()?;
-    let output = [
-        "-map",
-        "0:v:0",
-        "-c:v",
-        "copy",
-        "-frames:v",
-        "1",
-        "-f",
-        "framecrc",
-        "pipe:1",
-    ]
-    .map(str::to_owned);
     let mut args = vec!["-copyts".to_owned()];
     args.extend_from_slice(&production[..=input + 1]);
-    args.extend(output.iter().cloned());
+    args.extend(FIRST_PICTURE_OUTPUT.map(str::to_owned));
+    Some(LandingProbe {
+        attested: source == "/dev/fd/3",
+        args,
+        origin_args: copy_origin_probe_args(production)?,
+    })
+}
+
+const FIRST_PICTURE_OUTPUT: [&str; 9] = [
+    "-map",
+    "0:v:0",
+    "-c:v",
+    "copy",
+    "-frames:v",
+    "1",
+    "-f",
+    "framecrc",
+    "pipe:1",
+];
+
+/// The probe for the film's first video keyframe from a copy producer's
+/// argv, with or without its seek.
+pub(super) fn copy_origin_probe_args(production: &[String]) -> Option<Vec<String>> {
+    let input = production.iter().position(|arg| arg == "-i")?;
+    production.get(input + 1)?;
     let mut origin_args = vec!["-copyts".to_owned()];
     let mut prefix = production[..=input + 1].iter().enumerate();
     while let Some((at, arg)) = prefix.next() {
@@ -186,12 +198,23 @@ pub(super) fn copy_landing_probe(production: &[String]) -> Option<LandingProbe> 
             _ => origin_args.push(arg.clone()),
         }
     }
-    origin_args.extend(output);
-    Some(LandingProbe {
-        attested: source == "/dev/fd/3",
-        args,
-        origin_args,
-    })
+    origin_args.extend(FIRST_PICTURE_OUTPUT.map(str::to_owned));
+    Some(origin_args)
+}
+
+/// The film's first video keyframe, measured once and kept in `origin`.
+pub(crate) async fn measure_film_origin(
+    program: &std::path::Path,
+    origin_args: &[String],
+    source: Option<(&crate::fragment_index_cluster::SourceFence, &MediaFile)>,
+    origin: &tokio::sync::OnceCell<LandingPacket>,
+    runtime_cache: &std::path::Path,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<LandingPacket, String> {
+    origin
+        .get_or_try_init(|| run_landing_probe(program, origin_args, source, runtime_cache, cancel))
+        .await
+        .copied()
 }
 
 /// Exact landing clock over a job-owned SourceInput bridge. The caller
@@ -234,11 +257,15 @@ pub(crate) async fn measure_landing(
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<LandingTime, String> {
     let landed = run_landing_probe(program, &probe.args, source, runtime_cache, cancel).await?;
-    let origin = *origin
-        .get_or_try_init(|| {
-            run_landing_probe(program, &probe.origin_args, source, runtime_cache, cancel)
-        })
-        .await?;
+    let origin = measure_film_origin(
+        program,
+        &probe.origin_args,
+        source,
+        origin,
+        runtime_cache,
+        cancel,
+    )
+    .await?;
     if landed.time_base != origin.time_base {
         return Err("the seek changed the selected video packet time base".to_owned());
     }

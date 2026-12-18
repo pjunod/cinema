@@ -2097,6 +2097,11 @@ impl VodServe {
             split_video_index_artifact,
             encoding: prepared.encoding.take(),
         };
+        // Copied audio serves only against prepared evidence, the same
+        // prerequisite refusal as a missing index.
+        self.shared
+            .copied_audio_gate(&recipe, index.is_some())
+            .await?;
         Ok(PreparedVodRecipe {
             identity,
             index,
@@ -4964,6 +4969,9 @@ impl VodServe {
             split_video_index_artifact: None,
             encoding: prepared.encoding,
         };
+        self.shared
+            .copied_audio_gate(&recipe, index.is_some())
+            .await?;
         let canonical_key = source_binding.map_or_else(
             || rendition_key(&recipe, &identity),
             |binding| source_rendition_key(binding, &recipe, &identity),

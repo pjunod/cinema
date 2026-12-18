@@ -268,7 +268,13 @@ async fn spawn_generation_with_input(
         );
         return;
     };
-    let start_seconds = entry.start_ticks as f64 / f64::from(rendition.timescale);
+    let copies_audio = matches!(
+        super::copied_audio::copied_audio_demand(&rendition.recipe, rendition.index.is_some()),
+        Ok(Some(_))
+    );
+    let seek = super::copied_audio::generation_seek_entry(&rendition.plan, at, copies_audio);
+    let start_seconds = rendition.plan.entry(seek).unwrap_or(entry).start_ticks as f64
+        / f64::from(rendition.timescale);
     let recipe = &rendition.recipe;
     debug_assert_eq!(
         recipe.encoding.is_some() || rendition.key.starts_with("source-"),
@@ -1316,7 +1322,7 @@ pub(super) async fn reopen_encoded_audio(
 ///
 /// The attestation is what makes a session's video and its audio provably the
 /// same bytes: a path can be replaced between two opens, a descriptor cannot.
-fn attested_source_setup(rendition: &Rendition) -> bool {
+pub(super) fn attested_source_setup(rendition: &Rendition) -> bool {
     cfg!(unix) && rendition.source.is_some()
 }
 
@@ -1626,6 +1632,18 @@ async fn run_generation(
         },
         None => None,
     };
+    let copied_audio =
+        match super::copied_audio::copied_audio_clock(&shared, &rendition, &retirement).await {
+            Ok(clock) => clock,
+            Err(reason) => {
+                return (
+                    Some(Outcome::Failed(Failure::Stream(format!(
+                        "preparing the copied-audio clock: {reason}"
+                    )))),
+                    None,
+                )
+            }
+        };
     let generation = Generation {
         hdr10plus_copy,
         hdr10plus: hdr10plus_carriage(&shared, &rendition, &retirement),
@@ -1683,9 +1701,7 @@ async fn run_generation(
             .and_then(|encoding| encoding.shared_audio.as_ref())
             .and_then(plurx_core::transcode::VodSharedAudioRecipe::source_copy)
             .cloned(),
-        // No rendition prepares muxed copied-audio evidence yet; until one
-        // does, its seek also stays at the target entry.
-        copied_audio: None,
+        copied_audio,
         identity,
         start_entry: at,
         policy: rendition.policy,
