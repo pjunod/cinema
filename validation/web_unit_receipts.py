@@ -67,8 +67,8 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # private mktemp directory.
 # Playback info also runs android-test's Kotlin compiler out of process (one
 # GRADLE_OPTS line); no web command changes.
-# The Plex source connector adds one Node test line (plex-settings.test.js).
-MAKEFILE_SHA256 = '8997df2a3ce53167c12884f0a3b4d318cdf292a620f11d437715088c7a30c0ec'
+# The Node inventory adds both Plex settings and HDR10+ delivered attributes.
+MAKEFILE_SHA256 = 'd8c197e72c8eff00a7fc0f98f0c39653843356f72b2b2d0e3b9c30364f9620d9'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

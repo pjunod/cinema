@@ -3440,8 +3440,8 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
     };
     // A staged copy keeps the file's HDR10+; a staged re-encode's encoding is
     // not built yet, so whether it carries it is unknown and it has no row.
-    let hdr10plus = grade.and_then(|grade| {
-        super::create::session_hdr10plus_rows(
+    let (hdr10plus, delivered_hdr10plus) = grade.map_or((None, None), |grade| {
+        super::create::session_hdr10plus(
             Some(source),
             &staged_request.kind,
             grade,
@@ -3522,6 +3522,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         prior_kbps: None,
         delivered_dynamic_range: delivered_dynamic_range.map(str::to_owned),
         delivered_dolby_vision_profile,
+        delivered_hdr10plus,
         control: crate::playback_control::ControlBootstrap::new(
             &staged_session_id,
             &staged_incarnation_id,

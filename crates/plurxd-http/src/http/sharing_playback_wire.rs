@@ -167,6 +167,10 @@ pub(crate) fn project_shared_decision(
             *sessions_url = file_url(sessions_url, file, &base, SharingFileResourceKind::Start)?;
         }
     }
+    // The shared decision keeps its closed engine shape (an older receiver
+    // decodes it with `deny_unknown_fields`). HDR10+ still travels in the
+    // samples, as on Shared Start.
+    decision.decision.delivered_hdr10plus = None;
     let mut payload = serde_json::to_value(decision).map_err(|_| SharingResourceUnsupported)?;
     payload["file_id"] = json!(reference.file_id);
     payload["reference"] = json!({"item":reference.item,"file_id":reference.file_id,"revision":reference.revision,"lifecycle_generation":reference.lifecycle_generation});
@@ -473,6 +477,7 @@ mod tests {
                 container: "mp4",
                 delivered_dynamic_range: "dolby_vision",
                 delivered_dolby_vision_profile: Some(8),
+                delivered_hdr10plus: None,
                 transcode_grade: OutputGrade::Sdr,
             },
             play_url: if method == PlaybackMethod::DirectPlay {
@@ -681,6 +686,23 @@ mod tests {
         )
         .expect("wire");
         assert!(!projected.contains("source-private"));
+    }
+
+    #[test]
+    fn sharing_source_decision_omits_the_hdr10plus_attribute_before_peer_decode() {
+        use super::super::sharing_decision_decode::DecodedDecision;
+        use plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered;
+        for method in [PlaybackMethod::DirectPlay, PlaybackMethod::Remux] {
+            let mut engine = decision(method);
+            engine.prior_kbps = None;
+            engine.decision.delivered_hdr10plus = Some(Hdr10PlusDelivered::Copied);
+            let public = serde_json::to_value(&engine).expect("public decision");
+            assert_eq!(public["delivered_hdr10plus"], json!("copied"));
+            assert!(DecodedDecision::parse(public, i64::MAX).is_err());
+            let peer = super::super::shared_playback::source_decision_payload(engine);
+            assert!(peer.get("delivered_hdr10plus").is_none());
+            DecodedDecision::parse(peer, i64::MAX).expect("closed peer decision");
+        }
     }
 
     #[test]

@@ -986,7 +986,7 @@ Three details, each load-bearing:
   15-second reaper is a repair pass for a
   producer nobody is requesting from, not the normal trigger. Session status
   reports the active hold as `time`, per-session `bytes`, or `global`, plus the
-  matching release value; the web and Apple overlays show both beside a held
+  matching release value; Playback info on web and Apple shows both beside a held
   session. This is the bound `-re` used to provide, minus the part where `-re`
   also capped the buffer. A stopped process costs nothing, resumes instantly,
   and — unlike a rate limit — adapts to a viewer who pauses. SIGKILL works on a
@@ -1557,19 +1557,18 @@ what the rescue always cost — roughly twenty seconds of hitches before it
 switches back, once a week — against the alternative of never getting the
 source back at all.
 
-And when the player *does* move a session off the original, the overlay carries
+And when the player *does* move a session off the original, Playback info carries
 a **Switched** row saying why, for as long as that session lasts. The toast
-says it once and vanishes; the Reason row above it is the server's verdict on
+says it once and vanishes; the Overview's Reason row is the server's verdict on
 the *file* and does not change when the client switches, so neither of them
 could answer "why am I watching 1080p?" ten minutes later.
 
-**How to read it:** the **Hitches** row is the one that means something —
-`drop` and `skip` are frames the viewer lost, and their rate is what the rescue
-judges. The Decoder row states the pipeline figure flat and grey
-(`83ms/frame in the pipeline against a 42ms budget — latency, not load`),
-deliberately without a warning colour: it is `processingDuration`, it grows as
-the pipeline gets healthier, and dressing it in amber is how it came to be
-believed. A `Reason` beginning "this device measured …" is the remembered limit
+**How to read it:** the **Frames** row (Playback health, dropped / total) is
+the one that means something — dropped frames are what the viewer lost, and
+their rate is what the rescue judges. The Decoder row (Diagnostics) reports browser MediaCapabilities predictions on
+the web and decoder identity on Android; neither is a load warning. It once
+showed `processingDuration` in amber, which grows as the pipeline gets
+healthier, and that is how a latency figure came to be believed as load. A `Reason` beginning "this device measured …" is the remembered limit
 steering an Auto session, a **Switched** row is this session having been moved
 off the original, and `decode_rescue` / `decode_limit_cleared` lines in the
 perf report are the same events server-side.
@@ -1595,14 +1594,14 @@ perf report are the same events server-side.
   which drives the resume bar, "Continue watching", and the server-side Trakt
   scrobble. Best-effort: a dropped beat is not surfaced.
 
-## Reading the stats overlay
+## Reading Playback info
 
 Player navigation follows the shared
 [player input contract](clients/PLAYER-INPUT-CONTRACT.md): hidden chrome reveals before
 it can seek, the timeline previews Left/Right and commits only on Select, and
 Back resolves by the same state precedence on web, Android, and Apple.
 
-Press `i` in the player to open **Playback info**, a paged panel: Overview
+Press `i` (or **ⓘ Playback info** in the player bar) to open **Playback info**, a paged panel: Overview
 (the playback method and what changed), Picture, Audio and subtitles, Playback
 health, Live TV (live sessions only) and Diagnostics. It docks beside a wide
 player and can be pinned as a one-line strip. Readings a session cannot supply

@@ -157,8 +157,8 @@ BUILD_SPECS = {
     # Playback info also runs android-test's Kotlin compiler out of process
     # (one GRADLE_OPTS line; the gradlew line is unchanged); no native recipe
     # changes.
-    # The Plex source connector adds one Node test line (plex-settings.test.js).
-    'Makefile': '8997df2a3ce53167c12884f0a3b4d318cdf292a620f11d437715088c7a30c0ec',
+    # Plex settings and HDR10+ delivered attributes add Node cases only.
+    'Makefile': 'd8c197e72c8eff00a7fc0f98f0c39653843356f72b2b2d0e3b9c30364f9620d9',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

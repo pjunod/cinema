@@ -61,6 +61,8 @@ struct SharedDecisionPresentation: Decodable {
     var displayAwareAutoProtocol: String?
     var deliveredDynamicRange: String?
     var deliveredDolbyVisionProfile: Int?
+    /// See `Decision.deliveredHdr10Plus`.
+    var deliveredHdr10Plus: String?
 }
 
 /// No conversion to Decision: Source file IDs remain strings, including IDs above 2^53.

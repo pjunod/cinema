@@ -817,6 +817,7 @@ impl ReceiverStartActor {
                     response.action = ControlAction::Prepare {
                         enhancement: start.enhancement.clone().map(Box::new),
                         delivered_dolby_vision_profile: start.delivered_dolby_vision_profile,
+                        delivered_hdr10plus: start.delivered_hdr10plus,
                         processed_transition: None,
                         action_id,
                         session_id: start.session_id.clone(),

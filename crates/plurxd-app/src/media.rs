@@ -37,9 +37,14 @@ pub fn subtitle_source_access(
     node_id: &str,
     cluster: &Cluster,
     jobs: Arc<dyn JobsPort>,
+    admissions: crate::admission::Admissions,
 ) -> StoreAccess {
     StoreAccess::from_setting(Arc::clone(store), runtime_cache)
         .on_node(Some(node_id))
         .with_cluster(cluster.calls(), cluster.directory())
         .with_jobs(jobs)
+        .with_flight_admission(crate::subtitle_source::FlightAdmission::new(
+            admissions,
+            Arc::clone(store),
+        ))
 }

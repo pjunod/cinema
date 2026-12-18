@@ -470,6 +470,7 @@ impl PlexSession {
                             response.action = ControlAction::Prepare {
                                 enhancement: None,
                                 delivered_dolby_vision_profile: None,
+                                delivered_hdr10plus: served.start.delivered_hdr10plus,
                                 processed_transition: None,
                                 action_id,
                                 session_id: served.start.session_id.clone(),

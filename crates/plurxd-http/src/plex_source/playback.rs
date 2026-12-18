@@ -1464,6 +1464,7 @@ impl PlexSession {
             ladder: vec![rung],
             prior_kbps: None,
             delivered_dynamic_range: None,
+            delivered_hdr10plus: None,
             delivered_dolby_vision_profile: None,
             control: Some(control),
             plan_notes: Vec::new(),
