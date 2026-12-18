@@ -263,8 +263,8 @@ def _redeem_and_play(args, deps, handoff, http, gate):
             # advertises the extra HLS sample entries.
             playback = Playback(http, mpv, redeemed, caps_for(routes.current), deps.clock, deps.sleep,
                                 deps.timing, log, preferences,
-                                routes=routes, caps_for=caps_for,
-                                pipewire_output=pipewire, audio_driver=audio_driver)
+                                pipewire_output=pipewire, audio_driver=audio_driver,
+                                routes=routes, caps_for=caps_for)
             code = playback.run()
             audio_driver = playback.audio_driver
             if playback.next_handoff is None or mpv.closed:
