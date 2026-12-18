@@ -780,6 +780,18 @@ impl DeviceCaps {
             }) {
                 return Err("audio_sinks lossless_encode_layouts names a layout the codec is not written at");
             }
+            if !evidence.object_render_layouts.is_empty()
+                && !(codec == super::audio::OBJECT_RENDER_CODEC
+                    && evidence.decode
+                    && evidence
+                        .decode_max_channels
+                        .unwrap_or(sink.max_channels)
+                        >= super::audio::OBJECT_RENDER_CHANNELS)
+            {
+                return Err(
+                    "audio_sinks object_render_layouts requires a pcm_s24le sink that decodes 12 channels",
+                );
+            }
         }
         Ok(())
     }

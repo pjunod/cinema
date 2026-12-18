@@ -1,0 +1,9 @@
+plurx-object-render depends on the following third-party crates, both
+licensed under the Apache License, Version 2.0:
+
+  truehd  - Dolby TrueHD parser/decoder
+            https://github.com/truehdd/truehdd
+  oamd    - Object Audio Metadata (OAMD) parser
+            https://github.com/truehdd/oamd
+
+The panner and mixer in this crate are original to Plurx.

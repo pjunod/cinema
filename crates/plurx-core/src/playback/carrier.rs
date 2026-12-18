@@ -126,6 +126,26 @@ pub fn carries_lossless_encode(packager: Packager, codec: &str, layout: &str, ra
     LOSSLESS_ENCODE_CELLS.contains(&(packager, codec, layout, rate))
 }
 
+/// Packagers qualified to carry the server's object render
+/// (`plurx-object-render`: TrueHD Atmos objects rendered to channel PCM),
+/// keyed by its codec, speaker map and rate. This is a receipt about
+/// different bytes from both the copy table and
+/// [`LOSSLESS_ENCODE_CELLS`]: the PCM is produced outside FFmpeg and fed to
+/// the packager as its own input, so each cell needs its own receipt in
+/// AUDIO-CARRIER-QUALIFICATION.md. The rank also needs the player's
+/// declared `object_render_layouts`.
+pub const OBJECT_RENDER_CELLS: &[(Packager, &str, &str, u32)] = &[
+    // 7.1.4 ipcm on the muxed fMP4 remux, the route Apple sessions take:
+    // AVPlayer (tvOS 27, Apple TV 4K to Sonos Arc) receipt in
+    // AUDIO-CARRIER-QUALIFICATION.md, effort E-292F8E56AD.
+    (MuxedRemux, "pcm_s24le", "7.1.4", 48_000),
+];
+
+/// Each receipt covers one codec, speaker map and sample rate.
+pub fn carries_object_render(packager: Packager, codec: &str, layout: &str, rate: u32) -> bool {
+    OBJECT_RENDER_CELLS.contains(&(packager, codec, layout, rate))
+}
+
 /// How `packager` carries `codec` (any case, surrounding space ignored).
 pub fn carriage(packager: Packager, codec: &str) -> Carriage {
     let codec = codec.trim();

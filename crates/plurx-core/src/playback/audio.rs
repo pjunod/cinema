@@ -440,6 +440,14 @@ pub struct AudioSinkEvidence {
     /// none, so a player without a receipt keeps the lossy ladder.
     #[serde(default, skip_serializing_if = "LosslessLayouts::is_empty")]
     pub lossless_encode_layouts: LosslessLayouts,
+    /// Speaker layouts at which this player build was qualified to play the
+    /// server's object render (`plurx-object-render`: TrueHD Atmos objects
+    /// rendered to channel PCM) in `codec`, muxed in fragmented MP4. Only a
+    /// decoded `pcm_s24le` sink declares it. It is the per-player half of
+    /// the object-render rank; `carrier::OBJECT_RENDER_CELLS` is the
+    /// server's half (docs/streaming/AUDIO-CARRIER-QUALIFICATION.md).
+    #[serde(default, skip_serializing_if = "ObjectRenderLayouts::is_empty")]
+    pub object_render_layouts: ObjectRenderLayouts,
 }
 
 impl AudioSinkEvidence {
@@ -521,6 +529,71 @@ impl<'de> serde::Deserialize<'de> for LosslessLayouts {
         }
         Self::from_names(names.iter().map(String::as_str)).ok_or_else(|| {
             serde::de::Error::custom("lossless_encode_layouts names an unknown or repeated layout")
+        })
+    }
+}
+
+/// The speaker layouts the object render writes, spelled on the wire as a
+/// list of FFmpeg layout names. Fixed and small so the evidence stays `Copy`;
+/// an unknown or repeated name is refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ObjectRenderLayouts(u8);
+
+impl ObjectRenderLayouts {
+    /// Every layout the object render writes, in wire order.
+    pub const NAMES: [&'static str; 1] = [OBJECT_RENDER_LAYOUT];
+
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn contains(self, layout: &str) -> bool {
+        Self::bit(layout).is_some_and(|bit| self.0 & bit != 0)
+    }
+
+    fn bit(layout: &str) -> Option<u8> {
+        Self::NAMES
+            .iter()
+            .position(|name| *name == layout)
+            .map(|index| 1 << index)
+    }
+
+    pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        let mut set = 0;
+        for name in names {
+            let bit = Self::bit(name)?;
+            if set & bit != 0 {
+                return None;
+            }
+            set |= bit;
+        }
+        Some(Self(set))
+    }
+
+    pub fn names(self) -> impl Iterator<Item = &'static str> {
+        Self::NAMES
+            .into_iter()
+            .enumerate()
+            .filter(move |(index, _)| self.0 & (1 << index) != 0)
+            .map(|(_, name)| name)
+    }
+}
+
+impl Serialize for ObjectRenderLayouts {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.names())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ObjectRenderLayouts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // An explicit null declares nothing, like an absent field.
+        let names = Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default();
+        if names.len() > Self::NAMES.len() {
+            return Err(serde::de::Error::custom("too many object_render_layouts"));
+        }
+        Self::from_names(names.iter().map(String::as_str)).ok_or_else(|| {
+            serde::de::Error::custom("object_render_layouts names an unknown or repeated layout")
         })
     }
 }
@@ -802,7 +875,16 @@ impl AudioDelivery {
     /// Whether this delivery encodes to a lossy codec (the ranks below a
     /// same-program companion copy).
     pub fn is_lossy_encode(&self) -> bool {
-        matches!(&self.action, AudioAction::Encode { codec, .. } if !is_lossless_codec(codec))
+        matches!(&self.action, AudioAction::Encode { codec, .. }
+            if !is_lossless_codec(codec) && codec != OBJECT_RENDER_CODEC)
+    }
+
+    /// Whether this delivery is the object render: its PCM is produced by
+    /// `plurx-object-render` from the source's objects, not by FFmpeg from
+    /// the source's decoded bed, so the producer feeds it as its own input.
+    pub fn is_object_render(&self) -> bool {
+        matches!(&self.action, AudioAction::Encode { codec, layout, .. }
+            if codec == OBJECT_RENDER_CODEC && layout.as_deref() == Some(OBJECT_RENDER_LAYOUT))
     }
 
     /// Canonical byte semantics, excluding the explanatory reason. This is
@@ -937,6 +1019,20 @@ impl AudioDelivery {
                     && codec.len() <= 64
                     && !codec.chars().any(char::is_control)
                     && *channels > 0
+                    && self.downmix.is_none()
+            }
+            AudioAction::Encode {
+                codec,
+                channels,
+                layout,
+                bitrate_kbps,
+                sample_rate,
+            } if codec == OBJECT_RENDER_CODEC => {
+                *channels == OBJECT_RENDER_CHANNELS
+                    && *sample_rate == OBJECT_RENDER_SAMPLE_RATE
+                    && *bitrate_kbps
+                        == lossless_budget_kbps(OBJECT_RENDER_CHANNELS, OBJECT_RENDER_SAMPLE_RATE)
+                    && layout.as_deref() == Some(OBJECT_RENDER_LAYOUT)
                     && self.downmix.is_none()
             }
             AudioAction::Encode {
@@ -1377,7 +1473,19 @@ fn encoded_fallback(
         };
     }
 
-    // Ranked fallback (brief 3.2), for versioned claims only: a lossless
+    // Ranked fallback (brief 3.2), for versioned claims only. An object
+    // program the client cannot take as it is keeps its heights as a 7.1.4
+    // render before it is folded to its bed.
+    if let Some(render) = object_render(
+        source,
+        profile,
+        route,
+        super::carrier::carries_object_render,
+    ) {
+        return render;
+    }
+
+    // A lossless
     // source the client cannot take as it is keeps every sample as FLAC or
     // ALAC at its own layout before any lossy encode is considered.
     if let Some(lossless) = lossless_at_layout(
@@ -1450,6 +1558,68 @@ fn encoded_fallback(
             "AAC fallback for the current sink"
         },
     )
+}
+
+/// The object render's output (`plurx-object-render`): 24-bit PCM at 7.1.4,
+/// 48 kHz, in FFmpeg's channel order. A delivery is an object render exactly
+/// when it encodes to this codec at this layout ([`AudioDelivery::is_object_render`]).
+pub const OBJECT_RENDER_CODEC: &str = "pcm_s24le";
+pub const OBJECT_RENDER_LAYOUT: &str = "7.1.4";
+pub const OBJECT_RENDER_CHANNELS: u8 = 12;
+pub const OBJECT_RENDER_SAMPLE_RATE: u32 = 48_000;
+
+/// Rank 2b of the ranked fallback (docs/streaming/AUDIO-TRANSPORT-PARITY-PLAN.md
+/// §3.2): a TrueHD Atmos program rendered from its objects to 7.1.4 channel
+/// PCM. It sits below every form that keeps the objects themselves (copy, a
+/// JOC companion) and above the lossless bed, because heights outrank the
+/// folded 7.1 bed. The output is channels, not objects, so the delivery never
+/// claims to carry objects and is never labelled Atmos.
+///
+/// It needs, like the lossless rank, both halves of its qualification: the
+/// player's declared `object_render_layouts` on a decoded `pcm_s24le` sink,
+/// and the server's `qualified` carrier cell. The sink must also decode 12
+/// channels and its route must reproduce at least 12: a route that folds to
+/// 7.1 or fewer would lose the heights the render exists for, so it keeps
+/// the lossless bed instead.
+fn object_render(
+    source: &AudioStream,
+    profile: &DeviceProfile,
+    route: AudioRoute,
+    qualified: impl Fn(Packager, &str, &str, u32) -> bool,
+) -> Option<AudioDelivery> {
+    if source.codec != "truehd"
+        || source.object_audio() != Some(ObjectAudio::TruehdAtmos)
+        || source.sample_rate != Some(i64::from(OBJECT_RENDER_SAMPLE_RATE))
+    {
+        return None;
+    }
+    let sink = profile.audio_sink_claims.get(OBJECT_RENDER_CODEC)?;
+    let evidence = sink.evidence?;
+    (evidence.object_render_layouts.contains(OBJECT_RENDER_LAYOUT)
+        && sink
+            .decode_channels()
+            .is_some_and(|ceiling| ceiling >= OBJECT_RENDER_CHANNELS)
+        && sink.max_channels >= OBJECT_RENDER_CHANNELS
+        && sink.sample_rates_hz.contains(&OBJECT_RENDER_SAMPLE_RATE)
+        && qualified(
+            route.packager(),
+            OBJECT_RENDER_CODEC,
+            OBJECT_RENDER_LAYOUT,
+            OBJECT_RENDER_SAMPLE_RATE,
+        ))
+    .then(|| AudioDelivery {
+        source_index: None,
+        action: AudioAction::Encode {
+            codec: OBJECT_RENDER_CODEC.to_owned(),
+            channels: OBJECT_RENDER_CHANNELS,
+            layout: Some(OBJECT_RENDER_LAYOUT.to_owned()),
+            bitrate_kbps: lossless_budget_kbps(OBJECT_RENDER_CHANNELS, OBJECT_RENDER_SAMPLE_RATE),
+            sample_rate: OBJECT_RENDER_SAMPLE_RATE,
+        },
+        downmix: None,
+        reason: "7.1.4 PCM (object render) places the source's objects, heights included"
+            .to_owned(),
+    })
 }
 
 /// Lossless re-encode targets, in preference order.
@@ -2151,6 +2321,101 @@ mod tests {
             serde_json::from_str(r#"{"decode":true,"lossless_encode_layouts":null}"#)
                 .expect("null declares nothing");
         assert!(null.lossless_encode_layouts.is_empty());
+    }
+
+    #[test]
+    fn a_tested_height_route_gets_the_object_render_before_the_lossless_bed() {
+        let mut atmos = source("truehd", 8);
+        atmos.channel_layout = Some("7.1".into());
+        atmos.profile = Some("Dolby TrueHD + Dolby Atmos".into());
+        let render_sink = |profile: &mut DeviceProfile, route_channels: u8, declared: bool| {
+            let sink = profile
+                .audio_sink_claims
+                .get_mut(OBJECT_RENDER_CODEC)
+                .expect("pcm sink");
+            sink.max_channels = route_channels;
+            let evidence = sink.evidence.as_mut().expect("pcm evidence");
+            evidence.decode_max_channels = Some(16);
+            if declared {
+                evidence.object_render_layouts =
+                    ObjectRenderLayouts::from_names([OBJECT_RENDER_LAYOUT]).expect("layout");
+            }
+        };
+        let base = tested_lossless(versioned(&[
+            ("aac", 8),
+            ("eac3", 8),
+            ("flac", 8),
+            (OBJECT_RENDER_CODEC, 16),
+        ]));
+        let route = AudioRoute::Progressive;
+
+        let mut declared = base.clone();
+        render_sink(&mut declared, 16, true);
+        let render = resolve_audio(Some(&atmos), &declared, route, 0);
+        assert!(render.is_object_render(), "{render:?}");
+        assert_eq!(render.presentation_identity(), Some((OBJECT_RENDER_CODEC, 12)));
+        assert!(render.valid_snapshot());
+        assert!(!render.is_lossy_encode());
+        assert!(!render.carries_objects(std::slice::from_ref(&atmos), Some(0)));
+        assert!(!render.reason.contains("Atmos"));
+
+        // Without the player's declaration, on a route that folds to 7.1, for
+        // a bed-only TrueHD or at another rate, the lossless bed stays.
+        let mut undeclared = base.clone();
+        render_sink(&mut undeclared, 16, false);
+        let mut folded = base.clone();
+        render_sink(&mut folded, 8, true);
+        let mut bed = atmos.clone();
+        bed.profile = Some("Dolby TrueHD".into());
+        let mut hi_rate = atmos.clone();
+        hi_rate.sample_rate = Some(96_000);
+        for (stream, profile) in [
+            (&atmos, &undeclared),
+            (&atmos, &folded),
+            (&bed, &declared),
+            (&hi_rate, &declared),
+        ] {
+            let delivery = resolve_audio(Some(stream), profile, route, 0);
+            assert!(!delivery.is_object_render(), "{delivery:?}");
+        }
+        assert_eq!(
+            resolve_audio(Some(&atmos), &folded, route, 0).presentation_identity(),
+            Some(("flac", 8))
+        );
+
+        // A copy the client can take still wins, and a stored render that
+        // is not exactly the render shape is refused.
+        let mut tampered = render.clone();
+        if let AudioAction::Encode { channels, .. } = &mut tampered.action {
+            *channels = 10;
+        }
+        assert!(!tampered.valid_snapshot());
+
+        // Wire spelling and caps validation of the player's declaration.
+        let evidence: AudioSinkEvidence = serde_json::from_str(
+            r#"{"decode":true,"decode_max_channels":16,"object_render_layouts":["7.1.4"]}"#,
+        )
+        .expect("declared render layout");
+        assert!(evidence.object_render_layouts.contains(OBJECT_RENDER_LAYOUT));
+        assert!(serde_json::from_str::<AudioSinkEvidence>(
+            r#"{"decode":true,"object_render_layouts":["7.1"]}"#
+        )
+        .is_err());
+        assert!(!serde_json::to_string(&AudioSinkEvidence::default())
+            .expect("evidence")
+            .contains("object_render_layouts"));
+        let caps = |codec: &str, ceiling: u8| -> super::super::DeviceCaps {
+            serde_json::from_value(serde_json::json!({
+                "v": 2, "audio": ["aac"], "audio_sink_version": 2,
+                "audio_sinks": [{"codec": codec, "max_channels": 16, "sample_rates_hz": [48000],
+                    "evidence": {"decode": true, "decode_max_channels": ceiling,
+                        "object_render_layouts": ["7.1.4"]}}]
+            }))
+            .expect("caps")
+        };
+        assert!(caps(OBJECT_RENDER_CODEC, 16).validate_audio_sinks().is_ok());
+        assert!(caps(OBJECT_RENDER_CODEC, 8).validate_audio_sinks().is_err());
+        assert!(caps("flac", 16).validate_audio_sinks().is_err());
     }
 
     /// A player whose FLAC and ALAC sinks declare a receipt for every layout
