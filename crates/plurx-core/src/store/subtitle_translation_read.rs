@@ -19,6 +19,11 @@ use serde_json::{json, Value};
 // a primary-key subquery (the user is unique, so it equals the former LEFT
 // JOIN), and the contention scan names the range and job keys with
 // `INDEXED BY`. `finish_slot_plans_do_not_depend_on_statistics` pins the plans.
+// The driving scan still reads every demand row: demands are kept for
+// settlement, the completed-track read and `finish_requested`, so this work is
+// linear in demand history, though no longer in operation or range history.
+// Demands first is the best order available without an index over live
+// operations; such an index would reverse it.
 macro_rules! finish_slots {
     () => {
         concat!(
@@ -838,7 +843,7 @@ mod scan_tests {
         let scans_growing_tables = |plans: &[(&'static str, Vec<String>)]| {
             plans.iter().any(|(_, lines)| {
                 lines.iter().any(|line| {
-                    ["SCAN op", "SCAN slot_op", "SCAN r", "SCAN j"].contains(&line.as_str())
+                    ["SCAN op", "SCAN slot_op", "SCAN r"].contains(&line.as_str())
                         || line.starts_with("SCAN slot_user")
                 })
             })
@@ -855,6 +860,17 @@ mod scan_tests {
             scans_operations(&control_without) && scans_operations(&control_with),
             "the fixture no longer provokes the unpinned operation scans, so this \
              test proves nothing about the pins: {control_without:?} {control_with:?}"
+        );
+        // The range and user pins each need their own provocation too, or they
+        // could lose their guard silently.
+        let control_contention = &control_with[1].1;
+        assert!(
+            control_contention.iter().any(|line| line == "SCAN r")
+                && control_contention
+                    .iter()
+                    .any(|line| line.starts_with("SCAN slot_user")),
+            "the fixture no longer provokes the unpinned range and user scans: \
+             {control_contention:?}"
         );
         assert_eq!(without, with, "a finish-slot plan changed with statistics");
         assert!(

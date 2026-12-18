@@ -1755,7 +1755,7 @@
         "table": "subtitle audio finish capacity ranking",
         "scope": "item",
         "item": "macro_rules! finish_slots",
-        "item_sha256": "61d3b1de6597793517966d7989e4cc62520aa9be0531c12af65c7f2df8f81b1b"
+        "item_sha256": "b336f50a11a418e4642b5741e2eb5cda6556e6ec06e576d8c6993855ec717b6c"
       },
       {
         "anchor": "macro_rules! finish_has_slot {",
