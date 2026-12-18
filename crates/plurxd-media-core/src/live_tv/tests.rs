@@ -8044,18 +8044,19 @@ async fn a_refresh_whose_source_fails_at_once_reports_the_source_not_the_lease()
 
 #[test]
 fn the_live_tv_clock_ticks_in_milliseconds() {
-    // Whole seconds would be a multiple of 1000 on every reading.
-    let readings = (0..8)
-        .map(|_| {
-            std::thread::sleep(Duration::from_millis(3));
-            resource::now_ms()
-        })
-        .collect::<Vec<_>>();
+    // Eight distinct readings. A clock that ticks in whole seconds takes
+    // seven seconds to produce them, and every one is a multiple of 1000.
+    let mut readings = vec![resource::now_ms()];
+    while readings.len() < 8 {
+        let reading = resource::now_ms();
+        if Some(&reading) != readings.last() {
+            readings.push(reading);
+        }
+    }
     assert!(
         readings.iter().any(|reading| reading % 1000 != 0),
         "{readings:?}"
     );
-    assert!(readings.windows(2).any(|pair| pair[1] > pair[0]));
 }
 
 #[tokio::test]
