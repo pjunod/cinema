@@ -80,8 +80,25 @@ pub const INVITATION_UNPLANNED_TTL_SECS: i64 = 7 * 86_400;
 /// older drain re-checks the setting on every row and would fail member and
 /// holder rows, so the poller fills the plan-show mirror only while every
 /// node still in the cluster, any of which may come to hold the outbox
-/// lease, advertises it on its current heartbeat (Fable D7).
-pub const BINGE_CAPABILITY: &str = "binge_v1";
+/// lease, advertises it on its current heartbeat (Fable D7). Version 2: the
+/// lease owner also builds `binge_sync` snapshots, refreshes holders, and
+/// re-checks a snapshot before sending it, which a `binge_v1` drain would
+/// fail with the setting off or send unchecked with it on.
+pub const BINGE_CAPABILITY: &str = "binge_v2";
+
+/// A plan's `binge_sync` snapshot is replaced once it is this old. Three
+/// 5-minute polls make the 15-minute cadence despite poll jitter (a 900 s
+/// gate would slip to 20 minutes); Curator counts a snapshot fresh for an
+/// hour from when it received it.
+pub const SYNC_MIN_AGE_SECS: i64 = 840;
+
+/// A `holder` for an episode still in progress is sent again at most this
+/// often, and only when the progress moved since the last one.
+pub const HOLDER_REFRESH_SECS: i64 = 86_400;
+
+/// How long Curator keeps a hold after the last `holder` for it (its
+/// `HoldFor`): progress older than this holds nothing.
+pub const HOLD_SECS: i64 = 21 * 86_400;
 
 /// The domain tag that opens every `holder_ref` HMAC input, so the key can
 /// never produce the same MAC for another purpose.
@@ -584,7 +601,7 @@ pub enum InvitationAnswer {
 }
 
 /// One person's precomputed `holder_ref` for one open plan.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BingeHolderRef {
     pub plan_id: i64,
     pub user_id: i64,
@@ -780,15 +797,20 @@ pub trait BingeStore: Send + Sync {
         from: BingeEpisode,
         at: i64,
     ) -> Result<bool, StoreError>;
-    /// The poller saw Curator show a `requested` member active: the row
-    /// becomes `active` only if it is still `requested` and Curator accepted
-    /// its join (`binge_join_queued`). Never creates a row, so a member who
-    /// left, or a reused user id, during the read is not brought back.
-    /// `true` when it changed.
+    /// The poller saw Curator show a `requested` member active at `at`: the
+    /// row becomes `active` only if it is still `requested` and Curator
+    /// accepted its join (`binge_join_queued`). Never creates a row, so a
+    /// member who left, or a reused user id, during the read is not brought
+    /// back. In the same transaction the member's history on the plan's show
+    /// is queued as their own events (Curator reads positions from events
+    /// only): a `watched` (`source` `mark`) for each regular episode from
+    /// their `from` on that they have watched, and for one they are watching
+    /// again, a `started` after it. `true` when it changed.
     async fn binge_member_confirm_active(
         &self,
         plan_id: i64,
         user_id: i64,
+        at: i64,
     ) -> Result<bool, StoreError>;
     /// Remove the person from the plan. `true` when they were in it.
     async fn binge_member_leave(&self, plan_id: i64, user_id: i64) -> Result<bool, StoreError>;
@@ -837,19 +859,23 @@ pub trait BingeStore: Send + Sync {
     /// The person's skips, as `(item_id, at)`.
     async fn binge_skips(&self, user_id: i64) -> Result<Vec<(i64, i64)>, StoreError>;
 
-    /// Replace every holder ref. Refs for a plan that is not open or a user
-    /// who no longer exists are dropped.
-    async fn replace_holder_refs(&self, refs: &[BingeHolderRef]) -> Result<(), StoreError>;
     async fn binge_holder_ref(
         &self,
         plan_id: i64,
         user_id: i64,
     ) -> Result<Option<String>, StoreError>;
-    /// [`Self::replace_holder_refs`], only while the stored watch-sync
-    /// setting epoch (`binge.watch_sync_epoch`, absent is 0) is still
-    /// `epoch`: refs computed under an epoch a setting change has since
-    /// replaced are never written. `false` when the epoch has moved.
-    async fn replace_holder_refs_for_epoch(
+    /// Every stored holder ref, by plan and user.
+    async fn binge_holder_refs(&self) -> Result<Vec<BingeHolderRef>, StoreError>;
+    /// Insert holder refs that are missing (or differ), only while the
+    /// stored watch-sync setting epoch (`binge.watch_sync_epoch`, absent is
+    /// 0) is still `epoch`: refs computed under an epoch a setting change has
+    /// since replaced are never written. Nothing is deleted: within an epoch
+    /// a ref never changes, the epoch change deletes them all, and a plan's
+    /// or user's refs go where those end, so merges commute and one computed
+    /// before a user existed cannot remove that user's ref. Refs for a plan
+    /// that is not open or a user who no longer exists are dropped. `false`
+    /// when the epoch has moved.
+    async fn merge_holder_refs(
         &self,
         refs: &[BingeHolderRef],
         epoch: i64,
@@ -947,6 +973,27 @@ pub trait BingeStore: Send + Sync {
     async fn binge_start_intent_expire(&self, now: i64) -> Result<usize, StoreError>;
     /// The plans the person's `binge_leave` is still on its way to.
     async fn binge_leaving(&self, user_id: i64) -> Result<Vec<i64>, StoreError>;
+    /// Queue a `binge_sync` snapshot for each open plan that has an active
+    /// member with a wire id and no snapshot row younger than
+    /// [`SYNC_MIN_AGE_SECS`], after deleting snapshot rows of plans that left
+    /// the mirror and rows that old, whatever their status: at most one row
+    /// per plan. Returns how many were queued.
+    async fn binge_sync_enqueue(&self, now: i64) -> Result<usize, StoreError>;
+    /// Whether the snapshot row `outbox_id` is still true: its plan is still
+    /// open and every person it names is still an active member of it, by
+    /// the same wire id, with no event newer than the entry's `seq`.
+    async fn binge_sync_current(&self, outbox_id: i64) -> Result<bool, StoreError>;
+    /// Replace the pending snapshot row `outbox_id`, which is no longer
+    /// current, with a fresh one (and run [`Self::binge_sync_enqueue`]'s
+    /// rules), in one transaction. Returns how many were queued.
+    async fn binge_sync_rebuild(&self, outbox_id: i64, now: i64) -> Result<usize, StoreError>;
+    /// Queue a `holder` (`finished: false`) for each episode someone who is
+    /// not an active member of the show's plan is watching (progress in the
+    /// last [`HOLD_SECS`]) that has had no `holder` yet (they started before
+    /// the plan or their ref existed), or whose last one is
+    /// [`HOLDER_REFRESH_SECS`] old with progress since, and record it as
+    /// sent. Returns how many were queued.
+    async fn binge_holder_reconcile(&self, now: i64) -> Result<usize, StoreError>;
     /// Queue a plan event for `user_id` about the show item `show_id`, at
     /// `at` (unix seconds). `false` when the user or show does not exist or
     /// the show has no id Curator can match.
@@ -1059,6 +1106,233 @@ const SHOW_OF_EPISODE: &str = "COALESCE(\
      (SELECT b.id FROM items a JOIN items b ON b.id=a.parent_id WHERE a.id=i.parent_id AND b.kind='show'),\
      (SELECT c.id FROM items a JOIN items b ON b.id=a.parent_id JOIN items c ON c.id=b.parent_id \
      WHERE a.id=i.parent_id AND c.kind='show'))";
+
+/// For an open plan `p`: its show item `s` (matched by TMDB or IMDb id, as
+/// the watch triggers match a show to a plan) and each regular episode `i`
+/// under it (straight under the show, or one or two levels down: the
+/// episodes [`SHOW_OF_EPISODE`] walks up from). Spelled to follow `FROM` or
+/// `JOIN`. Each id is its own index search (`idx_items_tmdb`,
+/// `idx_items_imdb`, `idx_items_parent`): `sql_source.rs` found the planner
+/// does not drive an `OR` of two indexes.
+const PLAN_EPISODES: &str = "items s JOIN items i ON s.kind='show' AND s.id IN (\
+     SELECT t.id FROM items t WHERE t.tmdb_id=p.tmdb UNION ALL \
+     SELECT t.id FROM items t WHERE t.imdb_id=p.imdb COLLATE NOCASE AND t.imdb_id=p.imdb) \
+     AND i.kind='episode' AND i.season_number>0 AND i.episode_number IS NOT NULL \
+     AND i.parent_id IN (SELECT s.id UNION ALL SELECT a.id FROM items a WHERE a.parent_id=s.id \
+     UNION ALL SELECT b.id FROM items a JOIN items b ON b.parent_id=a.id WHERE a.parent_id=s.id)";
+
+/// For a member row `m`: their live wire id `j`.
+const MEMBER_WIRE_JOIN: &str = "JOIN jellyfin_entity_ids j ON j.entity_kind='user' \
+     AND j.native_id=m.user_id AND j.retired=0";
+
+/// For a member row `m`: their highest `seq` over every show. Cinema's seq
+/// rises per user, so it is at least anything Curator applied for this show
+/// and below any event issued later, and it survives a show whose item id
+/// changed.
+const MEMBER_SEQ: &str =
+    "COALESCE((SELECT MAX(q.seq) FROM watched_seq q WHERE q.user_id=m.user_id),0)";
+
+/// The `binge_sync` rules at `now`. Snapshot rows of plans that left the
+/// mirror, and rows [`SYNC_MIN_AGE_SECS`] old, go, whatever their status;
+/// then each open plan with an active member and no snapshot row gets one.
+/// The body names only active members with a wire id, in wire-id order,
+/// each with their highest `seq`, their `from`, the regular episodes they
+/// watched, the ones they skipped in this membership and have not watched,
+/// and the ones they are watching through (`signal_phase` 1), each list
+/// sorted and without repeats. Every aggregate is ordered, so every voter
+/// writes the same text. The row's lane is no one's (`user_ref`,
+/// `anon_user` and `show_ref` are `NULL`); `plan_show` keeps a transport
+/// error or 5xx from failing it (the next build replaces it), and `member`
+/// consent fails it closed on a drain older than `binge_v2`.
+fn sync_statements(now: i64) -> Vec<Statement> {
+    let pairs = |filter: &str| {
+        format!(
+            "json((SELECT json_group_array(json_array(e.sn,e.en) ORDER BY e.sn,e.en) FROM \
+             (SELECT DISTINCT i.season_number AS sn,i.episode_number AS en FROM {PLAN_EPISODES} \
+             {filter}) e))"
+        )
+    };
+    let watched =
+        pairs("JOIN watch_state w ON w.user_id=m.user_id AND w.item_id=i.id AND w.watched=1");
+    let skipped = pairs(
+        "JOIN binge_skip k ON k.user_id=m.user_id AND k.item_id=i.id AND k.at>=m.joined_at \
+         AND NOT EXISTS(SELECT 1 FROM watch_state w WHERE w.user_id=m.user_id AND w.item_id=i.id \
+         AND w.watched=1)",
+    );
+    let in_progress =
+        pairs("JOIN watch_state w ON w.user_id=m.user_id AND w.item_id=i.id AND w.signal_phase=1");
+    vec![
+        (
+            "DELETE FROM watched_outbox WHERE user_ref IS NULL AND event='binge_sync' \
+             AND (plan_ref NOT IN (SELECT plan_id FROM binge_plan_show) OR created_at<=$1)"
+                .into(),
+            vec![(now - SYNC_MIN_AGE_SECS).into()],
+        ),
+        (
+            format!(
+                "INSERT INTO watched_outbox(payload,attempts,last_error,status,next_at,created_at,\
+                 updated_at,claim_until,event,user_ref,show_ref,seq,plan_show,plan_ref,consent) \
+                 SELECT json_object('event','binge_sync','plan_id',p.plan_id,'at',$1,\
+                 'issuer',(SELECT value FROM settings WHERE key='instance.id'),\
+                 'members',json((SELECT json_group_array(json(x.entry) ORDER BY x.wire_id) FROM (\
+                 SELECT j.wire_id AS wire_id,json_object('user_id',j.wire_id,'seq',{MEMBER_SEQ},\
+                 'from',json_object('season',m.from_season,'episode',m.from_episode),\
+                 'watched',{watched},'skipped',{skipped},'in_progress',{in_progress}) AS entry \
+                 FROM binge_member m {MEMBER_WIRE_JOIN} WHERE m.plan_id=p.plan_id AND m.state='active') x))),\
+                 0,'','pending',$1,$1,$1,0,'binge_sync',NULL,NULL,NULL,1,p.plan_id,'member' \
+                 FROM binge_plan_show p WHERE EXISTS(SELECT 1 FROM binge_member m {MEMBER_WIRE_JOIN} \
+                 WHERE m.plan_id=p.plan_id AND m.state='active') \
+                 AND EXISTS(SELECT 1 FROM settings WHERE key='instance.id') \
+                 AND NOT EXISTS(SELECT 1 FROM watched_outbox o WHERE o.user_ref IS NULL \
+                 AND o.event='binge_sync' AND o.plan_ref=p.plan_id) ORDER BY p.plan_id"
+            ),
+            vec![now.into()],
+        ),
+    ]
+}
+
+/// Whether the snapshot row `$1` is still true (see
+/// [`BingeStore::binge_sync_current`]).
+fn sync_current_sql() -> String {
+    format!(
+        "SELECT json_quote(EXISTS(SELECT 1 FROM binge_plan_show p WHERE p.plan_id=o.plan_ref) \
+         AND NOT EXISTS(SELECT 1 FROM json_each(o.payload,'$.members') e WHERE NOT EXISTS(\
+         SELECT 1 FROM binge_member m {MEMBER_WIRE_JOIN} WHERE m.plan_id=o.plan_ref \
+         AND m.state='active' AND j.wire_id=json_extract(e.value,'$.user_id') \
+         AND {MEMBER_SEQ}<=json_extract(e.value,'$.seq')))) AS payload \
+         FROM watched_outbox o WHERE o.id=$1 AND o.event='binge_sync'"
+    )
+}
+
+/// The rows the holder reconcile acts on, with the refresh cutoff and the
+/// hold cutoff as the parameters named: a person's ref `r` for the lowest
+/// open plan on the show of an episode `i` they are watching through (`w`,
+/// progress after the hold cutoff), when they are not an active member of
+/// any plan on that show (the trigger's `plan_rows!`), and no `holder` was
+/// queued for it yet, or the last one is at or before the refresh cutoff and
+/// the progress moved since. `CROSS JOIN` keeps the refs first, so each
+/// person's recent rows are read by `idx_watch_updated`, never every row of
+/// `watch_state`.
+fn reconcile_rows(refresh: &str, hold: &str) -> String {
+    format!(
+        "FROM binge_holder_ref r \
+         CROSS JOIN watch_state w ON w.user_id=r.user_id AND w.updated_at>{hold} AND w.signal_phase=1 \
+         JOIN items i ON i.id=w.item_id AND i.kind='episode' AND i.season_number>0 \
+         JOIN items s ON s.id={SHOW_OF_EPISODE} AND s.kind='show' \
+         LEFT JOIN binge_holder_sent h ON h.plan_id=r.plan_id AND h.user_id=r.user_id AND h.item_id=w.item_id \
+         WHERE r.plan_id=(SELECT MIN(x.plan_id) FROM binge_plan_show x WHERE x.tmdb=s.tmdb_id OR x.imdb=s.imdb_id) \
+         AND NOT EXISTS(SELECT 1 FROM binge_plan_show x JOIN binge_member y ON y.plan_id=x.plan_id \
+         AND y.user_id=r.user_id AND y.state='active' WHERE x.tmdb=s.tmdb_id OR x.imdb=s.imdb_id) \
+         AND (h.at IS NULL OR (h.at<={refresh} AND w.updated_at>h.at))"
+    )
+}
+
+/// The holder reconcile at `now` (see
+/// [`BingeStore::binge_holder_reconcile`]). The same body and columns as the
+/// trigger's `holder!`: no `user`, `user_id` or `seq`, `user_ref` NULL and
+/// the person in `anon_user`, so it is ordered in their lane. The second
+/// statement records what the first queued; after it no row is due, so a
+/// repeat (or a second lease owner) queues nothing.
+fn reconcile_statements(now: i64) -> Vec<Statement> {
+    let refresh = now - HOLDER_REFRESH_SECS;
+    let hold = now - HOLD_SECS;
+    vec![
+        (
+            format!(
+                "INSERT INTO watched_outbox(payload,attempts,last_error,status,next_at,created_at,\
+                 updated_at,claim_until,event,user_ref,show_ref,seq,plan_show,plan_ref,consent,anon_user) \
+                 SELECT json_patch('{{}}',json_object('event','holder','kind',i.kind,\
+                 'tmdb',s.tmdb_id,'imdb',s.imdb_id,'season',i.season_number,'episode',i.episode_number,\
+                 'at',w.updated_at,'holder_ref',r.ref,'finished',json('false'),\
+                 'issuer',(SELECT value FROM settings WHERE key='instance.id'))),\
+                 0,'','pending',$1,$1,$1,0,'holder',NULL,s.id,NULL,1,r.plan_id,'anonymous',w.user_id \
+                 {} ORDER BY r.plan_id,r.user_id,w.item_id",
+                reconcile_rows("$2", "$3")
+            ),
+            vec![now.into(), refresh.into(), hold.into()],
+        ),
+        (
+            format!(
+                "INSERT INTO binge_holder_sent(plan_id,user_id,item_id,at) \
+                 SELECT r.plan_id,w.user_id,w.item_id,w.updated_at {} \
+                 ORDER BY r.plan_id,r.user_id,w.item_id \
+                 ON CONFLICT(plan_id,user_id,item_id) DO UPDATE SET at=excluded.at",
+                reconcile_rows("$1", "$2")
+            ),
+            vec![refresh.into(), hold.into()],
+        ),
+    ]
+}
+
+/// One kind of history event the activation queues: `$1` the user, `$2`
+/// the time, `$3` the plan. `event` is the wire name, `filter` picks the
+/// member's `watch_state` rows `w`, `at` is each event's time and `extra`
+/// adds fields. One event per regular episode (a show present as several
+/// items counts once), from the member's `from` on, in episode order, each
+/// with the next `seq`.
+fn history_insert(event: &str, filter: &str, at: &str, extra: &str) -> String {
+    let seq = format!(
+        "{}+ROW_NUMBER() OVER (ORDER BY g.sn,g.en)-1",
+        super::watch_signal::NEXT_SEQ_FOR_PARAMS
+    );
+    format!(
+        "INSERT INTO watched_outbox(payload,attempts,last_error,status,next_at,created_at,\
+         updated_at,claim_until,event,user_ref,show_ref,seq,plan_show,plan_ref,consent) \
+         SELECT json_patch('{{}}',json_object('event','{event}','kind','episode','tmdb',g.tmdb,\
+         'imdb',g.imdb,'season',g.sn,'episode',g.en,{extra}'at',g.at,'seq',{seq},\
+         'user',u.username,'user_id',j.wire_id,\
+         'issuer',(SELECT value FROM settings WHERE key='instance.id'))),\
+         0,'','pending',$2,$2,$2,0,'{event}',u.id,g.show_id,{seq},1,$3,'member' \
+         FROM (SELECT i.season_number AS sn,i.episode_number AS en,MIN(s.id) AS show_id,\
+         MIN(s.tmdb_id) AS tmdb,MIN(s.imdb_id) AS imdb,{at} AS at \
+         FROM binge_member m JOIN binge_plan_show p ON p.plan_id=m.plan_id JOIN {PLAN_EPISODES} \
+         JOIN watch_state w ON w.user_id=m.user_id AND w.item_id=i.id AND {filter} \
+         WHERE m.plan_id=$3 AND m.user_id=$1 AND m.state='requested' \
+         AND EXISTS(SELECT 1 FROM binge_join_queued q WHERE q.plan_id=$3 AND q.user_id=$1) \
+         AND (i.season_number>m.from_season OR (i.season_number=m.from_season \
+         AND i.episode_number>=m.from_episode)) GROUP BY i.season_number,i.episode_number) g \
+         JOIN users u ON u.id=$1 {USER_WIRE_JOIN} WHERE true ORDER BY g.sn,g.en"
+    )
+}
+
+/// The activation of `user_id` in `plan_id` at `at` (see
+/// [`BingeStore::binge_member_confirm_active`]); the activation's own count
+/// is the fifth. The history comes first, while the member is still
+/// `requested`, so it is queued once, by the activation itself. A watch
+/// being repeated is sent as watched a second before its last progress,
+/// then started at it, so Curator holds that episode as in progress.
+fn activation_statements(plan_id: i64, user_id: i64, at: i64) -> Vec<Statement> {
+    let params = || vec![user_id.into(), at.into(), plan_id.into()];
+    vec![
+        (
+            history_insert(
+                "watched",
+                "w.watched=1",
+                "MAX(w.updated_at-(w.signal_phase=1))",
+                "'watched_at',g.at,'source','mark',",
+            ),
+            params(),
+        ),
+        counter_catch_up(user_id),
+        (
+            history_insert(
+                "started",
+                "w.watched=1 AND w.signal_phase=1",
+                "MAX(w.updated_at)",
+                "",
+            ),
+            params(),
+        ),
+        counter_catch_up(user_id),
+        (
+            "UPDATE binge_member SET state='active' WHERE plan_id=$1 AND user_id=$2 \
+             AND state='requested' AND EXISTS(SELECT 1 FROM binge_join_queued q \
+             WHERE q.plan_id=$1 AND q.user_id=$2)"
+                .into(),
+            vec![plan_id.into(), user_id.into()],
+        ),
+    ]
+}
 
 /// The open plans on the show item `$2`.
 const PLANS_ON_SHOW_2: &str = "SELECT p.plan_id FROM binge_plan_show p JOIN items s ON s.id=$2 \
@@ -1489,39 +1763,21 @@ impl<T: Backend> BingeStore for T {
         .collect()
     }
 
-    async fn replace_holder_refs(&self, refs: &[BingeHolderRef]) -> Result<(), StoreError> {
-        self.sharing_txn(vec![
-            ("DELETE FROM binge_holder_ref".into(), vec![]),
-            (
-                format!("{HOLDER_REF_INSERT} ORDER BY key ON CONFLICT(plan_id,user_id) DO NOTHING"),
-                vec![json(refs)?.into()],
-            ),
-        ])
-        .await?;
-        Ok(())
-    }
-
-    async fn replace_holder_refs_for_epoch(
+    async fn merge_holder_refs(
         &self,
         refs: &[BingeHolderRef],
         epoch: i64,
     ) -> Result<bool, StoreError> {
-        // Both statements check the epoch the refs were computed under, so a
+        // The insert checks the epoch the refs were computed under, so a
         // moved epoch writes nothing.
-        let held_at = epoch_is("$2");
-        self.sharing_txn(vec![
-            (
-                format!("DELETE FROM binge_holder_ref WHERE {held_at} AND json_valid($1)"),
-                vec![json(refs)?.into(), epoch.into()],
+        self.sharing_txn(vec![(
+            format!(
+                "{HOLDER_REF_INSERT} AND {} ORDER BY key ON CONFLICT(plan_id,user_id) \
+                 DO UPDATE SET ref=excluded.ref WHERE binge_holder_ref.ref<>excluded.ref",
+                epoch_is("$2")
             ),
-            (
-                format!(
-                    "{HOLDER_REF_INSERT} AND {held_at} \
-                     ORDER BY key ON CONFLICT(plan_id,user_id) DO NOTHING"
-                ),
-                vec![json(refs)?.into(), epoch.into()],
-            ),
-        ])
+            vec![json(refs)?.into(), epoch.into()],
+        )])
         .await?;
         // The epoch only rises, so it still being `epoch` now means it was
         // when the refs were written.
@@ -1532,6 +1788,18 @@ impl<T: Backend> BingeStore for T {
             )
             .await?;
         Ok(held.first().map(|row| decode::<i64>(row)).transpose()? == Some(1))
+    }
+
+    async fn binge_holder_refs(&self) -> Result<Vec<BingeHolderRef>, StoreError> {
+        self.sharing_read(
+            "SELECT json_object('plan_id',plan_id,'user_id',user_id,'ref',ref) AS payload \
+             FROM binge_holder_ref ORDER BY plan_id,user_id",
+            vec![],
+        )
+        .await?
+        .iter()
+        .map(|row| decode(row))
+        .collect()
     }
 
     async fn put_watch_sync_setting(&self, on: bool, at: i64) -> Result<bool, StoreError> {
@@ -1572,17 +1840,12 @@ impl<T: Backend> BingeStore for T {
         &self,
         plan_id: i64,
         user_id: i64,
+        at: i64,
     ) -> Result<bool, StoreError> {
         let counts = self
-            .sharing_txn(vec![(
-                "UPDATE binge_member SET state='active' WHERE plan_id=$1 AND user_id=$2 \
-                 AND state='requested' AND EXISTS(SELECT 1 FROM binge_join_queued q \
-                 WHERE q.plan_id=$1 AND q.user_id=$2)"
-                    .into(),
-                vec![plan_id.into(), user_id.into()],
-            )])
+            .sharing_txn(activation_statements(plan_id, user_id, at))
             .await?;
-        Ok(counts.first() == Some(&1))
+        Ok(counts.get(4) == Some(&1))
     }
 
     async fn binge_members_awaiting_activation(
@@ -2132,6 +2395,34 @@ impl<T: Backend> BingeStore for T {
         Ok(counts.first().copied().unwrap_or(0))
     }
 
+    async fn binge_sync_enqueue(&self, now: i64) -> Result<usize, StoreError> {
+        let counts = self.sharing_txn(sync_statements(now)).await?;
+        Ok(counts.get(1).copied().unwrap_or(0))
+    }
+
+    async fn binge_sync_current(&self, outbox_id: i64) -> Result<bool, StoreError> {
+        let rows = self
+            .sharing_read(&sync_current_sql(), vec![outbox_id.into()])
+            .await?;
+        Ok(rows.first().map(|row| decode::<i64>(row)).transpose()? == Some(1))
+    }
+
+    async fn binge_sync_rebuild(&self, outbox_id: i64, now: i64) -> Result<usize, StoreError> {
+        let mut statements = vec![(
+            "DELETE FROM watched_outbox WHERE id=$1 AND event='binge_sync' AND status='pending'"
+                .into(),
+            vec![outbox_id.into()],
+        )];
+        statements.extend(sync_statements(now));
+        let counts = self.sharing_txn(statements).await?;
+        Ok(counts.get(2).copied().unwrap_or(0))
+    }
+
+    async fn binge_holder_reconcile(&self, now: i64) -> Result<usize, StoreError> {
+        let counts = self.sharing_txn(reconcile_statements(now)).await?;
+        Ok(counts.first().copied().unwrap_or(0))
+    }
+
     async fn enqueue_plan_event(
         &self,
         user_id: i64,
@@ -2224,6 +2515,98 @@ mod tests {
             super::epoch_is("$2")
         );
         crate::store::replicated::ReplicatedSql::new(&holder_refs).expect("holder refs for epoch");
+        for (sql, _) in super::sync_statements(1_000)
+            .into_iter()
+            .chain(super::reconcile_statements(1_000))
+            .chain(super::activation_statements(41, 7, 1_000))
+        {
+            crate::store::replicated::ReplicatedSql::new(&sql).expect("sync, holder, history");
+            crate::store::sharing::ordered(&sql, sql_values(&sql)).expect("numbered parameters");
+        }
+        crate::store::replicated::ReplicatedSql::new(&super::sync_current_sql())
+            .expect("snapshot check");
+    }
+
+    /// One placeholder value per distinct `$N` in `sql`.
+    fn sql_values(sql: &str) -> Vec<crate::store::sharing::Value> {
+        let mut seen = std::collections::BTreeSet::new();
+        let bytes = sql.as_bytes();
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'$' {
+                let digits = bytes[index + 1..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                if digits > 0 {
+                    seen.insert(sql[index + 1..index + 1 + digits].to_owned());
+                }
+            }
+        }
+        seen.into_iter().map(|_| 0_i64.into()).collect()
+    }
+
+    /// `EXPLAIN QUERY PLAN` of `sql` on the migrated SQLite schema, with
+    /// every parameter bound to 0, one detail line per step.
+    fn query_plan(sql: &str) -> Vec<String> {
+        let conn = rusqlite::Connection::open_in_memory().expect("catalogue");
+        crate::store::sqlite::SqliteStore::migrate(&conn).expect("current schema");
+        let (sql, values) =
+            crate::store::sharing::ordered(sql, sql_values(sql)).expect("numbered parameters");
+        let mut statement = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("plan");
+        for index in 1..=values.len() {
+            statement.raw_bind_parameter(index, 0_i64).expect("bind");
+        }
+        let mut rows = statement.raw_query();
+        let mut details = Vec::new();
+        while let Some(row) = rows.next().expect("plan row") {
+            details.push(row.get::<_, String>(3).expect("detail"));
+        }
+        details
+    }
+
+    /// The snapshot walks down from the plan's show by its ids and the
+    /// parent index, and the holder reconcile reads each person's recent
+    /// rows by `idx_watch_updated`: neither reads every item or watch row.
+    #[test]
+    fn the_snapshot_and_the_holder_reconcile_use_their_indexes() {
+        let full_scan = |plan: &[String]| {
+            plan.iter()
+                .filter(|step| {
+                    step.starts_with("SCAN ")
+                        && [" s", " i", " t", " a", " b", " w", " items", " watch_state"]
+                            .iter()
+                            .any(|name| {
+                                step[4..].starts_with(name)
+                                    && step[4 + name.len()..]
+                                        .chars()
+                                        .next()
+                                        .is_none_or(|c| c == ' ')
+                            })
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let snapshot = query_plan(&super::sync_statements(1_000)[1].0);
+        assert_eq!(full_scan(&snapshot), Vec::<String>::new(), "{snapshot:#?}");
+        for index in ["idx_items_tmdb", "idx_items_imdb", "idx_items_parent"] {
+            assert!(
+                snapshot.iter().any(|step| step.contains(index)),
+                "{index}: {snapshot:#?}"
+            );
+        }
+        let history = query_plan(&super::activation_statements(41, 7, 1_000)[0].0);
+        assert_eq!(full_scan(&history), Vec::<String>::new(), "{history:#?}");
+        for (sql, _) in super::reconcile_statements(1_000) {
+            let plan = query_plan(&sql);
+            assert_eq!(full_scan(&plan), Vec::<String>::new(), "{plan:#?}");
+            assert!(
+                plan.iter()
+                    .any(|step| step.starts_with("SEARCH w USING INDEX idx_watch_updated")),
+                "{plan:#?}"
+            );
+        }
     }
 
     #[test]

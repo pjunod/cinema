@@ -382,6 +382,12 @@ impl WatchedNotifier {
             // trying again fixes a URL that was never set, and leaving rows
             // pending forever would make the outbox look busy.
             Some(Failure::new("monarr is not configured", true))
+        } else if event_of(&entry.payload).as_deref() == Some("binge_sync") {
+            match self.snapshot(&entry, url, key).await {
+                Some(outcome) => outcome,
+                // Replaced by a fresh snapshot: nothing to settle.
+                None => return,
+            }
         } else {
             match self.consented(&entry).await {
                 // A store read that failed is worth another try.
@@ -466,6 +472,45 @@ impl WatchedNotifier {
         }
         if let Err(e) = self.store.settle_watched(&entry).await {
             tracing::warn!(target: "plurxd::integrate", error = %e, "recording a delivery outcome");
+        }
+    }
+
+    /// A `binge_sync` snapshot, sent as written only while it is still true
+    /// (`binge_sync_current`): Curator counts a snapshot fresh from when it
+    /// receives it, so one built before a newer event, or naming someone who
+    /// has since left, must not arrive as if current. That is also the
+    /// consent check: an old snapshot never names a member who left, was
+    /// deleted, or whose plan ended. One that is no longer true is not sent
+    /// and not failed: it is replaced by a fresh one, claimed on the next
+    /// pass (`None`). Curator answers `{"matched": false}` when it has no
+    /// such plan (it ended, or Curator lost its plans): nothing is recorded
+    /// as delivered by a snapshot, so that settles `ok`, and the poller is
+    /// woken to catch the mirror up.
+    async fn snapshot(&self, entry: &OutboxEntry, url: &str, key: &str) -> Option<Option<Failure>> {
+        match self.store.binge_sync_current(entry.id).await {
+            Err(error) => Some(Some(Failure::new(
+                format!("reading the binge snapshot: {error}"),
+                false,
+            ))),
+            Ok(false) => {
+                match self.store.binge_sync_rebuild(entry.id, now()).await {
+                    Ok(_) => self.wake.notify_one(),
+                    // The claim lapses and the next pass looks again.
+                    Err(error) => {
+                        tracing::warn!(target: "plurxd::integrate", %error, "rebuilding a binge snapshot");
+                    }
+                }
+                None
+            }
+            Ok(true) => Some(match post_answer(url, key, &entry.payload).await {
+                Ok(answer) => {
+                    if ignored(&answer) {
+                        self.binge.wake();
+                    }
+                    None
+                }
+                Err(failure) => Some(failure),
+            }),
         }
     }
 
@@ -621,7 +666,8 @@ fn is_scheme(s: &str) -> bool {
 /// POST one event. `Err((message, permanent))` — permanent means retrying
 /// cannot help, so the queue should stop rather than spend its schedule.
 /// A binge plan event (`binge_start`, `binge_join`, `binge_leave`,
-/// `binge_end`, and later `binge_sync`).
+/// `binge_end`; a `binge_sync` snapshot is delivered by its own rules before
+/// this is asked).
 fn is_plan_event(payload: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(payload)
         .ok()
@@ -1237,11 +1283,14 @@ mod tests {
             .await
             .expect("member");
         store
-            .replace_holder_refs(&[BingeHolderRef {
-                plan_id: 41,
-                user_id: holder,
-                holder_ref: "h_holder".into(),
-            }])
+            .merge_holder_refs(
+                &[BingeHolderRef {
+                    plan_id: 41,
+                    user_id: holder,
+                    holder_ref: "h_holder".into(),
+                }],
+                0,
+            )
             .await
             .expect("holder ref");
         episode
@@ -1464,6 +1513,159 @@ mod tests {
                 "last poll: {plans:?}"
             );
         }
+    }
+
+    /// Plan 41 with `member` active and holding a wire id, one `binge_sync`
+    /// snapshot queued, and the notifier paired to a Curator answering
+    /// `status` and `body`: `(store, notifier, member, episode, received)`.
+    async fn snapshot_case(
+        status: StatusCode,
+        body: &'static str,
+    ) -> (
+        Arc<dyn Store>,
+        Arc<WatchedNotifier>,
+        i64,
+        i64,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let (store, notifier, member, _) = seeded_notifier().await;
+        let holder = store
+            .create_user("guest", "hash", false)
+            .await
+            .expect("guest")
+            .id;
+        let episode = plan_show(&store, member, holder).await;
+        store
+            .jellyfin_entity_ids(plurx_core::store::JellyfinEntityKind::User, &[member])
+            .await
+            .expect("wire id");
+        store.instance_id().await.expect("issuer");
+        assert_eq!(store.binge_sync_enqueue(now()).await.expect("snapshot"), 1);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let base = serve_answer(status, body, Arc::clone(&received)).await;
+        store
+            .put_setting(keys::MONARR_URL, &base)
+            .await
+            .expect("url");
+        store
+            .put_setting(keys::MONARR_API_KEY, "secret")
+            .await
+            .expect("key");
+        (store, notifier, member, episode, received)
+    }
+
+    /// A snapshot still true is sent as written, and settles `ok` whether
+    /// Curator matched the plan or answered `{"matched":false}` (nothing is
+    /// recorded as delivered by a snapshot).
+    #[tokio::test]
+    async fn a_current_snapshot_is_sent_as_written_and_an_unmatched_one_settles_ok() {
+        for answer in ["{}", r#"{"matched":false}"#] {
+            let (store, notifier, _, _, received) = snapshot_case(StatusCode::OK, answer).await;
+            notifier.deliver_due().await;
+            assert_eq!(
+                store.watched_outbox_counts().await.expect("counts"),
+                (0, 1, 0),
+                "{answer}"
+            );
+            let bodies = received.lock().await.clone();
+            assert_eq!(bodies.len(), 1, "{answer}");
+            let body: serde_json::Value = serde_json::from_str(&bodies[0]).expect("json");
+            let mut fields = body
+                .as_object()
+                .expect("object")
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            fields.sort();
+            assert_eq!(
+                fields,
+                ["at", "event", "issuer", "members", "plan_id"],
+                "{answer}: sent as written, nothing added"
+            );
+            assert_eq!(body["event"], "binge_sync");
+            assert_eq!(body["plan_id"], 41);
+        }
+    }
+
+    /// A snapshot that stopped being true (the member has a newer event) is
+    /// not sent: it is replaced by a fresh one, sent on the next pass.
+    #[tokio::test]
+    async fn a_stale_snapshot_is_replaced_and_not_sent() {
+        let (store, notifier, member, episode, received) =
+            snapshot_case(StatusCode::OK, "{}").await;
+        store
+            .set_watched_tree(member, episode, true)
+            .await
+            .expect("a newer event");
+        notifier.deliver_due().await;
+        let events = |bodies: &[String]| {
+            bodies
+                .iter()
+                .map(|body| {
+                    serde_json::from_str::<serde_json::Value>(body).expect("json")["event"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            events(&received.lock().await),
+            vec!["watched".to_owned()],
+            "the old snapshot was not sent"
+        );
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts"),
+            (1, 1, 0),
+            "a fresh snapshot waits"
+        );
+        notifier.deliver_due().await;
+        assert_eq!(
+            events(&received.lock().await),
+            vec!["watched".to_owned(), "binge_sync".to_owned()]
+        );
+        let last: serde_json::Value =
+            serde_json::from_str(received.lock().await.last().expect("sent")).expect("json");
+        assert_eq!(
+            last["members"][0]["watched"],
+            serde_json::json!([[1, 1]]),
+            "the fresh snapshot carries the newer event"
+        );
+    }
+
+    /// A snapshot Curator fails with a 5xx waits like any row; one it
+    /// refuses fails, and the next one is queued once the failed one is
+    /// 14 minutes old.
+    #[tokio::test]
+    async fn a_failed_snapshot_waits_or_is_replaced_next_cycle() {
+        let (store, notifier, _, _, _) = snapshot_case(StatusCode::SERVICE_UNAVAILABLE, "").await;
+        notifier.deliver_due().await;
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts"),
+            (1, 0, 0),
+            "a 5xx leaves it pending"
+        );
+        let (store, notifier, _, _, _) = snapshot_case(StatusCode::FORBIDDEN, "").await;
+        notifier.deliver_due().await;
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts"),
+            (0, 0, 1),
+            "a 403 fails it"
+        );
+        let now = now();
+        assert_eq!(store.binge_sync_enqueue(now).await.expect("too soon"), 0);
+        assert_eq!(
+            store
+                .binge_sync_enqueue(now + plurx_core::store::binge::SYNC_MIN_AGE_SECS)
+                .await
+                .expect("next cycle"),
+            1
+        );
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts"),
+            (1, 0, 0),
+            "the failed snapshot is replaced"
+        );
     }
 
     /// A row queued under a member's consent is not sent by name once the

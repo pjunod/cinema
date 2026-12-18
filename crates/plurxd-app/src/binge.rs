@@ -17,6 +17,11 @@
 //! - **Holder refs** ([`refresh_holder_refs`]): each person's `holder_ref`
 //!   per open plan, computed here (HMAC is not SQL) and stored, so the
 //!   triggers find one when that person starts an episode of the show.
+//! - **Snapshots and holder refreshes** ([`sync_once`]), after each poll
+//!   while the last one found Curator with plans: a `binge_sync` per open
+//!   plan every 15 minutes, and a `holder` for an episode someone is
+//!   watching that never had one or whose last is a day old (Curator lets a
+//!   hold lapse 21 days after its last `holder`).
 //!
 //! **Privacy.** A read sends `user_id` only when Curator may already
 //! associate that person with the plan: an admin; a user with an `active`
@@ -486,7 +491,7 @@ async fn refresh_plan(
             // Update-only: a member who left (or a reused id) since the
             // read above is not brought back.
             store
-                .binge_member_confirm_active(plan.plan_id, member.user_id)
+                .binge_member_confirm_active(plan.plan_id, member.user_id, now())
                 .await
                 .map_err(|e| format!("activating a member: {e}"))?;
         }
@@ -530,12 +535,15 @@ async fn watch_sync_epoch(store: &dyn Store) -> Result<i64, String> {
         })
 }
 
-/// Recompute every person's `holder_ref` for every open plan under the
-/// current watch-sync epoch, and store them in one replacement. Called when
-/// the mirror is refreshed, when a user is created and when "Send watch
-/// state to Curator" changes. A replacement computed under an epoch that has
-/// since moved is not written; the change's own recompute writes instead.
-/// Returns how many refs were stored.
+/// Compute every person's `holder_ref` for every open plan under the
+/// current watch-sync epoch and store the ones missing, writing nothing when
+/// none is. Called when the mirror is refreshed, when a user is created and
+/// when "Send watch state to Curator" changes. Nothing is deleted here (a
+/// ref is fixed per key, plan, person and epoch; an epoch change, a plan
+/// leaving the mirror and a user delete remove theirs), so a set computed
+/// before another node created a user cannot remove that user's ref. A set
+/// computed under an epoch that has since moved is not written; the
+/// change's own recompute writes instead. Returns how many refs were stored.
 pub async fn refresh_holder_refs(store: &dyn Store) -> Result<usize, String> {
     let epoch = watch_sync_epoch(store).await?;
     let plans = store
@@ -568,11 +576,55 @@ pub async fn refresh_holder_refs(store: &dyn Store) -> Result<usize, String> {
             }
         }
     }
+    let stored = store
+        .binge_holder_refs()
+        .await
+        .map_err(|e| format!("reading holder refs: {e}"))?
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    refs.retain(|wanted| !stored.contains(wanted));
+    if refs.is_empty() {
+        return Ok(0);
+    }
     let written = store
-        .replace_holder_refs_for_epoch(&refs, epoch)
+        .merge_holder_refs(&refs, epoch)
         .await
         .map_err(|e| format!("storing holder refs: {e}"))?;
     Ok(if written { refs.len() } else { 0 })
+}
+
+/// What one snapshot pass did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncOutcome {
+    /// A node in the cluster does not advertise the binge capability:
+    /// nothing was queued.
+    Upgrading,
+    /// `holders` holder refreshes and `snapshots` `binge_sync` rows queued.
+    Queued { holders: usize, snapshots: usize },
+}
+
+/// The lease owner's snapshot pass, run after a poll while the last one
+/// found Curator with plans: refresh and catch up holders, then queue a
+/// `binge_sync` for each plan whose last one is due (the SQL gate makes a
+/// call on every poll, or from two owners at once, queue each once).
+pub async fn sync_once(store: &dyn Store) -> Result<SyncOutcome, String> {
+    if !store
+        .binge_cluster_ready()
+        .await
+        .map_err(|e| format!("reading the cluster's binge capability: {e}"))?
+    {
+        return Ok(SyncOutcome::Upgrading);
+    }
+    let now = now();
+    let holders = store
+        .binge_holder_reconcile(now)
+        .await
+        .map_err(|e| format!("refreshing holders: {e}"))?;
+    let snapshots = store
+        .binge_sync_enqueue(now)
+        .await
+        .map_err(|e| format!("queueing binge snapshots: {e}"))?;
+    Ok(SyncOutcome::Queued { holders, snapshots })
 }
 
 /// Write "Send watch state to Curator" and, when that changed it, recompute
@@ -594,7 +646,11 @@ pub async fn put_watch_sync(
 
 /// Runs [`poll_once`] on the outbox lease owner: every [`POLL_INTERVAL`] and
 /// on a wake, one at a time, each as its own task under a timeout. The drain
-/// starts it and never waits for it.
+/// starts it and never waits for it. In the same task and timeout, when the
+/// last poll that read Curator found plans (a failed poll leaves that as it
+/// was, so an unreachable Curator still has a fresh snapshot waiting), it
+/// runs [`sync_once`]; never while Curator is unsupported, unpaired or the
+/// cluster mid-upgrade.
 pub struct BingePoller {
     interval: Duration,
     timeout: Duration,
@@ -692,33 +748,54 @@ impl BingePoller {
         let timeout = self.timeout;
         let curator = Arc::clone(&self.curator);
         state.running = Some(tokio::spawn(async move {
+            let work = async {
+                match poll_once(store.as_ref()).await {
+                    Ok(outcome) => {
+                        tracing::debug!(target: "plurxd::integrate", ?outcome, "binge plan poll");
+                        let plans = match outcome {
+                            PollOutcome::Polled { .. } => Some(true),
+                            PollOutcome::Unsupported => Some(false),
+                            PollOutcome::Unconfigured | PollOutcome::Upgrading => None,
+                        };
+                        curator.store(BingePoller::curator_value(plans), Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "plurxd::integrate", %error, "binge plan poll");
+                    }
+                }
+                if curator.load(Ordering::Relaxed) == CURATOR_SUPPORTED {
+                    match sync_once(store.as_ref()).await {
+                        Ok(outcome) => {
+                            tracing::debug!(target: "plurxd::integrate", ?outcome, "binge snapshots");
+                        }
+                        Err(error) => {
+                            tracing::warn!(target: "plurxd::integrate", %error, "binge snapshots");
+                        }
+                    }
+                }
+            };
             // Ended the moment the lease is lost, not on the next drain
             // tick, so an old owner's writes never follow the new owner's.
-            let polled = tokio::select! {
+            tokio::select! {
                 () = lost.cancelled() => {
                     tracing::debug!(target: "plurxd::integrate", "binge plan poll ended: lease lost");
-                    return;
                 }
-                polled = tokio::time::timeout(timeout, poll_once(store.as_ref())) => polled,
-            };
-            match polled {
-                Ok(Ok(outcome)) => {
-                    tracing::debug!(target: "plurxd::integrate", ?outcome, "binge plan poll");
-                    let plans = match outcome {
-                        PollOutcome::Polled { .. } => Some(true),
-                        PollOutcome::Unsupported => Some(false),
-                        PollOutcome::Unconfigured | PollOutcome::Upgrading => None,
-                    };
-                    curator.store(BingePoller::curator_value(plans), Ordering::Relaxed);
-                }
-                Ok(Err(error)) => {
-                    tracing::warn!(target: "plurxd::integrate", %error, "binge plan poll");
-                }
-                Err(_) => {
-                    tracing::warn!(target: "plurxd::integrate", ?timeout, "binge plan poll timed out");
+                finished = tokio::time::timeout(timeout, work) => {
+                    if finished.is_err() {
+                        tracing::warn!(target: "plurxd::integrate", ?timeout, "binge plan poll timed out");
+                    }
                 }
             }
         }));
+    }
+
+    /// Wait for the poll task in flight, if any.
+    #[cfg(test)]
+    pub(crate) async fn finished(&self) {
+        let task = self.lock().running.take();
+        if let Some(task) = task {
+            task.await.expect("the poll task");
+        }
     }
 
     /// This node no longer owns the drain: end a poll in flight. The next

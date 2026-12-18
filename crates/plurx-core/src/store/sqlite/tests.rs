@@ -2905,11 +2905,14 @@ async fn plan_41(store: &SqliteStore, user: i64, active: bool) {
             .await
             .expect("requested");
         store
-            .replace_holder_refs(&[BingeHolderRef {
-                plan_id: 41,
-                user_id: user,
-                holder_ref: "h_viewer".into(),
-            }])
+            .merge_holder_refs(
+                &[BingeHolderRef {
+                    plan_id: 41,
+                    user_id: user,
+                    holder_ref: "h_viewer".into(),
+                }],
+                0,
+            )
             .await
             .expect("holder ref");
     }
@@ -3082,11 +3085,14 @@ async fn two_plans_on_one_show_name_the_plan_the_watcher_is_in() {
         .await
         .expect("member of 44");
     store
-        .replace_holder_refs(&[BingeHolderRef {
-            plan_id: 41,
-            user_id: other,
-            holder_ref: "h_other".into(),
-        }])
+        .merge_holder_refs(
+            &[BingeHolderRef {
+                plan_id: 41,
+                user_id: other,
+                holder_ref: "h_other".into(),
+            }],
+            0,
+        )
         .await
         .expect("holder ref");
     for user in [member, other] {

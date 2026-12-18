@@ -856,3 +856,49 @@ async fn dead_raft_core() {
     std::fs::rename(&parked, &snapshots).expect("restore the snapshots directory");
     let _ = tokio::time::timeout(Duration::from_secs(30), selected.shutdown()).await;
 }
+
+/// PR3 finding 4, on a real admitted voter: one heartbeat writes this
+/// node's binge capability row with the heartbeat's own `last_seen_at`, so
+/// `binge_cluster_ready` holds on the store the poller and routes read.
+#[test]
+fn a_real_heartbeat_advertises_binge_and_the_cluster_is_ready() {
+    startup_observer::run_plural_fixture("singleton-binge-heartbeat", binge_heartbeat);
+}
+
+async fn binge_heartbeat() {
+    use crate::store::binge::BINGE_CAPABILITY;
+
+    let (_directory, selected) = singleton().await;
+    assert_eq!(selected.backend, SelectedBackend::Replicated);
+    assert_eq!(BINGE_CAPABILITY, "binge_v2");
+    let manager = selected.membership_manager();
+    let node_id = selected.identity.node_id.clone();
+    let client = selected.local_client().expect("local voter client");
+    manager.heartbeat().await.expect("real heartbeat");
+    let mut rows = client
+        .query_consistent(
+            "SELECT c.last_seen_at AS capability_seen, n.last_seen_at AS node_seen \
+             FROM cluster_node_capabilities c JOIN cluster_nodes n ON n.node_id=c.node_id \
+             WHERE c.node_id=$1 AND c.capability=$2",
+            params!(node_id.as_str(), BINGE_CAPABILITY),
+        )
+        .await
+        .expect("binge capability row");
+    assert_eq!(rows.len(), 1, "the heartbeat wrote the capability row");
+    let mut row = rows.remove(0);
+    let capability_seen = row.get::<i64>("capability_seen");
+    assert_eq!(
+        capability_seen,
+        row.get::<i64>("node_seen"),
+        "the capability carries this heartbeat's own time"
+    );
+    assert!(
+        selected
+            .store
+            .binge_cluster_ready()
+            .await
+            .expect("binge readiness"),
+        "a cluster whose every node advertises binge is ready"
+    );
+    selected.shutdown().await.expect("stop singleton");
+}
