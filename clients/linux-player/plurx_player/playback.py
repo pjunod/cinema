@@ -18,7 +18,7 @@ from threading import Thread
 from .caps import MUXED_AUDIO_ENTRIES, control_capabilities
 from .audio_route import NO_ROUTE
 from .api import ApiError, error_text
-from .mpv import CLOSED, MpvError
+from .mpv import CLOSED, MpvError, audio_driver_for
 from .speaker_atmos import SpeakerAtmos
 from .badges import NATIVE_MAPPER, video_facts
 from .cinema import context as cinema_context, display_title, quality_choices
@@ -158,7 +158,7 @@ def _float(text):
 
 class Playback:
     def __init__(self, http, mpv, handoff, caps, clock, sleep, timing=None, log=None, preferences=None,
-                 routes=None, caps_for=None):
+                 routes=None, caps_for=None, pipewire_output=False, audio_driver=""):
         self.http = http
         self.mpv = mpv
         self.caps = caps
@@ -170,6 +170,10 @@ class Playback:
         self._route_caps = None
         self.route_refused = None
         self.audio_spdif = None
+        # mpv's ao as last applied (None after a failed set) and whether this
+        # mpv has PipeWire output; see mpv.audio_driver_for.
+        self.pipewire_output = pipewire_output
+        self.audio_driver = audio_driver
         self.clock = clock
         self.sleep = sleep
         self.timing = timing or Timing()
@@ -253,7 +257,17 @@ class Playback:
         return status, payload
 
     def apply_audio_route(self, route):
-        """Set mpv's local codec policy and remember it after acknowledgment."""
+        """Set mpv's driver and local codec policy, remembering each after acknowledgment."""
+        driver = audio_driver_for(route, self.pipewire_output)
+        if driver != self.audio_driver:
+            # Before audio-spdif, so the codec policy reopens on this driver.
+            try:
+                self.mpv.set("ao", driver)
+            except MpvError as error:
+                self.audio_driver = None
+                self.log(f"ao: {error}")
+            else:
+                self.audio_driver = driver
         codecs = route.mpv_audio_spdif
         try:
             self.mpv.set("audio-spdif", codecs)
@@ -271,7 +285,8 @@ class Playback:
         current = self.routes.current
         if current.speaker_atmos_sink is None:
             self.speaker_atmos.follow(current)
-        if current.mpv_audio_spdif != self.audio_spdif:
+        if (current.mpv_audio_spdif != self.audio_spdif
+                or audio_driver_for(current, self.pipewire_output) != self.audio_driver):
             # mpv updates its decoder from this option. Reselecting the track
             # would flush audio and can trigger an HLS refresh seek.
             self.apply_audio_route(current)

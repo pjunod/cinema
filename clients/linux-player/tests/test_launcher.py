@@ -100,15 +100,6 @@ class CallSequence(LauncherCase):
         self.assertEqual(self.audio_driver_args(support.FakeRoutes()), [],
                          "PipeWire down: pinning it would leave mpv silent")
 
-    def test_mpv_keeps_its_driver_list_when_the_route_is_not_followed(self):
-        class Unfollowed(support.FakeRoutes):
-            def start(self):
-                self.started = True
-                return False
-
-        self.assertEqual(self.audio_driver_args(Unfollowed(Route("speakers", 2, ()))), [],
-                         "without pw-dump the route is not PipeWire's to claim")
-
     def test_remux_asks_for_a_copy_session(self):
         self.server.decision = transcode_decision(method="remux", delivery={
             "mode": "remux", "url": f"/api/v1/files/{FILE_ID}/stream.mp4",

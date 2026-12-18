@@ -500,6 +500,41 @@ class Playback(LauncherCase):
         writes = [c[2] for c in self.mpv.commands() if c[:2] == ["set_property", "audio-spdif"]]
         self.assertEqual(writes, [RECEIVER.mpv_audio_spdif, "", RECEIVER.mpv_audio_spdif])
 
+    def ao_writes(self):
+        commands = [c for c in self.mpv.commands() if c[0] != "get_property"]
+        return commands, [c[2] for c in commands if c[:2] == ["set_property", "ao"]]
+
+    def test_a_route_that_appears_moves_mpv_onto_pipewire_before_its_codecs(self):
+        routes = support.FakeRoutes()
+        self.clock.at(4, lambda: setattr(routes, "current", RECEIVER))
+        self.close_at(8)
+        self.assertEqual(self.run_launcher(routes=routes), 0)
+        self.assertFalse([a for a in self.mpv.argv() if a.startswith("--ao")],
+                         "no route at launch: mpv keeps its own driver list")
+        commands, writes = self.ao_writes()
+        self.assertEqual(writes, ["pipewire"])
+        self.assertLess(commands.index(["set_property", "ao", "pipewire"]),
+                        commands.index(["set_property", "audio-spdif", RECEIVER.mpv_audio_spdif]),
+                        "the codec policy reopens on PipeWire, never on a probed driver")
+
+    def test_a_route_that_disappears_returns_mpv_to_its_driver_list(self):
+        routes = support.FakeRoutes(RECEIVER)
+        self.clock.at(4, lambda: setattr(routes, "current", NO_ROUTE))
+        self.close_at(8)
+        self.assertEqual(self.run_launcher(routes=routes), 0)
+        self.assertIn("--ao=pipewire", self.mpv.argv())
+        self.assertEqual(self.ao_writes()[1], [""], "PipeWire gone: pinning it would be silent")
+
+    def test_an_mpv_without_pipewire_output_is_never_pinned(self):
+        self.mpv.state["pipewire_output"] = False
+        self.mpv._write_state()
+        routes = support.FakeRoutes(SPEAKERS)
+        self.clock.at(4, lambda: setattr(routes, "current", RECEIVER))
+        self.close_at(8)
+        self.assertEqual(self.run_launcher(routes=routes), 0)
+        self.assertFalse([a for a in self.mpv.argv() if a.startswith("--ao")])
+        self.assertEqual(self.ao_writes()[1], [])
+
     def test_monitor_stop_failure_still_releases_session_and_token(self):
         class FailingStop(support.FakeRoutes):
             def stop(self):
