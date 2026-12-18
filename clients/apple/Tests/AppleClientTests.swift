@@ -2884,6 +2884,43 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    /// A recovery reopen after the server's build changed names an Auto
+    /// candidate the new catalog no longer has, and the server refuses it as
+    /// stale (iPhone, 2026-12-18: 410, then 409 identity_absent). That one
+    /// answer is retried once as unnamed Auto instead of failing playback.
+    func testAStaleNamedAutoCandidateIsRetriedOnceAsUnnamedAuto() throws {
+        func body(_ quality: QualitySelection) -> CreateSessionRequest {
+            var body = createBody(height: 2_160)
+            body.intent = MediaIntentEnvelope(lifetimeId: "player", recipeRevision: 2,
+                destinationRevision: 1, transportRevision: 1,
+                selection: MediaIntentSelection(quality: quality, codec: .auto, dynamicRange: .auto,
+                    audioTrack: 1, audioOffsetMs: 0, subtitles: SubtitleSelection(mode: .off, track: nil)))
+            body.qualityAuto = true
+            return body
+        }
+        let named = body(.autoCandidate(height: 2_160, candidateId: "0a7ba9bab6fbdd31bab5e5e362a3fac7"))
+        for code in PlayerController.staleCandidateCodes {
+            let refusal = APIError.conflict(code: code, message: "not available here")
+            let retry = try XCTUnwrap(PlayerController.staleCandidateRetry(for: named, after: refusal))
+            XCTAssertEqual(retry.intent?.selection.quality, .auto)
+            XCTAssertNil(retry.height, "the named candidate's height is not the server's to keep")
+            XCTAssertEqual(retry.qualityAuto, true)
+            XCTAssertNotEqual(retry.requestId, named.requestId)
+            XCTAssertEqual(retry.playbackId, named.playbackId)
+            XCTAssertEqual(retry.intent?.selection.audioTrack, 1)
+        }
+        let stale = APIError.conflict(code: "candidate_identity_absent", message: "not available here")
+        // The viewer's own qualities are not replanned.
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: body(.auto), after: stale))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: body(.original), after: stale))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: body(.manual(height: 1_080)), after: stale))
+        // Other conflicts and statuses keep the existing path.
+        XCTAssertNil(PlayerController.staleCandidateRetry(
+            for: named, after: APIError.conflict(code: "owner_changed", message: "moved")))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: named, after: APIError.http(409)))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: named, after: APIError.http(400)))
+    }
+
     func testRelativeSeeksAccumulateFromTheLatestTargetAndClampToTheFilm() {
         var state = PlayerSeekState()
 
