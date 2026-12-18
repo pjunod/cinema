@@ -2801,6 +2801,7 @@ assert.equal(context.ACT_TIMER, null);
                         "Reauthenticate original native cases before executing the pending selection",
                         "Require native TV navigation journeys",
                         "Preserve TV navigation evidence including failures",
+                        "Preserve short-lived TV diagnostics",
                     }:
                         guard = workflow_step_scalar(step, "if")
                         for tv_adopted in (False, True):
