@@ -5,3 +5,11 @@ source = "clients/apple/Sources/BingeViews.swift"
 source_anchor = 'if self.request?.id == request.id { close() }'
 test = "clients/apple/Tests/BingeModelTests.swift"
 test_anchor = "func testADialogsWriteOutlivesItsDialogAndIsSaidWhereItWasOpened() async throws {"
+
+[[fixes]]
+id = "apple.binge-pip-autoplay-and-late-skip"
+commits = ["4ac803570362cc8c773466196b2b956e1fe235b7"]
+source = "clients/apple/Sources/PlayerView.swift"
+source_anchor = "pictureInPicture && autoplay && playable ? .playNow : .showCard"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testAnEpisodeEndingInPictureInPictureWithAutoplayPlaysTheNextOneThere() {"
