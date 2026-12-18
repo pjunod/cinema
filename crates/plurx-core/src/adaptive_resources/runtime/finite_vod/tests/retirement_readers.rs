@@ -466,12 +466,12 @@ async fn produce_native_indexed_s(
 #[cfg(target_arch = "x86_64")]
 #[tokio::test]
 #[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
-async fn bounded_native_indexed_s_quarantine_closes_without_adopt() {
+async fn bounded_native_indexed_s_startup_disposes_without_serving() {
     use crate::adaptive_resources::runtime::finite_vod::RetainedExitOriginal;
     use crate::adaptive_resources::runtime::operations::finite_retained_exit::RetainedExitRecord;
     use crate::resource_custody::InstallationContext;
 
-    const PREVIOUS_OWNER_DIR: &str = "PLURX_TEST_INDEXED_QUARANTINE_PREVIOUS_OWNER_DIR";
+    const PREVIOUS_OWNER_DIR: &str = "PLURX_TEST_INDEXED_DISPOSAL_PREVIOUS_OWNER_DIR";
     let delegated = std::path::PathBuf::from(
         std::env::var_os("PLURX_TEST_FINITE_NATIVE_ROOT").expect("explicit isolated finite root"),
     );
@@ -496,7 +496,7 @@ async fn bounded_native_indexed_s_quarantine_closes_without_adopt() {
     std::fs::create_dir_all(&parent).unwrap();
     let root = FixtureRoot(tempfile::tempdir_in(parent.canonicalize().unwrap()).unwrap());
     let test = format!(
-        "{}::bounded_native_indexed_s_quarantine_closes_without_adopt",
+        "{}::bounded_native_indexed_s_startup_disposes_without_serving",
         module_path!().split_once("::").unwrap().1,
     );
     let child = tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -535,20 +535,30 @@ async fn bounded_native_indexed_s_quarantine_closes_without_adopt() {
             assert_eq!(holders, 0);
             record
         };
-    let original_row = read_retained_row();
+    read_retained_row();
     let current = super::super::daemon_owner(
         "finite-cleanup-node".into(),
         "finite-cleanup-cluster".into(),
     );
     let runtime = Arc::new(
         NodeResourceRuntime::open_with_rendition_root(
-            super::super::tests::options(root.path(), current, InstallationContext::Existing),
+            super::super::tests::options(
+                root.path(),
+                current.clone(),
+                InstallationContext::Existing,
+            ),
             root.path().join("renditions"),
         )
-        .expect("normal startup leaves quarantined native IO pending"),
+        .expect("normal startup imports the indexed S for cleanup"),
     );
-    assert!(runtime.recovered_s.lock().unwrap().is_empty());
-    assert!(runtime.recovered_adoptions.lock().unwrap().is_empty());
+    let imported = {
+        let owners = runtime.recovered_s.lock().unwrap();
+        assert_eq!(owners.len(), 1);
+        Arc::clone(owners.values().next().unwrap())
+    };
+    assert!(imported.claim().is_cleanup_only());
+    assert_eq!(runtime.recovered_adoptions.lock().unwrap().len(), 1);
+    assert!(imported.directories.lock().unwrap().is_some());
     assert!(runtime.has_unreconciled_custody());
     assert!(runtime
         .protected_paths()
@@ -556,30 +566,23 @@ async fn bounded_native_indexed_s_quarantine_closes_without_adopt() {
     let original_charge = runtime.accounting().unwrap();
     assert_eq!(original_charge.unknown_held, 1);
     assert_ne!(original_charge.used, ResourceVector::default());
+    let source = imported.claim().media_sources()[0].clone();
+    assert!(
+        runtime
+            .recovered_software_output(
+                "original-finite",
+                &source.media_file_id,
+                &source.object_version,
+                1,
+            )
+            .await
+            .is_err(),
+        "cleanup-only S is never selected for serving"
+    );
 
-    // Only this fixture opts in while owning the checked close below.
-    runtime.begin_indexed_retained_s_quarantine().unwrap();
-    runtime.reconcile_startup_recovery().await.unwrap();
-    assert!(runtime.recovered_adoptions.lock().unwrap().is_empty());
-    let imported = {
-        let owners = runtime.recovered_s.lock().unwrap();
-        assert_eq!(owners.len(), 1);
-        Arc::clone(owners.values().next().unwrap())
-    };
-    assert!(imported.claim().is_indexed_quarantine());
-    assert!(imported.claim().take_target_for_runtime().is_err());
-    assert!(imported.directories.lock().unwrap().is_some());
-    let source = &imported.claim().media_sources()[0];
-    assert!(runtime
-        .recovered_software_output(
-            "original-finite",
-            &source.media_file_id,
-            &source.object_version,
-            1,
-        )
-        .await
-        .is_err());
-
+    // Before adoption takes the directory pair, the original bytes still
+    // verify against their durable commitment, and a same-length change
+    // cannot pass it.
     let (command, producer, fresh_source) =
         crate::adaptive_resources::runtime::finite_vod::cleanup_tests::fresh_indexed_verification_profile(root.path());
     let verify = |cutoff| {
@@ -593,10 +596,7 @@ async fn bounded_native_indexed_s_quarantine_closes_without_adopt() {
     };
     assert!(verify(Instant::now()).is_err());
     verify(deadline()).expect("actual indexed bytes match original durable evidence");
-
     {
-        // A same-inode, same-length change passes the original metadata
-        // checks but cannot pass the stored aggregate commitment.
         use std::os::unix::fs::FileExt;
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -613,31 +613,67 @@ async fn bounded_native_indexed_s_quarantine_closes_without_adopt() {
         file.sync_data().unwrap();
     }
     verify(deadline()).expect("checked verification can retry after a byte mismatch");
+    drop(imported);
 
-    let selection = select_indexed_s_for_exit(&runtime);
-    let RetainedExitOriginal::Imported { owner } = &selection.original else {
-        panic!("only the imported unadopted owner can close");
-    };
-    assert!(Arc::ptr_eq(owner, &imported));
-    let head = selection.identity;
-    let closed = runtime
-        .finish_retained_shutdown(&mut RetainedExitRecord::new(selection), deadline())
+    runtime
+        .reconcile_startup_recovery()
         .await
-        .expect("same imported directory pair closes without adoption");
-    assert!(closed.identity == head);
-    assert!(imported.directories.lock().unwrap().is_none());
-    assert_eq!(read_retained_row(), original_row);
-    let after_close = runtime.accounting().unwrap();
-    assert_eq!(after_close.used, original_charge.used);
-    assert_eq!(after_close.unknown_held, original_charge.unknown_held);
-    assert!(runtime
-        .protected_paths()
-        .any(|path| path == native_child.as_path()));
-    assert!(runtime
+        .expect("startup adopts the indexed S for cleanup and closes it");
+    let disposed = runtime.accounting().unwrap();
+    assert_eq!(disposed.unknown_held, 0);
+    assert_eq!(disposed.used, ResourceVector::default());
+    assert!(!runtime.has_unreconciled_custody());
+    assert!(!runtime.protects_output_path(&native_child));
+    runtime
         .require_no_recovered_output_conflict("original-finite")
-        .is_err());
-    assert!(runtime.has_unreconciled_custody());
-    assert!(native_child.is_dir());
+        .expect("no charged owner remains at the canonical directory");
+    assert!(
+        !native_child.exists(),
+        "the retained close removed the output"
+    );
+    assert_eq!(
+        runtime
+            .recovered_software_output(
+                "original-finite",
+                &source.media_file_id,
+                &source.object_version,
+                1,
+            )
+            .await
+            .unwrap()
+            .map(|_| ()),
+        None,
+        "a refunded key builds fresh"
+    );
+    {
+        let database = rusqlite::Connection::open_with_flags(
+            root.path().join("resource-custody/obligations.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let holders: i64 = database
+            .query_row("SELECT COUNT(*) FROM recovered_s_holders", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            holders, 1,
+            "one durable cleanup adoption preceded the close"
+        );
+    }
+    drop(runtime);
+
+    let again = NodeResourceRuntime::open_with_rendition_root(
+        super::super::tests::options(root.path(), current, InstallationContext::Existing),
+        root.path().join("renditions"),
+    )
+    .expect("the next startup opens");
+    again
+        .reconcile_startup_recovery()
+        .await
+        .expect("nothing is left to reconcile");
+    assert!(!again.has_unreconciled_custody());
+    assert_eq!(again.accounting().unwrap().used, ResourceVector::default());
 }
 
 #[cfg(target_arch = "x86_64")]

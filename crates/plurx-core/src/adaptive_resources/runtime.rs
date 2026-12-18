@@ -342,6 +342,10 @@ impl NodeResourceRuntime {
         {
             self.reconcile_recovered_s_imports(Instant::now() + std::time::Duration::from_secs(30))
                 .await?;
+            self.dispose_cleanup_only_recovered_s(
+                Instant::now() + std::time::Duration::from_secs(30),
+            )
+            .await?;
             self.reconcile_recovered_r_imports(Instant::now() + std::time::Duration::from_secs(30))
                 .await?;
             self.cleanup_recovered_r_outputs(Instant::now() + std::time::Duration::from_secs(30))
