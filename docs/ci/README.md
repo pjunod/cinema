@@ -7,6 +7,7 @@ a document to this folder.
 
 | File | Answers | |
 |---|---|---|
+| [BUILD-STATUS.md](BUILD-STATUS.md) | Whether `main` is currently passing CI and lint, and what its unit coverage is. | live |
 | [GUARDED-RUNNER-ADMISSION.md](GUARDED-RUNNER-ADMISSION.md) | UUID/generation-pinned VM admission, shared target-host mutation lock and accepted isolated manual qualification; automatic supervision remains separately qualified in ci-fleet. | built |
 | [PLURXD-SPLIT-TOOLS.md](PLURXD-SPLIT-TOOLS.md) | What `scripts/plurxd-split` measures for the plurxd crate split: edge-level census, move proofs, static test count, path-keyed registries and cfg(test) helper inventory, and what each slice PR attaches. | built |
 | [RUST-GATE-IMAGE.md](RUST-GATE-IMAGE.md) | The Rust gate's image, pool and parallelism | built |

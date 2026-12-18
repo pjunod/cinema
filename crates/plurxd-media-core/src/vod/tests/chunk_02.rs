@@ -966,6 +966,57 @@ async fn terminal_graphs_compact_immediately_and_route_eviction_is_fair_and_fail
 }
 
 #[tokio::test]
+async fn shared_video_preserves_each_viewers_saved_subtitle_catalog() {
+    use plurx_core::domain::{DownloadedSubtitle, SubtitleStream};
+
+    let base = crate::test_tempdir().expect("base");
+    let (serve, mut file) = serve_on(base.path()).await;
+    create(&serve, &file, "first", "play-a", &settings()).await;
+    let index = file.subtitle_streams.len() as i64;
+    let saved = DownloadedSubtitle {
+        source_size: file.size,
+        source_mtime: file.mtime,
+        provider_file_id: 42,
+        transcription: None,
+        text_translation: None,
+        language: "en".into(),
+        title: "English".into(),
+        hearing_impaired: false,
+        forced: false,
+        vtt: "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello\n".into(),
+    };
+    let id = saved.stable_id();
+    file.subtitle_streams.push(SubtitleStream {
+        index,
+        codec: "webvtt".into(),
+        language: Some(saved.language.clone()),
+        title: Some(saved.title.clone()),
+        default: false,
+        forced: false,
+        hearing_impaired: false,
+    });
+    file.downloaded_subtitles.push(saved);
+    create(&serve, &file, "second", "play-b", &settings()).await;
+    {
+        let sessions = serve.shared.sessions.lock().await;
+        assert!(Arc::ptr_eq(
+            sessions["first"].rendition.as_ref().expect("first video"),
+            sessions["second"].rendition.as_ref().expect("second video")
+        ));
+    }
+    let first = serve.hls_facts("first").await.expect("first viewer");
+    let second = serve.hls_facts("second").await.expect("second viewer");
+    assert!(first.file.downloaded_subtitle(index).is_none());
+    for catalog in [second.file, serve.response_owner_file(&second.response_owner)] {
+        assert_eq!(catalog.subtitle_streams.len(), file.subtitle_streams.len());
+        let track = catalog.downloaded_subtitle(index).expect("saved track");
+        assert_eq!(track.stable_id(), id);
+    }
+    serve.end("first", Terminal::Deleted).await;
+    serve.end("second", Terminal::Deleted).await;
+}
+
+#[tokio::test]
 async fn the_playlist_bytes_are_identical_across_the_sessions_whole_life() {
     let base = crate::test_tempdir().expect("base");
     let (serve, file) = serve_on(base.path()).await;

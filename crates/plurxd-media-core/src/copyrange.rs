@@ -35,11 +35,15 @@ pub(crate) use fill::{fill_copy_gap, CopyGapFill, CopyGapFillError};
 #[cfg(unix)]
 mod meter;
 #[cfg(unix)]
+mod start_window;
+#[cfg(unix)]
+pub(crate) use start_window::{rehearse_start_window, StartWindow, StartWindowRehearsal};
+#[cfg(unix)]
 mod production;
 #[cfg(unix)]
 pub(crate) use observed::admission_charge;
 #[cfg(unix)]
-pub(crate) use production::{CommitWaiter, CopyRangeProduction, DeadlineEnd};
+pub(crate) use production::{CommitWaiter, CopyRangeProduction, DeadlineEnd, ProducedRange};
 
 /// The source read a sparse-cue title lands within before its landing is
 /// verified, unchanged from before copies were charged by what they hold.

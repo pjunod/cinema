@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.local-subtitle-menu"
+commits = ["211986f590c3504fd9835c5cbff3911600ef3cd6"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = "tracks(TrackMenuOrigin.Local)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlayerInputPolicyTest.kt"
+test_anchor = "fun physicalTvSubtitlesOpenTheLocalPanelWhileCompanionKeepsRestrictedChoices()"

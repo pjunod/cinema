@@ -267,6 +267,11 @@ renderer*. Ranking, first admitted wins:
    allows), for a client that decodes it at that channel count, with the
    encoder qualified for that target layout. The channel count is the
    client's decode ceiling (below), not its output's.
+   The 24-bit FLAC and ALAC writers require a measured source map,
+   known channel count and source precision bounded by the codec.
+   The snapshot carries the map through to FFmpeg. The qualification
+   list remains empty after the speaker map and cold seek checks in
+   the [carrier matrix](AUDIO-CARRIER-QUALIFICATION.md).
 4. A core extracted without re-encoding where the bitstream really embeds
    one: `dca_core` for DTS-HD MA/DTS:X carrying a compatible DTS core.
    TrueHD has no embedded AC-3 core (`truehd_core` only strips Atmos

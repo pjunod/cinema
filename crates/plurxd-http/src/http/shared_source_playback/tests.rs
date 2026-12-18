@@ -2,6 +2,10 @@ use super::*;
 use crate::http::hls::PreparedSourcePlaybackResponse;
 use serde_json::json;
 
+mod captions;
+mod census_order;
+mod resume;
+
 /// The Source actor emits this worker result only for a validated pending
 /// title qualification. Its public reply has a closed retry contract.
 #[tokio::test]
@@ -1390,7 +1394,27 @@ async fn sharing_source_http_dolby_vision_stripped_h1_h2_and_confirmed_end() {
 /// slots until the node restarted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_http_refused_claim_settles_end_and_frees_its_registry_slot() {
+    refused_claim_settles_end_and_frees_its_registry_slot(false).await;
+}
+
+/// AC-7 on a direct Start: a receiver that affirms `stage-v1` is told the
+/// Start task's stage for a refusal before any assignment (`claim_refused`),
+/// with the same code and status as one that does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_refusal_before_assignment_names_its_stage_for_an_affirming_receiver() {
+    refused_claim_settles_end_and_frees_its_registry_slot(true).await;
+}
+
+async fn refused_claim_settles_end_and_frees_its_registry_slot(affirm_stage: bool) {
     let mut fixture = real_source_start_fixture_with(SourceFixtureMode::Copy, None).await;
+    if affirm_stage {
+        fixture.headers.insert(
+            super::receiver_presentation::START_REFUSAL_RECEIVER_HEADER,
+            super::receiver_presentation::START_REFUSAL_RECEIVER_HEADER_VALUE
+                .parse()
+                .expect("affirmation header"),
+        );
+    }
     fixture.keep_fixture_membership_stable().await;
     let pause = fixture
         .state
@@ -1447,6 +1471,20 @@ async fn sharing_source_http_refused_claim_settles_end_and_frees_its_registry_sl
     );
     let refusal: Value = serde_json::from_slice(&bytes).expect("typed refusal");
     assert_eq!(refusal["code"], "sharing_start_unavailable");
+    let keys: Vec<_> = refusal
+        .as_object()
+        .expect("object")
+        .keys()
+        .cloned()
+        .collect();
+    if affirm_stage {
+        assert_eq!(keys, ["code", "message", "stage"], "{refusal}");
+        assert_eq!(refusal["stage"], "claim_refused", "{refusal}");
+    } else {
+        // AC-7: without `stage-v1` the body is exactly what an older
+        // receiver's strict decoder reads.
+        assert_eq!(keys, ["code", "message"], "{refusal}");
+    }
     fixture
         .state
         .store
@@ -3104,7 +3142,7 @@ async fn sharing_source_bound_invocation_projects_the_complete_start_response() 
     let session = Uuid::new_v4().to_string();
     let incarnation_id = Uuid::new_v4();
     let incarnation = incarnation_id.to_string();
-    let info = crate::transcode::StartInfo::source_vod_response_for_test(
+    let mut info = crate::transcode::StartInfo::source_vod_response_for_test(
         &session,
         2_000,
         180,
@@ -3194,6 +3232,22 @@ async fn sharing_source_bound_invocation_projects_the_complete_start_response() 
         .start_response(&fixture.state, &info, "not-an-incarnation", 7)
         .await
         .is_err());
+    // The existing Dolby Vision affirmation must not add a local HDR10+
+    // reporting row to the closed shared response, even for generated media.
+    prepared.relay_enhancement();
+    info.hdr10plus_carried = true;
+    info.hdr10plus_generated = true;
+    assert!(matches!(
+        info.kind,
+        crate::transcode::SessionKind::Copy { .. }
+    ));
+    let shared = prepared
+        .start_response(&fixture.state, &info, &incarnation, 7)
+        .await
+        .expect("complete generated Source response");
+    let wire = serde_json::to_value(&shared).expect("serializable Source response");
+    let wire = wire.as_object().expect("Source response fields");
+    assert!(!wire.contains_key("hdr10plus"));
     fixture.shutdown().await;
 }
 /// Every video sample of one delivered media segment, as the Dolby Vision
@@ -6572,7 +6626,7 @@ async fn actual_source_unclocked_start() {
 #[test]
 fn every_typed_source_start_refusal_is_relayable() {
     use SourceStartFailure as F;
-    fn every() -> [F; 18] {
+    fn every() -> [F; 19] {
         // Compile-time completeness: adding a variant breaks this match.
         let _ = |failure: F| match failure {
             F::Unavailable
@@ -6587,6 +6641,7 @@ fn every_typed_source_start_refusal_is_relayable() {
             | F::CopyHevcInspectionFailed
             | F::HevcConfigurationUnsupported
             | F::SourceDeclarationUnsupported(_)
+            | F::CopyRecipeDisagrees(_)
             | F::Capacity
             | F::Conflict
             | F::Unresolved
@@ -6607,6 +6662,7 @@ fn every_typed_source_start_refusal_is_relayable() {
             F::CopyHevcInspectionFailed,
             F::HevcConfigurationUnsupported,
             F::SourceDeclarationUnsupported("bit_depth"),
+            F::CopyRecipeDisagrees("transfer"),
             F::Capacity,
             F::Conflict,
             F::Unresolved,
@@ -6650,6 +6706,26 @@ fn a_source_declaration_refusal_answers_its_own_code_and_condition() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(code, "source_declaration_unsupported");
     assert!(message.contains("bit_depth"), "{message}");
+    assert!(super::SOURCE_START_REFUSAL_CODES.contains(&code));
+}
+
+/// A head that disagrees with the delivery's own copy recipe answers its own
+/// typed 422, not the file-declaration code, and names the condition.
+#[test]
+fn a_copy_recipe_disagreement_answers_its_own_code_and_condition() {
+    let producer =
+        crate::transcode::source_actor::SourceWorkerError::CopyRecipeDisagrees("transfer");
+    let ApiError::Typed {
+        status,
+        code,
+        message,
+    } = SourceStartFailure::from(producer).response()
+    else {
+        panic!("a typed refusal");
+    };
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code, "copy_recipe_disagrees");
+    assert!(message.contains("transfer"), "{message}");
     assert!(super::SOURCE_START_REFUSAL_CODES.contains(&code));
 }
 
@@ -6743,4 +6819,98 @@ fn a_copy_input_limit_reaches_the_receiver_as_its_own_code() {
         ),
         "{answer:?}"
     );
+}
+
+/// AC-7: every stage a Source owner or the Start task can fail at is in the
+/// closed set a refusal may name, so a new stage cannot reach the wire
+/// unlisted, and the receiver's decoder (which drops unlisted stages) agrees.
+#[test]
+fn every_start_stage_an_owner_assigns_is_in_the_closed_stage_set() {
+    let sources = [
+        include_str!("../../../../plurxd-media-core/src/transcode/source_actor.rs"),
+        include_str!("../../../../plurxd-media-core/src/transcode/source_actor/growing.rs"),
+    ];
+    let mut assigned = Vec::new();
+    for source in sources {
+        for marker in ["startup_stage = \"", "*stage = \""] {
+            for (at, _) in source.match_indices(marker) {
+                let rest = &source[at + marker.len()..];
+                assigned.push(&rest[..rest.find('"').expect("closed literal")]);
+            }
+        }
+    }
+    assert!(
+        assigned.len() > 40,
+        "found {} stage literals",
+        assigned.len()
+    );
+    let this = include_str!("../shared_source_playback.rs");
+    let names = &this[this
+        .find("    fn name(&self) -> &'static str {")
+        .expect("name()")..];
+    let names = &names[..names.find("\n    }\n").expect("end of name()")];
+    for (at, _) in names.match_indices("=> \"") {
+        let rest = &names[at + 4..];
+        assigned.push(&rest[..rest.find('"').expect("closed literal")]);
+    }
+    for stage in assigned {
+        assert!(
+            super::SOURCE_START_STAGES.contains(&stage),
+            "stage {stage:?} is assigned but missing from SOURCE_START_STAGES"
+        );
+    }
+}
+
+/// A refusal names its stage only when asked to, only as a typed refusal's
+/// extra field, and only for a stage of the closed set.
+#[test]
+fn a_refusal_names_its_stage_only_for_an_affirmed_listed_stage() {
+    let staged = SourceStartFailure::SourceDeclarationUnsupported("bit_depth")
+        .response_at(Some("growing.copy_head_caps"));
+    let ApiError::TypedDetail {
+        status,
+        code,
+        detail,
+        ..
+    } = staged
+    else {
+        panic!("a staged typed refusal");
+    };
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code, "source_declaration_unsupported");
+    assert_eq!(
+        detail.get("stage"),
+        Some(&Value::from("growing.copy_head_caps"))
+    );
+    assert!(matches!(
+        SourceStartFailure::Unresolved.response_at(None),
+        ApiError::Typed { .. }
+    ));
+    assert!(matches!(
+        SourceStartFailure::Unresolved.response_at(Some("not_a_stage")),
+        ApiError::Typed { .. }
+    ));
+
+    use super::receiver_presentation::{
+        authenticated_receiver_start_refusal_stage as affirmed, START_REFUSAL_RECEIVER_HEADER,
+        START_REFUSAL_RECEIVER_HEADER_VALUE,
+    };
+    let mut headers = axum::http::HeaderMap::new();
+    assert!(!affirmed(&headers));
+    headers.insert(
+        START_REFUSAL_RECEIVER_HEADER,
+        START_REFUSAL_RECEIVER_HEADER_VALUE.parse().expect("header"),
+    );
+    assert!(affirmed(&headers));
+    headers.append(
+        START_REFUSAL_RECEIVER_HEADER,
+        START_REFUSAL_RECEIVER_HEADER_VALUE.parse().expect("header"),
+    );
+    assert!(!affirmed(&headers), "a duplicated affirmation is absent");
+    let mut wrong = axum::http::HeaderMap::new();
+    wrong.insert(
+        START_REFUSAL_RECEIVER_HEADER,
+        "stage-v2".parse().expect("header"),
+    );
+    assert!(!affirmed(&wrong));
 }

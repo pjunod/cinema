@@ -1604,6 +1604,7 @@ final class PlayerController: ObservableObject {
     private var lastMarkerSkipEndMs: Int?
     private var markerOfferLedger = MarkerOfferLedger()
     private var markerAutoSkipLedger = MarkerAutoSkipLedger()
+    private let pgsAppearance = PGSAppearance()
     private var pgsOverlayTrackIndex: Int?
     private var pgsOverlayManifest: PGSOverlayManifest?
     private var pgsOverlayPrepareTask: Task<Void, Never>?
@@ -5530,8 +5531,9 @@ final class PlayerController: ObservableObject {
                                   decoded.width == object.width,
                                   decoded.height == object.height
                             else { throw PGSOverlayError.invalidImage }
-                            try self.storePGSOverlayImage(decoded, for: object.image)
-                            image = decoded
+                            image = try await self.pgsAppearance.adjusted(decoded)
+                            try Task.checkCancellation()
+                            try self.storePGSOverlayImage(image, for: object.image)
                         }
                         if decodedWindowPaths.insert(object.image).inserted {
                             let (bytes, overflow) = image.bytesPerRow
@@ -5562,7 +5564,10 @@ final class PlayerController: ObservableObject {
                     generation: generation,
                     baseMs: itemBaseMs,
                     sourceRange: sourceRange,
-                    cues: rendered
+                    cues: rendered,
+                    appearance: self.pgsAppearance.layout(
+                        for: self.subtitles.first { $0.index == trackIndex }, cues: manifest.cues
+                    )
                 )
                 self.pgsOverlayWindowFailures = 0
                 self.pgsOverlayStatus = .ready
@@ -9266,7 +9271,7 @@ final class PlayerController: ObservableObject {
         let name = quotedAttributeValue(names[ordinal])
         let tag = languageCode(subtitleLanguageTag(track.language))
         let named = options.indices.filter {
-            options[$0].displayName == name && languageCode(options[$0].languageTag) == tag
+            options[$0].renditionName == name && languageCode(options[$0].languageTag) == tag
         }
         // A saved track retains its identity after the AI viewer releases its
         // overlay. A same-language fallback during a later prepared replacement
@@ -9557,7 +9562,9 @@ final class PlayerController: ObservableObject {
         let descriptors = options.map {
             SubtitleRenditionOption(
                 languageTag: $0.extendedLanguageTag,
-                displayName: $0.displayName
+                displayName: $0.displayName,
+                authoredTitles: $0.commonMetadata.filter { $0.commonKey == .commonKeyTitle }
+                    .map { $0.stringValue ?? "" }
             )
         }
         var resolved = false
