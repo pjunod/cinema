@@ -30,8 +30,9 @@ legacy roots. Also out of scope: physical extraction of cluster crates.
 Source installs build the SQLite-only daemon unless the installation is
 configured for a cluster or already holds cluster storage (§3 Cargo); pass
 `--variant cluster` to `deploy/install` (`-Variant cluster` on Windows) or set
-`PLURXD_VARIANT=cluster` to choose it yourself. Release packages and
-containers still include cluster support. On an unconfigured installation,
+`PLURXD_VARIANT=cluster` to choose it yourself; `make docker-up` decides the
+same way for the container it builds. Release packages and published images
+include cluster support. On an unconfigured installation,
 they open native SQLite unless existing storage has cluster admission. If the daemon identifies a legacy private voter, it logs the old
 data path and the retirement path, and starts with an empty native library.
 Take a backup before upgrading if you need the existing library or its history.
@@ -130,11 +131,13 @@ and redoes the daemon wiring at the facade.
   answer to the Dockerfile's `PLURXD_VARIANT` build argument. A standalone
   image carries no `plurx-cluster-check`; the `tv.plurx.plurxd-variant`
   label names the variant and `scripts/shared-image` keys shared builds by
-  it. Fleet images (`scripts/registry-push`) and Linux/macOS/Windows release
-  packages (`validation/release_dockerfile.py` `RELEASE_VARIANT`) still
-  build cluster so they can replace an existing cluster member in place,
-  until the update manifest carries the variant (the next slice of
-  E-1E278B9432). Cluster builds also choose native SQLite for
+  it. The point is compile cost: builds that recur skip the cluster graph.
+  A release is compiled once per version, so fleet images
+  (`scripts/registry-push`) and Linux/macOS/Windows release packages
+  (`validation/release_dockerfile.py` `RELEASE_VARIANT`) stay one full
+  cluster-capable build that serves every installation and every in-app
+  update; a second release variant would double release compiles and split
+  the signed update cohort (owner decision 2026-12-18). Cluster builds also choose native SQLite for
   unconfigured roots without cluster admission. A standalone build given
   cluster configuration refuses to start (`CLUSTER_BUILD_REQUIRED`) rather
   than opening the wrong store. The effort and promotion gates compile both

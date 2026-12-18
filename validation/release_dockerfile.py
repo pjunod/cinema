@@ -85,9 +85,10 @@ SUPPORTED_BINARY_COPIES = (
     ),
 )
 # The runtime copies the cluster tools as a directory the build stage fills
-# only for a cluster build. Release and CI artifacts stay cluster builds, so
-# they can still replace an existing cluster member in place, until the update
-# manifest carries the daemon variant (E-1E278B9432); `--variant standalone`
+# only for a cluster build. A release is compiled once per version and serves
+# every installation, cluster members and in-app updates included, so release
+# and CI artifacts are one full cluster-capable build; it opens native SQLite
+# wherever no cluster is configured (E-1E278B9432). `--variant standalone`
 # renders the SQLite-only set.
 CLUSTER_TOOLS_COPY = "COPY --from=build /cluster-tools/ /usr/local/bin/"
 CLUSTER_TOOLS = ("plurx-cluster-check",)
