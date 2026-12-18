@@ -424,7 +424,7 @@ transcode_dir = {scratch:?}
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .expect("open stopped fixture journal");
-    let prepared: u64 = db
+    let prepared: i64 = db
         .query_row(
             "SELECT count(*) FROM obligations WHERE phase='prepared'",
             [],
