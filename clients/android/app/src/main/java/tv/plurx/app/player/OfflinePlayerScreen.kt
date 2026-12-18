@@ -431,7 +431,7 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
         if (controlsVisible && !infoOpen && failure == null && !nightCovers(coverWindow)) {
             Controls(
                 stage = stage,
-                foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, night.propped, stage.docked && stage !is PlayerStage.Cover)),
+                foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, stage.docked && stage !is PlayerStage.Cover), night.propped) { vm?.setBedsideOnTent(it) },
                 window = stageNode?.let { DpSize(it.width, it.height) } ?: DpSize.Zero,
                 title = record?.title ?: "Downloaded video",
                 subtitle = record?.context,
@@ -489,7 +489,6 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
                 onPlayPause = { if (player.isPlaying) player.pause() else player.play() },
                 onSeekBy = { player.seekTo(clampToKnownDuration(player.currentPosition + it, durationMs)) },
             ),
-            transportShown = controlsVisible && !infoOpen && !settingsOpen,
             onRememberBedside = { vm?.setBedsideOnTent(it) },
         )
         if (settingsOpen && failure == null) {

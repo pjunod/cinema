@@ -5268,8 +5268,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Native SQLite adds three fixture timers.
 "crates/plurxd-http/src/http/desktop_control/tests.rs" = 10
 # The existing preparation budget bounds the local accepted-platform read.
-# The private Android runway poll and timeout share the existing prime deadline
-# and are dropped on the current preparation owner's cancellation.
 "crates/plurxd-http/src/http/developer.rs" = 5
 "crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 7
 # Bound the accepted-platform scheduling hint by the preparation store budget.
@@ -5285,7 +5283,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/hls/link_receipts.rs" = 11
 "crates/plurxd-http/src/http/hls/media_session_restart_tests.rs" = 1
 "crates/plurxd-http/src/http/hls/playlist.rs" = 2
-"crates/plurxd-http/src/http/hls/preparation.rs" = 13
+# The private Android owner lookup, poll and fill share the prime deadline.
+# Cancelling the current preparation drops the bounded wait.
+"crates/plurxd-http/src/http/hls/preparation.rs" = 14
 "crates/plurxd-http/src/http/hls/prepared_link.rs" = 2
 "crates/plurxd-http/src/http/hls/processed_upgrade.rs" = 3
 "crates/plurxd-http/src/http/hls/processed_upgrade_qualification.rs" = 2

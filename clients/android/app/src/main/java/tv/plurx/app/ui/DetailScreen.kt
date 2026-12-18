@@ -116,6 +116,7 @@ import tv.plurx.app.player.preplaySubtitleNotice
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
+import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.SurfaceHi
 import tv.plurx.app.data.offline.OfflineBooks
@@ -377,7 +378,7 @@ internal fun DetailContent(
                             Text(metaLine(item, best?.duration_ms ?: durationMs), color = Muted, style = MaterialTheme.typography.bodySmall)
                             best?.let { file ->
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    detailMediaFacts(file).forEach { MediaFactChip(it) }
+                                    detailMediaFacts(file).forEach { MediaFactChip(it, ground = Bg) }
                                 }
                                 if (item.isPlayableVideo) Text(englishAvailability(file), color = Muted, style = MaterialTheme.typography.bodySmall)
                             }
@@ -1445,7 +1446,7 @@ private fun TrackChoiceRow(
         Text(
             label,
             modifier = Modifier.weight(1f),
-            color = if (enabled) Color(0xFFECECEF) else Muted,
+            color = if (enabled) OnBg else Muted,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             style = MaterialTheme.typography.bodyMedium,
             maxLines = 2,

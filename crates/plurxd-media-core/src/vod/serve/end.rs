@@ -1,6 +1,15 @@
 use super::*;
 use crate::fragment_index_cluster::HeldSource as _;
 
+impl PreparedVodRunway<'_> {
+    /// Request the next missing entry and verify the contiguous private bytes.
+    pub async fn prepare(&self, interval_ms: std::ops::Range<i64>) -> bool {
+        self.serve
+            .prepared_interval_is_ready(self.session_id, &self.owner, self.incarnation, interval_ms)
+            .await
+    }
+}
+
 impl VodServe {
     /// A cache offer never creates a rendition or starts a producer. Only an
     /// already resolved exact recipe with a complete durable manifest can
@@ -744,9 +753,19 @@ impl VodServe {
         })
     }
 
-    /// Check a half-open film interval against the exact private scalar VOD
-    /// attachment. This is a snapshot of locally readable output. Durable
-    /// activation and client buffering are separate steps owned by the caller.
+    async fn set_runway_frontier(rendition: &Rendition, session_id: &str, frontier: Option<u32>) {
+        let mut readers = rendition.readers.lock().await;
+        if let Some(reader) = readers
+            .get_mut(session_id)
+            .filter(|reader| reader.preparation_frontier != frontier)
+        {
+            reader.preparation_frontier = frontier;
+            rendition.kick();
+        }
+    }
+
+    /// Drive the private reader at the first hole in the requested film interval.
+    /// Only locally readable contiguous bytes prove readiness.
     pub(crate) async fn prepared_interval_is_ready(
         &self,
         session_id: &str,
@@ -810,27 +829,27 @@ impl VodServe {
                 Err(_) => false,
             },
         };
-        if !init_ready {
-            return false;
-        }
         for index in first..rendition.plan.len() as u32 {
             let Some(entry) = rendition.plan.entry(index) else {
                 return false;
             };
             let start = u128::from(entry.start_ticks) * 1_000;
             let end = u128::from(entry.end_ticks()) * 1_000;
-            if start > covered_through
-                || end <= covered_through
-                || !self
-                    .open_materialized(rendition, index, &delivery)
-                    .await
-                    .is_ok_and(|segment| segment.is_some_and(|segment| segment.len > 0))
+            if start > covered_through || end <= covered_through {
+                return false;
+            }
+            if !self
+                .open_materialized(rendition, index, &delivery)
+                .await
+                .is_ok_and(|segment| segment.is_some_and(|segment| segment.len > 0))
             {
+                Self::set_runway_frontier(rendition, session_id, Some(index)).await;
                 return false;
             }
             covered_through = end;
             if covered_through >= required_end {
-                return true;
+                Self::set_runway_frontier(rendition, session_id, None).await;
+                return init_ready;
             }
         }
         false

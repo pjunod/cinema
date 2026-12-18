@@ -1918,7 +1918,7 @@ private fun PlayerContent(
         if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null) && !nightCovers(coverWindow)) {
             Controls(
                 stage = stage,
-                foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, night.propped, stage.docked && stage !is PlayerStage.Cover)),
+                foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, stage.docked && stage !is PlayerStage.Cover), night.propped, vm::setBedsideOnTent),
                 window = stageNode?.let { DpSize(it.width, it.height) } ?: DpSize.Zero,
                 onNextEpisode = tabletopNext?.let { next -> { playNext(next) } },
                 onShowCompanion = if (companionHidden) { { vm.setPlayerCompanion(true) } } else null,
@@ -2043,7 +2043,6 @@ private fun PlayerContent(
                 positionMs = positionMs, durationMs = plan.durationMs, isPlaying = isPlaying,
                 onPlayPause = { controller.playPause() }, onSeekBy = controller::seekBy,
             ),
-            transportShown = controlsVisible && panel == null,
             onRememberBedside = vm::setBedsideOnTent,
         )
 
@@ -2452,7 +2451,7 @@ internal fun Controls(
                     hasFacts = mediaFacts.isNotEmpty() || enhancementStatus != null || marquee && playbackMethod != null,
                     action = pad?.takeIf { !it.on && !switchInRow }?.let(::touchpadSwitch),
                 ) {
-                    mediaFacts.forEach { if (marquee) tv.plurx.app.ui.QualityPill(it, VideoChrome.text) else MediaFactChip(it) }
+                    mediaFacts.forEach { if (marquee) tv.plurx.app.ui.QualityPill(it, VideoChrome.text) else MediaFactChip(it, ground = VideoChrome.background) }
                     if (marquee) playbackMethod?.let { tv.plurx.app.ui.PlaybackMethodBadge(it, playbackReasons, VideoChrome) }
                     enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, onViewJob = onViewJob) }
                 }
@@ -2524,7 +2523,7 @@ internal fun Controls(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    mediaFacts.forEach { fact -> MediaFactChip(fact) }
+                    mediaFacts.forEach { fact -> MediaFactChip(fact, ground = VideoChrome.background) }
                     enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, onViewJob = onViewJob) }
                 }
             }

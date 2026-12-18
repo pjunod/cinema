@@ -325,7 +325,7 @@ internal fun readerPageLabel(pages: List<Int>, pageCount: Int): String =
  * the spread together, 1x to 4x, as the single page does.
  */
 @Composable
-private fun PdfSpread(bitmaps: List<Bitmap>, spread: ReaderSpread, foldStart: androidx.compose.ui.unit.Dp, foldEnd: androidx.compose.ui.unit.Dp) {
+internal fun PdfSpread(bitmaps: List<Bitmap>, spread: ReaderSpread, foldStart: androidx.compose.ui.unit.Dp, foldEnd: androidx.compose.ui.unit.Dp) {
     var zoom by remember(spread) { mutableFloatStateOf(1f) }
     var pan by remember(spread) { mutableStateOf(Offset.Zero) }
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {

@@ -27,6 +27,8 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.unit.Density
@@ -176,17 +178,13 @@ class NightViewsLayoutTest {
                             PlayerDockBackdrop(stage)
                             Controls(
                                 stage = stage, window = window,
-                                foldOptions = nightPlayerOptions(nightOptions(hinge = true, coverWindow = true, propped = !case.timer, docked = false)),
+                                foldOptions = nightPlayerOptions(nightOptions(hinge = true, coverWindow = true, docked = false), propped = !case.timer) {},
                                 title = "The Causeway", subtitle = "S1 E5",
                                 positionMs = 121_000, durationMs = 3_726_000, isPlaying = true, requestInitialFocus = false,
                                 onClose = {}, onPlayPause = {}, onSeekBack30 = {}, onSeekBack = {}, onSeekForward = {}, onSeekForward30 = {},
                                 onScrub = {}, onScrubEnd = {}, onTracks = {}, onSettings = {}, onInfo = {}, onPip = {},
                                 marquee = case.marquee,
                             )
-                            // Propped: the labelled offer in the picture's corner.
-                            if (!case.timer) Box(Modifier.fillMaxSize()) {
-                                BedsideOffer(onClick = {}, modifier = Modifier.align(Alignment.TopEnd).padding(top = 12.dp, end = 12.dp))
-                            }
                         }
                     }
                 }
@@ -236,7 +234,33 @@ class NightViewsLayoutTest {
         compose.onNodeWithContentDescription("Listen with the picture off").assertExists()
         check(Case("cover-transport-standard", View.CoverTransport, marquee = false))
         check(Case("cover-transport-large-text", View.CoverTransport, fontScale = 1.5f))
-        check(Case("cover-transport-propped-offer", View.CoverTransport, timer = false))
+        check(Case("cover-transport-propped", View.CoverTransport, timer = false))
+        // Each option draws its word under its icon, inside its own button.
+        val labels = compose.onAllNodesWithTag("player-option-label", useUnmergedTree = true).fetchSemanticsNodes().map(::bounds)
+        listOf("Bedside view", "Listen with the picture off").forEach { name ->
+            val button = bounds(compose.onNode(hasContentDescription(name) and hasClickAction()).fetchSemanticsNode())
+            assertTrue("$name has no word under its icon", labels.any { button.contains(it.topLeft) && button.contains(it.bottomRight - androidx.compose.ui.geometry.Offset(1f, 1f)) })
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w462dp-h393dp-land-xxhdpi")
+    fun coverTransportWithHugeText() {
+        check(Case("cover-transport-huge-text", View.CoverTransport, fontScale = 2f))
+    }
+
+    // Narrower covers: the labelled options give up width down to their 48 dp targets.
+    @Test
+    @Config(qualifiers = "w430dp-h388dp-land-xxhdpi")
+    fun coverTransportOnANarrowerCover() {
+        check(Case("cover-transport-430", View.CoverTransport))
+        check(Case("cover-transport-430-large-text", View.CoverTransport, fontScale = 1.5f))
+    }
+
+    @Test
+    @Config(qualifiers = "w408dp-h388dp-land-xxhdpi")
+    fun coverTransportOnTheNarrowestCoverItFits() {
+        check(Case("cover-transport-408", View.CoverTransport))
     }
 
     // The clamshell's inner screen: Listen chosen with the phone open.
