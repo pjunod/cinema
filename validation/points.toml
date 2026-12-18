@@ -967,6 +967,7 @@ paths = [
   "tests/operations/test_cluster_facade_ratchet.py",
   "crates/plurxd-http/src/http/cluster.rs",
   "crates/plurxd-http/src/http/mod.rs",
+  "crates/plurxd-http/src/http/job_quarantine.rs",
   "crates/plurxd-http/src/http/internal_activity.rs",
   "crates/plurxd-http/src/http/internal_media.rs",
   "crates/plurxd-http/src/http/transcode_copies.rs",
