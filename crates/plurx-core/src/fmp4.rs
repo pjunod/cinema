@@ -6896,6 +6896,9 @@ struct MediaTime {
     /// Video ticks to add to every `tfdt`. Learned from the first fragment
     /// that carries video; `None` until one arrives.
     delta: Option<i64>,
+    /// Learned from a lead-in fragment's indexed time, so the first planned
+    /// picture must still be found exactly at `start_ticks`.
+    check_start: bool,
 }
 
 /// The boundaries a plan already decided, in film time.
@@ -7173,9 +7176,11 @@ impl PlannedAudioSegmenter {
     }
 }
 
+mod copied_audio;
 mod finish_budget;
 mod finite_segmenter;
 mod prefix_budget;
+pub use copied_audio::{CopiedAudioClock, MIN_LOCATE_RUN};
 pub use finite_segmenter::FiniteSegmenterLimits;
 
 /// Existing segment presentation rule, shared without changing legacy EXTINF.
@@ -7404,6 +7409,7 @@ pub struct Segmenter {
     media_time: Option<MediaTime>,
     boundaries: Option<Boundaries>,
     encoded_audio_boundaries: bool,
+    copied_audio: Option<copied_audio::CopiedAudio>,
     counts: SegmentCounts,
     retain_hevc_parameter_sets: bool,
 }
@@ -7424,6 +7430,7 @@ impl Segmenter {
             media_time: None,
             boundaries: None,
             encoded_audio_boundaries: false,
+            copied_audio: None,
             counts: SegmentCounts::default(),
             retain_hevc_parameter_sets: false,
         }
@@ -7564,6 +7571,7 @@ impl Segmenter {
         segmenter.media_time = Some(MediaTime {
             start_ticks,
             delta: None,
+            check_start: false,
         });
         Ok(segmenter)
     }
@@ -7650,7 +7658,8 @@ impl Segmenter {
                 ));
             }
         }
-        self.on_film_time(&mut fragment)?;
+        self.on_film_time_at(&mut fragment, None)?;
+        self.place_copied_audio(&mut fragment)?;
         let class = classify(&fragment, &self.init);
         self.counts.fragments += 1;
         if class == CutClass::Unparseable {
@@ -7665,6 +7674,13 @@ impl Segmenter {
         });
         let published = match cut {
             Some(reason) => {
+                let carry = match self.boundaries.as_ref() {
+                    Some(plan) if self.copied_audio.is_some() => {
+                        let boundary = plan.starts[self.entry_after(plan)];
+                        self.split_copied_audio(&mut fragment, boundary)?
+                    }
+                    _ => Vec::new(),
+                };
                 if self.encoded_audio_boundaries {
                     let plan = self.boundaries.as_ref().expect("encoded plan");
                     let boundary = plan.starts[self.entry_after(plan)];
@@ -7706,7 +7722,12 @@ impl Segmenter {
                         self.pending.push(prefix);
                     }
                 }
-                Some(self.flush(reason)?)
+                let published = self.flush(reason)?;
+                for units in carry {
+                    self.pending_bytes += units.len();
+                    self.pending.push(units);
+                }
+                Some(published)
             }
             None => None,
         };
@@ -7811,7 +7832,7 @@ impl Segmenter {
 
     /// A fragment's video decode time, on the film's timeline.
     ///
-    /// After [`Segmenter::on_film_time`] the fragment already carries it; this
+    /// After [`Segmenter::on_film_time_at`] the fragment already carries it; this
     /// only picks the video track out.
     fn film_time_of(&self, fragment: &Fragment) -> Option<u64> {
         self.init
@@ -7874,6 +7895,7 @@ impl Segmenter {
     /// video remains intact, every encoded sample is copied verbatim, and the
     /// tail stays within the same duration ceiling as the rest of the stream.
     pub fn finish(&mut self) -> Result<Vec<Published>, Fmp4Error> {
+        self.finish_copied_audio()?;
         if self.pending.is_empty() {
             return Ok(Vec::new());
         }
@@ -7960,7 +7982,14 @@ impl Segmenter {
     /// leading audio-only fragments on ffmpeg's clock inside a segment whose
     /// video is on the film's is a multi-second A/V split that [`merge`]'s
     /// discontinuity repair would partly absorb and partly not count.
-    fn on_film_time(&mut self, fragment: &mut Fragment) -> Result<(), Fmp4Error> {
+    ///
+    /// `anchor` is the indexed film time of a lead-in fragment's video, used
+    /// in place of `start_ticks`; every later picture must then agree with it.
+    fn on_film_time_at(
+        &mut self,
+        fragment: &mut Fragment,
+        anchor: Option<u64>,
+    ) -> Result<(), Fmp4Error> {
         let Some(media) = self.media_time else {
             return Ok(());
         };
@@ -7979,7 +8008,7 @@ impl Segmenter {
                 // the wire: a source whose decode times sit above 2^63 would
                 // otherwise overflow the subtraction and place the whole
                 // generation at a time of the wrong sign.
-                let delta = i128::from(media.start_ticks) - i128::from(base);
+                let delta = i128::from(anchor.unwrap_or(media.start_ticks)) - i128::from(base);
                 let delta = i64::try_from(delta).map_err(|_| {
                     Fmp4Error::Unsupported(format!(
                         "this generation's first decode time is {base}, which is \
@@ -7991,6 +8020,7 @@ impl Segmenter {
                 self.refuse_if_any_track_lands_before_zero(fragment, delta)?;
                 if let Some(media) = self.media_time.as_mut() {
                     media.delta = Some(delta);
+                    media.check_start = anchor.is_some();
                 }
                 // Everything that arrived before the anchor moves with it.
                 let mut pending = std::mem::take(&mut self.pending);
@@ -8002,7 +8032,24 @@ impl Segmenter {
             }
         };
         self.shift(fragment, learned);
-        Ok(())
+        let Some(placed) = self.film_time_of(fragment) else {
+            return Ok(());
+        };
+        let expected = match (anchor, self.media_time.as_mut()) {
+            (Some(anchor), _) => Some(anchor),
+            (None, Some(media)) if media.check_start => {
+                media.check_start = false;
+                Some(media.start_ticks)
+            }
+            _ => None,
+        };
+        match expected {
+            Some(expected) if expected != placed => Err(Fmp4Error::Unsupported(format!(
+                "a picture placed at film time {placed} is indexed at {expected}; the \
+                 lead-in and the plan disagree"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// Add one generation's shift to every track of one fragment.

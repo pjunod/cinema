@@ -288,6 +288,82 @@ pub fn source_with_eac3_audio() -> PathBuf {
     path
 }
 
+/// The `closed-gop` video with a 48 kHz TrueHD track in Matroska: 40-sample
+/// access units on a millisecond clock, so two units often share one tick.
+pub fn source_with_truehd() -> PathBuf {
+    let src = source("closed-gop");
+    let path = fixture_dir().join("truehd.mkv");
+    publish_fixture_if_absent(&path, "truehd.mkv", |temporary| {
+        run(Command::new(ffmpeg())
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&src)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=12",
+            ])
+            .args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"])
+            .args(["-c:a", "truehd", "-strict", "experimental", "-ac", "2"])
+            .args(["-shortest", "-f", "matroska"])
+            .arg(temporary));
+    });
+    path
+}
+
+/// The production remux pipe with copied audio, opened the way a producer
+/// generation opens it (`copy_input_seek_args`, no `-copyts`).
+pub fn copied_audio_pipe(source: &Path, seconds: f64) -> Vec<u8> {
+    run(Command::new(ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error"])
+        .args(crate::transcode::copy_input_seek_args(seconds))
+        .arg("-i")
+        .arg(source)
+        .args([
+            "-map_chapters",
+            "-1",
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-sn",
+        ])
+        .args(["-c:v", "copy", "-tag:v", "hvc1"])
+        .args(["-bsf:v", "filter_units=remove_types=32-34"])
+        .args(["-c:a", "copy", "-strict", "experimental"])
+        .args(["-avoid_negative_ts", "make_zero"])
+        .args([
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+        ])
+        .args(["-use_editlist", "0", "-f", "mp4", "pipe:1"]))
+}
+
+/// The source's first audio track as copy evidence: each packet's SHA-256
+/// and size, in order.
+pub fn source_audio_units(source: &Path) -> Vec<([u8; 32], u32)> {
+    let probe = run(Command::new(ffprobe())
+        .args(["-v", "error", "-select_streams", "a:0", "-show_packets"])
+        .args([
+            "-show_entries",
+            "packet=size,data_hash",
+            "-show_data_hash",
+            "sha256",
+        ])
+        .args(["-of", "csv=p=0"])
+        .arg(source));
+    String::from_utf8(probe)
+        .expect("ffprobe text")
+        .lines()
+        .map(|line| {
+            let (size, hash) = line.split_once(',').expect("size,hash");
+            let mut digest = [0; 32];
+            hex::decode_to_slice(hash.trim_start_matches("SHA256:"), &mut digest).expect("sha256");
+            (digest, size.parse().expect("size"))
+        })
+        .collect()
+}
+
 /// Keep the authored HDR10 video and mux a six-channel 48 kHz E-AC-3 encode.
 pub fn rolling_hdr10_with_eac3() -> Vec<u8> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
