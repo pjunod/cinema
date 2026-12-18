@@ -61,7 +61,8 @@ def main_promotion_gate(**outputs):
         script_lines.append(line)
     values = dict(PAPERWORK_RESULT="success", SCOPE_RESULT="success", STRUCTURE_RESULT="success",
                   PREFLIGHT_RESULT="success",
-                  WORKER_CONTROL_RESULT="success", RUST_UNITS_REQUIRED="true", RUST_UNITS_RESULT="success",
+                  WORKER_CONTROL_RESULT="success", WORKER_CONTROL_REQUIRED="true",
+                  RUST_UNITS_REQUIRED="true", RUST_UNITS_RESULT="success",
                   RUST_RESULT="skipped", WEB_RESULT="skipped", APPLE_RESULT="skipped", ANDROID_RESULT="skipped")
     values.update(outputs)
     environment = os.environ.copy()
