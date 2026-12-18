@@ -9,18 +9,22 @@ needed.
 
 ```bash
 # 1. Start the server (pick one)
+make install                                 # native service + tray on this machine (auto-detects OS)
+make install-docker                          # Compose stack built from this checkout
+make pi-setup                                # Raspberry Pi 5: Docker server + HDMI player
+# ...or by hand with Compose:
 cd deploy && cp docker-compose.override.example.yml docker-compose.override.yml
 $EDITOR docker-compose.override.yml         # set your media mounts (host:container:ro) + GPU
 cd .. && make docker-up                        # builds from source; stamps the commit
-# ...or bare metal / dev:
-cargo run -p plurxd                          # serves http://localhost:32400
+# ...or dev:
+make run                                     # cargo run -p plurxd; serves http://localhost:32400
 
 # 2. Open the web app and create the admin account
 open http://localhost:32400                  # first launch = setup screen
 
 # 3. Add a library (Settings → Libraries → Add & scan)
 #    Name: Movies   Kind: Movies   Path: /media/movies
-#    Kinds: Movies · TV Shows · Anime · Home videos & photos
+#    Kinds: Movies · TV Shows · Anime · Books & audiobooks · Home videos & photos · Recordings
 #    Paths are what the SERVER sees — under Docker that's the CONTAINER path.
 
 # 4. (Optional) add a TMDB key for movie/TV posters
@@ -29,6 +33,12 @@ open http://localhost:32400                  # first launch = setup screen
 
 # 5. Press play. Open the Stats overlay (ⓘ or press i) to see how it's serving.
 ```
+
+Installers are driven by `deploy/install <auto|linux|macos|windows|docker|binary>`
+(`--dry-run` prints every step; `--binary PATH` installs a prebuilt `plurxd`).
+Undo with `make uninstall` or `make uninstall-docker`; data and config stay.
+Pi helpers: `make pi-upgrade`, `make pi-status`, `make pi-uninstall`
+([deploy/README.md](../deploy/README.md#raspberry-pi-5--automated-setup)).
 
 ## 2. Day to day (development)
 
@@ -53,6 +63,8 @@ make coverage   # line coverage via cargo-llvm-cov → lcov.info
 make hooks      # pre-commit lint + pre-push paperwork
 make paperwork  # index rows, mobile versions, names, Regression-Test — seconds
 make docker     # build the container image
+make web-check  # web app checks (see make help for the browser-check targets)
+make apple-test android-test  # client suites on a host that has the toolchains
 ```
 
 `make check` is the mandatory baseline inside every standard validation run.
@@ -64,7 +76,8 @@ hook run with `git commit --no-verify`. The pre-push hook runs `scripts/paperwor
 point selection, evidence, and why the UI “golden” is a reviewed structural
 answer key rather than a screenshot. Pushing a version tag
 (`git tag v0.1.0 && git push --tags`) builds and publishes a multi-arch image
-to `forge.lan:3000/noirr/plurxd`.
+to `forge.lan:3000/noirr/plurxd`. Releases are cut as described in
+[RELEASING.md](RELEASING.md).
 
 Large projects use one temporary integration branch so each task pays for
 compilation rather than release qualification. The full operating contract is
@@ -126,13 +139,15 @@ curl -s localhost:32400/readyz             # storage reachable?
 curl -s localhost:32400/metrics            # uptime, active transcodes, counts
 docker compose logs -f plurxd              # or: journalctl -u plurxd -f
 PLURX_LOG=plurxd::transcode=debug plurxd run   # loud logs for one subsystem
+plurxd healthcheck                         # same /readyz probe the container uses
+plurxd cluster status --token-file ~/.plurx-admin-token   # rollout verdict (also: cluster backup, cluster support-bundle)
 stat -c '%g' /dev/dri/renderD128           # the render group id for group_add
 ```
 
 | If… | Then… |
 |---|---|
 | Scan finds 0 files | The path isn't what the **server** sees — match the Docker mount |
-| Won't play, "file missing" | The share is unmounted; remount (plurx refuses a dead player on purpose) |
+| Won't play, "file missing" | The share is unmounted; remount (Cinema refuses a dead player on purpose) |
 | `pull access denied` | Build from source: `docker compose up -d --build` |
 | TCP 32400 already in use | `PLURX_HTTP_PORT=<n>` in `deploy/.env`; use that port in the client address |
 | GDM port conflict | `PLURX_GDM_PORT=<n>` (a running Plex owns 32414) |
@@ -159,10 +174,10 @@ application does on every import.
 #    The secret comes back exactly once; there is no way to read it again.
 curl -s localhost:32400/api/v1/keys \
   -H "Authorization: Bearer $PLURX_ADMIN_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"name":"monarr","scopes":["scan:trigger","status:read"]}'
+  -d '{"name":"monarr","scopes":["scan:trigger","status:read","playback:read"]}'
 # → {"id":1,"name":"monarr",…,"key_secret":"plx_…"}   ← paste into Curator
 
-# 2. Tell plurx a file landed. The path is what the PLURX process sees.
+# 2. Tell Cinema a file landed. The path is what the Cinema process sees.
 curl -s localhost:32400/api/v1/scan \
   -H "Authorization: Bearer plx_…" -H 'Content-Type: application/json' \
   -d '{"path":"/media/movies/Heat (1995)","ids":{"tmdb":949},"hint":"movie",
@@ -175,7 +190,7 @@ curl -s localhost:32400/api/v1/scan \
 | If… | Then… |
 |---|---|
 | `403` | The key is valid but lacks the scope — mint it with `scan:trigger` |
-| `422` listing roots | The path exists for the caller but not for plurx — compare the roots in the response against the two containers' mounts |
+| `422` listing roots | The path exists for the caller but not for Cinema — compare the roots in the response against the two containers' mounts |
 | `202` every time | That library is scanning; the request is queued, not lost — poll the `request_id` |
 | Item appears, stays named after the file | Enrichment has no TMDB key (Settings → Metadata); the scan itself worked |
 
@@ -183,8 +198,8 @@ Runbook, with Curator's side too: [OPERATIONS.md](OPERATIONS.md).
 
 ## 5. Turning on Live TV (one HDHomeRun)
 
-Off on every install, always compiled — there is nothing to rebuild. Two steps,
-in this order: probe the device, *then* enable it.
+Off on every install, always compiled — there is nothing to rebuild. Configure,
+probe the device, *then* enable it (Settings → Live TV does the same in the UI).
 
 ```bash
 TOKEN=$PLURX_ADMIN_TOKEN   # an ADMIN personal access token (§4)
@@ -219,10 +234,10 @@ curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 | If… | Then… |
 |---|---|
 | `owner_network` fails, rest green | the **owner node** cannot reach the tuner — VLAN/Docker network, wrong address, or a redirect. Test from the owner: `curl http://<device>/discover.json` |
-| `lineup` fails | scan channels **on the HDHomeRun**; plurx never scans for it |
+| `lineup` fails | scan channels **on the HDHomeRun**; Cinema never scans for it |
 | `session_limit` fails | `live_tv_max_sessions` exceeds the device's own tuner count |
 | `409` on a PUT | refetch `/api/v1/settings` for the current generation and retry — never force |
-| `tuner_capacity` with tuners free | another HDHomeRun app took one after plurx checked. Retry later |
+| `tuner_capacity` with tuners free | another HDHomeRun app took one after Cinema checked. Retry later |
 | Channel listed, no "Watch live" | DRM-flagged, or a support state this build does not know. No licensed DRM path exists |
 
 Accept it against your actual tuner (occupies tuners for a few minutes, touches
@@ -239,15 +254,16 @@ Runbook, with the owner-move procedure: [OPERATIONS.md](OPERATIONS.md).
 
 | Thing | Where |
 |---|---|
-| Web app + API | `http://<host>:32400` |
+| Web app + API | `http://<host>:32400` (optional HTTPS on `32443`, Settings → System; HTTP then redirects to it) |
+| Jellyfin-client facade | `http://<host>:8096` (off until Settings → Integrations → *Allow Jellyfin clients* is on) |
 | GDM discovery | UDP `32414` (movable host-side via `PLURX_GDM_PORT`) |
 | Live TV device (outbound, from the owner node) | TCP `80` (`discover.json`, and `lineup.json` unless the device advertises it on 5004) and TCP `5004` (stream) on the configured tuner |
 | Live TV guide (outbound, owner node, only with a guide source set) | `https` to `api.hdhomerun.com`, or to the XMLTV URL you configured. None at all while the source is `off`, which is the default |
 | Data (db, artwork, transcode cache) | `PLURX_DATA_DIR` (default `./data`; Docker bind mount `${PLURX_DATA:-/srv/plurx}` → `/var/lib/plurx`) |
 | Config file | `./plurx.toml` → `/etc/plurx/plurx.toml` (or `PLURX_CONFIG`) |
 | Runtime settings (TMDB key, libraries, users) | In the database, edited in Settings — not the config file |
-| Deploy templates | [`deploy/`](../deploy) — Compose, systemd, launchd (macOS), Unraid |
-| Crates | `plurx-core` (domain + Store) · `plurxd` (HTTP daemon + web app) · `plurx-compat-plex` (Plex façade) |
+| Deploy templates | [`deploy/`](../deploy) — Compose, systemd, launchd (macOS), Windows service, Pi setup, Unraid |
+| Crates | `plurx-core` (domain + Store) · `plurxd` (daemon entry + web app) · `plurxd-http`, `plurxd-playback`, `plurxd-media*`, `plurxd-cluster`, `plurxd-admission` (server layers) · `plurx-compat-plex` / `plurx-compat-jellyfin` (client façades) · `plurx-notification-broker` · `plurx-tray` (desktop tray). Map: [ARCHITECTURE.md](ARCHITECTURE.md) |
 
 ## Reference — env vars
 
@@ -300,7 +316,7 @@ the credential it takes, and what comes back.
 | `/api/v1/scan` | "Index exactly this path" for another application (scoped key, `scan:trigger`) |
 | `POST /api/v1/libraries/{id}/root-identity/reset` | Accept an operator-verified replacement for a library mount |
 | `POST /api/v1/system/search-index/rebuild` | Rebuild the node-local search index (admin) |
-| `/api/v1/keys` | Mint/list/edit/revoke scoped API keys (admin token) |
+| `/api/v1/keys` | Mint/list/edit/replace/revoke scoped API keys (admin; scopes `scan:trigger`, `status:read`, `playback:read`) |
 | `/api/v1/me/access-tokens` | Your personal access tokens: mint (password re-entered), list, rename, re-date, replace, revoke |
 | `/api/v1/access-tokens` | Every credential that can call the API, for Settings → Integrations (admin) |
 | `GET /api/v1/live-tv/channels` | The sanitized tuner lineup; DRM channels are listed and marked unplayable (bearer) |
@@ -310,6 +326,7 @@ the credential it takes, and what comes back.
 | `POST /api/v1/live-tv/channels/{channel}/sessions` | Start a live session; returns one opaque capability (bearer) |
 | `/api/v1/live-tv/sessions/{capability}/...` | Playlist, segments, status, keepalive, release — **capability only, no account bearer** |
 | Plex-compat façade | `/identity`, `/library/...`, `/:/timeline`, GDM — for Kodi-family Plex clients |
+| `/jellyfin/...` | Jellyfin-compatible façade for Infuse and Jellyfin Android TV (*Allow Jellyfin clients*) |
 
 Offline global/per-user quota settings and accounting are in
 [OPERATIONS.md](OPERATIONS.md#offline-package-storage-and-quotas).

@@ -173,8 +173,8 @@ pub(super) async fn start(
         *cursor = next;
         return Ok(None);
     };
-    // This fallback shares the levels lane and must not immediately
-    // consume the reader the levels scan just left for a subtitle job.
+    // Either scan can go first. Both must leave the shared reader
+    // available when a requested subtitle job is due on this source.
     if !state
         .store
         .scans_behind_subtitles(&[file.id], &state.node_id, super::now_ms())

@@ -93,7 +93,7 @@ Installation, firewall, upgrade, and removal commands are in the
 
 ### Optional HTTPS and persistent identity
 
-HTTPS is off by default. In Settings → Developer → HTTPS, edit the addressed
+HTTPS is off by default. In Settings → System → HTTPS, edit the addressed
 node, save, then restart that node to activate the desired configuration.
 The TLS listener defaults to port `32443` on `server.bind`'s IP. While active,
 HTTP app/API requests return a temporary `307` redirect to HTTPS, preserving
@@ -129,8 +129,7 @@ appropriate issuing CA trust. Browser and native trust stores differ; the
 unverified address link neither installs trust nor tests connectivity and opens
 a new origin that needs its own sign-in. No credential is copied into it.
 Physical browser/native trust and real playback qualification remain open in
-[the build ledger](server/HTTPS-BUILD.md); the permanent switch stays Developer
-until that acceptance is recorded, then moves to System.
+[the build ledger](server/HTTPS-BUILD.md); the switch is in Settings → System.
 
 `[server.https]` accepts `enabled`, `port` (default `32443`), absolute
 `cert_file`/`key_file` paths and `sans`. Both paths empty select a generated
@@ -3520,14 +3519,14 @@ ignored.
 | 5353 | UDP multicast | Bonjour `_plurx._tcp` discovery for native clients |
 
 Live TV adds no listener. With a programme guide configured it makes one
-outbound *internet* connection from the owner node — `https` to
+outbound *internet* connection from the node holding the guide-refresh lease — `https` to
 `api.hdhomerun.com`, or to the XMLTV URL you supplied — every twenty minutes;
 with `live_tv.guide_source = off`, which is the default, it makes none. Its
-other **outbound** connections are from the owner node
+other **outbound** connections are from the cluster workers
 to the configured tuner on TCP 80 (`discover.json`, and `lineup.json` unless the
 device advertises it on 5004 — those two ports are the only ones accepted from
 an advertised `LineupURL`) and TCP 5004 (the stream). Those are the device's
-ports, and they are why a tuner on a different VLAN from the owner fails
+ports, and they are why a tuner on a different VLAN from the servers fails
 `owner_network` readiness with everything else green.
 
 GDM discovery only works on 32414 (the protocol hard-codes it), but the *host*
@@ -3584,9 +3583,7 @@ will say where.
 On a cluster, the stream count includes direct play, progressive remux, HLS
 copy, and transcode deliveries from every voter that answered within the common
 two-second peer deadline. Open **Activity** to see the stable node id beside
-each row. A remote row has no **Stop** button: this surface is read-only across
-nodes, and stopping work on another voter requires a separately fenced control
-protocol.
+each row. Admins can **Stop** a row on any node; the request goes to that node.
 
 An incomplete cluster read leads with **Activity incomplete**. The page names
 each known voter that was unhealthy, unreachable, timed out, or returned an
@@ -5463,30 +5460,30 @@ curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 ```
 
 A `409` on either PUT means somebody else moved the generation: refetch and
-retry. Do not force it — the generation is what stops a stale form from
-reverting a change you cannot see.
+retry; the generation stops a stale form reverting a change you cannot see.
 
 ### Reading readiness
 
 `POST /api/v1/live-tv/readiness/refresh` returns one named check per thing that
-can be wrong, which is the point: a single "not ready" hides which of nine
-problems you have. Both readiness routes are **administrator-only** — the
+can be wrong, so a single "not ready" does not hide which problem you have. Both readiness routes are **administrator-only** — the
 refresh reaches out to somebody's hardware, so it is not something an ordinary
 token gets to trigger. `GET .../readiness` returns the last verdict without
 probing; `POST .../readiness/refresh` probes.
 
 | Check | What a failure means |
 |---|---|
-| `configuration` | the device address, owner, session limit or height is unset or invalid |
-| `cluster_protocol` | the cluster is mid-upgrade or below the protocol Live TV needs |
-| `serving_authority` | this node is not currently allowed to serve (maintenance, quorum) |
-| `owner_transition` | an owner change is in flight, or wants a drain or attestation |
-| `owner_network` | **the common one.** The owner could not reach the tuner: wrong address, different VLAN, device asleep, or a proxy/redirect in the way |
-| `lineup` | the device answered but its lineup is empty — run a channel scan **on the HDHomeRun**, not here |
-| `session_limit` | `live_tv_max_sessions` is above the tuner count the device reports |
-| `ffmpeg_graph` | the configured output cannot be built with this FFmpeg |
+| `configuration` | the address, session limit or height is unset or invalid |
+| `start_recovery` | advisory: a killed client will not resume on reopen |
+| `cluster_protocol` | the cluster is mid-upgrade or below Live TV's protocol |
+| `serving_authority` | this node may not serve now (maintenance, quorum) |
+| `cluster_resource` | no reachable worker reports the cluster resource protocol; upgrade |
+| `worker_observations` | per worker: device, tuners, protocol, encoder, or the failure |
+| `owner_network` | **the common one.** No worker could reach the tuner: wrong address, VLAN, device asleep, or a proxy/redirect |
+| `lineup` | the device's lineup is empty — run a channel scan **on the HDHomeRun** |
+| `session_limit` | `live_tv_max_sessions` exceeds the device's tuner count |
+| `ffmpeg_graph` | this FFmpeg cannot build the configured output |
 
-**Readiness does not gate the enable (2026-09-07).** Every check above still
+**Readiness does not gate the enable.** Every check above still
 runs, and the answer is recorded in the log line that accompanies the enable
 and shown beside the switch in Settings → Live TV — but an unmet check is a sentence, not a
 refusal. The things that still refuse are structural: an address that is not
@@ -5507,7 +5504,7 @@ enabled** because turning a feed on must not drain viewers:
 |---|---|---|
 | `live_tv_guide_source` | `off` · `hdhomerun` · `xmltv` | `hdhomerun` needs no further setup; `xmltv` is the override for an existing grabber |
 | `live_tv_xmltv_url` | `http`/`https`, ≤ 1 KiB, no userinfo | Required when the source is `xmltv`. Plain or gzipped |
-| `live_tv_guide_hours` | `4`–`72` | How far ahead the cache tries to fill |
+| `live_tv_guide_hours` | `4`–`336` (default `24`) | How far ahead the cache tries to fill |
 
 ```bash
 curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -5525,8 +5522,8 @@ What the states mean, and what to do:
 | Report | What it means | What to do |
 |---|---|---|
 | `freshness: unavailable`, `source: off` | Nobody turned it on. Channel rows show number and callsign only | Set a source. Nothing is broken |
-| `freshness: unavailable`, a source set | The owner has no cache: it has not refreshed yet, or every refresh in the last six hours failed | Read `refresh_error`. For `hdhomerun` the usual cause is no outbound HTTPS from the owner, or a device that publishes no `DeviceAuth` — an older or unsubscribed tuner. Use XMLTV in that case |
-| `freshness: stale` | The last refresh is older than twenty minutes but younger than six hours. Still served, deliberately | If it persists, the refresh loop is failing: check `plurx_live_tv_guide_refresh_total{outcome="error"}` and the owner's log |
+| `freshness: unavailable`, a source set | No guide copy yet: nothing has refreshed, or every refresh in the last six hours failed | Read `refresh_error`. For `hdhomerun` the usual cause is no outbound HTTPS from the refreshing node, or a device that publishes no `DeviceAuth` — an older or unsubscribed tuner. Use XMLTV in that case |
+| `freshness: stale` | The last refresh is older than twenty minutes but younger than six hours. Still served, deliberately | If it persists, the refresh loop is failing: check `plurx_live_tv_guide_refresh_total{outcome="error"}` and the refreshing node's log |
 | `matched N of M` with N well under M | XMLTV channel names do not line up with the tuner's | Matching is display-name, then `<lcn>`, then callsign. Fix the grabber's `<display-name>` to the channel number. There is no mapping UI |
 | Rows blank on one channel only | The source has no data for it | Nothing to do; the lineup channel keeps its row |
 
@@ -5535,8 +5532,8 @@ Metrics: `plurx_live_tv_guide_refresh_total{source,outcome}`,
 here long before anyone notices an empty grid), and
 `plurx_live_tv_guide_programmes`.
 
-The guide cache lives in the owner's memory only. A restart refetches; nothing
-is written to the settings table, which is replicated on every write and copied
+One node at a time holds a source-refresh lease and fetches; serving nodes keep
+sanitized copies on disk (`guide.json`) and relay them, so a restart keeps the grid. Nothing is written to the settings table, which is replicated on every write and copied
 whole into every snapshot and is therefore the wrong place for a blob that
 changes every twenty minutes. Manual and background refreshes share one active
 slot and one 25-second response budget covering resolution, fetch,
@@ -5555,7 +5552,7 @@ is what you want to see before step 4.
 ### Recording: enable, observe and diagnose
 
 Settings → Live TV → Recording is the enable surface. Set a recording root
-that the tuner owner can write and every serving node can read, choose how
+every capturing node can write and every serving node can read, choose how
 many tuner slots remain reserved for viewers, and inspect the named advisory
 checks. The switch remains operable when a check is unmet; a red row is an
 explanation of expected failure, not a hidden gate.
@@ -5630,18 +5627,18 @@ curl -s $HOST/metrics | grep plurx_live_tv
 | Metric | Read it as |
 |---|---|
 | `plurx_live_tv_enabled` | the replicated runtime setting, not "is it working" |
-| `plurx_live_tv_device_ready` | whether the configured **owner** last proved the device |
+| `plurx_live_tv_device_ready` | whether this node last proved the device |
 | `plurx_live_tv_lineup_channels{support="ready"\|"drm_unsupported"}` | how much of the lineup is playable at all |
-| `plurx_live_tv_sessions{state="starting"\|"active"}` | process-local, so read it on the owner |
+| `plurx_live_tv_sessions{state="starting"\|"active"}` | process-local: read it on each node |
 | `plurx_live_tv_starts_total{outcome="created"\|"recovered"\|"failed"}` | a climbing `failed` with a flat `created` is the shape of a device problem |
 | `plurx_live_tv_session_ends_total{reason="terminal"}` | sessions that ended in a terminal state |
-| `plurx_live_tv_relay_bytes_total` | bytes a non-owner served by relaying from the owner |
+| `plurx_live_tv_relay_bytes_total` | bytes this node relayed for Live TV resources |
 | `plurx_live_tv_start_plan_total{source="cold"\|"joined"\|"warm_agreed"\|"warm_disagreed"}` | where each viewer's plan came from. `warm_*` is a channel watched again within its cached facts' life (20 minutes, or the end of the programme): its FFmpeg starts on the tuner's first bytes and nothing is published until this tune's probe agrees. A `warm_disagreed` that is not rare means the facts outlive the broadcast's format |
-| `plurx_live_tv_orphans{kind="process"\|"scratch"}` | ended sessions whose cleanup the owner is still retrying: `process` holds an FFmpeg whose exit is unconfirmed (and its encoder slot), `scratch` only a directory. Both should return to 0; a `process` that stays up is a stuck child worth a look on the box |
+| `plurx_live_tv_orphans{kind="process"\|"scratch"}` | ended sessions whose cleanup this node is still retrying: `process` holds an FFmpeg whose exit is unconfirmed (and its encoder slot), `scratch` only a directory. Both should return to 0; a `process` that stays up is a stuck child worth a look on the box |
 | `plurx_dvr_sink_failures_total{reason="disk_write_failed"\|"disk_write_timeout"\|"disk_write_backlog"}` | capture attempts ended by one sink's disk path; a rising counter does not mean the shared tuner transport failed |
 
-Sessions and starts are **per process**. On a cluster, the owner's numbers are
-the tuner's truth and a relaying node's `relay_bytes` is how much it carried.
+Sessions and starts are **per process**. On a cluster, add each node's numbers;
+`relay_bytes` is how much a node carried for another.
 
 ### Moving the owner
 
@@ -5658,7 +5655,7 @@ does is not refused. Neither value is read: the settings response's
 always `""` / `0`. A save that carries only those fields (and the generation)
 still counts as a Live TV save and bumps `live_tv_config_generation`.
 
-Reconfiguration is always possible **while disabled**. Losing the owner ends
+Reconfiguration is always possible **while disabled**. Losing the worker node ends
 the live session that was in flight; viewers see a named refusal and start
 again, they do not silently get somebody else's tuner.
 
@@ -6066,10 +6063,9 @@ committed ones with complete ±2 s frame samples, zero dropped frames,
 independently observed audio continuity and no reopen (a reopen the change
 actually took within the window, as each client observed it). `processed` is
 read from the durable recipe of the session the report names: `true` for a
-switch to a processed successor. **Settings → Developer → Processed DV upgrade**
-reads the `processed="true"` counts per platform against Paul's bar of twenty; until a platform has
-them its row reads `unqualified`. The rows are advisory: the upgrade runs
-either way. The counts are this node's since it started.
+switch to a processed successor. A platform counts as qualified once it has
+twenty `processed="true"` samples; no settings card shows this today, and it
+is advisory: the upgrade runs either way. The counts are this node's since it started.
 
 ### Putting a failed queue back to work
 
@@ -6279,7 +6275,7 @@ the loading overlay a few seconds longer, then playback).
 | `plurx_transcode_background_overrun_total{pool}` is rising | A background worker (pre-transcode producer, subtitle backfill, fragment indexing, probes) held an encoder permit through a phase that never looks at the pool, and a live start was admitted over it after the five-second window | Zero is the design. Each increment has a WARN `background work did not yield within the cooperative window; starting the viewer over it` in `plurxd::transcode` naming the pool; check `plurxd::background_jobs` and `plurxd_app::job_manager` at that time. The viewer (VOD or Live TV) paid five seconds of delay, not a refusal. The take is bounded by live usage: a pool other viewers have spent is still refused with `spent by live sessions` |
 | `plurx_sharing_receiver_orphan_total{outcome="stranded"}` rises, or Settings → Sharing → This node lists stranded playback routes | A shared-playback route whose receiver owner crashed (or whose retirement stalled) was taken over by this node's recovery owner but cannot be retired. The reason says why: `source_refused` or `budget_exhausted` (the Source never confirmed End), `unopenable_capsule` (this node lacks the key that sealed it), `dispatch_unknown` or `partial_binding` (no authenticatable End and no no-send proof) | The rows are kept on purpose: nothing deletes a Source obligation without a confirmed End. `GET /api/v1/sharing/status` → `receiver_recovery` lists them per node with a WARN in `plurxd::sharing` naming import and incarnation. A transient Source outage clears on a later look once the claimed lease lapses; a key or dispatch reason needs the node that holds the key, or operator review ([SHARED-LIBRARIES-IMPLEMENTATION](features/SHARED-LIBRARIES-IMPLEMENTATION.md), "B orphaned receiver crash recovery") |
 | `plurx_transcode_output_enqueue_dropped_total{reason}` is rising | A started VOD session could not hand its complete-output preparation to the output-enqueue worker: `queue_full` means the worker is behind, `worker_stopped` means it has exited (normally only at shutdown) | Each increment has an INFO `complete output preparation not handed off` in `plurxd::transcode` naming the file and reason. Nothing is lost: the title's next start offers the same deduplicated job again, so a drop delays the complete output rather than refusing anything. A steady `queue_full` rate means queue publication itself is slow; read the worker's `complete output preparation queued` / `not queued` lines for `waited_ms` and `elapsed_ms` |
-| Live TV answers `encoder_capacity` ("the tuner owner's encoder is busy") | The tuners were free but the owner's video encoder pool refused the transcode this route needs. Distinct from `tuner_capacity`, which lists what holds the tuners | `GET /api/v1/system` → `hw_slots_in_use` / `hw_slots_max` on the owner; a copy route on the same channel (a client that decodes MPEG-2 or HEVC itself) starts without this |
+| Live TV answers `encoder_capacity` ("the tuner worker's encoder is busy") | The tuners were free but the worker node's video encoder pool refused the transcode this route needs. Distinct from `tuner_capacity`, which lists what holds the tuners | `GET /api/v1/system` → `hw_slots_in_use` / `hw_slots_max` on the worker node; a copy route on the same channel (a client that decodes MPEG-2 or HEVC itself) starts without this |
 | 4K HDR is slow but plays | The tone-map is running on the CPU. `GET /api/v1/system` → `tone_map` names the graph in use and why each candidate was rejected — no GPU device, a driver that refused the filter, output that didn't match the reference, or a graph that wasn't faster than the CPU chain. A candidate marked *not available on this platform* is one this FFmpeg build was compiled without; on a Mac, the Metal graph is used only with Mac video processing on (Settings → Developer) | A rejection naming a missing device is usually a container passthrough (`--device /dev/dri`) or a missing driver package. HLG and Dolby Vision always use the CPU chain by design |
 | "All hardware transcode slots are in use" | The cap (`transcode.max_hw_sessions`, default 2) is doing its job. A start waits up to 5 s for a slot, then runs in software *only if this server has measured that class of stream above realtime there* — never because the output is small, since the decode and the tone-map happen at source resolution whatever size you ask for | `GET /api/v1/system` → `hw_slots_in_use` / `hw_slots_max`. Refused at 0 of 2 is a bug; refused at 2 of 2 is the design. A 4K HDR source is the shape software cannot carry, so it is refused rather than started to stall |
 | A GPU tone-map worked and then stopped | The pipeline downgrades once, per session, to the CPU chain and logs it | Look for `pipeline=` on the session's ffmpeg log line: it names what actually ran, not what the box can do |
@@ -6290,17 +6286,17 @@ the loading overlay a few seconds longer, then playback).
 | 4K starts, then buffers a few seconds in | The session never built a head start — the classic cause was realtime pacing on the copy-video path | Raise **Settings → Playback → Transcode buffering → Head start**; check the stats overlay's Server block for the encode speed |
 | Stutters every 20–40 seconds through a whole film | The encoder cannot keep up: the head start drains at (1 − speed) per second played | Stats overlay (`i`) → Server → encode speed. Below 1× means transcode, not network — pick a lower quality, or check that hardware encoding validated at startup |
 | The transcoder seems to stop partway through | It reached the buffer limit and suspended itself | Expected. `Settings → Activity` marks it held; it resumes when the playhead catches up |
-| Live TV readiness `owner_network` fails, everything else green | The **owner** node cannot reach the configured tuner | Test from the owner, not your laptop: `curl http://<device>/discover.json`. Usual causes are a different VLAN or Docker network from the device, a sleeping device, a wrong address, or a proxy/redirect in the path — redirects are refused on purpose |
+| Live TV readiness `owner_network` fails, everything else green | No cluster worker can reach the configured tuner | Test from a server, not your laptop: `curl http://<device>/discover.json`. Usual causes are a different VLAN or Docker network from the device, a sleeping device, a wrong address, or a proxy/redirect (refused on purpose) |
 | Live TV readiness `lineup` fails | The device answered and has no channels | Run the channel scan **on the HDHomeRun** (its own web UI or app); plurx never scans for it |
 | Live TV readiness `session_limit` fails | `live_tv_max_sessions` is above the tuner count the device reports | Lower it; the device's own count is the real ceiling |
 | A channel is listed but "Watch live" is not offered | The device flags it DRM, or reports a support state this build does not know | Nothing to fix — there is no licensed DRM path. Protected channels are shown rather than hidden so you can see they exist |
 | `tuner_capacity` with tuners apparently free | Another HDHomeRun client on the network won a tuner in the gap after plurx checked capacity | Retry later. The device arbitrates its own hardware; this `503` is honest |
 | A viewer's session will not start again for ~90 s | Their last attempt failed in a way that might mean a tuner *did* open, so the client is holding its place rather than opening a second one | Expected. It clears itself; see [PLAYBACK.md](PLAYBACK.md) |
 | Live TV settings `PUT` returns `409` | Somebody else moved the settings generation | Refetch `/api/v1/settings` and retry with the current generation. Never force it |
-| `plurx_live_tv_sessions` is `0` on a node people are watching on | Sessions are process-local and only the **owner** creates them | Read the metric on the owner; a relaying node reports `plurx_live_tv_relay_bytes_total` instead |
+| `plurx_live_tv_sessions` is `0` on a node people are watching on | Sessions are process-local: only the worker node serving the tuner runs one | Read it on the worker; a relaying node reports `plurx_live_tv_relay_bytes_total` instead |
 | An ATSC 3.0 channel is listed as playable and does not start | The mux is probably protected. On the test antenna two unflagged ATSC 3.0 channels return no bytes after a flat 10 s while reporting 98% signal quality — the same behaviour as the DRM-flagged ones | Not a signal problem, and not fixable here: plurx has no licensed DRM path. Unprotected ATSC 3.0 plays (measured at 9.0 s to first segment on a 51%-quality mux) |
 | A start answers `startup_timeout` saying the tuner sent no data | The device accepted the connection and delivered nothing — the channel has no signal on this device | Reception. Check that mux in the HDHomeRun's own UI; plurx cannot make a tuner lock |
-| A start answers `startup_timeout` naming a byte count | The tuner is feeding but the producer published no segment inside the producer-progress budget | A real producer problem rather than a missing signal. Check `Settings → Logs` on the owner; the byte count is there so the two cases are distinguishable |
+| A start answers `startup_timeout` naming a byte count | The tuner is feeding but the producer published no segment inside the producer-progress budget | A real producer problem rather than a missing signal. Check `Settings → Logs` on the worker node; the byte count is there so the two cases are distinguishable |
 | An ATSC 3.0 channel returns no picture and no error from the device itself | The device accepted the connection and sent zero bytes — two channels on one test antenna do this | Reception, not software. Check signal on that mux in the HDHomeRun's own UI; plurx cannot make a tuner lock |
 
 **Reading the tone-map speed ratio.** The ratio compares elapsed time for the
