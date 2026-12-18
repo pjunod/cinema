@@ -525,6 +525,32 @@ class Playback(LauncherCase):
         self.assertIn("--ao=pipewire", self.mpv.argv())
         self.assertEqual(self.ao_writes()[1], [""], "PipeWire gone: pinning it would be silent")
 
+    def test_a_pcm_route_that_appears_moves_mpv_onto_pipewire_alone(self):
+        # Both routes decode everything: only the driver differs.
+        routes = support.FakeRoutes()
+        self.clock.at(4, lambda: setattr(routes, "current", SPEAKERS))
+        self.close_at(8)
+        self.assertEqual(self.run_launcher(routes=routes), 0)
+        self.assertEqual(self.ao_writes()[1], ["pipewire"])
+
+    def test_a_failed_driver_write_is_retried(self):
+        routes = support.FakeRoutes()
+        attempts = []
+        original = Mpv.set
+
+        def set_property(mpv, name, value):
+            if name == "ao":
+                attempts.append(value)
+                if len(attempts) == 1:
+                    raise MpvError("brief IPC failure")
+            return original(mpv, name, value)
+
+        self.clock.at(4, lambda: setattr(routes, "current", SPEAKERS))
+        self.close_at(8)
+        with patch.object(Mpv, "set", set_property):
+            self.assertEqual(self.run_launcher(routes=routes), 0)
+        self.assertEqual(attempts, ["pipewire", "pipewire"])
+
     def test_an_mpv_without_pipewire_output_is_never_pinned(self):
         self.mpv.state["pipewire_output"] = False
         self.mpv._write_state()

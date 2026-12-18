@@ -264,8 +264,9 @@ class Playback:
             try:
                 self.mpv.set("ao", driver)
             except MpvError as error:
+                if self.audio_driver is not None:
+                    self.log(f"ao: {error}")  # Once; each follow retries.
                 self.audio_driver = None
-                self.log(f"ao: {error}")
             else:
                 self.audio_driver = driver
         codecs = route.mpv_audio_spdif
