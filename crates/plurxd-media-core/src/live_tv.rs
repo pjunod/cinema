@@ -3996,6 +3996,11 @@ pub struct LiveTvManager {
     /// as `remove_dir_all` on a stalled mount does.
     #[cfg(test)]
     hang_orphan_removals: AtomicBool,
+    /// Test seam: the XMLTV source answers with this document at once, as a
+    /// guide server on the same machine does. The guide fetch refuses
+    /// loopback, so a test cannot stand such a server up for real.
+    #[cfg(test)]
+    instant_xmltv_document: StdMutex<Option<Vec<u8>>>,
     metrics: Arc<LiveTvMetrics>,
 }
 
@@ -4078,6 +4083,8 @@ impl LiveTvManager {
             session_fence_reads_started: AtomicU64::new(0),
             #[cfg(test)]
             hang_orphan_removals: AtomicBool::new(false),
+            #[cfg(test)]
+            instant_xmltv_document: StdMutex::new(None),
             metrics,
         });
         manager.adopt_persisted_guide();
@@ -6297,19 +6304,41 @@ impl LiveTvManager {
                     "programme guide settings changed while the refresh was running".to_owned(),
                 ));
             }
+            // Renewing is how this node proves it still holds the refresh
+            // before it publishes. The store accepts only a strictly later
+            // expiry, so the renewal extends the lease it holds rather than
+            // trusting the wall clock to have advanced since the acquire: a
+            // source that answers at once, or a clock stepped backwards,
+            // would otherwise be refused here with the lease still held.
             let clock = resource::now_ms();
+            let renewed_expiry = clock
+                .saturating_add(300_000)
+                .max(guide_lease.expires_at_unix_ms.saturating_add(1));
             guide_lease = match tokio::time::timeout(
                 Duration::from_secs(2),
-                self.store
-                    .renew_lease(&guide_lease, clock, clock.saturating_add(300_000)),
+                self.store.renew_lease(&guide_lease, clock, renewed_expiry),
             )
             .await
             {
                 Ok(Ok(Some(lease))) => lease,
-                _ => {
-                    return Err(LiveTvError::DeviceUnavailable(
-                        "guide refresh authority expired before publication".into(),
-                    ))
+                // Each way of not publishing says what happened. The source's
+                // own failure comes first: it is why there is nothing to
+                // publish, whatever became of the lease afterwards.
+                refused => {
+                    result?;
+                    return Err(LiveTvError::DeviceUnavailable(match refused {
+                        Ok(Ok(_)) => {
+                            "this node no longer holds the guide refresh; another node took it over, and cached guides remain available"
+                                .to_owned()
+                        }
+                        Ok(Err(error)) => format!(
+                            "the guide was fetched but could not be published: {error}"
+                        ),
+                        Err(_) => {
+                            "the guide was fetched but the cluster did not confirm this node's refresh in time; cached guides remain available"
+                                .to_owned()
+                        }
+                    }));
                 }
             };
             let outcome = if result.is_ok() { "ok" } else { "error" };
@@ -6430,16 +6459,21 @@ impl LiveTvManager {
                 } else {
                     self.pinned_guide_client(&url, &pinned)?
                 };
-                let body = cancellable_guide_step(
-                    cancel,
-                    fetch_bounded(
-                        &client,
-                        url,
-                        guide::GUIDE_MAX_DOCUMENT_BYTES,
-                        remaining_guide_budget(deadline)?.min(guide::GUIDE_FETCH_TIMEOUT),
-                    ),
-                )
-                .await?;
+                let body = match self.instant_xmltv_document() {
+                    Some(body) => body,
+                    None => {
+                        cancellable_guide_step(
+                            cancel,
+                            fetch_bounded(
+                                &client,
+                                url,
+                                guide::GUIDE_MAX_DOCUMENT_BYTES,
+                                remaining_guide_budget(deadline)?.min(guide::GUIDE_FETCH_TIMEOUT),
+                            ),
+                        )
+                        .await?
+                    }
+                };
                 let lineup = lineup.to_vec();
                 let permit = Arc::clone(refresh_permit);
                 let parser = tokio::task::spawn_blocking(move || {
@@ -6766,6 +6800,20 @@ impl LiveTvManager {
             .map_err(|error| {
                 LiveTvError::DeviceUnavailable(format!("building guide HTTP client: {error}"))
             })
+    }
+
+    #[cfg(test)]
+    fn instant_xmltv_document(&self) -> Option<Vec<u8>> {
+        self.instant_xmltv_document
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn instant_xmltv_document(&self) -> Option<Vec<u8>> {
+        None
     }
 
     fn guide_client(&self) -> Result<reqwest::Client, LiveTvError> {

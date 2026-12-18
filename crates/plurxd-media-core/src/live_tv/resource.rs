@@ -4,8 +4,15 @@ use plurx_core::live_tv_resource::{
     self as ledger, Command, Outcome, Record, Start, StartPhase, Worker,
 };
 
+/// Wall-clock milliseconds. Leases and ledger deadlines are compared in
+/// milliseconds, so this must tick in them: a clock that only advances once a
+/// second makes every step taken within that second look simultaneous.
 pub fn now_ms() -> i64 {
-    unix_seconds().saturating_mul(1000)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or_default()
 }
 fn store_error(error: plurx_core::error::StoreError) -> LiveTvError {
     LiveTvError::OwnerUnavailable(format!("Live TV authority is unavailable: {error}"))
