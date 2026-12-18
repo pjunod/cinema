@@ -671,3 +671,126 @@ pub(super) async fn maintain<T: QueueSql>(store: &T, now_ms: i64) -> Result<(), 
     ]).await?;
     Ok(())
 }
+
+// Work from the bounded finish slots, then primary keys, never job history.
+// Unknown sources share capacity only on the same node. A domain mapping
+// without a reader limit does not make independent roots compete.
+const SCAN_CONTENTION: &str = concat!(
+    "WITH slots AS MATERIALIZED (",
+    finish_slots!(),
+    r#"),
+ due AS MATERIALIZED (
+ SELECT op.file_id,op.target_node_id FROM slots
+ JOIN subtitle_translation_operations op ON op.id=slots.operation_id
+ WHERE slots.requested_by>0 AND EXISTS (
+ SELECT 1 FROM background_jobs j WHERE j.id IN (
+ SELECT op.preparation_job_id UNION ALL
+ SELECT r.job_id FROM subtitle_translation_ranges r
+ WHERE r.operation_id=op.id AND r.operation_epoch=op.operation_epoch AND r.state='queued')
+ AND j.state='queued' AND j.not_before_ms<=json_extract($1,'$.now')
+ AND j.failed_attempts<j.attempt_limit
+ AND (j.retry_deadline_ms=0 OR j.retry_deadline_ms>json_extract($1,'$.now'))
+ AND j.target_node_id=op.target_node_id)),
+ busy AS MATERIALIZED (
+ SELECT DISTINCT src.resource_key FROM due CROSS JOIN source_lease_file_resources src
+ JOIN source_lease_limits cap ON cap.resource_key=src.resource_key
+ WHERE src.file_id=due.file_id AND cap.readers IS NOT NULL
+ AND (src.resource_key!='source_io' OR due.target_node_id=json_extract($1,'$.node')))
+ SELECT CAST(scan.value AS TEXT) AS result_json FROM json_each($1,'$.files') scan
+ WHERE EXISTS (SELECT 1 FROM busy)
+ AND EXISTS (SELECT 1 FROM source_lease_file_resources candidate
+ WHERE candidate.file_id=scan.value AND candidate.resource_key IN (SELECT resource_key FROM busy))"#
+);
+
+// Keep one maintenance window longer than the 30-second maximum idle
+// poll so even an unavailable producer cannot indefinitely defer scans.
+fn prefer_requested_audio(now_ms: i64) -> bool {
+    now_ms.rem_euclid(120_000) >= 35_000
+}
+
+pub(super) async fn scans_behind_subtitles<T: QueueSql>(
+    store: &T,
+    files: &[i64],
+    node: &str,
+    now_ms: i64,
+) -> Result<Vec<i64>, StoreError> {
+    if files.is_empty() || !prefer_requested_audio(now_ms) {
+        return Ok(Vec::new());
+    }
+    let body = encode(&json!({"files": files, "node": node, "now": now_ms}))?;
+    let rows = store
+        .local_replica_sql(SCAN_CONTENTION.to_owned(), body)
+        .await?;
+    rows.unwrap_or_default()
+        .iter()
+        .map(|row| decode(row))
+        .collect()
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn scan_turn_survives_a_full_idle_poll() {
+        assert!(prefer_requested_audio(119_999));
+        assert!(!prefer_requested_audio(120_000));
+        assert!(!prefer_requested_audio(150_000));
+        assert!(prefer_requested_audio(155_000));
+    }
+
+    #[test]
+    fn only_due_requested_audio_defers_competing_automatic_scans() -> rusqlite::Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(r#"
+            CREATE TABLE users(id INTEGER PRIMARY KEY,is_admin INTEGER);
+            INSERT INTO users VALUES(42,1);
+            CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
+            INSERT INTO settings VALUES('subtitles.ai.v1','{"version":1,"from_audio":true,"ahead_of_time":true}');
+            CREATE TABLE subtitle_translation_finish_demands(operation_id TEXT,requested_by INTEGER);
+            INSERT INTO subtitle_translation_finish_demands VALUES('op',42);
+            CREATE TABLE subtitle_translation_operations(id TEXT PRIMARY KEY, file_id INTEGER, target_node_id TEXT,
+                stopped INTEGER,state TEXT,created_at_ms INTEGER,operation_epoch INTEGER,preparation_job_id TEXT);
+            INSERT INTO subtitle_translation_operations VALUES('op',1,'a',0,'working',0,3,'prep');
+            CREATE TABLE subtitle_translation_ranges(operation_id TEXT,operation_epoch INTEGER,state TEXT,job_id TEXT);
+            INSERT INTO subtitle_translation_ranges VALUES('op',3,'queued','range');
+            CREATE TABLE background_jobs(id TEXT PRIMARY KEY,state TEXT,not_before_ms INTEGER,failed_attempts INTEGER,
+                attempt_limit INTEGER,retry_deadline_ms INTEGER,target_node_id TEXT);
+            INSERT INTO background_jobs VALUES('range','queued',40000,0,5,0,'a');
+            CREATE TABLE source_lease_file_resources(file_id INTEGER,resource_key TEXT);
+            INSERT INTO source_lease_file_resources VALUES (1,'root1'),(1,'domain'),(2,'root1'),(3,'root2'),(3,'domain'),(4,'root3');
+            CREATE TABLE source_lease_limits(resource_key TEXT,readers INTEGER);
+            INSERT INTO source_lease_limits VALUES ('root1',2),('domain',NULL),('root2',2),('root3',2);
+        "#)?;
+        let blocked = |now, node: &str| -> rusqlite::Result<Vec<i64>> {
+            let body = json!({"node":node,"files":[2,3,4],"now":now}).to_string();
+            db.prepare(SCAN_CONTENTION)?
+                .query_map([body], |row| {
+                    let value: String = row.get(0)?;
+                    Ok(value.parse::<i64>().expect("file id"))
+                })?
+                .collect()
+        };
+        assert!(blocked(39999, "b")?.is_empty());
+        assert_eq!(blocked(40000, "b")?, [2]);
+        db.execute_batch("UPDATE source_lease_limits SET readers=2 WHERE resource_key='domain'")?;
+        assert_eq!(blocked(40000, "b")?, [2, 3]);
+        db.execute_batch("UPDATE subtitle_translation_finish_demands SET requested_by=0")?;
+        assert!(blocked(40000, "b")?.is_empty());
+        db.execute_batch(
+            "UPDATE subtitle_translation_finish_demands SET requested_by=42;
+            UPDATE subtitle_translation_operations SET operation_epoch=4",
+        )?;
+        assert!(blocked(40000, "b")?.is_empty());
+        db.execute_batch(
+            "UPDATE background_jobs SET id='prep';
+            UPDATE source_lease_file_resources SET resource_key='source_io' WHERE file_id IN (1,2);
+            INSERT INTO source_lease_limits VALUES ('source_io',2)",
+        )?;
+        assert_eq!(blocked(40000, "a")?, [2]);
+        assert!(blocked(40000, "b")?.is_empty());
+        db.execute_batch("UPDATE background_jobs SET state='running'")?;
+        assert!(blocked(40000, "a")?.is_empty());
+        Ok(())
+    }
+}

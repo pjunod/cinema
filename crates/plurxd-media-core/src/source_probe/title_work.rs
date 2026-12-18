@@ -400,9 +400,21 @@ impl TitleTask {
         if demands.is_empty() && dispatch == TitleDispatch::Maintenance {
             reopen_stale_m7_titles(state, &tools).await;
         }
+        let deferred = if dispatch == TitleDispatch::Maintenance {
+            let files: Vec<_> = demands.iter().map(|d| d.file_id).collect();
+            state
+                .store
+                .scans_behind_subtitles(&files, &state.node_id, now_ms())
+                .await?
+        } else {
+            Vec::new()
+        };
         for mut demand in demands {
             if let Some(after) = after.as_deref_mut() {
                 *after = demand.probe_revision;
+            }
+            if deferred.contains(&demand.file_id) {
+                continue;
             }
             let scanner_matches = demand.scanner_digest.as_deref() == Some(scanner.as_str());
             if demand.scanner_generation > generation

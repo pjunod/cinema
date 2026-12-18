@@ -173,6 +173,17 @@ pub(super) async fn start(
         *cursor = next;
         return Ok(None);
     };
+    // This fallback shares the levels lane and must not immediately
+    // consume the reader the levels scan just left for a subtitle job.
+    if !state
+        .store
+        .scans_behind_subtitles(&[file.id], &state.node_id, super::now_ms())
+        .await?
+        .is_empty()
+    {
+        *cursor = next;
+        return Ok(None);
+    }
     let Some(probe_pipeline) = plurx_core::scan::probe::pipeline_digest().await else {
         return Ok(None);
     };

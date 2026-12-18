@@ -1118,16 +1118,47 @@ pub async fn worker_pass(
                 }
             }
             SpeechDemand::Finish => {
-                if finish.is_none() {
-                    finish = Some(candidate);
+                // Inspect only until a runnable finish is found. Continue
+                // checking the page for viewers and stale jobs as before.
+                if !matches!(finish, Some((true, _))) {
+                    let block = state
+                        .worker
+                        .store
+                        .claim_verdict(
+                            &candidate.id,
+                            source.kind(),
+                            state.worker.node_id,
+                            crate::clock::clock_ms(),
+                        )
+                        .await?
+                        .and_then(|v| v.block);
+                    consider_finish(&mut finish, candidate, block);
                 }
             }
         }
     }
-    let Some(candidate) = finish else {
+    let Some((_, candidate)) = finish else {
         return Ok(demanded);
     };
     Ok(finish_on_heavy_turn(state, shutdown, &authority, candidate).await? || demanded)
+}
+
+/// Keep the first reader-blocked finish in the heavy FIFO if nothing
+/// else can run. The current heavy owner may release that very reader.
+/// Admission is always checked again after the wait.
+fn consider_finish<T>(
+    choice: &mut Option<(bool, T)>,
+    candidate: T,
+    block: Option<plurx_core::store::background_jobs::ClaimBlock>,
+) {
+    use plurx_core::store::background_jobs::ClaimBlock;
+    match block {
+        None => *choice = Some((true, candidate)),
+        Some(ClaimBlock::MaintenanceReader | ClaimBlock::SourceHolders) if choice.is_none() => {
+            *choice = Some((false, candidate));
+        }
+        _ => {}
+    }
 }
 
 /// The longest one pass waits in the heavy queue for a requested finish.
@@ -1485,6 +1516,19 @@ fn safe_reason(message: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finish_keeps_fifo_place_but_prefers_an_available_root() {
+        use plurx_core::store::background_jobs::ClaimBlock;
+        let mut choice = None;
+        consider_finish(&mut choice, 1, Some(ClaimBlock::KindDemand));
+        assert_eq!(choice, None);
+        consider_finish(&mut choice, 2, Some(ClaimBlock::MaintenanceReader));
+        consider_finish(&mut choice, 3, Some(ClaimBlock::SourceHolders));
+        assert_eq!(choice, Some((false, 2)));
+        consider_finish(&mut choice, 4, None);
+        assert_eq!(choice, Some((true, 4)));
+    }
+
     #[test]
     fn incumbent_freshness_includes_both_endpoints() {
         let unavailable = |accepting_work, observed_at_ms| {

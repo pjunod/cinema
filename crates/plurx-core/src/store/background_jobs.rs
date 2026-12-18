@@ -4303,6 +4303,14 @@ pub trait BackgroundJobStore: Send + Sync {
     /// the authoritative pre-read, or skipped because this node's applied
     /// replica shows the claim statement refusing it.
     async fn claim_job_attempt(&self, request: ClaimJob) -> Result<ClaimAttempt, StoreError>;
+    /// Automatic scan files sharing reader capacity with a due, explicitly
+    /// requested subtitle finish. A local scheduling hint, never a grant.
+    async fn scans_behind_subtitles(
+        &self,
+        files: &[i64],
+        node: &str,
+        now_ms: i64,
+    ) -> Result<Vec<i64>, StoreError>;
     /// The local claim verdict for a claim of `job_id` at the revision this
     /// node's applied replica holds, read from that replica alone: no quorum
     /// read, nothing written. `None` on SQLite, without a replica, or for a
@@ -7308,6 +7316,15 @@ LIMIT 1
 
     async fn claim_job_attempt(&self, request: ClaimJob) -> Result<ClaimAttempt, StoreError> {
         claim_attempt(self, request).await
+    }
+
+    async fn scans_behind_subtitles(
+        &self,
+        files: &[i64],
+        node: &str,
+        now_ms: i64,
+    ) -> Result<Vec<i64>, StoreError> {
+        super::subtitle_translation_read::scans_behind_subtitles(self, files, node, now_ms).await
     }
 
     async fn claim_verdict(
