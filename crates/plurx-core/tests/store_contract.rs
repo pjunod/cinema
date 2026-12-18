@@ -965,6 +965,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "refresh_output_job_catalog",
     // The verdict alone, for dv_title_scan before it binds (same test file).
     "claim_verdict",
+    "scans_behind_subtitles",
     "explain_job_claim",
     "claim_artifact_job",
     "resolve_claim",
@@ -23787,7 +23788,10 @@ fn contract_inventory_matches_every_store_method() {
     // `publish_audio_equivalence_job`, BACKGROUND_JOB_METHODS). Covered on
     // both backends by
     // dv_title_probe_provenance::audio_equivalence_jobs_page_claim_once_and_fence_publication.
-    assert_eq!(declared.len(), 700, "review the Store method count");
+    // 700 -> 701: scans_behind_subtitles is a replica-only scheduling hint.
+    // claim_local_verdict::subtitle_scan_hint_without_requests_is_empty_on_both_stores
+    // checks the deployed schemas. The scan_tests module covers contention.
+    assert_eq!(declared.len(), 701, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
