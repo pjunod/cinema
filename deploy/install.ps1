@@ -121,9 +121,12 @@ function Select-Variant {
   if ($python) {
     $arguments = @($python | Select-Object -Skip 1) + @((Join-Path $root 'scripts\plurxd-variant'), '--default-data-dir', $dataDir)
     if (Test-Path $config) { $arguments += @('--config', $config) }
-    $answer = (& $python[0] @arguments).Trim()
-    if ($LASTEXITCODE -ne 0 -or @('standalone', 'cluster') -notcontains $answer) { Fail "scripts/plurxd-variant answered '$answer'" }
-    return $answer
+    # The WindowsApps python3 stub prints nothing and exits 9009; an old Python
+    # cannot run the detector. Either way fall through to the rule below.
+    $answer = ''
+    try { $answer = ([string](& $python[0] @arguments 2>$null)).Trim() } catch { $answer = '' }
+    if ($LASTEXITCODE -eq 0 -and @('standalone', 'cluster') -contains $answer) { return $answer }
+    Say "scripts/plurxd-variant could not run with $($python[0]); deciding without it"
   }
   if (@('standalone', 'cluster') -contains $env:PLURXD_VARIANT) { return $env:PLURXD_VARIANT }
   if ((Test-Path $config) -or (Test-Path $dataDir)) {

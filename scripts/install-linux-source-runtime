@@ -267,15 +267,16 @@ def build_context(packager, *, build_tray=False):
     return commit, version, architecture, cargo, controls, env
 
 
-def plurxd_features(config=Path("/etc/plurx/plurx.toml"), data=Path("/var/lib/plurx")):
+def plurxd_features(data=Path("/var/lib/plurx")):
     """SQLite-only unless this machine is configured for a cluster (scripts/plurxd-variant).
 
-    The managed data directory belongs to the plurx user, so it is read
-    through sudo rather than guessed at: a guess would build the cluster daemon.
+    The installed plurxd.service (its Environment, EnvironmentFile drop-ins,
+    WorkingDirectory and --config) is what the daemon sees, so the detector
+    reads it. The managed data directory belongs to the plurx user, so it is
+    read through sudo rather than guessed at: a guess would build the cluster daemon.
     """
-    command = [sys.executable, ROOT / "scripts/plurxd-variant", "--default-data-dir", data]
-    if config.is_file():
-        command += ["--config", config]
+    command = [sys.executable, ROOT / "scripts/plurxd-variant",
+               "--systemd-unit", "plurxd", "--default-data-dir", data]
     readable = not data.exists() or os.access(data, os.R_OK | os.X_OK)
     if not readable:
         command = ["env", f"PLURXD_VARIANT={os.environ.get('PLURXD_VARIANT', '')}", *command]

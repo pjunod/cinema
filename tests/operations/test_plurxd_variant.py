@@ -10,6 +10,7 @@ import runpy
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -151,6 +152,67 @@ class PlurxdVariantTests(unittest.TestCase):
             "volumes": [{"type": "volume", "source": "plurx-data", "target": "/var/lib/plurx"}],
         }}}
         self.assertEqual(self.compose(document), "cluster")
+
+    def test_shared_cache_variables_request_a_cluster_like_the_daemon(self):
+        empty = str(self.data("empty"))
+        for name in ("PLURX_SHARED_CACHE_DIR", "PLURX_SHARED_CACHE_ID"):
+            with self.subTest(name=name):
+                self.assertEqual(native(default_data_dir=empty, environment={name: "x"})[0], "cluster")
+        self.assertEqual(native(default_data_dir=empty, environment={"PLURX_CREDENTIAL_KEY_FILE": "/k"})[0], "standalone")
+
+    def test_every_variable_that_sets_cluster_settings_is_recognised(self):
+        # config.rs: an env_var("PLURX_…") whose next lines write a cluster field
+        # (other than the shared credential key) makes requests_cluster() true.
+        source = (ROOT / "crates/plurx-core/src/config.rs").read_text()
+        source = source.split("#[cfg(test)]", 1)[0]
+        lines = source.splitlines()
+        names = set()
+        for index, line in enumerate(lines):
+            for name in re.findall(r'env_var\("(PLURX_[A-Z0-9_]+)"\)', line):
+                window = " ".join(lines[index:index + 3])
+                if "cluster" in window and "credential_key_file" not in window:
+                    names.add(name)
+        self.assertIn("PLURX_SHARED_CACHE_DIR", names)
+        recognise = VARIANT["environment_requests_cluster"]
+        for name in sorted(names):
+            with self.subTest(name=name):
+                self.assertIsNotNone(recognise({name: "1"}))
+
+    def systemd(self, values: dict[str, str]):
+        def run(command, **_):
+            prop = command[3].removeprefix("--property=")
+            return SimpleNamespace(returncode=0, stdout=values.get(prop, ""))
+        return mock.patch("subprocess.run", side_effect=run)
+
+    def test_systemd_environment_files_override_environment_like_systemd(self):
+        cluster = self.data("srv-cluster", "cluster")
+        empty = self.data("var-lib")
+        env_file = self.root / "plurxd.env"
+        env_file.write_text(f"# operator drop-in\nexport PLURX_DATA_DIR={cluster}\n")
+        values = {"LoadState": "loaded", "Environment": f"PLURX_DATA_DIR={empty} PLURX_BIND=0.0.0.0:32400",
+                  "EnvironmentFiles": f"{env_file} (ignore_errors=yes)",
+                  "ExecStart": "{ path=/usr/local/bin/plurxd ; argv[]=/usr/local/bin/plurxd run ; }"}
+        with self.systemd(values):
+            variant, reason = native(systemd_unit="plurxd", default_data_dir=str(empty))
+        self.assertEqual(variant, "cluster")
+        self.assertIn("srv-cluster", reason)
+
+    def test_an_unreadable_environment_file_fails_closed(self):
+        values = {"LoadState": "loaded", "EnvironmentFiles": f"{self.root} (ignore_errors=no)"}
+        with self.systemd(values):
+            variant, reason = native(systemd_unit="plurxd", default_data_dir=str(self.data("empty")))
+        self.assertEqual(variant, "cluster")
+        self.assertIn("EnvironmentFile", reason)
+        with self.systemd(values):
+            self.assertEqual(native(systemd_unit="plurxd", environment={"PLURXD_VARIANT": "standalone"})[0],
+                             "standalone")
+
+    def test_a_python_without_tomllib_fails_closed_only_when_a_config_exists(self):
+        empty = str(self.data("empty"))
+        config = self.config('[server]\nbind = "0.0.0.0:32400"\n')
+        with mock.patch.dict(VARIANT["native"].__globals__, {"tomllib": None}):
+            self.assertEqual(native(config=str(config), default_data_dir=empty)[0], "cluster")
+            self.assertEqual(native(default_data_dir=empty)[0], "standalone")
 
     def test_legacy_evidence_matches_the_daemon(self):
         source = (ROOT / "crates/plurx-core/src/storage/native_retirement.rs").read_text()

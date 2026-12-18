@@ -156,6 +156,22 @@ class MacosSourceToolchainTests(unittest.TestCase):
         self.assertEqual(env["PATH"], f"{self.rustc.parent}:/opt/homebrew/bin:/usr/bin")
 
 
+class MacosSourceVariantTests(unittest.TestCase):
+    def test_the_installed_agent_environment_chooses_the_daemon_build(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            home = Path(scratch)
+            self.assertEqual(runtime.plurxd_features(home), [])
+            cluster = home / "Volumes/x/plurx"
+            cluster.mkdir(parents=True)
+            (cluster / "storage-mode.json").write_text('{"mode": "cluster"}')
+            agent = home / "Library/LaunchAgents/com.plurx.plurxd.plist"
+            agent.parent.mkdir(parents=True)
+            agent.write_bytes(plistlib.dumps({"Label": "com.plurx.plurxd",
+                                              "EnvironmentVariables": {"PLURX_DATA_DIR": str(cluster)}}))
+            with mock.patch.dict(os.environ, {"PLURXD_VARIANT": ""}):
+                self.assertEqual(runtime.plurxd_features(home), ["--features", "cluster"])
+
+
 class MacosSourceRuntimeTests(unittest.TestCase):
     def test_source_closure_attests_native_identity_and_complete_files(self):
         with tempfile.TemporaryDirectory() as work:

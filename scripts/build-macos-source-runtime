@@ -94,9 +94,15 @@ def ensure_rust_toolchain():
 
 def plurxd_features(home=None):
     """SQLite-only unless this installation is configured for a cluster (scripts/plurxd-variant)."""
-    support = (home or Path.home()) / "Library/Application Support/plurx"
+    home = home or Path.home()
+    support = home / "Library/Application Support/plurx"
     command = [sys.executable, str(ROOT / "scripts/plurxd-variant"), "--default-data-dir", str(support)]
-    if (support / "plurx.toml").is_file():
+    # The installed (or legacy) agent's environment is what the daemon sees and
+    # what the native controller carries into the plist it installs.
+    agent = home / "Library/LaunchAgents/com.plurx.plurxd.plist"
+    if agent.is_file():
+        command += ["--launchd-plist", str(agent)]
+    elif (support / "plurx.toml").is_file():
         command += ["--config", str(support / "plurx.toml")]
     variant = subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
     if variant not in ("standalone", "cluster"):

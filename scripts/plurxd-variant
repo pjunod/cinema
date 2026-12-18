@@ -25,7 +25,9 @@ The answer is `cluster` when any of these hold, in this order:
    decides from the installation). This is the only sticky choice.
 2. The configuration requests a cluster: a `[cluster]` table in plurx.toml
    with any key other than `credential_key_file`, or a non-empty
-   `PLURX_CLUSTER_*` environment variable. Over-selecting here is harmless: a
+   `PLURX_CLUSTER_*`, `PLURX_SHARED_CACHE_DIR` or `PLURX_SHARED_CACHE_ID`
+   environment variable (the variables that set `cluster.*` in
+   crates/plurx-core/src/config.rs; a contract test holds the two together). Over-selecting here is harmless: a
    cluster build with default cluster settings still runs native SQLite.
 3. The data directory already belongs to a cluster: its `storage-mode.json`
    says `cluster`, or there is no manifest but legacy Hiqlite state exists.
@@ -34,7 +36,8 @@ The answer is `cluster` when any of these hold, in this order:
    standalone build refuses an admitted voter rather than starting.
 
 Anything this script cannot read (an opaque Compose mount, an unreadable
-directory, a malformed manifest) also answers `cluster`. A wrong `cluster`
+directory or EnvironmentFile, a malformed manifest, plurx.toml on a Python
+without `tomllib`) also answers `cluster`. A wrong `cluster`
 costs build time; a wrong `standalone` is a member that refuses to start.
 The daemon enforces the same rules at startup
 (crates/plurxd/src/startup_store.rs), so a mistake here can never open the
@@ -53,8 +56,16 @@ import shlex
 import subprocess
 from pathlib import Path, PurePosixPath
 import sys
-import tomllib
 from typing import Any, Callable, Mapping
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11 (macOS /usr/bin/python3, Ubuntu 22.04)
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
+TOML_ERRORS: tuple[type[BaseException], ...] = (tomllib.TOMLDecodeError,) if tomllib else ()
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +74,8 @@ CLUSTER = "cluster"
 VARIANTS = (STANDALONE, CLUSTER)
 OVERRIDE_ENV = "PLURXD_VARIANT"
 CLUSTER_ENV_PREFIX = "PLURX_CLUSTER_"
+# Other variables that set a `cluster.*` field other than credential_key_file.
+CLUSTER_ENV_NAMES = frozenset({"PLURX_SHARED_CACHE_DIR", "PLURX_SHARED_CACHE_ID"})
 CONFIG_ENV = "PLURX_CONFIG"
 DATA_DIR_ENV = "PLURX_DATA_DIR"
 DEFAULT_CONFIG_PATHS = ("plurx.toml", "/etc/plurx/plurx.toml")
@@ -118,11 +131,19 @@ def config_requests_cluster(document: Mapping[str, Any]) -> str | None:
 
 def environment_requests_cluster(environment: Mapping[str, str]) -> str | None:
     names = sorted(name for name, value in environment.items()
-                   if name.startswith(CLUSTER_ENV_PREFIX) and str(value).strip())
+                   if (name.startswith(CLUSTER_ENV_PREFIX) or name in CLUSTER_ENV_NAMES)
+                   and str(value).strip())
     return f"{', '.join(names)} set" if names else None
 
 
+class Unparsable(Exception):
+    pass
+
+
 def read_config(path: Path) -> dict[str, Any]:
+    if tomllib is None:
+        raise Unparsable(f"{path} exists but Python {sys.version.split()[0]} cannot parse TOML "
+                         "(needs 3.11+ or tomli); set PLURXD_VARIANT to choose")
     with path.open("rb") as handle:
         return tomllib.load(handle)
 
@@ -197,8 +218,12 @@ def resolve(path: str, working_directory: str) -> Path:
     return candidate if candidate.is_absolute() else Path(working_directory) / candidate
 
 
-def systemd_service(unit: str) -> tuple[dict[str, str], str, str | None]:
-    """The environment, working directory and --config of an installed unit."""
+def systemd_service(unit: str) -> tuple[dict[str, str], str, str | None, str]:
+    """The environment, working directory, --config and any unreadable part of a unit.
+
+    systemd applies `Environment=` first and lets `EnvironmentFile=` override
+    it (systemd.exec(5)), so the files are read second.
+    """
 
     def show(name: str) -> str:
         try:
@@ -209,21 +234,8 @@ def systemd_service(unit: str) -> tuple[dict[str, str], str, str | None]:
         return result.stdout.strip() if result.returncode == 0 else ""
 
     if show("LoadState") != "loaded":
-        return {}, "/", None
+        return {}, "/", None, ""
     environment: dict[str, str] = {}
-    for entry in show("EnvironmentFiles").splitlines():
-        name = entry.split(" (", 1)[0].strip()
-        if not name:
-            continue
-        try:
-            text = Path(name).read_text(encoding="utf-8")
-        except FileNotFoundError:
-            continue
-        for line in text.splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                key, value = line.split("=", 1)
-                environment[key.strip()] = value.strip().strip('"').strip("'")
     try:
         assignments = shlex.split(show("Environment"))
     except ValueError:
@@ -232,23 +244,45 @@ def systemd_service(unit: str) -> tuple[dict[str, str], str, str | None]:
         key, separator, value = assignment.partition("=")
         if separator:
             environment[key] = value
+    opaque = ""
+    for entry in show("EnvironmentFiles").splitlines():
+        name = entry.split(" (", 1)[0].strip()
+        if not name:
+            continue
+        try:
+            text = Path(name).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeDecodeError) as error:
+            opaque = opaque or f"cannot read EnvironmentFile {name} of {unit} ({error}); run as a user that can"
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            if line and not line.startswith(("#", ";")) and "=" in line:
+                key, value = line.split("=", 1)
+                environment[key.strip()] = value.strip().strip('"').strip("'")
     arguments: list[str] = []
     for block in show("ExecStart").split("argv[]=")[1:]:
         try:
             arguments = shlex.split(block.split(" ;", 1)[0])
         except ValueError:
             arguments = block.split(" ;", 1)[0].split()
-    return environment, show("WorkingDirectory") or "/", config_argument(arguments)
+    return environment, show("WorkingDirectory") or "/", config_argument(arguments), opaque
 
 
-def launchd_service(path: Path) -> tuple[dict[str, str], str, str | None]:
-    if not path.is_file():
-        return {}, "/", None
-    with path.open("rb") as handle:
-        document = plistlib.load(handle)
+def launchd_service(path: Path) -> tuple[dict[str, str], str, str | None, str]:
+    try:
+        if not path.is_file():
+            return {}, "/", None, ""
+        with path.open("rb") as handle:
+            document = plistlib.load(handle)
+    except (OSError, plistlib.InvalidFileException, ValueError) as error:
+        return {}, "/", None, f"cannot read {path} ({error})"
     environment = {str(key): str(value) for key, value in (document.get("EnvironmentVariables") or {}).items()}
     arguments = [str(argument) for argument in document.get("ProgramArguments") or []]
-    return environment, str(document.get("WorkingDirectory") or "/"), config_argument(arguments)
+    return environment, str(document.get("WorkingDirectory") or "/"), config_argument(arguments), ""
 
 
 def config_argument(arguments: list[str]) -> str | None:
@@ -265,10 +299,13 @@ def native(arguments: argparse.Namespace, environment: Mapping[str, str]) -> Dec
     service_config: str | None = None
     if arguments.systemd_unit or arguments.launchd_plist:
         # The daemon sees the service's environment, not this shell's.
-        service_env, working_directory, service_config = (
+        service_env, working_directory, service_config, opaque = (
             systemd_service(arguments.systemd_unit) if arguments.systemd_unit
             else launchd_service(Path(arguments.launchd_plist)))
         environment = {**service_env, OVERRIDE_ENV: environment.get(OVERRIDE_ENV, "")}
+        if opaque:
+            chosen = override(environment)
+            return chosen or Decision(CLUSTER, opaque)
 
     def config() -> tuple[dict[str, Any] | None, str]:
         explicit = arguments.config or service_config or environment.get(CONFIG_ENV, "")
@@ -279,7 +316,9 @@ def native(arguments: argparse.Namespace, environment: Mapping[str, str]) -> Dec
                     return read_config(path), str(path)
             except PermissionError as error:
                 return None, f"cannot read {path} ({error}); run as a user that can"
-            except tomllib.TOMLDecodeError as error:
+            except Unparsable as error:
+                return None, str(error)
+            except TOML_ERRORS as error:
                 return None, f"{path} is not valid TOML ({error})"
             if explicit:
                 return None, f"configuration {path} does not exist"
@@ -336,7 +375,9 @@ def compose(document: dict[str, Any], budget: Any, host_environment: Mapping[str
                     return read_config(path), f"{path} (container {name})"
             except PermissionError as error:
                 return None, f"cannot read {path} ({error}); run as a user that can"
-            except tomllib.TOMLDecodeError as error:
+            except Unparsable as error:
+                return None, str(error)
+            except TOML_ERRORS as error:
                 return None, f"{path} is not valid TOML ({error})"
         return None, ""
 

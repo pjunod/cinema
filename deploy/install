@@ -275,7 +275,10 @@ choose_variant() {
     previous=$argument
   done
   command -v python3 >/dev/null 2>&1 || die "python3 is required to choose the plurxd build; or pass --binary <prebuilt plurxd>"
-  if [ -n "$data" ] && [ -e "$data" ] && { [ ! -r "$data" ] || [ ! -x "$data" ]; } && [ "$(id -u)" != 0 ]; then
+  if [ -n "$data" ] && [ -e "$data" ] && { [ ! -r "$data" ] || [ ! -x "$data" ]; } && [ "$(id -u)" != 0 ] && [ "$dry_run" = 1 ]; then
+    say "dry run: $data needs sudo to inspect; assuming the cluster build"
+    variant=cluster
+  elif [ -n "$data" ] && [ -e "$data" ] && { [ ! -r "$data" ] || [ ! -x "$data" ]; } && [ "$(id -u)" != 0 ]; then
     variant=$(sudo env PLURXD_VARIANT="${PLURXD_VARIANT:-}" python3 "$root/scripts/plurxd-variant" ${variant_args[@]+"${variant_args[@]}"})
   else
     variant=$(python3 "$root/scripts/plurxd-variant" ${variant_args[@]+"${variant_args[@]}"})
