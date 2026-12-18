@@ -883,6 +883,7 @@ fn the_hevc_index_pass_survives_a_correctable_dts_head_and_still_proves_the_tap(
         CopyVideoOptions::new(false, false),
     );
     assert!(!argv.iter().any(|arg| arg == "-xerror"), "{argv:?}");
+    let index_argv = argv.clone();
     argv.extend(hevc_source_tap_args(
         tap.to_str().expect("UTF-8 tap fixture path"),
     ));
@@ -938,8 +939,10 @@ fn the_hevc_index_pass_survives_a_correctable_dts_head_and_still_proves_the_tap(
         "a clean source must still be proven"
     );
 
-    // Control: the old argv aborts on this very file.
-    let mut strict = argv.clone();
+    // Control: the old argv aborts on this very file. Only the index
+    // outputs: rerunning the tap onto the file the first run wrote would
+    // stop at FFmpeg's overwrite prompt, which FFmpeg 8 answers with exit 0.
+    let mut strict = index_argv;
     strict.insert(3, "-xerror".into());
     assert!(!run(&strict).status.success(), "fixture must trip -xerror");
 }
