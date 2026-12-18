@@ -687,6 +687,7 @@ impl SoftwarePump {
                     landing_clock: None,
                     encoded_audio_anchor: Some(encoded.audio_anchor),
                     source_audio: None,
+                    copied_audio: None,
                     encoded_frame_ticks: Some(encoded.frame_ticks),
                     encoded_video_origin: None,
                     identity,

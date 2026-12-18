@@ -325,6 +325,12 @@ pub struct Generation {
     /// warm at the cut. Its origin is a film-global 1024-sample boundary.
     pub encoded_audio_anchor: Option<u64>,
     pub source_audio: Option<crate::transcode::VodSourceAudio>,
+    /// A copy generation's muxed copied audio, verified unit by unit against
+    /// its prepared source evidence and cut by its canonical clock. Its seek
+    /// must start at least one entry before `start_entry`: the landing then
+    /// discards whole fragments, and units the target entry owns are kept
+    /// from them ([`crate::fmp4::Segmenter::lead_in`]).
+    pub copied_audio: Option<crate::fmp4::CopiedAudioClock>,
     /// Frozen output cadence; copy generations have no encoded grid.
     pub encoded_frame_ticks: Option<u32>,
     /// Explicit reconstructed video phase on the encoder's AAC-preroll
@@ -1457,7 +1463,23 @@ impl<S: Sink> GenerationRun<'_, S> {
             .served
             .take()
             .expect("the landing buffer fills only after the init");
-        let placed = if let Some(limits) = self.memory_limits {
+        let placed = if let Some(clock) = self.generation.copied_audio.take() {
+            if self.memory_limits.is_some()
+                || self.generation.index.is_none()
+                || self.generation.encoded_audio_anchor.is_some()
+            {
+                return Err(landing_failed(
+                    "copied audio is verified only on an ordinary indexed copy".into(),
+                ));
+            }
+            Segmenter::following_copied_audio(
+                init,
+                self.generation.policy,
+                u64::from(start_entry),
+                starts,
+                clock,
+            )
+        } else if let Some(limits) = self.memory_limits {
             let following = if self.finite_indexed {
                 Segmenter::following_copy_bounded
             } else {
@@ -1544,6 +1566,7 @@ impl<S: Sink> GenerationRun<'_, S> {
     /// discard to the target entry is unfinished, and otherwise cut it.
     async fn feed_landed(&mut self, fragment: Fragment) -> Result<(), Outcome> {
         let video_bytes = self.video_bytes_of(&fragment);
+        let mut film_dts = None;
         if let (Some(bytes), Some(row)) = (video_bytes, self.verify_row) {
             let expected = self
                 .generation
@@ -1558,11 +1581,28 @@ impl<S: Sink> GenerationRun<'_, S> {
                      {expected:?}"
                 )));
             }
+            film_dts = self
+                .generation
+                .index
+                .as_ref()
+                .and_then(|index| index.rows.get(row))
+                .map(|row| row.dts);
             self.verify_row = Some(row + 1);
         }
         if self.discard_remaining > 0 {
             if video_bytes.is_some() {
                 self.discard_remaining -= 1;
+            }
+            let segmenter = self
+                .segmenter
+                .as_mut()
+                .expect("only called once the landing built the segmenter");
+            if segmenter.copies_audio() {
+                segmenter
+                    .lead_in(fragment, film_dts)
+                    .map_err(|error| landing_failed(format!("copied audio lead-in: {error}")))?;
+                let held = segmenter.pending_bytes();
+                self.check_memory_bound(MemoryPartition::Segment, held, 0)?;
             }
             return Ok(());
         }

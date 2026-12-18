@@ -355,6 +355,7 @@ async fn publish(
         landing_clock,
         encoded_audio_anchor: None,
         source_audio: None,
+        copied_audio: None,
         encoded_frame_ticks: None,
         encoded_video_origin: None,
         identity,

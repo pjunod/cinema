@@ -391,6 +391,7 @@ impl FittedPublication {
             encoded_frame_ticks: None,
             encoded_video_origin: None,
             source_audio: None,
+            copied_audio: None,
             identity,
             convert_dolby_vision: true,
             dv_refit: Some(Arc::clone(&self.table)),

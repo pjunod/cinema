@@ -1683,6 +1683,9 @@ async fn run_generation(
             .and_then(|encoding| encoding.shared_audio.as_ref())
             .and_then(plurx_core::transcode::VodSharedAudioRecipe::source_copy)
             .cloned(),
+        // No rendition prepares muxed copied-audio evidence yet; until one
+        // does, its seek also stays at the target entry.
+        copied_audio: None,
         identity,
         start_entry: at,
         policy: rendition.policy,

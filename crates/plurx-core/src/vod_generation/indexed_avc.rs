@@ -243,6 +243,7 @@ impl IndexedAvc {
             landing_clock: None,
             encoded_audio_anchor: None,
             source_audio: None,
+            copied_audio: None,
             encoded_frame_ticks: None,
             encoded_video_origin: None,
             convert_dolby_vision: false,
