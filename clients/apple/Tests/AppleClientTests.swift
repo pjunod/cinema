@@ -8756,6 +8756,21 @@ final class AppleClientTests: XCTestCase {
             with: encoder.encode(tv.first { $0.codec == "flac" }!)) as? [String: Any])
         XCTAssertEqual((wire["evidence"] as? [String: Any])?["lossless_encode_layouts"] as? [String], ["5.1(side)", "7.1"])
 
+        // Only tvOS declares the object render, on its own 7.1.4 PCM sink,
+        // which follows the route past FLAC's 8 channels up to 16.
+        XCTAssertEqual(tv.filter { $0.evidence?.objectRenderLayouts != nil }.map(\.codec), ["pcm_s24le"])
+        XCTAssertNil(receiver.first { $0.codec == "pcm_s24le" })
+        let heights = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 32, port: hdmi), tvOS: true)
+        let pcm = try XCTUnwrap(heights.first { $0.codec == "pcm_s24le" })
+        XCTAssertEqual(pcm.maxChannels, 16)
+        XCTAssertEqual(pcm.sampleRatesHz, [48_000])
+        XCTAssertEqual(pcm.evidence, AudioSinkEvidence(
+            decode: true, offload: false, passthrough: false, objects: false,
+            decodeMaxChannels: 16, objectRenderLayouts: ["7.1.4"]))
+        XCTAssertEqual(tv.first { $0.codec == "pcm_s24le" }?.maxChannels, 8)
+        let pcmWire = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(pcm)) as? [String: Any])
+        XCTAssertEqual((pcmWire["evidence"] as? [String: Any])?["object_render_layouts"] as? [String], ["7.1.4"])
+
         // Objects ride E-AC-3 only, and only when the route reports spatial
         // rendering.
         let spatial = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 8, port: hdmi, spatial: true))
@@ -8793,18 +8808,22 @@ final class AppleClientTests: XCTestCase {
         )
         XCTAssertEqual(json["audio_sink_version"] as? Int, 2)
         let sinks = try XCTUnwrap(json["audio_sinks"] as? [[String: Any]])
-        XCTAssertEqual(sinks.map { $0["codec"] as? String }, ["aac", "ac3", "eac3", "alac", "flac", "mp3"])
+        XCTAssertEqual(sinks.map { $0["codec"] as? String },
+                       ["aac", "ac3", "eac3", "alac", "flac", "mp3"] + (Caps.isTVOS ? ["pcm_s24le"] : []))
         XCTAssertEqual(sinks.first?["max_channels"] as? Int, 6)
         XCTAssertNotNil(sinks.first?["sample_rates_hz"] as? [Int])
         for sink in sinks {
             let codec = try XCTUnwrap(sink["codec"] as? String)
             var fields = try XCTUnwrap(sink["evidence"] as? [String: Any], codec)
-            let ceiling = ["ac3": 6, "flac": 8, "mp3": 2][codec]
+            let ceiling = ["ac3": 6, "flac": 8, "mp3": 2, "pcm_s24le": 16][codec]
             XCTAssertEqual(fields.removeValue(forKey: "decode_max_channels") as? Int, ceiling, codec)
             // The tvOS build's FLAC receipt layouts (caps.rs requires a
             // decoded flac or alac sink for them); nothing else declares one.
             XCTAssertEqual(fields.removeValue(forKey: "lossless_encode_layouts") as? [String],
                            codec == "flac" && Caps.isTVOS ? ["5.1(side)", "7.1"] : nil, codec)
+            // caps.rs requires a decoded pcm_s24le sink of 12+ channels.
+            XCTAssertEqual(fields.removeValue(forKey: "object_render_layouts") as? [String],
+                           codec == "pcm_s24le" ? ["7.1.4"] : nil, codec)
             let evidence = try XCTUnwrap(fields as? [String: Bool], codec)
             XCTAssertEqual(Set(evidence.keys), ["decode", "offload", "passthrough", "objects"], codec)
             XCTAssertTrue(evidence["decode"] == true || evidence["offload"] == true
