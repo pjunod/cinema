@@ -2697,6 +2697,22 @@ async fn a_queued_sweep_reopen_stays_listed_for_its_node_while_it_may_claim_it()
             "{backend}"
         );
         assert!(listed("other-node", hours).await.is_empty(), "{backend}");
+        // The claim's own job gates apply: a paused reopen is not offered
+        // (its turn would be refused every backoff), and is again on resume.
+        store
+            .put_setting("jobs.paused.all", "true")
+            .await
+            .expect("pause background work");
+        assert!(listed("title-node", hours).await.is_empty(), "{backend}");
+        store
+            .put_setting("jobs.paused.all", "false")
+            .await
+            .expect("resume background work");
+        assert_eq!(
+            listed("title-node", hours).await,
+            vec![file.id],
+            "{backend}"
+        );
 
         // A viewer joins and is served first: not this node's to take while
         // the viewer waits; listed again once it lapses.

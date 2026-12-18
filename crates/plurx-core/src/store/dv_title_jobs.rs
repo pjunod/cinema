@@ -1294,6 +1294,8 @@ pub(super) async fn stale_fel_titles<T: QueueSql>(
         key = crate::transcode::dv_fel_qualification::PROBE_KEY,
         rules_out = TITLE_SCAN_RULES_OUT_FEL,
     );
+    use super::background_jobs_observation::job_paused_sql;
+    let claim = claim_state!();
     let rows = store
         .queue_sql(
             format!(
@@ -1312,7 +1314,11 @@ pub(super) async fn stale_fel_titles<T: QueueSql>(
      AND w.target_node_id=json_extract($1,'$.node')
      AND NOT EXISTS(SELECT 1 FROM background_job_waiters v WHERE v.job_id=job.id
       AND v.consumer_kind='native_fel_head' AND v.state IN ('pending','awaiting_hydration')
-      AND v.deadline_ms>json_extract($1,'$.now')))
+      AND v.deadline_ms>json_extract($1,'$.now'))
+     -- The claim's own job gates (pause, retry backoff and deadline,
+     -- attempt budget, this node's membership): a reopen they refuse is not
+     -- offered, or its turn would retry every backoff until they lift.
+     AND EXISTS(SELECT 1 FROM background_jobs WHERE background_jobs.id=job.id AND {claim}))
   ORDER BY d.revision LIMIT json_extract($1,'$.own'))
  UNION ALL
  SELECT * FROM (SELECT f.id,1 AS part,d.revision AS revision
@@ -1329,6 +1335,8 @@ pub(super) async fn stale_fel_titles<T: QueueSql>(
                 "scanner": scanner,
                 "node": node,
                 "now": now_ms,
+                "node_id": node,
+                "now_ms": now_ms,
                 "own": limit.min(OWN_REOPEN_LISTING),
                 "limit": limit,
             }))?,
