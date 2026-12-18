@@ -115,21 +115,29 @@ final class UpNextModel: ObservableObject {
         error = nil
         defer { busy = false }
         let skipped = target
+        let api = app.requireAPI()
+        let user = viewer.id
+        // The write and its re-read are not the card's to cancel: Back closes
+        // the card (and the player) at any time, and a Skip already sent must
+        // still land. Its re-read goes through the show's store, so the show,
+        // season or episode page the person returns to draws the skip.
+        let write = Task { @MainActor () throws -> BingeStatus? in
+            try await api.bingeSkip(episodeId: skipped.item.id)
+            guard let showId = skipped.showId else { return nil }
+            return try? await BingeShowStore.read(api, show: showId, user: user)
+        }
         do {
-            try await app.requireAPI().bingeSkip(episodeId: skipped.item.id)
-        } catch is CancellationError {
-            return true
+            if let answer = try await write.value { status = answer }
         } catch {
             _ = app.noteAuthFailure(error)
+            guard !Task.isCancelled else { return true }
             let text = bingeErrorPlan(error, op: .skip).text
             self.error = text
             bingeAnnounce(text)
             return true
         }
-        if let showId = skipped.showId,
-           let answer = try? await BingeShowStore.read(app.requireAPI(), show: showId, user: viewer.id) {
-            status = answer
-        }
+        // The card closed while the write ran: nothing more to show here.
+        guard !Task.isCancelled else { return true }
         // A failed read is said on the card; only the end of the series
         // closes it.
         let next: UpNextTarget?
@@ -158,6 +166,8 @@ struct UpNextCard: View {
     @FocusState private var focus: String?
     @Environment(\.scenePhase) private var scenePhase
     @State private var skipTask: Task<Void, Never>?
+    /// The card's button that last held focus (or VoiceOver).
+    @State private var lastFocus: String?
     #if os(iOS)
     @AccessibilityFocusState private var accessibilityFocus: String?
     #endif
@@ -244,12 +254,16 @@ struct UpNextCard: View {
         #endif
         .defaultFocus($focus, actions.first?.id)
         .onAppear { enter() }
-        // A state change that removes the focused button moves focus to the
-        // card's first action; a countdown tick or a poll keeps it.
-        .onChange(of: view.state) { _, _ in
-            bingeAnnounce(card.line)
-            if let focus, actions.contains(where: { $0.id == focus }) { return }
-            enter()
+        .onChange(of: focus) { _, value in if let value { lastFocus = value } }
+        #if os(iOS)
+        .onChange(of: accessibilityFocus) { _, value in if let value { lastFocus = value } }
+        #endif
+        .onChange(of: view.state) { _, _ in bingeAnnounce(card.line) }
+        // A poll that takes away the button holding focus moves focus to the
+        // card's first action; one that leaves it (or a countdown tick, or
+        // focus the person took elsewhere) moves nothing.
+        .onChange(of: actions.map(\.id)) { old, new in
+            if Self.refocus(held: heldFocus, last: lastFocus, old: old, new: new) { enter() }
         }
         .onDisappear { skipTask?.cancel() }
         // Counting and reading happen only while the app is in front.
@@ -270,6 +284,27 @@ struct UpNextCard: View {
                 await card.refresh(model)
             }
         }
+    }
+
+    /// Which of the card's buttons holds focus now: the focused one, or on
+    /// iPhone and iPad the one VoiceOver is on.
+    private var heldFocus: String? {
+        #if os(iOS)
+        accessibilityFocus ?? focus
+        #else
+        focus
+        #endif
+    }
+
+    /// Whether a change of the card's buttons should move focus to its first
+    /// action: only when the button that last held focus is gone. A button
+    /// still holding focus keeps it, and focus that was never on the card's
+    /// buttons (VoiceOver reading the title, touch with no focus) is not
+    /// pulled to them.
+    static func refocus(held: String?, last: String?, old: [String], new: [String]) -> Bool {
+        if let held, new.contains(held) { return false }
+        guard let last, old.contains(last) else { return false }
+        return !new.contains(last)
     }
 
     private func enter() {

@@ -269,6 +269,59 @@ final class BingeTests: XCTestCase {
         XCTAssertEqual(member.lines.last?.kind, .warning)
     }
 
+    func testAnAcceptedStartStillSaysWhereItStarts() throws {
+        let content = BingeStripContent.make(try Self.status("show-start-accepted"), viewer: BingeViewer(), people: [],
+                                             showTitle: "Show", now: 1_765_600_000)
+        XCTAssertEqual(content.lines.map(\.text), ["Asked · waiting for an answer", "Starting at S1 E1"],
+                       "the web shows Starting at for any start not being withdrawn, accepted or not")
+    }
+
+    func testTimesReadAsTheWebsDateParseReadsThem() throws {
+        let plus2 = try XCTUnwrap(TimeZone(secondsFromGMT: 7200))
+        XCTAssertEqual(BingeTime.parse("2026-12-18T10:00:00Z"), 1_797_588_000)
+        XCTAssertEqual(BingeTime.parse("2026-12-18T10:00:00.999Z"), 1_797_588_000, "milliseconds round down")
+        XCTAssertEqual(BingeTime.parse("2026-12-18T12:00:00+02:00"), 1_797_588_000)
+        XCTAssertEqual(BingeTime.parse("2026-12-18T12:00:00+0200"), 1_797_588_000)
+        XCTAssertEqual(BingeTime.parse("2026-12-18T10:00Z"), 1_797_588_000, "seconds are optional")
+        XCTAssertEqual(BingeTime.parse("2026-12-18"), 1_797_552_000, "a date alone is midnight UTC")
+        XCTAssertEqual(BingeTime.parse("2026-12"), 1_796_083_200)
+        XCTAssertEqual(BingeTime.parse("2026"), 1_767_225_600)
+        XCTAssertEqual(BingeTime.parse("2026-12-18T12:00:00", timeZone: plus2), 1_797_588_000,
+                       "a date and time with no offset is local time")
+        XCTAssertEqual(BingeTime.parse("2026-12-18 12:00", timeZone: plus2), 1_797_588_000)
+        XCTAssertNil(BingeTime.parse("2026-02-30"), "a day the month does not have is no time")
+        XCTAssertNil(BingeTime.parse("2026-13-01"))
+        XCTAssertNil(BingeTime.parse("next week"))
+        XCTAssertNil(BingeTime.parse(""))
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let member = try decoder.decode(BingeMember.self, from: Data(#"{"user_id":1,"pauses_at":"2026-12-18"}"#.utf8))
+        XCTAssertEqual(member.pausesAt?.seconds, 1_797_552_000, "a date-only pauses_at still warns")
+    }
+
+    func testAStripWriteGivesFocusBackToWhatWasPressed() {
+        XCTAssertEqual(BingeStrip.focusAfterWrite(pressed: "binge:take-back:inv-9", keys: ["binge:take-back:inv-9", "binge:leave"], movedSince: false),
+                       "binge:take-back:inv-9", "the control is still there")
+        XCTAssertEqual(BingeStrip.focusAfterWrite(pressed: "binge:withdraw", keys: ["binge:start"], movedSince: false),
+                       "binge:start", "the write took the control away: the strip's first")
+        XCTAssertNil(BingeStrip.focusAfterWrite(pressed: "binge:withdraw", keys: ["binge:start"], movedSince: true),
+                     "focus the person moved stays where they put it")
+        XCTAssertNil(BingeStrip.focusAfterWrite(pressed: "binge:withdraw", keys: [], movedSince: false))
+    }
+
+    func testUpNextMovesFocusOnlyWhenTheFocusedButtonGoes() {
+        let almost = ["upnext:skip", "upnext:close"], ready = ["upnext:play", "upnext:cancel"]
+        XCTAssertFalse(UpNextCard.refocus(held: "upnext:close", last: "upnext:close", old: almost, new: almost),
+                       "a poll that changes the line but keeps the button moves nothing")
+        XCTAssertFalse(UpNextCard.refocus(held: nil, last: "upnext:close", old: almost, new: almost),
+                       "focus the person took off the buttons is not pulled back")
+        XCTAssertFalse(UpNextCard.refocus(held: nil, last: nil, old: almost, new: ready),
+                       "nothing held focus: nothing to move")
+        XCTAssertTrue(UpNextCard.refocus(held: nil, last: "upnext:close", old: almost, new: ready),
+                      "the focused button is gone: focus moves to the first action")
+        XCTAssertFalse(UpNextCard.refocus(held: "upnext:skip", last: "upnext:close", old: almost, new: ["upnext:skip"]))
+    }
+
     func testTheHomeRailPutsInvitationsFirstThenPlansWithTheirOwnNextEpisode() throws {
         let overview = try Self.decode(BingeOverview.self, "overview")
         let people = try XCTUnwrap(Self.decode(BingePeopleAnswer.self, "people").people)

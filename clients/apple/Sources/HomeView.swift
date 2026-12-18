@@ -439,13 +439,14 @@ private struct HomeDashboard: View {
             guard scenePhase == .active else { return }
             await bingeHome.poll(api: { model.requireAPI() }, viewer: BingeViewer(id: model.userId))
         }
-        .bingeDialogHost(bingeDialogs) { _, outcome in
+        // The rail opens no second join card until this re-read lands.
+        .bingeDialogHost(bingeDialogs) { [bingeHome, model] _, outcome in
             switch outcome {
-            case .cancelled: break
             case .done(let message): if let message { bingeHome.say(message, isError: false) }
             case .refused(let text): bingeHome.say(text, isError: true)
+            case .reread: break
             }
-            Task { await bingeHome.refresh(api: model.requireAPI(), viewer: BingeViewer(id: model.userId)) }
+            await bingeHome.refresh(api: model.requireAPI(), viewer: BingeViewer(id: model.userId))
         }
         .remoteScope("home")
         .onAppear { updateRemoteOrder() }

@@ -1331,12 +1331,8 @@ struct PlayerView: View {
                 // setting, which decides only whether its countdown runs. The
                 // lookup shows its spinner only to someone who asked for
                 // autoplay; anything with no next episode closes as before.
-                // In Picture in Picture the card would never be seen: without
-                // autoplay the player closes as it always did.
-                if pictureInPicture.isActive && !model.autoplay {
-                    finishPlayback()
-                    return
-                }
+                // In Picture in Picture too: the card waits over the ended
+                // player and is there when the person returns to it.
                 findingNext = model.autoplay
                 nextEpisodeTask = Task {
                     let next = onPlayNext == nil ? nil : await model.upNextTarget(after: itemId)

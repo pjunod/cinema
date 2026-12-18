@@ -850,7 +850,7 @@ struct DetailView: View {
         .task(id: BingePollKey(showId: detail.flatMap(Self.bingeShowId), active: bingeScenePhase == .active)) {
             await pollBinge()
         }
-        .bingeDialogHost(bingeDialogs) { _, outcome in bingeDialogFinished(outcome) }
+        .bingeDialogHost(bingeDialogs) { [binge] _, outcome in await Self.bingeDialogSettled(outcome, binge: binge) }
 
         .onAppear { updateRemoteDetailOrder() }
         .onChange(of: remoteDetailKeys) { _, _ in updateRemoteDetailOrder() }
@@ -3426,7 +3426,7 @@ struct DetailView: View {
     private func bingeStrip(_ detail: ItemDetail) -> some View {
         let item = detail.item
         if item.kind == "show" || (item.kind == "season" && (item.seasonNumber ?? 0) > 0) {
-            BingeStrip(binge: binge, showTitle: bingeShowTitle(detail)) { openBinge($0) }
+            BingeStrip(binge: binge, showTitle: bingeShowTitle(detail), dialogBusy: bingeDialogs.busy) { openBinge($0) }
         }
     }
 
@@ -3459,17 +3459,19 @@ struct DetailView: View {
         bingeDialogs.open(request, scope: "item:\(itemId):binge", navigation: remoteNavigation)
     }
 
-    private func bingeDialogFinished(_ outcome: BingeDialogOutcome) {
+    /// A dialog's result, said in the strip, and the re-read it waits for:
+    /// the page keeps its binge controls disabled until the re-read lands.
+    /// The dialog may already be closed; the page still is the place.
+    private static func bingeDialogSettled(_ outcome: BingeDialogOutcome, binge: BingeShowModel) async {
         switch outcome {
-        case .cancelled:
-            break
         case .done(let message):
             if let message { binge.say(message, isError: false) } else { binge.notice = nil }
-            Task { await binge.refresh() }
         case .refused(let text):
             binge.say(text, isError: true)
-            Task { await binge.refresh() }
+        case .reread:
+            break
         }
+        await binge.refresh()
     }
 
     private func childrenHeading(_ kind: String) -> String {

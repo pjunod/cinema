@@ -207,6 +207,84 @@ final class BingeModelTests: XCTestCase {
         XCTAssertEqual(model.notice?.isError, true)
     }
 
+    @MainActor
+    private final class Settled {
+        var outcomes: [BingeDialogOutcome] = []
+        lazy var settle: BingeDialogSettle = { [unowned self] _, outcome in self.outcomes.append(outcome) }
+    }
+
+    private func startRequest() -> BingeDialogRequest {
+        BingeDialogRequest(kind: .start, showId: 1, showTitle: "Show", status: nil, opener: "binge:start")
+    }
+
+    func testADialogsWriteOutlivesItsDialogAndIsSaidWhereItWasOpened() async throws {
+        BingeHTTP.configure(["POST /api/v1/binge/shows/1/start": .init(status: 200, body: "{}", delay: 0.3)])
+        let controller = BingeDialogController()
+        let navigation = RemoteNavigationCoordinator()
+        let settled = Settled()
+        let request = startRequest()
+        let api = self.api()
+        controller.open(request, scope: "item:1:binge", navigation: navigation)
+        let start: (PlurxAPI) async throws -> Void = { try await $0.bingeStart(showId: 1, from: BingeEpisodeRef(season: 1, episode: 1), invite: []) }
+        let write = Task {
+            await controller.write(request, op: .start, message: "Asked", api: api, authFailure: { _ in },
+                                   settle: settled.settle, start)
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(controller.busy)
+        // The person swipes the sheet away (or presses Back) mid-write.
+        controller.request = nil
+        let again = await controller.write(request, op: .start, message: "Asked", api: api, authFailure: { _ in },
+                                           settle: settled.settle, start)
+        XCTAssertNil(again, "a second activation sends nothing")
+        controller.open(startRequest(), scope: "item:1:binge", navigation: navigation)
+        XCTAssertNil(controller.request, "no second dialog opens until the first write and its re-read land")
+        let plan = await write.value
+        XCTAssertNil(plan)
+        XCTAssertEqual(settled.outcomes, [.done(message: "Asked")], "the result is said where the dialog was opened")
+        XCTAssertFalse(controller.busy)
+        XCTAssertEqual(BingeHTTP.requests.filter { $0.method == "POST" }.count, 1)
+    }
+
+    func testAnInlineRefusalThatMayHaveChangedThePlanReReads() async throws {
+        BingeHTTP.configure(["POST /api/v1/binge/shows/1/start": .init(status: 409, body: #"{"code":"upgrading","message":"x"}"#)])
+        let controller = BingeDialogController()
+        let settled = Settled()
+        let request = startRequest()
+        controller.open(request, scope: "item:1:binge", navigation: RemoteNavigationCoordinator())
+        let plan = await controller.write(request, op: .start, message: nil, api: api(), authFailure: { _ in },
+                                          settle: settled.settle) {
+            try await $0.bingeStart(showId: 1, from: BingeEpisodeRef(season: 1, episode: 1), invite: [])
+        }
+        XCTAssertEqual(plan?.text, BingeCopy.text("err.upgrading"))
+        XCTAssertNotNil(controller.request, "the refusal stays inside the open dialog")
+        XCTAssertEqual(settled.outcomes, [.reread], "and the page re-reads, as the plan says")
+    }
+
+    func testASkipSentBeforeTheCardClosedStillLandsOnTheShowPage() async throws {
+        BingeHTTP.configure([
+            "POST /api/v1/binge/episodes/11/skip": .init(status: 200, body: "{}", delay: 0.3),
+            "GET /api/v1/binge/shows/1": .init(status: 200, body: try fixture("show-member-active")),
+        ])
+        let page = model(1)
+        let api = self.api()
+        let app = AppModel(startServices: false, makeAPI: { _ in api })
+        defer { app.discovery.stop() }
+        let card = UpNextModel(target: UpNextTarget(item: Item(id: 11, kind: "episode", title: "Episode"), showId: 1,
+                                                    context: nil, playable: false),
+                               autoplay: false, viewer: BingeViewer(id: 1))
+        let skip = Task { await card.skip(app) }
+        try await Task.sleep(for: .milliseconds(50))
+        // Back closes the card (and the player) while the write runs.
+        skip.cancel()
+        _ = await skip.value
+        let paths = BingeHTTP.requests.map { "\($0.method) \($0.path)" }
+        XCTAssertEqual(paths.filter { $0 == "POST /api/v1/binge/episodes/11/skip" }.count, 1)
+        XCTAssertTrue(paths.contains("GET /api/v1/binge/shows/1"), "the skip's re-read still runs")
+        XCTAssertEqual(page.status?.state, .active, "and lands on the show page the person returns to")
+        XCTAssertFalse(paths.contains { $0.contains("/items/") }, "a closed card looks for no next episode")
+    }
+
     func testAnUnchangedPollPublishesNothing() async throws {
         BingeHTTP.configure(["GET /api/v1/binge/shows/1": .init(status: 200, body: try fixture("show-outsider"))])
         let model = model(1)

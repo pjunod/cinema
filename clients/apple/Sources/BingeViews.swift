@@ -79,7 +79,9 @@ struct BingeStripContent: Equatable {
             }
         case .starting:
             out.lines.append(.init(kind: .pending, text: BingeCopy.text("local.starting")))
-            if let from = (local.starting ?? []).first(where: { $0.leaving != true && $0.accepted != true })?.from {
+            // Any start not being withdrawn, accepted by Curator or not: the
+            // role counts both as starting, and so does the line.
+            if let from = (local.starting ?? []).first(where: { $0.leaving != true })?.from {
                 out.lines.append(.init(kind: .plain, text: BingeCopy.text("local.from", ["s": from.season, "e": from.episode])))
             }
             out.actions.append(.init(id: "binge:withdraw", kind: .withdraw, label: BingeCopy.text("act.withdraw")))
@@ -134,10 +136,26 @@ struct BingeStripContent: Equatable {
 
 /// The strip above a show's or season's episode list (frame 2).
 struct BingeStrip: View {
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
+    @Environment(\.remoteNavigationScope) private var scope
     @ObservedObject var binge: BingeShowModel
     let showTitle: String
+    /// A dialog's write (or its re-read) is in flight: the strip's controls
+    /// stay disabled until it lands, so nothing is sent twice.
+    var dialogBusy = false
     /// Opens a dialog; the page hosts it.
     let open: (BingeDialogRequest) -> Void
+
+    private var busy: Bool { binge.busy != nil || dialogBusy }
+
+    /// Where focus goes when a strip write lands. Its buttons were disabled
+    /// while it ran, which on Apple TV gives focus away; unless the person
+    /// moved it since, it comes back to the control they pressed, or to the
+    /// strip's first control when the write took that one away.
+    static func focusAfterWrite(pressed: String, keys: [String], movedSince: Bool) -> String? {
+        guard !movedSince else { return nil }
+        return keys.contains(pressed) ? pressed : keys.first
+    }
 
     var body: some View {
         let content = BingeStripContent.make(binge.status, viewer: binge.viewer, people: binge.people,
@@ -221,14 +239,36 @@ struct BingeStrip: View {
             Text(action.label).lineLimit(1)
         }
         .bingeActionStyle(primary: action.primary)
-        .disabled(binge.busy != nil)
+        .disabled(busy)
         .accessibilityLabel(action.accessibilityLabel ?? action.label)
         .accessibilityIdentifier(action.id)
-        .remoteControl(action.id, label: action.accessibilityLabel ?? action.label) { perform(action) }
+        .remoteControl(action.id, label: action.accessibilityLabel ?? action.label, enabled: !busy) { perform(action) }
+    }
+
+    /// A write from the strip itself; focus comes back when it lands.
+    private func run(_ action: BingeStripAction, _ write: @escaping () async -> Void) {
+        Task { @MainActor in
+            #if os(tvOS)
+            // Read after the press has been handled, so the press itself does
+            // not count as the person moving focus.
+            let revision = navigation.physicalInputRevision
+            await write()
+            // Let the strip redraw and the page publish its new order first.
+            try? await Task.sleep(for: .milliseconds(80))
+            let keys = BingeStripContent.make(binge.status, viewer: binge.viewer, people: binge.people,
+                                              showTitle: showTitle, now: Int(Date().timeIntervalSince1970)).keys
+            if let key = Self.focusAfterWrite(pressed: action.id, keys: keys,
+                                              movedSince: navigation.physicalInputRevision != revision) {
+                navigation.focusControl(scope: scope, key: key)
+            }
+            #else
+            await write()
+            #endif
+        }
     }
 
     private func perform(_ action: BingeStripAction) {
-        guard let showId = binge.showId else { return }
+        guard let showId = binge.showId, !busy else { return }
         let status = binge.status
         switch action.kind {
         case .start:
@@ -242,13 +282,13 @@ struct BingeStrip: View {
         case .end:
             open(.init(kind: .end, showId: showId, showTitle: showTitle, status: status, opener: action.id))
         case .withdraw:
-            Task { await binge.act(.leave) { try await $0.bingeLeave(showId: showId) } }
+            run(action) { await binge.act(.leave) { try await $0.bingeLeave(showId: showId) } }
         case .decline(let invitation):
-            Task { await binge.act(.decline) { try await $0.bingeDecline(invitation: invitation.id) } }
+            run(action) { await binge.act(.decline) { try await $0.bingeDecline(invitation: invitation.id) } }
         case .takeBack(let invitation):
-            Task { await binge.act(.takeBack, success: BingeCopy.text("toast.taken_back")) { try await $0.bingeTakeBack(invitation: invitation.id) } }
+            run(action) { await binge.act(.takeBack, success: BingeCopy.text("toast.taken_back")) { try await $0.bingeTakeBack(invitation: invitation.id) } }
         case .pickUp(let from):
-            Task { await binge.act(.join) { try await $0.bingeJoin(showId: showId, from: from) } }
+            run(action) { await binge.act(.join) { try await $0.bingeJoin(showId: showId, from: from) } }
         }
     }
 }
@@ -418,28 +458,44 @@ struct BingeDialogRequest: Identifiable, Equatable {
 
 /// How a dialog ended.
 enum BingeDialogOutcome: Equatable {
-    case cancelled
-    /// The write was taken; re-read, and say `message` (if any) where the
-    /// dialog was opened.
+    /// The write was taken; say `message` (if any) where the dialog was
+    /// opened, and re-read.
     case done(message: String?)
-    /// Refused in a way that closes the dialog; say why where it was opened.
+    /// Refused in a way that closes the dialog (or refused after the person
+    /// had already closed it); say why where it was opened, and re-read.
     case refused(String)
+    /// Refused with the message inside the still-open dialog, and the plan
+    /// says the answer may have changed: re-read only.
+    case reread
 }
+
+/// What a page does with a dialog's outcome: say it and re-read. The dialog's
+/// write stays in flight (its opener's controls disabled) until this returns.
+typealias BingeDialogSettle = @MainActor (BingeDialogRequest, BingeDialogOutcome) async -> Void
 
 /// Opens and closes the binge dialogs through the platform's one presentation
 /// host: a sheet on touch, the native remote cover on tvOS (opened through the
 /// remote coordinator, so Back closes only the dialog and focus returns to the
 /// opener).
+///
+/// It also owns the dialog's write, which belongs to the page, not to the
+/// dialog's view: closing the dialog (swipe, Back) while the write runs
+/// neither cancels it nor loses its result, which is said where the dialog
+/// was opened. Until the write and its re-read land, no binge dialog opens
+/// again and the page keeps its binge controls disabled.
 @MainActor
 final class BingeDialogController: ObservableObject {
     @Published var request: BingeDialogRequest?
+    @Published private(set) var busy = false
     /// The remote scope of the open dialog: the page's own scope plus
     /// `:binge`, so the coordinator returns focus inside that page.
     private(set) var scope = "binge"
+    private weak var navigation: RemoteNavigationCoordinator?
 
     func open(_ request: BingeDialogRequest, scope: String, navigation: RemoteNavigationCoordinator) {
-        guard self.request == nil else { return }
+        guard self.request == nil, !busy else { return }
         self.scope = scope
+        self.navigation = navigation
         #if os(tvOS)
         guard !navigation.hasOwnedModal else { return }
         navigation.openModal(scope: scope, opener: request.opener) { [weak self] in self?.request = nil }
@@ -447,21 +503,49 @@ final class BingeDialogController: ObservableObject {
         self.request = request
     }
 
-    func close(navigation: RemoteNavigationCoordinator) {
+    func close() {
         #if os(tvOS)
-        if navigation.activeScope == scope {
+        if let navigation, navigation.activeScope == scope {
             navigation.closeModal()
             return
         }
         #endif
         request = nil
     }
+
+    /// One dialog write, at most one at a time (a second activation is
+    /// dropped before anything is sent). Returns the refusal to show inside
+    /// the dialog when it is still open and the plan keeps it open; nil when
+    /// the dialog has nothing more to show.
+    func write(_ request: BingeDialogRequest, op: BingeOp, message: String?, api: PlurxAPI,
+               authFailure: @escaping (Error) -> Void, settle: @escaping BingeDialogSettle,
+               _ call: @escaping (PlurxAPI) async throws -> Void) async -> BingeErrorPlan? {
+        guard !busy else { return nil }
+        busy = true
+        defer { busy = false }
+        let outcome: BingeDialogOutcome
+        do {
+            try await call(api)
+            outcome = .done(message: message)
+        } catch {
+            authFailure(error)
+            let plan = bingeErrorPlan(error, op: op)
+            if plan.mode == .inline, self.request?.id == request.id {
+                if plan.reread { await settle(request, .reread) }
+                return plan
+            }
+            outcome = .refused(plan.text)
+        }
+        // Close only this write's own dialog, never one opened since.
+        if self.request?.id == request.id { close() }
+        await settle(request, outcome)
+        return nil
+    }
 }
 
 private struct BingeDialogHost: ViewModifier {
-    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @ObservedObject var controller: BingeDialogController
-    let finished: (BingeDialogRequest, BingeDialogOutcome) -> Void
+    let settle: BingeDialogSettle
 
     func body(content: Content) -> some View {
         #if os(tvOS)
@@ -471,29 +555,23 @@ private struct BingeDialogHost: ViewModifier {
             scope: controller.scope
         ) {
             if let request = controller.request {
-                BingeDialog(request: request, scope: controller.scope) { finish(request, $0) }
+                BingeDialog(request: request, scope: controller.scope, controller: controller, settle: settle)
             }
         }
         #else
         content
             .remoteRestricted(controller.request != nil)
             .sheet(item: $controller.request) { request in
-                BingeDialog(request: request, scope: controller.scope) { finish(request, $0) }
+                BingeDialog(request: request, scope: controller.scope, controller: controller, settle: settle)
                     .presentationDetents([.large])
             }
         #endif
     }
-
-    private func finish(_ request: BingeDialogRequest, _ outcome: BingeDialogOutcome) {
-        controller.close(navigation: navigation)
-        finished(request, outcome)
-    }
 }
 
 extension View {
-    func bingeDialogHost(_ controller: BingeDialogController,
-                         finished: @escaping (BingeDialogRequest, BingeDialogOutcome) -> Void) -> some View {
-        modifier(BingeDialogHost(controller: controller, finished: finished))
+    func bingeDialogHost(_ controller: BingeDialogController, settle: @escaping BingeDialogSettle) -> some View {
+        modifier(BingeDialogHost(controller: controller, settle: settle))
     }
 }
 
@@ -506,7 +584,8 @@ struct BingeDialog: View {
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     let request: BingeDialogRequest
     let scope: String
-    let finish: (BingeDialogOutcome) -> Void
+    @ObservedObject var controller: BingeDialogController
+    let settle: BingeDialogSettle
 
     private enum Step: Equatable { case form, season, episode, justWatch }
 
@@ -519,8 +598,9 @@ struct BingeDialog: View {
     @State private var invite: [Int] = []
     @State private var error: String?
     @State private var retry = false
-    @State private var busy = false
     @FocusState private var focus: String?
+
+    private var busy: Bool { controller.busy }
 
     private var api: PlurxAPI { model.requireAPI() }
     private var from: BingeEpisodeRef { BingeEpisodeRef(season: max(1, season), episode: max(1, episode)) }
@@ -884,7 +964,7 @@ struct BingeDialog: View {
     private var justWatch: some View {
         VStack(alignment: .leading, spacing: 18) {
             note(BingeCopy.text("just_watch_body"))
-            dialogButton("binge-dialog:ok", BingeCopy.text("act.ok"), primary: true) { finish(.cancelled) }
+            dialogButton("binge-dialog:ok", BingeCopy.text("act.ok"), primary: true) { controller.close() }
         }
     }
 
@@ -980,7 +1060,7 @@ struct BingeDialog: View {
         case .accept(let invitation):
             write(.decline) { try await $0.bingeDecline(invitation: invitation.id) }
         default:
-            finish(.cancelled)
+            controller.close()
         }
     }
 
@@ -1002,35 +1082,25 @@ struct BingeDialog: View {
         }
     }
 
+    /// The controller runs the write, so closing this dialog does not cancel
+    /// it; only a refusal that keeps the dialog open comes back here.
     private func write(_ op: BingeOp, message: String? = nil, _ call: @escaping (PlurxAPI) async throws -> Void) {
         guard !busy else { return }
-        busy = true
         error = nil
         let api = self.api
+        let model = self.model
         Task { @MainActor in
-            do {
-                try await call(api)
-                busy = false
-                finish(.done(message: message))
-            } catch is CancellationError {
-                busy = false
-            } catch {
-                busy = false
-                _ = model.noteAuthFailure(error)
-                let plan = bingeErrorPlan(error, op: op)
-                if plan.mode == .toast {
-                    finish(.refused(plan.text))
-                    return
-                }
-                self.error = plan.text
-                retry = plan.retry
-                bingeAnnounce(plan.text)
-                // Focus on the message's nearest action: the primary button.
-                focus = "binge-dialog:primary"
-                #if os(tvOS)
-                _ = navigation.focusControl(scope: scope, key: "binge-dialog:primary")
-                #endif
-            }
+            guard let plan = await controller.write(request, op: op, message: message, api: api,
+                                                    authFailure: { _ = model.noteAuthFailure($0) },
+                                                    settle: settle, call) else { return }
+            self.error = plan.text
+            retry = plan.retry
+            bingeAnnounce(plan.text)
+            // Focus on the message's nearest action: the primary button.
+            focus = "binge-dialog:primary"
+            #if os(tvOS)
+            _ = navigation.focusControl(scope: scope, key: "binge-dialog:primary")
+            #endif
         }
     }
 }

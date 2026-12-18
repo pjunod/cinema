@@ -63,13 +63,46 @@ struct BingeTime: Decodable, Equatable {
         seconds = nil
     }
 
-    static func parse(_ text: String) -> Int? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: text) { return Int(date.timeIntervalSince1970) }
-        let plain = ISO8601DateFormatter()
-        if let date = plain.date(from: text) { return Int(date.timeIntervalSince1970) }
-        return nil
+    /// The ISO forms the web's `Date.parse` reads: a year, a month or a day
+    /// alone (UTC), or a date and time with or without seconds, a fraction
+    /// and an offset (`Z`, `+02:00`, `+0200`). A time with no offset is the
+    /// device's local time, as ECMAScript says. Anything else is no time.
+    static func parse(_ text: String, timeZone: TimeZone = .current) -> Int? {
+        let pattern = #"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:?\d{2})?)?$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let found = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+        func group(_ i: Int) -> String? {
+            Range(found.range(at: i), in: text).map { String(text[$0]) }
+        }
+        func number(_ i: Int) -> Int? { group(i).flatMap { Int($0) } }
+        guard let year = number(1) else { return nil }
+        let month = number(2) ?? 1, day = number(3) ?? 1
+        let hasTime = group(4) != nil
+        let hour = number(4) ?? 0, minute = number(5) ?? 0, second = number(6) ?? 0
+        guard (1...12).contains(month), (1...31).contains(day), hour <= 24, minute <= 59, second <= 59,
+              hour < 24 || (minute == 0 && second == 0) else { return nil }
+        var zone = TimeZone(identifier: "UTC")!
+        if let offset = group(8) {
+            if offset != "Z" {
+                let digits = offset.dropFirst().filter(\.isNumber)
+                guard digits.count == 4, let hours = Int(digits.prefix(2)), let minutes = Int(digits.suffix(2)),
+                      hours <= 23, minutes <= 59 else { return nil }
+                let sign = offset.hasPrefix("-") ? -1 : 1
+                zone = TimeZone(secondsFromGMT: sign * (hours * 3600 + minutes * 60))!
+            }
+        } else if hasTime {
+            zone = timeZone
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let parts = DateComponents(year: year, month: month, day: day, hour: hour, minute: minute, second: second)
+        // A day the month does not have (Feb 30) is no time, not March 2.
+        guard let first = calendar.date(from: DateComponents(year: year, month: month)),
+              calendar.range(of: .day, in: .month, for: first)?.contains(day) == true,
+              let date = calendar.date(from: parts) else { return nil }
+        // Milliseconds, as JS keeps them, then whole seconds rounded down.
+        let fraction = group(7).map { Double("0." + $0.prefix(3)) ?? 0 } ?? 0
+        return Int((date.timeIntervalSince1970 + fraction).rounded(.down))
     }
 }
 

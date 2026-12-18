@@ -61,14 +61,24 @@ enum BingeShowStore {
         return sent[key]!
     }
 
-    /// Keep an answer unless a newer read of the show has already landed.
+    /// Keep an answer unless a newer read of the show has already landed,
+    /// and hand it to every page showing that show for that person: a write
+    /// whose own screen closed before it finished (the Up next card's Skip)
+    /// still lands where the person is.
     static func land(_ answer: BingeStatus, show: Int, user: Int?, read: Int) -> Bool {
         let key = Key(user: user, show: show)
         guard read > landed[key, default: 0] else { return false }
         landed[key] = read
         answers[key] = answer
+        for watcher in watchers.values { watcher(key, answer) }
         return true
     }
+
+    private static var watchers: [UUID: (Key, BingeStatus) -> Void] = [:]
+
+    /// Hear every landed answer until `unwatch`.
+    static func watch(_ id: UUID, _ heard: @escaping (Key, BingeStatus) -> Void) { watchers[id] = heard }
+    static func unwatch(_ id: UUID) { watchers[id] = nil }
 
     /// Read a show's plan: nil when the answer was overtaken.
     static func read(_ api: PlurxAPI, show: Int, user: Int?) async throws -> BingeStatus? {
@@ -128,9 +138,23 @@ final class BingeShowModel: ObservableObject {
 
     var role: BingeRole { bingeRole(status, viewer) }
 
+    private let watcher = UUID()
+
     init(status: BingeStatus? = nil, viewer: BingeViewer = BingeViewer()) {
         self.status = status
         self.viewer = viewer
+        // Another screen's read of this show (the Up next card's Skip, which
+        // may finish after the card closed) is drawn here too. The store has
+        // already dropped it if a newer read landed first.
+        BingeShowStore.watch(watcher) { [weak self] key, answer in
+            guard let self, key.show == self.showId, key.user == self.viewer.id, self.status != answer else { return }
+            self.status = answer
+        }
+    }
+
+    deinit {
+        let watcher = self.watcher
+        Task { @MainActor in BingeShowStore.unwatch(watcher) }
     }
 
     /// Point the model at a show (nil for a film or a special). A different
