@@ -4075,6 +4075,7 @@ while True:
         );
         let (input, source) =
             crate::source_input::SourceInput::qualification_fixture(b"fixture source").await;
+        let charge: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
         let sample = Sample {
             source: &source,
             clock: Clock {
@@ -4103,9 +4104,31 @@ while True:
             runtime_cache: &fixture_root,
             decode: RendererDecode::Software,
             cancel: tokio_util::sync::CancellationToken::new(),
-            charge: None,
+            charge: Some(Arc::clone(&charge)),
         };
-        let pictures = decode(&sample, &encoded).await;
+        // The production stage must hand the measurement's charge to its
+        // group: while it runs, the group holds a third clone (beside this
+        // test's and the sample's); once it closes, that clone is gone.
+        let decoding = decode(&sample, &encoded);
+        tokio::pin!(decoding);
+        let mut charged = false;
+        let pictures = loop {
+            tokio::select! {
+                pictures = &mut decoding => break pictures,
+                () = tokio::time::sleep(Duration::from_millis(1)) => {
+                    charged |= Arc::strong_count(&charge) > 2;
+                }
+            }
+        };
+        assert!(
+            charged,
+            "the decode stage's group carried the measurement charge"
+        );
+        assert_eq!(
+            Arc::strong_count(&charge),
+            2,
+            "the closed stage let its clone go"
+        );
         input
             .close_and_wait()
             .await

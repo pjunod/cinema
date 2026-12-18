@@ -622,9 +622,10 @@ pub(crate) const QUALIFICATION_SLOT_YIELD: std::time::Duration = std::time::Dura
 /// the registration is cleared, so a racing play never sees a taken slot
 /// with no one to ask.
 ///
-/// It is held until every child of the measurement is reaped: the stage
-/// groups carry it, and an abandoned measurement's detached reaper releases
-/// it only after the reap, never at the drop of the qualification future.
+/// A FEL qualification holds it until every child of the measurement is
+/// reaped: the stage groups carry it, and an abandoned measurement's detached
+/// reaper releases it only after the reap. The native FEL head render
+/// (`native_fel.rs`) still releases it when its future is dropped.
 #[cfg(target_os = "linux")]
 pub(crate) struct QualificationSlot {
     permit: Option<tokio::sync::OwnedSemaphorePermit>,

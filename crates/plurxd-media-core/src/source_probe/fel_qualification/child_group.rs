@@ -155,14 +155,19 @@ impl Group {
     }
 }
 async fn reap_owned(child: &mut Child) -> ExitStatus {
+    let mut failures = 0u32;
     loop {
         match child.wait().await {
             Ok(status) => return status,
             Err(error) => {
-                // Fail closed: the group's owner keeps the node's FEL
-                // reconstruction slot, the title job's admission and its
-                // extension until this child is waited.
-                tracing::error!(%error, "FEL group child join failed; retaining its owner, the node's reconstruction slot and the title job's admission");
+                // Fail closed: the group's owner keeps whatever it holds (for
+                // a measurement, the node's FEL reconstruction slot and the
+                // title job's extension) until this child is waited. Logged
+                // once, then every minute, not on every retry.
+                if failures % 600 == 0 {
+                    tracing::error!(%error, failures, "FEL group child join failed; retaining the group's owner and what it holds");
+                }
+                failures = failures.saturating_add(1);
                 let _ = child.start_kill();
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -197,9 +202,15 @@ impl Drop for Group {
         let reaper_done = self.reaper_done.take();
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             // Off a runtime nothing can wait for the group: it was signalled
-            // above, and the keeper is told its work outlived us.
-            if let Some(keeper) = &keeper {
-                keeper.retain_uncertainty(OriginalWorkUncertainty::RuntimeUnavailable);
+            // above. Unless every leader has already exited (and is reaped
+            // here), the keeper is told its work outlived us.
+            let all_reaped = children
+                .iter_mut()
+                .all(|child| matches!(child.try_wait(), Ok(Some(_))));
+            if !all_reaped {
+                if let Some(keeper) = &keeper {
+                    keeper.retain_uncertainty(OriginalWorkUncertainty::RuntimeUnavailable);
+                }
             }
             drop(children);
             drop(jobs);
