@@ -313,6 +313,9 @@ rendered one at a time under the existing render lock with the same bitmap
 bounds, and travel with the spread they were rendered for
 (`RenderedSpread`): while a page turn renders, the old bitmaps are never drawn
 under the new spread's layout or label. Without a hinge the reader is unchanged.
+`PdfSpreadPinchTest` pinches the real spread with a finger on each side of the
+hinge: both pages zoom together, zoom stops at 4x and returns to the whole
+spread at 1x, and the next spread starts unzoomed.
 
 ## 7. The TV remote on a cover screen
 
