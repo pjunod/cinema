@@ -152,9 +152,12 @@ retains the canonical fallback. Derivatives and other carriers remain open.
 
 **Long-form sources.** A timed-out two-second packet probe on a 46-minute
 Matroska episode returned 2,468 of roughly 87,400 expected E-AC-3 packets.
-A partial census cannot justify sending a source copy. On timeout or
-output overflow a Unix cache node can request a local packet proof.
-The foreground keeps its existing startup deadline and fallback. The
+A partial census cannot justify sending a source copy. When the bounded
+probe has not finished at an advisory share of the startup deadline, or
+overflows, a Unix cache node requests a local packet proof. Only a verified
+proof replaces the bounded probe; a queued or failed job never does. The
+foreground keeps its existing startup deadline and fallback. A whole-file
+read that exceeds the worker's wall limit fails for a day, not an hour. The
 idle soundtrack worker shares one admission slot with TrueHD preparation.
 It reads the held source under the background job budget and applies
 the same whole-packet, edit, payload and clock checks. A compact record

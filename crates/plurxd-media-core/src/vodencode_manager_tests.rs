@@ -1943,7 +1943,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         scanner: String::new(),
     };
     // The caller's deadline expires before the two-second foreground probe.
-    // Its durable request must survive, without a second read on a retry.
+    // Its durable request must survive.
     let slow = std::future::pending();
     assert!(tokio::time::timeout(
         std::time::Duration::from_millis(1500),
@@ -1958,17 +1958,28 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
     )
     .await
     .is_err());
-    let forbidden = || async { panic!("an existing demand must not start another packet census") };
+    // A queued job never replaces the bounded probe: a census the probe can
+    // finish still answers, so an issued layout is not refused meanwhile.
+    let polled = std::sync::atomic::AtomicBool::new(false);
+    let bounded = async {
+        polled.store(true, std::sync::atomic::Ordering::SeqCst);
+        Err(crate::ffmpeg::HeldPacketProbeError::Process(
+            "bounded".into(),
+        ))
+    };
     assert!(foreground(
         &manager,
         store.as_ref(),
         &file,
         &version,
         contract.clone(),
-        forbidden()
+        bounded
     )
     .await
     .is_none());
+    assert!(polled.load(std::sync::atomic::Ordering::SeqCst));
+    let forbidden =
+        || async { panic!("verified prepared evidence must not start another packet census") };
     work_one(
         Arc::clone(&store),
         Arc::new(UnclusteredJobAuthority),

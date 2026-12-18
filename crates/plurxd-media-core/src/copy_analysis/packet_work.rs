@@ -110,9 +110,14 @@ enum Status {
     Verified(SourceAudioPacketEvidence),
 }
 
-/// Start the ordinary probe on a miss. If it cannot finish promptly, queue
-/// the durable read while the request still has time to retain a fallback.
-/// Never detach a foreground reader or extend the caller's deadline.
+/// Only verified prepared evidence replaces the bounded probe: a queued or
+/// failed job never does, so a track the probe can census still proves
+/// itself and an issued layout stays exact. On a miss, if the probe has not
+/// finished by an advisory share of the stage deadline, queue the durable
+/// read while the request still has time (a caller that gives up at its own
+/// deadline still leaves it behind). Durable reads and writes share that
+/// deadline; a slow store or cache falls back instead of extending startup.
+/// Never detach a foreground reader.
 pub(crate) async fn foreground(
     manager: &TranscodeManager,
     store: &dyn Store,
@@ -122,41 +127,56 @@ pub(crate) async fn foreground(
     probe: impl std::future::Future<Output = Result<Vec<u8>, crate::ffmpeg::HeldPacketProbeError>>,
 ) -> Option<SourceAudioPacketEvidence> {
     use crate::ffmpeg::{ffprobe_bin, EncodedExecutable, HeldPacketProbeError};
-    let scanner = if manager.cache_location().is_some() {
-        EncodedExecutable::capture_program(&ffprobe_bin())
-            .await
-            .ok()
-    } else {
-        None
+    use crate::media_pool::{advisory_share, create_stage_deadline};
+    let deadline = create_stage_deadline(Duration::from_secs(2));
+    let mut queue = false;
+    if manager.cache_location().is_some() {
+        let found = tokio::time::timeout_at(
+            advisory_share(deadline, Duration::from_millis(250)),
+            async {
+                let scanner = EncodedExecutable::capture_program(&ffprobe_bin())
+                    .await
+                    .ok()?;
+                request.scanner = scanner.digest;
+                lookup(manager, store, file, version, &request, false)
+                    .await
+                    .ok()
+            },
+        )
+        .await
+        .ok()
+        .flatten();
+        match found {
+            Some(Status::Verified(found)) => return Some(found),
+            Some(Status::Missing) => queue = true,
+            Some(Status::Pending) | None => {}
+        }
+    }
+    let submit = || async {
+        match tokio::time::timeout_at(
+            deadline,
+            lookup(manager, store, file, version, &request, true),
+        )
+        .await
+        {
+            Ok(Ok(Status::Verified(found))) => Some(found),
+            _ => None,
+        }
     };
-    let mut demanded = false;
-    tokio::pin!(probe);
-    let bytes = if let Some(scanner) = scanner {
-        request.scanner = scanner.digest;
-        match lookup(manager, store, file, version, &request, false).await {
-            Ok(Status::Verified(found)) => return Some(found),
-            Ok(Status::Pending) => return None,
-            Err(_) => probe.await,
-            Ok(Status::Missing) => {
-                let deadline = crate::media_pool::create_stage_deadline(Duration::from_secs(2));
-                let queue_at =
-                    crate::media_pool::advisory_share(deadline, Duration::from_millis(350));
-                tokio::select! {
-                    biased;
-                    result = &mut probe => result,
-                    () = tokio::time::sleep_until(queue_at) => {
-                        demanded = true;
-                        let submit = lookup(manager, store, file, version, &request, true);
-                        tokio::select! {
-                            result = &mut probe => result,
-                            status = submit => {
-                                if let Ok(Status::Verified(found)) = status {
-                                    return Some(found);
-                                }
-                                probe.await
-                            }
-                        }
-                    }
+    let bytes = if queue {
+        tokio::pin!(probe);
+        let queue_at = advisory_share(deadline, Duration::from_millis(350));
+        tokio::select! {
+            biased;
+            result = &mut probe => result,
+            () = tokio::time::sleep_until(queue_at) => {
+                // The durable write runs beside the probe and is never dropped
+                // half way because the probe finished first.
+                queue = false;
+                let (result, prepared) = tokio::join!(&mut probe, submit());
+                match (result, prepared) {
+                    (Err(_), Some(found)) => return Some(found),
+                    (result, _) => result,
                 }
             }
         }
@@ -172,17 +192,25 @@ pub(crate) async fn foreground(
             request.ticks,
             request.rate,
         ),
-        Err(HeldPacketProbeError::Timeout | HeldPacketProbeError::OutputLimit)
-            if !demanded && !request.scanner.is_empty() =>
-        {
-            match lookup(manager, store, file, version, &request, true).await {
-                Ok(Status::Verified(found)) => Some(found),
-                _ => None,
-            }
+        Err(HeldPacketProbeError::Timeout | HeldPacketProbeError::OutputLimit) if queue => {
+            submit().await
         }
         Err(_) => None,
     }
 }
+/// How long a failed preparation stays settled before a playback may queue
+/// it again. A source that cannot be read inside the worker's wall limit
+/// would fail the same way, so it waits a day rather than rereading the
+/// whole file every hour; an invalid source never re-arms for this key.
+fn rearm_after(error_code: Option<&str>) -> i64 {
+    match error_code {
+        Some("audio_packet_source_invalid") => i64::MAX,
+        Some(TIMED_OUT) => 24 * 3_600_000,
+        _ => 3_600_000,
+    }
+}
+pub(super) const TIMED_OUT: &str = "audio_packet_prepare_timed_out";
+
 async fn lookup(
     manager: &TranscodeManager,
     store: &dyn Store,
@@ -217,8 +245,8 @@ async fn lookup(
             }
             JobState::Cancelled => {}
             JobState::Failed
-                if job.last_error_code.as_deref() != Some("audio_packet_source_invalid")
-                    && now.saturating_sub(job.updated_at_ms) >= 3_600_000 => {}
+                if now.saturating_sub(job.updated_at_ms)
+                    >= rearm_after(job.last_error_code.as_deref()) => {}
             _ => return Ok(Status::Pending),
         }
     }
@@ -478,6 +506,13 @@ mod tests {
             clock_reporter: "clock".into(),
             scanner: "scanner".into(),
         }
+    }
+    #[test]
+    fn failed_preparation_rearms_by_cause() {
+        assert_eq!(rearm_after(Some("audio_packet_source_invalid")), i64::MAX);
+        assert_eq!(rearm_after(Some(TIMED_OUT)), 24 * 3_600_000);
+        assert_eq!(rearm_after(Some("audio_packet_prepare_failed")), 3_600_000);
+        assert_eq!(rearm_after(None), 3_600_000);
     }
     #[test]
     fn packet_proof_rejects_discontinuity_edits_truncation_and_cancellation() {

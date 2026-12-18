@@ -187,7 +187,19 @@ pub async fn work_one(
     static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let boot = BOOT.get_or_init(|| uuid::Uuid::new_v4().to_string());
     for candidate in candidates.jobs {
-        let kind = candidate.supported_payload()?.kind();
+        // A row this binary cannot read (a rollback or a mixed binary) is
+        // claimed under its stored tag and settled by the attempt, as before,
+        // so it cannot hold every soundtrack preparation on this node.
+        let kind = match candidate.supported_payload() {
+            Ok(payload) => payload.kind(),
+            Err(_)
+                if candidate.payload.get("kind").and_then(|kind| kind.as_str())
+                    == Some("audio_packet_prepare") =>
+            {
+                JobKind::AudioPacketPrepare
+            }
+            Err(_) => KIND,
+        };
         let packets = kind == JobKind::AudioPacketPrepare;
         if (!packets && kind != KIND) || !authority.may_execute_job(kind).await {
             continue;
@@ -239,6 +251,11 @@ pub async fn work_one(
                     error_code: Some("foreground_preempted".into()),
                     checkpoint: None,
                     not_before_ms: now.saturating_add(5_000),
+                },
+                // The wall limit bounds one whole-file read; another attempt
+                // over the same storage would only reread the file again.
+                io::ErrorKind::TimedOut if packets => JobSettlement::Fail {
+                    error_code: super::packet_work::TIMED_OUT.into(),
                 },
                 io::ErrorKind::InvalidData => JobSettlement::Fail {
                     error_code: (if packets {
