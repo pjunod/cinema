@@ -1832,11 +1832,11 @@ async fn assert_split_copy_reports_eac3(manager: &TranscodeManager, request: &Se
 #[tokio::test]
 async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
     use crate::copy_analysis::{
-        packet_work::{ready, Contract},
+        packet_work::{foreground, Contract},
         truehd_work::work_one,
     };
     use plurx_core::{cluster::coordination::UnclusteredJobAuthority, store::SqliteStore};
-    let base = crate::test_tempdir().unwrap();
+    let base = crate::test_tempdir().expect("packet preparation fixture");
     let raw = base.path().join("complete.eac3");
     let source = base.path().join("packet.mkv");
     assert!(std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
@@ -1855,7 +1855,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         ])
         .arg(&raw)
         .status()
-        .unwrap()
+        .expect("packet preparation fixture")
         .success());
     assert!(std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
         .args([
@@ -1883,7 +1883,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         ])
         .arg(&source)
         .status()
-        .unwrap()
+        .expect("packet preparation fixture")
         .success());
     let probe = plurx_core::scan::probe::probe(&source)
         .await
@@ -1914,10 +1914,14 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         .await
         .expect("attested source metadata");
 
-    let file = store.get_file(file_id).await.unwrap().unwrap();
+    let file = store
+        .get_file(file_id)
+        .await
+        .expect("packet preparation fixture")
+        .expect("packet preparation fixture");
     let version = crate::fragment_index_cluster::inspect_source(&file)
         .await
-        .unwrap();
+        .expect("packet preparation fixture");
     let engine = crate::ffmpeg::ffmpeg_build().await;
     let manager = TranscodeManager::new(
         Arc::clone(&store),
@@ -1925,11 +1929,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         EncoderCaps::default(),
         Pipeline::Cpu,
     )
-    .with_cache(
-        base.path().join("cache"),
-        engine.clone(),
-        "packet-node".into(),
-    );
+    .with_cache(base.path().join("cache"), engine, "packet-node".into());
     let mut contract = Contract {
         stream: 1,
         ordinal: 0,
@@ -1939,19 +1939,36 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         time_base: "1/1000".into(),
         origin: 0,
         ticks: 1536,
-        engine: crate::ffmpeg::EncodedExecutable::capture_program(&crate::ffmpeg::ffprobe_bin())
-            .await
-            .unwrap()
-            .digest,
+        clock_reporter: "dedicated-local-only-clock-tool".into(),
+        scanner: String::new(),
     };
-    for _ in 0..2 {
-        assert!(
-            ready(&manager, store.as_ref(), &file, &version, &contract, true)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
+    // The caller's deadline expires before the two-second foreground probe.
+    // Its durable request must survive, without a second read on a retry.
+    let slow = std::future::pending();
+    assert!(tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        foreground(
+            &manager,
+            store.as_ref(),
+            &file,
+            &version,
+            contract.clone(),
+            slow
+        )
+    )
+    .await
+    .is_err());
+    let forbidden = || async { panic!("an existing demand must not start another packet census") };
+    assert!(foreground(
+        &manager,
+        store.as_ref(),
+        &file,
+        &version,
+        contract.clone(),
+        forbidden()
+    )
+    .await
+    .is_none());
     work_one(
         Arc::clone(&store),
         Arc::new(UnclusteredJobAuthority),
@@ -1959,12 +1976,18 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         "packet-node",
     )
     .await
-    .unwrap();
-    let found = ready(&manager, store.as_ref(), &file, &version, &contract, false)
-        .await
-        .unwrap()
-        .expect("published source packets");
-    let raw = std::fs::read(raw).unwrap();
+    .expect("packet preparation fixture");
+    let found = foreground(
+        &manager,
+        store.as_ref(),
+        &file,
+        &version,
+        contract.clone(),
+        forbidden(),
+    )
+    .await
+    .expect("published source packets");
+    let raw = std::fs::read(raw).expect("packet preparation fixture");
     let mut cursor = 0;
     for (hash, len) in &found.packets {
         use sha2::Digest;
@@ -1976,35 +1999,59 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         cursor = next;
     }
     assert_eq!(cursor, raw.len());
+    let refused = || async { Err(crate::ffmpeg::HeldPacketProbeError::Process("miss".into())) };
     contract.origin += 32000;
-    assert!(
-        ready(&manager, store.as_ref(), &file, &version, &contract, false)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(foreground(
+        &manager,
+        store.as_ref(),
+        &file,
+        &version,
+        contract.clone(),
+        refused()
+    )
+    .await
+    .is_none());
     contract.origin = 0;
-    assert!(ready(
+    assert!(foreground(
         &manager,
         store.as_ref(),
         &file,
         "different-version",
-        &contract,
-        false
+        contract.clone(),
+        refused()
     )
     .await
-    .unwrap()
     .is_none());
-    let directory = manager.runtime_cache_dir().join("split-truehd/packets");
-    let files = std::fs::read_dir(directory).unwrap().collect::<Vec<_>>();
-    assert_eq!(files.len(), 1);
-    std::fs::write(files[0].as_ref().unwrap().path(), b"truncated").unwrap();
+    let mut other = contract.clone();
+    other.clock_reporter = "different clock".into();
     assert!(
-        ready(&manager, store.as_ref(), &file, &version, &contract, true)
+        foreground(&manager, store.as_ref(), &file, &version, other, refused())
             .await
-            .unwrap()
             .is_none()
     );
+    let directory = manager.runtime_cache_dir().join("split-truehd/packets");
+    let files = std::fs::read_dir(directory)
+        .expect("packet preparation fixture")
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), 1);
+    std::fs::write(
+        files[0]
+            .as_ref()
+            .expect("packet preparation fixture")
+            .path(),
+        b"truncated",
+    )
+    .expect("packet preparation fixture");
+    assert!(foreground(
+        &manager,
+        store.as_ref(),
+        &file,
+        &version,
+        contract,
+        refused()
+    )
+    .await
+    .is_none());
 }
 
 async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: bool) {

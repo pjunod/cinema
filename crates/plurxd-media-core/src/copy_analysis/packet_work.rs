@@ -25,7 +25,7 @@ const PROOF: SoundtrackProof = SoundtrackProof::Packets;
 const PACKET_FIELDS: &str =
     "packet=stream_index,pts,dts,duration,size,flags,data_hash:packet_side_data=side_data_type";
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Contract {
     pub stream: u32,
@@ -36,7 +36,8 @@ pub(crate) struct Contract {
     pub time_base: String,
     pub origin: i64,
     pub ticks: u32,
-    pub engine: String,
+    pub clock_reporter: String,
+    pub scanner: String,
 }
 fn invalid() -> io::Error {
     io::Error::new(
@@ -103,16 +104,95 @@ async fn read(runtime: &Path, key: &str, result: &str) -> io::Result<SourceAudio
     .map_err(io::Error::other)?
 }
 
-pub(crate) async fn ready(
+enum Status {
+    Missing,
+    Pending,
+    Verified(SourceAudioPacketEvidence),
+}
+
+/// Start the ordinary probe on a miss. If it cannot finish promptly, queue
+/// the durable read while the request still has time to retain a fallback.
+/// Never detach a foreground reader or extend the caller's deadline.
+pub(crate) async fn foreground(
+    manager: &TranscodeManager,
+    store: &dyn Store,
+    file: &MediaFile,
+    version: &str,
+    mut request: Contract,
+    probe: impl std::future::Future<Output = Result<Vec<u8>, crate::ffmpeg::HeldPacketProbeError>>,
+) -> Option<SourceAudioPacketEvidence> {
+    use crate::ffmpeg::{ffprobe_bin, EncodedExecutable, HeldPacketProbeError};
+    let scanner = if manager.cache_location().is_some() {
+        EncodedExecutable::capture_program(&ffprobe_bin())
+            .await
+            .ok()
+    } else {
+        None
+    };
+    let mut demanded = false;
+    tokio::pin!(probe);
+    let bytes = if let Some(scanner) = scanner {
+        request.scanner = scanner.digest;
+        match lookup(manager, store, file, version, &request, false).await {
+            Ok(Status::Verified(found)) => return Some(found),
+            Ok(Status::Pending) => return None,
+            Err(_) => probe.await,
+            Ok(Status::Missing) => {
+                let deadline = crate::media_pool::create_stage_deadline(Duration::from_secs(2));
+                let queue_at =
+                    crate::media_pool::advisory_share(deadline, Duration::from_millis(350));
+                tokio::select! {
+                    biased;
+                    result = &mut probe => result,
+                    () = tokio::time::sleep_until(queue_at) => {
+                        demanded = true;
+                        let submit = lookup(manager, store, file, version, &request, true);
+                        tokio::select! {
+                            result = &mut probe => result,
+                            status = submit => {
+                                if let Ok(Status::Verified(found)) = status {
+                                    return Some(found);
+                                }
+                                probe.await
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        probe.await
+    };
+    match bytes {
+        Ok(bytes) => plurx_core::transcode::audio_packets::source_audio_packet_evidence(
+            &bytes,
+            request.stream,
+            &request.time_base,
+            request.origin,
+            request.ticks,
+            request.rate,
+        ),
+        Err(HeldPacketProbeError::Timeout | HeldPacketProbeError::OutputLimit)
+            if !demanded && !request.scanner.is_empty() =>
+        {
+            match lookup(manager, store, file, version, &request, true).await {
+                Ok(Status::Verified(found)) => Some(found),
+                _ => None,
+            }
+        }
+        Err(_) => None,
+    }
+}
+async fn lookup(
     manager: &TranscodeManager,
     store: &dyn Store,
     file: &MediaFile,
     version: &str,
     request: &Contract,
     enqueue: bool,
-) -> io::Result<Option<SourceAudioPacketEvidence>> {
+) -> io::Result<Status> {
     let Some((_, node)) = manager.cache_location() else {
-        return Ok(None);
+        return Ok(Status::Missing);
     };
     let contract = serde_json::to_string(request)?;
     let demand = key(file, version, &contract)?;
@@ -126,7 +206,7 @@ pub(crate) async fn ready(
             JobState::Succeeded => {
                 let result = job.result_ref.as_deref().ok_or_else(invalid)?;
                 match read(manager.runtime_cache_dir(), &demand, result).await {
-                    Ok(found) => return Ok(Some(found)),
+                    Ok(found) => return Ok(Status::Verified(found)),
                     Err(e)
                         if matches!(
                             e.kind(),
@@ -139,11 +219,11 @@ pub(crate) async fn ready(
             JobState::Failed
                 if job.last_error_code.as_deref() != Some("audio_packet_source_invalid")
                     && now.saturating_sub(job.updated_at_ms) >= 3_600_000 => {}
-            _ => return Ok(None),
+            _ => return Ok(Status::Pending),
         }
     }
     if !enqueue {
-        return Ok(None);
+        return Ok(Status::Missing);
     }
     let old = prior.as_ref().map_or("", |j| j.id.as_str());
     let request_id = hex::encode(Sha256::digest(format!(
@@ -179,7 +259,7 @@ pub(crate) async fn ready(
         .await
         .map_err(io::Error::other)?;
     crate::background_work::wake_fragment_analysis();
-    Ok(None)
+    Ok(Status::Pending)
 }
 
 // Compact JSON places one packet per line. A malformed or truncated document,
@@ -326,7 +406,7 @@ pub(super) async fn prepare(
     let reporter = crate::ffmpeg::EncodedExecutable::capture_program(&crate::ffmpeg::ffprobe_bin())
         .await
         .map_err(io::Error::other)?;
-    if reporter.digest != req.engine {
+    if reporter.digest != req.scanner {
         return Err(invalid());
     }
     let runtime = manager.runtime_cache_dir();
@@ -395,7 +475,8 @@ mod tests {
             time_base: "1/1000".into(),
             origin: 0,
             ticks: 1536,
-            engine: "fixture".into(),
+            clock_reporter: "clock".into(),
+            scanner: "scanner".into(),
         }
     }
     #[test]
@@ -417,7 +498,7 @@ mod tests {
         let doc = document(32, false);
         let stop = CancellationToken::new();
         let check = |s: &str| pack(s.as_bytes(), &contract(), &stop);
-        let bytes = check(&doc).unwrap();
+        let bytes = check(&doc).expect("valid packet proof fixture");
         let expected = plurx_core::transcode::audio_packets::source_audio_packet_evidence(
             doc.as_bytes(),
             1,
@@ -426,8 +507,8 @@ mod tests {
             1536,
             48000,
         )
-        .unwrap();
-        let found = unpack(&bytes).unwrap();
+        .expect("valid packet proof fixture");
+        let found = unpack(&bytes).expect("valid packet proof fixture");
         assert_eq!(found.packets, expected.packets);
         assert_eq!(found.clock_tolerance, expected.clock_tolerance);
         assert_ne!(witness("one", &bytes), witness("two", &bytes));
@@ -436,6 +517,9 @@ mod tests {
         assert!(check(&document(32, true)).is_err());
         assert!(check(&doc[..doc.len() - 2]).is_err());
         stop.cancel();
-        assert_eq!(check(&doc).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(
+            check(&doc).expect_err("cancelled packet proof").kind(),
+            io::ErrorKind::Interrupted
+        );
     }
 }

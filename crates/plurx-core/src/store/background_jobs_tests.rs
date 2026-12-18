@@ -116,7 +116,7 @@ async fn check_soundtrack_publication(proof: SoundtrackProof) {
     assert!(!store
         .publish_soundtrack(other, &token, "object-v1", &key, &witness, 1002)
         .await
-        .unwrap());
+        .expect("wrong proof rejected"));
     assert!(!store
         .publish_soundtrack(proof, &token, "object-v2", &key, &witness, 1002)
         .await
