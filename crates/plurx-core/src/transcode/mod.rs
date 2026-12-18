@@ -3147,6 +3147,22 @@ pub fn copy_index_shared_args_with_reader(
 /// Appended outside `copy_index_pipe_args*`, like the subtitle ride-along:
 /// it is evidence about the output, not part of what the output is.
 pub fn hevc_source_tap_args(url: &str) -> Vec<String> {
+    source_tap_args(url, "frag_keyframe+empty_moov+default_base_moof+delay_moov")
+}
+
+/// The source tap of a live copy's range child: [`hevc_source_tap_args`]
+/// with one packet per fragment (`frag_every_frame`), so each packet's
+/// inspection reaches the copy as the packet does and the copy holds at most
+/// one unframed packet of it, never a two-second fragment.
+/// `hevc_configuration::RangeTap` reads it.
+pub fn hevc_range_source_tap_args(url: &str) -> Vec<String> {
+    source_tap_args(
+        url,
+        "frag_every_frame+empty_moov+default_base_moof+delay_moov",
+    )
+}
+
+fn source_tap_args(url: &str, movflags: &str) -> Vec<String> {
     [
         "-map",
         "0:v:0",
@@ -3164,7 +3180,7 @@ pub fn hevc_source_tap_args(url: &str) -> Vec<String> {
         "-frag_duration",
         HEVC_SOURCE_TAP_FRAGMENT_MICROSECONDS,
         "-movflags",
-        "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+        movflags,
         "-f",
         "mp4",
         url,
@@ -3461,7 +3477,10 @@ fn inherited_copy_pipe_descriptor(url: &str) -> Option<i32> {
 /// One production playback output plus canonical video-only measurement,
 /// sharing the input and selected video recipe. The caller must inherit and
 /// concurrently drain `measurement_url` (a `pipe:N` descriptor with N >= 3).
-/// HEVC tracing belongs only to the measurement output and requires info logs.
+/// An HEVC source logs at `info`, so `hevc_configuration::SourceFaults` sees
+/// FFmpeg's warnings of a damaged read; its configuration is inspected from
+/// a source tap ([`copy_pipe_args_with_index_packet_clock_and_source_tap`]),
+/// never from that log.
 ///
 /// Copied audio offsets use a distinct one-input packet-timestamp recipe;
 /// legacy playback APIs retain their second offset input unchanged. This argv
@@ -3522,9 +3541,10 @@ fn copy_pipe_args_with_index_measurement_timeline(
     if args.iter().filter(|arg| arg.as_str() == "-i").count() != 1 {
         return Err("index measurement requires a single production input");
     }
-    if matches!(source.video_codec.as_deref(), Some("hevc" | "h265")) {
+    if is_hevc(source) {
         // This is a global option; change the existing option before the
         // input rather than appending another loglevel between outputs.
+        // `corrupt input packet` and its kind are warnings.
         if let Some(level) = args.iter().position(|arg| arg == "-loglevel") {
             args[level + 1] = "info".to_owned();
         }
@@ -3533,9 +3553,58 @@ fn copy_pipe_args_with_index_measurement_timeline(
         source,
         video,
         measurement_url,
-        true,
+        false,
         timeline,
     ));
+    Ok(args)
+}
+
+fn is_hevc(source: &MediaFile) -> bool {
+    matches!(source.video_codec.as_deref(), Some("hevc" | "h265"))
+}
+
+/// [`copy_pipe_args_with_index_and_packet_clock`] and, for an HEVC source,
+/// one more output: the source tap ([`hevc_range_source_tap_args`]) on
+/// `tap_url`, from which the copy inspects every packet's decoder
+/// configuration. It is the source's own packets before any filter of the
+/// recipe, 1:1 with the canonical and clock outputs' packets: the scan
+/// refuses a packet with no slice, the only kind the recipe's filters drop.
+/// Without HEVC the argv has no tap and `tap_url` is not written.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_pipe_args_with_index_packet_clock_and_source_tap(
+    source: &MediaFile,
+    start_seconds: f64,
+    audio_index: Option<i64>,
+    transcode_audio: bool,
+    pacing: Pacing,
+    video: CopyVideoOptions,
+    audio: Option<&crate::playback::audio::AudioDelivery>,
+    measurement_url: &str,
+    clock_url: &str,
+    tap_url: &str,
+) -> Result<Vec<String>, &'static str> {
+    let tap_descriptor = inherited_copy_pipe_descriptor(tap_url)
+        .ok_or("source tap requires an inherited pipe descriptor >= 3")?;
+    if [measurement_url, clock_url]
+        .into_iter()
+        .any(|url| inherited_copy_pipe_descriptor(url) == Some(tap_descriptor))
+    {
+        return Err("source tap requires its own descriptor");
+    }
+    let mut args = copy_pipe_args_with_index_and_packet_clock(
+        source,
+        start_seconds,
+        audio_index,
+        transcode_audio,
+        pacing,
+        video,
+        audio,
+        measurement_url,
+        clock_url,
+    )?;
+    if is_hevc(source) {
+        args.extend(hevc_range_source_tap_args(tap_url));
+    }
     Ok(args)
 }
 

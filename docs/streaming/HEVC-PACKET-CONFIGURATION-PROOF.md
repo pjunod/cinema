@@ -1,9 +1,9 @@
 # HEVC copy admission from packets, not FFmpeg's log
 
 Status: **building** (effort E-1DB29C8723). The index pass's full-source
-proof reads the source's packets (`hevc_configuration::Scan`). The live
-copy's range reader and the M7 check still read `trace_headers` until §7
-lands. The design was reviewed by Fable on 2026-12-17; its corrections are
+proof reads the source's packets (`hevc_configuration::Scan`), and so does
+the live copy's range reader (§7). The M7 check still reads `trace_headers`
+until its own pull request (§7). The design was reviewed by Fable on 2026-12-17; its corrections are
 folded in.
 
 ## 1. Why the trace has to go
@@ -224,8 +224,8 @@ Other readers of `trace_headers`:
 
 | Reader | Where | Retired by |
 |---|---|---|
-| Live-copy range inspection | `copyrange/observed.rs`, `transcode::copy_pipe_args_with_index_measurement*` | §7 |
-| M7 authored-clip check | `source_probe/m7_candidate/production.rs`; fixture in `process/source_lifetime/policy.rs` | §7 |
+| Live-copy range inspection | `copyrange/observed.rs`, `transcode::copy_pipe_args_with_index_measurement*` | §7 (retired) |
+| M7 authored-clip check | `source_probe/m7_candidate/production.rs`; fixture in `process/source_lifetime/policy.rs` | §7, third pull request |
 | Windows index pass | `HevcProofReader::Trace` | the transport above |
 | Developer advice | `ffmpeg::hevc_header_trace_available` | with the last of these |
 
@@ -235,17 +235,52 @@ reader. It is not part of this work.
 ## 7. Second pull request: the live copy
 
 The live copy's range children emit one `PacketInspection` per source
-packet, matched to output packets by sequence. Avatar's refusal came from
-this path, through the header dump of its TrueHD transcode. The same tap and
-`Scan` replace that trace:
+packet, matched to the canonical output's samples by sequence. Avatar's
+refusal came from this path, through the header dump of its TrueHD
+transcode. The range child now writes the same tap as one more output
+(`transcode::copy_pipe_args_with_index_packet_clock_and_source_tap`):
 
-- `Scan` gains per-packet emission;
-- the configuration digest moves to a `v2` domain over the scanned bytes;
-- the M7 check follows.
+- **Its own pipe.** Descriptor 8 (`copyrange::SOURCE_TAP_URL`), after the
+  canonical (6) and clock (7) outputs, only for an HEVC source. The child is
+  spawned with the pipe exactly when its argv names it, and its readers end
+  when every pipe it was spawned with has.
+- **One packet per fragment.** The tap's `movflags` take `frag_every_frame`
+  (`hevc_range_source_tap_args`). An inspection reaches the copy as its packet
+  does, and the copy holds at most one unframed packet of the tap, counted in
+  its memory charge and bounded by the node's ceiling
+  (`copy_range_input_limit`). The index pass keeps its keyframe fragments. A
+  fragment per packet writes no `mfra`, so a tap cut at a fragment boundary
+  is caught by count instead: every canonical sample needs its inspection.
+- **One for one.** The tap is the source's packets before the recipe's
+  filters. Those drop only a packet with no slice left, which the scan
+  refuses. A seeked child's outputs share their start decisions, which are
+  made per stream before the filters. FFmpeg 8.1.3 and 9.1 both give 100
+  tap, canonical and clock packets from a 2.3 s seek of the test source.
+- **`hevc_configuration::RangeTap`** reads the tap: `Scan` with per-packet
+  emission (`Scan::inspect_packet`) and a range close (`Scan::finish_range`).
+  A refusal of the source's configuration ends the copy as
+  `hevc_configuration_unsupported`; any other refusal, a malformed or short
+  tap, or a damaged read (`SourceFaults` on stderr, still at `info`) ends it
+  as `copy_hevc_inspection_failed`. stderr and the tap are separate pipes,
+  so a damaged read's warning can arrive after the refusal it explains. Neither
+  code is stored: playback falls back to the rolling engine, and an Analysis
+  fill discards only its attempt. The Avatar refusal needs no invalidation.
+- **The digest moves to `plurx.hevc-configuration.v2`,** over the raw VPS,
+  SPS and PPS bytes the scan compares. Row inspections meet only within one
+  process (`CopyObservationSet` and the range manifests are never read back),
+  so `v1` and `v2` digests never meet. `REVISION` stays 2: trace-era permits
+  were sound, and the index identity need not change.
+- **The head census** writes no tap. Its one packet is inspected by the range
+  that follows, and an unlimited tap would read the whole file.
 
-It is a separate pull request because it changes the live-copy start path
-and needs that path's before and after `/metrics` readings. The effort is
-complete only once `Trace` is deleted.
+Fable reviewed this on 2026-12-18 and split M7 out. M7 runs its own
+single-output child, so no other muxer writes into its log, and the
+Windows index pass keeps `Trace` alive either way. Its pull request scans
+the clip's own fragmented MP4 with `Scan` for the packet count and digest,
+and keeps the single-output `trace_headers` child only for the field checks
+(`validate_hevc_trace`) and `loaded_closure`. That text reader is not
+`Trace`. Its receipts' digest domain changes with it. The effort is complete
+only once `Trace` is deleted.
 
 ## 8. Tests
 
@@ -264,6 +299,16 @@ complete only once `Trace` is deleted.
   nothing reads stderr except the fault scan. It also checks that no index
   block carries `trace_headers` and that the Trace-reader argv keeps the old
   shape.
+- `hevc_configuration::range_tap::tests` reads a tap in every chunking, ends
+  a changed SPS as a configuration refusal, and takes a short or oversize tap
+  as no evidence. `scan::tests` checks per-packet emission and that a head
+  range, an Annex B source and a promoting copy share one digest.
+- `index_pipe_tests::a_live_copy_transcoding_truehd_inspects_its_hevc_from_the_tap`
+  runs the real range argv of an HEVC + TrueHD source, the audio
+  transcoded, from the start and after a seek: tap, canonical and clock
+  packets agree one for one under one digest, and no output traces.
+- `copyrange::observed` tests end a refused tap, a damaged read and a garbage
+  tap with their codes, and count the tap in the copy's hold.
 - `fragindex::tests` checks:
   - the end-to-end PPS-change fixture is refused through the tap;
   - a short tap fails the pass as transient and stores no refusal;

@@ -6,12 +6,15 @@
 //! PPS, including identical repetitions, not configuration switches.
 //!
 //! The index pass proves it with [`Scan`], from the source's own packets
-//! (`docs/streaming/HEVC-PACKET-CONFIGURATION-PROOF.md`). [`Trace`], the
-//! reader of FFmpeg's `trace_headers` log, remains only for the live copy's
-//! range children and the M7 authored-clip check until they read packets too.
+//! (`docs/streaming/HEVC-PACKET-CONFIGURATION-PROOF.md`), and the live copy's
+//! range children inspect theirs with [`RangeTap`]. [`Trace`], the reader of
+//! FFmpeg's `trace_headers` log, remains only for the Windows index pass and
+//! the M7 authored-clip check until they read packets too.
 use serde::{Deserialize, Serialize};
 
+mod range_tap;
 mod scan;
+pub use range_tap::RangeTap;
 pub use scan::Scan;
 
 /// The proof's evidence regime, part of every HEVC index identity. Revision 2

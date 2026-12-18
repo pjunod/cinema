@@ -5,7 +5,7 @@
 //! requested position plus the transport's forward window
 //! ([`super::CopyRangeProduction::wait_eligible`]). The shared-start qualifier
 //! needs the same answer for a title nobody is watching: it drives the same
-//! child, mux, normalizer and HEVC trace as [`super::fill_copy_gap`] does,
+//! child, mux, normalizer and HEVC tap as [`super::fill_copy_gap`] does,
 //! applies the same seek-landing and origin projection as the production
 //! owner, and stops at the same window rule. Segment media is dropped as it
 //! is verified; nothing is written, served or recorded.
