@@ -13,6 +13,7 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -8036,21 +8037,9 @@ internal fun TrackMenu(
             .focusProperties { canFocus = false }
             .clickable(onClick = onDismiss),
     ) {
-        Column(
-            Modifier
-                .align(Alignment.CenterEnd)
-                .fillMaxHeight()
-                .widthIn(max = 380.dp)
-                .fillMaxWidth(0.92f)
-                .background(Color(0xFF141418))
-                .verticalScroll(rememberScrollState())
-                .focusGroup()
-                .focusProperties { onExit = { cancelFocusChange() } }
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
+        TrackMenuSheet(Modifier.align(Alignment.CenterEnd)) {
             if (serverControlledAudio && serverAudio.isNotEmpty()) {
-                Text("Audio", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(bottom = 4.dp))
+                TrackMenuHeading("Audio")
                 serverAudio.forEach { track ->
                     TrackRow(
                         label = serverAudioLabel(track),
@@ -8060,7 +8049,7 @@ internal fun TrackMenu(
                     ) { onServerAudio(track.index) }
                 }
             } else if (audio.isNotEmpty()) {
-                Text("Audio", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(bottom = 4.dp))
+                TrackMenuHeading("Audio")
                 audio.forEach { group ->
                     for (i in 0 until group.length) {
                         val enabled = group.isTrackSupported(i)
@@ -8093,7 +8082,7 @@ internal fun TrackMenu(
             // player's own groups remain the fallback for a source the server
             // told us nothing about.
             run {
-                Text("Subtitles", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 14.dp, bottom = 4.dp))
+                TrackMenuHeading("Subtitles", Modifier.padding(top = 14.dp))
                 val serverOwnsSubtitles = serverSubtitles.isNotEmpty()
                 TrackRow(
                     label = "Off",
@@ -8179,8 +8168,34 @@ internal fun TrackMenu(
     }
 }
 
+/**
+ * The track menu's panel: the room's surface, like the player's other panels
+ * ([PlayerPanelSurface]), so its headings and rows read in light and dark.
+ */
 @Composable
-private fun TrackRow(
+internal fun TrackMenuSheet(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        modifier
+            .fillMaxHeight()
+            .widthIn(max = 380.dp)
+            .fillMaxWidth(0.92f)
+            .background(tv.plurx.app.ui.theme.Surface)
+            .verticalScroll(rememberScrollState())
+            .focusGroup()
+            .focusProperties { onExit = { cancelFocusChange() } }
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        content = content,
+    )
+}
+
+@Composable
+internal fun TrackMenuHeading(text: String, modifier: Modifier = Modifier) {
+    Text(text, color = tv.plurx.app.ui.theme.OnBg, style = MaterialTheme.typography.titleMedium, modifier = modifier.padding(bottom = 4.dp))
+}
+
+@Composable
+internal fun TrackRow(
     label: String,
     selected: Boolean,
     enabled: Boolean,
@@ -8192,7 +8207,7 @@ private fun TrackRow(
         color = when {
             selected -> Accent
             !enabled -> Muted
-            else -> Color(0xFFECECEF)
+            else -> tv.plurx.app.ui.theme.OnBg
         },
         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
         style = MaterialTheme.typography.bodyMedium,
