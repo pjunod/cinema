@@ -17,10 +17,12 @@ mod codec;
 pub(crate) mod codec_v2;
 #[cfg(target_os = "linux")]
 mod direct_exit;
+mod planning_exit;
 #[cfg(target_os = "linux")]
 pub(crate) mod recovery;
 mod schema;
 mod storage;
+pub(crate) use storage::verify_settled_legacy_installation;
 #[cfg(test)]
 mod tests;
 mod transaction;
@@ -122,7 +124,7 @@ pub struct OwnerIdentity {
     pub platform_domain: PlatformDomain,
 }
 /// Startup-only composition inputs. The caller must clone the actual held
-/// SelectedStore lock, not an unrelated file. The worker retains it until drain.
+/// daemon directory lock. The worker retains it until drain.
 pub struct OpenOptions {
     pub data_dir: PathBuf,
     pub excluded_roots: Vec<PathBuf>,
@@ -130,6 +132,41 @@ pub struct OpenOptions {
     pub owner: OwnerIdentity,
     pub daemon_lock: DaemonLockGuard,
     pub queue_capacity: usize,
+}
+
+impl OpenOptions {
+    pub(crate) fn from_daemon_startup(
+        data_dir: PathBuf,
+        excluded_roots: Vec<PathBuf>,
+        installation: InstallationContext,
+        owner: OwnerIdentity,
+        daemon_lock: &File,
+    ) -> Result<Self, crate::error::StoreError> {
+        use crate::error::StoreError;
+        let held = crate::media_io::identity_in_place(daemon_lock).map_err(|_| {
+            StoreError::Migration("resource custody lock identity unavailable".into())
+        })?;
+        let expected = crate::fs_secure::regular_file_identity_nofollow_blocking(
+            &data_dir.join(crate::storage::native::DIRECTORY_LOCK_FILENAME),
+        )
+        .map_err(|_| StoreError::Migration("resource custody lock path unavailable".into()))?;
+        if !held.same_inode(expected) {
+            return Err(StoreError::Migration(
+                "resource custody data root does not match retained daemon lock".into(),
+            ));
+        }
+        let file = daemon_lock.try_clone().map_err(|_| {
+            StoreError::Migration("resource custody daemon lock retention failed".into())
+        })?;
+        Ok(Self {
+            data_dir,
+            excluded_roots,
+            installation,
+            owner,
+            daemon_lock: DaemonLockGuard::from_held_lock(file),
+            queue_capacity: 64,
+        })
+    }
 }
 
 /// Only existing core startup/store ownership can construct this guard. A path
@@ -623,6 +660,11 @@ enum Command {
     ClosePreviousDirect {
         claim: direct_exit::Claim,
         exit: recovery::PositivePreviousOwnerExit,
+    },
+    #[cfg(target_os = "linux")]
+    ClosePreviousPlanning {
+        claim: planning_exit::Claim,
+        proof: recovery::PositivePreviousNamespaceExtinction,
     },
     #[cfg(target_os = "linux")]
     RecoverRetainedS {

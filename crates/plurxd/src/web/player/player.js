@@ -24,6 +24,7 @@
  * @property {any} [meta]                  the item card's metadata (book parts, poster, episode facts)
  * @property {string} [method]             direct_play | remux | transcode — mutates as the session moves
  * @property {string} [decidedMethod]      the DECISION's method; never mutated (sessionHeight)
+ * @property {WeakMap<object, any>} [sessionAudioClaims] audio negotiated per pending create response
  * @property {any} [capsSnapshot]          the capability document the decision was asked with
  * @property {{inFlight:boolean,refused:string|null}} [audioRoute] output-route reopen state: one in flight, the last refused (session|claim)
  * @property {boolean} [requiresHls]       the delivery can only be served as HLS
@@ -39,6 +40,7 @@
  * @property {string|null} deliveredRange  the grade on the wire (decision, then each session's report)
  * @property {string|null} [sourceVideoRange] the server's range for the unchanged source video; null after a transcode decision
  * @property {number|null} deliveredDvProfile
+ * @property {string|null} deliveredHdr10Plus `delivered_hdr10plus` as the server sent it (copied · carried · generated · not_carried); the badge validates it
  * @property {any} [effectiveProcessing] the accepted current-generation DV processing report behind HDR10-E, or null
  * @property {any} [processingSkip] the current-generation optional-upgrade refusal shown as the FEL/RPU skip reason, or null
  * @property {any} [enhancementStatus] the current-generation pending-upgrade stage behind the one enhancement chip, or null
@@ -99,10 +101,15 @@
  * The session
  * @property {string|null} [sessionId]
  * @property {Object|null} [deliveredAudio] the server's delivered_audio for the current session
+ * @property {{session:string,track:number}|null} [deliveredAudioFor] the session and audio track deliveredAudio was started for
  * @property {{sessionId:string}|null} [pausedRetirement] the rolling session the pause grace retired; Play reopens
  * @property {string|null} [streamId]
  * @property {any} [health]                the session's last health report
  * @property {number} [healthObservedAt]   performance.now() the health report arrived
+ * @property {() => boolean} [healthPollFailed]   whether the failed poll still belongs to this attachment
+ * @property {Map<string,boolean>} [cachedTranscodeSessions] per session: its first status sample was already complete
+ * @property {any} [decisionSentStream]     the play decision's sent_stream (direct play)
+ * @property { {value:string,session?:string|null,stream?:string|null,attachment:any} } [_lastEncodeSpeed]    the last encode speed sample, kept as the final one
  * @property {string|null} [attemptId]     `a<n>`, one per open attempt (stats and telemetry)
  * @property {string|null} [attemptReason] cold-start | resume | seek | quality | …
  * @property {number} [attemptAt]          performance.now() at the attempt
@@ -281,7 +288,7 @@
  * @property {any} [_statsOpener]
  */
 /** @type {Player} */
-let PLAYER={fileId:null,timer:null,offset:0,hls:null,knownDur:0,durMs:0,markers:[],source:null,started:false,idleTimer:null,autoskip:false,deliveredRange:null,deliveredDvProfile:null,waitTimer:null,bookOffset:0,bookDuration:0,bookParts:null,_seekPreview:null,_seekPending:null,_lastFocusedControl:"pbplay",_opener:null,_openerClick:null};
+let PLAYER={fileId:null,timer:null,offset:0,hls:null,knownDur:0,durMs:0,markers:[],source:null,started:false,idleTimer:null,autoskip:false,deliveredRange:null,deliveredDvProfile:null,deliveredHdr10Plus:null,waitTimer:null,bookOffset:0,bookDuration:0,bookParts:null,_seekPreview:null,_seekPending:null,_lastFocusedControl:"pbplay",_opener:null,_openerClick:null};
 let PENDING_LIBRARY_CHANNEL_PLAYBACK=null;
 let LIBRARY_CHANNEL_RETURN=null;
 let PLAYER_WIRED=false;
@@ -1964,6 +1971,7 @@ function observeNativeAudio(video,player,episode){
         if(typeof translationRetire==='function') translationRetire('audio changed');
         player.curAudio=ordinal;
         player.mediaAttachment.audioOrdinal=player.audio[ordinal].index;
+        if(typeof externalTimingAudioChanged==='function') externalTimingAudioChanged(player);
         if(!first&&typeof rememberPlaybackSelection==='function') rememberPlaybackSelection('audio',player.audio[ordinal].index);
         if(typeof renderPlayerInfo==='function') renderPlayerInfo();
       }

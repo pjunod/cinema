@@ -12,6 +12,11 @@ import subprocess
 
 PREFIXES = ('cluster::', 'store::hiqlite')
 EXPECTED_ADDITIONS = {
+    # The daemon and HTTP package forward the cluster campaign feature.
+    'plurxd-http': {'cluster-integration-tests'},
+    'plurxd-app': {'cluster-integration-tests'},
+    'plurxd-playback': {'cluster-integration-tests'},
+    'plurxd-media-core': {'cluster-integration-tests'},
     'plurx-core': {'cluster-read-cost-validation', 'cluster-validation',
                    'hiqlite-contract-tests'},
     'plurxd': {'cluster-integration-tests'},

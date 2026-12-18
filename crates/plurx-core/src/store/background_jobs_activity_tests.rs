@@ -1651,6 +1651,154 @@ fn plan(db: &rusqlite::Connection, sql: &str, body: &str) -> String {
         .join("\n")
 }
 
+#[tokio::test]
+async fn activity_fragment_labels_seek_by_key_and_preserve_full_uri_and_file_precedence() {
+    use super::background_jobs_observation::{job_list_sql, LABELS_SQL};
+    let (_directory, store, db) = file_store();
+    db.execute_batch(
+        "INSERT INTO libraries (id, name, kind, paths) VALUES
+          (1, 'films', 'movies', '[]'), (2, 'override', 'movies', '[]');
+         INSERT INTO items (id, library_id, kind, title, sort_title) VALUES
+          (1, 1, 'movie', 'artifact film', 'artifact film'),
+          (2, 2, 'movie', 'explicit film', 'explicit film');
+         INSERT INTO files (id, item_id, path, size, mtime) VALUES
+          (1, 1, '/artifact.mkv', 100, 10), (2, 2, '/explicit.mkv', 100, 10);",
+    )
+    .expect("seed two catalogue identities");
+    for key in ["key", "é 🪐"] {
+        db.execute(
+            "INSERT INTO cluster_fragment_index_artifacts
+              (cache_key, file_id, source_size, source_mtime, source_sha256, pipeline_sha256,
+               blob_sha256, bytes, built_by_node_id, built_at_ms)
+             VALUES (?1, 1, 100, 10, 'source', 'pipeline', 'blob', 1, 'fixture', 1)",
+            [key],
+        )
+        .expect("seed keyed artifacts");
+    }
+
+    let mut expected = std::collections::BTreeMap::new();
+    let cases = [
+        (
+            "match",
+            "artifact_hydrate",
+            Some("fragment:key"),
+            None,
+            Some("artifact film"),
+            "films",
+            Some(1),
+        ),
+        (
+            "nul",
+            "artifact_hydrate",
+            Some("fragment:é 🪐"),
+            None,
+            Some("artifact film"),
+            "films",
+            Some(1),
+        ),
+        (
+            "invalid-prefix",
+            "artifact_hydrate",
+            Some("artwork:key"),
+            None,
+            None,
+            "override",
+            None,
+        ),
+        (
+            "wrong-kind",
+            "fragment_index_build",
+            Some("fragment:key"),
+            None,
+            None,
+            "override",
+            None,
+        ),
+        (
+            "missing",
+            "artifact_hydrate",
+            Some("fragment:missing"),
+            None,
+            None,
+            "override",
+            None,
+        ),
+        (
+            "null",
+            "artifact_hydrate",
+            None,
+            None,
+            None,
+            "override",
+            None,
+        ),
+        (
+            "explicit",
+            "artifact_hydrate",
+            Some("fragment:key"),
+            Some(2),
+            Some("explicit film"),
+            "override",
+            Some(2),
+        ),
+    ];
+    for (label, kind, uri, file, title, library, item) in cases {
+        let id = seeded_job(&store, &db, kind, label, "queued", None, 1, 1).await;
+        let payload = serde_json::json!({"artifact_key": uri, "file_id": file, "library_id": 2});
+        db.execute(
+            "UPDATE background_jobs SET payload_json = ?1 WHERE id = ?2",
+            rusqlite::params![payload.to_string(), id],
+        )
+        .expect("seed retained payload");
+        expected.insert(id, (title, library, item));
+    }
+    let ids = expected.keys().cloned().collect::<Vec<_>>();
+    let body = serde_json::json!({"ids": ids, "limit": 20, "offset": 0, "now_ms": 2,
+        "retryable_only": false, "without_live_retry": false, "without_superseded": false})
+    .to_string();
+    let queries = [
+        LABELS_SQL.to_owned(),
+        job_list_sql(Some(JobListState::All), "0", false),
+        job_list_sql(Some(JobListState::Active), "0", false),
+        job_list_sql(Some(JobListState::Finished), "0", true),
+    ];
+    for sql in queries {
+        let detail = plan(&db, &sql, &body);
+        assert!(
+            detail.contains("SEARCH artifact USING INDEX sqlite_autoindex_cluster_fragment_index_artifacts_1 (cache_key=?)")
+                && !detail.contains("SCAN artifact"),
+            "{detail}"
+        );
+    }
+
+    let labels = store.job_labels(&ids).await.expect("native labels");
+    assert_eq!(labels.len(), expected.len());
+    for row in labels {
+        let (title, library, _) = expected[&row.id];
+        assert_eq!(
+            (row.title.as_deref(), row.library.as_deref()),
+            (title, Some(library))
+        );
+    }
+    let page = store
+        .list_job_rows(JobListQuery {
+            limit: 20,
+            now_ms: 2,
+            ..Default::default()
+        })
+        .await
+        .expect("native list");
+    assert_eq!(page.rows.len(), expected.len());
+    assert_eq!(usize::try_from(page.total).expect("total"), expected.len());
+    for row in page.rows {
+        let (title, library, item) = expected[&row.job.id];
+        assert_eq!(
+            (row.title.as_deref(), row.library.as_deref(), row.item_id),
+            (title, Some(library), item)
+        );
+    }
+}
+
 /// The later-run lookups seek on their indexes rather than scanning every
 /// job of a kind or every analysis request per failure, in the overview's
 /// causes, the request-only causes and the list.

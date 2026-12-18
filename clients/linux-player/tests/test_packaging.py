@@ -200,6 +200,21 @@ class RendererCapability(unittest.TestCase):
             capable = mpv.native_dovi_capable("/chosen/mpv")
         return capable, run
 
+    def test_pipewire_output_is_read_from_the_driver_list(self):
+        listing = "Available audio outputs:\n  pipewire        PipeWire audio output\n  pulse           PulseAudio audio output\n"
+        with mock.patch.object(mpv.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, stdout=listing)) as run:
+            self.assertTrue(mpv.pipewire_output("/chosen/mpv"))
+        self.assertEqual(run.call_args.args[0], ["/chosen/mpv", "--no-config", "--ao=help"])
+        # mpv 0.34 has no PipeWire output; a failed or missing probe is not one.
+        for result in (subprocess.CompletedProcess([], 0, stdout="Available audio outputs:\n  pulse  PulseAudio\n"),
+                       subprocess.CompletedProcess([], 1, stdout=listing), OSError("missing"),
+                       subprocess.TimeoutExpired("mpv", 3)):
+            with self.subTest(result=result), mock.patch.object(
+                    mpv.subprocess, "run",
+                    **({"side_effect": result} if isinstance(result, Exception) else {"return_value": result})):
+                self.assertFalse(mpv.pipewire_output("/chosen/mpv"))
+
     def test_compiled_capability_marker_enables_native_dolby_vision(self):
         capable, run = self.probe("mpv v0.42.0\nList of enabled features: lua native-dovi-api-1 vulkan\n")
         self.assertTrue(capable)
@@ -351,6 +366,8 @@ class PrivateBuild(unittest.TestCase):
             "plurx-player usr/bin/",
             "plurx-player.desktop usr/share/applications/",
             "plurx_player/scripts/*.lua usr/lib/plurx-player/plurx_player/scripts/",
+            "plurx-setup.desktop usr/share/applications/",
+            "plurx_player/checks/* usr/lib/plurx-player/plurx_player/checks/",
         ])
         verify = read("packaging/verify-in-container.sh")
         self.assertIn('dpkg-query -L plurx-player', verify)
@@ -590,6 +607,24 @@ class PatchSeries(unittest.TestCase):
         with open(os.path.join(self.tree, "a.txt"), encoding="utf-8") as handle:
             self.assertEqual(handle.read(), "one\n2\nthree\n")
         self.assertRegex(self.describe(), r"^v1\.2\.3-plurx-2-g[0-9a-f]+$")
+
+    def test_a_last_series_entry_without_a_newline_is_still_applied(self):
+        self.patch("0001-only.patch", diff("two", "2"))
+        with open(os.path.join(self.patches, "series"), "w", encoding="utf-8") as handle:
+            handle.write("# comment\n0001-only.patch")
+        result = self.apply()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with open(os.path.join(self.tree, "a.txt"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "one\n2\nthree\n")
+
+    def test_the_script_runs_on_bash_3_2_and_bsd_find(self):
+        # macOS ships bash 3.2 and BSD find, and Linux CI has neither, so the
+        # constructs they lack are refused here rather than on a Mac.
+        with open(os.path.join(ROOT, "packaging/apply-series.sh"), encoding="utf-8") as handle:
+            code = "\n".join(line.split("#", 1)[0] if line.lstrip().startswith("#") else line
+                             for line in handle.read().splitlines())
+        for construct in ("mapfile", "readarray", "-printf", "declare -A", "${listed[@]}\""):
+            self.assertNotIn(construct, code.replace('${listed[@]+"${listed[@]}"}', ""))
 
     def test_a_patch_whose_context_does_not_match_fails(self):
         self.patch("0001-fuzzy.patch", diff("zwei", "2"))

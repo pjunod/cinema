@@ -4,6 +4,7 @@ mod direct_exit;
 mod inventory;
 mod live_typed_settlement;
 mod membership;
+mod planning_exit;
 mod recovery;
 mod recovery_r;
 mod retained_settlement;
@@ -964,6 +965,8 @@ pub(super) fn fingerprint(command: &Command) -> Result<String, CustodyError> {
             }
         }),
         #[cfg(target_os = "linux")]
+        Command::ClosePreviousPlanning { claim, proof } => planning_exit::fingerprint(claim, proof),
+        #[cfg(target_os = "linux")]
         Command::RecoverRetainedS { proof, exit } => serde_json::json!({
             "recover_retained_s_v1": {
                 "journal": proof.journal_id(),
@@ -1104,6 +1107,10 @@ pub(super) fn execute(
                 direct_exit::close(&tx, &storage.witness, owner, operation.id, claim, exit)?
             }
             #[cfg(target_os = "linux")]
+            Command::ClosePreviousPlanning { claim, proof } => {
+                planning_exit::close(&tx, &storage.witness, owner, operation.id, claim, proof)?
+            }
+            #[cfg(target_os = "linux")]
             Command::RecoverRetainedS { proof, exit } => {
                 recovery::adopt(&tx, &storage.witness, owner, operation.id, proof, exit)?
             }
@@ -1154,6 +1161,7 @@ pub(super) fn execute(
         Command::RecoverRetainedS { .. }
             | Command::RecoverActiveR { .. }
             | Command::ClosePreviousDirect { .. }
+            | Command::ClosePreviousPlanning { .. }
     ) {
         snapshot(&storage.connection, &storage.witness).map_err(|mut error| {
             error.certainty = CommitCertainty::Unknown;
@@ -1163,6 +1171,16 @@ pub(super) fn execute(
     match (&operation.command, disk_result) {
         #[cfg(target_os = "linux")]
         (Command::ClosePreviousDirect { claim, .. }, DiskResult::Changed(ack))
+            if ack.operation_id == operation.id
+                && ack.obligation_id == claim.obligation
+                && ack.graph_id == claim.graph
+                && ack.phase == Phase::Settled
+                && ack.sequence > claim.prior_sequence =>
+        {
+            Ok(OperationResult::Changed(ack))
+        }
+        #[cfg(target_os = "linux")]
+        (Command::ClosePreviousPlanning { claim, .. }, DiskResult::Changed(ack))
             if ack.operation_id == operation.id
                 && ack.obligation_id == claim.obligation
                 && ack.graph_id == claim.graph

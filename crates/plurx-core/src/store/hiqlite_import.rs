@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
 use super::hiqlite::{database_error, HiqliteAuthStore};
-use super::{keys, MediaStore, SettingsStore, SQLITE_SCHEMA_VERSION};
+use super::{keys, MediaStore, SettingsStore, SqliteImportTableDigest, SQLITE_SCHEMA_VERSION};
 use crate::cluster::migration::HIQLITE_WAL_USABLE_PAYLOAD_BYTES;
 use crate::error::StoreError;
 use crate::secrets::SealedSecret;
@@ -75,14 +75,6 @@ const IMPORT_CHUNK_ROWS: i64 = 16;
 /// pages are consistent reads that never enter a Raft transaction, so the WAL
 /// payload cap does not apply to them.
 const PARITY_PAGE_ROWS: i64 = 64;
-
-/// Ordered evidence that one durable SQLite table exactly matches Hiqlite.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SqliteImportTableDigest {
-    pub table: String,
-    pub row_count: u64,
-    pub sha256: String,
-}
 
 /// Evidence emitted only after every imported table and derived index passes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +174,7 @@ impl OrderedRowsHasher {
 struct SourceMetadata {
     backup_sha256: String,
     schema_version: i64,
+    projection_schema_version: i64,
     instance_id: String,
     instance_updated_at: i64,
     hardware_provenance: bool,
@@ -2973,7 +2966,7 @@ impl HiqliteAuthStore {
     ) -> Result<SqliteImportReport, StoreError> {
         let (source, metadata) =
             SourceReader::open(backup_path, expected_sha256, expected_schema_version).await?;
-        let schema_version = metadata.schema_version;
+        let schema_version = metadata.projection_schema_version;
         self.refuse_unsealed_source_credentials(&source, schema_version)
             .await?;
         self.verify_empty_import_target().await?;
@@ -3195,7 +3188,7 @@ impl HiqliteAuthStore {
             self.client().execute("import_sqlite_backup_inner", "UPDATE item_identity_watermark SET importing=0 WHERE singleton=1 AND importing=1",params!()).await?;
         }
         Ok(SqliteImportReport {
-            source_schema_version: schema_version,
+            source_schema_version: metadata.schema_version,
             backup_sha256: metadata.backup_sha256,
             imported_rows,
             search_rows,
@@ -3627,6 +3620,40 @@ fn open_validated_source(
         )));
     }
     verify_source(&source)?;
+    let provisional_version = super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA;
+    let projection_schema_version = if schema_version == provisional_version
+        && super::SqliteStore::is_native_preview_v157(&source)?
+    {
+        // Preserve the immutable source and report its actual version. The
+        // preview has the v156 source columns and no provisional proofs.
+        provisional_version - 1
+    } else if schema_version == super::PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION
+        && super::SqliteStore::is_native_preview_v158(&source)?
+    {
+        // The private native v158 has the published v157 proofs, the version-1
+        // history sweep and no later-run indexes: project it as v157.
+        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        schema_version - 1
+    } else if schema_version == super::PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION
+        && super::SqliteStore::is_native_preview_v160(&source)?
+    {
+        // The private native v160 has the published v159 indexes and no
+        // command dispatch catalogue: project it as v159.
+        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        schema_version - 1
+    } else if schema_version == super::PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION
+        && super::SqliteStore::is_native_preview_v161(&source)?
+    {
+        // The private native v161 has the published v160 dispatch catalogue
+        // and no DVR airing page index: project it as v160.
+        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        schema_version - 1
+    } else {
+        if schema_version >= provisional_version {
+            super::subtitle_translation_schema::verify_sqlite(&source)?;
+        }
+        schema_version
+    };
     verify_source_dv_recovery_guards(&source, schema_version)?;
     verify_source_m7_history(&source)?;
     let empty_modern_dvr_custody = verify_source_dvr_custody(&source)?;
@@ -3646,6 +3673,7 @@ fn open_validated_source(
         SourceMetadata {
             backup_sha256: actual_sha256,
             schema_version,
+            projection_schema_version,
             instance_id,
             instance_updated_at,
             hardware_provenance,

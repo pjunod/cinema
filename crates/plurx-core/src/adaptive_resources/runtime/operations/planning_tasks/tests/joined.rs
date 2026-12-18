@@ -143,7 +143,7 @@ async fn actual_owner_with_package(
 #[tokio::test]
 #[ignore = "requires the isolated native cgroup, audited FFmpeg package and ordinary toolchain"]
 async fn ordinary_planning_keeps_its_engine_when_a_sealed_package_is_installed() {
-    let root = tempfile::tempdir().expect("durable test scratch");
+    let root = crate::test_tempdir().expect("durable test scratch");
     let audited_ffmpeg = native_tool("PLURX_TEST_AUDITED_FFMPEG", "/opt/plurx/ffmpeg/ffmpeg");
     let cgroup =
         PathBuf::from(std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("private native cgroup"));
@@ -181,7 +181,7 @@ async fn ordinary_planning_keeps_its_engine_when_a_sealed_package_is_installed()
 #[ignore = "requires the isolated native cgroup, audited package and authored HEVC control"]
 async fn sealed_engine_prelaunch_drift_settles_after_the_original_probe_joins() {
     use std::os::unix::fs::MetadataExt;
-    let root = tempfile::tempdir().expect("durable test scratch");
+    let root = crate::test_tempdir().expect("durable test scratch");
     let delegated =
         PathBuf::from(std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("private native cgroup"));
     let ffmpeg = native_tool(
@@ -306,7 +306,7 @@ async fn sealed_engine_prelaunch_drift_settles_after_the_original_probe_joins() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn joined_planning_native_settles_seven_members_once_and_keeps_m_until_last_alias() {
-    let root = tempfile::tempdir().expect("durable test scratch");
+    let root = crate::test_tempdir().expect("durable test scratch");
     let (runtime, mut owner, selection, native_deadline) = actual_owner(root.path()).await;
     let application = owner
         .take_application_lease(4096)

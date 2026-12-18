@@ -253,6 +253,58 @@ test("the served web playback-info field list is the fixture field list", () => 
   assert.ok(web.includes(table.renderFieldsEmbedBlock(fields)));
 });
 
+// The design gives every reading one home: the page (and on Diagnostics the
+// group) that draws it. Repeats are a listed exception, and a reading that
+// cannot exist for a session kind is not offered a row there. A client that
+// has to guess any of the three draws the Live TV rows on a film.
+test("every playback-info row has one home, the session kinds it applies to, and only listed repeats", () => {
+  const pages = new Map(fields.pages.map((page) => [page.id, page]));
+  const kinds = Object.keys(fields.session_kinds);
+  assert.deepEqual(kinds, ["D", "R", "T", "C", "L", "O"]);
+  const ids = new Set(fields.fields.map((f) => f.id));
+  const planned = fields.planned_fields;
+  for (const f of planned) assert.ok(!ids.has(f.id), `${f.id} is planned and already a field`);
+  for (const f of [...fields.fields, ...planned]) {
+    const page = pages.get(f.home);
+    assert.ok(page, `${f.id}: home ${f.home} is not a page`);
+    if (page.groups) assert.ok(page.groups.includes(f.group), `${f.id}: ${f.group} is not a group of ${page.id}`);
+    else assert.equal(f.group, undefined, `${f.id}: ${page.id} has no groups`);
+    assert.ok(Array.isArray(f.applies_to) && f.applies_to.length > 0, `${f.id}: applies to no session kind`);
+    assert.deepEqual(f.applies_to, kinds.filter((k) => f.applies_to.includes(k)), `${f.id}: session kinds unknown, repeated or out of order`);
+    for (const place of f.summary || []) assert.ok(Object.hasOwn(fields.summary_places, place), `${f.id}: unknown summary place ${place}`);
+    if (f.folds_into !== undefined) {
+      assert.ok(ids.has(f.folds_into), `${f.id}: folds into unknown field ${f.folds_into}`);
+      assert.equal(fields.fields.find((row) => row.id === f.folds_into).folds_into, undefined, `${f.id}: folds into a folded field`);
+    }
+  }
+  // Every page but Overview's neighbours is reachable: a page nobody calls
+  // home would be an empty tab. Live TV is filled by the planned fields.
+  for (const page of fields.pages) {
+    assert.ok([...fields.fields, ...planned].some((f) => f.home === page.id), `page ${page.id} holds no field`);
+    for (const group of page.groups || []) {
+      assert.ok(fields.fields.some((f) => f.home === page.id && f.group === group), `group ${group} holds no field`);
+    }
+  }
+  // A Live-TV-only reading on a film, or a server reading on a download, is
+  // the empty box the redesign exists to remove.
+  for (const f of planned) assert.deepEqual(f.applies_to, ["L"], `${f.id} is a Live TV reading`);
+  for (const f of fields.fields.filter((row) => row.section === "SERVER")) {
+    assert.ok(!f.applies_to.includes("O"), `${f.id}: a server reading cannot exist for a download played from the device`);
+  }
+  assert.deepEqual(Object.keys(fields.reading_states), ["inapplicable", "pending", "unsupported", "measured", "stale", "failed"]);
+});
+
+// Design §5 and §9 item 1: the six reading states replace the forced rows and
+// the one rule for an absent reading. A field that may not be absent would
+// bring back the empty "Unavailable" box on every client that honours it.
+test("no playback-info field is forced on screen and no single rule draws an absent reading", () => {
+  const removed = ["always", ["unavailable", "rendering"].join("_")];
+  for (const key of removed) assert.ok(!Object.hasOwn(fields, key), `top-level ${key} is back`);
+  for (const f of [...fields.fields, ...fields.planned_fields]) {
+    for (const key of removed) assert.ok(!Object.hasOwn(f, key), `${f.id}: ${key} is back`);
+  }
+});
+
 test("every playback-info row has a unique id, a known section, a known format, and at least one mode", () => {
   const modes = new Set(Object.keys(fields.modes));
   const formats = new Set(Object.keys(fields.formats));

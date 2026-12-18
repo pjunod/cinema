@@ -199,7 +199,7 @@ def _rust_integer(name: str) -> Callable[[str], int]:
 def _duration_seconds(name: str) -> Callable[[str], int]:
     return lambda contents: _one(
         contents,
-        rf"^\s*(?:pub\(crate\)\s+)?const {re.escape(name)}:[^=\n]+="
+        rf"^\s*(?:pub(?:\(crate\))?\s+)?const {re.escape(name)}:[^=\n]+="
         rf"\s*(?:std::time::)?Duration::from_secs\((\d+)\)\s*;",
         f"{name} definition",
     )
@@ -258,39 +258,39 @@ _DOCUMENTED_CONSTANTS = {
         _rust_integer("COPY_FIRST_SEGMENT_SECONDS"),
     ),
     "ACTOR_HARDWARE_STARTUP_BUDGET": _DocumentedConstant(
-        "crates/plurxd/src/transcode.rs",
+        "crates/plurxd-media-core/src/transcode.rs",
         _duration_seconds("ACTOR_HARDWARE_STARTUP_BUDGET"),
     ),
     "ACTOR_SOFTWARE_STARTUP_BUDGET": _DocumentedConstant(
-        "crates/plurxd/src/transcode.rs",
+        "crates/plurxd-media-core/src/transcode.rs",
         _duration_seconds("ACTOR_SOFTWARE_STARTUP_BUDGET"),
     ),
     "PROGRESS_STALL": _DocumentedConstant(
-        "crates/plurxd/src/transcode.rs", _duration_seconds("PROGRESS_STALL")
+        "crates/plurxd-media-core/src/transcode.rs", _duration_seconds("PROGRESS_STALL")
     ),
     "EXCHANGE_DEADLINE": _DocumentedConstant(
-        "crates/plurxd/src/playback_control.rs",
+        "crates/plurxd-playback/src/playback_control.rs",
         _duration_seconds("EXCHANGE_DEADLINE"),
     ),
     "DVR_TICK": _DocumentedConstant(
-        "crates/plurxd/src/live_tv/dvr.rs", _duration_seconds("DVR_TICK")
+        "crates/plurxd-media-core/src/live_tv/dvr.rs", _duration_seconds("DVR_TICK")
     ),
     "LIVE_HLS_OUTPUT_ARGS_HLS_LIST_SIZE": _DocumentedConstant(
-        "crates/plurxd/src/live_tv.rs",
+        "crates/plurxd-media-core/src/live_tv.rs",
         _array_value("LIVE_HLS_OUTPUT_ARGS", "-hls_list_size"),
     ),
     "LIVE_HLS_OUTPUT_ARGS_HLS_TIME": _DocumentedConstant(
-        "crates/plurxd/src/live_tv.rs",
+        "crates/plurxd-media-core/src/live_tv.rs",
         _array_value("LIVE_HLS_OUTPUT_ARGS", "-hls_time"),
     ),
     "WEB_ASSETS": _DocumentedConstant(
-        "crates/plurxd/src/http/web.rs", _web_asset_count
+        "crates/plurxd-http/src/http/web.rs", _web_asset_count
     ),
 }
 _REQUIRED_DOCUMENTED_CONSTANTS: frozenset[str] = frozenset(_DOCUMENTED_CONSTANTS)
 _DOCUMENTED_VALUE = re.compile(r"`([A-Z][A-Z0-9_]*)`\s*=\s*(\d+)")
 _WEB_ASSET_PROSE = (
-    "crates/plurxd/src/http/web.rs",
+    "crates/plurxd-http/src/http/web.rs",
     "tests/web/asset-graph.js",
     "tests/web/shell-source.js",
 )

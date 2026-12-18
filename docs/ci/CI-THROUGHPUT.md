@@ -37,7 +37,7 @@ head guard anyway (33 of the 117 analysed preflight failures). It is now
 | preflight Python/Node units | successes from earlier *finished* runs are adopted as before; successes the cancelled run earned are not (it publishes no final journal) and run again |
 | fast Rust gate | reruns; the runner-local Cargo cache it had filled stays warm |
 | Apple, Android, web | rerun; native receipts only adopt other PRs' merged sources, so a superseded head never reused them |
-| worker controller proof | reruns, resuming from the evidence of earlier finished runs only |
+| worker controller proof | reruns, resuming from the evidence of earlier finished runs only; runs at all only when the PR touches its inputs (validation/worker_control_scope.py) |
 
 The receipt rules treat a cancelled preflight as a terminal job, so a cancel
 never wedges a PR ([PYTHON-UNIT-PR-RECEIPTS.md](PYTHON-UNIT-PR-RECEIPTS.md)).
@@ -78,9 +78,10 @@ Over 48 hours to 2026-12-09, 101 development checks on the compile service
 caught real errors on 57 commits at about 14 minutes each, and the requested
 lane then ran the same tests again: it failed 71% of the time, at about 3.3
 lane runs per landing. A check submitted as
-`ci-fleet compile submit --units 'crate …'` now publishes per-crate Rust unit
-receipts, and the lane's select step adopts every pass whose content key
-matches the head exactly, so only the tests no check covered run at merge.
+`ci-fleet compile submit --units 'crate …' --units-scope workspace` publishes
+per-crate Rust unit receipts. The lane's select step adopts passes whose
+content keys match the head. Omit `--units-scope workspace` to build the named
+packages and get a faster development check.
 A cancelled check publishes nothing, a command request never counts, and a
 one-byte change to a crate's inputs runs its tests again.
 [RUST-UNIT-DEV-CHECKS.md](RUST-UNIT-DEV-CHECKS.md) has the rules.

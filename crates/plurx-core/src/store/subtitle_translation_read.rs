@@ -127,6 +127,13 @@ pub enum TranslationQuery {
         node_id: String,
         after: Option<String>,
     },
+    /// Worker-only: the unpromoted provisional assets this node and boot
+    /// still hold a current-epoch binding for, which it may promote. Viewer-
+    /// demanded assets come first.
+    Promotable {
+        node_id: String,
+        boot_id: String,
+    },
 }
 #[derive(Debug, Clone)]
 pub struct TranslationRead {
@@ -194,6 +201,34 @@ fn digest(value: &str) -> bool {
 fn bad() -> StoreError {
     StoreError::Task("invalid translation read".into())
 }
+/// [`TranslationQuery::Promotable`]: the unpromoted provisional assets this
+/// node and boot bind in the current epoch that a promotion would accept now
+/// (the same guards as the promotion's own statement), demanded first.
+///
+/// The plan drives from this node and boot's bindings: `CROSS JOIN` keeps
+/// SQLite's join order, so it scans only `subtitle_translation_source_bindings`
+/// (one row per operation epoch and node, so bounded by this node's working
+/// operations), then looks up each operation, asset and file by primary key
+/// and each demand through `subtitle_translation_demand_expiry`. No asset
+/// table scan, and no index beyond the existing schema.
+#[doc(hidden)]
+pub fn promotable_sql() -> String {
+    let demanded = r#"EXISTS(SELECT 1 FROM subtitle_translation_demands d WHERE d.operation_id=op.id
+ AND d.operation_epoch=op.operation_epoch AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now_ms'))"#;
+    format!(
+        r#"SELECT json_object('asset_id',a.id,'operation_id',op.id,'operation_epoch',op.operation_epoch,'file_id',a.file_id,'source',json(a.source_json),'source_sha256',a.source_sha256,'local_identity',b.local_identity,'demanded',json(CASE WHEN {demanded} THEN 'true' ELSE 'false' END)) AS result_json
+ FROM subtitle_translation_source_bindings b
+ CROSS JOIN subtitle_translation_operations op ON op.id=b.operation_id AND op.operation_epoch=b.operation_epoch
+ CROSS JOIN subtitle_translation_assets a ON a.id=op.asset_id AND a.operation_id=op.id AND a.source_sha256=b.source_sha256
+ CROSS JOIN files f ON f.id=a.file_id
+ WHERE b.node_id=json_extract($1,'$.node_id') AND b.boot_id=json_extract($1,'$.boot_id') AND b.source_proof_kind='local'
+ AND a.source_proof_kind='local' AND a.promoted_sha256 IS NULL AND a.retired_at_ms IS NULL
+ AND op.stopped=0 AND op.state NOT IN ('failed','stopped') AND op.view_revision<9223372036854775807
+ AND f.size=json_extract(a.source_json,'$.source_size') AND f.mtime=json_extract(a.source_json,'$.source_mtime') AND f.probe_json IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||json_extract($1,'$.node_id'))
+ ORDER BY {demanded} DESC,a.id LIMIT 128"#
+    )
+}
 pub(super) async fn read<T: QueueSql>(
     store: &T,
     input: TranslationRead,
@@ -237,6 +272,7 @@ pub(super) async fn read<T: QueueSql>(
  'preparation_job_id',op.preparation_job_id,'target_node_id',op.target_node_id,
  'preparation_state',(SELECT state FROM background_jobs WHERE id=op.preparation_job_id),'preparation_owner_boot_id',(SELECT owner_boot_id FROM background_jobs WHERE id=op.preparation_job_id),
  'cached_complete',json(CASE WHEN {READABLE_OPERATION} THEN 'true' ELSE 'false' END),
+ 'duration_ms',op.duration_ms,
  'accepted_duration_ms',COALESCE((SELECT sum(s.end_ms-s.start_ms) FROM subtitle_translation_segments s WHERE s.asset_id=op.asset_id),0),
  'active_job',json((SELECT json_object('job_id',j.id,'kind',j.kind,'state',j.state,'attempt',CAST(j.fence AS TEXT),'fence',CAST(j.fence AS TEXT),'phase',json_extract(j.checkpoint_json,'$.phase'),'core_index',json_extract(j.payload_json,'$.recipe.core_index'),'owner_node_id',j.owner_node_id,'cancellable',json('true')) FROM background_jobs j WHERE j.state IN ('queued','running','cancelling') AND COALESCE(json_extract(j.payload_json,'$.operation_id'),json_extract(j.payload_json,'$.recipe.operation_id'))=op.id AND COALESCE(json_extract(j.payload_json,'$.operation_epoch'),json_extract(j.payload_json,'$.recipe.operation_epoch'))=op.operation_epoch ORDER BY CASE j.state WHEN 'running' THEN 0 WHEN 'cancelling' THEN 1 ELSE 2 END,j.created_at_ms LIMIT 1)),
  'server_now_ms',json_extract($1,'$.now_ms')) AS result_json FROM subtitle_translation_operations op WHERE op.id=json_extract($1,'$.operation_id') AND (json_extract($1,'$.user_id')=0 OR {USER})"#
@@ -445,6 +481,19 @@ pub(super) async fn read<T: QueueSql>(
  WHERE op.target_node_id!=json_extract($1,'$.node_id') AND op.stopped=0 AND op.state NOT IN ('failed','complete')
  AND {FINISH_HAS_SLOT} ORDER BY op.id LIMIT 16"#
             )
+        }
+        TranslationQuery::Promotable { node_id, boot_id } => {
+            if input.user_id != 0
+                || node_id.is_empty()
+                || node_id.len() > 128
+                || boot_id.is_empty()
+                || boot_id.len() > 128
+            {
+                return Err(bad());
+            }
+            body["node_id"] = node_id.into();
+            body["boot_id"] = boot_id.into();
+            promotable_sql()
         }
         TranslationQuery::WorkerOperations { node_id, after } => {
             if input.user_id != 0

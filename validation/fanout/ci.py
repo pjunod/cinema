@@ -24,7 +24,9 @@ already printed.
 
 Credentials come from the environment (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, the stack's
 plurx-fanout-ci user). RUST_UNITS_FANOUT_VCPU is the account's spot vCPU quota (default 32) and
-RUST_UNITS_FANOUT_SLOTS the most executor slots one run asks for (default 8).
+RUST_UNITS_FANOUT_SLOTS the most executor slots one run asks for (default 8). Slots spot cannot
+grant, for want of quota or capacity, are asked for on demand at once instead of waiting; only
+when the on-demand quota is full too does the run wait for room.
 """
 
 from __future__ import annotations
@@ -107,17 +109,7 @@ def batch_outcomes(tests, results):
 
 def frame(outcomes):
     """Evidence lines `rust_units.logged_outcomes` accepts as one completed invocation."""
-    if "FAIL" in outcomes.values():
-        returncode = 100
-    elif "PASS" in outcomes.values():
-        returncode = 0
-    else:
-        returncode = 4
-    lines = [rust_units.EVIDENCE_CASE + json.dumps([test, status], separators=(",", ":"))
-             for test, status in sorted(outcomes.items())]
-    lines.append(rust_units.EVIDENCE_END + json.dumps(
-        [returncode, len(outcomes), rust_units.evidence_digest(outcomes)], separators=(",", ":")))
-    return lines
+    return rust_units.FRAMES.frame(outcomes)
 
 
 def failure_output(console, failed):
@@ -142,6 +134,42 @@ def receipt(plan, outcomes):
     return {"schema": rust_units.SCHEMA, "producer": "validation.fanout.ci", "run": plan["run"],
             "index": 1, "shards": plan["shards"], "head": plan["head"],
             "job": rust_units.JOB_SHARD.format(index=1), "results": results}
+
+
+def topup_slots(want, live, launched):
+    return max(0, min(want - live, driver.REPLACE_FACTOR * want - launched))
+
+
+def exact_types(types, slots):
+    # A mixed-weight fleet can round up the last VM. Use one weight that
+    # divides the request, keeping every family and zone at that size.
+    weight = max(n for n in map(driver.slots_for, types) if slots % n == 0)
+    return [t for t in types if driver.slots_for(t) == weight]
+
+
+def fill(need, spot_room, launch):
+    """Ask spot for the slots its quota has room for, then on demand for whatever spot did not grant.
+
+    `launch(market, slots)` returns ([(instance id, slots)], errors). Waiting for spot quota or
+    capacity costs a run more in time than on-demand VMs cost in money (about twice the spot price,
+    for the minutes a run takes), so a run only waits when the on-demand quota is full as well.
+    Returns [(market, slots asked, launched, errors)] for each market asked.
+    """
+    asked, granted = [], 0
+    for market, slots in (("spot", min(need, spot_room)), ("on-demand", None)):
+        if slots is None:
+            slots = need - granted
+        if slots <= 0:
+            continue
+        more, errors = launch(market, slots)
+        granted += sum(n for _, n in more)
+        asked.append((market, slots, more, errors))
+        if market == "spot" and any(message.partition(":")[0] not in {
+                "InsufficientInstanceCapacity", "InsufficientCapacity", "MaxSpotInstanceCountExceeded",
+                "VcpuLimitExceeded", "UnfulfillableCapacity",
+                "capacity-not-available", "instance-limit-exceeded"} for _, message in errors):
+            break
+    return asked
 
 
 def compile_workspace(listing, here):
@@ -189,9 +217,9 @@ class Run:
         return digest, archive_key, listing_key, source_key
 
     def free_slots(self):
-        """Executor slots the spot quota has room for, after every live fan-out VM of any run."""
+        """Executor slots the spot quota has room for, after every live fan-out spot VM of any run."""
         live = self.fanout.instances({"tag:plurx-fanout": ["1"], "instance-state-name": ["pending", "running"]})
-        used = sum(4 * driver.SIZE_SLOTS.get(i["type"].split(".", 1)[-1], 2) for i in live)
+        used = sum(4 * driver.SIZE_SLOTS.get(i["type"].split(".", 1)[-1], 2) for i in live if i["lifecycle"] == "spot")
         return max(0, (self.args.quota_vcpu - used) // 4)
 
     def report_batches(self, work, rows):
@@ -287,18 +315,20 @@ class Run:
             pending = sum(r["state"] == "pending" for r in rows)
             since = float("inf") if last_launch is None else self.clock() - last_launch
             if driver.wants_topup(live_slots, want, pending, launched, since):
-                room = min(want - live_slots, self.free_slots())
                 last_launch = self.clock()
-                if room > 0:
-                    more, errors = self.fanout.launch_fleet(self.args.run, version, room, types, subnets,
-                                                            "price-capacity-optimized")
+                need = topup_slots(want, live_slots, launched)
+                room = min(need, self.free_slots())
+                if room <= 0:
+                    log("spot quota is in use by other runs")
+                launch = lambda market, slots: self.fanout.launch_fleet(  # noqa: E731
+                    self.args.run, version, slots, exact_types(types, slots), subnets,
+                    "price-capacity-optimized", market)
+                for market, asked, more, errors in fill(need, room, launch):
                     per_vm.update(more)
                     launched += sum(n for _, n in more)
-                    log(f"launched {sum(n for _, n in more)} slots on {len(more)} VMs "
-                        f"({sum(n for i, n in per_vm.items())} so far)"
+                    log(f"launched {sum(n for _, n in more)} of {asked} slots {market} on {len(more)} VMs "
+                        f"({sum(per_vm.values())} so far)"
                         + (f"; refused: {sorted({e[1][:60] for e in errors})}" if errors and not more else ""))
-                else:
-                    log("spot quota is in use by other runs; waiting for room")
             counts = {s: sum(r["state"] == s for r in rows) for s in queue.STATES}
             log(f"batches {counts}; slots live {live_slots}")
             self.sleep(POLL_SECONDS)
@@ -324,16 +354,17 @@ class Run:
 
     def summary(self, started, per_vm):
         now = datetime.now(timezone.utc).isoformat()
-        total = 0.0
+        total, on_demand = 0.0, 0
         try:
             for info in self.fanout.instances({"tag:plurx-fanout-run": [self.args.run]}):
                 cost = self.fanout.instance_cost(info, now, 60, 3000, 250)
                 total += cost["total"]
+                on_demand += info["lifecycle"] != "spot"
         except (aws.AwsError, KeyError, ValueError) as problem:
             log(f"cost estimate unavailable: {problem}")
             return
         log(f"fan-out took {self.clock() - started:.0f}s on {len(per_vm)} VMs "
-            f"({sum(per_vm.values())} slots); about ${total:.3f} of executor time")
+            f"({sum(per_vm.values())} slots, {on_demand} VMs on demand); about ${total:.3f} of executor time")
 
 
 def main(argv=None):

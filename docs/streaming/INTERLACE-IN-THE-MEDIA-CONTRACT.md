@@ -11,7 +11,7 @@ Read the review's §3.1.1 (the reproduced defect and the §9 commands), the
 assessment's Q4, F-stream-4, Q9 and F-ltv-7 rows
 ([ARCHITECTURE-REVIEW-2026-09-20-ASSESSMENT.md](../reviews/ARCHITECTURE-REVIEW-2026-09-20-ASSESSMENT.md)),
 and the Live TV planner
-([`live_tv_delivery.rs`](../../crates/plurxd/src/live_tv_delivery.rs)),
+([`live_tv_delivery.rs`](../../crates/plurxd-base/src/live_tv_delivery.rs)),
 which already carries `field_order` and is the precedent this plan copies
 onto the file path. Work the milestones in order in one whole-plan draft PR
 to `main` under the fast lane. Every `file:line` was read at `88a3957a` and is
@@ -74,7 +74,7 @@ by anything below.
   ([`pipeline.rs:314-414`](../../crates/plurx-core/src/transcode/pipeline.rs))
   scale inside `vpp_qsv` / `scale_vaapi` / `libplacebo`. No deinterlacer on
   any file graph; `rg -n 'bwdif|yadif' crates/` finds only Live TV.
-- [`live_tv_delivery.rs:189,212-218`](../../crates/plurxd/src/live_tv_delivery.rs)
+- [`live_tv_delivery.rs:189,212-218`](../../crates/plurxd-base/src/live_tv_delivery.rs)
   — `LiveSourceFacts.field_order: Option<String>` and
 
   ```rust

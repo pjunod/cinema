@@ -1,6 +1,6 @@
 """`docs/API.md` names every route the router registers, and invents none.
 
-The native API has no OpenAPI description — `crates/plurxd/src/http/mod.rs`
+The native API has no OpenAPI description — `crates/plurxd-http/src/http/mod.rs`
 says one "will be generated from these routes as they stabilize" and nothing
 generates it — so API.md is the specification five client platforms work
 from. A hand-written specification of 165 routes rots in two directions, and
@@ -24,7 +24,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-ROUTER = ROOT / "crates" / "plurxd" / "src" / "http" / "mod.rs"
+ROUTER = ROOT / "crates" / "plurxd-http" / "src" / "http" / "mod.rs"
 DOC = ROOT / "docs" / "API.md"
 CRATES = ROOT / "crates"
 
@@ -92,6 +92,21 @@ def _resolve_constant(name: str, owner: Path | None = None) -> str:
     parts = name.split("::")
     short = parts[-1]
     module = parts[-2] if len(parts) > 1 else None
+    # The clock endpoint re-exports its wire constant from the shared
+    # cluster transport. Never fall back to another module's generic PATH.
+    if module == "internal_clock" and short == "PATH":
+        shim = ROUTER.with_name("internal_clock.rs").read_text(encoding="utf-8")
+        alias = re.search(
+            r"(?m)^pub\(crate\) use plurxd_cluster::cluster::calls::(\w+) as PATH;",
+            shim,
+        )
+        if alias is None:
+            raise AssertionError("missing internal_clock::PATH re-export")
+        source = (CRATES / "plurxd-cluster/src/cluster.rs").read_text(encoding="utf-8")
+        values = re.findall(r'pub const %s\s*:\s*&str\s*=\s*"([^"]+)"' % alias[1], source)
+        if len(values) != 1:
+            raise AssertionError(f"expected one cluster route constant for {name}")
+        return values[0]
     declaration = re.compile(r'const\s+%s\s*:\s*&str\s*=\s*"([^"]+)"' % re.escape(short))
     # A #[path] child module alias is scoped to its declaring file. Source
     # and receiver both name their distinct forwarding children `forwarding`.

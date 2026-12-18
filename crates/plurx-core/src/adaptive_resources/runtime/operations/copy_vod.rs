@@ -30,6 +30,9 @@ pub(super) struct CopyLaunch {
     pub(super) acquisition_id: Uuid,
     pub(super) source_members: [Uuid; 2],
     pub(super) command: CopyPipeCommand,
+    pub(super) native_plan: Option<super::super::finite_native::FiniteNativePlan>,
+    pub(super) native_factory: Option<super::super::finite_native::NativeFactoryRef>,
+    pub(super) native_arm_prior_sequence: Option<i64>,
     pub(super) work: Option<CopyWork>,
     pub(super) entered: bool,
     pub(super) root_observed_committed: bool,
@@ -56,6 +59,20 @@ pub(super) struct CopyLaunch {
     // parser join. Its structural bytes are charged before R.
     pub(super) closing: bool,
     pub(super) progress: Arc<tokio::sync::Notify>,
+}
+
+impl CopyLaunch {
+    /// Check the original graph proof against whether launch setup entered.
+    /// An entered attempt requires the named native Arm and a checked
+    /// preclone setup close before it can be treated as no process root.
+    pub(super) fn accepts_never_root_proof(
+        &self,
+        proof: &FiniteVodNeverRootClosure,
+        root_armed: bool,
+    ) -> bool {
+        proof.native_setup_closed() == self.entered
+            && (!self.entered || (self.native_plan.is_some() && root_armed))
+    }
 }
 
 impl NodeResourceRuntime {
@@ -236,6 +253,7 @@ impl NodeResourceRuntime {
         acquisition_id: Uuid,
         source_members: [Uuid; 2],
         command: CopyPipeCommand,
+        native_plan: Option<super::super::finite_native::FiniteNativePlan>,
         work: Option<CopyWork>,
         app_state: Arc<crate::adaptive_resources::runtime::finite_lifetime::FiniteAppState>,
         cleanup_custody: Arc<CopyCleanupCustody>,
@@ -271,6 +289,9 @@ impl NodeResourceRuntime {
             acquisition_id,
             source_members,
             command,
+            native_plan,
+            native_factory: None,
+            native_arm_prior_sequence: None,
             work,
             entered: false,
             root_observed_committed: false,
@@ -471,6 +492,32 @@ impl NodeResourceRuntime {
 
     /// Start only after durable source observations. This is the sole path
     /// that moves original inherited descriptors into the selected child.
+    pub(in crate::adaptive_resources::runtime) async fn prepare_copy_native_factory(
+        self: &Arc<Self>,
+        owner: &OwnedPreparation,
+        index: usize,
+        deadline: Instant,
+    ) -> Result<(), OperationError> {
+        self.validate_preparation(owner)?;
+        let mut bundle = owner.state.lock().await;
+        let role = bundle.roles.get(index).ok_or(OperationError::State)?;
+        let copy = role.copy_vod.as_ref().ok_or(OperationError::State)?;
+        if copy.native_plan.is_none() || copy.native_factory.is_some() {
+            return Ok(());
+        }
+        self.eligible(&bundle)?;
+        let original = self
+            .prepare_native_factory(deadline, role.continuous_entry_deadline.as_ref())
+            .await?;
+        original.verify_finite_limits()?;
+        bundle.roles[index]
+            .copy_vod
+            .as_mut()
+            .ok_or(OperationError::State)?
+            .native_factory = Some(original);
+        Ok(())
+    }
+
     pub(in crate::adaptive_resources::runtime) async fn start_copy_vod(
         &self,
         owner: &OwnedPreparation,
@@ -596,6 +643,19 @@ impl NodeResourceRuntime {
                 &descriptors,
                 None,
             );
+            // Native entry checks kernel task capacity against an observation
+            // at most FRESH_FOR old. Source opens, ELF hashing and scratch
+            // bootstrap can outlast that since preparation, so refresh here
+            // exactly as start_finite_vod does.
+            if role
+                .copy_vod
+                .as_ref()
+                .ok_or(OperationError::State)?
+                .native_plan
+                .is_some()
+            {
+                self.refresh_admission_capacity(deadline).await?;
+            }
             let root = self
                 .launch_root_role(
                     bundle_id,
@@ -605,7 +665,7 @@ impl NodeResourceRuntime {
                     crate::process::ChildWork::realtime("rolling copy"),
                     deadline,
                     Some(acquisition_id),
-                    None,
+                    Some(&descriptors),
                 )
                 .await?;
             // Only launch_root_role's known original Enrich acknowledgment

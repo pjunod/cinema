@@ -242,8 +242,9 @@ data class LiveTvResumeAnswer(val outcome: String, val session: LiveTvStarted? =
             }.distinct()
             val limits = caps.video.flatMap { video ->
                 (video.profiles.map { it.lowercase() }.map { it as String? }.ifEmpty { listOf(null) }).map { profile ->
-                    LiveTvVideoLimit(video.codec, profile, 3840, video.max_height ?: 2160,
-                        LiveTvRational(60, 1), sink.deinterlaces)
+                    LiveTvVideoLimit(video.codec, profile, video.max_width ?: 3840, video.max_height ?: 2160,
+                        video.max_frame_rate?.let { LiveTvRational(it.numerator, it.denominator) }
+                            ?: LiveTvRational(60, 1), sink.deinterlaces)
                 }
             }
             return LiveTvPlaybackEnvelope(
@@ -317,6 +318,8 @@ data class LiveTvStatus(
     val output_height: Int? = null,
     val signal: LiveTvSignal? = null,
     val delivery: LiveTvDelivery? = null,
+    /** What the session sends (docs/API.md §9.7); read with [tv.plurx.app.data.SentStream.fromJson]. */
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
 )
 
 @Serializable

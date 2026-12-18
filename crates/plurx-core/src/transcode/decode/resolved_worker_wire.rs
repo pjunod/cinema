@@ -182,7 +182,13 @@ impl ResolvedTranscode {
             output_grade,
             output_codec: codec_contract.codec.name().to_owned(),
             output_encoder: output_encoder.to_owned(),
-            output_profile: Some("high".to_owned()),
+            output_profile: Some(
+                options
+                    .video_sample_envelope
+                    .avc_output_profile()
+                    .unwrap_or("high")
+                    .to_owned(),
+            ),
             sdr_avc: None,
             vaapi_hdr_policy: None,
             output_pixel_format: output_grade.pixel_format().to_owned(),
@@ -334,6 +340,9 @@ fn validate_cadence(
 ) -> Result<(), PlanError> {
     let options = &request.options;
     let continuous = options.video_sample_envelope == VideoSampleEnvelope::ContinuousAvcHigh50;
+    if options.video_sample_envelope == VideoSampleEnvelope::AvcConstrainedBaseline {
+        return validate_constrained_baseline(request, facts, dimensions, deinterlace);
+    }
     if !continuous && request.rate_profile.is_none() {
         return Ok(());
     }

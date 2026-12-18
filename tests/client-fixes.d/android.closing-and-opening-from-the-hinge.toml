@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.closing-and-opening-from-the-hinge"
+commits = ["90c412a66f850a999607fc6c2b5094570eae6245"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/ListeningMode.kt"
+source_anchor = "internal fun seenOpen("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackNightLifecycleTest.kt"
+test_anchor = "fun reopeningAfterAClosePutsThePictureBackThoughTheFoldNeverMoved()"

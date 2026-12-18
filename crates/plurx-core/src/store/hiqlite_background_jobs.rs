@@ -360,6 +360,13 @@ impl QueueSql for HiqliteAuthStore {
         self.enhancement_admin_priority_available().await
     }
 
+    async fn source_service_command_table(&self) -> Result<&'static str, StoreError> {
+        if self.source_service_uses_family_commands().await? {
+            return Ok("background_job_source_commands");
+        }
+        Ok("background_job_commands")
+    }
+
     async fn queue_transaction(&self, statements: Vec<(String, String)>) -> Result<(), StoreError> {
         let statements: Vec<(String, hiqlite::Params)> = statements
             .into_iter()

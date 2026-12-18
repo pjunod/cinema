@@ -166,6 +166,21 @@ function themeActionRole(palette){
   }
   return {background:palette["--text"],ink:palette["--bg"]};
 }
+// Playback text sits directly on --bg, including small changed values.
+// Keep the palette hue and take the first 5% step toward text that passes.
+function playbackTextRole(palette,role){
+  const color=palette[role],bg=palette["--bg"],text=palette["--text"];
+  if(themeContrast(color,bg)>=4.5)return color;
+  const channel=(hex,i)=>parseInt(hex.slice(i,i+2),16);
+  for(let step=1;step<20;step++){
+    const shade="#"+[1,3,5].map(i=>{
+      const from=channel(color,i);
+      return Math.round(from+(channel(text,i)-from)*step/20).toString(16).padStart(2,"0");
+    }).join("");
+    if(themeContrast(shade,bg)>=4.5)return shade;
+  }
+  return text;
+}
 function themeLayoutMuted(palette){
   return ["--bg","--panel","--panel2"].every(key=>themeContrast(palette["--muted"],palette[key])>=4.5)?palette["--muted"]:palette["--text"];
 }
@@ -194,6 +209,7 @@ function applyTheme(){
     "--selected-ink":palette["--selected-ink"]||palette["--bg"],
     "--focus-ring":palette["--accent"],"--focus-gap":palette["--bg"],
     "--action-bg":action.background,"--action-ink":action.ink,"--layout-muted":themeLayoutMuted(palette),
+    "--playback-accent":playbackTextRole(palette,"--accent"),"--playback-muted":playbackTextRole(palette,"--muted"),
     "--hero-scrim":palette["--bg"],"--hero-ink":palette["--text"]
   });
   const root=document.documentElement;

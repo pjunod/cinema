@@ -7,8 +7,11 @@ a document to this folder.
 
 | File | Answers | |
 |---|---|---|
+| [BUILD-STATUS.md](BUILD-STATUS.md) | Whether `main` is currently passing CI and lint, and what its unit coverage is. | live |
 | [GUARDED-RUNNER-ADMISSION.md](GUARDED-RUNNER-ADMISSION.md) | UUID/generation-pinned VM admission, shared target-host mutation lock and accepted isolated manual qualification; automatic supervision remains separately qualified in ci-fleet. | built |
+| [PLURXD-SPLIT-TOOLS.md](PLURXD-SPLIT-TOOLS.md) | What `scripts/plurxd-split` measures for the plurxd crate split: edge-level census, move proofs, static test count, path-keyed registries and cfg(test) helper inventory, and what each slice PR attaches. | built |
 | [RUST-GATE-IMAGE.md](RUST-GATE-IMAGE.md) | The Rust gate's image, pool and parallelism | built |
+| [RUST-TOOLCHAIN-IMAGE.md](RUST-TOOLCHAIN-IMAGE.md) | Why the arm64 package build downloaded a compiler on every run, the pinned toolchain image that replaces the download, how to bump it, and why the Apple-silicon concurrency group was removed. | built |
 | [GENERAL-LANE-IMAGE.md](GENERAL-LANE-IMAGE.md) | Why every `general` job runs in the pinned CI image, what that image holds and lacks, and which jobs stay on the host | built |
 | [MEDIA-RUNTIME.md](MEDIA-RUNTIME.md) | Publishing the pinned media base separately, consuming it in application builds, and updating or rolling back its digest. | built |
 | [UNIT-COVERAGE-REPAIR.md](UNIT-COVERAGE-REPAIR.md) | The 24 baseline failures, owned fixes, added behavioral tests, and the 85–90% coverage target and evidence. | open |

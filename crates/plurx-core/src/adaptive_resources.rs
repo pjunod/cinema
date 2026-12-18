@@ -471,6 +471,23 @@ fn processless_known(memory: MemoryClaim, task: TaskClaim) -> bool {
     task == TaskClaim::NoProducer && memory.is_processless_known(0)
 }
 
+/// A contained proposal's demand: an unknown-peak claim whose process count
+/// matches the bound and whose peak covers the enforced leaf memory.
+fn contained_demand_fits(
+    resources: ResourceVector,
+    claim: MemoryClaim,
+    bound: ContainedProducerBound,
+) -> bool {
+    let processes = if bound.is_fixed_planning() {
+        bound.tasks()
+    } else {
+        1
+    };
+    claim == MemoryClaim::UnknownProducerPeak
+        && resources.processes == processes
+        && resources.peak_memory_bytes >= bound.memory_bytes()
+}
+
 /// A producer admitted with its domain's enforced memory and task ceilings.
 fn contained_claims(memory: MemoryClaim, task: TaskClaim) -> bool {
     memory
@@ -625,15 +642,7 @@ impl State {
         let Some(bound) = contained else {
             return Ok((claim, TaskClaim::from_processes(resources.processes)));
         };
-        let processes = if bound.is_fixed_planning() {
-            bound.tasks()
-        } else {
-            1
-        };
-        if claim != MemoryClaim::UnknownProducerPeak
-            || resources.processes != processes
-            || resources.peak_memory_bytes < bound.memory_bytes()
-        {
+        if !contained_demand_fits(resources, claim, bound) {
             return Err(AdmissionRefusal::InvalidBundle);
         }
         if matches!(self.cap.memory_bytes, Metric::Known(_))
@@ -651,6 +660,48 @@ impl State {
             Ok((claim, TaskClaim::from_processes(resources.processes)))
         }
     }
+    #[cfg(any(unix, test))]
+    fn rebound_claim_matches(
+        &self,
+        entry: &Entry,
+        demand: WorkloadDemand,
+        claim: MemoryClaim,
+        granted: Option<ContainedProducerBound>,
+        proposed: Option<ContainedProducerBound>,
+    ) -> bool {
+        if granted != proposed {
+            return false;
+        }
+        let Some(bound) = proposed else {
+            return entry.contained.is_none() && claim == entry.memory_claim;
+        };
+        // Serialized native admission retains the launch proposal on the
+        // grant, while the ledger stores only an effective bounded ceiling.
+        // The pair was fixed at admission. Consuming the paid grant must not
+        // re-derive it from a capacity sample, which can change between
+        // Known and Unknown within one epoch; accept exactly the two pairs
+        // admission could have stored for this proposal. Admission refuses
+        // unknown demand, so no stored pair matches it.
+        let Metric::Known(resources) = demand.resources else {
+            return false;
+        };
+        if !contained_demand_fits(resources, claim, bound) {
+            return false;
+        }
+        let pair = (entry.memory_claim, entry.task_claim);
+        let bounded = (
+            MemoryClaim::KnownBounded {
+                active_producer: true,
+            },
+            TaskClaim::KnownBounded {
+                tasks: bound.tasks(),
+            },
+        );
+        let serialized = (claim, TaskClaim::from_processes(resources.processes));
+        (pair == bounded && entry.contained == proposed)
+            || (pair == serialized && entry.contained.is_none())
+    }
+
     fn assess(&self, demand: WorkloadDemand) -> Result<ResourceVector, AdmissionRefusal> {
         let tasks = match demand.resources {
             Metric::Known(resources) => TaskClaim::from_processes(resources.processes),

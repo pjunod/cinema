@@ -75,7 +75,7 @@ Spec == Next
             package_dir = root / "verification/worker-refinement"
             package_dir.mkdir(parents=True)
             model_file = "verification/worker-refinement/WorkerRefinement.tla"
-            source_file = "crates/plurxd/src/library_work.rs"
+            source_file = "crates/plurxd-app/src/library_work.rs"
             test_id = source_file + "::tests::worker_schedule"
             model = """\
 Claim(w) == TRUE

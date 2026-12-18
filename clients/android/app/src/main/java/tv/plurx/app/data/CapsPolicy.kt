@@ -62,6 +62,19 @@ data class AudioSinkClaim(
     val passthrough: Boolean = false,
     val sample_rates_hz: List<Int> = emptyList(),
     val evidence: AudioSinkEvidence? = null,
+    val limits: AudioLimits? = null,
+)
+
+@Serializable
+data class AudioLimits(val version: Int, val paths: List<AudioPath>)
+
+@Serializable
+data class AudioPath(
+    val path: String,
+    val profile: String,
+    val layout: String,
+    val sample_rate_hz: Int,
+    val objects: Boolean,
 )
 
 /**
@@ -86,7 +99,21 @@ data class AudioSinkEvidence(
  * versioned claim. Video, display and everything else stay as decided.
  */
 internal fun DeviceCaps.withAudioClaim(claim: List<AudioSinkClaim>): DeviceCaps =
-    copy(audio_sinks = claim, audio_sink_version = AUDIO_SINK_EVIDENCE_VERSION.takeIf { claim.isNotEmpty() })
+    copy(
+        audio = audioCodecClaims(claim),
+        audio_sinks = claim.canonicalPaths(),
+        audio_sink_version = AUDIO_SINK_EVIDENCE_VERSION.takeIf { claim.isNotEmpty() },
+    )
+
+internal fun List<AudioSinkClaim>.canonicalPaths() = map { sink ->
+    val limits = sink.limits ?: return@map sink
+    sink.copy(
+        sample_rates_hz = sink.sample_rates_hz.distinct().sorted(),
+        limits = limits.copy(paths = limits.paths.distinct().sortedWith(
+            compareBy(AudioPath::profile, AudioPath::path, AudioPath::layout, AudioPath::sample_rate_hz, AudioPath::objects),
+        )),
+    )
+}
 
 @Serializable
 data class ClientInfo(
@@ -207,6 +234,9 @@ internal data class VideoDecoderLimit(
  * require hardware evidence above it.
  */
 internal const val SOFTWARE_VIDEO_MAX_HEIGHT = 1080
+
+/** The width of the same ordinary-HD rectangle [SOFTWARE_VIDEO_MAX_HEIGHT] bounds. */
+internal const val SOFTWARE_VIDEO_MAX_WIDTH = 1920
 
 internal data class VideoCodecCaps(
     val codecs: List<String>,
@@ -392,12 +422,20 @@ internal fun videoCodecCaps(limits: Iterable<VideoDecoderLimit>): VideoCodecCaps
             minOf(limit.maxHeight, SOFTWARE_VIDEO_MAX_HEIGHT)
         }
         maxima[codec] = maxOf(maxima[codec] ?: 0, effectiveHeight)
+        val clamped = effectiveHeight != limit.maxHeight
         entries += limit.copy(
             codec = codec,
             maxHeight = effectiveHeight,
-            // A legacy/software-clamped ceiling has no measured rectangle/rate.
-            maxWidth = limit.maxWidth.takeIf { effectiveHeight == limit.maxHeight && limit.profiles.isNotEmpty() },
-            maxFrameRate = limit.maxFrameRate.takeIf { effectiveHeight == limit.maxHeight && limit.profiles.isNotEmpty() },
+            // The measured width always travels: an entry without one admits
+            // any width at its height, so a profile-less 1080 entry would admit
+            // a 2592x1080 rung the decoder cannot open. A software-clamped
+            // ceiling clamps its width to the same HD rectangle.
+            maxWidth = limit.maxWidth?.let { width ->
+                if (clamped) minOf(width, SOFTWARE_VIDEO_MAX_WIDTH) else width
+            },
+            // A rate is measured only for a mapped profile at the measured
+            // rectangle; a clamped ceiling has none.
+            maxFrameRate = limit.maxFrameRate.takeIf { !clamped && limit.profiles.isNotEmpty() },
         )
     }
     val ordered = listOf("h264", "hevc", "av1", "vp9", "mpeg2video").filter(maxima::containsKey)
@@ -443,32 +481,17 @@ internal fun dolbyVisionProfiles(decoderProfiles: Iterable<Int>): List<Int> {
 }
 
 /**
- * The audio codecs to report, merging what this box can *decode* with what the
- * active route will take as a *bitstream*.
- *
- * A Shield feeding an AVR has no TrueHD decoder and never will — the receiver
- * does that job — so decoder-only probing is why lossless Atmos came back as
- * `transcode_audio` → AAC 256k. Sink support is route-dependent and must be
- * recomputed per decision; see [Caps.query].
+ * Legacy codec names describe decoders only. Build them from the same probe
+ * on first open and every route change. A DTS path proves just one profile.
  */
-internal fun audioCodecClaims(
-    decoders: Set<String>,
-    sinkEncodings: Set<Int>,
-): List<String> {
-    val claimed = linkedSetOf("aac", "mp3", "opus", "flac")
-    fun claim(codec: String, decoderMime: Boolean, vararg encodings: Int) {
-        if (decoderMime || encodings.any { it in sinkEncodings }) claimed.add(codec)
+internal fun audioCodecClaims(sinks: List<AudioSinkClaim>): List<String> = buildList {
+    addAll(listOf("aac", "mp3", "opus", "flac"))
+    for (sink in sinks) {
+        val evidence = sink.evidence ?: continue
+        if ((evidence.decode || evidence.offload) && sink.codec in setOf("ac3", "eac3", "truehd")) {
+            add(sink.codec)
+        }
     }
-    claim("ac3", "audio/ac3" in decoders, AudioSinkEncoding.AC3)
-    claim("eac3", "audio/eac3" in decoders, AudioSinkEncoding.E_AC3, AudioSinkEncoding.E_AC3_JOC)
-    claim(
-        "dts",
-        "audio/vnd.dts" in decoders || "audio/vnd.dts.hd" in decoders,
-        AudioSinkEncoding.DTS,
-        AudioSinkEncoding.DTS_HD,
-    )
-    claim("truehd", "audio/true-hd" in decoders, AudioSinkEncoding.DOLBY_TRUEHD)
-    return claimed.toList()
 }
 
 /**
@@ -477,15 +500,15 @@ internal fun audioCodecClaims(
  * A codec this device decodes reaches the route's PCM channel count
  * ([LiveSinkFacts.aacChannels]: the HDMI sink's advertised PCM channels on a
  * television, stereo on a handset or the panel's own speakers); Media3
- * resamples whatever it decodes. AC-3/E-AC-3 that the *sink* accepts as a
+ * resamples whatever it decodes. Dolby codecs that the *sink* accepts as a
  * bitstream are claimed as passthrough at the format's own channel count —
- * the receiver decodes them. Only codecs the server's negotiation
- * understands are claimed; DTS and TrueHD stay in the codec list alone.
+ * the receiver decodes them.
  */
 internal fun audioSinkClaims(
     decoders: Set<String>,
     sinkEncodings: Set<Int>,
     pcmChannels: Int,
+    dtsPaths: List<AudioPath> = emptyList(),
 ): List<AudioSinkClaim> {
     val channels = pcmChannels.coerceIn(LiveSinkFacts.MIN_AAC_CHANNELS, 8)
     val decodedRates = listOf(44_100, 48_000, 88_200, 96_000)
@@ -500,12 +523,13 @@ internal fun audioSinkClaims(
         AudioSinkClaim("flac", channels, false, decodedRates, decoded),
     )
     fun dolby(codec: String, decoderMime: String, formatChannels: Int, encoding: Int, objectsEncoding: Int? = null) {
+        val rates = if (codec == "truehd") listOf(48_000) else dolbyRates
         val bitstream = encoding in sinkEncodings
         val decoder = decoderMime in decoders
         // Offload stays false: nothing here proves a qualified offload path.
         when {
             bitstream -> claims += AudioSinkClaim(
-                codec, formatChannels, true, dolbyRates,
+                codec, formatChannels, true, rates,
                 AudioSinkEvidence(
                     decode = decoder,
                     offload = false,
@@ -516,7 +540,7 @@ internal fun audioSinkClaims(
                 ),
             )
             decoder -> claims += AudioSinkClaim(
-                codec, minOf(formatChannels, channels), false, dolbyRates,
+                codec, minOf(formatChannels, channels), false, rates,
                 AudioSinkEvidence(decode = true, offload = false, passthrough = false, objects = false),
             )
         }
@@ -527,7 +551,18 @@ internal fun audioSinkClaims(
     // no plain E-AC-3 passthrough claim. When it advertises both, the JOC
     // encoding is the evidence that it renders the objects.
     dolby("eac3", "audio/eac3", 8, AudioSinkEncoding.E_AC3, objectsEncoding = AudioSinkEncoding.E_AC3_JOC)
-    return claims
+    dolby("truehd", "audio/true-hd", 8, AudioSinkEncoding.DOLBY_TRUEHD)
+    if (dtsPaths.isNotEmpty()) {
+        claims += AudioSinkClaim(
+            codec = "dts",
+            max_channels = dtsPaths.maxOf { if (it.layout == "7.1") 8 else 6 },
+            passthrough = true,
+            sample_rates_hz = dtsPaths.map { it.sample_rate_hz }.distinct().sorted(),
+            evidence = AudioSinkEvidence(decode = false, offload = false, passthrough = true, objects = false),
+            limits = AudioLimits(1, dtsPaths),
+        )
+    }
+    return claims.canonicalPaths()
 }
 
 /**

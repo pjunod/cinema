@@ -559,11 +559,13 @@ impl Drop for ChildPauseGuard {
 tokio::task_local! { static SOURCE_PAUSE: SourcePauseController; }
 /// Explicitly propagate one scanner owner's controller into its directly
 /// awaited bounded helpers. Spawned tasks do not inherit this scope.
-pub async fn pausable<T>(
+/// A plain fn, not `async fn`, so the scope adds no second copy of `work`
+/// (see `cancellable`).
+pub fn pausable<F: std::future::Future>(
     controller: SourcePauseController,
-    work: impl std::future::Future<Output = T>,
-) -> T {
-    SOURCE_PAUSE.scope(controller, work).await
+    work: F,
+) -> tokio::task::futures::TaskLocalFuture<SourcePauseController, F> {
+    SOURCE_PAUSE.scope(controller, work)
 }
 /// Capture the explicitly scoped source owner for a spawned helper task or
 /// manually owned child. There is no process-global controller fallback.

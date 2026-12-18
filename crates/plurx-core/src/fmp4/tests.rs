@@ -125,6 +125,64 @@ fn shared_audio_fragment(start_sample: u32, count: u32, final_duration: Option<u
 }
 
 #[test]
+fn copied_aac_native_clock_keeps_packet_hashes_and_restart_boundaries() {
+    use sha2::{Digest, Sha256};
+    let mut init = shared_audio_init();
+    init.tracks[0].timescale = 44100;
+    let mut plan = crate::transcode::vod_shared_audio_plan(4100, 160);
+    plan.timescale = 44100;
+    let last = plan.entries.last_mut().expect("last interval");
+    last.duration_ticks = last.duration_ticks.div_ceil(1024) * 1024;
+    let count = (last.end_ticks() / 1024) as u32;
+    let packets = (0..count)
+        .map(|i| (Sha256::digest(i.to_be_bytes()).into(), 4))
+        .collect();
+    let source = crate::transcode::VodSourceAudio::at_rate("aac", 2, 44100, 0, packets)
+        .expect("native AAC proof");
+    let start = plan.entries[1].start_ticks / 1024;
+    let mut full = PlannedAudioSegmenter::with_source_copy(
+        init.clone(),
+        plan.clone(),
+        0,
+        Some(source.clone()),
+    )
+    .expect("initial segmenter");
+    let segments = full
+        .push(shared_audio_fragment(0, count, None))
+        .expect("segment all packets");
+    assert!(full.complete());
+    let mut restart = PlannedAudioSegmenter::with_source_copy(
+        init.clone(),
+        plan.clone(),
+        1,
+        Some(source.clone()),
+    )
+    .expect("restart segmenter");
+    let resumed = restart
+        .push(shared_audio_fragment(
+            start as u32,
+            count - start as u32,
+            None,
+        ))
+        .expect("segment suffix");
+    for (a, b) in segments[1..].iter().zip(&resumed) {
+        assert_eq!(a.segment.bytes, b.segment.bytes);
+        assert_eq!(
+            b.seconds,
+            plan.entries[b.index as usize].duration_ticks as f64 / 44100.
+        );
+    }
+    assert!(restart.complete());
+    let mut bad =
+        PlannedAudioSegmenter::with_source_copy(init.clone(), plan.clone(), 0, Some(source))
+            .expect("tamper control");
+    let mut edited = shared_audio_fragment(0, count, None);
+    edited.bytes[1] ^= 1;
+    assert!(bad.push(edited).is_err());
+    assert!(PlannedAudioSegmenter::new(init, plan, 0).is_err());
+}
+
+#[test]
 fn shared_audio_publication_preserves_every_sample_across_fragment_and_restart_boundaries() {
     let init = shared_audio_init();
     let plan = crate::transcode::vod_shared_audio_plan(4_100, 160);
@@ -336,7 +394,7 @@ fn dolby_soundtrack_facts_verify_actual_ac3_and_ec3_configuration() {
             DolbyAudioSampleEntryFacts {
                 codec,
                 channels,
-                joc: false,
+                joc_complexity: None,
             }
         );
         init.tracks.push(init.tracks[0].clone());
@@ -350,9 +408,22 @@ fn ec3_soundtrack_facts_include_dependent_channels_and_joc() {
     let mut config = vec![0, 0, 0x20, 0x0f, 0x02, 0x02];
     let facts = ec3_config_facts(&config).expect("dependent-channel configuration");
     assert_eq!(facts.channels, 8);
-    assert!(!facts.joc);
+    assert_eq!(facts.joc_complexity, None);
     config.extend([1, 16]);
-    assert!(ec3_config_facts(&config).expect("JOC configuration").joc);
+    assert_eq!(
+        ec3_config_facts(&config)
+            .expect("JOC configuration")
+            .joc_complexity,
+        Some(16)
+    );
+    for outside in [0, 17, 255] {
+        config[7] = outside;
+        assert!(
+            ec3_config_facts(&config).is_err(),
+            "complexity index {outside} is outside 1 to 16"
+        );
+    }
+    config[7] = 16;
     assert!(ec3_config_facts(&config[..5]).is_err());
     assert!(ec3_config_facts(&config[..7]).is_err());
     config[1] = 1;
@@ -2836,9 +2907,14 @@ fn a_full_copy_pending_reservation_cuts_instead_of_refusing_the_stream() {
     // can end a segment before the stream does.
     let policy = CutPolicy::new(600, 600, usize::MAX, 600, timescale);
     let slots = 2;
-    let mut segmenter =
-        Segmenter::new_copy_bounded(init, policy, Vec::with_capacity(slots), usize::MAX)
-            .expect("bounded copy segmenter");
+    let mut segmenter = Segmenter::new_copy_bounded(
+        init,
+        policy,
+        Vec::with_capacity(slots),
+        usize::MAX,
+        usize::MAX,
+    )
+    .expect("bounded copy segmenter");
     let total = fragments.len();
     let mut published = Vec::new();
     for fragment in fragments {
@@ -2855,6 +2931,91 @@ fn a_full_copy_pending_reservation_cuts_instead_of_refusing_the_stream() {
         assert_ne!(segment.reason, CutReason::EndOfStream);
     }
     assert_eq!(segmenter.counts().fragments as usize, total);
+}
+
+#[test]
+fn bounded_copy_cuts_before_the_merged_gop_exceeds_the_output_slot() {
+    let (init, fragments, _) = read_all(&pipe("open-gop"));
+    let pair = &fragments[..2];
+    let merged = merge_retaining(pair, &init, 1, true).unwrap();
+    let exact = merged.bytes.len();
+    let make = |limit| {
+        // Even a one-byte soft threshold must wait for the floor. Only
+        // the sink's actual output slot can force a cut here.
+        let policy = CutPolicy::new(600, 600, 1, 600, init.video().unwrap().timescale);
+        Segmenter::new_copy_bounded(
+            init.clone(),
+            policy,
+            Vec::with_capacity(8),
+            2 * exact,
+            limit,
+        )
+        .unwrap()
+        .retaining_hevc_parameter_sets(true)
+    };
+    let mut fits = make(exact);
+    for f in pair {
+        assert!(fits.push(f.clone()).unwrap().is_none());
+    }
+    assert_eq!(fits.finish().unwrap()[0].segment.bytes, merged.bytes);
+
+    let mut cuts = make(exact - 1);
+    assert!(cuts.push(pair[0].clone()).unwrap().is_none());
+    let first = cuts.push(pair[1].clone()).unwrap().expect("early cut");
+    let mut tail = cuts.finish().unwrap();
+    assert_eq!(tail.len(), 1);
+    for (i, segment) in [first, tail.remove(0)].into_iter().enumerate() {
+        assert_eq!(segment.index, i as u64);
+        assert!(segment.segment.bytes.len() < exact);
+        let single = merge_retaining(&pair[i..=i], &init, i as u32 + 1, true).unwrap();
+        assert_eq!(segment.segment.bytes, single.bytes);
+    }
+    let single_size = merge_retaining(&pair[..1], &init, 1, true)
+        .unwrap()
+        .bytes
+        .len();
+    let mut too_small = make(single_size - 1);
+    assert!(matches!(
+        too_small.push(pair[0].clone()),
+        Err(Fmp4Error::Unsupported(_))
+    ));
+    assert_eq!(too_small.counts().fragments, 0);
+}
+
+#[test]
+fn copy_output_budget_includes_expanded_audio_sample_records() {
+    let init = shared_audio_init();
+    let first = shared_audio_fragment(0, 1200, None);
+    let mut next = shared_audio_fragment(1200, 1200, None);
+    let base = STYP.len() + 24 + 8 + SIDX_BYTES + 64;
+    let size = merge_budget::copy_output_bytes(std::slice::from_ref(&first), &next, &init).unwrap();
+    assert_eq!(size, base + 2400 * (4 + 12));
+    next.tracks[0].runs[0].samples[0].cto = 1;
+    let expanded = merge_budget::copy_output_bytes(&[first], &next, &init).unwrap();
+    assert_eq!(expanded, size + 2400 * 4);
+}
+
+#[test]
+fn rolling_copy_cuts_before_merged_output_exceeds_writer_credit() {
+    let (init, fragments, _) = read_all(&pipe("open-gop"));
+    let timescale = init.video().expect("video").timescale;
+    let pair = &fragments[..2];
+    let limit = merge(pair, &init, 1).unwrap().bytes.len() - 1;
+    let policy = CutPolicy::new(600, 600, limit, 600, timescale);
+    let mut copy =
+        Segmenter::new_copy_bounded(init, policy, Vec::with_capacity(8), limit * 2, limit)
+            .expect("pending memory permits both fragments");
+    let mut input = fragments.into_iter();
+    assert!(copy.push(input.next().unwrap()).unwrap().is_none());
+    let first = copy
+        .push(input.next().unwrap())
+        .unwrap()
+        .expect("cut before overflow");
+    let last = copy.finish().unwrap();
+    assert_eq!(last.len(), 1, "keep the incoming fragment");
+    assert!(first.segment.bytes.len() <= limit);
+    assert!(last[0].segment.bytes.len() <= limit);
+    assert_eq!(copy.counts().fragments, 2);
 }
 
 #[test]
@@ -4646,6 +4807,7 @@ fn the_pipe_declares_the_same_tracks_as_the_hls_muxer() {
     );
 
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -4754,6 +4916,7 @@ fn encoded_vod_restarts_keep_init_identity_across_chapters() {
     );
 
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -5009,4 +5172,24 @@ fn guarded_reinitialization_has_a_typed_unsupported_kind() {
         Fmp4Error::Malformed(INIT_CONTRACT_CHANGED.into()).unsupported_kind(),
         None
     );
+}
+
+#[test]
+fn hevc_codec_from_init_reads_the_hvcc_record() {
+    // hvcC version 1, Main 10, Main tier, compatibility 0x20000000 (RFC 6381
+    // reverse-bit value 4), no constraint bytes, level 120.
+    let mut init = vec![0, 0, 0, 21];
+    init.extend_from_slice(b"hvcC");
+    init.extend_from_slice(&[1, 0x02, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 120]);
+    assert_eq!(
+        hevc_codec_from_init(&init, "hvc1").as_deref(),
+        Some("hvc1.2.4.L120")
+    );
+
+    // A record that is not version 1, or a box cut short, is not described.
+    let mut unversioned = init.clone();
+    unversioned[8] = 0;
+    assert!(hevc_codec_from_init(&unversioned, "hvc1").is_none());
+    assert!(hevc_codec_from_init(&init[..20], "hvc1").is_none());
+    assert!(hevc_codec_from_init(b"no record here", "hvc1").is_none());
 }

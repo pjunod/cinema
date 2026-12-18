@@ -26,6 +26,14 @@ accepted, each iPhone, iPad, and Apple TV installs that build through
 TestFlight. “Deploy to all Apple devices” therefore includes that explicit
 on-device install/update step.
 
+## Upgrading a standalone server
+
+Back up an existing standalone installation before upgrading. An unconfigured
+server opens native SQLite. If it recognizes a legacy private one-voter store,
+it logs where it moved the old storage and starts with an empty library. For
+how existing cluster admission, resource custody, and explicit cluster
+settings affect an upgrade, see the [storage upgrade guide](../docs/cluster/STANDALONE-SQLITE-PORT.md#storage-choices-when-upgrading).
+
 ## Raspberry Pi 5 — automated setup
 
 On 64-bit Raspberry Pi OS Trixie Desktop, run setup from the cloned repository as your normal
@@ -294,7 +302,7 @@ test artifacts before enabling conversion.
 
 Every *media* mount this stack ships is read-only, which is the right default.
 The one writable bind it does ship is the data volume,
-`${PLURX_DATA:-/srv/plurx}:/var/lib/plurx`, and nothing in the code stops you
+`${PLURX_DATA:-/srv/plurx}` at `/var/lib/plurx`, and nothing in the code stops you
 pointing `dvr.root` inside it — on a single-node install that will record
 today. Do not. That volume holds the database, and it is node-local: captures
 would compete with the database for space, a full disk there takes the server
@@ -486,14 +494,35 @@ The authoritative database, identity, secrets, and compatibility cache layout
 live in one directory, bind-mounted from the host:
 
 ```yaml
-- ${PLURX_DATA:-/srv/plurx}:/var/lib/plurx
+- type: bind
+  source: ${PLURX_DATA:-/srv/plurx}
+  target: /var/lib/plurx
+  bind:
+    create_host_path: false
 ```
 
-Create it before the first run, owned by the uid the container runs as:
+Create it before the first run, owned by the uid the container runs as
+(`PUID`:`PGID` in `.env`):
 
 ```sh
 sudo install -d -o $(id -u) -g $(id -g) /srv/plurx
 ```
+
+Compose refuses to start when the directory is missing instead of letting
+Docker create it. A directory Docker creates is owned by root, the container
+cannot write it, and plurxd would crash-loop on its first `mkdir` (for example
+`creating configured artwork cache directory /var/lib/plurx/artwork:
+Permission denied`). The preflight that `make docker-up` and
+`make docker-image-up` run checks the directory first, and the cache and
+scratch roots too when `PLURX_CACHE_DIR` or `PLURX_TRANSCODE_DIR` is set and
+bind-mounted. Each must exist, be a directory, and be writable by
+`PUID`:`PGID`. If not, the preflight stops before anything is built or
+restarted and prints the command that fixes it. It judges ownership only on a
+local, rootful native-Linux engine, the one place where the host's view of the
+directory is the container's. Under a remote engine, Docker Desktop, rootless
+Docker or userns-remap, the daemon's own refusal of a missing source is the
+check. A directory with a POSIX ACL, or a `group_add` given by name, is checked
+only for existence.
 
 To isolate heavy I/O, retain that state mount and add two host-specific
 override mounts:
@@ -924,9 +953,9 @@ make install          # or: make install-macos
 ```
 
 It builds `plurxd` from this checkout, installs the pinned **Jellyfin FFmpeg
-8.1.3-1** portable build (checksum-verified, into
-`<prefix>/libexec/plurx/jellyfin-ffmpeg-8.1.3-1/`; Homebrew's ffmpeg is never
-used — see the [macOS guide](MACOS.md#the-media-engine-jellyfin-ffmpeg-813-1)),
+8.1.3-2** portable build (checksum-verified, into
+`<prefix>/libexec/plurx/jellyfin-ffmpeg-8.1.3-2/`; Homebrew's ffmpeg is never
+used — see the [macOS guide](MACOS.md#the-media-engine-jellyfin-ffmpeg-813-2)),
 puts the binary in the Homebrew prefix (no sudo on Apple Silicon;
 `--prefix` in `INSTALL_FLAGS` chooses another), renders the agent plist with
 your home directory and the real `plurxd`/`ffmpeg`/`ffprobe` paths, bootstraps
@@ -961,13 +990,12 @@ user-session hardware policy cannot be inferred safely.
 By hand, the same install is:
 
 ```sh
-# 1. Install the binary + Jellyfin FFmpeg 8.1.3-1 (macarm64 on Apple Silicon,
-#    mac64 on Intel; check the SHA-256 against deploy/MACOS.md)
+# 1. Install the binary and verified Jellyfin FFmpeg 8.1.3-2 on Apple Silicon.
 sudo install -m755 plurxd /usr/local/bin/plurxd     # /opt/homebrew/bin on Apple Silicon
-JF=/usr/local/libexec/plurx/jellyfin-ffmpeg-8.1.3-1
-curl -fLO https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-1/jellyfin-ffmpeg_8.1.3-1_portable_macarm64-gpl.tar.xz
-shasum -a 256 jellyfin-ffmpeg_8.1.3-1_portable_macarm64-gpl.tar.xz
-sudo mkdir -p "$JF" && sudo tar -xJf jellyfin-ffmpeg_8.1.3-1_portable_macarm64-gpl.tar.xz -C "$JF"
+JF=/usr/local/libexec/plurx/jellyfin-ffmpeg-8.1.3-2
+curl -fLO https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-2/jellyfin-ffmpeg_8.1.3-2_portable_macarm64-gpl.tar.xz
+echo "d898cc819e7c4e9219d6410ddbdaada0838f14bec6ff89e283639915394cb43f  jellyfin-ffmpeg_8.1.3-2_portable_macarm64-gpl.tar.xz" | shasum -a 256 -c - || exit 1
+sudo mkdir -p "$JF" && sudo tar -xJf jellyfin-ffmpeg_8.1.3-2_portable_macarm64-gpl.tar.xz -C "$JF"
 
 # 2. Fill in your username + real binary paths, drop the agent into place
 mkdir -p ~/Library/LaunchAgents "$HOME/Library/Application Support/plurx"

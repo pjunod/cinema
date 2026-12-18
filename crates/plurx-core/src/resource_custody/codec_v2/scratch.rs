@@ -3,6 +3,7 @@
 //! These serde values are audit data, NOT native acquisition/closure authority.
 pub(crate) mod bootstrap;
 mod fold;
+pub(crate) mod indexed_recovery;
 mod output_view;
 pub(crate) use fold::ScratchFold;
 use output_view::{validate_outputs_limits, OutputPlanView};

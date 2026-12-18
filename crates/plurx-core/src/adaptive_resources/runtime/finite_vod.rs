@@ -9,6 +9,8 @@ pub use super::finite_native::FiniteNativePlan;
 #[cfg(target_os = "linux")]
 pub use super::finite_policy::FiniteQualificationWindow;
 pub use super::operations::bootstrap::readers::{FiniteReadChunk, FiniteReader};
+#[cfg(target_os = "linux")]
+pub use command::IndexedAvcPlanInput;
 pub use command::{FiniteEngineSnapshot, SoftwareAvcCommand};
 pub use executable::SoftwareAvcExecutable;
 pub use pump::{
@@ -2207,6 +2209,41 @@ impl NodeResourceRuntime {
             )
             .into());
         }
+        let indexed = request.command.indexed_binding();
+        if let Some(binding) = indexed {
+            if collector.is_some_and(|slot| slot.key() != request.rendition_id) {
+                return Err(OperationError::BeforeReservation(
+                    super::operations::PreReservationRefusal::Admission(
+                        crate::adaptive_resources::AdmissionRefusal::InvalidBundle,
+                    ),
+                )
+                .into());
+            }
+            if request.recipe_source_binding != hex::encode(binding)
+                || request.generation_epoch != SoftwareVodRequest::INITIAL_GENERATION_EPOCH
+                || request.rebound.is_some()
+                || request.demand.trial
+                || static_artifact
+                || start_entry != 0
+                || request.segment_count != 1
+            {
+                return Err(invalid());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if request.native_plan.is_none() {
+                    return Err(invalid());
+                }
+                self.require_no_recovered_output_conflict(&request.rendition_id)
+                    .map_err(|_| {
+                        OperationError::BeforeReservation(
+                            super::operations::PreReservationRefusal::Admission(
+                                crate::adaptive_resources::AdmissionRefusal::InsufficientEvidence,
+                            ),
+                        )
+                    })?;
+            }
+        }
         if !cfg!(target_os = "linux")
             || request.sources.is_empty()
             || request.sources.len() > 2
@@ -2217,7 +2254,7 @@ impl NodeResourceRuntime {
             || matches!(request.rendition_id.as_str(), "." | "..")
             || request.recipe_source_binding.is_empty()
             || request.recipe_source_binding.len() > 4096
-            || !request.encoded_process_marker
+            || request.encoded_process_marker != indexed.is_none()
             || request.sources.len() != request.command.source_count()
             || !request.command.matches_producer(&request.producer)
             || request.producer.segment_count() != request.segment_count as usize
@@ -2687,7 +2724,7 @@ impl NodeResourceRuntime {
                         encoded_process_marker: request.encoded_process_marker,
                         _app_guard: guard_for_output,
                     };
-                    let (pump, events) = pump::SoftwarePump::from_encoded_output(
+                    let (pump, events) = pump::SoftwarePump::from_validated_output(
                         output,
                         request.producer,
                         Arc::clone(&control_for_launch),

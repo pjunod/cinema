@@ -146,7 +146,7 @@ The **server** has no equivalent: every restart it is asked for starts work.
 - Marker instrumentation on all three clients — but every prewarm callsite
   emits a hard-coded `"miss"` and no `"hit"` producer exists, so
   `plurx_playback_marker_prewarm_hit_ratio`
-  ([`telemetry.rs:239–248`](../../crates/plurxd/src/telemetry.rs)) is pinned at
+  ([`telemetry.rs:239–248`](../../crates/plurxd-telemetry/src/telemetry.rs)) is pinned at
   zero. [MARKER-PREWARM-HANDOFF.md](MARKER-PREWARM-HANDOFF.md) builds the
   consumer; §8.2 forbids the shortcut.
 

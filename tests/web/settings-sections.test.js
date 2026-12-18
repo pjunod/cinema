@@ -1509,14 +1509,14 @@ test("unmet readiness cannot refuse the saved cluster or backfill switches", asy
 });
 
 test("server guidance sends disabled Live TV features to their current settings", () => {
-  const sourceRoot = path.resolve(__dirname, "../../crates/plurxd/src");
-  for (const file of ["http/dvr.rs", "http/library_channels.rs", "channel_subjects.rs"]) {
+  const sourceRoot = path.resolve(__dirname, "../../crates/plurxd-http/src");
+  for (const file of ["http/dvr.rs", "http/library_channels.rs", "http/channel_subjects.rs"]) {
     const source = fs.readFileSync(path.join(sourceRoot, file), "utf8");
     assert.match(source, /Settings → Live TV/, `${file} names the current destination`);
     assert.doesNotMatch(source, /Settings → Developer|Developer settings|use Developer recovery|Run the Developer readiness check/,
       `${file} must not send an operator to the retired destination`);
   }
-  for (const file of ["http/live_tv.rs", "live_tv.rs"]) {
+  for (const file of ["http/live_tv.rs", "../../plurxd-media-core/src/live_tv.rs"]) {
     const source = fs.readFileSync(path.join(sourceRoot, file), "utf8");
     assert.match(source, /Live TV is disabled[^"\n]*Settings → Live TV/,
       `${file} sends enablement to the Live TV section, where the switch lives`);
@@ -2304,7 +2304,7 @@ test("Default plus a typed value sends {null, null}", async () => {
 
 test("the version stamp dates a release by its source date, not a compile time", () => {
   // built_at is SOURCE_DATE_EPOCH, else the commit time, else the compile
-  // clock (crates/plurxd/build_support/source_date.rs). For an exact-tag
+  // clock (crates/plurxd-version/build_support/source_date.rs). For an exact-tag
   // release it is the tagged commit's date, so the label must not say "built".
   const make = (server) => new Function("SERVER",
     `${shippedSource("sourceDateLabel")}\n${shippedSource("buildLabel")}\nreturn buildLabel;`)(server);
@@ -2672,7 +2672,7 @@ test("Source launch verification is gone from the System page while its endpoint
   // Owner decision 2026-12-04: removed from Settings → System, not moved to
   // Developer. The read-only endpoint and its Prometheus metric remain.
   assert.doesNotMatch(SHIPPED_UI, /Source launch verification|sourceLaunch|source-launch|reloadSourceLaunch|SETTINGS_SOURCE_LAUNCH_EPOCH/);
-  const routes = fs.readFileSync(path.join(__dirname, "..", "..", "crates", "plurxd", "src", "http", "mod.rs"), "utf8");
+  const routes = fs.readFileSync(path.join(__dirname, "..", "..", "crates", "plurxd-http", "src", "http", "mod.rs"), "utf8");
   assert.match(routes, /\.route\("\/developer\/source-launch", get\(developer::source_launch\)\)/);
 });
 

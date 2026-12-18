@@ -601,6 +601,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setAutoplayNext(enabled: Boolean) = updatePreferences { copy(autoplayNext = enabled) }
 
     fun setPlaybackInfoMode(mode: String) = updatePreferences { copy(playbackInfoMode = mode) }
+    fun setPlayerCompanion(shown: Boolean) = updatePreferences { copy(playerCompanion = shown) }
+    fun setPlayerTouchpad(on: Boolean) = updatePreferences { copy(playerTouchpad = on) }
+    fun setCloseBehaviour(behaviour: tv.plurx.app.data.CloseBehaviour) = updatePreferences { copy(closeBehaviour = behaviour) }
+    fun setBedsideOnTent(remember: Boolean) = updatePreferences { copy(bedsideOnTent = remember) }
 
     /**
      * Settings → Playback → "Prepared replacement".
@@ -1120,6 +1124,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     suspend fun hlsSessionStatus(sessionId: String) = api().hlsSessionStatus(sessionId)
+
+    suspend fun progressiveStreamStatus(streamId: String) = api().progressiveStreamStatus(streamId)
 
     /** Throws on failure; the caller decides how small the notice is. */
     suspend fun retainHlsOutputOff(sessionId: String) {

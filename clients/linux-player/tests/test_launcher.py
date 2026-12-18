@@ -16,6 +16,7 @@ from unittest import mock
 import support
 from support import CODE, FILE_ID, ITEM_ID, TOKEN, LauncherCase, transcode_decision
 from plurx_player import launcher as launcher_module
+from plurx_player.audio_route import Route
 from plurx_player import playback as playback_module
 from plurx_player.trust import TrustStore, zenity_confirm
 
@@ -54,7 +55,8 @@ class CallSequence(LauncherCase):
         first = s.requests[redeem]
         self.assertIsNone(bearer(first), "the code is redeemed without a bearer")
         self.assertEqual(first["body"], {"code": CODE, "device": "plurx Player (Linux)"})
-        self.assertEqual(s.requests[decision]["query"], {"force": ["auto"], "audio": ["1"]})
+        self.assertEqual(s.requests[decision]["query"],
+                         {"force": ["auto"], "transport": ["mpv"], "audio": ["1"]})
         for r in s.requests[1:]:
             capability = r["path"].startswith("/api/v1/hls/")
             self.assertEqual(bearer(r), None if capability else f"Bearer {TOKEN}", r["path"])
@@ -83,6 +85,20 @@ class CallSequence(LauncherCase):
         sock = next(a for a in args if a.startswith("--input-ipc-server="))
         self.assertTrue(sock.split("=", 1)[1].startswith(self.runtime))
         self.assertEqual(os.listdir(self.runtime), [], "the private socket directory is removed")
+
+    def audio_driver_args(self, routes):
+        self.close_at(12)
+        self.assertEqual(self.run_launcher(routes=routes), 0, self.errors)
+        return [a for a in self.mpv.argv() if a.startswith("--ao")]
+
+    def test_mpv_plays_on_pipewire_when_pipewire_reports_the_route(self):
+        self.assertEqual(self.audio_driver_args(support.FakeRoutes(Route("speakers", 2, ()))),
+                         ["--ao=pipewire"],
+                         "a route PipeWire reports plays on PipeWire, never a probed fallback driver")
+
+    def test_mpv_keeps_its_driver_list_when_no_route_is_read(self):
+        self.assertEqual(self.audio_driver_args(support.FakeRoutes()), [],
+                         "PipeWire down: pinning it would leave mpv silent")
 
     def test_remux_asks_for_a_copy_session(self):
         self.server.decision = transcode_decision(method="remux", delivery={
@@ -162,7 +178,7 @@ class Position(LauncherCase):
 class ControlContract(LauncherCase):
     def test_the_first_control_exchange_is_the_one_the_server_validates(self):
         # tests/fixtures/control-request-v1.json is also parsed and validated by
-        # the server's own ControlRequestV1 (crates/plurxd/src/playback_control/
+        # the server's own ControlRequestV1 (crates/plurxd-playback/src/playback_control/
         # tests.rs), so a body the server would refuse cannot pass here. The
         # first exchange must carry capabilities: without them the server
         # answers 400 and every later exchange 409 (the launcher shipped so).
@@ -382,6 +398,7 @@ class Redeem(LauncherCase):
 
 class Delivery(LauncherCase):
     def test_direct_play_loads_the_file_with_the_bearer_over_ipc_only(self):
+        self.mpv.props(track_list=[{"type": "audio", "id": 1}, {"type": "audio", "id": 2}])
         self.server.decision = transcode_decision(method="direct_play", delivery={
             "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"})
         self.mpv.props(time_pos=70.0)
@@ -426,6 +443,7 @@ class PolicyDefaults(LauncherCase):
             "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"}, **extra)
 
     def test_default_audio_is_selected_for_direct_play(self):
+        self.mpv.props(track_list=[{"type": "audio", "id": 1}, {"type": "audio", "id": 2}])
         self.server.redeem_body.update(audio=None, subtitle=None)
         self.direct(audio=[{"index": 0, "default": False}, {"index": 1, "default": True}])
         self.close_at(4)

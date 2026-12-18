@@ -214,6 +214,7 @@ function rollbackPreparedReplacement(p,state,successor){
     p.mediaAttachment.nativeSubtitles=predecessor.nativeSubtitles;
   }
   p.deliveredDvProfile=predecessor.deliveredDvProfile??null;
+  p.deliveredHdr10Plus=predecessor.deliveredHdr10Plus??null;
   p.enhancement=predecessor.enhancement||null;
   p.hdr10plus=predecessor.hdr10plus||null;
   // Transport intent belongs to the viewer, including commands made while
@@ -260,7 +261,7 @@ function rollbackPreparedReplacement(p,state,successor){
 function adoptPlaybackMediaElement(p,v){
   if(!p||!v) return;
   wirePlayerMedia(v);
-  try{ v.onended=()=>{ handleEnded(p.fileId).catch(()=>{}); }; }catch(e){}
+  try{ v.onended=()=>{ handleEnded(p.fileId,v).catch(()=>{}); }; }catch(e){}
   try{ v.addEventListener("loadedmetadata",probeDecode,{once:true}); }catch(e){}
   armHitchDetector(v);
   setupAirplay(v);

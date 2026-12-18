@@ -2,7 +2,7 @@
   "schema_version": 1,
   "scope": "descriptive effect correspondence; not a Rust-to-TLA refinement theorem",
   "production_step": "plurx_worker_control::library_lifecycle::step",
-  "driver": "crates/plurxd/src/library_work.rs::work_library_queue",
+  "driver": "crates/plurxd-app/src/library_work.rs::work_library_queue",
   "model": "verification/worker-refinement/WorkerRefinement.tla",
   "model_sha256": "abe9667c462b6275445f5c488456c208885e143e10bb0d017c20870cee63b3b0",
   "effects": [

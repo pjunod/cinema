@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import tv.plurx.app.ui.components.formatTime
 import tv.plurx.app.ui.components.tvFocusRing
@@ -51,6 +52,8 @@ internal fun TimelineRow(
     onTouchPreview: (Long) -> Unit,
     onTouchCommit: () -> Unit,
     modifier: Modifier = Modifier,
+    /** How tall a finger may land; the bar itself is always 4 dp. */
+    touchHeight: Dp = 24.dp,
 ) {
     val shownMs = pendingMs ?: positionMs
     val accent = Accent
@@ -77,7 +80,7 @@ internal fun TimelineRow(
         Box(
             Modifier
                 .weight(1f)
-                .height(24.dp)
+                .height(touchHeight)
                 .focusRequester(focusRequester)
                 .focusProperties {
                     up = upRequester

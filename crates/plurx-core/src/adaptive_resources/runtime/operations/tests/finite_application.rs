@@ -5,7 +5,7 @@ use crate::adaptive_resources::runtime::finite_lifetime::FiniteAppState;
 
 #[tokio::test]
 async fn known_prepare_rollback_preflights_every_original_application_role_before_any_refund() {
-    let root = tempfile::tempdir().expect("durable fixture root");
+    let root = crate::test_tempdir().expect("durable fixture root");
     let runtime = runtime(root.path());
     let owner = prepare(
         &runtime,
@@ -72,7 +72,7 @@ async fn known_prepare_rollback_preflights_every_original_application_role_befor
 
 #[tokio::test]
 async fn stale_admission_cannot_partially_cancel_a_family_with_an_original_application_owner() {
-    let root = tempfile::tempdir().expect("durable fixture root");
+    let root = crate::test_tempdir().expect("durable fixture root");
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan(), plan()], deadline()).expect("original family");
     let application = FiniteAppState::with_application_limit(128);

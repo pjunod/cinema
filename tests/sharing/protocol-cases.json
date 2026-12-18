@@ -235,6 +235,7 @@
       "copy_observation_skew": "The sharing host could not keep this file's audio and video in step to stream it as it is. Convert it to play.",
       "hevc_configuration_unsupported": "This file's HEVC video settings are ones the sharing host cannot stream as they are. Convert it to play.",
       "source_declaration_unsupported": "This file's video header describes it differently from its pictures, so the sharing host cannot stream it as it is. Convert it to play.",
+      "copy_recipe_disagrees": "The sharing host could not copy this file's video the way it planned to stream it. Convert it to play.",
       "copy_target_exceeded": "This file's keyframes are too far apart for the sharing host to stream it as it is. Convert it to play.",
       "copy_clock_unknown": "The sharing host could not read this file's timing to stream it.",
       "copy_sync_unverified": "The sharing host could not line up this file's audio and video at that position.",
@@ -245,6 +246,7 @@
     "rows": [
       {"id":"dolby-vision-unsupported","layer":"client","route":"start","status":422,"body":{"code":"sharing_start_dolby_vision_unsupported","message":"The sharing host cannot prepare this Dolby Vision title yet."},"code":"sharing_start_dolby_vision_unsupported","retry":false},
       {"id":"source-title-refusal","layer":"client","route":"start","status":422,"body":{"code":"copy_range_input_limit","message":"This file's video is too large for the sharing host to stream as it is. Convert it to play."},"code":"copy_range_input_limit","retry":false},
+      {"id":"source-copy-recipe-refusal","layer":"client","route":"start","status":422,"body":{"code":"copy_recipe_disagrees","message":"The sharing host could not copy this file's video the way it planned to stream it. Convert it to play."},"code":"copy_recipe_disagrees","retry":false},
       {"id":"start-conflict","layer":"client","route":"start","status":409,"body":{"code":"sharing_start_conflict","message":"This shared playback request changed. Reopen the item and try again."},"code":"sharing_start_conflict","retry":false},
       {"id":"start-capacity","layer":"client","route":"start","status":429,"body":{"code":"sharing_start_capacity","message":"The sharing host is busy. Try again shortly."},"code":"sharing_start_capacity","retry":false},
       {"id":"start-deadline","layer":"client","route":"start","status":503,"body":{"code":"sharing_start_deadline","message":"The sharing host took too long to prepare playback."},"code":"sharing_start_deadline","retry":false},

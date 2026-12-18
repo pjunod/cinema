@@ -99,7 +99,7 @@ Verified baseline anchors; recheck at implementation time:
 
 | Anchor | Existing contract to preserve |
 |---|---|
-| [admission.rs](../../crates/plurxd/src/admission.rs): `try_admit_bundles_claiming` | Atomic all-or-none ownership, priority and family claims |
+| [admission.rs](../../crates/plurxd-admission/src/admission.rs): `try_admit_bundles_claiming` | Atomic ownership, priority and family claims |
 | [vodencode.rs](../../crates/plurxd/src/vodencode.rs): `try_admit_frozen_bundle`, `admit_frozen_preparation` | Frozen recipe and preparation credit are bound to admitted execution |
 | Same file: `ActiveProductionWindow`, `CandidateProductionProofs` | Contiguous actual production; startup excluded; holds/retries reset evidence; exact recipe and live parent identity; bounded recent observations |
 | [prodrun.rs](../../crates/plurxd/src/prodrun.rs): `ConfirmedProducerReap` | Admission survives until physical child/descendant cleanup and writer settlement |
@@ -409,12 +409,13 @@ boundaries, then physically reap if yielding is required; suspension alone does
 not surrender memory, surfaces or permits.
 
 Use fair queued service among comparable foreground starts, with aging and a
-bounded wait inside each request's deadline. A refusal includes retry guidance;
-never create an unbounded hidden queue. On overload, first stop disposable work
-and new trials, then attempt an eligible peer for the newcomer or an established
-replacement protocol. Only Auto or otherwise explicitly permitted fallbacks may
-change quality. An exact/manual request that cannot be met gets a named refusal
-or the existing explicitly authorized recovery, not a silent cheaper recipe.
+bounded wait inside each request's deadline; a refusal includes retry guidance,
+never an unbounded hidden queue (interim helper headroom: status log,
+2026-12-17). On overload, stop disposable work and new trials first, then try
+an eligible peer for the newcomer or an established replacement protocol. Only
+Auto or explicitly permitted fallbacks may change quality; an exact/manual
+request that cannot be met gets a named refusal or the authorized recovery, not
+a silent cheaper recipe.
 
 A real margin/deadline/pressure failure starts a 60-second node/class cooldown;
 intentional pacing, missing samples, protocol failure or insufficient evidence

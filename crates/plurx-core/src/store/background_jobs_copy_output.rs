@@ -93,7 +93,7 @@ WITH request AS (
  SELECT *, CASE WHEN state='succeeded' AND same_attempt=1 AND result_ref=artifact THEN 'already_published'
   WHEN owns=0 THEN 'lost_ownership' WHEN source_matches=0 THEN 'source_changed' ELSE 'published' END AS outcome FROM snapshot
 )
-INSERT INTO background_job_commands(id,operation,request_json,result_json)
+INSERT INTO background_job_copy_commands(id,operation,request_json,result_json)
 SELECT json_extract(body,'$.token.claim_id'),'publish_copy_output',body,
  CASE WHEN outcome IN ('published','already_published')
   THEN json_object('outcome',outcome,'job_id',id,'result_ref',artifact||'')

@@ -249,7 +249,7 @@ def main():
     recipe = load_recipe()
     engine = recipe.verify(args.engine_package)
     model_digest = digest(args.model)
-    models = json.loads((ROOT / "crates/plurxd/src/subtitle_models/catalog.json").read_text())["models"]
+    models = json.loads((ROOT / "crates/plurxd-media-core/src/subtitle_models/catalog.json").read_text())["models"]
     model = next((item for item in models if item["sha256"] == model_digest and item["download_bytes"] == args.model.stat().st_size), None)
     if model is None:
         parser.error("model does not match the pinned catalog")

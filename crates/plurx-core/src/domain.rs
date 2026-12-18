@@ -704,6 +704,11 @@ pub struct MediaFile {
     /// permissions keeps its size and mtime when the permissions are fixed, so
     /// nothing else would ever mark it as worth looking at again.
     pub probed: bool,
+    /// Measured same-program siblings among `audio_streams`, from the probe
+    /// document's equivalence graft, checked against these very streams
+    /// when the row was read. Empty proves nothing. Not public metadata.
+    #[serde(skip)]
+    pub audio_equivalence: Vec<crate::scan::audio_equivalence::AudioEquivalence>,
 }
 
 /// A provider subtitle belongs to one exact catalog source revision.
@@ -854,6 +859,14 @@ impl MediaFile {
     }
 
     /// Called once by storage decoders. Embedded ordinals remain unchanged.
+    /// Fills [`Self::audio_equivalence`] from the projected graft, against
+    /// the streams already read. A malformed or stale graft proves nothing.
+    pub(crate) fn with_audio_equivalence(mut self, graft: Option<&str>) -> Self {
+        self.audio_equivalence =
+            crate::scan::audio_equivalence::deliverable_from_graft(graft, &self.audio_streams);
+        self
+    }
+
     pub(crate) fn with_downloaded_subtitles(
         mut self,
         raw: &str,

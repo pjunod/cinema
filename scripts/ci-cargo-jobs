@@ -20,10 +20,10 @@ of the whole test workspace). Its memory does not grow with the job count the
 way Clippy's does: 16 jobs on 16 CPUs peaked at 23.0 to 25.4 GiB of anonymous
 memory over four builds (2026-12-03, m7a.4xlarge), because the widest part of
 the graph is small crates and the large ones (plurxd's own targets) compile
-almost alone at the end. Two points are measured, 1 job in 20 GiB and 16 jobs
-in 56 GiB, so the profile does not interpolate: with ``ARCHIVE_MEMORY_GIB`` (the
-measured 56) or more it uses every CPU up to the measured 16, and in anything
-smaller it is one job. The default rule would give a 24 GiB container two,
+almost alone at the end. Measured points: 16 jobs in 56 GiB (monolith) and,
+after the plurxd crate split, 4 jobs in 20 GiB (``ARCHIVE_SPLIT_*``). The profile
+does not interpolate: 56 GiB or more uses every CPU up to 16, 20 GiB or more up
+to 4, and anything smaller one job. The default rule would give a 24 GiB container two,
 and two were OOM-killed in 20 GiB on 2026-12-04 (effort E-8982542C21).
 
 Usage: ``scripts/ci-cargo-jobs [--profile archive] [--cgroup DIR] >> "$GITHUB_ENV"``
@@ -51,6 +51,14 @@ MEMORY_PER_JOB = MEMORY_PER_JOB_GIB * 1024**3
 ARCHIVE_MEMORY_GIB = 56
 ARCHIVE_MEMORY = ARCHIVE_MEMORY_GIB * 1024**3
 ARCHIVE_MAX_JOBS = 16
+# The split workspace's measured point (2026-12-13, Billy, cold, three builds of
+# `cargo test --no-run --workspace --exclude plurx-cluster-check` at 20f20e17b in
+# --memory=20g --memory-swap=20g --cpus=4): 2 jobs 15m53s, 3 jobs 12m45s, 4 jobs
+# 12m08s, no OOM kill. One job took ~47 minutes. No crate after the plurxd split
+# needs the monolith's single-rustc memory, so a 20 GiB container takes 4 jobs.
+ARCHIVE_SPLIT_MEMORY_GIB = 20
+ARCHIVE_SPLIT_MEMORY = ARCHIVE_SPLIT_MEMORY_GIB * 1024**3
+ARCHIVE_SPLIT_MAX_JOBS = 4
 
 
 def own_cgroup(membership: str = "/proc/self/cgroup", mount: str = "/sys/fs/cgroup") -> Path:
@@ -86,9 +94,13 @@ def jobs(root: Path) -> tuple[int, str]:
 def archive_jobs(root: Path) -> tuple[int, str]:
     cpus = cpu_limit(root)
     memory = memory_limit(root)
-    if memory is not None and memory < ARCHIVE_MEMORY:
+    if memory is not None and memory < ARCHIVE_SPLIT_MEMORY:
         return 1, (f"archive profile: {cpus} CPUs, {memory / 1024**3:.1f} GiB memory "
-                   f"(under the measured {ARCHIVE_MEMORY_GIB} GiB) -> 1 job")
+                   f"(under the measured {ARCHIVE_SPLIT_MEMORY_GIB} GiB) -> 1 job")
+    if memory is not None and memory < ARCHIVE_MEMORY:
+        count = max(1, min(cpus, ARCHIVE_SPLIT_MAX_JOBS))
+        return count, (f"archive profile: {cpus} CPUs, {memory / 1024**3:.1f} GiB memory "
+                       f"(at least {ARCHIVE_SPLIT_MEMORY_GIB} GiB, so up to {ARCHIVE_SPLIT_MAX_JOBS}) -> {count} jobs")
     count = max(1, min(cpus, ARCHIVE_MAX_JOBS))
     shown = "unlimited" if memory is None else f"{memory / 1024**3:.1f} GiB"
     return count, (f"archive profile: {cpus} CPUs, {shown} memory (at least {ARCHIVE_MEMORY_GIB} GiB, "

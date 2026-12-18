@@ -2,8 +2,9 @@
 import copy
 import io
 import json
+import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 from validation import nextest_shard_continuation as proof
@@ -12,6 +13,59 @@ from validation import qualification
 
 
 class NextestShardContinuationTests(unittest.TestCase):
+    def test_committed_rust_workflow_matches_normalized_receipt_pin(self):
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True, timeout=10,
+        ).strip()
+        binding = {'schema': 2, 'pull_request': 12, 'head_ref': 'fix/receipt-pin', 'base_sha': commit}
+        record = {
+            'version': proof.POLICY, 'repository': 5, 'pr': 12, 'branch': 'fix/receipt-pin',
+            'base_sha': commit, 'source_commit': commit, 'prior': commit, 'run': 34,
+            'plan_artifact': 10, 'crate_artifacts': {}, 'shard_artifacts': {}, 'changes': {},
+            'compatibility': proof.COMPATIBILITY,
+        }
+        api = Mock()
+        api.get.side_effect = RuntimeError('receipt lookup reached')
+        with self.assertRaisesRegex(RuntimeError, 'receipt lookup reached'):
+            proof.authenticate(api, record, binding, commit, 5)
+        api.get.assert_called_once_with('/actions/runs/34')
+
+        path = '.github/workflows/rust-units.yml'
+        read_source = proof.retention.git_bytes
+
+        def changed_workflow(revision, source_path):
+            contents = read_source(revision, source_path)
+            return contents + b'\n# unexpected change\n' if source_path == path else contents
+
+        api.reset_mock()
+        with patch.object(proof.retention, 'git_bytes', side_effect=changed_workflow):
+            with self.assertRaisesRegex(r.ReceiptError, 'Unreviewed nextest compiler/workflow/runtime recipe'):
+                proof.authenticate(api, record, binding, commit, 5)
+        api.get.assert_not_called()
+
+    def test_original_plan_authenticates_only_the_local_shard_executor(self):
+        original = 'a' * 40
+        plan = {
+            'schema': 1, 'run': 34, 'head': original, 'base': 'b' * 40,
+            'shards': 1, 'crates': {}, 'filters': [], 'serial_filters': [],
+        }
+        record = {'plan_artifact': 10, 'crate_artifacts': {}}
+        api = Mock()
+        api.pages.return_value = [{'id': 10, 'name': 'rust-units-plan-34', 'run_id': 34}]
+        for local_plan in (plan, {**plan, 'executor': 'shards'}):
+            with self.subTest(plan=local_plan), patch.object(proof, 'artifact', return_value=local_plan):
+                with patch.object(proof.units, 'Tree', side_effect=RuntimeError('archive checks reached')):
+                    with self.assertRaisesRegex(RuntimeError, 'archive checks reached'):
+                        proof.authenticate_observed(api, record, 5, original, 34, set())
+
+        for executor in ('fanout', 'unknown'):
+            with self.subTest(executor=executor), patch.object(proof, 'artifact', return_value={**plan, 'executor': executor}):
+                with self.assertRaisesRegex(r.ReceiptError, 'requires the local shard executor'):
+                    proof.authenticate_observed(api, record, 5, original, 34, set())
+        with patch.object(proof, 'artifact', return_value={**plan, 'executor': 'shards', 'unknown': True}):
+            with self.assertRaisesRegex(r.ReceiptError, 'Unknown original nextest plan fields'):
+                proof.authenticate_observed(api, record, 5, original, 34, set())
+
     def test_native_empty_domain_requires_exact_reviewed_source_and_complete_current_additions(self):
         path = next(iter(proof.REVIEWED_NATIVE_FEL_EMPTY))
         before, after = b'old native source', b'new native source'
@@ -138,6 +192,19 @@ class NextestShardContinuationTests(unittest.TestCase):
         return {'rust-suites': {'plurxd::bin/plurxd': {'testcases': {
             name: {'ignored': ignored} for name, ignored in names.items()}}}}
 
+    def test_media_core_never_inherits_daemon_credit_for_the_same_test_name(self):
+        config = type('Config', (), {'serial_ignored': {}})()
+        record = {'selected': ['plurxd', 'plurxd-media-core'], 'universe': ['plurxd same'],
+                  'serial_ids': [], 'retained_ids': ['plurxd same']}
+        listing = {'rust-suites': {
+            binary: {'testcases': {'same': {'ignored': False}}} for binary in record['selected']
+        }}
+        _, due, _ = proof.current_census(record, listing, config)
+        self.assertEqual(due, {'plurxd-media-core same'})
+        listing['rust-suites']['plurxd']['testcases'].clear()
+        with self.assertRaisesRegex(r.ReceiptError, 'Historical body disappeared'):
+            proof.current_census(record, listing, config)
+
     def test_current_discovery_never_loses_failed_or_invalidated_bodies(self):
         record = {'selected': ['plurxd'], 'universe': ['plurxd::bin/plurxd green', 'plurxd::bin/plurxd red'],
                   'serial_ids': [], 'retained_ids': ['plurxd::bin/plurxd green']}
@@ -151,7 +218,7 @@ class NextestShardContinuationTests(unittest.TestCase):
                 proof.current_census(record, listing, config)
 
     def test_every_changed_path_and_byte_hash_requires_review(self):
-        path = 'crates/plurxd/src/http/stream/tests.rs'
+        path = 'crates/plurxd-http/src/http/stream/tests.rs'
         record = {'prior': 'a' * 40, 'changes': {path: {'before': proof.retention.digest(b'old'),
                   'after': proof.retention.digest(b'new'), 'affected': ['bin body'], 'reason': 'changed regression'}}}
         with patch.object(proof.retention, 'changed', return_value={path}), patch.object(
@@ -164,7 +231,7 @@ class NextestShardContinuationTests(unittest.TestCase):
                 with self.subTest(field=field, value=value), self.assertRaises(r.ReceiptError):
                     proof.reviewed_changes(bad, 'b' * 40, {'bin body'})
         for path in ('Cargo.toml', 'Cargo.lock', '.github/workflows/rust-units.yml', '.github/workflows/ci.yml',
-                     'validation/rust_units.py', 'crates/plurxd/src/transcode.rs'):
+                     'validation/rust_units.py', 'crates/plurxd-media-core/src/transcode.rs'):
             with self.subTest(path=path), patch.object(proof.retention, 'changed', return_value={path}), \
                     self.assertRaises(r.ReceiptError):
                 proof.reviewed_changes({'prior': 'a' * 40, 'changes': {path: {}}}, 'b' * 40, {'bin body'})
@@ -374,12 +441,12 @@ class NextestShardContinuationTests(unittest.TestCase):
                                  proof.signal.SIGSTOP, proof.time.monotonic() + 1.0)
 
     def test_compile_only_none_witness_refuses_nonliteral_production_changes_or_false_runtime_ids(self):
-        path='crates/plurxd/src/prodsched.rs'
+        path='crates/plurxd-base/src/prodsched.rs'
         before=b'fn row() {\n    Row { x: true, }\n}\n'
         after=b'fn row() {\n    first_cto: None,\n    Row { x: true, }\n}\n'
         witness={'affected':[],'compile_only':{'kind':'none-row-field-initializer'}}
         proof.compile_only_none(path,witness,before,after)
-        cases=[('crates/plurxd/src/vodgen.rs',witness,after),
+        cases=[('crates/plurxd-media-core/src/vodgen.rs',witness,after),
                (path,{**witness,'affected':['bin body']},after),
                (path,witness,after.replace(b'None',b'Some(7)')),
                (path,witness,after.replace(b'true',b'false')),

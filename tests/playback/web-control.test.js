@@ -152,7 +152,7 @@ function fullOpenHarness() {
   return new PlaybackContextFunction("PlaybackPolicy", [
     "const SERVER={playback_display_aware_auto:false};",
     "const nextEpisodeTicks=[];function prepareNextEpisodeIfNearEnd(...args){nextEpisodeTicks.push(args);}",
-    "let PLAYER=null,PENDING_ATTEMPT_REASON=null,PENDING_DEFAULT_SUB_OFF=false,PENDING_LIBRARY_CHANNEL_PLAYBACK=null,STATS_TIMER=null; const decisions=[],sessions=[],released=[],media=[];",
+    "let PLAYER=null,PENDING_ATTEMPT_REASON=null,PENDING_DEFAULT_SUB_OFF=false,PENDING_LIBRARY_CHANNEL_PLAYBACK=null,PI_PLAYER={}; function playbackInfoClose(){}; const decisions=[],sessions=[],released=[],media=[];",
     "let quality='auto';const localStorage={getItem:()=>quality,setItem:(key,value)=>{quality=value;}}; const DECODE_LIMIT_TTL_MS=1,DECODE_LIMIT_RETEST_MS=1;",
     "let modalOpen=true; const node={classList:{contains:()=>modalOpen,add(){modalOpen=true;},toggle(){},remove(...names){if(names.includes('open'))modalOpen=false;}},style:{},dataset:{},focus(){},setAttribute(){}};",
     "const video={paused:false,ended:false,seeking:false,currentTime:10,playbackRate:1,textTracks:[{mode:'disabled'}],querySelectorAll:()=>[],addEventListener(){},removeEventListener(){},removeAttribute(){},load(){},play(){this.paused=false;media.push('play');return Promise.resolve();},pause(){this.paused=true;media.push('pause');}};",
@@ -171,10 +171,10 @@ function fullOpenHarness() {
     "function clientLog(){} function playbackContext(){return {};} function decodeLimits(){return {};} function playerPixelHeight(){return 1080;}",
     // Capability probing is a seam here; play retains this snapshot for routing.
     "function currentCapsDocument(){return {video:[],audio:[]};}",
-    "function askDecision(file,force,selection,signal){return new Promise(resolve=>decisions.push({file,selection:selection&&{...selection},signal,resolve}));}",
+    "function askDecision(file,force,selection,signal){return new Promise((resolve,reject)=>decisions.push({file,selection:selection&&{...selection},signal,resolve,reject}));}",
     "function openSession(file,opts,signal,requestId){return new Promise((resolve,reject)=>sessions.push({file,opts,signal,requestId,reject,resolve(info={}){resolve({...info,session_id:info.session_id||'session-'+sessions.length,opts});}}));}",
     "function attachSession(v,p,info,pos){p.sessionId=info.session_id;p.offset=0;p.vod=true;media.push({attached:info.opts});markPlaybackControlSeekExecuted(p,pos);return pos;}",
-    "function stopPlayerTimers(){} function releaseSession(id){released.push(id);} function teardownHls(){} function clearSubs(){}",
+    "function stopPlayerTimers(){if(PLAYER)PLAYER.controlReporter=null;} function releaseSession(id){released.push(id);} function teardownHls(){} function clearSubs(){}",
     // M5's create-retry owner is shipped code, so the harness runs it rather
     // than a copy: `requestIds` is what pins that a sequence replays ONE
     // identity instead of minting a create per attempt.
@@ -189,7 +189,7 @@ function fullOpenHarness() {
     shippedSource("markPlaybackControlSeekExecuted"),shippedSource("samplePlaybackPresentationClock"),shippedSource("settlePlaybackControlSeek"),
     "function probeDecode(){} function armHitchDetector(){} function pbSyncPlayIcon(){} function playerActivity(){} function clockFromSec(t){return String(t);}",
     shippedSource("pbTick"),shippedSource("pbPosSec"),shippedSource("pbShownSec"),
-    "function clearPlaybackControlWaiters(){} function notifyPlaybackControl(){} function endWait(){} function pbTotalSec(){return 600;}",
+    "function clearPlaybackControlWaiters(){} function notifyPlaybackControl(){} function endWait(){if(PLAYER)PLAYER.waitAt=null;} function pbTotalSec(){return 600;}",
     "function subNeedsBurn(s){return !!s?.burn;} function pbSyncSubIcon(){} function subLabelFor(){return 'subtitle';} function langName(){return 'audio';} function nativeHlsSubtitleOrdinal(){return 0;}",
     "function showSessionOpenFailure(){return false;} function showStallRecoveryFailure(){} function recordAutoSwitch(p,from,to,reason,pos,id){p.abr.switches.push({from,to,reason,pos,id});}",
     "function autoLastGoodHeight(){return null;} function transcodeReason(){return '';} function finishStallRecovery(){return false;}",
@@ -207,7 +207,7 @@ function fullOpenHarness() {
     shippedSource("playbackChangeAlreadyInFlight"),
     shippedSource("requestPlaybackMediaChange"),shippedSource("executePlaybackMediaChange"),
     shippedSource("streamGeneration"),shippedSource("transcodeOpts"),shippedSource("transcodeHeight"),shippedSource("sessionHeight"),
-    shippedSource("startCopyHls"),
+    shippedSource("browserAudioCodecs"),shippedSource("startCopyHls"),
     // The shipped gate: whether an automatic rung move may spend the offer
     // bound at all. This harness's element reports no decoded data, so it is
     // a reopen here exactly as it has always been.
@@ -272,8 +272,8 @@ function fullOpenHarness() {
     shippedSource("naturalBoundaryQualityCandidate"),
     shippedSource("seekTo"), shippedSource("switchAudio"), shippedSource("splitAudioTrackFor"),shippedSource("requestSplitAudio"),shippedSource("splitAudioSwitched"),shippedSource("splitAudioRefused"), shippedSource("setSub"),shippedSource("attachPlaybackSubtitle"),shippedSource("renderPlaybackVtt"),shippedSource("burnSub"),
     shippedSource("offsetLabel"), shippedSource("setSync"),
-    shippedSource("playerWantsPlayback"), transportTelemetrySources(),shippedSource("resumeQualityBoundary"),shippedSource("togglePlay"),
-    shippedSource("playerInputSurface"), shippedSource("watchRouteInput"),
+    shippedSource("playerWantsPlayback"), transportTelemetrySources(),shippedSource("resumeQualityBoundary"),shippedSource("replayEnded"),shippedSource("togglePlay"),
+    shippedSource("playerInputSurface"), shippedSource("playerPanelOutcome"), shippedSource("watchRouteInput"),
     shippedSource("setPlayerMediaAction"), shippedSource("playerMediaPlayPause"), shippedSource("playerMediaSkip"),
     shippedSource("playerNextTrackOffered"), shippedSource("syncPlayerNextTrack"),
     shippedSource("installPlayerMediaSession"), shippedSource("clearPlayerMediaSession"),
@@ -283,16 +283,17 @@ function fullOpenHarness() {
     // The paused-repeat floor is shipped beside `reportProgress` and read by it.
     shippedConst("PAUSED_BEAT_FLOOR_MS"), shippedSource("reportProgress"),
     "async function qualityMenuPick(q){setQuality(q);for(let turn=0;turn<6;turn+=1)await Promise.resolve();if(retainedQualityChange(PLAYER))applyQualityWithRestart();}",
-    "const ttff=[];function reportTtff(){ttff.push(PLAYER.fileId);}function esc(x){return x;}function finishPlayback(){throw Error('unattached autoplay');}function clearStall(){}function bufferRunway(){return 0;}const PERSISTENT_STALL_MS=8000;",
+    "const ttff=[];function reportTtff(){ttff.push(PLAYER.fileId);}function esc(x){return x;}function clearStall(){}function bufferRunway(){return 0;}const PERSISTENT_STALL_MS=8000,ENDED_SLACK_SEC=15;",
+    shippedSource("playbackContinuation"),shippedSource("handleEnded"),shippedSource("finishPlayback"),shippedSource("persistentWait"),
     shippedSource("playbackMarkersUsable"),shippedSource("markerNowMs"),
     shippedSource("markerIsEstimated"),shippedSource("markerAutoSkipEligible"),
     shippedSource("renderSkip"),shippedSource("checkMarkers"),shippedSource("skipMarker"),shippedSource("skipCurrent"),
     shippedSource("playbackWaitNeedsProgress"),shippedSource("handlePlaybackPlaying"),shippedSource("beginWait"),
-    "function incumbentWaiting(){let handler;const v=Object.create(video);v.addEventListener=(_,fn)=>{handler=fn;};"+
-      shippedSource('wirePlayerMedia').match(/v\.addEventListener\("waiting",\(\)=>\{[\s\S]*?\n  \}\);/)[0]+"handler();}",
-    "function incumbentError(){let handler;const v=Object.create(video);v.addEventListener=(_,fn)=>{handler=fn;};"+
-      shippedSource('wirePlayerMedia').match(/v\.addEventListener\("error",(?:async)?\(\)=>\{[\s\S]*?\n  \}\);/)[0]+"handler();}",
-    "return {attach(p){PLAYER=p;},setOpen(value){modalOpen=value;},isOpen:()=>modalOpen,node,current:()=>PLAYER,nextEpisodeTicks,decisions,sessions,released,media,loading,requestIds,surface:surfacePainted,stops:()=>surfaceStops.length,posted,video,play,setQuality:qualityMenuPick,seekTo,switchAudio,setSub,setSync,togglePlay,retryPlayback,closePlayer,incumbentError,incumbentWaiting,checkMarkers,skipCurrent,skipMarker,ttff,pbTick,reportProgress,attachHls:()=>attachHls(video,'/A/index.m3u8',10),installPlayerMediaSession,updatePlayerMediaSession,mediaHandlers,mediaLog,mediaSession:navigator.mediaSession,setInputState(value){inputState=value;},spendHlsRetry:()=>scheduleHlsNetworkRetry(video,PLAYER,'network'),hlsInstances,settle:()=>settlePlaybackControlSeek(video,PLAYER,video.currentTime,100,{epoch:PLAYER.controlPresentationEpoch||0,attachment:PLAYER.mediaAttachment,intent:PLAYER.controlSeek?.sequence}),playing:()=>handlePlaybackPlaying(video,PLAYER),startTranscodeFallback,switchAutoRung,resetMediaSource,applyPlaybackTransportIntent,handlePlaybackTransportEvent,advance(ms){now+=ms;for(const [id,timer] of [...timers])if(timer.at<=now){timers.delete(id);timer.fn();}}};",
+    "function incumbentWaiting(owned=false){let handler;const v=owned?video:Object.create(video),add=v.addEventListener;v.addEventListener=(_,fn)=>{handler=fn;};"+
+      shippedSource('wirePlayerMedia').match(/v\.addEventListener\("waiting",\(\)=>\{[\s\S]*?\n  \}\);/)[0]+"v.addEventListener=add;return handler();}",
+    "function incumbentError(owned=false){let handler;const v=owned?video:Object.create(video),add=v.addEventListener;v.addEventListener=(_,fn)=>{handler=fn;};"+
+      shippedSource('wirePlayerMedia').match(/v\.addEventListener\("error",(?:async)?\(\)=>\{[\s\S]*?\n  \}\);/)[0]+"v.addEventListener=add;return handler();}",
+    "return {attach(p){PLAYER=p;},setOpen(value){modalOpen=value;},isOpen:()=>modalOpen,node,current:()=>PLAYER,failedPreparation:()=>play.failedPreparation,nextEpisodeTicks,decisions,sessions,released,media,loading,requestIds,surface:surfacePainted,stops:()=>surfaceStops.length,posted,video,play,setQuality:qualityMenuPick,seekTo,switchAudio,setSub,setSync,togglePlay,retryPlayback,closePlayer,incumbentError,incumbentWaiting,checkMarkers,skipCurrent,skipMarker,ttff,pbTick,reportProgress,end:()=>handleEnded(PLAYER.fileId,video),lateWait:(p,began)=>persistentWait(video,p,began,0,0),attachHls:()=>attachHls(video,'/A/index.m3u8',10),installPlayerMediaSession,updatePlayerMediaSession,mediaHandlers,mediaLog,mediaSession:navigator.mediaSession,setInputState(value){inputState=value;},spendHlsRetry:()=>scheduleHlsNetworkRetry(video,PLAYER,'network'),hlsInstances,settle:()=>settlePlaybackControlSeek(video,PLAYER,video.currentTime,100,{epoch:PLAYER.controlPresentationEpoch||0,attachment:PLAYER.mediaAttachment,intent:PLAYER.controlSeek?.sequence}),playing:()=>handlePlaybackPlaying(video,PLAYER),startTranscodeFallback,switchAutoRung,resetMediaSource,applyPlaybackTransportIntent,handlePlaybackTransportEvent,advance(ms){now+=ms;for(const [id,timer] of [...timers])if(timer.at<=now){timers.delete(id);timer.fn();}}};",
   ].join("\n"))(policy);
 }
 
@@ -378,6 +379,84 @@ test("a refused cold start keeps its player identity and can close", async()=>{
   await h.closePlayer();
   assert.equal(h.isOpen(),false);
  }
+});
+
+test("only an open same-title replacement inherits playback control ordering", async()=>{
+  const decision={method:"remux",source:{video_codec:"hevc",duration_ms:600000},
+    delivery:{requires_hls:true},audio:[{index:0,codec:"truehd",default:true}],subtitles:[]};
+  const cases=[
+    {close:false,resumeMs:50000,expectedFloor:19},
+    {close:true,resumeMs:50000,expectedFloor:0},
+    {close:true,resumeMs:0,expectedFloor:0,supersede:true},
+  ];
+  for(const {close,resumeMs,expectedFloor,supersede} of cases){
+    const h=fullOpenHarness();
+    h.attach({fileId:7,started:true,offset:0,knownDur:600000,source:decision.source,
+      curSub:-1,controlSequenceFloor:17,controlReporter:{sequence:19},controlIntentGeneration:7});
+    if(close) await h.closePlayer();
+
+    const start=()=>h.play(7,"Breaking Dawn Part 2",resumeMs,600000,{});
+    const firstOpening=start();
+    const opening=supersede?start():firstOpening;
+    if(supersede){
+      h.decisions[0].resolve(decision);
+      await firstOpening;
+    }
+    h.decisions.at(-1).resolve(decision);
+    for(let turn=0;turn<20&&!h.sessions.length;turn++) await flush();
+    assert.equal(h.sessions.length,1);
+    assert.equal(h.sessions[0].opts.start,resumeMs/1000);
+    assert.equal(h.current().controlSequenceFloor,expectedFloor);
+    h.sessions[0].resolve({});
+    await opening;
+  }
+});
+
+test("natural HLS completion survives a late clock reset and allows one explicit replay",async()=>{
+  const source={video_codec:"hevc",duration_ms:600000};
+  for(const action of ["replay","retry","seek"]){
+    const h=fullOpenHarness();
+    const player={fileId:7,title:"Breaking Dawn Part 2",sessionId:"original",mediaAttachment:{},
+      started:true,wantsPlayback:true,method:"remux",source,durMs:600000,controlSequenceFloor:23,
+      waitAt:1,controlIntentGeneration:0,curSub:-1};
+    h.attach(player);
+    Object.assign(h.video,{currentTime:600,ended:true,readyState:4});
+    await h.end();
+    assert.equal(player.waitAt,null);
+    assert.equal(player.wantsPlayback,false);
+
+    Object.assign(h.video,{currentTime:0,ended:false,readyState:0,paused:false,error:{code:2}});
+    await h.lateWait(player,1);
+    h.incumbentWaiting(true);
+    await h.incumbentError(true);
+    await h.reportProgress(7,false);
+    assert.equal(h.posted.at(-1).body.position_ms,600000);
+    assert.equal(h.sessions.length,0);
+    assert.equal(h.decisions.length,0);
+
+    h.video.error=null;
+    if(action==="retry") player.controlSeek={targetMs:43000,sequence:4};
+    let opening;
+    if(action==="seek") opening=h.seekTo(45);
+    else h.togglePlay();
+    assert.equal(h.decisions.length,1);
+    if(action==="retry"){
+      h.decisions[0].reject(new Error("decision unavailable"));
+      for(let turn=0;turn<20&&!h.failedPreparation();turn++) await flush();
+      assert.equal(h.failedPreparation()?.freshControl,true);
+      opening=h.retryPlayback();
+      assert.equal(h.decisions.length,2);
+    }
+    h.decisions.at(-1).resolve({method:"remux",source,delivery:{requires_hls:true},
+      audio:[{index:0,codec:"truehd",default:true}],subtitles:[]});
+    for(let turn=0;turn<20&&!h.sessions.length;turn++) await flush();
+    assert.equal(h.sessions.length,1);
+    assert.equal(h.sessions[0].opts.start,action==="seek"?45:0);
+    assert.equal(h.current().controlSequenceFloor,0,action);
+    assert.equal(h.current().wantsPlayback,action!=="seek",action);
+    h.sessions[0].resolve({});
+    await opening;
+  }
 });
 
 function snapshot(position = 1_000, render = "rendering") {
@@ -1006,6 +1085,13 @@ async function main() {
   const player={offset:5,bookOffset:0,durMs:60_000,knownDur:60_000,started:true,
     waitAt:null,_seekPreview:null,source:{height:1080},curSub:-1,burnedSub:null,aoffset:0,hls:null};
   assert.equal(adapter.playbackControlSnapshot(video,player).position_ms,15_000);
+  const resetAfterEnd=adapter.playbackControlSnapshot(
+    {...video,currentTime:0,error:{code:2}},
+    {...player,mediaAttachment:{naturalEndMs:60_000},wantsPlayback:false});
+  assert.equal(resetAfterEnd.demand,"end");
+  assert.equal(resetAfterEnd.render_state,"ended");
+  assert.equal(resetAfterEnd.position_ms,60_000);
+  assert.equal(resetAfterEnd.observation.error_code,undefined);
   video.paused=true;
   assert.equal(adapter.playbackControlSnapshot(video,player).demand,"hold");
   player.wantsPlayback=true;
@@ -1320,7 +1406,7 @@ async function main() {
       shippedSource("playbackCaptionAttachmentPositionReady"),
       shippedSource("rememberPlaybackSelection"),
       shippedSource("offsetLabel"),
-      shippedSource("startCopyHls"),
+      shippedSource("browserAudioCodecs"),shippedSource("startCopyHls"),
       // The directed-change owner, shipped. Neither of these harnesses has a
       // control reporter, so `awaitPreparedOffer` answers "timed_out" at once
       // and the owner takes its one reopen -- which is what every menu case
@@ -2334,7 +2420,7 @@ async function main() {
   assert.match(shippedSource("stallDiagnose"),/notifyPlaybackControl\("stalled"\)/);
   assert.match(shippedSource("handleEnded"),/control_trigger:controlTrigger/);
   assert.match(shippedSource("startPlaybackControl"),/p\.controlReporter!==reporter/);
-  assert.match(shippedSource("togglePlay"),/if\(v\.ended\) replayEnded\(\)/);
+  assert.match(shippedSource("togglePlay"),/if\(v\.ended\|\|PLAYER\?\.mediaAttachment\?\.naturalEndMs!=null\) replayEnded\(\)/);
   const playSource=shippedSource("play");
   // The reason is one-shot: whatever consumes it first wins, so `play` has to
   // take it before it yields to anything. This used to name `await api(`, the
@@ -4339,7 +4425,7 @@ async function main() {
       [
         "let PLAYER=null; let quality='auto';const localStorage={getItem:()=>quality,setItem:(key,value)=>{quality=value;}};",
         "const SERVER={playback_display_aware_auto:true,display_aware_auto_protocol:'route-v1'};",
-        "let WATCH_CLOSE_PROMISE=null,WATCH_GENERATION=0,WATCH=null,STATS_TIMER=null; const location={hash:'#/'};",
+        "let WATCH_CLOSE_PROMISE=null,WATCH_GENERATION=0,WATCH=null,PI_PLAYER={}; function playbackInfoClose(){}; const location={hash:'#/'};",
         "const beginPlaybackPreparation={};const released=[],releaseStates=[];",
         "const PLAY_OPEN_GATE={invalidate(){},current(){return false;}};",
         "function watchDetach(){return null;}function reportProgress(){return Promise.resolve();}",

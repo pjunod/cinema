@@ -21,7 +21,11 @@ On `maca`, `gha-maca-linux-arm-01` serves `release-arm64`. CI packaging uses
 9 GiB persistent swap and a 48 GiB sparse disk. The native release compiler
 peaked at 6.9 GiB RSS. Each guest has its own Docker engine and registration.
 The CI guest sets `PLURX_CI_BUILDKIT_MAX_GB=10` to cap its reusable build
-cache. The retired `gha-macb-linux-arm-01` registration stays in Forgejo history.
+cache. One package build leaves 14.6 to 15.3 GB there (jobs 154028 and 154123,
+2026-12-13), so at that cap the post-build prune removes what the build just
+made and the next run compiles cold. The build's Rust toolchain does not rely
+on that cache: it is a pinned image
+([RUST-TOOLCHAIN-IMAGE.md](RUST-TOOLCHAIN-IMAGE.md)). The retired `gha-macb-linux-arm-01` registration stays in Forgejo history.
 
 Keep `async-proof-owned` on the existing `gha-lab5-general-03` slot.
 The owning `codex/async-store-refinement` branch records its target-only
@@ -50,7 +54,7 @@ general/high-cpu pool while six more measurements waited behind it.
 | `lab4` swap | The existing 8 GiB swap file is activated and restored in fstab; no new disk allocation. |
 | General VM jobs | Runner container options: `--cpus 3 --memory 7g --memory-swap 14g --pids-limit 4096`; one Cargo job and two Rust test threads. Host-mode runner services also have a 7 GiB cgroup cap and 300% CPU quota. |
 | Coverage | Reserved `lab6` second VM, `ci-coverage` label only, two CPUs and 6 GiB memory. Manual dispatch replaces push-triggered coverage. |
-| `lab3` | The plurx learner. Both general runner VMs retired, `boot.autostart=false`; neither belongs to a recovery allowlist. One host-mode compile carrier, `gha-lab3-plurx-compile-01`, runs in `plurx-heavy.slice` (20 GiB, no swap, CPUs 0-3, 4096 tasks). Production, the forge and observability retain the rest. |
+| `lab3` | The plurx learner, and host of the forge and the curator service. It carries no active Plurx CI runner. Both general runner VMs are retired (`boot.autostart=false`, in no recovery allowlist), and the host-mode compile carrier `gha-lab3-plurx-compile-01` was paused on 2026-12-10 because lab3 is the most loaded node. |
 | Apple janitor | Fixed 25 GiB job reserve, no reset for a cache below 1 GiB, verified bounded bootstrap retries, unloaded-daemon recovery before cache inspection, five-minute checks. Intentional `launchctl disable` is respected. |
 
 Each active guest has a persistent 4 GiB swap file. Reconciliation creates it

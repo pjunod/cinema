@@ -115,15 +115,19 @@ pub(in crate::adaptive_resources::runtime) fn requested_bytes(
         request.rendition_id.len(),
         selected_directory_capacity,
     ])?;
-    // Both legitimate recovery branches are metadata. The chosen namespace
-    // and digest bytes are known before R; no physical recovery is inferred.
+    // Recovery metadata is fixed before R. A contained root requires the
+    // original native authority; the baseline keeps its same-boot identity.
     let namespace_recovery = match &runtime.owner.platform_domain.namespace {
         Some(namespace) => namespace.len().checked_add(EXECUTABLE_BINDING_BYTES)?,
         None => 0,
     };
-    let recovery_heap = namespace_recovery
-        .max("copy root namespace unavailable".len())
-        .max("copy root continuity unavailable".len());
+    let recovery_heap = if request.command.native_engine.is_some() {
+        v2::FINITE_NATIVE_LIVE_ONLY_REASON.len()
+    } else {
+        namespace_recovery
+            .max("copy root namespace unavailable".len())
+            .max("copy root continuity unavailable".len())
+    };
     let legacy_plan_heap = sum([root_domain, binary.path().as_os_str().len(), recovery_heap])?;
     let task_heap = sum([
         media_association,

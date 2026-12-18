@@ -171,7 +171,16 @@ pushing and what reruns.
 A start-path change — anything under `crates/plurxd/src/http/hls/`,
 `transcode/`, `vod/`, `playstart.rs`, or the client players — cites in its
 pull request a before reading from `/metrics` and names the after reading it
-expects, so the next reader can compare the fleet against the claim.
+expects, so the next reader can compare the fleet against the claim. The
+reading by path is `scripts/start-matrix` (`--save` before, `--compare` after):
+it shows every engine, media kind and client at once, so a change that speeds
+one path up cannot slow another unseen
+([path map](docs/streaming/STREAMING-PATH-MAP.md)).
+
+For a shared-start path change, include the base and candidate real-title
+qualifier receipts in the pull request, including every affected playback
+position. The [qualifier guide](docs/playback-control/SHARED-START-QUALIFICATION.md)
+names the paths, coverage and outcomes that block a landing.
 
 ## Where the documents are
 
@@ -276,10 +285,10 @@ Apply the test-reuse rule above when following either guide.
 ## Cluster questions go through `state.cluster`
 
 Feature code asks the cluster through the facade in
-`crates/plurxd/src/cluster.rs` — may this node serve, what is its role, which
+`crates/plurxd-cluster/src/cluster.rs` — may this node serve, what is its role, which
 peers can help — not through `state.membership`, `state.replication`,
 `state.serving`, a cloned `MembershipManager`, raw Raft metrics, `hiqlite::`
-or a new `PeerTransport::new`. `cluster::census` pins each production file's
+or a new `PeerTransport::new`. `cluster_census` pins each production file's
 remaining reach-arounds by class and fails a new one; a change that removes
 one lowers its pin and `CEILING` in the same commit, and
 `tests/operations/test_cluster_facade_ratchet.py` refuses a `CEILING` above

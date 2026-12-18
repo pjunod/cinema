@@ -100,7 +100,8 @@ pub const CARRIER_TABLE: &[CarrierCell] = &[
     cell(SplitAudioRendition, "ac3", Carried),
     cell(SplitAudioRendition, "eac3", Carried),
     // A prepared TrueHD rendition, admitted only for a receiver that passes
-    // 48 kHz TrueHD through (`AudioClaim::admits_split_truehd`).
+    // 48 kHz TrueHD through or a client that states it decodes the source's
+    // channel count (`AudioClaim::admits_split_truehd`).
     cell(SplitAudioRendition, "truehd", WithSampleEntryClaim("mlpa")),
 ];
 
@@ -110,13 +111,11 @@ pub const CARRIER_TABLE: &[CarrierCell] = &[
 /// lossless re-encode would reach every TrueHD and DTS-HD MA title, so each
 /// cell here needs its own receipt in AUDIO-CARRIER-QUALIFICATION.md. None
 /// has one yet.
-pub const LOSSLESS_ENCODE_CELLS: &[(Packager, &str)] = &[];
+pub const LOSSLESS_ENCODE_CELLS: &[(Packager, &str, &str, u32)] = &[];
 
-/// Whether `packager` is qualified to carry a lossless re-encode to `codec`.
-pub fn carries_lossless_encode(packager: Packager, codec: &str) -> bool {
-    LOSSLESS_ENCODE_CELLS
-        .iter()
-        .any(|(qualified, name)| *qualified == packager && name.eq_ignore_ascii_case(codec.trim()))
+/// Each receipt covers one codec, speaker map and sample rate.
+pub fn carries_lossless_encode(packager: Packager, codec: &str, layout: &str, rate: u32) -> bool {
+    LOSSLESS_ENCODE_CELLS.contains(&(packager, codec, layout, rate))
 }
 
 /// How `packager` carries `codec` (any case, surrounding space ignored).

@@ -504,6 +504,38 @@ macro_rules! claim_maintenance_reader {
     };
 }
 
+// Seek each distinct kind, then seek its newest row by kind and dedupe key.
+// The winner across kinds must be known before testing cache-repair eligibility.
+macro_rules! latest_job_for_dedupe {
+    ($key:literal) => {
+        concat!(
+            "WITH RECURSIVE kinds(kind) AS (
+               SELECT MIN(kind) FROM background_jobs
+               UNION ALL
+               SELECT (SELECT MIN(kind) FROM background_jobs WHERE kind > kinds.kind)
+               FROM kinds WHERE kinds.kind IS NOT NULL
+             )
+             SELECT winner.id FROM kinds
+             JOIN background_jobs winner ON winner.id = (
+               SELECT id FROM background_jobs WHERE kind = kinds.kind AND dedupe_key = ",
+            $key,
+            " ORDER BY created_at_ms DESC, id DESC LIMIT 1)
+             ORDER BY winner.created_at_ms DESC, winner.id DESC LIMIT 1"
+        )
+    };
+}
+
+pub(super) const CACHE_REPAIR_PREDECESSOR_SQL: &str = concat!(
+    "SELECT json_object('id', original.id, 'created_at_ms', original.created_at_ms) AS result_json
+     FROM background_jobs original WHERE original.id = (",
+    latest_job_for_dedupe!("json_extract($1, '$.dedupe_key')"),
+    ")
+       AND original.kind = 'transcode_prepare' AND original.payload_version = 1 AND original.state = 'succeeded'
+       AND json_valid(original.result_ref) AND NOT EXISTS (SELECT 1 FROM transcode_cache_locations location
+         WHERE location.recipe_hash = CASE WHEN json_valid(original.result_ref) THEN json_extract(original.result_ref, '$.recipe_hash') END
+           AND location.complete = 1)"
+);
+
 pub(super) const ENQUEUE_SQL: &str = concat!(
     r#"
 WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
@@ -547,12 +579,24 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     (SELECT state FROM background_job_waiters
       WHERE request_scope = json_extract(body, '$.request.scope')
         AND request_id = json_extract(body, '$.request.request_id')) AS prior_state,
-    (SELECT id FROM background_jobs WHERE dedupe_key = json_extract(body, '$.dedupe_key')
-      AND (state IN ('queued','running','cancelling') OR (json_type(body, '$.legacy_key') IS NOT NULL
-        AND (id = json_extract(body, '$.id') OR id IN (SELECT mapped.job_id FROM background_job_legacy mapped
-            WHERE mapped.state = 'materialized' AND mapped.kind = 'fragment_index_build'
-              AND json_extract(mapped.snapshot_json, '$.cache_key') = json_extract(body, '$.payload.cache_key')))))
-      ORDER BY CASE WHEN state IN ('queued','running','cancelling') THEN 0 ELSE 1 END, created_at_ms DESC, id LIMIT 1) AS keyed_job,
+    COALESCE(
+      (SELECT id FROM background_jobs
+        WHERE dedupe_key = json_extract(body, '$.dedupe_key')
+          AND state IN ('queued','running','cancelling')),
+      CASE WHEN json_type(body, '$.legacy_key') IS NOT NULL THEN
+        (SELECT id FROM background_jobs
+          WHERE dedupe_key = json_extract(body, '$.dedupe_key')
+            AND id IN (
+              SELECT CAST(json_extract(body, '$.id') AS TEXT)
+              UNION
+              SELECT mapped.job_id FROM background_job_legacy mapped
+               WHERE mapped.state = 'materialized'
+                 AND mapped.kind = 'fragment_index_build'
+                 AND json_extract(mapped.snapshot_json, '$.cache_key')
+                     = json_extract(body, '$.payload.cache_key')
+            )
+          ORDER BY created_at_ms DESC, id LIMIT 1)
+      END) AS keyed_job,
     "#,
     text_join_job!(),
     r#" AS text_job
@@ -576,6 +620,15 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     WHEN json_extract(body,'$.payload.kind')='dv_levels_scan' AND active_job IS NULL
       AND (SELECT COUNT(*) FROM background_jobs WHERE kind='dv_levels_scan'
         AND state IN ('queued','running','cancelling')) >= 64 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind')='audio_equivalence_scan' AND NOT EXISTS(
+      SELECT 1 FROM files f WHERE f.id=json_extract(body,'$.payload.file_id')
+      AND f.size=json_extract(body,'$.payload.source_size') AND f.mtime=json_extract(body,'$.payload.source_mtime')
+      AND f.probe_json IS NOT NULL AND "#,
+    crate::scan::audio_equivalence::needs_measure_sql!("f.probe_json", "f.audio_streams"),
+    r#") THEN 'no_demand'
+    WHEN json_extract(body,'$.payload.kind')='audio_equivalence_scan' AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind='audio_equivalence_scan'
+        AND state IN ('queued','running','cancelling')) >= 64 THEN 'queue_full'
     WHEN json_extract(body,'$.payload.kind')='dv_title_scan' AND NOT EXISTS(
       SELECT 1 FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
       WHERE d.revision=json_extract(body,'$.payload.probe_revision') AND d.file_id=json_extract(body,'$.payload.file_id')
@@ -586,9 +639,11 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
           AND prior_job IS NULL AND active_job IS NULL
           AND json_extract(body,'$.request.scope')='dv-title'
         WHEN json_type(body,'$.native_fel_head_reopen') IS NULL THEN d.terminal=0
-        ELSE json_extract(body,'$.native_fel_head_reopen')=1 AND d.terminal=1 AND prior_job IS NULL
-          AND json_extract(body,'$.request.scope')='dv-native-fel-head'
-          AND json_extract(body,'$.request.consumer_kind')='native_fel_head'
+        ELSE json_extract(body,'$.native_fel_head_reopen')=1 AND prior_job IS NULL
+          AND ((json_extract(body,'$.request.scope')='dv-native-fel-head'
+              AND json_extract(body,'$.request.consumer_kind')='native_fel_head')
+            OR (json_extract(body,'$.request.scope')='dv-fel-requalification'
+              AND json_extract(body,'$.request.consumer_kind')='fel_requalification'))
           AND f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
           AND json_extract(f.probe_json,'$.plurx_dv_title_v1.complete')=1
           AND (
@@ -597,8 +652,18 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
             OR (json_extract(body,'$.native_fel_head_measure_missing')=1
              AND json_type(f.probe_json,'$.plurx_dv_fel_variants_v3.'||json_extract(body,'$.request.request_digest')) IS NULL)
           )
-          AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan'
-            AND j.state IN ('queued','running','cancelling') AND json_extract(j.payload_json,'$.file_id')=d.file_id)
+          AND (
+            (d.terminal=1 AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan'
+              AND j.state IN ('queued','running','cancelling') AND json_extract(j.payload_json,'$.file_id')=d.file_id))
+            -- A viewer joins the sweep's still-queued reopen of this title,
+            -- which then serves the viewer's node first (DEMAND_ROWS).
+            OR (d.terminal=0 AND json_extract(body,'$.request.consumer_kind')='native_fel_head'
+              AND active_job IS NOT NULL AND active_state='queued'
+              AND EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id=active_job
+                AND w.consumer_kind='fel_requalification' AND w.state='pending')
+              AND NOT EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id=active_job
+                AND w.state IN ('pending','awaiting_hydration') AND w.consumer_kind!='fel_requalification'))
+          )
       END) THEN 'no_demand'
     WHEN json_type(body, '$.legacy_key') IS NOT NULL AND NOT EXISTS (
       SELECT 1 FROM background_job_legacy WHERE legacy_key = json_extract(body, '$.legacy_key')
@@ -771,8 +836,9 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
       SELECT 1 FROM background_jobs original WHERE original.id = json_extract(body, '$.cache_repair_of')
         AND original.kind = 'transcode_prepare' AND original.state = 'succeeded' AND original.payload_version = 1
         AND original.dedupe_key = json_extract(body, '$.dedupe_key')
-        AND original.id = (SELECT latest.id FROM background_jobs latest
-            WHERE latest.dedupe_key = original.dedupe_key ORDER BY latest.created_at_ms DESC, latest.id DESC LIMIT 1)
+        AND original.id = ("#,
+    latest_job_for_dedupe!("original.dedupe_key"),
+    r#")
         AND json_valid(original.result_ref) AND NOT EXISTS (
             SELECT 1 FROM transcode_cache_locations location
             WHERE location.recipe_hash = CASE WHEN json_valid(original.result_ref) THEN json_extract(original.result_ref, '$.recipe_hash') END
@@ -798,9 +864,13 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
       AND json_extract(body, '$.payload.kind') = 'artifact_hydrate' AND NOT EXISTS (
         SELECT 1 FROM cluster_fragment_index_artifacts artifact JOIN files file ON file.id = artifact.file_id
           AND file.size = artifact.source_size AND file.mtime = artifact.source_mtime
-        WHERE 'fragment:' || artifact.cache_key = json_extract(body, '$.payload.artifact_key')
+        WHERE artifact.cache_key = CAST(substr(CAST(json_extract(body, '$.payload.artifact_key') AS BLOB),
+          length(CAST('fragment:' AS BLOB)) + 1) AS TEXT)
+          AND 'fragment:' || artifact.cache_key = json_extract(body, '$.payload.artifact_key')
       UNION ALL SELECT 1 FROM background_artwork_locations artifact
-        WHERE 'artwork:' || artifact.artifact_key = json_extract(body, '$.payload.artifact_key')
+        WHERE artifact.artifact_key = CAST(substr(CAST(json_extract(body, '$.payload.artifact_key') AS BLOB),
+          length(CAST('artwork:' AS BLOB)) + 1) AS TEXT)
+          AND 'artwork:' || artifact.artifact_key = json_extract(body, '$.payload.artifact_key')
       UNION ALL SELECT 1 FROM background_transcode_artifacts artifact JOIN files file ON file.id = artifact.file_id
           AND file.size = artifact.source_size AND file.mtime = artifact.source_mtime
         WHERE 'transcode:' || artifact.recipe_hash || ':' || artifact.manifest_digest = json_extract(body, '$.payload.artifact_key')
@@ -878,7 +948,7 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     ELSE 'accepted' END AS outcome
   FROM job_snapshot
 )
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_lifecycle_commands (id, operation, request_json, result_json)
 SELECT json_extract(body, '$.id'), 'enqueue', body,
   CASE outcome
     WHEN 'accepted' THEN json_object('outcome', outcome,
@@ -955,13 +1025,18 @@ macro_rules! claim_kind_demand {
     AND f.size=json_extract(background_jobs.payload_json,'$.source_size') AND f.mtime=json_extract(background_jobs.payload_json,'$.source_mtime')))
   AND (kind!='dv_title_scan' OR NOT EXISTS (
       SELECT 1 FROM background_job_waiters w
-      WHERE w.job_id=background_jobs.id AND w.consumer_kind='native_fel_head'
+      WHERE w.job_id=background_jobs.id AND w.consumer_kind IN ('native_fel_head','fel_requalification')
     ) OR EXISTS (
       SELECT 1 FROM background_job_waiters w WHERE w.job_id=background_jobs.id
         AND w.state IN ('pending','awaiting_hydration')
         AND (w.deadline_ms IS NULL OR w.deadline_ms>json_extract($1,'$.now_ms'))
         AND (w.consumer_kind IN ('playback_qualification','dv_title_scan')
-          OR (w.consumer_kind='native_fel_head' AND w.target_node_id=json_extract($1,'$.node_id')))
+          OR (w.consumer_kind='native_fel_head' AND w.target_node_id=json_extract($1,'$.node_id'))
+          -- A joined viewer is served first: the sweep's node waits for it.
+          OR (w.consumer_kind='fel_requalification' AND w.target_node_id=json_extract($1,'$.node_id')
+            AND NOT EXISTS (SELECT 1 FROM background_job_waiters v WHERE v.job_id=background_jobs.id
+              AND v.consumer_kind='native_fel_head' AND v.state IN ('pending','awaiting_hydration')
+              AND v.deadline_ms>json_extract($1,'$.now_ms'))))
     ))
   AND (kind!='subtitle_text_model_operation' OR ("#,
     text_admission!("payload_json", "json_extract($1,'$.now_ms')"),
@@ -1668,7 +1743,7 @@ WITH inputs AS (
     AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'internal.cluster_job_owner_removed.' || job.owner_node_id)
     AND job.revision < 9223372036854775807
 )
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_lifecycle_commands (id, operation, request_json, result_json)
 SELECT json_extract($1, '$.tokens[0].claim_id'), 'renew', $1,
   COALESCE(json_group_array(json(result)), '[]') FROM outcomes
 RETURNING result_json
@@ -1764,6 +1839,9 @@ pub enum JobKind {
     MediaProbe,
     DvTitleScan,
     DvLevelsScan,
+    /// Whether two soundtracks of a source are one program: decodes centre
+    /// channels over windows of the title (`scan::audio_equivalence`).
+    AudioEquivalenceScan,
     /// F+ curve fit of a Profile 7 FEL title: decodes the whole title on the CPU.
     DvRefit,
 }
@@ -1796,6 +1874,8 @@ impl JobKind {
             | Self::DvTitleScan
             | Self::DvRefit => true,
             Self::LibraryScan | Self::MetadataRefresh | Self::DvLevelsScan => false,
+            // A catalogue graft, like the levels pass.
+            Self::AudioEquivalenceScan => false,
         }
     }
 }
@@ -2140,6 +2220,11 @@ pub enum JobPayload {
         source_size: i64,
         source_mtime: i64,
     },
+    AudioEquivalenceScan {
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+    },
     DvTitleScan {
         file_id: i64,
         source_size: i64,
@@ -2225,6 +2310,7 @@ impl JobPayload {
             Self::SemanticEmbedding { .. } => JobKind::SemanticEmbedding,
             Self::MediaProbe { .. } => JobKind::MediaProbe,
             Self::DvLevelsScan { .. } => JobKind::DvLevelsScan,
+            Self::AudioEquivalenceScan { .. } => JobKind::AudioEquivalenceScan,
             Self::DvTitleScan { .. } => JobKind::DvTitleScan,
             Self::DvRefit { .. } => JobKind::DvRefit,
         }
@@ -2593,6 +2679,11 @@ impl JobPayload {
                     && identifier(target_node_id)
             }
             Self::DvLevelsScan {
+                file_id,
+                source_size,
+                ..
+            }
+            | Self::AudioEquivalenceScan {
                 file_id,
                 source_size,
                 ..
@@ -3337,7 +3428,7 @@ impl ArtifactViewerInterest {
 }
 
 const JOIN_ANALYSIS_VIEWER_SQL: &str = r#"
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_viewers_commands (id, operation, request_json, result_json)
 SELECT json_extract($1, '$.command_id'), 'join_analysis_viewer', $1,
   json_object('joined', json('true'))
 WHERE EXISTS (SELECT 1 FROM analysis_requests request JOIN files file
@@ -3363,7 +3454,7 @@ RETURNING result_json
 "#;
 
 const JOIN_ARTIFACT_VIEWER_SQL: &str = r#"
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_viewers_commands (id, operation, request_json, result_json)
 SELECT json_extract($1, '$.command_id'), 'join_artifact_viewer', $1,
   json_object('joined', json('true'))
 WHERE EXISTS (SELECT 1 FROM background_jobs job
@@ -3397,6 +3488,8 @@ WHERE EXISTS (SELECT 1 FROM background_job_waiters waiter
       AND session.state = 'active' AND session.lease_expires_at_ms > json_extract($1, '$.now_ms'))
 "#;
 
+// The Source ownership rebuild swaps the legacy refresh trigger along with
+// its session tables. Keep this command on that route for mixed-version voters.
 const REFRESH_ANALYSIS_VIEWERS_SQL: &str = r#"
 INSERT INTO background_job_commands (id, operation, request_json, result_json)
 VALUES (json_extract($1, '$.command_id'), 'refresh_analysis_viewers', $1, '{}')
@@ -3760,6 +3853,14 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         request: super::dv_title_jobs::FelHeadRequest,
     ) -> Result<bool, StoreError>;
+    /// End `node`'s own stale-verdict sweep reopens (it can no longer
+    /// measure), up to `limit`; upkeep ends a removed node's. How many.
+    async fn retire_dv_fel_requalification(
+        &self,
+        node: &str,
+        now_ms: i64,
+        limit: u32,
+    ) -> Result<usize, StoreError>;
     async fn dv_fel_verdict_counts(&self, identity: &str) -> Result<(u64, u64), StoreError>;
     /// Settled, complete FEL titles under `scanner` whose verdict another FEL
     /// identity measured: what a head measurement can re-qualify.
@@ -3861,6 +3962,18 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         token: JobToken,
         record: &crate::scan::dv_levels::DvLevelsRecord,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+    async fn active_audio_equivalence_job(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError>;
+    /// Graft the measured record and complete the job under its running
+    /// fence, atomically; `false` when the fence or the source moved.
+    async fn publish_audio_equivalence_job(
+        &self,
+        token: JobToken,
+        record: &crate::scan::audio_equivalence::AudioEquivalenceRecord,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
     async fn publish_dv_title_job(
@@ -4515,6 +4628,7 @@ pub(super) async fn queue_method<F: std::future::Future>(
 
 /// The label of a queue-bridge statement: the Store method that named one
 /// ([`queue_method`]), else the bridge's own `queue_sql`.
+#[cfg(feature = "hiqlite-store")]
 pub(super) fn queue_label() -> &'static str {
     QUEUE_METHOD
         .try_with(|method| *method)
@@ -4527,6 +4641,9 @@ pub(super) fn queue_label() -> &'static str {
 pub(super) trait QueueSql: Send + Sync {
     async fn enhancement_admin_priority_schema_ready(&self) -> Result<bool, StoreError> {
         Ok(true)
+    }
+    async fn source_service_command_table(&self) -> Result<&'static str, StoreError> {
+        Ok("background_job_source_commands")
     }
     async fn queue_transaction(&self, statements: Vec<(String, String)>) -> Result<(), StoreError>;
     async fn queue_sql(
@@ -5329,6 +5446,14 @@ LIMIT 1
     ) -> Result<bool, StoreError> {
         super::dv_title_jobs::request_fel_head(self, request).await
     }
+    async fn retire_dv_fel_requalification(
+        &self,
+        node: &str,
+        now_ms: i64,
+        limit: u32,
+    ) -> Result<usize, StoreError> {
+        super::dv_title_jobs::retire_fel_requalification(self, Some(node), now_ms, limit).await
+    }
     async fn dv_fel_verdict_counts(&self, identity: &str) -> Result<(u64, u64), StoreError> {
         super::dv_title_jobs::fel_verdict_counts(self, identity).await
     }
@@ -5450,6 +5575,22 @@ LIMIT 1
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         super::dv_levels_jobs::publish(self, token, record, now_ms).await
+    }
+    async fn active_audio_equivalence_job(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError> {
+        // Candidate selection only. A stale miss reaches the atomic enqueue/dedupe decision.
+        let rows = self.queue_sql(format!("SELECT {JOB_JSON} AS result_json FROM background_jobs WHERE kind='audio_equivalence_scan' AND dedupe_key=$1 AND state IN ('queued','running','cancelling') LIMIT 1"), dedupe_key.to_owned(), false, false).await?;
+        rows.first().map(|row| decode(row)).transpose()
+    }
+    async fn publish_audio_equivalence_job(
+        &self,
+        token: JobToken,
+        record: &crate::scan::audio_equivalence::AudioEquivalenceRecord,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::audio_equivalence_jobs::publish(self, token, record, now_ms).await
     }
     async fn publish_dv_title_job(
         &self,
@@ -6559,6 +6700,11 @@ LIMIT 1
             &serde_json::json!({"now_ms": now_ms, "command_id": uuid::Uuid::new_v4().to_string()}),
         )?;
         let reconciled = super::background_jobs_subtitle::reconcile(self, &request).await?;
+        // A removed node's stale-verdict sweep reopens hold their titles for
+        // nobody; cancelling them settles each title again.
+        let retired =
+            super::dv_title_jobs::retire_fel_requalification(self, None, now_ms, 128).await? > 0;
+        let reconciled = reconciled || retired;
         let refreshed = !self
             .queue_sql(
                 REFRESH_ANALYSIS_VIEWERS_NEEDED.to_owned(),
@@ -7150,14 +7296,15 @@ LIMIT 1
             && matches!(request.payload, JobPayload::TranscodePrepare { .. })
         {
             self.queue_sql(
-                "SELECT json_object('id', original.id, 'created_at_ms', original.created_at_ms) AS result_json FROM background_jobs original
-                 WHERE original.id = (SELECT id FROM background_jobs WHERE dedupe_key = json_extract($1, '$.dedupe_key')
-                    ORDER BY created_at_ms DESC, id DESC LIMIT 1)
-                   AND original.kind = 'transcode_prepare' AND original.payload_version = 1 AND original.state = 'succeeded'
-                   AND json_valid(original.result_ref) AND NOT EXISTS (SELECT 1 FROM transcode_cache_locations location
-                     WHERE location.recipe_hash = CASE WHEN json_valid(original.result_ref) THEN json_extract(original.result_ref, '$.recipe_hash') END
-                       AND location.complete = 1)".into(), encode(&request)?, false, true,
-            ).await?.first().map(|row| decode::<RepairPredecessor>(row)).transpose()?
+                CACHE_REPAIR_PREDECESSOR_SQL.into(),
+                encode(&request)?,
+                false,
+                true,
+            )
+            .await?
+            .first()
+            .map(|row| decode::<RepairPredecessor>(row))
+            .transpose()?
         } else {
             None
         };

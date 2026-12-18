@@ -23,6 +23,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 pub(crate) struct ImportedRetainedS {
     claim: RetainedSImportClaim,
     pub(super) directories: Mutex<Option<(File, File)>>,
+    #[cfg(test)]
+    verification_close_unknown: std::sync::atomic::AtomicBool,
 }
 
 impl ImportedRetainedS {
@@ -595,7 +597,7 @@ impl NodeResourceRuntime {
         &self,
         deadline: Instant,
     ) -> Result<(), RuntimeOpenError> {
-        for (claim, exit) in self.journal.take_recovery_candidates() {
+        for (claim, exit) in self.journal.take_recovery_candidates(false) {
             let id = claim.obligation_id();
             let previous_owner_id = exit.owner_id();
             let proof = match self.install_dormant_retained_s(claim, &exit) {
@@ -623,6 +625,195 @@ impl NodeResourceRuntime {
             // installed before the first possible queue entry.
             let mut operation = operation.try_lock().map_err(|_| unavailable())?;
             let _ = operation.submit(&self.journal, deadline);
+        }
+        Ok(())
+    }
+
+    /// The caller must own checked retained shutdown before opting in.
+    /// Normal startup leaves these candidates untouched and still refuses
+    /// unresolved custody. The import never constructs an adoption proof.
+    #[cfg(test)]
+    pub(super) fn begin_indexed_retained_s_quarantine(&self) -> Result<(), RuntimeOpenError> {
+        for (claim, exit) in self.journal.take_recovery_candidates(true) {
+            if !claim.is_indexed_quarantine() {
+                return Err(unavailable());
+            }
+            self.hold_imported_retained_s(claim, &exit)?;
+        }
+        Ok(())
+    }
+
+    /// The eventual caller must own the blocking operation through checked
+    /// shutdown. This synchronous primitive cannot be cancelled in a kernel
+    /// read. It returns no adoption, serving, or cleanup authority.
+    #[cfg(test)]
+    pub(super) fn verify_quarantined_indexed_s(
+        &self,
+        rendition_id: &str,
+        command: &super::finite_vod::SoftwareAvcCommand,
+        producer: &super::finite_vod::SoftwareAvcPumpPlan,
+        source: &super::finite_vod::FiniteSourceRequest,
+        deadline: Instant,
+    ) -> Result<(), RuntimeOpenError> {
+        use super::operations::bootstrap::{digest_exact_retained_file, RetainedFileDigestError};
+        use super::response_memory::FiniteResponseBuffer;
+        use std::sync::atomic::Ordering;
+        use v2::scratch::indexed_recovery::indexed_output_commitment;
+
+        const CHUNK_BYTES: usize = 4096;
+        let binding = command.indexed_binding().ok_or_else(unavailable)?;
+        if Instant::now() >= deadline
+            || !command.matches_producer(producer)
+            || !command.matches_source(source)
+        {
+            return Err(unavailable());
+        }
+        let owner = {
+            let owners = self.recovered_s.lock().map_err(|_| unavailable())?;
+            let mut matching = owners
+                .values()
+                .filter(|owner| owner.claim.plan().rendition_id == rendition_id);
+            let owner = matching.next().cloned().ok_or_else(unavailable)?;
+            if matching.next().is_some() {
+                return Err(unavailable());
+            }
+            owner
+        };
+        let claim = owner.claim();
+        let evidence = claim.indexed_evidence().ok_or_else(unavailable)?;
+        let [media] = claim.media_sources() else {
+            return Err(unavailable());
+        };
+        if media.media_file_id != source.media_file_id
+            || media.object_version != source.object_version
+            || media.recipe_source_binding != hex::encode(binding)
+            || !evidence.matches_binding(binding)
+        {
+            return Err(unavailable());
+        }
+
+        // The same lock serializes the single verification slot and the
+        // existing Imported-without-Adopt close; the pair never moves here.
+        let directories = owner.directories.try_lock().map_err(|_| unavailable())?;
+        let (parent, child) = directories.as_ref().ok_or_else(unavailable)?;
+        if owner.verification_close_unknown.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
+        let recovered_binding = self
+            .recovered_bindings
+            .get(&claim.obligation_id())
+            .ok_or_else(unavailable)?;
+        let resources = {
+            let ledger = self.ledger.inner.lock().map_err(|_| unavailable())?;
+            let entry = ledger
+                .entries
+                .get(&recovered_binding.reservation)
+                .ok_or_else(unavailable)?;
+            if ledger.draining
+                || entry.binding != *recovered_binding
+                || entry.durable != Some(claim.obligation_id())
+                || entry.state != ReservationState::UnknownHeld
+                || entry.resources != claim.resources()
+            {
+                return Err(unavailable());
+            }
+            entry.resources
+        };
+        let plan = claim.plan();
+        let full = claim.full();
+        let (response_memory, _) = Self::recovered_retained_response_layout(claim, resources)
+            .map_err(|_| unavailable())?;
+        let read_memory = FiniteResponseBuffer::required_partition_bytes(CHUNK_BYTES, 1)
+            .and_then(|size| usize::try_from(size).ok())
+            .ok_or_else(unavailable)?;
+        let needed_handles = full
+            .state
+            .asset
+            .totals
+            .handles_reserved
+            .checked_add(1)
+            .ok_or_else(unavailable)?;
+        if needed_handles > plan.limits.live_handles
+            || u64::from(needed_handles) > resources.handles
+            || plan.limits.reader_leases == 0
+            || CHUNK_BYTES as u64 > plan.limits.one_io_payload_bytes
+            || read_memory > response_memory
+        {
+            return Err(unavailable());
+        }
+        let source_is_current = || {
+            let Ok(metadata) = std::fs::symlink_metadata(&source.path) else {
+                return false;
+            };
+            metadata.is_file()
+                && crate::source_identity::SourceIdentity::from_metadata(&metadata).render_s1()
+                    == source.object_version
+                && command.engine_snapshot().checked_current() == Some(true)
+        };
+        let dir_is_current = || {
+            full.state
+                .bootstrap
+                .parent
+                .as_ref()
+                .is_some_and(|original| {
+                    native_matches(
+                        parent,
+                        &original.observed.native_object,
+                        &plan.filesystem_domain,
+                    )
+                })
+                && full.state.asset.directory.as_ref().is_some_and(|original| {
+                    native_matches(child, &original.native_object, &plan.filesystem_domain)
+                })
+        };
+        if !source_is_current() || !dir_is_current() {
+            return Err(unavailable());
+        }
+        let mut chunk = [0u8; CHUNK_BYTES];
+        let mut digest = |key| {
+            let observed = full
+                .files
+                .iter()
+                .find(|file| file.published == Some(key))
+                .ok_or_else(unavailable)?;
+            let name = filename(key);
+            if !regular_entry_matches(child, &name, observed, &plan.filesystem_domain) {
+                return Err(unavailable());
+            }
+            let basename = component(&name)?;
+            let facts = match digest_exact_retained_file(
+                child,
+                &basename,
+                observed,
+                plan.limits.one_file_logical_bytes,
+                &mut chunk,
+                deadline,
+            ) {
+                Ok(facts) => facts,
+                Err(RetainedFileDigestError::CloseUnknown) => {
+                    owner
+                        .verification_close_unknown
+                        .store(true, Ordering::Release);
+                    return Err(unavailable());
+                }
+                Err(RetainedFileDigestError::Refused) => return Err(unavailable()),
+            };
+            if !regular_entry_matches(child, &name, observed, &plan.filesystem_domain) {
+                return Err(unavailable());
+            }
+            Ok(facts)
+        };
+        let init = digest(OutputKey::Init)?;
+        let identity = digest(OutputKey::IdentityMetadata)?;
+        let media = digest(OutputKey::Segment { index: 0 })?;
+        if !evidence.matches_payload(
+            binding,
+            indexed_output_commitment(binding, init, identity, media),
+        ) || !source_is_current()
+            || !dir_is_current()
+            || Instant::now() >= deadline
+        {
+            return Err(unavailable());
         }
         Ok(())
     }
@@ -704,6 +895,9 @@ impl NodeResourceRuntime {
             let owners = self.recovered_s.lock().map_err(|_| unavailable())?;
             let owner = owners.get(id).ok_or_else(unavailable)?;
             let claim = &owner.claim;
+            if claim.is_indexed_quarantine() {
+                return Err(unavailable());
+            }
             // S covers its producer's planned range; a suffix starts later.
             let first_segment = claim.plan().outputs.first_segment;
             let [source] = claim.media_sources() else {
@@ -777,6 +971,47 @@ impl NodeResourceRuntime {
             guard,
             first_segment,
         )))
+    }
+
+    /// A different still-charged recovery owner at the same immutable
+    /// directory blocks a fresh indexed build. The startup
+    /// snapshot itself never authorizes replacing or removing this path.
+    pub(super) fn require_no_recovered_output_conflict(
+        &self,
+        rendition_id: &str,
+    ) -> Result<(), RuntimeOpenError> {
+        use crate::resource_custody::ObligationInventory;
+
+        let root = self
+            .rendition_root
+            .as_ref()
+            .and_then(|path| path.to_str())
+            .ok_or_else(unavailable)?;
+        let (child, _) = super::finite_vod::finite_directory_path(root, rendition_id)
+            .map_err(|_| unavailable())?;
+        let state = self.ledger.inner.lock().map_err(|_| unavailable())?;
+        for obligation in &self.recovered.obligations {
+            let protects_child = match &obligation.inventory {
+                ObligationInventory::LegacyV1 { manifest, .. } => manifest
+                    .members
+                    .iter()
+                    .any(|member| member.protected_paths.iter().any(|path| path == &child)),
+                ObligationInventory::TypedV2 { manifest, .. } => manifest
+                    .members
+                    .iter()
+                    .any(|member| member.protected_paths().iter().any(|path| path == &child)),
+            };
+            if protects_child {
+                let binding = self
+                    .recovered_bindings
+                    .get(&obligation.obligation_id)
+                    .ok_or_else(unavailable)?;
+                if state.entries.contains_key(&binding.reservation) {
+                    return Err(unavailable());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The known terminal close has no remaining use for its one internal
@@ -864,24 +1099,39 @@ impl NodeResourceRuntime {
     /// Synchronous registration retains actual reopened owners before any
     /// adoption wait. Serialize repeated/concurrent imports of this runtime;
     /// this is a recovery-owner mutex, never the scheduler/ledger lock.
-    pub(crate) fn install_dormant_retained_s(
+    fn install_dormant_retained_s(
         &self,
         claim: RetainedSImportClaim,
         exit: &PositivePreviousOwnerExit,
     ) -> Result<NativeRetainedSImportProof, RuntimeOpenError> {
+        if claim.is_indexed_quarantine() {
+            return Err(unavailable());
+        }
+        let binding = *self
+            .recovered_bindings
+            .get(&claim.obligation_id())
+            .ok_or_else(unavailable)?;
+        let owner = self.hold_imported_retained_s(claim, exit)?;
+        Ok(NativeRetainedSImportProof {
+            owner,
+            current_owner_id: self.owner.owner_id,
+            binding,
+        })
+    }
+
+    fn hold_imported_retained_s(
+        &self,
+        claim: RetainedSImportClaim,
+        exit: &PositivePreviousOwnerExit,
+    ) -> Result<Arc<ImportedRetainedS>, RuntimeOpenError> {
         let id = claim.obligation_id();
         let mut owners = self.recovered_s.lock().map_err(|_| unavailable())?;
         if owners.contains_key(&id) {
             return Err(unavailable());
         }
-        let binding = *self.recovered_bindings.get(&id).ok_or_else(unavailable)?;
         let imported = Arc::new(self.import_dormant_retained_s(claim, exit)?);
         owners.insert(id, imported.clone());
-        Ok(NativeRetainedSImportProof {
-            owner: imported,
-            current_owner_id: self.owner.owner_id,
-            binding,
-        })
+        Ok(imported)
     }
 
     /// A complete native import still leaves the original S entry UnknownHeld.
@@ -1004,6 +1254,8 @@ impl NodeResourceRuntime {
         Ok(ImportedRetainedS {
             claim,
             directories: Mutex::new(Some((dir, child))),
+            #[cfg(test)]
+            verification_close_unknown: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }

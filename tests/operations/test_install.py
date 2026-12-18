@@ -860,7 +860,7 @@ class InstallerCase(unittest.TestCase):
         # The LaunchAgents folder holds other tools' agents: only the folder.
         self.assertIn(f"sudo chown 4242:4242 {agents}", calls)
         self.assertNotIn(f"sudo chown -R 4242:4242 {agents}", calls)
-        self.assertOrdered(calls, f"sudo chown -R 4242:4242 {target}", "cargo build --locked --release -p plurxd")
+        self.assertOrdered(calls, f"sudo chown -R 4242:4242 {target}", "cargo build --locked --release -p plurxd --features cluster")
         self.assertOrdered(calls, f"sudo chown -R 4242:4242 {prefix / 'libexec/plurx'}", f"install -m 0755 {target}/release/plurxd")
         self.assertIn(f"sudo chown -R 4242:4242 {plist_path}", calls)
         self.assertNotIn(f"launchctl bootstrap gui/4242 {plist_path}", calls, "an existing stopped agent stays stopped")
@@ -1020,7 +1020,7 @@ class InstallerCase(unittest.TestCase):
         result, calls, installed = self.build_and_install(f"{self.host.bin}:{cargo_bin}:{self.host.sysbin}")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"Rust {self.pinned_channel()}", result.stdout)
-        self.assertOrdered(calls, "toolchain-cargo build --locked --release -p plurxd", "toolchain-rustc -vV")
+        self.assertOrdered(calls, "toolchain-cargo build --locked --release -p plurxd --features cluster", "toolchain-rustc -vV")
         self.assertFalse([c for c in calls if c.startswith(("cargo ", "rustc "))], "PATH's Rust must not build")
         self.assertFalse([c for c in calls if c.startswith("rustup toolchain install")], "an installed toolchain is not re-fetched")
         self.assertIn("comes before rustup on PATH", result.stdout, "the shadowing rustc is named")
@@ -1035,7 +1035,7 @@ class InstallerCase(unittest.TestCase):
         self.assertOrdered(
             calls,
             f"rustup toolchain install {self.pinned_channel()} --profile minimal --no-self-update",
-            "toolchain-cargo build --locked --release -p plurxd",
+            "toolchain-cargo build --locked --release -p plurxd --features cluster",
         )
         self.assertTrue(installed.exists())
 
@@ -1048,7 +1048,7 @@ class InstallerCase(unittest.TestCase):
         )
         result, calls, installed = self.build_and_install()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("cargo build --locked --release -p plurxd", calls)
+        self.assertIn("cargo build --locked --release -p plurxd --features cluster", calls)
         self.assertTrue(installed.exists())
 
     def test_windows_mode_hands_every_flag_to_the_powershell_installer(self):
@@ -1063,7 +1063,7 @@ class InstallerCase(unittest.TestCase):
     def test_windows_installer_carries_the_runbook_recipe(self):
         script = INSTALL_PS1.read_text(encoding="utf-8")
         for needle in (
-            "cargo' @('build', '--locked', '--release', '-p', 'plurxd')",
+            "cargo' @('build', '--locked', '--release', '-p', 'plurxd', '--features', 'cluster')",
             "'service', 'install', '--config', $config",
             "'service', 'uninstall'",
             "protocol=$($rule[1])",
@@ -1142,7 +1142,6 @@ class InstallerCase(unittest.TestCase):
     # ---- the make targets and the docs --------------------------------------
 
     def test_make_targets_route_to_the_installer(self):
-        makefile = read("Makefile")
         expected = {
             "install": "auto",
             "install-linux": "linux",
@@ -1150,15 +1149,19 @@ class InstallerCase(unittest.TestCase):
             "install-windows": "windows",
             "install-docker": "docker",
             "install-binary": "binary",
+            "uninstall": "auto --uninstall",
+            "uninstall-docker": "docker --uninstall",
         }
-        for target, mode in expected.items():
-            self.assertRegex(
-                makefile,
-                re.compile(rf"^{re.escape(target)}: ## .*\n\t@deploy/install {mode} \$\(INSTALL_FLAGS\)\n", re.M),
-                f"`make {target}` must run `deploy/install {mode}`",
-            )
-        self.assertRegex(makefile, re.compile(r"^uninstall: ## .*\n\t@deploy/install auto --uninstall \$\(INSTALL_FLAGS\)\n", re.M))
-        self.assertRegex(makefile, re.compile(r"^uninstall-docker: ## .*\n\t@deploy/install docker --uninstall \$\(INSTALL_FLAGS\)\n", re.M))
+        for target, arguments in expected.items():
+            with self.subTest(target=target):
+                result = subprocess.run(
+                    ["make", "--no-print-directory", "-n", target, "INSTALL_FLAGS=--dry-run"],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(result.stdout.strip(), f"deploy/install {arguments} --dry-run")
         self.assertTrue(os.access(INSTALL, os.X_OK), "deploy/install must be executable")
         subprocess.run(["bash", "-n", str(INSTALL)], check=True)
 

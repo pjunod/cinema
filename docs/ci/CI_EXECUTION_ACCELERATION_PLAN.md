@@ -461,9 +461,11 @@ pool; the GitHub-hosted mode selects native `ubuntu-24.04-arm`. Neither path
 installs QEMU. The separate native shadow job was removed because it would
 repeat the same compile and smoke after native ARM became the required path.
 
-The package job and full self-hosted Apple simulator job share the repository
-concurrency group `plurx-apple-silicon-heavy`, preventing those macOS and Linux
-tenants from doing heavy work together. On 2026-11-01, Paul approved a bounded
+The package job and full self-hosted Apple simulator job used to name the
+job-level concurrency group `plurx-apple-silicon-heavy`. Forgejo enforces
+groups on runs only, so those macOS and Linux tenants always did heavy work
+together; the group was removed on 2026-12-13
+([RUST-TOOLCHAIN-IMAGE.md](RUST-TOOLCHAIN-IMAGE.md)). On 2026-11-01, Paul approved a bounded
 exception for fast-lane Apple jobs on the dedicated 32 GiB M4: runner capacity
 two, independent checkouts and DerivedData, and isolated navigation simulator
 UUIDs. Their per-PR workflow lock and all test/promotion gates remain; the

@@ -67,6 +67,9 @@ class StoreShardCase(unittest.TestCase):
             "import os\n"
             "with COUNTER.with_suffix('.stack').open('a', encoding='utf-8') as target:\n"
             "    target.write(os.environ.get('RUST_MIN_STACK', '') + '\\n')\n"
+            "scratch = Path(os.environ.get('SQLITE_TMPDIR', '.'))\n"
+            "with COUNTER.with_suffix('.scratch').open('a', encoding='utf-8') as target:\n"
+            "    target.write(json.dumps([str(scratch), scratch.is_dir()]) + '\\n')\n"
             "print(f'running {len(selected)} tests')\n"
             "for name in selected:\n"
             "    outcome = 'ignored' if name in IGNORED else 'ok'\n"
@@ -134,6 +137,21 @@ class StoreShardCase(unittest.TestCase):
                     [record["name"] for record in receipts[index]["completed"]],  # type: ignore[index]
                     assigned,
                 )
+
+    def test_shards_give_sqlite_private_job_storage_before_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            _receipts, counter = self.successful_receipts(root)
+            records = counter.with_suffix(".scratch").read_text(encoding="utf-8")
+            paths = []
+            for line in records.splitlines():
+                name, existed = json.loads(line)
+                path = Path(name)
+                self.assertTrue(existed)
+                self.assertEqual(path.parent, root)
+                self.assertFalse(path.exists())
+                paths.append(path)
+            self.assertEqual(len(set(paths)), 2)
 
     def test_the_store_binary_runs_its_test_threads_on_8_mib_stacks(self):
         # A debug build overflows libtest's 2 MiB default in the replicated

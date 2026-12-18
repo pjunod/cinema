@@ -956,7 +956,7 @@ stoppable** (Paul's standing rule): it runs only when an admin asks
 `web/pages/settings-system.js:74-103, 211`), it takes a background
 hardware slot through admission and yields to any foreground session — a
 live start waits on a background holder until it yields
-(`crates/plurxd/src/admission.rs:289, 939`), so the census polls
+(`crates/plurxd-admission/src/admission.rs:289, 939`), so the census polls
 `background_must_yield` (`:781`) at least every 500 ms and kills its
 child when it is set — the row shows
 queued / running / finished with a stop control, and each ffmpeg it

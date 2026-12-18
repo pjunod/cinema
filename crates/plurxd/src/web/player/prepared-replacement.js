@@ -390,6 +390,7 @@ function beginPreparedReplacement(p,action,sharedContext=null){
     hdr10plus:action.hdr10plus&&typeof action.hdr10plus==='object'?action.hdr10plus:null,
     deliveredDvProfile:action.effective_selection?.dynamic_range==='dolby_vision'
       ?action.delivered_dolby_vision_profile??null:null,
+    deliveredHdr10Plus:action.delivered_hdr10plus??null,
     sharedContext,
     mediaOriginMs:originMs,offeredOriginMs,vod:false,
     selection:action.effective_selection,
@@ -1521,7 +1522,8 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     probeUrl:p.probeUrl,offset:p.offset,vod:p.vod,rangePresentation:p.rangePresentation,wantsPlayback:p.wantsPlayback,
     method:p.method,copyHls:p.copyHls,autoHeight:p.autoHeight,encoder:p.encoder,
     qualityCandidateId:p.qualityCandidateId,deliveredRange:p.deliveredRange,
-    deliveredDvProfile:p.deliveredDvProfile,qualityRange:p.mediaAttachment?.qualityRange,
+    deliveredDvProfile:p.deliveredDvProfile,deliveredHdr10Plus:p.deliveredHdr10Plus,
+    qualityRange:p.mediaAttachment?.qualityRange,
     nativeSubtitles:p.mediaAttachment?.nativeSubtitles,
     enhancement:p.enhancement||null,hdr10plus:p.hdr10plus||null,health:p.health,healthObservedAt:p.healthObservedAt,
     presentationAdvancedAt:p.presentationAdvancedAt,
@@ -1551,6 +1553,10 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   p.hdr10plus=state.hdr10plus||null;
   p.sessionId=state.sessionId;
   p.deliveredAudio=state.deliveredAudio||null;
+  // Bound to this session and the track it was started for, as on a create.
+  const deliveredTrack=p.audio&&p.audio[p.curAudio];
+  p.deliveredAudioFor=p.deliveredAudio&&p.sessionId&&deliveredTrack&&Number.isSafeInteger(deliveredTrack.index)
+    ?{session:p.sessionId,track:deliveredTrack.index}:null;
   // The committed offer is the server's word on what this session delivers.
   // Control answers owner_transition until the predecessor drains, so its
   // last response still describes the session that was replaced.
@@ -1590,6 +1596,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
       ? [] : native.filter(track=>!track.downloaded_subtitle_id&&!track.track_id);
   }
   p.deliveredDvProfile=state.deliveredDvProfile??null;
+  p.deliveredHdr10Plus=state.deliveredHdr10Plus??null;
   p.health=null;
   p.healthObservedAt=null;
   p.presentationAdvancedAt=null;

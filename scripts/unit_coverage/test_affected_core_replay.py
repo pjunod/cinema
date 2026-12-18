@@ -11,6 +11,9 @@ replay = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(replay)
 
 
+CLUSTER_LIBRARIES = ('plurxd-playback', 'plurxd-media-core', 'plurxd-app', 'plurxd-http')
+
+
 class ReplayTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='affected-core-tests-')
@@ -22,7 +25,7 @@ class ReplayTests(unittest.TestCase):
         self.expanded.mkdir(parents=True)
         self.metadata = {'workspace_root': str(self.source), 'packages': [
             {'id': name, 'name': name, 'manifest_path': str(self.source / 'crates' / name / 'Cargo.toml')}
-            for name in ('plurx-core', 'plurxd')]}
+            for name in ('plurx-core', 'plurxd', *CLUSTER_LIBRARIES)]}
         (self.campaign / 'test-exit-status.txt').write_text('0\n')
         self.before = self.artifacts(False)
         self.after = self.artifacts(True)
@@ -53,6 +56,11 @@ class ReplayTests(unittest.TestCase):
                 features += sorted(replay.EXPECTED_ADDITIONS.get(name, set()))
             result.append({'reason': 'compiler-artifact', 'package_id': name,
                            'manifest_path': str(manifest), 'features': features})
+        for name in CLUSTER_LIBRARIES:
+            manifest = self.source / 'crates' / name / 'Cargo.toml'
+            features = ['test-support'] + (['cluster-integration-tests'] if augmented else [])
+            result.append({'reason': 'compiler-artifact', 'package_id': name,
+                           'manifest_path': str(manifest), 'features': features})
         return result + [{'reason': 'build-finished', 'success': True}]
 
     def write_messages(self, path, values):
@@ -70,6 +78,17 @@ class ReplayTests(unittest.TestCase):
     def prepare(self):
         with patch.object(replay, 'list_core', side_effect=self.listed):
             return replay.prepare_selection(self.campaign, self.expanded, self.metadata, {})
+
+    def test_forwarded_cluster_features_are_required_and_exact(self):
+        for name in CLUSTER_LIBRARIES:
+            for features in (['test-support'], ['cluster-integration-tests'],
+                             ['test-support', 'cluster-integration-tests', 'extra']):
+                with self.subTest(package=name, features=features):
+                    records = self.artifacts(True)
+                    next(r for r in records if r.get('package_id') == name)['features'] = features
+                    self.write_messages(self.expanded / 'artifacts.jsonl', records)
+                    with self.assertRaisesRegex(ValueError, 'unreviewed feature'):
+                        self.audit()
 
     def test_exact_feature_delta(self):
         self.assertEqual({row['package'] for row in self.audit()},

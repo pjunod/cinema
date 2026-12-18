@@ -29,8 +29,8 @@ The code establishes more than the CPU sample:
 | One shared heavy permit per node | Several worker loops compete for one slot | [manager](../../crates/plurxd/src/transcode/manager/construct.rs) |
 | Fragment admission reserves the software budget | Raising only the semaphore cannot create safe concurrency | [manager](../../crates/plurxd/src/transcode/manager/construct.rs) |
 | Idle checks compare usage with one permit | Independently admitted heavy workers could make each other yield | [manager](../../crates/plurxd/src/transcode/manager/construct.rs) |
-| Successful polling still waits 5–10 seconds | Short jobs leave avoidable gaps | [pacing](../../crates/plurxd/src/background_jobs.rs) |
-| Some loops acquire heavy capacity before reading candidates | Empty or incompatible queues temporarily exclude useful work | [probe](../../crates/plurxd/src/source_probe.rs), [artwork](../../crates/plurxd/src/http/images_worker.rs), [embedding](../../crates/plurxd/src/library_search/semantic_work.rs) |
+| Successful polling still waits 5–10 seconds | Short jobs leave avoidable gaps | [pacing](../../crates/plurxd-admission/src/background_jobs.rs) |
+| Some loops acquire heavy capacity before reading candidates | Empty or incompatible queues temporarily exclude useful work | [probe](../../crates/plurxd/src/source_probe.rs), [artwork](../../crates/plurxd/src/http/images_worker.rs), [embedding](../../crates/plurxd-app/src/library_search/semantic_work.rs) |
 | Progress uses a cache key in fragment execution | A job UUID cannot safely identify its stage without explicit correlation | [progress](../../crates/plurxd/src/state.rs) |
 
 ## 2. Non-goals

@@ -145,7 +145,7 @@ def _sees_daemon_sources(text: str) -> bool:
             path = argument.removeprefix("./").rstrip("/")
             # A retained recognizer build consumes this rights-cleared audio
             # fixture only. No Rust source or broad crates/ directory passes.
-            if path == "crates/plurxd/src/subtitle_models/self-test.wav":
+            if path == "crates/plurxd-media-core/src/subtitle_models/self-test.wav":
                 continue
             # The DV helper controls read the SYNTHETIC CM4+ vectors: invented
             # RPU payloads and their manifests, data only.

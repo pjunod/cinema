@@ -6,6 +6,7 @@
 //! cheap and easy on shared storage. Probing runs sequentially for the same
 //! reason — a scan should not thrash a NAS.
 
+pub mod audio_equivalence;
 pub mod containment;
 pub mod dv_levels;
 pub mod dv_title;
@@ -273,8 +274,11 @@ static PROBE_FAILED: AtomicU64 = AtomicU64::new(0);
 static PROBE_TRANSIENT: AtomicU64 = AtomicU64::new(0);
 static PROBE_PARSE: AtomicU64 = AtomicU64::new(0);
 
+/// The library scan probes one file at a time under a one-thread background
+/// admission, so both the stream probe and the first-frame decode are bounded
+/// to one thread; FFmpeg's default would use every core.
 async fn probe_with_outcome(path: &Path) -> Result<ProbeResult, ProbeError> {
-    let result = probe::probe(path).await;
+    let result = probe::probe_single_threaded(path).await;
     let counter = match &result {
         Ok(_) => &PROBE_OK,
         Err(ProbeError::Spawn(_) | ProbeError::Failed { .. }) => &PROBE_FAILED,
@@ -2076,6 +2080,9 @@ async fn place_item(
                     .find_movies_by_directory(library.id, &directory)
                     .await?;
                 if let Some(existing) = candidates.first().cloned() {
+                    // One report per family, as for shows: a base folder and
+                    // its generated copies are one directory.
+                    let directory = crate::store::directory_family_identity(&directory);
                     return Ok(directory_placement(existing, directory, &candidates));
                 }
             }
@@ -2237,7 +2244,7 @@ async fn find_or_create_show(
 ) -> Result<(Item, Option<DuplicateDirectory>), StoreError> {
     let directory = usable_source_directory(library, parsed.source_directory.as_deref())
         .await
-        .map(|directory| crate::store::show_directory_identity(&directory))
+        .map(|directory| crate::store::directory_family_identity(&directory))
         .filter(|directory| {
             !library
                 .paths

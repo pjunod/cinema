@@ -2,7 +2,7 @@
 
 The fake server checks what the real one would refuse: a bearer on the
 redeem call, a missing or revoked bearer on token routes, and any control
-field outside ControlRequestV1 (crates/plurxd/src/playback_control.rs is
+field outside ControlRequestV1 (crates/plurxd-playback/src/playback_control.rs is
 deny_unknown_fields).
 """
 
@@ -96,6 +96,7 @@ class FakePlurx:
         self.origins = [60_000]
         self.vod = False
         self.published_end_ms = 30_000
+        self.producer_state = "running"
         self.control_status = 200
         self.control_error = None
         self.create_status = []
@@ -160,7 +161,7 @@ class FakePlurx:
             if known is None:
                 return 404, {"code": "session_gone", "message": "no such session"}
             if leaf == "status" and method == "GET":
-                return 200, {"producer_state": "running", "published_end_ms": self.published_end_ms}
+                return 200, {"producer_state": self.producer_state, "published_end_ms": self.published_end_ms}
             if leaf == "control" and method == "POST":
                 return self.control(known, body)
             return 405, {"error": "method"}

@@ -1,0 +1,19 @@
+{"v":2,
+ "client":{"kind":"android","build":"shared-start-qualifier","ua":"Android TV"},
+ "video":[
+  {"codec":"h264","profiles":["high"],"max_height":2160,"max_width":3840,"max_frame_rate":{"numerator":60,"denominator":1},"present":["hlg","pq","sdr"]},
+  {"codec":"hevc","profiles":["main"],"max_height":2160,"max_width":3840,"max_frame_rate":{"numerator":60,"denominator":1},"present":["hlg","pq","sdr"],"dv_profiles":[5,8]},
+  {"codec":"hevc","profiles":["main10"],"max_height":2160,"max_width":3840,"max_frame_rate":{"numerator":60,"denominator":1},"present":["hlg","pq","sdr"],"dv_profiles":[5,8]},
+  {"codec":"av1","profiles":["main","main10"],"max_height":2160,"max_width":3840,"max_frame_rate":{"numerator":60,"denominator":1},"present":["hlg","pq","sdr"]}],
+ "audio":["aac","mp3","opus","flac","ac3","eac3"],
+ "audio_sinks":[
+  {"codec":"aac","max_channels":6,"passthrough":false,"sample_rates_hz":[44100,48000,88200,96000]},
+  {"codec":"mp3","max_channels":2,"passthrough":false,"sample_rates_hz":[32000,44100,48000]},
+  {"codec":"flac","max_channels":6,"passthrough":false,"sample_rates_hz":[44100,48000,88200,96000]},
+  {"codec":"ac3","max_channels":6,"passthrough":true,"sample_rates_hz":[32000,44100,48000]},
+  {"codec":"eac3","max_channels":8,"passthrough":true,"sample_rates_hz":[32000,44100,48000]}],
+ "containers":["mkv","mp4","webm","mov","ts","m4a","m4b","mp3","aac","flac","ogg","opus","wav"],
+ "transports":["progressive","hls","hls-bounded-range-v1"],
+ "hls_hevc_sample_entries":["hvc1"],
+ "display":{"hdr":true,"dolby_vision":true,"max_nits":1000,"peak_source":"platform"},
+ "subtitle_overlays":["pgs-v1"]}

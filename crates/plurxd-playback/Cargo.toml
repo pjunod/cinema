@@ -1,0 +1,38 @@
+[package]
+name = "plurxd-playback"
+description = "Playback control messages, sequencing and lifecycle ownership"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+# Cluster member builds: replicated Store and Raft. Standalone builds use
+# native SQLite and leave this off; plurxd's `cluster` feature enables it.
+cluster = ["plurx-core/hiqlite-store", "plurxd-base/cluster", "plurxd-cluster/cluster"]
+# Daemon tests use the same control fixtures and pause handles as this crate.
+test-support = ["plurxd-base/test-support"]
+cluster-integration-tests = ["cluster"]
+
+[dependencies]
+plurx-core = { path = "../plurx-core" }
+plurxd-base = { path = "../plurxd-base" }
+plurxd-cluster = { path = "../plurxd-cluster" }
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+plurxd-base = { path = "../plurxd-base", features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
