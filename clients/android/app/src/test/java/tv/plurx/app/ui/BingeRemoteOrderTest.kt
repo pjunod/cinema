@@ -28,6 +28,8 @@ class BingeRemoteOrderTest {
     @Test fun everyRoleOffersItsOwnActions() {
         assertEquals(listOf("binge:start"), keys("show-none"))
         assertEquals(listOf("binge:withdraw"), keys("show-starting"))
+        assertEquals("an accepted start not yet absorbed offers only Withdraw", listOf("binge:withdraw"), keys("show-start-accepted"))
+        assertEquals(listOf("binge:ask"), keys("show-waiting-group-outsider"))
         assertEquals(listOf("binge:accept", "binge:decline"), keys("show-invited"))
         assertEquals(listOf("binge:take-back:inv-9", "binge:leave"), keys("show-member-active"))
         assertEquals(listOf("binge:pick-up", "binge:leave"), keys("show-member-paused"))

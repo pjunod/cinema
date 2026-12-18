@@ -101,7 +101,32 @@ internal class BingeShowState(val context: BingePageContext, initial: BingeStatu
     var people by mutableStateOf<List<BingePerson>>(emptyList())
     /** The strip's message line: what the last action did or why it was refused. */
     var notice by mutableStateOf<String?>(null)
+    /**
+     * A write (or the re-read after a dialog's write) is in flight. It stays
+     * set until the re-read after the write has landed, so no redraw, poll
+     * or stale role re-enables a button that would submit twice. Only the
+     * write that set it clears it; a poll only ever replaces [status].
+     */
     var busy by mutableStateOf(false)
+
+    /** Run [block] as the one write in flight, then re-read; false when another is running. */
+    suspend fun exclusive(vm: AppViewModel, block: suspend () -> Unit): Boolean {
+        if (busy) return false
+        busy = true
+        try {
+            block()
+            try {
+                reread(vm)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // The last answer stays; the next poll catches up.
+            }
+        } finally {
+            busy = false
+        }
+        return true
+    }
 
     suspend fun reread(vm: AppViewModel) {
         val read = vm.bingeShow(context.showId) ?: return
@@ -193,23 +218,23 @@ internal fun BingeSection(vm: AppViewModel, state: BingeShowState, primaryFocus:
     }
     if (role == BingeRole.Off || status == null) return
 
-    fun reread() = scope.launch { runCatching { state.reread(vm) } }
+    // A dialog's write has landed: its re-read holds the strip's buttons
+    // disabled too, so the stale role cannot offer the same action again.
+    fun reread() = scope.launch { if (!state.exclusive(vm) {}) runCatching { state.reread(vm) } }
     fun write(op: BingeOp, success: String? = null, block: suspend () -> Unit) {
         if (state.busy) return
-        state.busy = true
         state.notice = null
         scope.launch {
-            try {
-                block()
-                state.notice = success
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                state.notice = bingeErrorPlan(e, op).text
-            } finally {
-                state.busy = false
+            state.exclusive(vm) {
+                try {
+                    block()
+                    state.notice = success
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    state.notice = bingeErrorPlan(e, op).text
+                }
             }
-            runCatching { state.reread(vm) }
         }
     }
     fun open(key: String, next: StripDialog) {
@@ -379,20 +404,18 @@ internal fun BingeSkipButton(vm: AppViewModel, state: BingeShowState) {
     val label = BingeCopy.text(if (skipped) "act.undo_skip" else "act.skip")
     fun act() {
         if (state.busy) return
-        state.busy = true
         state.notice = null
         scope.launch {
-            try {
-                if (skipped) vm.bingeUnskip(itemId) else vm.bingeSkip(itemId)
-                state.notice = if (skipped) BingeCopy.text("toast.unskipped") else null
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                state.notice = bingeErrorPlan(e, if (skipped) BingeOp.Unskip else BingeOp.Skip).text
-            } finally {
-                state.busy = false
+            state.exclusive(vm) {
+                try {
+                    if (skipped) vm.bingeUnskip(itemId) else vm.bingeSkip(itemId)
+                    state.notice = if (skipped) BingeCopy.text("toast.unskipped") else null
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    state.notice = bingeErrorPlan(e, if (skipped) BingeOp.Unskip else BingeOp.Skip).text
+                }
             }
-            runCatching { state.reread(vm) }
         }
     }
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -432,6 +455,9 @@ internal fun BingeHomeRail(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var joining by remember { mutableStateOf<BingeRailCard?>(null) }
+    // A card's write has landed but the rail has not re-read yet: its stale
+    // invitation must not open a second accept.
+    var settling by remember { mutableStateOf(false) }
     var restore by remember { mutableIntStateOf(0) }
     LaunchedEffect(restore) {
         if (restore == 0) return@LaunchedEffect
@@ -455,7 +481,7 @@ internal fun BingeHomeRail(
         onOpen = { item ->
             when (val card = home.cards.firstOrNull { it.show == item.id }) {
                 is BingeRailCard.Plan, null -> onOpenItem(item.id)
-                else -> joining = card
+                else -> if (!settling) joining = card
             }
         },
     )
@@ -469,7 +495,17 @@ internal fun BingeHomeRail(
         BingeJoinCard(vm, card.show, show.title, mode, null) { result ->
             joining = null
             if (result?.notice != null) android.widget.Toast.makeText(context, result.notice, android.widget.Toast.LENGTH_SHORT).show()
-            if (result?.reread == true) scope.launch { runCatching { vm.refreshBinging() }; restore++ } else restore++
+            if (result?.reread == true) {
+                settling = true
+                scope.launch {
+                    try {
+                        runCatching { vm.refreshBinging() }
+                    } finally {
+                        settling = false
+                        restore++
+                    }
+                }
+            } else restore++
         }
     }
 }

@@ -349,11 +349,12 @@ internal fun bingeRole(status: BingeStatus?, viewer: BingeViewer): BingeRole {
     // A start the person withdrew, or a plan they are leaving, is pending:
     // nothing else may be offered until Curator has taken it back.
     if (local.leaving.isNotEmpty() || local.starting.any { it.leaving }) return BingeRole.Leaving
-    // A start Curator has not answered yet. Once it has, the read names the
-    // plan and the person is a member.
-    if (local.starting.any { !it.leaving && !it.accepted }) return BingeRole.Starting
     if (local.joined.isNotEmpty()) return BingeRole.Member
     if (local.asked.isNotEmpty()) return BingeRole.Asked
+    // A start that is not yet a membership: unanswered, or accepted by Curator
+    // but not yet absorbed into `joined` by the plan poller. Either way the
+    // person started this plan, so Start and Ask to join must not be offered.
+    if (local.starting.any { !it.leaving }) return BingeRole.Starting
     if (local.invitations.isNotEmpty()) return BingeRole.Invited
     if (bingePlanOpen(status.state)) return BingeRole.Outsider
     return BingeRole.NoPlan
@@ -551,7 +552,10 @@ internal fun bingeUpNextState(
     if (next.playable) return UpNextView(UpNextState.Ready, BingeCopy.text("upnext.kicker"), null, null, canSkip = false, countdown = true)
     val entry = if (usable != null && next.season > 0) bingeEpisodeState(usable, next.season, next.episode) else null
     val here = entry != null && (entry.state == "ready" || entry.state == "kept")
-    if (usable?.waiting == "group" && !here) {
+    // Waiting for the group is the plan holding *this person's* next episode,
+    // so only someone in the plan (or asking to be) is told to wait for it.
+    val inPlan = usable != null && bingeRole(usable, viewer).let { it == BingeRole.Member || it == BingeRole.Asked }
+    if (inPlan && usable?.waiting == "group" && !here) {
         val who = bingeNameText(bingeNames(usable, usable.waiting_for, people))
         val line = if (who != null) BingeCopy.text("upnext.group", "names" to who) else BingeCopy.text("upnext.group_unknown")
         return UpNextView(UpNextState.Group, line, null, null, canSkip = false, countdown = false)
@@ -760,4 +764,32 @@ internal fun bingeRailLines(
             },
         )
     }
+}
+
+// ---- read ordering -------------------------------------------------------------------
+
+/**
+ * Orders the reads of one thing (a show's binge read, the overview): each
+ * read takes a ticket when it starts, and its answer lands only if no read
+ * that started later has already landed. A slow poll that finishes after a
+ * write's re-read is therefore neither cached nor drawn.
+ */
+internal class BingeReadOrder<K> {
+    private val issued = HashMap<K, Long>()
+    private val landed = HashMap<K, Long>()
+
+    @Synchronized
+    fun issue(key: K): Long = (issued[key] ?: 0L).plus(1).also { issued[key] = it }
+
+    /** True (and recorded) when [ticket]'s answer may be used; false when a newer one landed. */
+    @Synchronized
+    fun land(key: K, ticket: Long): Boolean {
+        if ((landed[key] ?: 0L) > ticket) return false
+        landed[key] = ticket
+        return true
+    }
+
+    /** True when a read newer than [ticket] has already landed. */
+    @Synchronized
+    fun overtaken(key: K, ticket: Long): Boolean = (landed[key] ?: 0L) > ticket
 }

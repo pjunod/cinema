@@ -64,6 +64,7 @@ import tv.plurx.app.data.BingeFromBody
 import tv.plurx.app.data.BingeOverview
 import tv.plurx.app.data.BingePerson
 import tv.plurx.app.data.BingeRailCard
+import tv.plurx.app.data.BingeReadOrder
 import tv.plurx.app.data.BingeStartBody
 import tv.plurx.app.data.BingeStatus
 import tv.plurx.app.data.BingeViewer
@@ -289,6 +290,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     when (validation) {
                         is SavedSessionValidation.Authenticated -> {
                             if (currentUserId != validation.user.id) invalidateLibraryPager()
+                            bingeRetire()
                             currentUser = validation.user
                             currentUserId = validation.user.id
                             settings.saveSession(
@@ -388,6 +390,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val resp = api().login(LoginReq(username = user.trim(), password = pass))
                 invalidateLibraryPager()
+                bingeRetire()
                 Session.token = resp.token
                 currentUser = resp.user
                 currentUserId = resp.user.id
@@ -502,6 +505,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         currentUser = null
         currentUserId = null
         _home.value = HomeState()
+        bingeRetire()
         _features.value = Features()
         _authError.value = message
         _phase.value = Phase.NeedLogin
@@ -555,6 +559,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     currentUser = null
                     currentUserId = null
                     _home.value = HomeState()
+                    bingeRetire()
                     _features.value = Features()
                     _authError.value = if (confirmed) {
                         "Sign-out was confirmed by the server."
@@ -596,6 +601,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         currentUserId = null
         serverInstanceId = null
         _home.value = HomeState()
+        bingeRetire()
         _features.value = Features()
         viewModelScope.launch { settings.clearServer() }
         _phase.value = Phase.NeedServer
@@ -1057,33 +1063,87 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // nothing here ever holds up a page or playback. A write throws the
     // refusal it got, as a `RefusalException` when the server explained it.
 
-    private val bingeShows = java.util.concurrent.ConcurrentHashMap<Long, BingeStatus>()
-    private val bingeShowItems = java.util.concurrent.ConcurrentHashMap<Long, Item>()
-    @Volatile private var bingePeopleCache: Pair<Long, List<BingePerson>>? = null
+    //
+    // Binge answers belong to one person on one server: every cache lives in
+    // a [BingeCaches] keyed by both, so a read made for one account can never
+    // be shown to the next (an answer arriving after the switch is dropped),
+    // and [bingeRetire] empties it on every sign-out and sign-in.
+    //
+    // Reads of one show are sequenced, and the overview's likewise: an answer
+    // overtaken by a newer read of the same thing (a slow poll finishing after
+    // a write's re-read) is neither cached nor drawn.
+
+    private class BingeCaches(val owner: String) {
+        val shows = java.util.concurrent.ConcurrentHashMap<Long, BingeStatus>()
+        val showItems = java.util.concurrent.ConcurrentHashMap<Long, Item>()
+        @Volatile var people: Pair<Long, List<BingePerson>>? = null
+        val showReads = BingeReadOrder<Long>()
+        val overviewReads = BingeReadOrder<Unit>()
+    }
+
+    @Volatile private var bingeCaches = BingeCaches("")
+
+    private val bingeOwner: String get() = "${Session.origin}|${currentUserId ?: currentUser?.id}"
+
+    /** The current person's caches; a new, empty set when the person changed. */
+    private fun bingeCaches(): BingeCaches {
+        val owner = bingeOwner
+        val caches = bingeCaches
+        if (caches.owner == owner) return caches
+        return synchronized(this) {
+            bingeCaches.takeIf { it.owner == owner } ?: BingeCaches(owner).also { bingeCaches = it }
+        }
+    }
+
+    /** Forget every binge answer: sign-out, sign-in and account switch. */
+    internal fun bingeRetire() {
+        bingeCaches = BingeCaches("")
+        _home.value = _home.value.copy(binging = null)
+    }
 
     /** The viewer the binge model derives roles for. */
     internal val bingeViewer: BingeViewer
         get() = BingeViewer(currentUserId ?: currentUser?.id, currentUser?.is_admin == true)
 
     /** The last answer for a show, or null. */
-    internal fun bingeCached(showId: Long): BingeStatus? = bingeShows[showId]
+    internal fun bingeCached(showId: Long): BingeStatus? = bingeCaches().shows[showId]
 
-    internal suspend fun bingeShow(showId: Long): BingeStatus? = try {
-        api().bingeShow(showId).also { bingeShows[showId] = it }
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (e: Exception) {
-        if (bingeQuietRefusal(e)) BingeStatus(supported = false, reason = "no_show").also { bingeShows[showId] = it }
-        else bingeShows[showId]
+    /**
+     * The show's binge read. Null when there is nothing to draw: the read
+     * failed with no earlier answer, it was overtaken by a newer read of the
+     * same show, or the person changed while it was in flight.
+     */
+    internal suspend fun bingeShow(showId: Long): BingeStatus? {
+        val caches = bingeCaches()
+        val seq = caches.showReads.issue(showId)
+        val answer = try {
+            api().bingeShow(showId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            if (bingeQuietRefusal(e)) BingeStatus(supported = false, reason = "no_show")
+            else return caches.shows[showId].takeIf { caches === bingeCaches() && !caches.showReads.overtaken(showId, seq) }
+        }
+        return bingeApplyShow(caches, showId, seq, answer)
+    }
+
+    /** Cache [answer] unless a newer read of the show already landed or the person changed. */
+    private fun bingeApplyShow(caches: BingeCaches, showId: Long, seq: Long, answer: BingeStatus): BingeStatus? = synchronized(caches) {
+        if (caches !== bingeCaches || caches.owner != bingeOwner) return null
+        if (!caches.showReads.land(showId, seq)) return null
+        caches.shows[showId] = answer
+        answer
     }
 
     /** Who the caller may invite, read at most every five minutes; the last list (or none) when it fails. */
     internal suspend fun bingePeople(): List<BingePerson> {
+        val caches = bingeCaches()
         val now = System.currentTimeMillis()
-        bingePeopleCache?.takeIf { now - it.first < 300_000L }?.let { return it.second }
+        caches.people?.takeIf { now - it.first < 300_000L }?.let { return it.second }
         val people = catchingUnlessCancelled { api().bingePeople() }.getOrNull()
-            ?.takeIf { it.supported }?.people ?: return bingePeopleCache?.second.orEmpty()
-        bingePeopleCache = now to people
+            ?.takeIf { it.supported }?.people ?: return caches.people?.second.orEmpty()
+        if (caches !== bingeCaches) return emptyList()
+        caches.people = now to people
         return people
     }
 
@@ -1116,6 +1176,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * A show's title and poster are read once per app run, not every poll.
      */
     internal suspend fun refreshBinging() {
+        val caches = bingeCaches()
+        val seq = caches.overviewReads.issue(Unit)
         val overview = try {
             api().bingeOverview()
         } catch (cancelled: CancellationException) {
@@ -1124,23 +1186,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val cards = bingeRailCards(overview)
+        // Draw only the newest overview, and only for the person it was read for.
+        fun current() = caches === bingeCaches && caches.owner == bingeOwner && caches.overviewReads.land(Unit, seq)
         if (cards.isEmpty()) {
-            _home.value = _home.value.copy(binging = null)
+            synchronized(caches) {
+                if (!current()) return
+                _home.value = _home.value.copy(binging = null)
+            }
             return
         }
         val shows = coroutineScope {
             cards.map { it.show }.distinct().take(24).map { id ->
                 async {
-                    bingeShowItems[id]?.let { return@async id to it }
+                    caches.showItems[id]?.let { return@async id to it }
                     val item = catchingUnlessCancelled { itemDetail(id).item }.getOrNull() ?: return@async null
-                    bingeShowItems[id] = item
+                    caches.showItems[id] = item
                     id to item
                 }
             }.awaitAll().filterNotNull().toMap()
         }
         val people = if (overview.local.invitations.isNotEmpty()) bingePeople() else emptyList()
         val drawn = cards.filter { it.show in shows }
-        _home.value = _home.value.copy(binging = if (drawn.isEmpty()) null else BingeHome(overview, drawn, shows, people))
+        synchronized(caches) {
+            if (!current()) return
+            _home.value = _home.value.copy(binging = if (drawn.isEmpty()) null else BingeHome(overview, drawn, shows, people))
+        }
     }
 
     suspend fun seriesPlayback(detail: ItemDetail): EpisodePlaybackTarget? = when (detail.item.kind) {

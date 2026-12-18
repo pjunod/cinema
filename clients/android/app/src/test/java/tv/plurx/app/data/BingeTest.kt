@@ -240,6 +240,41 @@ class BingeTest {
     }
 
     @Test
+    fun aStartCuratorAcceptedButThePollerHasNotAbsorbedIsStillStarting() {
+        val status = fixture("show-start-accepted")
+        assertTrue(status.local.starting.single().accepted)
+        assertEquals(BingeRole.Starting, bingeRole(status, viewer))
+        // Joined outranks a start; asked outranks it too.
+        assertEquals(BingeRole.Member, bingeRole(status.copy(local = status.local.copy(joined = listOf(41))), viewer))
+        assertEquals(BingeRole.Asked, bingeRole(status.copy(local = status.local.copy(asked = listOf(41))), viewer))
+    }
+
+    @Test
+    fun onlySomeoneInThePlanIsToldToWaitForTheGroup() {
+        val outsider = fixture("show-waiting-group-outsider")
+        assertEquals(BingeRole.Outsider, bingeRole(outsider, viewer))
+        assertEquals("Waiting for sam to catch up", bingeStatusLine(outsider).waiting)
+        val facts = UpNextFacts(season = 1, episode = 10, playable = false)
+        assertEquals(UpNextState.Unavailable, bingeUpNextState(outsider, facts, viewer).state)
+        val asking = outsider.copy(local = outsider.local.copy(asked = listOf(41)))
+        assertEquals(UpNextState.Group, bingeUpNextState(asking, facts, viewer).state)
+    }
+
+    @Test
+    fun aReadOvertakenByANewerReadOfTheSameThingIsDropped() {
+        val order = BingeReadOrder<Long>()
+        val poll = order.issue(100)
+        val reread = order.issue(100)
+        val other = order.issue(101)
+        assertTrue("the write's re-read lands", order.land(100, reread))
+        assertTrue(order.overtaken(100, poll))
+        assertFalse("the slower poll that started first is dropped", order.land(100, poll))
+        assertTrue("another show is ordered on its own", order.land(101, other))
+        val next = order.issue(100)
+        assertTrue("a later poll lands again", order.land(100, next))
+    }
+
+    @Test
     fun anAdminOutsiderMayEndThePlanTheRequesterMayEndTheirOwn() {
         assertTrue(bingeCanEnd(fixture("show-outsider"), BingeViewer(isAdmin = true)))
         assertFalse("nothing open to end", bingeCanEnd(fixture("show-none"), BingeViewer(isAdmin = true)))
