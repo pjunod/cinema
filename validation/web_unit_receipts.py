@@ -65,7 +65,9 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # private mktemp directory.
 # Playback info also runs android-test's Kotlin compiler out of process (one
 # GRADLE_OPTS line); no web command changes.
-MAKEFILE_SHA256 = 'f351dc4f876092aced271ed663b01ea1f19f65e48fd34be789db3de0be6bd563'
+# The root layout cleanup moves the isolated Cargo workspaces from spikes/ to
+# tests/workspaces/ (manifest paths and comments only); no web command changes.
+MAKEFILE_SHA256 = '42db28137e004b76ca97b8618ba332f08cd1a6eadd8dac1649b0f839828887db'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

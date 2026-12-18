@@ -157,7 +157,10 @@ BUILD_SPECS = {
     # Playback info also runs android-test's Kotlin compiler out of process
     # (one GRADLE_OPTS line; the gradlew line is unchanged); no native recipe
     # changes.
-    'Makefile': 'f351dc4f876092aced271ed663b01ea1f19f65e48fd34be789db3de0be6bd563',
+    # The root layout cleanup moves the isolated Cargo workspaces from spikes/
+    # to tests/workspaces/ (manifest paths and comments only); no native
+    # recipe changes.
+    'Makefile': '42db28137e004b76ca97b8618ba332f08cd1a6eadd8dac1649b0f839828887db',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
