@@ -370,8 +370,8 @@ ssh lab3 'cat /opt/noirr/plurx-agent/.forgejo-registry-token' |
 Only a manual Forgejo dispatch on `main` (`publish-qualified-main.yml`, which
 needs a qualification receipt, or `ci.yml`) can reach
 `publish merged image (Forgejo registry)`. A merge starts no runtime sweep
-or image build, as P-01 option (a) requires. The dispatched job waits for
-the full validation fan-out, builds once on an X64 runner, verifies the
+or image build, as P-01 option (a) requires. The `ci.yml` job waits for
+the full validation fan-out (the qualified-main job checks a qualification receipt instead), builds once on an X64 runner, verifies the
 immutable registry copy, and only then moves the fleet tag. It publishes
 `sha-<12hex>` for rollback and `main` for the newest manually qualified
 tree. A dispatch on another branch and a `v*` tag cannot reach this job.
@@ -647,9 +647,9 @@ live or existing `hiqlite/` target.
 
 Replicated schema steps are additive and apply in order. Stop application
 traffic and update every voter as one maintenance operation. The first new
-daemon that reaches quorum accepts any activation marker from v5 to the current
-v82 and commits each missing step (objects and compatibility row in one Raft
-transaction) before it starts producers or binds HTTP. Each voter then rewrites
+daemon that reaches quorum accepts any activation marker from v5 and commits each additive step through
+v81 (objects and compatibility row in one Raft transaction) before it starts
+producers or binds HTTP; the v82 Source activation is coordinated separately. Each voter then rewrites
 its local `activation.json`. A death before a step leaves the preceding schema
 authoritative; a death after the replicated write but before the marker rewrite
 replays only the marker write on the next boot. Do not restart an older binary
@@ -887,7 +887,7 @@ users, titles, media paths, tokens, or library data.
 Every count in this table is a count of **voters**. A learner replicates like
 any other member and appears in the roster, but it is not a voter, so it moves
 none of these states: a one-voter install with a learner is still
-`Replicated one node`, and a three-voter cluster with a learner is still three.
+`One node`, and a three-voter cluster with a learner is still three.
 
 **How to read the numbers:** **Applied on this node** is this node's latest
 applied durable entry. **Behind by** (`N changes`) is the largest gap in the current
@@ -2861,7 +2861,7 @@ would reload. `plurx_applied_view_proof{mode}`,
 `plurx_applied_view_image_stable`, `plurx_applied_view_applied_index` and
 `plurx_applied_view_failed_replacements_total` say whether the view could
 answer now, and `plurx_hiqlite_read_pool_wait_seconds` is the wait for a local
-read-pool connection. Settings → Cluster → Applied view shows the same facts.
+read-pool connection. The `applied_view` item of `GET /api/v1/developer/readiness` shows the same facts.
 
 Since E1b, request-path settings reads answer from this replica while it
 holds the proof; `reason="floor"` is this node reading back its own settings
@@ -3779,7 +3779,7 @@ login on the System page — invisible in every screenshot anybody sends. The we
 UI is compiled into the binary, so that one line covers both halves.
 
 Every playback resolves to one of three methods; open the player's **Playback info**
-panel (the Info button, or press `i`) and read Overview → Method:
+panel (the **ⓘ Playback info** button, or press `i`) and read Overview → Method:
 
 - **Direct play** — the file is sent untouched. Ideal; zero transcode CPU.
 - **Remux** — container repackaged, `-c:v copy`. Cheap; a little CPU for audio at
@@ -5022,8 +5022,8 @@ packages and their leases expire after seven inactive days; active media reads
 renew the same lease. Deleting a download from a signed-in profile removes the
 server package best-effort and always removes local device bytes. The queue
 takes turns across profiles instead of draining one profile's backlog first.
-An administrator can stop one visible preparation or transfer from Settings →
-Activity without disabling offline work for everyone else. Look for
+An administrator can stop one visible preparation or transfer from
+Activity → Now without disabling offline work for everyone else. Look for
 `offline package ready`, `offline preparation failed`, and
 `offline expiry sweep failed` in Settings → System → Logs when diagnosing preparation.
 
@@ -5064,7 +5064,7 @@ and ordinary rescans; replacing the media invalidates its old associations.
 
 ## Generate subtitles offline
 
-Optional local CPU transcription (admin **Generate subtitles** button on a title's page): setup, install, verification, Stop and troubleshooting are in [Generate subtitles offline — operations](server/SUBTITLE-GENERATION-OPERATIONS.md).
+Optional local CPU transcription (Settings → Subtitles → *Create them from the audio*; admins also get **Generate subtitles** on a title): setup, install, verification, Stop and troubleshooting are in [Generate subtitles offline — operations](server/SUBTITLE-GENERATION-OPERATIONS.md).
 
 ## Sharing Cinema addresses — set up before creating invitations
 
@@ -5927,7 +5927,7 @@ will confirm.
 A `dead` or `degraded` verdict warns at most once an hour, and the hour only
 re-arms after the verdict has been clean for several consecutive samples — a
 queue that flaps between `degraded` and `healthy` logs on the hour, not on every
-sample.
+sample. Activity → Now shows a `dead` or `degraded` verdict.
 
 ### Indexing while serving
 
@@ -6049,7 +6049,7 @@ does not reopen terminal failures; use the separate action below for those.
 When the verdict turns green again after an outage, the work that failed during
 it is still terminal. Nothing reopens it on its own: a `failed` row is a durable
 statement that the queue tried and stopped, and the queue is right not to
-re-litigate it. Retrying four figures of rows one at a time one at a time is not a repair anybody performs, so there is a bulk action:
+re-litigate it. Retrying them row by row is not a repair; there is a bulk action:
 
 ```
 POST /api/v1/analysis/reopen
@@ -6091,7 +6091,7 @@ so the call stopped early; run it again once the queue has drained.
 A reopen into a paused queue is refused (`409`) rather than silently piling up
 work nothing will claim.
 
-The generic bulk reopen has no button; call the API. Legacy `truncated` rows need the identity-safe selected-video repair instead
+Activity → Work → *Failed, by cause* → **Retry all N** reopens one cause; reopening every cause is API-only. Legacy `truncated` rows need the identity-safe selected-video repair instead
 of the generic bulk reopen:
 
 ```
@@ -6226,8 +6226,8 @@ the loading overlay a few seconds longer, then playback).
 | 4K HDR / Dolby Vision won't play | Heavy HEVC is hardware-decoded (Intel too); if the GPU can't decode it and software can't either, the session now fails fast with a clear log line instead of hanging gray | Read `plurxd::transcode` — the last ffmpeg line names the real cause (decode vs tone-map). DV profile 5 is the hardest case |
 | Playback is software when you set `qsv` | The QSV probe was rejected at startup | Read `plurxd::transcode` logs; usually a driver/`/dev/dri` gap |
 | No posters, just filenames | No TMDB key (movies/TV) | Add a key in Settings → Metadata (anime needs none) |
-| Playing or seeking knocks a Wi-Fi client off the network (loses its IP and can't get another) | An unpaced stream is taking the whole link, starving the client's DHCP renewal of airtime | Lower **Settings → Playback → Streaming → Stream pace after the first 30 s** to 2×; confirm with a `ping` to the gateway during a seek |
-| 4K starts, then buffers a few seconds in | The session never built a head start — the classic cause was realtime pacing on the copy-video path | Raise **Settings → Playback → Transcode buffering → Head start**; check **Playback info** (`i`) → Playback health → Encode speed |
+| Playing or seeking knocks a Wi-Fi client off the network (loses its IP and can't get another) | An unpaced stream is taking the whole link, starving the client's DHCP renewal of airtime | Lower **Settings → Playback → Advanced server delivery → Streaming → Stream pace after the first 30 s** to 2×; confirm with a `ping` to the gateway during a seek |
+| 4K starts, then buffers a few seconds in | The session never built a head start — the classic cause was realtime pacing on the copy-video path | Raise **Settings → Playback → Advanced server delivery → Transcode buffering → Head start**; check **Playback info** (`i`) → Playback health → Encode speed |
 | Stutters every 20–40 seconds through a whole film | The encoder cannot keep up: the head start drains at (1 − speed) per second played | Playback info (`i`) → Playback health → Encode speed. Below 1× means transcode, not network — pick a lower quality, or check that hardware encoding validated at startup |
 | The transcoder seems to stop partway through | It reached the buffer limit and suspended itself | Expected. **Activity** marks it held; it resumes when the playhead catches up |
 | Live TV readiness `owner_network` fails, everything else green | No cluster worker can reach the configured tuner | Test from a server, not your laptop: `curl http://<device>/discover.json`. Usual causes are a different VLAN or Docker network from the device, a sleeping device, a wrong address, or a proxy/redirect (refused on purpose) |

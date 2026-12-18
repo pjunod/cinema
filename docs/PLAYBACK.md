@@ -1559,17 +1559,16 @@ source back at all.
 
 And when the player *does* move a session off the original, Playback info carries
 a **Switched** row saying why, for as long as that session lasts. The toast
-says it once and vanishes; the Reason row above it is the server's verdict on
+says it once and vanishes; the Overview's Reason row is the server's verdict on
 the *file* and does not change when the client switches, so neither of them
 could answer "why am I watching 1080p?" ten minutes later.
 
 **How to read it:** the **Frames** row (Playback health, dropped / total) is
 the one that means something — dropped frames are what the viewer lost, and
-their rate is what the rescue judges. The Decoder row states the pipeline figure flat and grey
-(`83ms/frame in the pipeline against a 42ms budget — latency, not load`),
-deliberately without a warning colour: it is `processingDuration`, it grows as
-the pipeline gets healthier, and dressing it in amber is how it came to be
-believed. A `Reason` beginning "this device measured …" is the remembered limit
+their rate is what the rescue judges. The Decoder row (Diagnostics) reports browser MediaCapabilities predictions on
+the web and decoder identity on Android; neither is a load warning. It once
+showed `processingDuration` in amber, which grows as the pipeline gets
+healthier, and that is how a latency figure came to be believed as load. A `Reason` beginning "this device measured …" is the remembered limit
 steering an Auto session, a **Switched** row is this session having been moved
 off the original, and `decode_rescue` / `decode_limit_cleared` lines in the
 perf report are the same events server-side.
