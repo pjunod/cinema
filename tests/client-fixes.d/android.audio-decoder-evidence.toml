@@ -1,7 +1,0 @@
-[[fixes]]
-id = "android.audio-decoder-evidence"
-commits = ["a0aa00312cf952adc3e4ff706d5a6aab41fbebda"]
-source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
-source_anchor = "audio = audioCodecClaims(claim)"
-test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
-test_anchor = "fun legacyAudioTracksDecodersAcrossReceiverLoss()"
