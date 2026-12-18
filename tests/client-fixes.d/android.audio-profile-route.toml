@@ -1,7 +1,0 @@
-[[fixes]]
-id = "android.audio-profile-route"
-commits = ["08a5de8ee62f00b81889cab928422b8c67e4a3d2"]
-source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
-source_anchor = "limits = AudioLimits(1, dtsPaths)"
-test = "clients/android/app/src/test/java/tv/plurx/app/player/AudioRouteReopenTest.kt"
-test_anchor = "fun profileLossReopensEvenAtTheSameRateAndChannelCount()"
