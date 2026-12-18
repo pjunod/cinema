@@ -1632,9 +1632,14 @@ fn each_hevc_proof_reader_has_its_own_index_argv() {
 }
 
 #[test]
-fn the_source_tap_copies_the_source_video_unfiltered() {
+fn the_source_tap_copies_the_source_video_with_no_deleting_filter() {
     let tap = hevc_source_tap_args("pipe:5");
-    assert!(!tap.iter().any(|arg| arg.starts_with("-bsf")), "{tap:?}");
+    let filters: Vec<_> = tap
+        .windows(2)
+        .filter(|pair| pair[0].starts_with("-bsf"))
+        .map(|pair| pair[1].as_str())
+        .collect();
+    assert_eq!(filters, ["hevc_mp4toannexb"], "{tap:?}");
     assert!(contains_run(&tap, &["-c:v".into(), "copy".into()]));
     assert!(contains_run(&tap, &["-tag:v".into(), "hev1".into()]));
     assert!(contains_run(&tap, &["-map".into(), "0:v:0".into()]));

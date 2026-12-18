@@ -48,13 +48,27 @@ On Unix the index child gets one more output after every other one
 (`transcode::hevc_source_tap_args`):
 
 ```
--map 0:v:0 -c:v copy -tag:v hev1 -an -sn -dn -map_chapters -1
+-map 0:v:0 -c:v copy -bsf:v hevc_mp4toannexb -tag:v hev1 -an -sn -dn
+-map_chapters -1
 -frag_duration 2000000
 -movflags frag_keyframe+empty_moov+default_base_moof+delay_moov -f mp4 pipe:<3 + identities>
 ```
 
-It has no `-bsf:v`. It is a byte channel with packet framing. It is read by
+It is a byte channel with packet framing. It is read by
 `fmp4::BoundedFragmentReader`, so plurx adds no container parser.
+
+- **Its one filter only adds.** `hevc_mp4toannexb` writes the record's sets
+  in band before each keyframe and never deletes a unit; Annex B sources pass
+  through. It is there for one case the review of noirr/plurx#2645 found: an
+  MP4 whose video track switches sample description mid-stream (two `stsd`
+  entries). FFmpeg delivers the second `hvcC` as new-extradata side data,
+  which the MOV muxer drops, so without the filter the tap carries only the
+  first record and every slice still names PPS 0, and the file would be
+  admitted. The filter writes the new record's sets in band, and the scan
+  refuses the switch as a parameter-set change. The trace refused it too (its
+  `Side data:` section was unrecognized), so the filter keeps that refusal.
+  The record-completeness check runs on the record before any in-band set is
+  read, so the sets the filter inserts cannot stand in for a missing record.
 
 - **Record.** For a source whose extradata is already an `hvcC` (Matroska,
   MP4), the tap's `hvcC` is that extradata verbatim; a 23-byte record stays 23
@@ -65,19 +79,22 @@ It has no `-bsf:v`. It is a byte channel with packet framing. It is read by
 - **Samples.** Each sample is one demuxed source packet, in decode order.
 - **`hev1`.** This tag turns off the MOV muxer's parameter-set filter, which
   applies only to `hvc1`, so Annex B packets keep their in-band sets too.
-- **Flags.** The muxer flags are the identity block's own (`delay_moov`
-  included), so the tap has no failure mode that the identity lacks.
+- **Flags.** The fragmentation flags are the identity block's (`delay_moov`
+  included); the tap leaves out its timeline flags, which only move
+  timestamps the scan does not read.
   `frag_duration` bounds a fragment when a source has a single keyframe. The
   tap's reader refuses anything larger than 128 MiB.
 
-This was checked on FFmpeg 9.1 with three captures, now committed as
+This was checked on FFmpeg 9.1 with four captures, now committed as
 fixtures under `crates/plurx-core/tests/fixtures/hevc-configuration/`:
 
 - an x265 stream with repeated headers keeps every in-band VPS/SPS/PPS
   byte-identical to its `hvcC`;
 - the same stream concatenated with a different resolution shows the second
   SPS as new bytes;
-- an MPEG-TS source keeps its sets in band under a rebuilt record.
+- an MPEG-TS source keeps its sets in band under a rebuilt record;
+- an MP4 with two sample descriptions (64×64 then 96×64) shows the second
+  record's SPS in band before the first keyframe after the switch.
 
 **Single-read rule kept.** The tap is one more output of the child that
 already demuxes the file once (see the header of `subtitle_ride_along.rs`).
@@ -141,7 +158,10 @@ stored only when four things hold:
 A stored refusal becomes `hevc_configuration_unsupported`. A short,
 unreadable or malformed tap is not evidence about the source either way. It
 fails the pass as transient (`finish_header_scans`), so it can never become a
-stored refusal. The trace's damaged-read class of permanent refusals ("trace
+stored refusal. After a parse error the reader drains the rest of the tap
+unread rather than closing it, so FFmpeg exits normally and the reason
+reaches that path; a dropped pipe would have made FFmpeg exit on EPIPE, a
+terminal exit status that loses the reason. The trace's damaged-read class of permanent refusals ("trace
 line lost its prefix") ends here: nothing another thread writes can reach the
 verdict.
 

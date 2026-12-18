@@ -4500,6 +4500,10 @@ async fn read_source_tap(
     Some(read.map(|()| scan))
 }
 
+/// Read the tap to its end. A parse error is kept and the rest of the tap is
+/// drained unread, like after a refusal: dropping the pipe would make FFmpeg
+/// exit on EPIPE, and that exit status would turn a transient tap failure
+/// into a terminal index failure that loses the tap's reason.
 async fn scan_source_tap(
     mut reader: impl AsyncRead + Unpin,
     scan: &mut plurx_core::hevc_configuration::Scan,
@@ -4507,6 +4511,7 @@ async fn scan_source_tap(
     let tap_error = |error: fmp4::Fmp4Error| format!("HEVC source tap: {error}");
     let mut units = fmp4::BoundedFragmentReader::new(SOURCE_TAP_BOUNDS).map_err(tap_error)?;
     let mut track = None;
+    let mut failed = None;
     let mut buf = vec![0u8; READ_CHUNK];
     loop {
         let read = reader
@@ -4516,32 +4521,48 @@ async fn scan_source_tap(
         if read == 0 {
             break;
         }
-        if scan.refusal().is_some() {
+        if failed.is_some() || scan.refusal().is_some() {
             continue;
         }
-        units.try_push(&buf[..read]).map_err(tap_error)?;
-        while let Some(unit) = units.next_unit().map_err(tap_error)? {
-            match unit {
-                Unit::Init(init) => {
-                    let video = init.video().ok_or("HEVC source tap has no video track")?;
-                    track = Some(video.id);
-                    let record = fmp4::hevc_configuration_record(&init)
-                        .map_err(tap_error)?
-                        .ok_or("HEVC source tap has no hvcC")?;
-                    scan.configuration_record(record);
-                }
-                Unit::Fragment(fragment) => {
-                    let track = track.ok_or("HEVC source tap fragment before its init")?;
-                    for (_, bytes) in fragment.samples_with_bytes(track) {
-                        scan.packet(bytes.ok_or("HEVC source tap sample outside its mdat")?);
-                    }
-                }
-                Unit::Trailer => {}
-            }
+        if let Err(error) = scan_tap_chunk(&mut units, &mut track, scan, &buf[..read]) {
+            failed = Some(error);
         }
+    }
+    if let Some(error) = failed {
+        return Err(error);
     }
     if scan.refusal().is_none() && (track.is_none() || units.buffered() > 0) {
         return Err("the HEVC source tap ended mid-unit".to_owned());
+    }
+    Ok(())
+}
+
+fn scan_tap_chunk(
+    units: &mut fmp4::BoundedFragmentReader,
+    track: &mut Option<u32>,
+    scan: &mut plurx_core::hevc_configuration::Scan,
+    chunk: &[u8],
+) -> Result<(), String> {
+    let tap_error = |error: fmp4::Fmp4Error| format!("HEVC source tap: {error}");
+    units.try_push(chunk).map_err(tap_error)?;
+    while let Some(unit) = units.next_unit().map_err(tap_error)? {
+        match unit {
+            Unit::Init(init) => {
+                let video = init.video().ok_or("HEVC source tap has no video track")?;
+                *track = Some(video.id);
+                let record = fmp4::hevc_configuration_record(&init)
+                    .map_err(tap_error)?
+                    .ok_or("HEVC source tap has no hvcC")?;
+                scan.configuration_record(record);
+            }
+            Unit::Fragment(fragment) => {
+                let track = track.ok_or("HEVC source tap fragment before its init")?;
+                for (_, bytes) in fragment.samples_with_bytes(track) {
+                    scan.packet(bytes.ok_or("HEVC source tap sample outside its mdat")?);
+                }
+            }
+            Unit::Trailer => {}
+        }
     }
     Ok(())
 }

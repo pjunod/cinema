@@ -892,6 +892,29 @@ fn proof_expectation() -> VideoCompletionExpectation {
     }
 }
 
+/// A tap the reader cannot parse is still read to its end: closing it would
+/// make FFmpeg exit on a broken pipe, a terminal exit status that loses the
+/// tap's reason and skips the transient path.
+#[tokio::test]
+async fn a_malformed_source_tap_is_read_to_its_end_so_ffmpeg_never_sees_a_broken_pipe() {
+    let tap = include_bytes!(
+        "../../../plurx-core/tests/fixtures/hevc-configuration/x265-repeated-headers.tap.mp4"
+    );
+    let at = tap
+        .windows(4)
+        .position(|window| window == b"hvcC")
+        .expect("the init carries an hvcC");
+    let mut malformed = tap.to_vec();
+    malformed[at..at + 4].copy_from_slice(b"free");
+    malformed.extend(std::iter::repeat_n(0u8, 4 * READ_CHUNK));
+    let mut rest = &malformed[..];
+    let read = read_source_tap(Some(&mut rest), false)
+        .await
+        .expect("a tap");
+    assert!(read.is_err(), "{read:?}");
+    assert!(rest.is_empty(), "{} bytes left unread", rest.len());
+}
+
 /// A tap that broke off says nothing about the source: the pass fails as
 /// transient and stores no refusal, so the next read decides.
 #[tokio::test]

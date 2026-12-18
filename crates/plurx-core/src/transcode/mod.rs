@@ -3123,20 +3123,26 @@ pub fn copy_index_shared_args_with_reader(
     args
 }
 
-/// The index pass's source tap: the source's video copied with no bitstream
-/// filter, as fragmented MP4 to `url`, for `hevc_configuration::Scan`.
+/// The index pass's source tap: the source's video copied, as fragmented
+/// MP4 to `url`, for `hevc_configuration::Scan`.
 ///
 /// The proof is about the source's own decoder configuration, so it reads
 /// the packets before any copy filter: most recipes delete in-band parameter
 /// sets (`filter_units=remove_types=32-34`), and a promoting one rebuilds
-/// `hvcC`, either of which would hide what the proof must see. `hev1` keeps
-/// the MOV muxer from filtering parameter sets out of the samples (it does
-/// that only for `hvc1`), and the record it writes is the source's
-/// extradata. The muxer flags are the identity block's; `frag_duration`
-/// bounds a fragment when a source has a single keyframe, because nothing
-/// else in the pass bounds this output. Its packets are framed, so plurx
-/// reads them with the index's own `fmp4::FragmentReader` and reads nothing
-/// from FFmpeg's log. See `docs/streaming/HEVC-PACKET-CONFIGURATION-PROOF.md`.
+/// `hvcC`, either of which would hide what the proof must see. The tap's one
+/// filter, `hevc_mp4toannexb`, only adds: it writes the record's sets in
+/// band before each keyframe, and when a demuxer switches sample
+/// description mid-stream (MP4 `stsd`, delivered as new-extradata side
+/// data that the MOV muxer drops) it writes the new record's sets, so the
+/// switch reaches the scan as a parameter-set change. It never deletes a
+/// unit and passes Annex B sources through. `hev1` keeps the MOV muxer from
+/// filtering parameter sets out of the samples (it does that only for
+/// `hvc1`), and the record it writes is rebuilt from the source's
+/// extradata sets. `frag_duration` bounds a fragment when a source has a
+/// single keyframe, because nothing else in the pass bounds this output.
+/// Its packets are framed, so plurx reads them with the index's own
+/// `fmp4::BoundedFragmentReader` and reads nothing from FFmpeg's log. See
+/// `docs/streaming/HEVC-PACKET-CONFIGURATION-PROOF.md`.
 ///
 /// Appended outside `copy_index_pipe_args*`, like the subtitle ride-along:
 /// it is evidence about the output, not part of what the output is.
@@ -3146,6 +3152,8 @@ pub fn hevc_source_tap_args(url: &str) -> Vec<String> {
         "0:v:0",
         "-c:v",
         "copy",
+        "-bsf:v",
+        "hevc_mp4toannexb",
         "-tag:v",
         "hev1",
         "-an",

@@ -398,6 +398,14 @@ mod tests {
     const MPEGTS: &[u8] =
         include_bytes!("../../tests/fixtures/hevc-configuration/x265-mpegts-annexb.tap.mp4");
 
+    /// An MP4 whose video track switches from a 64×64 to a 96×64 sample
+    /// description mid-stream, with its sets only in the two `hvcC`s.
+    /// FFmpeg hands the second record over as side data, which the MOV
+    /// muxer drops; the tap's `hevc_mp4toannexb` writes its sets in band.
+    const SAMPLE_DESCRIPTION_SWITCH: &[u8] = include_bytes!(
+        "../../tests/fixtures/hevc-configuration/x265-sample-description-switch.tap.mp4"
+    );
+
     /// The tap's record and its samples, read with the index pass's reader.
     fn tap(bytes: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
         let mut reader = FragmentReader::new();
@@ -502,6 +510,20 @@ mod tests {
         let proof = scanner.finish("source".into(), 0);
         assert!(!proof.permits("source"));
         assert_eq!(proof.parser, PARSER);
+    }
+
+    #[test]
+    fn a_mid_stream_sample_description_switch_is_a_configuration_refusal() {
+        let (record, samples) = tap(SAMPLE_DESCRIPTION_SWITCH);
+        let in_band_sps: std::collections::BTreeSet<&[u8]> = samples
+            .iter()
+            .flat_map(|sample| units(sample))
+            .filter(|unit| (unit[0] >> 1) & 0x3f == SPS)
+            .collect();
+        assert_eq!(in_band_sps.len(), 2, "both records' SPS reach the tap");
+        let proof = scan(Scan::for_copy(false), &record, &samples);
+        assert_eq!(proof.refusal.as_deref(), Some(PARAMETER_SETS_CHANGE));
+        assert!(!proof.permits("source"));
     }
 
     #[test]
