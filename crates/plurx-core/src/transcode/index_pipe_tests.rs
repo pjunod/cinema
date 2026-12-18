@@ -933,7 +933,10 @@ fn the_hevc_index_pass_survives_a_correctable_dts_head_and_still_proves_the_tap(
     let proof = scan.finish("source".into(), 0);
     assert_eq!(proof.refusal, None);
     assert_eq!(proof.slices, 75, "every picture of the 3 s, 25 fps source");
-    assert!(proof.permits("source"), "a clean source must still be proven");
+    assert!(
+        proof.permits("source"),
+        "a clean source must still be proven"
+    );
 
     // Control: the old argv aborts on this very file.
     let mut strict = argv.clone();
@@ -1636,5 +1639,8 @@ fn the_source_tap_copies_the_source_video_unfiltered() {
     assert!(contains_run(&tap, &["-tag:v".into(), "hev1".into()]));
     assert!(contains_run(&tap, &["-map".into(), "0:v:0".into()]));
     assert!(tap.ends_with(&["-f".to_owned(), "mp4".to_owned(), "pipe:5".to_owned()]));
-    assert!(!tap.contains(&"-i".to_owned()), "an output, never a second read");
+    assert!(
+        !tap.contains(&"-i".to_owned()),
+        "an output, never a second read"
+    );
 }

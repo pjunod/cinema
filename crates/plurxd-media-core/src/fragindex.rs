@@ -3943,9 +3943,8 @@ async fn build_with_args_owned(
             stderr,
             stderr_scan,
             hevc.then(plurx_core::hevc_configuration::SourceFaults::default),
-            (hevc && !source_tap).then(|| {
-                plurx_core::hevc_configuration::Trace::for_copy(promotes_parameter_sets)
-            }),
+            (hevc && !source_tap)
+                .then(|| plurx_core::hevc_configuration::Trace::for_copy(promotes_parameter_sets)),
         ))
     });
     let observed = Arc::new(std::sync::Mutex::new((0_u64, 0_i64, 0_usize)));
@@ -4402,9 +4401,13 @@ fn finish_header_scans(
     let fault = faults.as_ref().and_then(|faults| faults.fault());
     let version = || expectation.source_object_version.clone();
     let proof = match evidence {
-        Some(HevcEvidence::SourceTap(Ok(scan))) => Ok(scan.finish(version(), expectation.stream_index)),
+        Some(HevcEvidence::SourceTap(Ok(scan))) => {
+            Ok(scan.finish(version(), expectation.stream_index))
+        }
         Some(HevcEvidence::SourceTap(Err(reason))) => Err(reason),
-        Some(HevcEvidence::Trace(trace)) => Ok((*trace).finish(version(), expectation.stream_index)),
+        Some(HevcEvidence::Trace(trace)) => {
+            Ok((*trace).finish(version(), expectation.stream_index))
+        }
         None => Err("the pass ended before its HEVC proof reader did".to_owned()),
     };
     for outcome in outcomes {
@@ -4457,7 +4460,13 @@ fn finish_header_scan(
     evidence: Option<HevcEvidence>,
     expectation: &VideoCompletionExpectation,
 ) {
-    finish_header_scans(std::slice::from_mut(outcome), hevc, faults, evidence, expectation);
+    finish_header_scans(
+        std::slice::from_mut(outcome),
+        hevc,
+        faults,
+        evidence,
+        expectation,
+    );
 }
 
 /// The fd the HEVC source tap writes to in a pass of `outputs` identities:

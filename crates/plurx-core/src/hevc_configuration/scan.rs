@@ -199,7 +199,10 @@ impl Scan {
     }
 
     fn parameter_set(&mut self, nal_type: u8, unit: &[u8]) {
-        let end = unit.iter().rposition(|&byte| byte != 0).map_or(0, |at| at + 1);
+        let end = unit
+            .iter()
+            .rposition(|&byte| byte != 0)
+            .map_or(0, |at| at + 1);
         let bytes = &unit[..end];
         if bytes.len() > MAX_PARAMETER_SET {
             self.reject("parameter set exceeds the parser limit");
@@ -464,7 +467,9 @@ mod tests {
         assert!(
             samples
                 .iter()
-                .filter(|sample| units(sample).iter().any(|unit| (unit[0] >> 1) & 0x3f == SPS))
+                .filter(|sample| units(sample)
+                    .iter()
+                    .any(|unit| (unit[0] >> 1) & 0x3f == SPS))
                 .count()
                 >= 2,
             "the fixture repeats its SPS in band"

@@ -863,7 +863,13 @@ async fn hevc_incomplete_stderr_cannot_publish_a_proofless_index() {
     assert!(faults.is_none());
     assert!(trace.is_none());
     let mut outcome = built_for_proof();
-    finish_header_scan(&mut outcome, true, faults, trace.map(|trace| HevcEvidence::Trace(Box::new(trace))), &proof_expectation());
+    finish_header_scan(
+        &mut outcome,
+        true,
+        faults,
+        trace.map(|trace| HevcEvidence::Trace(Box::new(trace))),
+        &proof_expectation(),
+    );
     assert!(matches!(outcome, IndexOutcome::Failed(_)));
 }
 
@@ -2703,8 +2709,12 @@ fn an_hevc_pass_ends_with_its_source_tap_on_the_fd_after_its_identities() {
 
     let mut avc = hevc_file(None, None);
     avc.video_codec = Some("h264".into());
-    let pass = index_pass(&avc, video, Some("/dev/fd/3"), proof_expectation(), None)
-        .expect("an AVC pass");
+    let pass =
+        index_pass(&avc, video, Some("/dev/fd/3"), proof_expectation(), None).expect("an AVC pass");
     assert!(!pass.source_tap);
-    assert!(!pass.args.iter().any(|arg| arg == "hev1"), "{:?}", pass.args);
+    assert!(
+        !pass.args.iter().any(|arg| arg == "hev1"),
+        "{:?}",
+        pass.args
+    );
 }
