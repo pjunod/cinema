@@ -1420,6 +1420,34 @@ class CiCacheContractCase(unittest.TestCase):
         (fixture / "output").unlink()
         return result, outputs
 
+    def test_a_firecracker_cache_disk_keeps_all_but_a_cold_lane_s_room(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture, _, environment = self._runner_fixture(directory)
+            du = fixture / "bin" / "du"
+            du.write_text("#!/bin/sh\necho \"${FAKE_DU_KIB:-0} $2\"\n", encoding="utf-8")
+            du.chmod(0o755)
+            # A shared runner keeps the configured budget.
+            result, outputs = self._configure(fixture, environment)
+            self.assertEqual(outputs["budget_gb"], "30")
+            self.assertNotIn("CI Fleet cache disk", result.stdout)
+            # The fixture disk is 78 GiB with 20 GiB used. When all 20 GiB is
+            # Cargo, the VM's own cache disk keeps everything but the 25 GiB a
+            # cold lane needs and a 1 GiB margin.
+            environment["RUNNER_NAME"] = "ci-fleet-firecracker"
+            environment["FAKE_DU_KIB"] = str(20 * 1024 * 1024)
+            result, outputs = self._configure(fixture, environment)
+            self.assertEqual(outputs["budget_gb"], "52")
+            self.assertIn("Cargo cache budget: 52 GiB of the 78 GiB CI Fleet cache disk (0 GiB other content)",
+                          result.stdout)
+            # Content outside the Cargo roots is charged, so pruning still frees the room.
+            environment["FAKE_DU_KIB"] = str(12 * 1024 * 1024)
+            _, outputs = self._configure(fixture, environment)
+            self.assertEqual(outputs["budget_gb"], "44")
+            # A disk too small to beat the configured budget leaves it alone.
+            environment["DISK_GB"] = "55"
+            _, outputs = self._configure(fixture, environment)
+            self.assertEqual(outputs["budget_gb"], "30")
+
     def test_the_compiler_cache_is_opt_in_and_shared_by_every_lane(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture, _, environment = self._runner_fixture(directory)
