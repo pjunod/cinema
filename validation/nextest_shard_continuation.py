@@ -247,7 +247,10 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # The display-target test now reads the media runtime and the VOD refusal
 # census reads daemon callers. Both are dynamic inputs only.
 # The shared evidence ledger (validation/evidence.py) joins the manifest's harness.
-RELOCATED_RUST_INPUTS_SHA256 = '221383b3fd9b3795b83e82ae297f90ea4188c33a4494a05b0340fcfd8601b580'
+# The root layout cleanup renames exempt globs only (docker/, formal/,
+# tests/workspaces/; brand/, swarm/ and the root example config are gone):
+# no unit input or harness file changes.
+RELOCATED_RUST_INPUTS_SHA256 = '6b516b51fb7f22e1e337e1a2ed4d63e92511b5b5bea71676b19f418405b7b9fb'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

@@ -25,6 +25,16 @@ _MOVED_CALL = re.compile(
     rb"(?m)^(    uses: \./)\.forgejo/workflows/(publish-release|rust-units|store-shards)(\.yml)$"
 )
 _MOVED_SELECTOR = b"              .forgejo/workflows/main-fast-lane.yml)\n"
+# The root layout cleanup moved files a reviewed recipe names, and changed
+# nothing else about the steps that name them: each pair is the new spelling
+# and the reviewed one.
+_ROOT_LAYOUT_PATHS = (
+    (b"sha256sum docker/Dockerfile.rust-gate ", b"sha256sum Dockerfile.rust-gate "),
+    (b"was built from docker/Dockerfile.rust-gate ", b"was built from Dockerfile.rust-gate "),
+    (b"--manifest-path tests/workspaces/hiqlite-m0/Cargo.toml", b"--manifest-path spikes/hiqlite-m0/Cargo.toml"),
+    (b"sha256sum formal/worker-control/toolchain.json ", b"sha256sum verification/worker-control/toolchain.json "),
+    (b"sha256sum formal/durable-jobs/toolchain.json ", b"sha256sum verification/durable-jobs/toolchain.json "),
+)
 
 # `    if: <gate>` alone; `    if: <gate> && (<x>)`; `    if: ${{ <gate> && (<x>) }}`;
 # and a folded block `if: >-` whose first line is `<gate> && (` and whose last ends ` )`.
@@ -72,6 +82,8 @@ def git_workflow_path(commit, path, repository="."):
 def historical_recipe(content):
     """Project the relocated call and scope lines onto their reviewed spelling."""
     content = _MOVED_CALL.sub(rb"\1.github/workflows/\2\3", strip(content))
+    for moved, reviewed in _ROOT_LAYOUT_PATHS:
+        content = content.replace(moved, reviewed)
     return content.replace(_MOVED_SELECTOR, _MOVED_SELECTOR.replace(b".forgejo/", b".github/"))
 
 
