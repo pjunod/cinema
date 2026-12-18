@@ -108,10 +108,8 @@ publishers and the Linux player APT releases to qualified repository-only
 workers on lab1 and jump1. Each physical nonvoter carries one release worker.
 Verify effective cgroups for the runner, Docker and BuildKit and record a
 successful bounded pickup before enrolling a carrier. `ci-nonvoter-heavy-amd64`
-is the multi-host heavy test pool for host-mode jobs, `package_smoke` and the
-other heavy test lanes; that same lab1 worker is its only carrier until
-another host qualifies (see `validation/runner-fleet.toml` for how a carrier
-joins).
+is the separate heavy test pool for host-mode jobs, `package_smoke` and the
+other heavy test lanes. See `validation/runner-fleet.toml` for how a carrier joins.
 Forgejo registrations 62 (`gha-lab1-plurx-heavy-02`) and 63
 (`gha-lab2-plurx-heavy-01`) left CI eligibility on 2026-11-13: 62 shared
 `lab1`'s 20 GiB parent slice with 01; 63's service had a 20 GiB bound inside
@@ -124,9 +122,8 @@ those registrations and their private rollback backups.
 #### Compile pool: `ci-nonvoter-compile-amd64`
 
 The three `rust_compile` gates and `cluster_daemon` request this pool. Their `container.options` and first-step cgroup check pin the same
-4-CPU / 20 GiB box on any carrier: lab1's heavy worker (which carries both
-labels) and the capacity-one carriers on x1e, intelmac and lab3 (the plurx
-learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
+4-CPU / 20 GiB box on any carrier, including lab1, jump1, x1e, intelmac and
+lab3 (the plurx learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
 paused; see its row in `validation/runner-fleet.toml`. Host-mode and package jobs, the receipt-pinned unit suite
 `check` (its job block digest is `validation/workspace_rust_continuation.py`
 `CURRENT_JOB`) and the disk-gated `web_layout`/`vod_web` pair stay on the

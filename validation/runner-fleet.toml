@@ -173,7 +173,7 @@ host = "lab1"
 os = "Linux"
 arch = "X64"
 implicit_labels = false
-labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus", "ci-nonvoter-release-amd64"]
+labels = ["ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus", "ci-nonvoter-release-amd64"]
 
 [[runners]]
 name = "gha-jump1-plurx-heavy-01"
@@ -264,8 +264,7 @@ labels = ["lab", "incus", "ubuntu-24.04", "android-kvm"]
 # - `ci-nonvoter-heavy-amd64` is the multi-host heavy *test* pool: host-mode
 #   jobs, the disk-gated `web_layout`/`vod_web` pair and the other heavy test
 #   lanes. Any qualified carrier gives them the same reproducible box, so a
-#   held host no longer starves every heavy lane. lab1 is its only carrier
-#   today.
+#   held host no longer starves every heavy lane.
 #
 # How a host joins the heavy pool: a non-voter, Linux X64 runner with
 # `implicit_labels = false`, whose runner service runs inside a systemd slice
