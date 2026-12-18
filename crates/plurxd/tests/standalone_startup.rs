@@ -244,7 +244,7 @@ async fn seed_unproven_custody(data: &std::path::Path, protected: &std::path::Pa
 #[tokio::test]
 async fn standalone_starts_control_plane_with_unproven_custody_and_preserves_scratch() {
     use reqwest::StatusCode;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -254,6 +254,10 @@ async fn standalone_starts_control_plane_with_unproven_custody_and_preserves_scr
         .expect("durable quarantine fixture");
     let fixture = root.path().canonicalize().expect("canonical fixture root");
     let data = fixture.join("data");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&data)
+        .expect("private custody data directory");
     let scratch = fixture.join("scratch");
     let old = scratch
         .join("live-tv")
