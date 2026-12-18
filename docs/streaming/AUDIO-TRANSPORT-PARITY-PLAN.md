@@ -263,6 +263,24 @@ renderer*. Ranking, first admitted wins:
    verified-equivalent JOC companion track, or a prepared JOC derivative
    (3.4). Objects outrank channel count, so TrueHD Atmos on a JOC-capable
    route takes an equivalent JOC track before FLAC 7.1.
+   2b. **Object render (built, protocol 30).** Below every object-preserving
+   form and above the lossless bed: the server decodes TrueHD Atmos with the
+   `truehd`/`oamd` crates (`plurx-object-render`), places its objects on a
+   7.1.4 layout and sends 12-channel 24-bit integer PCM (`ipcm`) in the
+   muxed fMP4. It is a channel render, not object carriage
+   (`carries_objects` stays false), and every surface names it
+   "7.1.4 PCM (object render)", never Dolby Atmos. It is admitted only for
+   a 48 kHz TrueHD Atmos source, a `pcm_s24le` sink that decodes 12
+   channels on a route of at least 12 and declares
+   `object_render_layouts: ["7.1.4"]` (the tvOS build, from its device
+   receipt), and the `OBJECT_RENDER_CELLS` carrier cell. The render is live
+   only: about forty times realtime on one core, fed to the producer on
+   fd 8 by a second demux of the source; a stored output withholds the
+   declaration (`AudioClaim::profile_without_object_render`) and keeps the FLAC bed,
+   because a 12-channel film is about 12 GB. Any decode or render error
+   ends the producer, never a silent bed. The upstream decoder is
+   experimental; its versions are pinned exactly and an upgrade repeats the
+   render golden check.
 3. Lossless re-encode keeping the layout (FLAC, or PCM where the carrier
    allows), for a client that decodes it at that channel count, with the
    encoder qualified for that target layout. The channel count is the

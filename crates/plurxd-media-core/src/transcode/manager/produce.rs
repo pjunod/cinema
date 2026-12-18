@@ -828,7 +828,9 @@ impl TranscodeManager {
                 &file.audio_streams,
                 &file.audio_equivalence,
                 selected_audio,
-                &claim.profile(),
+                // A stored output never carries the live object render: a
+                // session that plays the render has no copy to prepare.
+                &claim.profile_without_object_render(),
                 claim.muxed_copy_route(),
                 file.audio_offset_ms,
             ))
@@ -1050,7 +1052,7 @@ impl TranscodeManager {
             &file.audio_streams,
             &file.audio_equivalence,
             selected_audio,
-            &claim.profile(),
+            &claim.profile_without_object_render(),
             claim.muxed_copy_route(),
             intent.audio_offset_ms,
         );

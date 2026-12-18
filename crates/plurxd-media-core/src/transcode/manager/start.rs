@@ -3032,6 +3032,7 @@ impl TranscodeManager {
             false,
             None,
             None,
+            None,
             false,
             false,
             false,
@@ -3090,6 +3091,7 @@ impl TranscodeManager {
         playback_id: &str,
         automatic: bool,
         audio_delivery: Option<&plurx_core::playback::audio::AudioDelivery>,
+        audio_claim: Option<&plurx_core::playback::audio::AudioClaim>,
         retain_output: Option<bool>,
         source_telemetry: bool,
         allow_native_split: bool,
@@ -3139,6 +3141,32 @@ impl TranscodeManager {
                 generation: planning_generation,
             ..
         } = self.rolling_start_inputs(file_id, None, plan).await?;
+        // The rolling copy has no object render stage (it runs when the VOD
+        // path refuses, e.g. while the index is pending). A delivery planned
+        // as the render becomes the same claim's answer without that rung,
+        // the lossless bed, which transcodes exactly as the render did.
+        let rolling_audio = audio_delivery
+            .filter(|delivery| delivery.is_object_render())
+            .map(|_| {
+                let claim = audio_claim.ok_or("object render planned without an audio claim")?;
+                let selected = audio_override
+                    .and_then(|index| file.audio_streams.iter().find(|track| track.index == index))
+                    .or_else(|| file.audio_streams.first());
+                let bed = plurx_core::playback::audio::resolve_program_audio(
+                    &file.audio_streams,
+                    &file.audio_equivalence,
+                    selected,
+                    &claim.profile_without_object_render(),
+                    claim.muxed_copy_route(),
+                    audio_offset_ms,
+                );
+                if !bed.transcodes() {
+                    return Err("the rolling copy has no answer for an object render");
+                }
+                Ok(bed)
+            })
+            .transpose()?;
+        let audio_delivery = rolling_audio.as_ref().or(audio_delivery);
         #[cfg(target_os = "linux")]
         let resume_video_index = if start_seconds > 0.0 && self.source_identity.is_some() {
             stored_probe.as_deref().and_then(native_copy_video_index)

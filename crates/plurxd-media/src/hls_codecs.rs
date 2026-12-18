@@ -216,6 +216,8 @@ pub fn audio_sample_type(codec: Option<&str>) -> Option<&'static str> {
         Some("mp3") => Some("mp4a.40.34"),
         Some("alac") => Some("alac"),
         Some("flac") => Some("fLaC"),
+        // ISO/IEC 23003-5 integer PCM: the object render's 7.1.4 s24le.
+        Some("pcm_s24le") => Some("ipcm"),
         Some("truehd") => Some("mlpa"),
         Some("dts") => Some("mp4a.A9"),
         _ => None,

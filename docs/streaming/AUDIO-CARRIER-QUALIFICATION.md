@@ -46,6 +46,7 @@ MSE, mpv/libavformat (version).
 | encoded VOD companion | other codecs | audio-only | brief 3.1, encoded VOD | needs a qualified writer |
 | muxed remux | encoded ALAC (lossless rank) | muxed HLS and progressive | TrueHD/DTS-HD MA at a verified speaker layout | standard 7.1 refused, see below |
 | muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | 7.1 and 5.1(side) at 48 kHz qualified on AVPlayer tvOS 27, muxed HLS (receipt below), declared by the tvOS build only; progressive and other players not run |
+| muxed remux | object render, `pcm_s24le` 7.1.4 (`ipcm`) | muxed HLS | TrueHD Atmos heights on a 12+ channel route (plan 3.2, rank 2b) | 48 kHz on AVPlayer tvOS 27, muxed HLS (receipt below), declared by the tvOS build only; other players, 9.1.6 and E-AC-3 JOC sources not run |
 
 The encoded companion reuses the split audio writer alongside projected
 video. The manager fixture compares every copied payload with FFmpeg

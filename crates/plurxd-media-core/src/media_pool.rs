@@ -71,7 +71,11 @@ pub const OFFERS_PATH: &str = "/internal/v1/media/offers";
 /// tested `lossless_encode_layouts`. A protocol 28 worker has no such check
 /// and plans FLAC for every claim that decodes FLAC, so rolling back to 28
 /// returns FLAC to untested players (Android, web, iOS).
-pub const PROTOCOL_VERSION: i64 = 29;
+/// Protocol 30 ranks the live 7.1.4 object render of TrueHD Atmos above the
+/// lossless bed for a sink that declares `object_render_layouts`. A protocol
+/// 29 worker has neither the rung nor the render stage that feeds its PCM
+/// input, so it must never take a session planned with it.
+pub const PROTOCOL_VERSION: i64 = 30;
 /// The offer contract of every placement except a predicted split copy.
 pub(crate) const OFFER_MUXED: &str = "hls-mpegts-v1";
 /// A predicted split copy: one shared video-only rendition, with every

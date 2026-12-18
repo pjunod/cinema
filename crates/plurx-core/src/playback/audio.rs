@@ -196,6 +196,24 @@ impl AudioClaim {
         })
     }
 
+    /// The profile for an output that cannot carry the object render: a
+    /// STORED output (a 12-channel PCM film is about 12 GB, so the render is
+    /// live only) and a producer with no render stage (the rolling copy a
+    /// VOD refusal falls back to). It withholds the player's object render
+    /// declaration, so the same claim resolves the lossless bed or whatever
+    /// ranks below it.
+    pub fn profile_without_object_render(&self) -> DeviceProfile {
+        let mut stored = self.clone();
+        for evidence in stored
+            .sinks
+            .iter_mut()
+            .filter_map(|sink| sink.evidence.as_mut())
+        {
+            evidence.object_render_layouts = ObjectRenderLayouts::default();
+        }
+        stored.profile()
+    }
+
     pub fn valid_snapshot(&self) -> bool {
         self.muxed_copy.is_none_or(|claim| {
             let detailed = self
