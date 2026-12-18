@@ -1,0 +1,114 @@
+{
+  "plans": [
+    {
+      "plan_id": 41,
+      "state": "active",
+      "waiting": null,
+      "tmdb": 95396,
+      "show": 100,
+      "requested_by": {
+        "user_id": 3,
+        "user": "sam"
+      },
+      "approver": "Paul",
+      "lookahead": 3,
+      "keep_after": 1,
+      "pause_days": 21,
+      "members": [
+        {
+          "user_id": 2,
+          "user": "mia",
+          "state": "active",
+          "next": {
+            "season": 1,
+            "episode": 7
+          },
+          "pauses_at": 1765772800
+        },
+        {
+          "user_id": 3,
+          "user": "sam",
+          "state": "active",
+          "next": {
+            "season": 1,
+            "episode": 6
+          },
+          "pauses_at": null
+        },
+        {
+          "user_id": null,
+          "user": "guest",
+          "state": "active",
+          "next": {
+            "season": 1,
+            "episode": 5
+          },
+          "pauses_at": null
+        }
+      ]
+    },
+    {
+      "plan_id": 42,
+      "state": "pending_approval",
+      "waiting": "invited",
+      "imdb": "tt0000001",
+      "show": 101,
+      "invited": true,
+      "approver": "Paul"
+    },
+    {
+      "plan_id": 45,
+      "state": "active",
+      "waiting": null,
+      "tmdb": 7,
+      "show": null
+    }
+  ],
+  "plan_shows": [
+    {
+      "plan_id": 41,
+      "tmdb": 95396
+    },
+    {
+      "plan_id": 42,
+      "imdb": "tt0000001"
+    },
+    {
+      "plan_id": 45,
+      "tmdb": 7
+    },
+    {
+      "plan_id": 50,
+      "tmdb": 8
+    }
+  ],
+  "supported": true,
+  "me": 2,
+  "local": {
+    "starting": [],
+    "asked": [],
+    "joined": [
+      41
+    ],
+    "leaving": [],
+    "invitations": [
+      {
+        "id": "inv-3",
+        "show": 102,
+        "inviter": 3,
+        "plan_id": 43,
+        "created_at": 1765500000
+      }
+    ],
+    "invited": [
+      {
+        "id": "inv-9",
+        "show": 100,
+        "invitee": 4,
+        "plan_id": 41,
+        "created_at": 1765500000
+      }
+    ],
+    "skips": []
+  }
+}

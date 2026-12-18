@@ -1,0 +1,211 @@
+"use strict";
+// The binge strip, episode badges, Skip control, dialogs and Home rail
+// (crates/plurxd/src/web/pages/binge.js) as HTML, per role, over the shared
+// fixtures. Every control must carry an accessible name, and the consent line
+// must be in the start dialog and in both openings of the join card.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const ROOT = path.join(__dirname, "../..");
+const WEB = path.join(ROOT, "crates/plurxd/src/web");
+const fixture = name => JSON.parse(fs.readFileSync(path.join(ROOT, "tests/contracts/binge", `${name}.json`), "utf8"));
+const COPY = fixture("copy");
+
+function context(extra = {}) {
+  const dialogs = [];
+  const ctx = vm.createContext(Object.assign({
+    ME: {id: 2, is_admin: false},
+    esc: v => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
+    exactWireId: it => String(it.id),
+    artHtml: it => `<img class="art" alt="" src="/p/${it.id}">`,
+    rail: (heading, cards, kind) => `<h2 class="section">${heading}</h2><div class="rowscroll" data-shelf-kind="${kind}">${cards}</div>`,
+    api: async path => { throw Object.assign(new Error(`unexpected ${path}`), {status: 500}); },
+    toast() {},
+    location: {hash: "#/item/100"},
+    document: {getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {}},
+    curationDialog(id, title, body) {
+      const d = {id, title, body, open: true, dataset: {}, classList: {add() {}}, addEventListener() {}, querySelector: () => null, close() { this.open = false; }};
+      dialogs.push(d);
+      return d;
+    },
+    PAGE_RENDER_GENERATION: 1, WATCH_ITEM_PAGE: null,
+    setInterval: () => 1, clearInterval() {}, Date,
+  }, extra));
+  vm.runInContext(fs.readFileSync(path.join(WEB, "pages/binge-model.js"), "utf8"), ctx);
+  vm.runInContext(fs.readFileSync(path.join(WEB, "pages/binge.js"), "utf8"), ctx);
+  ctx.dialogs = dialogs;
+  ctx.$BINGE = vm.runInContext("BINGE", ctx);
+  return ctx;
+}
+
+// Every <button> and <a> has visible text or an aria-label.
+function assertNamed(html, where) {
+  for (const match of html.matchAll(/<(button|a)\b([^>]*)>([\s\S]*?)<\/\1>/g)) {
+    const label = /aria-label="([^"]+)"/.exec(match[2]);
+    const text = match[3].replace(/<[^>]*>/g, "").trim();
+    assert.ok((label && label[1].trim()) || text, `${where}: unnamed control ${match[0].slice(0, 80)}`);
+  }
+}
+const actions = html => [...html.matchAll(/data-binge-action="([^"]+)"/g)].map(m => m[1]);
+
+test("the strip offers each role's actions, and nothing when binge is off", () => {
+  const ctx = context();
+  const strip = (name, me = {id: 2, is_admin: false}) => ctx.bingeStripHtml(fixture(name), {me, people: fixture("people").people, now: 1765600000, showTitle: "Severance"});
+  assert.equal(strip("show-unsupported"), "");
+  assert.deepEqual(actions(strip("show-none")), ["start"]);
+  assert.deepEqual(actions(strip("show-starting")), ["withdraw"]);
+  assert.match(strip("show-starting"), new RegExp(COPY["local.starting"]));
+  assert.deepEqual(actions(strip("show-invited")), ["accept", "decline"]);
+  assert.match(strip("show-invited"), /sam invited you to binge Severance/);
+  assert.deepEqual(actions(strip("show-outsider")), ["ask"]);
+  assert.deepEqual(actions(strip("show-outsider", {id: 5, is_admin: true})), ["ask", "end"], "an admin outsider may end, never leave");
+  const member = strip("show-member-active");
+  assert.deepEqual(actions(member), ["take_back", "leave"]);
+  assert.match(member, /You · next S1 E7/);
+  assert.match(member, /sam · next S1 E6/);
+  assert.match(member, /Invited jo/);
+  assert.match(member, /You'll stop holding episodes in 2 days/);
+  assert.deepEqual(actions(strip("show-member-paused")), ["pick_up", "leave"]);
+  assert.match(strip("show-member-paused"), /Pick up at S1 E3/);
+  assert.deepEqual(actions(strip("show-pending-approval")), ["leave", "end"], "the requester may end their own plan");
+  const leaving = fixture("show-member-active");
+  leaving.local.leaving = [41];
+  assert.deepEqual(actions(ctx.bingeStripHtml(leaving, {me: {id: 2}})), []);
+  assert.match(ctx.bingeStripHtml(leaving, {me: {id: 2}}), /Leaving/);
+  for (const name of ["show-none", "show-starting", "show-invited", "show-outsider", "show-member-active", "show-member-paused", "show-pending-approval", "show-waiting-group"]) {
+    const html = strip(name);
+    assertNamed(html, name);
+    assert.match(html, /<p class="binge-error" role="alert">/, `${name}: errors are announced`);
+    assert.match(html, /aria-live="polite"/, `${name}: pending changes are announced`);
+  }
+});
+
+test("an inline strip error is drawn inside the strip", () => {
+  const html = context().bingeStripHtml(fixture("show-starting"), {me: {id: 2}, error: COPY["err.curator_unreachable"]});
+  assert.match(html, /role="alert">Curator can&#39;t|role="alert">Curator can't be reached right now/);
+});
+
+test("badges are text with an icon; Skip is for active members only", () => {
+  const ctx = context();
+  const status = fixture("show-member-active");
+  assert.match(ctx.bingeBadgeHtml(status, "1:8", "1108"), /aria-hidden="true">↓<\/span>Downloading 62%/);
+  assert.equal(ctx.bingeBadgeHtml(status, "1:99", "1199"), "");
+  assert.match(ctx.bingeBadgeHtml(status, "1:11", "1110"), /Skipped/);
+  assert.deepEqual(actions(ctx.bingeSkipHtml(status, "1108", {id: 2})), ["skip"]);
+  assert.deepEqual(actions(ctx.bingeSkipHtml(status, "1110", {id: 2})), ["unskip"]);
+  assert.equal(ctx.bingeSkipHtml(fixture("show-member-paused"), "1108", {id: 2}), "");
+  assert.equal(ctx.bingeSkipHtml(fixture("show-outsider"), "1108", {id: 5}), "");
+  assert.equal(ctx.bingeSkipHtml(fixture("show-unsupported"), "1108", {id: 2}), "");
+});
+
+test("slots exist only on shows, regular seasons and regular episodes", () => {
+  const ctx = context();
+  assert.match(ctx.bingeStripSlot({kind: "show"}), /id="binge-strip"/);
+  assert.match(ctx.bingeStripSlot({kind: "season", season_number: 2}), /id="binge-strip"/);
+  assert.equal(ctx.bingeStripSlot({kind: "season", season_number: 0}), "", "season 0 never shows binge UI");
+  assert.equal(ctx.bingeStripSlot({kind: "movie"}), "", "movies never show binge UI");
+  assert.match(ctx.bingeBadgeSlot({id: 7, season_number: 1, episode_number: 3}), /data-binge-ep="1:3" data-binge-item="7"/);
+  assert.equal(ctx.bingeBadgeSlot({id: 7, season_number: 0, episode_number: 3}), "");
+  assert.match(ctx.bingeSkipSlot({id: 7, kind: "episode", season_number: 1}), /data-binge-skip="7"/);
+  assert.equal(ctx.bingeSkipSlot({id: 7, kind: "episode", season_number: 0}), "");
+  const page = {id: "300", item: {id: 300, kind: "episode", season_number: 1, episode_number: 4}, ancestors: [{id: 100, kind: "show", title: "Severance"}, {id: 200, kind: "season"}]};
+  assert.deepEqual(JSON.parse(JSON.stringify(ctx.bingePageContext(page))), {showId: "100", showTitle: "Severance", kind: "episode", itemId: "300", pageId: "300", season: 1, episode: 4});
+  assert.equal(ctx.bingePageContext({id: "9", item: {id: 9, kind: "movie"}}), null);
+});
+
+test("every layout reserves the strip, and episode rows and pages their slots", () => {
+  const read = rel => fs.readFileSync(path.join(WEB, rel), "utf8");
+  const classic = read("detail/preplay-selection.js");
+  assert.equal((classic.match(/\$\{bingeStripSlot\(it\)\}/g) || []).length, 2, "classic: children and episodes");
+  assert.match(classic, /bits\.push\(bingeBadgeSlot\(ep\)\)/);
+  assert.match(classic, /paintBingeStrip\(id,generation\)/);
+  for (const layout of ["layouts/catalog.js", "layouts/theater.js"]) {
+    assert.equal((read(layout).match(/acts=bingeStripSlot\(it\)\+/g) || []).length, 2, layout);
+  }
+  // Meridian and Marquee draw classic's body.
+  assert.match(read("layouts/meridian.js"), /classicItemBody\(page\)/);
+  assert.match(read("layouts/marquee.js"), /classicItemBody\(page\)/);
+  assert.match(read("detail/edit.js"), /watchedControls\(it\)\+bingeSkipSlot\(it\)/);
+  assert.match(read("layouts/renderers.js"), /bingeRepaint\(page\)/, "a layout change refills the slots");
+});
+
+test("the consent line is in the start dialog and both openings of the join card", async () => {
+  const ctx = context({api: async path => {
+    if (path === "/binge/people") return fixture("people");
+    throw Object.assign(new Error("no"), {status: 500});
+  }});
+  ctx.$BINGE.current = {ctx: {showId: "100", showTitle: "Severance", pageId: "100"}, status: fixture("show-none")};
+  await ctx.openBingeStart(null);
+  ctx.$BINGE.people = fixture("people").people;
+  ctx.openBingeJoin(null, {mode: "ask", showId: "100", showTitle: "Severance"});
+  ctx.openBingeJoin(null, {mode: "accept", showId: "100", showTitle: "Severance", invitation: fixture("show-invited").local.invitations[0]});
+  const [start, ask, accept] = ctx.dialogs;
+  for (const d of [start, ask, accept]) {
+    assert.ok(d.body.includes(ctx.esc(COPY.consent)), `${d.id}: consent, unabridged`);
+    assert.match(d.body, /<p class="binge-consent">[^<]+<\/p>\s*<p class="binge-error" role="alert"><\/p>\s*<div class="binge-dialog-actions"><button type="submit"/, `${d.id}: directly above the primary button, errors announced`);
+    assertNamed(d.body, d.id);
+    assert.match(d.body, /aria-labelledby="binge-(start|join)-label"/, `${d.id}: the Start at picker is a labelled group`);
+  }
+  assert.equal(start.title, "Severance");
+  assert.match(start.body, />Start<\/button>/, "no approver yet: the button reads Start");
+  assert.match(start.body, /Keeps 3 episodes ready ahead of each person, and 1 episode behind\./);
+  assert.match(ask.body, new RegExp(ctx.esc(COPY.what_comes_back).replace(/[.?*+^$()[\]{}|\\]/g, "\\$&")));
+  assert.match(ask.body, /Just watch, don&#39;t join|Just watch, don't join/);
+  assert.match(accept.body, /sam invited you to binge Severance/);
+  assert.match(accept.body, /data-binge-decline/);
+});
+
+test("confirmations start on the safe choice", () => {
+  const ctx = context();
+  ctx.$BINGE.current = {ctx: {showId: "100", showTitle: "Severance", pageId: "100"}, status: fixture("show-member-active")};
+  ctx.openBingeConfirm(null, "leave");
+  ctx.openBingeConfirm(null, "end");
+  const [leave, end] = ctx.dialogs;
+  assert.match(leave.body, /data-binge-safe[^>]*>Stay</);
+  assert.match(end.body, /data-binge-safe[^>]*>Keep</);
+  assert.match(end.body, /Episodes already downloaded stay in the library/);
+});
+
+test("refusals keep the dialog open with the message, or close it with a toast", () => {
+  const toasts = [];
+  const ctx = context({toast: text => toasts.push(text)});
+  const line = {textContent: ""}, primary = {disabled: true, textContent: "Ask Paul", focused: false, focus() { this.focused = true; }};
+  const d = {open: true, close() { this.open = false; }, querySelector: sel => sel === ".binge-error" ? line : sel === "[data-binge-primary]" ? primary : null};
+  ctx.bingeDialogRefused(d, {status: 502, code: "curator_unreachable"}, "start");
+  assert.equal(d.open, true);
+  assert.equal(line.textContent, COPY["err.curator_unreachable"]);
+  assert.equal(primary.disabled, false);
+  assert.equal(primary.focused, true, "focus on the message's nearest action");
+  assert.equal(primary.textContent, COPY["act.try_again"]);
+  ctx.bingeDialogRefused(d, {status: 409, code: "plan_exists"}, "start");
+  assert.equal(d.open, false);
+  assert.deepEqual(toasts, [COPY["err.plan_exists"]]);
+});
+
+test("the Home rail draws plans and invitations, and nothing without them", () => {
+  const ctx = context();
+  const overview = fixture("overview");
+  const items = {"100": {id: 100, kind: "show", title: "Severance"}, "101": {id: 101, kind: "show", title: "Pluribus"}, "102": {id: 102, kind: "show", title: "Slow Horses"}};
+  const html = ctx.bingeRailHtml({overview, items, people: fixture("people").people});
+  assert.match(html, /<h2 class="section">Binging<\/h2>/);
+  assert.match(html, /sam invited you to binge Slow Horses/);
+  assert.match(html, /You're invited to binge Pluribus/);
+  assert.match(html, /href="#\/item\/100"[\s\S]*Binging · keeping 3 episodes ready[\s\S]*Next S1 E7/);
+  assert.doesNotMatch(html, /plan-45/, "a plan with no local show has no card");
+  assert.ok(html.indexOf("Slow Horses") < html.indexOf("Severance"), "invitations come first");
+  assertNamed(html, "rail");
+  assert.equal(ctx.bingeRailHtml(null), "");
+  assert.equal(ctx.bingeRailHtml({overview: {supported: true, plans: [], local: {}}, items: {}, people: []}), "");
+});
+
+test("Home orders and names the rail like the other built-in rows", () => {
+  const curation = fs.readFileSync(path.join(WEB, "pages/curation.js"), "utf8");
+  assert.match(curation, /const HOME_BUILTIN=\["continue_watching","next_up","binging",/);
+  assert.match(curation, /binging:"Binging"/);
+  assert.match(curation, /binging:\["binge",bingeRailHtml\(p\.binge\)\]/);
+  const home = fs.readFileSync(path.join(WEB, "pages/home.js"), "utf8");
+  assert.match(home, /bingeWatchHome\(page,current\)/);
+});

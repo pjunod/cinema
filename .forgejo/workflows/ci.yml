@@ -1861,6 +1861,8 @@ jobs:
         run: make library-channel-stage-browser-check
       - name: Test Shared library layouts and enriched metadata in a real browser
         run: make web-shared-library-browser-check
+      - name: Test binge screens keep work on screen and focus in place in a real browser
+        run: make web-binge-browser-check
       - name: Test subtitle model setup and generated-caption completion in a real browser
         run: make subtitle-generation-browser-check
       - name: Enforce persistent Cargo bounds
