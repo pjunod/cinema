@@ -1369,10 +1369,7 @@ mod tests {
         sanitize_stale_dolby_brand(&mut init);
         let identity =
             InitIdentity::establish(&init, index.promotion.clone()).expect("establishing identity");
-        let packets = testfixtures::source_audio_units(&source);
-        let evidence =
-            plurx_core::transcode::VodSourceAudio::muxed_copy("truehd", 2, 48_000, 48, packets)
-                .expect("TrueHD evidence");
+        let evidence = testfixtures::source_audio_evidence(&source, [1; 32]);
         // Both source tracks start at 0 ms: the origin is the first
         // picture's composition offset carried onto the audio clock.
         let first_cto = u64::try_from(index.rows[0].first_cto.expect("indexed cto")).expect("cto");

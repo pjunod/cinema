@@ -15,17 +15,39 @@ use super::{
     malformed, take_encoded_audio_before_budgeted, Fmp4Error, Fragment, Init, Run, Segmenter,
     TrackFragment, TrackKind,
 };
-use crate::transcode::VodSourceAudio;
+use std::sync::{Arc, Mutex};
+
+mod evidence;
+pub use evidence::{
+    CopiedAudioCodec, CopiedAudioEvidence, EvidenceError, EvidenceHeader, EvidenceWriter,
+    UnitRecord, EVIDENCE_VERSION,
+};
 
 /// Consecutive verified units required before an ordinal is trusted. Silence
 /// can repeat a unit's bytes, so a short run can match at several ordinals.
 pub const MIN_LOCATE_RUN: usize = 16;
 
+/// Records a clock keeps read ahead: 40 KiB, whatever the film's length.
+const WINDOW_UNITS: u64 = 4096;
+
 /// The prepared source evidence and where its first unit sits on the film.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct CopiedAudioClock {
-    source: VodSourceAudio,
+    evidence: Arc<CopiedAudioEvidence>,
     origin: u64,
+    window: Mutex<Window>,
+}
+
+#[derive(Debug, Default)]
+struct Window {
+    first: u64,
+    records: Vec<UnitRecord>,
+}
+
+impl Clone for CopiedAudioClock {
+    fn clone(&self) -> Self {
+        Self::new(Arc::clone(&self.evidence), self.origin)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,17 +61,52 @@ pub(crate) enum Located {
 impl CopiedAudioClock {
     /// `origin` is the film time of source unit 0, in the source sample
     /// clock: a prepared fact of the rendition, shared by every generation.
-    pub fn new(source: VodSourceAudio, origin: u64) -> Self {
-        Self { source, origin }
+    pub fn new(evidence: Arc<CopiedAudioEvidence>, origin: u64) -> Self {
+        Self {
+            evidence,
+            origin,
+            window: Mutex::default(),
+        }
     }
 
     pub fn timescale(&self) -> u32 {
-        self.source.sample_rate()
+        self.evidence.header().rate
+    }
+
+    fn width(&self) -> u64 {
+        self.evidence.header().unit_ticks()
+    }
+
+    fn units(&self) -> u64 {
+        self.evidence.header().units
+    }
+
+    /// Whether `bytes` are exactly source unit `ordinal`. Only the records
+    /// around the units being verified are ever read.
+    fn matches(&self, ordinal: u64, bytes: &[u8]) -> Result<bool, Fmp4Error> {
+        if ordinal >= self.units() {
+            return Ok(false);
+        }
+        let mut window = self
+            .window
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if ordinal < window.first || ordinal - window.first >= window.records.len() as u64 {
+            let Window { first, records } = &mut *window;
+            self.evidence
+                .read(ordinal, WINDOW_UNITS, records)
+                .map_err(|error| {
+                    Fmp4Error::Unsupported(format!("reading copied-audio evidence: {error}"))
+                })?;
+            *first = ordinal;
+        }
+        let record = window.records[(ordinal - window.first) as usize];
+        Ok(record.matches(bytes))
     }
 
     pub(crate) fn tick(&self, ordinal: u64) -> Result<u64, Fmp4Error> {
         ordinal
-            .checked_mul(self.source.packet_ticks())
+            .checked_mul(self.width())
             .and_then(|offset| offset.checked_add(self.origin))
             .ok_or_else(|| Fmp4Error::Malformed("copied audio clock overflows".into()))
     }
@@ -65,8 +122,8 @@ impl CopiedAudioClock {
         if units.len() < 2 {
             return Ok(Located::Undecided);
         }
-        let width = i128::from(self.source.packet_ticks());
-        let error = 2 * i128::from(self.source.clock_tolerance()) + 2;
+        let width = i128::from(self.width());
+        let error = 2 * i128::from(self.evidence.header().clock_tolerance()) + 2;
         let offset = i128::from(second) - i128::from(self.origin);
         let low = (offset - error).div_euclid(width)
             + i128::from((offset - error).rem_euclid(width) != 0);
@@ -74,11 +131,14 @@ impl CopiedAudioClock {
         let mut found = None;
         for ordinal in low.max(1)..=high {
             let first = u64::try_from(ordinal - 1).expect("at least one");
-            if units
-                .iter()
-                .zip(first..)
-                .all(|(unit, ordinal)| self.source.matches_ordinal(ordinal, unit))
-            {
+            let mut all = true;
+            for (unit, ordinal) in units.iter().zip(first..) {
+                if !self.matches(ordinal, unit)? {
+                    all = false;
+                    break;
+                }
+            }
+            if all {
                 if found.is_some() {
                     return Ok(Located::Undecided);
                 }
@@ -115,7 +175,7 @@ impl CopiedAudioClock {
                     .ok_or_else(|| {
                         Fmp4Error::Malformed("copied audio leaves its payload".into())
                     })?;
-                if !self.source.matches_ordinal(*next, unit) {
+                if !self.matches(*next, unit)? {
                     return malformed(format!(
                         "copied audio unit {next} differs from its source: a unit was lost, \
                          repeated or changed"
@@ -124,8 +184,8 @@ impl CopiedAudioClock {
                 if sample.cto != 0 {
                     return malformed("copied audio carries a composition offset");
                 }
-                sample.duration = self.source.packet_ticks() as u32;
-                sample.flags = self.source.sample_flags(unit);
+                sample.duration = self.width() as u32;
+                sample.flags = self.evidence.header().codec.sample_flags(unit);
                 first.get_or_insert(*next);
                 *next += 1;
                 offset += unit.len();
@@ -430,11 +490,11 @@ impl Segmenter {
         let Some(state) = self.copied_audio.as_ref() else {
             return Ok(());
         };
-        if state.next != Some(state.clock.source.packet_count()) {
+        if state.next != Some(state.clock.units()) {
             return Err(Fmp4Error::Unsupported(format!(
                 "copied audio ended at source unit {:?} of {}",
                 state.next,
-                state.clock.source.packet_count()
+                state.clock.units()
             )));
         }
         Ok(())

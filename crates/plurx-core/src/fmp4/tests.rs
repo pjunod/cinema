@@ -5236,13 +5236,10 @@ fn segment_audio(init: &Init, segment: &Published) -> Vec<(u64, Vec<u8>)> {
 /// the entry owns, and otherwise refuses rather than publish a gap.
 #[test]
 fn restarted_generations_publish_the_continuous_copied_audio_units() {
-    use sha2::{Digest, Sha256};
     let source = crate::testfixtures::source_with_truehd();
-    let packets = crate::testfixtures::source_audio_units(&source);
-    assert!(packets.len() > 10_000, "12 s of TrueHD is 14400 units");
-    let evidence =
-        crate::transcode::VodSourceAudio::muxed_copy("truehd", 2, 48_000, 48, packets.clone())
-            .expect("TrueHD evidence");
+    let evidence = crate::testfixtures::source_audio_evidence(&source, [1; 32]);
+    let units = evidence.header().units;
+    assert!(units > 10_000, "12 s of TrueHD is 14400 units");
 
     let (init, fragments, _) = read_all(&crate::testfixtures::copied_audio_pipe(&source, 0.0));
     let video = init.video().expect("video").id;
@@ -5272,7 +5269,7 @@ fn restarted_generations_publish_the_continuous_copied_audio_units() {
         .expect("a picture")
         .cto;
     let origin = u64::try_from(first_cto).expect("positive") * 48_000 / u64::from(timescale);
-    let clock = CopiedAudioClock::new(evidence, origin);
+    let clock = CopiedAudioClock::new(std::sync::Arc::clone(&evidence), origin);
     // The muxer's second unit is the first one it times faithfully.
     let observed = fragments[0].track(audio).expect("audio");
     assert_eq!(
@@ -5294,20 +5291,17 @@ fn restarted_generations_publish_the_continuous_copied_audio_units() {
         .iter()
         .map(|segment| segment_audio(&init, segment))
         .collect();
+    let mut records = Vec::new();
+    evidence.read(0, units, &mut records).expect("records");
     let expect_source = |units: &[(u64, Vec<u8>)], what: &str| {
-        assert_eq!(units.len(), packets.len(), "{what}: unit count");
-        for (ordinal, ((time, bytes), (hash, size))) in units.iter().zip(&packets).enumerate() {
+        assert_eq!(units.len(), records.len(), "{what}: unit count");
+        for (ordinal, ((time, bytes), record)) in units.iter().zip(&records).enumerate() {
             assert_eq!(
                 *time,
                 origin + 40 * ordinal as u64,
                 "{what}: unit {ordinal} time"
             );
-            assert_eq!(bytes.len() as u32, *size, "{what}: unit {ordinal} size");
-            assert_eq!(
-                <[u8; 32]>::from(Sha256::digest(bytes)),
-                *hash,
-                "{what}: unit {ordinal}"
-            );
+            assert!(record.matches(bytes), "{what}: unit {ordinal}");
         }
     };
     expect_source(&continuous.concat(), "continuous generation");

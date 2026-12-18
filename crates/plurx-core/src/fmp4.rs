@@ -7180,7 +7180,10 @@ mod copied_audio;
 mod finish_budget;
 mod finite_segmenter;
 mod prefix_budget;
-pub use copied_audio::{CopiedAudioClock, MIN_LOCATE_RUN};
+pub use copied_audio::{
+    CopiedAudioClock, CopiedAudioCodec, CopiedAudioEvidence, EvidenceError, EvidenceHeader,
+    EvidenceWriter, UnitRecord, EVIDENCE_VERSION, MIN_LOCATE_RUN,
+};
 pub use finite_segmenter::FiniteSegmenterLimits;
 
 /// Existing segment presentation rule, shared without changing legacy EXTINF.

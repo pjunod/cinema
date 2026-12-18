@@ -339,29 +339,57 @@ pub fn copied_audio_pipe(source: &Path, seconds: f64) -> Vec<u8> {
         .args(["-use_editlist", "0", "-f", "mp4", "pipe:1"]))
 }
 
-/// The source's first audio track as copy evidence: each packet's SHA-256
-/// and size, in order.
-pub fn source_audio_units(source: &Path) -> Vec<([u8; 32], u32)> {
+/// The source's first audio track as copied-audio evidence for `source_id`:
+/// each packet's size and SHA-256 prefix, in order, written as production
+/// writes it. `first_pts` is the first packet's millisecond source time.
+pub fn source_audio_evidence(
+    source: &Path,
+    source_id: [u8; 32],
+) -> std::sync::Arc<crate::fmp4::CopiedAudioEvidence> {
+    use std::io::Seek;
     let probe = run(Command::new(ffprobe())
         .args(["-v", "error", "-select_streams", "a:0", "-show_packets"])
         .args([
             "-show_entries",
-            "packet=size,data_hash",
+            "packet=pts,size,data_hash",
             "-show_data_hash",
             "sha256",
         ])
         .args(["-of", "csv=p=0"])
         .arg(source));
-    String::from_utf8(probe)
-        .expect("ffprobe text")
+    let probe = String::from_utf8(probe).expect("ffprobe text");
+    let mut first_pts = None;
+    let records: Vec<_> = probe
         .lines()
         .map(|line| {
-            let (size, hash) = line.split_once(',').expect("size,hash");
-            let mut digest = [0; 32];
-            hex::decode_to_slice(hash.trim_start_matches("SHA256:"), &mut digest).expect("sha256");
-            (digest, size.parse().expect("size"))
+            let mut fields = line.split(',');
+            let pts = fields.next().expect("pts");
+            first_pts.get_or_insert_with(|| pts.parse::<i64>().expect("pts"));
+            let size = fields.next().expect("size").parse().expect("size");
+            let hash = fields.next().expect("hash").trim_start_matches("SHA256:");
+            crate::fmp4::UnitRecord::from_hex(size, hash).expect("record")
         })
-        .collect()
+        .collect();
+    let mut writer = crate::fmp4::EvidenceWriter::new(
+        tempfile::tempfile().expect("temp"),
+        crate::fmp4::EvidenceHeader {
+            codec: crate::fmp4::CopiedAudioCodec::TrueHd,
+            rate: 48_000,
+            units: 0,
+            first_pts: first_pts.expect("a packet"),
+            time_base: (1, 1000),
+            source: source_id,
+        },
+    )
+    .expect("writer");
+    for record in records {
+        writer.push(record).expect("push");
+    }
+    let mut file = writer.finish().expect("finish");
+    file.rewind().expect("rewind");
+    std::sync::Arc::new(
+        crate::fmp4::CopiedAudioEvidence::from_file(file, &source_id).expect("evidence"),
+    )
 }
 
 /// Keep the authored HDR10 video and mux a six-channel 48 kHz E-AC-3 encode.

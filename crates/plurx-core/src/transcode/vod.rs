@@ -1374,8 +1374,6 @@ enum SourceAudioCodec {
     Aac,
     Ac3,
     Eac3,
-    /// Muxed copies only; a split soundtrack uses the prepared TrueHD path.
-    TrueHd,
 }
 
 /// Complete, contiguous source packet evidence. Hashes are ordered by film
@@ -1430,35 +1428,6 @@ impl VodSourceAudio {
             "eac3" => SourceAudioCodec::Eac3,
             _ => return None,
         };
-        Self::build(codec, channels, rate, clock_tolerance, packets)
-    }
-
-    /// Evidence for audio copied into the same fragments as copied video.
-    /// Unlike a split soundtrack this admits TrueHD, whose 40-sample access
-    /// units are shorter than a millisecond container clock tick.
-    pub fn muxed_copy(
-        codec: &str,
-        channels: u16,
-        rate: u32,
-        clock_tolerance: u32,
-        packets: Vec<([u8; 32], u32)>,
-    ) -> Option<Self> {
-        let codec = match codec {
-            "truehd" if rate == VOD_AUDIO_RATE && (1..=8).contains(&channels) => {
-                SourceAudioCodec::TrueHd
-            }
-            _ => return Self::at_rate(codec, channels, rate, clock_tolerance, packets),
-        };
-        Self::build(codec, channels, rate, clock_tolerance, packets)
-    }
-
-    fn build(
-        codec: SourceAudioCodec,
-        channels: u16,
-        rate: u32,
-        clock_tolerance: u32,
-        packets: Vec<([u8; 32], u32)>,
-    ) -> Option<Self> {
         if clock_tolerance > rate.div_ceil(1000)
             || packets.is_empty()
             || packets.iter().any(|(_, size)| !(1..=16_384).contains(size))
@@ -1482,31 +1451,6 @@ impl VodSourceAudio {
         match self.codec {
             SourceAudioCodec::Aac => VOD_AAC_FRAME_SAMPLES,
             SourceAudioCodec::Ac3 | SourceAudioCodec::Eac3 => 1536,
-            SourceAudioCodec::TrueHd => 40,
-        }
-    }
-
-    pub fn packet_count(&self) -> u64 {
-        self.packets.len() as u64
-    }
-
-    /// Whether `bytes` are exactly the source packet at `ordinal`.
-    pub(crate) fn matches_ordinal(&self, ordinal: u64, bytes: &[u8]) -> bool {
-        use sha2::{Digest, Sha256};
-        usize::try_from(ordinal)
-            .ok()
-            .and_then(|index| self.packets.get(index))
-            .is_some_and(|(hash, size)| {
-                usize::try_from(*size).ok() == Some(bytes.len())
-                    && *hash == <[u8; 32]>::from(Sha256::digest(bytes))
-            })
-    }
-
-    /// The sample flags of a verified packet, a function of its bytes alone.
-    pub(crate) fn sample_flags(&self, bytes: &[u8]) -> u32 {
-        match self.codec {
-            SourceAudioCodec::TrueHd => super::truehd::access_unit_sample_flags(bytes),
-            SourceAudioCodec::Aac | SourceAudioCodec::Ac3 | SourceAudioCodec::Eac3 => 0x0200_0000,
         }
     }
 
@@ -1515,7 +1459,14 @@ impl VodSourceAudio {
     }
 
     pub(crate) fn matches_packet(&self, tick: u64, bytes: &[u8]) -> bool {
-        self.matches_ordinal(tick / self.packet_ticks(), bytes)
+        use sha2::{Digest, Sha256};
+        let index = usize::try_from(tick / self.packet_ticks()).ok();
+        index
+            .and_then(|index| self.packets.get(index))
+            .is_some_and(|(hash, size)| {
+                usize::try_from(*size).ok() == Some(bytes.len())
+                    && *hash == <[u8; 32]>::from(Sha256::digest(bytes))
+            })
     }
 
     fn interval_bytes(&self, start: u64, end: u64) -> Option<u64> {
@@ -1631,10 +1582,7 @@ impl VodSharedAudioRecipe {
     }
 
     pub fn select_source_copy(&mut self, source: VodSourceAudio) -> bool {
-        if self.audio_offset_ms != 0
-            || self.alignment.is_some()
-            || source.codec == SourceAudioCodec::TrueHd
-        {
+        if self.audio_offset_ms != 0 || self.alignment.is_some() {
             return false;
         }
         self.source_copy = Some(source);
@@ -1696,7 +1644,6 @@ impl VodSharedAudioRecipe {
                 SourceAudioCodec::Aac => 1,
                 SourceAudioCodec::Ac3 => 2,
                 SourceAudioCodec::Eac3 => 3,
-                SourceAudioCodec::TrueHd => 4,
             }]);
             hash.update(source.channels.to_le_bytes());
             hash.update(source.clock_tolerance.to_le_bytes());
@@ -1768,17 +1715,11 @@ impl VodSharedAudioRecipe {
                     let facts = crate::fmp4::dolby_audio_sample_entry_facts(init)?;
                     (facts.codec, facts.channels, facts.joc_complexity)
                 }
-                SourceAudioCodec::TrueHd => {
-                    return Err(crate::fmp4::Fmp4Error::Unsupported(
-                        "a split soundtrack never copies TrueHD evidence".into(),
-                    ))
-                }
             };
             let expected_codec = match source.codec {
                 SourceAudioCodec::Aac => "mp4a.40.2",
                 SourceAudioCodec::Ac3 => "ac-3",
                 SourceAudioCodec::Eac3 => "ec-3",
-                SourceAudioCodec::TrueHd => unreachable!("refused above"),
             };
             if codec != expected_codec
                 || channels != source.channels
