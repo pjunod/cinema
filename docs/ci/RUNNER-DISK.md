@@ -109,7 +109,9 @@ workers on lab1 and jump1. Each physical nonvoter carries one release worker.
 Verify effective cgroups for the runner, Docker and BuildKit and record a
 successful bounded pickup before enrolling a carrier. `ci-nonvoter-heavy-amd64`
 is the separate heavy test pool for host-mode jobs, `package_smoke` and the
-other heavy test lanes. See `validation/runner-fleet.toml` for how a carrier joins.
+other heavy test lanes. The Incus nightly jobs still require the lab1
+worker's heavy and Incus labels together. See `validation/runner-fleet.toml`
+for how a carrier joins.
 Forgejo registrations 62 (`gha-lab1-plurx-heavy-02`) and 63
 (`gha-lab2-plurx-heavy-01`) left CI eligibility on 2026-11-13: 62 shared
 `lab1`'s 20 GiB parent slice with 01; 63's service had a 20 GiB bound inside

@@ -3811,13 +3811,14 @@ assert.equal(context.ACT_TIMER, null);
             self.assertIn("ci-nonvoter-compile-amd64", row["labels"])
         release = [row for row in fleet["runners"] if "ci-nonvoter-release-amd64" in row["labels"]]
         self.assertCountEqual([row["host"] for row in release], ["lab1", "jump1"])
-        release_roles = {"ci-nonvoter-release-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store"}
-        host_roles = {"lab1": "incus", "jump1": "ci-nonvoter-heavy-amd64"}
+        release_roles = {"ci-nonvoter-release-amd64", "ci-nonvoter-heavy-amd64",
+                         "ci-nonvoter-compile-amd64", "ci-nonvoter-store"}
         for row in release:
             self.assertNotIn(row["host"], fleet["voter_hosts"])
             self.assertIs(row.get("implicit_labels"), False)
             self.assertEqual((row["os"], row["arch"]), ("Linux", "X64"))
-            self.assertEqual(set(row["labels"]), release_roles | {host_roles[row["host"]]})
+            expected_roles = release_roles | {"incus"} if row["host"] == "lab1" else release_roles
+            self.assertEqual(set(row["labels"]), expected_roles)
         compile_pool = [row for row in fleet["runners"] if "ci-nonvoter-compile-amd64" in row["labels"]]
         self.assertIn("lab5", {row["host"] for row in compile_pool})
         self.assertTrue(all(row["host"] not in fleet["voter_hosts"] for row in compile_pool))
@@ -3832,7 +3833,7 @@ assert.equal(context.ACT_TIMER, null);
         # Unit fixtures exercise the new aliases' affirmative host boundary;
         # they are not enrollment evidence for an actually registered worker.
         lab1 = {"name": "fixture-lab1", "host": "lab1", "os": "Linux", "arch": "X64",
-                "labels": ["ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus",
+                "labels": ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus",
                             "ci-nonvoter-release-amd64"],
                  "implicit_labels": False}
         compile_carrier = {"name": "fixture-compile", "host": "lab5", "os": "Linux", "arch": "X64",
@@ -3841,7 +3842,7 @@ assert.equal(context.ACT_TIMER, null);
                  "labels": ["ci-nonvoter-store"]}
         protected = ["media1", "lab3", "lab4", "lab6"]
         backup = {**lab1, "name": "fixture-release-backup", "host": "jump1",
-                  "labels": [label for label in lab1["labels"] if label != "incus"] + ["ci-nonvoter-heavy-amd64"]}
+                  "labels": [label for label in lab1["labels"] if label != "incus"]}
 
         def check_carriers(first, second, alternate=backup):
             fixture = {"voter_hosts": protected, "runners": [first, second, alternate, compile_carrier]}
