@@ -254,8 +254,19 @@ mod operations {
         /// Signed-in client failover uses the original artwork endpoint rule,
         /// with its caller's separate output bound. This is a routing hint,
         /// never mutation or peer-authentication authority.
-        pub async fn ingress_targets(&self) -> Result<Vec<String>, MembershipError> {
-            self.cluster.artwork().targets().await
+        pub async fn ingress_targets(
+            &self,
+            quarantined: &std::collections::BTreeSet<String>,
+        ) -> Result<Vec<String>, MembershipError> {
+            Ok(self
+                .cluster
+                .directory
+                .targets(super::Purpose::Artwork)
+                .await?
+                .into_iter()
+                .filter(|peer| !quarantined.contains(&peer.node_id))
+                .filter_map(|peer| peer.http_base)
+                .collect())
         }
     }
 

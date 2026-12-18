@@ -378,6 +378,7 @@ transcode_dir = {scratch:?}
         b"original scratch bytes"
     );
     assert!(!probe_marker.exists(), "quarantine ran a media probe");
+    assert!(!scratch.join(".runtime-cache").exists());
 
     // SAFETY: the PID is this test's still-owned child and SIGTERM is constant.
     assert_eq!(
@@ -405,6 +406,7 @@ transcode_dir = {scratch:?}
         b"original scratch bytes"
     );
     assert!(!probe_marker.exists(), "shutdown ran a media probe");
+    assert!(!scratch.join(".runtime-cache").exists());
     let db = rusqlite::Connection::open_with_flags(
         data.join("resource-custody/obligations.sqlite3"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,

@@ -2449,6 +2449,7 @@ fn test_local_status(node_id: &str, raft_id: Option<u64>) -> ClusterNodeOperatio
             ready: true,
             reason: None,
         },
+        startup_job_quarantine: false,
         raft: RaftStatus {
             running: Some(true),
             sample_valid: true,

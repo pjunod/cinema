@@ -79,6 +79,8 @@ pub struct ClusterNodeOperationsStatus {
     pub media_protocol: Option<i64>,
     pub process: ProcessStatus,
     pub serving: ReadinessEvaluation,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub startup_job_quarantine: bool,
     pub raft: RaftStatus,
     pub wal: WalStatus,
     pub snapshot: SnapshotStatus,
@@ -1370,6 +1372,7 @@ async fn local_snapshot(state: &AppState) -> ClusterNodeOperationsStatus {
         media_protocol: Some(crate::media_pool::PROTOCOL_VERSION),
         process: ProcessStatus { live: true },
         serving: operations_readiness(state),
+        startup_job_quarantine: state.startup_job_quarantine,
         raft: RaftStatus {
             running: sample.map(|_| true),
             sample_valid: view.valid,
@@ -1767,6 +1770,28 @@ impl PeerStatusCache {
             stored_at: tokio::time::Instant::now(),
             workers: workers.capacity_only(),
         });
+    }
+
+    pub(super) async fn quarantined_peers(&self) -> std::collections::BTreeSet<String> {
+        let cached = self.inner.lock().await;
+        let Some(cached) = cached
+            .as_ref()
+            .filter(|cached| cached.stored_at.elapsed() < PEER_STATUS_CACHE_TTL)
+        else {
+            return std::collections::BTreeSet::new();
+        };
+        cached
+            .statuses
+            .iter()
+            .filter(|(id, outcome)| {
+                outcome.state == ObservationState::Answered
+                    && outcome.node_id == **id
+                    && outcome.status.as_ref().is_some_and(|status| {
+                        status.node_id == **id && status.startup_job_quarantine
+                    })
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     pub(super) async fn worker_observations(

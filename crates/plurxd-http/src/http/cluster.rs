@@ -105,11 +105,12 @@ pub async fn ingress(
     _viewer: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<ClusterIngress>, ApiError> {
+    let quarantined = state.peer_status_cache.quarantined_peers().await;
     Ok(Json(ClusterIngress {
         node_urls: state
             .cluster
             .operations()
-            .ingress_targets()
+            .ingress_targets(&quarantined)
             .await
             .unwrap_or_default()
             .into_iter()
