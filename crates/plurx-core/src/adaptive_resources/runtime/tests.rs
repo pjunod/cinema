@@ -534,6 +534,13 @@ fn proven_extinct_copy_releases_producer_capacity_but_retains_scratch_and_other_
         ledger.reserve(demand),
         Err(AdmissionRefusal::InsufficientEvidence)
     ));
+
+    let (unsupported, _) =
+        restore_accounting_with_extinct_copies(2, Metric::Known(vector(100)), &mixed, |id| {
+            id == unknown_id
+        })
+        .expect("an unsupported shape still restores with its original charge");
+    assert_eq!(unsupported.snapshot().unwrap().used, mixed.total);
 }
 
 #[test]
