@@ -84,6 +84,15 @@ impl LevelsTask {
             *after = 0;
             return Ok(None);
         };
+        if !state
+            .store
+            .scans_behind_subtitles(&[file.id], &state.node_id, super::now_ms())
+            .await?
+            .is_empty()
+        {
+            *after = file.id;
+            return Ok(None);
+        }
         let Some(probe_pipeline) = plurx_core::scan::probe::pipeline_digest().await else {
             return Ok(None);
         };
