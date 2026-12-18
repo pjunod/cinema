@@ -1060,6 +1060,23 @@ struct Decision: Codable {
     /// profile columns existed all produce it; `deliveredDynamicRange` beside
     /// it is the field that answers "is this Dolby Vision".
     var deliveredDolbyVisionProfile: Int?
+    /// Whether the delivered HDR10 carries per-picture HDR10+ metadata:
+    /// `"copied" | "carried" | "generated" | "not_carried"`.
+    ///
+    /// A sibling of `deliveredDolbyVisionProfile`, for the same reason:
+    /// `deliveredDynamicRange` answers `"hdr10"` for plain HDR10 and for HDR10+
+    /// alike — HDR10+ is HDR10 plus dynamic metadata, and the control tokens
+    /// branch on the grade. The grade is never widened; this says whether the
+    /// metadata made it. `"generated"` is a Dolby Vision title delivered as
+    /// HDR10+ (the source is not HDR10+); `"not_carried"` is an HDR10+ title
+    /// whose delivery drops it.
+    ///
+    /// **Absent means "no answer"**: an older server, a re-encode whose
+    /// carriage the node cannot know, or no HDR10+ involved at all. Unknown
+    /// strings read as absent (`DynamicRange.hdr10PlusDelivery`). Spelled
+    /// `deliveredHdr10Plus` because `.convertFromSnakeCase` reads
+    /// `delivered_hdr10plus` as that, not `deliveredHdr10plus`.
+    var deliveredHdr10Plus: String?
     /// Direct play only: `packaging: file`, keyed `direct_file` / the file id (§9.7).
     var sentStream: SentStream?
 }
@@ -1581,6 +1598,11 @@ struct HlsStart: Codable {
     /// watch of a converting title, before its fragment index exists — and a
     /// stale profile there paints `DV P7 → DV P8` over HDR10.
     var deliveredDolbyVisionProfile: Int?
+    /// This session's answer for `Decision.deliveredHdr10Plus`. It overrides
+    /// the decision's value the same way `deliveredDynamicRange` does, and a
+    /// session that reports a range but omits this clears it: absent means
+    /// "no answer", not "keep the decision's".
+    var deliveredHdr10Plus: String?
     /// Where this session's playback-control exchange lives, and the exact
     /// generation and owner epoch it addresses. Absent from an older server,
     /// and absent from a session the server does not consider controllable —
@@ -1719,20 +1741,25 @@ struct SentStream: Codable, Equatable {
         /// The Dolby Vision profile the sent bytes carry. A copy can still
         /// change it (Profile 7 to 8.1), so it replaces the source's.
         var dolbyVisionProfile: Value<Int>?
+        /// Whether the sent HDR10 carries HDR10+ (`copied | carried | generated
+        /// | not_carried`), beside `dynamicRange` the way
+        /// `dolbyVisionProfile` sits beside a Dolby Vision range.
+        var hdr10plus: Value<String>?
         var bitrateBps: Value<Int>?
         var frameRate: Value<FrameRate>?
 
         init(action: Value<String>? = nil, codec: Value<String>? = nil, profile: Value<String>? = nil,
              width: Value<Int>? = nil, height: Value<Int>? = nil, dynamicRange: Value<String>? = nil,
-             dolbyVisionProfile: Value<Int>? = nil, bitrateBps: Value<Int>? = nil, frameRate: Value<FrameRate>? = nil) {
+             dolbyVisionProfile: Value<Int>? = nil, hdr10plus: Value<String>? = nil,
+             bitrateBps: Value<Int>? = nil, frameRate: Value<FrameRate>? = nil) {
             self.action = action; self.codec = codec; self.profile = profile
             self.width = width; self.height = height; self.dynamicRange = dynamicRange
-            self.dolbyVisionProfile = dolbyVisionProfile
+            self.dolbyVisionProfile = dolbyVisionProfile; self.hdr10plus = hdr10plus
             self.bitrateBps = bitrateBps; self.frameRate = frameRate
         }
 
         private enum CodingKeys: String, CodingKey {
-            case action, codec, profile, width, height, dynamicRange, dolbyVisionProfile, bitrateBps, frameRate
+            case action, codec, profile, width, height, dynamicRange, dolbyVisionProfile, hdr10plus, bitrateBps, frameRate
         }
 
         init(from decoder: Decoder) throws {
@@ -1744,6 +1771,7 @@ struct SentStream: Codable, Equatable {
             height = try? c.decodeIfPresent(Value<Int>.self, forKey: .height)
             dynamicRange = try? c.decodeIfPresent(Value<String>.self, forKey: .dynamicRange)
             dolbyVisionProfile = try? c.decodeIfPresent(Value<Int>.self, forKey: .dolbyVisionProfile)
+            hdr10plus = try? c.decodeIfPresent(Value<String>.self, forKey: .hdr10plus)
             bitrateBps = try? c.decodeIfPresent(Value<Int>.self, forKey: .bitrateBps)
             frameRate = try? c.decodeIfPresent(Value<FrameRate>.self, forKey: .frameRate)
         }
@@ -1810,7 +1838,7 @@ struct SentStream: Codable, Equatable {
     var hasSampledValue: Bool {
         let video: [Basis?] = [self.video?.action?.basis, self.video?.codec?.basis, self.video?.profile?.basis,
                                self.video?.width?.basis, self.video?.height?.basis, self.video?.dynamicRange?.basis,
-                               self.video?.dolbyVisionProfile?.basis, self.video?.bitrateBps?.basis, self.video?.frameRate?.basis]
+                               self.video?.dolbyVisionProfile?.basis, self.video?.hdr10plus?.basis, self.video?.bitrateBps?.basis, self.video?.frameRate?.basis]
         let audio: [Basis?] = [self.audio?.action?.basis, self.audio?.codec?.basis, self.audio?.channels?.basis,
                                self.audio?.bitrateBps?.basis, self.audio?.language?.basis]
         return ([packaging?.basis, container?.basis] + video + audio).contains(.sampled)

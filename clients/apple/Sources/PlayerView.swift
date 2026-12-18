@@ -759,6 +759,46 @@ enum DynamicRange {
         return digits.isEmpty ? nil : String(digits)
     }
 
+    /// Whether a delivered `"hdr10"` carries HDR10+ metadata, from the server's
+    /// `delivered_hdr10plus` / `sent_stream.video.hdr10plus`.
+    ///
+    /// A sibling of `deliveredDolbyVisionProfile`: the grade stays `"hdr10"`
+    /// for every control decision and this only decides the label.
+    enum HDR10PlusDelivery: String {
+        case copied
+        case carried
+        case generated
+        case notCarried = "not_carried"
+
+        /// The delivered picture has HDR10+ metadata.
+        var isCarried: Bool { self != .notCarried }
+    }
+
+    /// The typed answer, or nil for absent and for any string this client does
+    /// not know — an unknown word is "no answer", never a guess.
+    static func hdr10PlusDelivery(_ raw: String?) -> HDR10PlusDelivery? {
+        raw.flatMap { HDR10PlusDelivery(rawValue: $0.trimmingCharacters(in: .whitespaces).lowercased()) }
+    }
+
+    /// Short label for a delivered grade, composing the HDR10+ attribute:
+    /// `"hdr10"` with copied/carried/generated reads `HDR10+`; anything else is
+    /// `shortLabel`, so an absent attribute reproduces today's text.
+    static func deliveredShortLabel(_ grade: String, hdr10Plus: String?) -> String {
+        grade == hdr10 && hdr10PlusDelivery(hdr10Plus)?.isCarried == true ? "HDR10+" : shortLabel(grade)
+    }
+
+    /// `deliveredShortLabel` for sentences.
+    static func deliveredLongLabel(_ grade: String, hdr10Plus: String?) -> String {
+        grade == hdr10 && hdr10PlusDelivery(hdr10Plus)?.isCarried == true ? "HDR10+" : longLabel(grade)
+    }
+
+    /// Whether the source file itself is HDR10+, from its rich label (or a
+    /// coarse `hdr10plus`). The coarse grade alone cannot say.
+    static func sourceIsHDR10Plus(hdr: String?, hdrFormat: String?) -> Bool {
+        if hdr?.trimmingCharacters(in: .whitespaces).lowercased() == "hdr10plus" { return true }
+        return hdrFormat?.localizedCaseInsensitiveContains("hdr10+") == true
+    }
+
     static func shortLabel(_ grade: String) -> String {
         switch grade {
         case Self.dolbyVision: return "DV"
@@ -2378,6 +2418,7 @@ struct PlayerView: View {
             delivered: controller.deliveredRange,
             displayHDR: Caps.displayIsHDR,
             deliveredDolbyVisionProfile: controller.deliveredDolbyVisionProfile,
+            deliveredHDR10Plus: controller.deliveredHDR10Plus,
             effectiveProcessing: controller.effectiveProcessing,
             activeGeneration: controller.effectiveProcessingGeneration,
             enhancement: controller.playbackEnhancement,
@@ -2476,6 +2517,7 @@ struct PlayerView: View {
         delivered: String? = nil,
         displayHDR: Bool = true,
         deliveredDolbyVisionProfile: Int? = nil,
+        deliveredHDR10Plus: String? = nil,
         effectiveProcessing: EffectiveProcessingReport? = nil,
         activeGeneration: String? = nil,
         enhancement: PlaybackEnhancement? = nil,
@@ -2498,6 +2540,7 @@ struct PlayerView: View {
             delivered: delivered,
             displayHDR: displayHDR,
             deliveredDolbyVisionProfile: deliveredDolbyVisionProfile,
+            deliveredHDR10Plus: deliveredHDR10Plus,
             effectiveProcessing: effectiveProcessing,
             activeGeneration: activeGeneration
         ) {
@@ -2664,6 +2707,7 @@ struct PlayerView: View {
         delivered: String?,
         displayHDR: Bool,
         deliveredDolbyVisionProfile: Int? = nil,
+        deliveredHDR10Plus: String? = nil,
         effectiveProcessing: EffectiveProcessingReport? = nil,
         activeGeneration: String? = nil
     ) -> PlayerMetadataBadge? {
@@ -2690,6 +2734,24 @@ struct PlayerView: View {
                 accessibilityLabel: report.detail,
                 renderedMark: source == delivered ? nil : report.mark,
                 dimmed: source != DynamicRange.hdr10)
+        }
+        // HDR10+ is HDR10 plus per-picture metadata, so the coarse grade cannot
+        // tell "kept" from "dropped". `delivered_hdr10plus` can, the way
+        // `deliveredDolbyVisionProfile` tells P7 from P8 under one DV grade.
+        // Absent (or unknown) skips all of this and the badge is unchanged.
+        let plus = DynamicRange.hdr10PlusDelivery(deliveredHDR10Plus)
+        let sourcePlus = (source == DynamicRange.hdr10 || source == "hdr10plus")
+            && DynamicRange.sourceIsHDR10Plus(hdr: hdr, hdrFormat: hdrFormat)
+        if rendered == DynamicRange.hdr10, delivered == DynamicRange.hdr10, let plus, sourcePlus {
+            if plus == .notCarried {
+                // An HDR10+ title delivered as plain HDR10: the same
+                // dimmed-source-then-delivered shape a grade change draws.
+                return PlayerMetadataBadge(
+                    kind: .dynamicRange, tone: tone, mark: sourceMark,
+                    accessibilityLabel: "HDR10+, playing as HDR10",
+                    renderedMark: "HDR10", dimmed: true)
+            }
+            return lit
         }
         guard rendered != source else {
             // Same grade — but not necessarily the same profile. A Profile 7
@@ -2723,8 +2785,9 @@ struct PlayerView: View {
             tone: tone,
             mark: sourceMark,
             accessibilityLabel:
-                "\(DynamicRange.longLabel(source)), playing as \(DynamicRange.longLabel(rendered))",
-            renderedMark: DynamicRange.shortLabel(rendered),
+                "\(DynamicRange.longLabel(source)), playing as "
+                    + DynamicRange.deliveredLongLabel(rendered, hdr10Plus: deliveredHDR10Plus),
+            renderedMark: DynamicRange.deliveredShortLabel(rendered, hdr10Plus: deliveredHDR10Plus),
             dimmed: true
         )
     }
@@ -2761,6 +2824,7 @@ struct PlayerView: View {
         delivered: String?,
         displayHDR: Bool,
         reasons: [String]?,
+        deliveredHDR10Plus: String? = nil,
         effectiveProcessing: EffectiveProcessingReport? = nil,
         activeGeneration: String? = nil
     ) -> String? {
@@ -2776,7 +2840,12 @@ struct PlayerView: View {
            report.matches(generation: activeGeneration, delivered: delivered), rendered == delivered {
             return "\(report.mark) — \(report.detail)"
         }
-        let long = DynamicRange.longLabel(rendered)
+        let long = DynamicRange.deliveredLongLabel(rendered, hdr10Plus: deliveredHDR10Plus)
+        if rendered == DynamicRange.hdr10, grade == DynamicRange.hdr10,
+           DynamicRange.hdr10PlusDelivery(deliveredHDR10Plus) == .notCarried,
+           DynamicRange.sourceIsHDR10Plus(hdr: source?.hdr, hdrFormat: source?.hdrFormat) {
+            return "HDR10 — HDR10+ metadata not carried"
+        }
         guard rendered != grade else { return "\(long) (rendering)" }
         let displayLoss = delivered != DynamicRange.sdr && !displayHDR
         let note: String

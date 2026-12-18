@@ -656,12 +656,14 @@ final class PlayerController: ObservableObject {
         if let range = hls.deliveredDynamicRange {
             deliveredRange = range
             deliveredDolbyVisionProfile = hls.deliveredDolbyVisionProfile
+            deliveredHDR10Plus = hls.deliveredHdr10Plus
         } else {
             effectiveProcessing = nil
             effectiveProcessingGeneration = nil
             adoptPlaybackEnhancement(nil)
             deliveredRange = decision.deliveredDynamicRange
             deliveredDolbyVisionProfile = decision.deliveredDolbyVisionProfile
+            deliveredHDR10Plus = decision.deliveredHdr10Plus
         }
     }
 
@@ -671,6 +673,13 @@ final class PlayerController: ObservableObject {
     /// `adoptSessionDelivery`. Read together they say "Dolby Vision, and it is
     /// Profile 8"; read apart they can say "Profile 8" over an HDR10 stream.
     @Published private(set) var deliveredDolbyVisionProfile: Int?
+    /// Whether the delivered HDR10 carries HDR10+ metadata (`copied`,
+    /// `carried`, `generated`, `not_carried`; nil = no answer).
+    ///
+    /// Label-only, like the profile beside it: every control decision stays on
+    /// `deliveredRange`. Moves with it in `adoptSessionDelivery`, and a session
+    /// that reports a range but omits this clears it.
+    @Published private(set) var deliveredHDR10Plus: String?
     @Published private(set) var isVOD = false
     /// The playback surface, as one projection of the player.
     ///
@@ -2005,6 +2014,7 @@ final class PlayerController: ObservableObject {
         effectiveProcessingGeneration = nil
         adoptPlaybackEnhancement(nil)
         deliveredRange = "sdr"
+        deliveredHDR10Plus = nil
         encoder = "offline"
         isVOD = true
         usesDirectTimeline = true
@@ -4627,6 +4637,7 @@ final class PlayerController: ObservableObject {
             adoptPlaybackEnhancement(nil)
             deliveredRange = decision.deliveredDynamicRange
             deliveredDolbyVisionProfile = decision.deliveredDolbyVisionProfile
+            deliveredHDR10Plus = decision.deliveredHdr10Plus
             let deliveryPath = try contextForFile(fileId).translatedDeliveryPath(decision.delivery?.url ?? decision.playUrl)
             activeMediaPath = clusterRelativeMediaPath(deliveryPath)
             activeMediaAuthenticated = true
