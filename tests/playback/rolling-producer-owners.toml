@@ -5074,11 +5074,11 @@ pattern = "(?<![:.\\w])spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd-playback/src/playback_control.rs" = 1
 # Promotion union: final count is measured after architectural conflict resolution.
 
-# Raw job spawns, counted across every crate's src/ and tests/ (not only
+# Raw job spawns, counted across every Rust file under crates/ (not only
 # module_roots). A raw `spawn_job_owned`/`spawn_job_custodied` child is a
 # plain Child: a dropped future releases what it holds before the reap. New
-# code uses `spawn_job_reaped` or the bounded primitive; see the reap-gap
-# design (effort E-9D4B6E79FD) for the remaining owners and their status.
+# code uses `spawn_job_reaped` (plurx-core process/reaped.rs) or the bounded
+# primitive.
 [[workspace_structures]]
 id = "raw-job-spawn"
 pattern = "\\bspawn_job_(?:owned|custodied)\\b"
@@ -5087,7 +5087,7 @@ must_catch = [
   "use plurx_core::process::spawn_job_owned as sjo;",
   "use plurx_core::process::{ChildWork, spawn_job_owned as sjo};",
   "let launch = crate::process_control::spawn_job_owned;",
-  "let (child, job) = spawn_job_custodied(&mut command, work, custody)?;",
+  "let (child, job) = spawn_job_custodied(&mut command, work)?;",
 ]
 [workspace_structures.occurrences]
 "crates/plurx-core/src/adaptive_resources/physical_graph.rs" = 2
