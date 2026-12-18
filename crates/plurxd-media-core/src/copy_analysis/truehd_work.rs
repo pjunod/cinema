@@ -42,7 +42,11 @@ pub(crate) async fn soundtrack_ready(
     }
     let key = demand.key()?;
     let prior = store
-        .latest_split_truehd_job(&key, node)
+        .latest_soundtrack_job(
+            plurx_core::store::background_jobs::SoundtrackProof::TrueHd,
+            &key,
+            node,
+        )
         .await
         .map_err(io::Error::other)?;
     if let Some(result) = issued {
@@ -160,14 +164,14 @@ pub async fn work_one(
     transcode: &TranscodeManager,
     node: &str,
 ) -> Result<(), StoreError> {
-    if !transcode.fragment_worker_may_start() || !authority.may_execute_job(KIND).await {
+    if !transcode.fragment_worker_may_start() {
         return Ok(());
     }
     let now = crate::clock::clock_ms();
     let candidates = store
         .job_candidates(CandidateQuery {
             node_id: node.into(),
-            kinds: vec![KIND],
+            kinds: vec![KIND, JobKind::AudioPacketPrepare],
             after: None,
             now_ms: now,
             limit: 16,
@@ -183,8 +187,10 @@ pub async fn work_one(
     static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let boot = BOOT.get_or_init(|| uuid::Uuid::new_v4().to_string());
     for candidate in candidates.jobs {
-        if !authority.may_execute_job(KIND).await {
-            break;
+        let kind = candidate.supported_payload()?.kind();
+        let packets = kind == JobKind::AudioPacketPrepare;
+        if (!packets && kind != KIND) || !authority.may_execute_job(kind).await {
+            continue;
         }
         let now = crate::clock::clock_ms();
         let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
@@ -196,7 +202,7 @@ pub async fn work_one(
                 node_id: node.into(),
                 boot_id: boot.clone(),
                 claim_id: uuid::Uuid::new_v4().to_string(),
-                kind: KIND,
+                kind,
                 payload_version: 1,
                 now_ms: now,
                 dispatched_at_ms: now,
@@ -207,14 +213,14 @@ pub async fn work_one(
             continue;
         };
         let token = job.token.clone().ok_or_else(|| {
-            StoreError::Task("claimed split TrueHD preparation has no token".into())
+            StoreError::Task("claimed soundtrack preparation has no token".into())
         })?;
         let active = ActiveBackgroundJob::start(
             Arc::clone(&store),
             Arc::clone(&authority),
             token,
             deadline,
-            KIND,
+            kind,
         )
         .await?;
         let fence = active.fence();
@@ -226,7 +232,7 @@ pub async fn work_one(
         )
         .await;
         if let Err(error) = result {
-            tracing::debug!(job_id = %job.id, %error, "split TrueHD preparation did not publish");
+            tracing::debug!(job_id = %job.id, %error, "soundtrack preparation did not publish");
             let now = crate::clock::clock_ms();
             let settlement = match error.kind() {
                 io::ErrorKind::Interrupted => JobSettlement::Yield {
@@ -235,10 +241,20 @@ pub async fn work_one(
                     not_before_ms: now.saturating_add(5_000),
                 },
                 io::ErrorKind::InvalidData => JobSettlement::Fail {
-                    error_code: "split_truehd_source_invalid".into(),
+                    error_code: (if packets {
+                        "audio_packet_source_invalid"
+                    } else {
+                        "split_truehd_source_invalid"
+                    })
+                    .into(),
                 },
                 _ => JobSettlement::Retry {
-                    error_code: "split_truehd_prepare_failed".into(),
+                    error_code: (if packets {
+                        "audio_packet_prepare_failed"
+                    } else {
+                        "split_truehd_prepare_failed"
+                    })
+                    .into(),
                     not_before_ms: now.saturating_add(30_000),
                 },
             };
@@ -316,6 +332,12 @@ async fn prepare_owned(
     transcode: &TranscodeManager,
     stop: &tokio_util::sync::CancellationToken,
 ) -> io::Result<()> {
+    if matches!(
+        job.supported_payload().map_err(io::Error::other)?,
+        JobPayload::AudioPacketPrepare { .. }
+    ) {
+        return super::packet_work::prepare(store, job, fence, transcode, stop).await;
+    }
     let JobPayload::SplitTrueHdPrepare {
         file_id,
         source_size,
@@ -434,7 +456,7 @@ async fn prepare_owned(
             artifact::ReadyTrueHdReader::open_cached(runtime, &demand_key, &witness).await?;
         }
         if !fence
-            .publish_split_truehd(&source_object_version, &demand_key, digest)
+            .publish_soundtrack(&source_object_version, &demand_key, digest)
             .await
             .map_err(io::Error::other)?
         {

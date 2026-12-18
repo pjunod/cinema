@@ -2143,8 +2143,11 @@ impl Encoding {
         source: &std::fs::File,
         held_probe: &str,
         stream: &plurx_core::domain::AudioStream,
+        manager: &crate::transcode::TranscodeManager,
+        file: &plurx_core::domain::MediaFile,
+        reporter: &str,
     ) -> bool {
-        self.probe_split_source_audio(source, held_probe, stream)
+        self.probe_split_source_audio(source, held_probe, stream, manager, file, reporter)
             .await
             .is_some()
     }
@@ -2154,6 +2157,9 @@ impl Encoding {
         source: &std::fs::File,
         held_probe: &str,
         stream: &plurx_core::domain::AudioStream,
+        manager: &crate::transcode::TranscodeManager,
+        file: &plurx_core::domain::MediaFile,
+        reporter: &str,
     ) -> Option<()> {
         let track = self.shared_audio.as_mut()?;
         let probe: serde_json::Value = serde_json::from_str(held_probe).ok()?;
@@ -2194,22 +2200,55 @@ impl Encoding {
         }
         let index = u32::try_from(observed.get("index")?.as_u64()?).ok()?;
         let time_base = observed.get("time_base")?.as_str()?;
-        let bytes = crate::ffmpeg::held_source_audio_packets(
-            source,
-            index,
-            Duration::from_secs(2),
-            64 * 1024 * 1024,
+        #[cfg(unix)]
+        let contract = crate::copy_analysis::packet_work::Contract {
+            stream: index,
+            ordinal: stream.index,
+            codec: codec.into(),
+            channels,
+            rate,
+            time_base: time_base.into(),
+            origin: self.source_clock.origin_microseconds(),
+            ticks: packet_ticks,
+            engine: reporter.to_owned(),
+        };
+        #[cfg(unix)]
+        let cached = crate::copy_analysis::packet_work::ready(
+            manager,
+            self.store.as_ref(),
+            file,
+            &self.source_object_version,
+            &contract,
+            false,
         )
         .await
-        .ok()?;
-        let evidence = source_audio_packet_evidence(
-            &bytes,
-            index,
-            time_base,
-            self.source_clock.origin_microseconds(),
-            packet_ticks,
-            rate,
-        )?;
+        .ok()
+        .flatten();
+        #[cfg(not(unix))]
+        let cached = {
+            let _ = (manager, file, reporter);
+            None
+        };
+        let evidence = if let Some(evidence) = cached {
+            evidence
+        } else {
+            let bytes = crate::ffmpeg::held_source_audio_packets(
+                source,
+                index,
+                Duration::from_secs(2),
+                64 * 1024 * 1024,
+            )
+            .await;
+            match bytes {
+              Ok(bytes)=>source_audio_packet_evidence(&bytes,index,time_base,self.source_clock.origin_microseconds(),packet_ticks,rate)?,
+              #[cfg(unix)]
+              Err(crate::ffmpeg::HeldPacketProbeError::Timeout | crate::ffmpeg::HeldPacketProbeError::OutputLimit)=>{
+                crate::copy_analysis::packet_work::ready(manager,self.store.as_ref(),file,&self.source_object_version,&contract,true).await
+                .inspect_err(|error|tracing::debug!(file_id=file.id,kind=?error.kind(),"packet preparation request unavailable")).ok()??
+              }
+              Err(_)=>return None,
+            }
+        };
         track
             .select_source_copy(plurx_core::transcode::VodSourceAudio::at_rate(
                 codec,

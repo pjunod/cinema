@@ -6,6 +6,8 @@
 #[cfg(all(test, target_os = "linux"))]
 mod gap_fill_tests;
 mod lease;
+#[cfg(unix)]
+pub(crate) mod packet_work;
 mod physical;
 #[cfg(test)]
 mod quarantine_tests;

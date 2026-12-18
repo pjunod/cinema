@@ -193,7 +193,7 @@ ORDER BY job.id
 );
 
 /// Closed metric labels: persisted unknown kinds never become labels.
-pub const JOB_METRIC_KINDS: [&str; 26] = [
+pub const JOB_METRIC_KINDS: [&str; 27] = [
     "transcode_prepare",
     "fragment_index_build",
     "artifact_hydrate",
@@ -220,6 +220,7 @@ pub const JOB_METRIC_KINDS: [&str; 26] = [
     "split_true_hd_prepare",
     "dv_levels_scan",
     "audio_equivalence_scan",
+    "audio_packet_prepare",
 ];
 pub const JOB_METRIC_STATES: [&str; 6] = [
     "queued",
@@ -337,6 +338,7 @@ pub fn job_group(kind: &str) -> &'static str {
         | "encoded_output_prepare"
         | "copy_output_prepare"
         | "split_true_hd_prepare"
+        | "audio_packet_prepare"
         | "artifact_hydrate"
         | "artifact_verify" => "prep",
         kind if kind.starts_with("dv_") => "dv",
@@ -365,7 +367,7 @@ macro_rules! job_group_sql {
         concat!(
             "(CASE WHEN ", $kind, " IN ('library_scan','metadata_refresh') THEN 'library'",
             " WHEN ", $kind, " IN ('fragment_index_build','fragment_index_publish','media_probe','semantic_embedding','audio_equivalence_scan') THEN 'analysis'",
-            " WHEN ", $kind, " IN ('transcode_prepare','encoded_output_prepare','copy_output_prepare','split_true_hd_prepare','artifact_hydrate','artifact_verify') THEN 'prep'",
+            " WHEN ", $kind, " IN ('transcode_prepare','encoded_output_prepare','copy_output_prepare','split_true_hd_prepare','audio_packet_prepare','artifact_hydrate','artifact_verify') THEN 'prep'",
             " WHEN substr(", $kind, ",1,3) = 'dv_' THEN 'dv'",
             " WHEN substr(", $kind, ",1,9) = 'subtitle_' THEN 'subtitles'",
             " ELSE 'housekeeping' END)"

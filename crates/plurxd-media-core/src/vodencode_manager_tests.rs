@@ -1828,6 +1828,185 @@ async fn assert_split_copy_reports_eac3(manager: &TranscodeManager, request: &Se
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
+    use crate::copy_analysis::{
+        packet_work::{ready, Contract},
+        truehd_work::work_one,
+    };
+    use plurx_core::{cluster::coordination::UnclusteredJobAuthority, store::SqliteStore};
+    let base = crate::test_tempdir().unwrap();
+    let raw = base.path().join("complete.eac3");
+    let source = base.path().join("packet.mkv");
+    assert!(std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:sample_rate=48000:duration=2",
+            "-c:a",
+            "eac3",
+            "-ac",
+            "6"
+        ])
+        .arg(&raw)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x96:rate=24:duration=2",
+            "-i"
+        ])
+        .arg(&raw)
+        .args([
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "copy"
+        ])
+        .arg(&source)
+        .status()
+        .unwrap()
+        .success());
+    let probe = plurx_core::scan::probe::probe(&source)
+        .await
+        .expect("real source probe");
+    let metadata = std::fs::metadata(&source).expect("source metadata");
+    let db = base.path().join("test.db");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&db).expect("store"));
+    let file_id =
+        seed_file_with_probe_at(&store, source.to_str().expect("path"), probe.clone()).await;
+    let file = store
+        .get_file(file_id)
+        .await
+        .expect("file")
+        .expect("seeded");
+    store
+        .upsert_file(
+            file.item_id,
+            source.to_str().expect("path"),
+            metadata.len() as i64,
+            metadata
+                .modified()
+                .expect("mtime")
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix mtime")
+                .as_secs() as i64,
+            &probe,
+        )
+        .await
+        .expect("attested source metadata");
+
+    let file = store.get_file(file_id).await.unwrap().unwrap();
+    let version = crate::fragment_index_cluster::inspect_source(&file)
+        .await
+        .unwrap();
+    let engine = crate::ffmpeg::ffmpeg_build().await;
+    let manager = TranscodeManager::new(
+        Arc::clone(&store),
+        base.path().join("manager"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    )
+    .with_cache(
+        base.path().join("cache"),
+        engine.clone(),
+        "packet-node".into(),
+    );
+    let mut contract = Contract {
+        stream: 1,
+        ordinal: 0,
+        codec: "eac3".into(),
+        channels: 6,
+        rate: 48000,
+        time_base: "1/1000".into(),
+        origin: 0,
+        ticks: 1536,
+        engine: crate::ffmpeg::EncodedExecutable::capture_program(&crate::ffmpeg::ffprobe_bin())
+            .await
+            .unwrap()
+            .digest,
+    };
+    for _ in 0..2 {
+        assert!(
+            ready(&manager, store.as_ref(), &file, &version, &contract, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    work_one(
+        Arc::clone(&store),
+        Arc::new(UnclusteredJobAuthority),
+        &manager,
+        "packet-node",
+    )
+    .await
+    .unwrap();
+    let found = ready(&manager, store.as_ref(), &file, &version, &contract, false)
+        .await
+        .unwrap()
+        .expect("published source packets");
+    let raw = std::fs::read(raw).unwrap();
+    let mut cursor = 0;
+    for (hash, len) in &found.packets {
+        use sha2::Digest;
+        let next = cursor + *len as usize;
+        assert_eq!(
+            *hash,
+            <[u8; 32]>::from(sha2::Sha256::digest(&raw[cursor..next]))
+        );
+        cursor = next;
+    }
+    assert_eq!(cursor, raw.len());
+    contract.origin += 32000;
+    assert!(
+        ready(&manager, store.as_ref(), &file, &version, &contract, false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    contract.origin = 0;
+    assert!(ready(
+        &manager,
+        store.as_ref(),
+        &file,
+        "different-version",
+        &contract,
+        false
+    )
+    .await
+    .unwrap()
+    .is_none());
+    let directory = manager.runtime_cache_dir().join("split-truehd/packets");
+    let files = std::fs::read_dir(directory).unwrap().collect::<Vec<_>>();
+    assert_eq!(files.len(), 1);
+    std::fs::write(files[0].as_ref().unwrap().path(), b"truncated").unwrap();
+    assert!(
+        ready(&manager, store.as_ref(), &file, &version, &contract, true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: bool) {
     use crate::transcode::VodCopyLayout;
     use plurx_core::fmp4::{FragmentReader, Unit};
