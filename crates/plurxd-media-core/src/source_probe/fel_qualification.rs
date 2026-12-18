@@ -20,6 +20,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
@@ -256,6 +257,21 @@ pub(crate) struct Sample<'a> {
     /// Foreground work, a job cancel or shutdown: every stage kills and reaps
     /// its children and returns.
     pub(crate) cancel: tokio_util::sync::CancellationToken,
+    /// What the measurement is charged (its reconstruction slot and the
+    /// job's admission extension). Every stage's child group holds a clone
+    /// until its children are reaped, so an abandoned measurement cannot
+    /// release the charge while a child may still run. `None` in fixtures
+    /// that measure outside a qualification.
+    pub(crate) charge: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl Sample<'_> {
+    /// Charge `group` with this measurement until its children are reaped.
+    fn charge_group(&self, group: &mut child_group::Group) {
+        if let Some(charge) = &self.charge {
+            group.hold_until_reaped(Arc::clone(charge));
+        }
+    }
 }
 
 /// The pooled active-picture deltas of every window, and each window's score.
@@ -789,7 +805,7 @@ async fn render_owned(
     } else {
         "Dolby Vision FEL qualification sample"
     };
-    let group =
+    let mut group =
         plurx_core::process::source_lifetime::mediated(child_group::Group::start_with_manifest(
             &mut helper,
             &sample.cancel,
@@ -797,6 +813,7 @@ async fn render_owned(
             helper_manifest,
         ))
         .await?;
+    sample.charge_group(&mut group);
     stage.group = Some(group);
     // The command's prepared hook pins the output writer until it is dropped.
     drop(helper);
@@ -1015,7 +1032,7 @@ async fn decode(sample: &Sample<'_>, encoded: &Path) -> Result<Vec<Lattice>, Str
                 ArgumentProfile::Ffmpeg { drm_device: None },
             )
             .map_err(|error| error.to_string())?;
-    let group =
+    let mut group =
         plurx_core::process::source_lifetime::mediated(child_group::Group::start_with_manifest(
             &mut command,
             &sample.cancel,
@@ -1023,6 +1040,7 @@ async fn decode(sample: &Sample<'_>, encoded: &Path) -> Result<Vec<Lattice>, Str
             manifest,
         ))
         .await?;
+    sample.charge_group(&mut group);
     stage.group = Some(group);
     let group = stage.group.as_mut().expect("owned decoder group");
     let (guard, id, children) = group.parts();
@@ -1217,7 +1235,7 @@ pub(super) async fn qualify_if_due(
     file: &plurx_core::domain::MediaFile,
     document: &str,
     tools: &crate::vodencode::dv_runtime::ToolSet,
-    admission: &crate::fragment_admission::FragmentAdmission,
+    admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Qualification, String> {
     qualify_maintenance_if_due(
@@ -1239,7 +1257,7 @@ pub(super) async fn qualify_maintenance_if_due(
     file: &plurx_core::domain::MediaFile,
     document: &str,
     tools: &crate::vodencode::dv_runtime::ToolSet,
-    admission: &crate::fragment_admission::FragmentAdmission,
+    admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     cancel: &tokio_util::sync::CancellationToken,
     maintenance: MaintenanceRecipe<'_>,
     progress: Option<&dyn crate::analysis_progress::AnalysisProgressSink>,
@@ -1265,7 +1283,7 @@ pub(super) async fn qualify_requested_if_due(
     file: &plurx_core::domain::MediaFile,
     document: &str,
     tools: &crate::vodencode::dv_runtime::ToolSet,
-    admission: &crate::fragment_admission::FragmentAdmission,
+    admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     cancel: &tokio_util::sync::CancellationToken,
     recipe_identity: &str,
     progress: Option<&dyn crate::analysis_progress::AnalysisProgressSink>,
@@ -1289,7 +1307,7 @@ async fn qualify_due(
     file: &plurx_core::domain::MediaFile,
     document: &str,
     tools: &crate::vodencode::dv_runtime::ToolSet,
-    admission: &crate::fragment_admission::FragmentAdmission,
+    admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     cancel: &tokio_util::sync::CancellationToken,
     (requested_recipe, maintenance): (Option<&str>, MaintenanceRecipe<'_>),
     progress: Option<&dyn crate::analysis_progress::AnalysisProgressSink>,
@@ -1339,13 +1357,13 @@ async fn qualify_due(
     .await
 }
 
-/// Releases the title job's admission extension when the qualification ends.
-struct Extension<'a>(&'a crate::fragment_admission::FragmentAdmission);
-
-impl Drop for Extension<'_> {
-    fn drop(&mut self) {
-        self.0.release_extension();
-    }
+/// What one measurement is charged: the title job's admission extension
+/// and the node's reconstruction slot. Shared by every stage's child group
+/// and released when the last of them is reaped (extension first, then the
+/// slot, as the fields drop).
+struct Charge {
+    _extension: crate::fragment_admission::ExtensionGuard,
+    _slot: crate::transcode::QualificationSlot,
 }
 
 /// [`qualify_if_due`] with its renderer and measurement given.
@@ -1355,7 +1373,7 @@ async fn qualify_with(
     file: &plurx_core::domain::MediaFile,
     document: &str,
     renderer: &Renderer<'_>,
-    admission: &crate::fragment_admission::FragmentAdmission,
+    admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     cancel: &tokio_util::sync::CancellationToken,
     measurer: Measurer,
 ) -> Result<Qualification, String> {
@@ -1379,7 +1397,7 @@ async fn qualify_with_mode(
     file: &plurx_core::domain::MediaFile,
     document: &str,
     renderer: &Renderer<'_>,
-    admission: &crate::fragment_admission::FragmentAdmission,
+    admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     cancel: &tokio_util::sync::CancellationToken,
     measurer: Measurer,
     (requested_recipes, maintenance): (Option<&[String]>, MaintenanceRecipe<'_>),
@@ -1520,13 +1538,17 @@ async fn qualify_with_mode(
             return Ok(Qualification::Busy);
         }
     };
+    // Owned at once, with nothing fallible between the admit and the guard.
+    let charge = Arc::new(Charge {
+        _extension: admission.extension_guard(),
+        _slot: slot,
+    });
     // A render slot is held: the measurement starts here, not at the due
     // checks above, which settle most titles without rendering anything.
     crate::analysis_progress::report_stage(
         progress,
         crate::analysis_progress::dv_title_stage::RENDER_AND_COMPARE,
     );
-    let extension = Extension(admission);
     let source = crate::fragment_index_cluster::open_source_playback_fence(file, None).await?;
     let mut environment = renderer.env.clone();
     if decode == RendererDecode::Gpu {
@@ -1555,6 +1577,7 @@ async fn qualify_with_mode(
         runtime_cache: deps.runtime_cache,
         decode,
         cancel: cancel.clone(),
+        charge: Some(Arc::clone(&charge) as Arc<dyn std::any::Any + Send + Sync>),
     };
     let started = std::time::Instant::now();
     let mut measured = measurer(&sample).await?;
@@ -1593,11 +1616,12 @@ async fn qualify_with_mode(
     };
     // A persisted verdict is readiness for a foreground continuation. No
     // measurement child remains, and its GPU/CPU claim must be gone before
-    // another task can read that readiness from the replicated store.
+    // another task can read that readiness from the replicated store: every
+    // stage group was closed and reaped, so this is the last clone of the
+    // charge, and a clone still held elsewhere means a child may outlive it.
     drop(sample);
     drop(source);
-    drop(extension);
-    drop(slot);
+    drop(Arc::into_inner(charge).ok_or("a FEL measurement child outlived its stage")?);
     let stored = deps
         .store
         .put_dv_fel_verdict(
@@ -2511,11 +2535,13 @@ mod tests {
             .fel_identity_for_encoder(&tools.fel_reconstruction_identity(), encoder)
             .await
             .expect("physical encoder identity");
-        let admission = state
-            .transcode
-            .admit_dv_title(false)
-            .await
-            .expect("real graph resource admission");
+        let admission = Arc::new(
+            state
+                .transcode
+                .admit_dv_title(false)
+                .await
+                .expect("real graph resource admission"),
+        );
         let token = tokio_util::sync::CancellationToken::new();
         let request = state.transcode.foreground_source_request(
             &file,
@@ -2597,11 +2623,13 @@ mod tests {
             let dir = crate::test_tempdir().expect("thread admission scratch");
             let (state, file, document) =
                 qualification_fixture_with_threads(dir.path(), threads).await;
-            let admission = state
-                .transcode
-                .admit_dv_title(false)
-                .await
-                .expect("admit the one-thread title worker");
+            let admission = Arc::new(
+                state
+                    .transcode
+                    .admit_dv_title(false)
+                    .await
+                    .expect("admit the one-thread title worker"),
+            );
             let renderer_path = dir.path().join("renderer");
             let renderer = Renderer {
                 scanner: "a".repeat(64),
@@ -2795,11 +2823,13 @@ mod tests {
     async fn a_renderer_content_refusal_is_stored_and_not_measured_again() {
         let dir = crate::test_tempdir().expect("scratch");
         let (state, file, document) = qualification_fixture(dir.path()).await;
-        let admission = state
-            .transcode
-            .admit_dv_title(false)
-            .await
-            .expect("title admission");
+        let admission = Arc::new(
+            state
+                .transcode
+                .admit_dv_title(false)
+                .await
+                .expect("title admission"),
+        );
         let renderer_path = dir.path().join("renderer");
         let renderer = Renderer {
             scanner: "a".repeat(64),
@@ -2855,11 +2885,13 @@ mod tests {
     async fn live_qualification_does_not_invent_a_recipe_after_request_consumption() {
         let dir = crate::test_tempdir().expect("scratch");
         let (state, file, document) = qualification_fixture(dir.path()).await;
-        let admission = state
-            .transcode
-            .admit_dv_title(true)
-            .await
-            .expect("live admission");
+        let admission = Arc::new(
+            state
+                .transcode
+                .admit_dv_title(true)
+                .await
+                .expect("live admission"),
+        );
         let renderer_path = dir.path().join("renderer");
         let renderer = Renderer {
             scanner: "a".repeat(64),
@@ -2919,11 +2951,13 @@ mod tests {
         }
         let dir = crate::test_tempdir().expect("scratch");
         let (state, file, document) = qualification_fixture(dir.path()).await;
-        let admission = state
-            .transcode
-            .admit_dv_title(true)
-            .await
-            .expect("live admission");
+        let admission = Arc::new(
+            state
+                .transcode
+                .admit_dv_title(true)
+                .await
+                .expect("live admission"),
+        );
         let path = dir.path().join("renderer");
         let renderer = Renderer {
             scanner: "a".repeat(64),
@@ -3003,11 +3037,13 @@ mod tests {
         use plurx_core::transcode::dv_processing::DvDestination;
         let dir = crate::test_tempdir().expect("scratch");
         let (state, file, document) = qualification_fixture(dir.path()).await;
-        let admission = state
-            .transcode
-            .admit_dv_title(false)
-            .await
-            .expect("title admission");
+        let admission = Arc::new(
+            state
+                .transcode
+                .admit_dv_title(false)
+                .await
+                .expect("title admission"),
+        );
         let renderer_path = dir.path().join("renderer");
         let renderer = Renderer {
             scanner: "a".repeat(64),
@@ -3063,6 +3099,259 @@ mod tests {
         assert!(!stored.contains(q::VARIANTS_KEY));
         assert_eq!(q::pending_recipes(&stored, file.size, file.mtime).len(), 1);
     }
+    /// The group leader and reaper signal of a measurement abandoned
+    /// mid-stage, one per test that uses [`abandoned_measurement`].
+    type Abandoned = std::sync::Mutex<Option<(i32, tokio::sync::oneshot::Receiver<()>)>>;
+    static ABANDONED: [Abandoned; 2] = [std::sync::Mutex::new(None), std::sync::Mutex::new(None)];
+
+    /// A stage that starts a real child group charged with the measurement
+    /// and never finishes: its owner abandons it (a panic, an aborted task,
+    /// a caller's `select!`), not a cooperative cancel.
+    fn abandoned_measurement<'a, const N: usize>(
+        sample: &'a Sample<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Measurement, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command
+                .args(["-c", "sleep 30 & wait"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut group = child_group::Group::start(
+                &mut command,
+                &tokio_util::sync::CancellationToken::new(),
+                ChildWork::background("abandoned FEL measurement fixture"),
+            )
+            .await?;
+            sample.charge_group(&mut group);
+            let (_, id, _) = group.parts();
+            let reaped = group.on_reaped();
+            *ABANDONED[N].lock().expect("abandoned") = Some((id, reaped));
+            let _group = group;
+            std::future::pending::<Result<Measurement, String>>().await
+        })
+    }
+
+    /// Drive `qualification` until its stage has started, then drop it
+    /// there. Returns the stage's group leader and reaper signal.
+    async fn abandon<const N: usize>(
+        qualification: impl std::future::Future<Output = Result<Qualification, String>>,
+    ) -> (i32, tokio::sync::oneshot::Receiver<()>) {
+        let mut qualification = std::pin::pin!(qualification);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    outcome = &mut qualification => panic!("the stage never returns: {outcome:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+                if let Some(started) = ABANDONED[N].lock().expect("abandoned").take() {
+                    return started;
+                }
+            }
+        })
+        .await
+        .expect("the stage started its group")
+    }
+
+    fn alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes whether the unreaped pid exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// An abandoned qualification keeps the node's reconstruction slot and
+    /// its job's admission extension until its stage's children are reaped,
+    /// then the reaper releases both.
+    #[tokio::test]
+    async fn an_abandoned_qualification_keeps_its_slot_and_extension_until_its_children_are_reaped()
+    {
+        let dir = crate::test_tempdir().expect("scratch");
+        let (state, file, document) = qualification_fixture(dir.path()).await;
+        let admission = Arc::new(
+            state
+                .transcode
+                .admit_dv_title(false)
+                .await
+                .expect("title admission"),
+        );
+        let renderer_path = dir.path().join("renderer");
+        let renderer = Renderer {
+            scanner: "a".repeat(64),
+            path: &renderer_path,
+            tools: None,
+            env: Vec::new(),
+            decode: RendererDecode::Gpu,
+        };
+        let token = tokio_util::sync::CancellationToken::new();
+        let (pid, reaped) = abandon::<0>(qualify_with(
+            state.deps(),
+            &file,
+            &document,
+            &renderer,
+            &admission,
+            &token,
+            abandoned_measurement::<0>,
+        ))
+        .await;
+        // The future is gone; on this current-thread runtime the reaper has
+        // not run yet, so nothing may have been released at the drop.
+        assert!(
+            state
+                .transcode
+                .try_qualification_slot(tokio_util::sync::CancellationToken::new())
+                .is_none(),
+            "the slot is held while the abandoned child is unreaped"
+        );
+        assert!(
+            admission.has_extension(),
+            "the extension is held while the abandoned child is unreaped"
+        );
+        tokio::time::timeout(Duration::from_secs(10), reaped)
+            .await
+            .expect("reaped promptly")
+            .expect("reaper finished");
+        assert!(!alive(pid), "the leader was reaped");
+        assert!(
+            !admission.has_extension(),
+            "the reaper released the extension"
+        );
+        let slot = state
+            .transcode
+            .try_qualification_slot(tokio_util::sync::CancellationToken::new())
+            .expect("the reaper released the slot");
+        drop(slot);
+        assert!(
+            !state
+                .transcode
+                .live_reconstruction_facts()
+                .await
+                .held_by_qualification
+        );
+        let stored = state
+            .store
+            .get_file_probe_json(file.id)
+            .await
+            .expect("probe")
+            .expect("probe");
+        assert!(!stored.contains(q::PROBE_KEY), "no verdict was stored");
+    }
+
+    /// A live play that arrives right after a qualification was abandoned
+    /// gets the slot from the reaper within its yield window, and only once
+    /// the abandoned graph is gone, never beside it.
+    #[tokio::test]
+    async fn a_live_play_after_an_abandoned_qualification_gets_the_slot_once_its_graph_is_reaped() {
+        use plurx_core::transcode::dv_processing::DvDestination;
+        let dir = crate::test_tempdir().expect("scratch");
+        let (state, file, document) = qualification_fixture(dir.path()).await;
+        let admission = Arc::new(
+            state
+                .transcode
+                .admit_dv_title(false)
+                .await
+                .expect("title admission"),
+        );
+        let renderer_path = dir.path().join("renderer");
+        let renderer = Renderer {
+            scanner: "a".repeat(64),
+            path: &renderer_path,
+            tools: None,
+            env: Vec::new(),
+            decode: RendererDecode::Gpu,
+        };
+        let token = tokio_util::sync::CancellationToken::new();
+        let (pid, _reaped) = abandon::<1>(qualify_with(
+            state.deps(),
+            &file,
+            &document,
+            &renderer,
+            &admission,
+            &token,
+            abandoned_measurement::<1>,
+        ))
+        .await;
+        let played = tokio::time::timeout(
+            crate::transcode::QUALIFICATION_SLOT_YIELD,
+            state
+                .transcode
+                .acquire_reconstruction_slot(DvDestination::Profile81),
+        )
+        .await
+        .expect("the play is answered within its yield window")
+        .expect("the play takes the slot");
+        assert!(played.is_some(), "the reaper released the slot to the play");
+        assert!(
+            !alive(pid),
+            "the play got the slot only after the abandoned graph was reaped"
+        );
+        assert!(
+            token.is_cancelled(),
+            "the play asked the qualification to yield"
+        );
+        assert!(!admission.has_extension());
+    }
+
+    /// The charge must be sole-owned before a verdict is stored: a stage
+    /// that leaked a clone (a child that may outlive it) fails the
+    /// measurement and stores nothing.
+    #[tokio::test]
+    async fn a_leaked_measurement_charge_stores_no_verdict() {
+        static LEAKED: std::sync::Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>> =
+            std::sync::Mutex::new(None);
+        fn leaking_measurement<'a>(
+            sample: &'a Sample<'a>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Measurement, String>> + Send + 'a>,
+        > {
+            *LEAKED.lock().expect("leaked") = sample.charge.clone();
+            slow_measurement(sample)
+        }
+        let dir = crate::test_tempdir().expect("scratch");
+        let (state, file, document) = qualification_fixture(dir.path()).await;
+        let admission = Arc::new(
+            state
+                .transcode
+                .admit_dv_title(false)
+                .await
+                .expect("title admission"),
+        );
+        let renderer_path = dir.path().join("renderer");
+        let renderer = Renderer {
+            scanner: "a".repeat(64),
+            path: &renderer_path,
+            tools: None,
+            env: Vec::new(),
+            decode: RendererDecode::Gpu,
+        };
+        let outcome = qualify_with(
+            state.deps(),
+            &file,
+            &document,
+            &renderer,
+            &admission,
+            &tokio_util::sync::CancellationToken::new(),
+            leaking_measurement,
+        )
+        .await;
+        assert!(outcome.is_err(), "{outcome:?}");
+        let stored = state
+            .store
+            .get_file_probe_json(file.id)
+            .await
+            .expect("probe")
+            .expect("probe");
+        assert!(!stored.contains(q::PROBE_KEY), "no verdict was stored");
+        assert_eq!(q::pending_recipes(&stored, file.size, file.mtime).len(), 1);
+        assert!(admission.has_extension(), "the leaked clone still holds it");
+        drop(LEAKED.lock().expect("leaked").take());
+        assert!(!admission.has_extension());
+        assert!(state
+            .transcode
+            .try_qualification_slot(tokio_util::sync::CancellationToken::new())
+            .is_some());
+    }
+
     #[tokio::test]
     async fn a_busy_reduced_recipe_remains_pending_then_executes_its_exact_output() {
         fn reduced_measurement<'a>(
@@ -3085,11 +3374,13 @@ mod tests {
         }
         let dir = crate::test_tempdir().expect("scratch");
         let (state, file, document) = qualification_fixture(dir.path()).await;
-        let admission = state
-            .transcode
-            .admit_dv_title(false)
-            .await
-            .expect("title admission");
+        let admission = Arc::new(
+            state
+                .transcode
+                .admit_dv_title(false)
+                .await
+                .expect("title admission"),
+        );
         let path = dir.path().join("renderer");
         let renderer = Renderer {
             scanner: "a".repeat(64),
@@ -3192,11 +3483,13 @@ mod tests {
     async fn native_prewarm_drains_other_local_recipes_after_its_receipt() {
         let dir = crate::test_tempdir().expect("scratch");
         let (state, file, document) = qualification_fixture(dir.path()).await;
-        let admission = state
-            .transcode
-            .admit_dv_title(false)
-            .await
-            .expect("ordinary slot");
+        let admission = Arc::new(
+            state
+                .transcode
+                .admit_dv_title(false)
+                .await
+                .expect("ordinary slot"),
+        );
         let path = dir.path().join("renderer");
         let renderer = Renderer {
             scanner: "a".repeat(64),
@@ -3329,11 +3622,13 @@ mod tests {
         }
         let dir = crate::test_tempdir().expect("scratch");
         let (state, file, document) = qualification_fixture(dir.path()).await;
-        let admission = state
-            .transcode
-            .admit_dv_title(false)
-            .await
-            .expect("title admission");
+        let admission = Arc::new(
+            state
+                .transcode
+                .admit_dv_title(false)
+                .await
+                .expect("title admission"),
+        );
         let path = dir.path().join("renderer");
         let renderer = Renderer {
             scanner: "a".repeat(64),
@@ -3636,6 +3931,7 @@ while True:
                         runtime_cache: &root,
                         decode: RendererDecode::Software,
                         cancel: worker_cancel,
+                        charge: None,
                     };
                     let mut stage = QualificationStage::new(Some(input));
                     let measured = broker_measurement(&sample, &mut stage).await;
@@ -3807,6 +4103,7 @@ while True:
             runtime_cache: &fixture_root,
             decode: RendererDecode::Software,
             cancel: tokio_util::sync::CancellationToken::new(),
+            charge: None,
         };
         let pictures = decode(&sample, &encoded).await;
         input

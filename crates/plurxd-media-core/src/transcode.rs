@@ -609,6 +609,10 @@ pub(crate) const FEL_STALE_PASS_INTERVAL: std::time::Duration =
 /// How long a live reconstructed 8.1 waits for a FEL qualification it has
 /// asked to yield the worker's reconstruction slot. The qualification kills
 /// and reaps its window children on the signal; that is well under a second.
+/// The slot comes back only once those children are reaped, also when the
+/// measurement was abandoned (its reaper releases it), so a child that will
+/// not die costs the play its reconstructed start rather than running a
+/// second graph beside it.
 #[cfg(target_os = "linux")]
 pub(crate) const QUALIFICATION_SLOT_YIELD: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -617,6 +621,10 @@ pub(crate) const QUALIFICATION_SLOT_YIELD: std::time::Duration = std::time::Dura
 /// own cancellation) and waits for the permit. The permit is released before
 /// the registration is cleared, so a racing play never sees a taken slot
 /// with no one to ask.
+///
+/// It is held until every child of the measurement is reaped: the stage
+/// groups carry it, and an abandoned measurement's detached reaper releases
+/// it only after the reap, never at the drop of the qualification future.
 #[cfg(target_os = "linux")]
 pub(crate) struct QualificationSlot {
     permit: Option<tokio::sync::OwnedSemaphorePermit>,

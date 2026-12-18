@@ -434,16 +434,9 @@ pub(super) struct NativeFelHeadObject {
     len: usize,
 }
 
-struct HeadExtension<'a>(&'a FragmentAdmission);
-impl Drop for HeadExtension<'_> {
-    fn drop(&mut self) {
-        self.0.release_extension();
-    }
-}
-
-struct HeadRenderAdmission<'a> {
+struct HeadRenderAdmission {
     permit: crate::vodencode::EncodePermit,
-    _extension: HeadExtension<'a>,
+    _extension: crate::fragment_admission::ExtensionGuard,
     _slot: QualificationSlot,
 }
 
@@ -453,7 +446,7 @@ impl TranscodeManager {
         file: &MediaFile,
         source_version: &str,
         tools: Arc<crate::vodencode::dv_runtime::ToolSet>,
-        admission: &FragmentAdmission,
+        admission: &Arc<FragmentAdmission>,
         cancel: &CancellationToken,
     ) -> Result<(), String> {
         if !self.native_fel_head_is_target(file.id)
@@ -503,7 +496,7 @@ impl TranscodeManager {
             permit: self
                 .extend_fragment_admission(admission, &recipe.admission, Some(1))
                 .await?,
-            _extension: HeadExtension(admission),
+            _extension: admission.extension_guard(),
             _slot: slot,
         };
         let observed = self
@@ -574,7 +567,7 @@ impl TranscodeManager {
         file: &MediaFile,
         recipe: HeadRenderRecipe,
         observed: &ObservedHead,
-        admission: &HeadRenderAdmission<'_>,
+        admission: &HeadRenderAdmission,
         cancel: &CancellationToken,
     ) -> Result<NativeFelHead, String> {
         use sha2::Digest;

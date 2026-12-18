@@ -1764,6 +1764,7 @@ pattern = "ServingAuthority"
 # 0 -> 1 in retirement.rs (#2393 terminal producer verdict): the verdict ledger's context holds the existing ServingAuthority
 # and records nothing without an admitted generation. It projects authority; it owns none.
 [module_symbols.occurrences]
+"crates/plurxd-admission/src/fragment_admission.rs" = 1
 "crates/plurxd-cluster/src/cluster.rs" = 2
 "crates/plurxd-cluster/src/serving_fence.rs" = 8
 "crates/plurxd-http/src/http/hls/control.rs" = 2
@@ -3417,7 +3418,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # spawn_blocking task it awaits before returning, as levels_work does.
 "crates/plurxd-media-core/src/source_probe/equivalence_work.rs" = 1
 "crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 6
-"crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 1
 "crates/plurxd-media-core/src/source_probe/levels_work.rs" = 1
 "crates/plurxd-media-core/src/source_probe/m7_candidate/production.rs" = 1
 "crates/plurxd-media-core/src/source_probe/m7_comparison.rs" = 1
@@ -4990,6 +4990,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd-media-core/src/media_sessions.rs" = 2
 "crates/plurxd-media-core/src/pgs_overlay.rs" = 1
 "crates/plurxd-media-core/src/prodrun.rs" = 3
+"crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 1
 "crates/plurxd-media-core/src/source_probe/levels_work.rs" = 1
 "crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 1
 "crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 1
@@ -5497,8 +5498,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/source_input.rs" = 2
 "crates/plurxd-media-core/src/source_input/tests.rs" = 14
 "crates/plurxd-media-core/src/source_probe.rs" = 17
-"crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 21
-"crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 2
+"crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 25
+"crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 4
 "crates/plurxd-media-core/src/source_probe/refit_work_tests.rs" = 6
 "crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 20
 "crates/plurxd-media-core/src/subtitle_models/admitted_work/tests.rs" = 4
@@ -7993,7 +7994,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # and window (awaited, bounded output and wall time) plus three test-only
 # fixture and version commands, as levels_work does.
 "crates/plurxd-media-core/src/source_probe/equivalence_work.rs" = 4
-"crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 10
+"crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 11
+"crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 1
 "crates/plurxd-media-core/src/source_probe/levels_work.rs" = 3
 "crates/plurxd-media-core/src/source_probe/m7_candidate/production.rs" = 3
 "crates/plurxd-media-core/src/source_probe/m7_comparison.rs" = 1
@@ -8284,6 +8286,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # and status() fixtures; the production child spawns via producer_spawn).
 "crates/plurxd-media-core/src/source_probe/equivalence_work.rs" = 3
 "crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 2
+"crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 1
 "crates/plurxd-media-core/src/source_probe/levels_work.rs" = 2
 "crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 2
 "crates/plurxd-media-core/src/subtitle_models/artifacts.rs" = 2
@@ -9684,7 +9687,8 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurxd-media-core/src/producer_spawn.rs" = 1
 "crates/plurxd-media-core/src/sharing_connection_custody.rs" = 1
 "crates/plurxd-media-core/src/source_custody.rs" = 2
-"crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 4
+"crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 1
+"crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 5
 "crates/plurxd-media-core/src/source_probe/m7_title.rs" = 1
 "crates/plurxd-media-core/src/subtitle_ride_along.rs" = 1
 "crates/plurxd-media-core/src/subtitle_transcription.rs" = 1
@@ -9913,7 +9917,8 @@ pattern = "kill_on_drop\\s*\\("
 "crates/plurxd-media-core/src/source_input/tests.rs" = 1
 "crates/plurxd-media-core/src/source_probe/dv_refit.rs" = 2
 "crates/plurxd-media-core/src/source_probe/dv_title.rs" = 1
-"crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 6
+"crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 7
+"crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 1
 "crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 1
 "crates/plurxd-media-core/src/subtitle_ride_along.rs" = 1
 "crates/plurxd-media-core/src/subtitle_transcription.rs" = 1
