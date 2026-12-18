@@ -677,12 +677,19 @@ async fn wait_for_remote_file(
     }
 }
 
-fn analysis_history_has_ready_index(history: &Value, file_id: &str) -> bool {
+fn analysis_request_has_local_index(job: &Value) -> bool {
+    // The cache-keyed worker can be cancelled after the targeted analysis
+    // request published its local artifact. Follow the durable request.
+    job["request_state"] == "ready" && job["preparation"]["local_available"] == true
+}
+
+fn analysis_history_has_ready_index(history: &Value, file_id: &str, request_id: &str) -> bool {
     history["rows"].as_array().is_some_and(|rows| {
         rows.iter().any(|row| {
             row["file_id"] == file_id
+                && row["request_id"] == request_id
                 && row["component"] == "fragment_index"
-                && row["state"] == "ready"
+                && row["request_state"] == "ready"
         })
     })
 }
@@ -765,7 +772,7 @@ async fn prepare_fragment_index_on_voter(
             .json::<Value>()
             .await
             .expect("analysis job JSON");
-        if job["state"] == "published" && job["preparation"]["local_available"] == true {
+        if analysis_request_has_local_index(&job) {
             let item = client
                 .get(format!("{base}/api/v1/items/{item_id}"))
                 .bearer_auth(token)
@@ -860,13 +867,22 @@ fn strip_ansi_csi(input: &str) -> String {
 #[test]
 fn fragment_index_readiness_requires_the_exact_published_file() {
     let mut history = json!({"rows": [
-        {"file_id":"11", "component":"fragment_index", "state":"ready"},
-        {"file_id":"1", "component":"skip_markers", "state":"ready"},
-        {"file_id":"1", "component":"fragment_index", "state":"running"},
+        {"file_id":"11", "request_id":"target", "component":"fragment_index", "request_state":"ready"},
+        {"file_id":"1", "request_id":"other", "component":"fragment_index", "request_state":"ready"},
+        {"file_id":"1", "request_id":"target", "component":"skip_markers", "request_state":"ready"},
+        {"file_id":"1", "request_id":"target", "component":"fragment_index",
+         "request_state":"running", "state":"ready"},
     ]});
-    assert!(!analysis_history_has_ready_index(&history, "1"));
-    history["rows"][2]["state"] = json!("ready");
-    assert!(analysis_history_has_ready_index(&history, "1"));
+    assert!(!analysis_history_has_ready_index(&history, "1", "target"));
+    history["rows"][3]["request_state"] = json!("ready");
+    history["rows"][3]["state"] = json!("cancelled");
+    assert!(analysis_history_has_ready_index(&history, "1", "target"));
+
+    let mut detail = json!({"request_state":"ready", "state":"canceled",
+                            "preparation":{"local_available":false}});
+    assert!(!analysis_request_has_local_index(&detail));
+    detail["preparation"]["local_available"] = json!(true);
+    assert!(analysis_request_has_local_index(&detail));
 }
 
 #[test]
@@ -3385,7 +3401,8 @@ async fn measure_create_shapes() -> Result<(), String> {
             .json::<Value>()
             .await
             .expect("analysis job JSON");
-        if job["state"] == "published" && job["preparation"]["local_available"] == true {
+        let request_state = job["request_state"].as_str();
+        if analysis_request_has_local_index(&job) {
             let item = client
                 .get(&item_url)
                 .bearer_auth(&token)
@@ -3406,7 +3423,7 @@ async fn measure_create_shapes() -> Result<(), String> {
             let history = client
                 .get(&history_url)
                 .bearer_auth(&token)
-                .query(&[("q", indexed_file_id.as_str()), ("state", "published")])
+                .query(&[("q", request_id)])
                 .send()
                 .await
                 .expect("read the follower's durable analysis history")
@@ -3415,13 +3432,12 @@ async fn measure_create_shapes() -> Result<(), String> {
                 .json::<Value>()
                 .await
                 .expect("analysis history JSON");
-            if indexed && analysis_history_has_ready_index(&history, &indexed_file_id) {
+            if indexed && analysis_history_has_ready_index(&history, &indexed_file_id, request_id) {
                 break;
             }
         }
         assert!(
-            Instant::now() < deadline
-                && !matches!(job["state"].as_str(), Some("failed" | "canceled" | "stale")),
+            Instant::now() < deadline && !matches!(request_state, Some("failed" | "cancelled")),
             "the follower did not receive the indexed fixture: {job}\n{}",
             node_b.diagnostics(),
         );
