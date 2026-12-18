@@ -113,6 +113,50 @@ def original_config(container, command, environment):
     return ""
 
 
+def compose_inputs(labels):
+    """The running service's Compose inputs, as Compose recorded them.
+
+    Returns the project directory and the files to reproduce its hash with.
+    Refuses, naming every missing file, when the recorded inputs no longer
+    exist: the service hash cannot be reproduced without them.
+    """
+    deploy = Path(labels["com.docker.compose.project.working_dir"]).resolve()
+    files, missing = [], []
+    for name in labels["com.docker.compose.project.config_files"].split(","):
+        path = Path(name)
+        if not path.is_file():
+            if re.fullmatch(r"plurx-hardware\.[A-Za-z0-9]+", path.name):
+                continue
+            missing.append(name)
+            continue
+        files.append(path)
+    if missing:
+        raise ValueError(
+            "The running Cinema container was created from Compose input"
+            + ("s " if len(missing) > 1 else " ") + ", ".join(missing)
+            + (", which are" if len(missing) > 1 else ", which is")
+            + " no longer on disk (recorded in its com.docker.compose.project.config_files label)."
+            " Restore " + ("them" if len(missing) > 1 else "it")
+            + ", or recreate the container from the current files with 'docker compose up -d' in "
+            + str(deploy) + ", before host setup. Nothing was changed.")
+    # Replace only a final generated hardware overlay, then require Compose's
+    # full service hash to match the running service before any deployment edit.
+    if files:
+        try:
+            hardware_document = json.loads(files[-1].read_bytes())
+        except (ValueError, OSError):
+            hardware_document = None
+        if (hardware_document and set(hardware_document) == {"services"}
+                and set(hardware_document["services"]) == {"plurxd"}
+                and set(hardware_document["services"]["plurxd"]) <= {"devices", "gpus", "deploy", "runtime", "security_opt", "ports"}
+                and files[-1].name != "docker-compose.sharing-host.json"):
+            files.pop()
+    original_env_files = labels.get("com.docker.compose.project.environment_file", "")
+    if original_env_files and original_env_files != str(deploy / ".env"):
+        raise ValueError("This deployment uses an explicit environment file. Host setup requires its original environment selection before changing Compose")
+    return deploy, files
+
+
 def validate_service_hash(expected, output):
     rows = output.strip().splitlines()
     if len(rows) != 1 or rows[0].split() != ["plurxd", expected]:
@@ -199,12 +243,15 @@ def install(container_name, ensure=False):
             print("Sharing host setup needs one local administrator authorization; run scripts/install-sharing-host --container " + container_name + " on this host.", file=sys.stderr)
             return
         os.execv("/usr/bin/sudo", ["sudo", "--", "/usr/bin/python3", str(Path(__file__).resolve()), "--container", container_name])
+    # Every read-only refusal comes before this installation writes anything,
+    # so a refused run leaves no backup directory or request directory behind.
+    deploy, files = compose_inputs(labels)
+    original = original_config(container, command, environment)
     state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
     os.chmod(state_dir, 0o700)
     backup = state_dir / ("install-" + time.strftime("%Y%m%d-%H%M%S"))
     backup.mkdir(mode=0o700)
     write_file(backup / "container.json", json.dumps(container), 0o600)
-    original = original_config(container, command, environment)
     request_dir = data_dir / "sharing-host"
     if request_dir.exists():
         rmeta = request_dir.lstat()
@@ -213,30 +260,6 @@ def install(container_name, ensure=False):
     else:
         request_dir.mkdir(mode=0o700)
         os.chown(request_dir, source_uid, -1)
-    deploy = Path(labels["com.docker.compose.project.working_dir"]).resolve()
-    files = []
-    for name in labels["com.docker.compose.project.config_files"].split(","):
-        path = Path(name)
-        if not path.is_file():
-            if re.fullmatch(r"plurx-hardware\.[A-Za-z0-9]+", path.name):
-                continue
-            raise ValueError("An active Compose input is missing; restore it before host setup")
-        files.append(path)
-    # Replace only a final generated hardware overlay, then require Compose's
-    # full service hash to match the running service before any deployment edit.
-    if files:
-        try:
-            hardware_document = json.loads(files[-1].read_bytes())
-        except (ValueError, OSError):
-            hardware_document = None
-        if (hardware_document and set(hardware_document) == {"services"}
-                and set(hardware_document["services"]) == {"plurxd"}
-                and set(hardware_document["services"]["plurxd"]) <= {"devices", "gpus", "deploy", "runtime", "security_opt", "ports"}
-                and files[-1].name != "docker-compose.sharing-host.json"):
-            files.pop()
-    original_env_files = labels.get("com.docker.compose.project.environment_file", "")
-    if original_env_files and original_env_files != str(deploy / ".env"):
-        raise ValueError("This deployment uses an explicit environment file. Host setup requires its original environment selection before changing Compose")
     baseline_env = dict(os.environ, COMPOSE_FILE=":".join(map(str, files)), COMPOSE_PATH_SEPARATOR=":",
                         PLURX_IMAGE=container["Config"]["Image"],
                         PLURX_HEALTH_START_PERIOD=str(container["Config"]["Healthcheck"]["StartPeriod"]) + "ns",

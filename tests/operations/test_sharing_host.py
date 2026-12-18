@@ -227,6 +227,22 @@ class HostInstallation(unittest.TestCase):
                 installer.original_config(value, ["docker"], {})
             execute.assert_not_called()
 
+    def test_missing_compose_input_is_named_and_generated_hardware_is_skipped(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root) / "docker-compose.yml"
+            base.write_text("services: {}\n")
+            gone = Path(root) / "docker-compose.gpu.yml"
+            hardware = Path(root) / "plurx-hardware.Ab12"
+            labels = {"com.docker.compose.project.working_dir": root,
+                      "com.docker.compose.project.config_files": ",".join(map(str, (base, gone, hardware)))}
+            with self.assertRaises(ValueError) as refused:
+                installer.compose_inputs(labels)
+            self.assertIn(str(gone), str(refused.exception))
+            self.assertNotIn(str(hardware), str(refused.exception))
+            self.assertIn("docker compose up -d", str(refused.exception))
+            labels["com.docker.compose.project.config_files"] = ",".join(map(str, (base, hardware)))
+            self.assertEqual(installer.compose_inputs(labels), (Path(root).resolve(), [base]))
+
     def test_full_compose_identity_is_required_before_recreation(self):
         installer.validate_service_hash("a" * 64, "plurxd " + "a" * 64 + "\n")
         for value in ("plurxd " + "b" * 64, "unrelated " + "a" * 64, ""):
