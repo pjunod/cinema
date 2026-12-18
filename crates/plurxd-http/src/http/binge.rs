@@ -983,3 +983,58 @@ pub async fn withdraw(
     }
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[cfg(test)]
+mod fixture_shape_tests {
+    use super::*;
+    use plurx_core::store::binge::BingeInvitationState;
+
+    fn keys(value: &Value) -> Vec<String> {
+        let mut keys: Vec<String> = value
+            .as_object()
+            .expect("an object")
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    fn fixture(name: &str) -> Value {
+        let text = match name {
+            "show-invited" => include_str!("../../../../tests/contracts/binge/show-invited.json"),
+            "show-member-active" => {
+                include_str!("../../../../tests/contracts/binge/show-member-active.json")
+            }
+            _ => unreachable!("no such fixture"),
+        };
+        serde_json::from_str(text).expect("fixture")
+    }
+
+    /// The `local` entries the web, Apple and Android screens decode
+    /// (tests/contracts/binge) carry exactly the keys this route sends.
+    #[test]
+    fn local_invitation_entries_match_the_shared_fixtures() {
+        let invitation = BingeInvitation {
+            id: "inv-1".into(),
+            show_item: 100,
+            show_tmdb: Some(95_396),
+            show_imdb: None,
+            inviter: 3,
+            invitee: 2,
+            plan_id: Some(41),
+            created_at: 1_765_500_000,
+            state: BingeInvitationState::Pending,
+        };
+        assert_eq!(
+            keys(&received(&invitation)),
+            keys(&fixture("show-invited")["local"]["invitations"][0]),
+            "a received invitation"
+        );
+        assert_eq!(
+            keys(&sent(&invitation)),
+            keys(&fixture("show-member-active")["local"]["invited"][0]),
+            "a sent invitation"
+        );
+    }
+}
