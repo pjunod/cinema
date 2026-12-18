@@ -7955,6 +7955,110 @@ async fn a_refresh_with_no_cached_lineup_refuses_rather_than_storing_an_empty_gu
     assert_eq!(served.matched_channels, 2);
 }
 
+/// A manager whose saved settings name an XMLTV source and whose lineup
+/// cache is warm: everything a refresh needs short of the source itself.
+async fn xmltv_refresh_manager(root: &Path) -> (Arc<LiveTvManager>, LiveTvConfig) {
+    let manager = test_manager(root);
+    seed_test_config(manager.as_ref()).await;
+    manager
+        .store
+        .put_settings(&[
+            (keys::LIVE_TV_GUIDE_SOURCE, "xmltv"),
+            (keys::LIVE_TV_XMLTV_URL, "http://10.42.4.7/guide.xml"),
+        ])
+        .await
+        .expect("seed the guide source");
+    let config = manager.config().await.expect("config");
+    assert_eq!(config.guide_source, GuideSource::Xmltv);
+    let mut snapshot = cache_test_snapshot(config.generation);
+    snapshot.channels = guide_lineup();
+    manager.cache.state.lock().await.snapshot = Some(CachedSnapshot {
+        generation: config.generation,
+        observed: tokio::time::Instant::now(),
+        snapshot,
+    });
+    (manager, config)
+}
+
+#[tokio::test]
+async fn a_refresh_from_a_source_that_answers_at_once_publishes_the_guide() {
+    // A guide server on the same machine answers in milliseconds, so the
+    // fetch, the parse and the renewal before publication all happen within
+    // one wall-clock second. The Live TV clock used to tick in whole seconds:
+    // the renewal then asked for the expiry the lease already had, the store
+    // refused it, and the refresh reported an expired authority every time.
+    let root = crate::test_tempdir().expect("scratch root");
+    let (manager, config) = xmltv_refresh_manager(root.path()).await;
+    *manager
+        .instant_xmltv_document
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+        br#"<tv>
+              <channel id="c1"><display-name>7.1</display-name></channel>
+              <programme channel="c1" start="20260913120000 +0000" stop="20260913123000 +0000">
+                <title>Kitchen Table</title>
+              </programme>
+            </tv>"#
+            .to_vec(),
+    );
+
+    // Several in a row: one refresh could straddle a second boundary by
+    // luck, and each of these must also leave the lease free for the next.
+    for attempt in 0..5 {
+        let guide = manager
+            .refresh_guide(&config, true)
+            .await
+            .unwrap_or_else(|error| panic!("refresh {attempt} failed: {error}"));
+        assert_eq!(guide.matched_channels, 1);
+    }
+    assert!(
+        manager.local_guide_view(&config).await.is_some(),
+        "the refreshed guide is the one served"
+    );
+}
+
+#[tokio::test]
+async fn a_refresh_whose_source_fails_at_once_reports_the_source_not_the_lease() {
+    // A source that is refused straight away fails inside the same second
+    // too. The operator needs that failure, not a claim about authority.
+    let root = crate::test_tempdir().expect("scratch root");
+    let (manager, _) = xmltv_refresh_manager(root.path()).await;
+    manager
+        .store
+        .put_settings(&[(keys::LIVE_TV_XMLTV_URL, "http://localhost:9/guide.xml")])
+        .await
+        .expect("point the guide at a refused source");
+    let config = manager.config().await.expect("config");
+
+    let error = manager
+        .refresh_guide(&config, true)
+        .await
+        .expect_err("a loopback source is refused");
+    let message = format!("{error}");
+    assert!(
+        matches!(error, LiveTvError::InvalidConfig(_)),
+        "the source's own failure is reported: {message}"
+    );
+    assert!(!message.contains("authority"), "{message}");
+}
+
+#[test]
+fn the_live_tv_clock_ticks_in_milliseconds() {
+    // Eight distinct readings. A clock that ticks in whole seconds takes
+    // seven seconds to produce them, and every one is a multiple of 1000.
+    let mut readings = vec![resource::now_ms()];
+    while readings.len() < 8 {
+        let reading = resource::now_ms();
+        if Some(&reading) != readings.last() {
+            readings.push(reading);
+        }
+    }
+    assert!(
+        readings.iter().any(|reading| reading % 1000 != 0),
+        "{readings:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_guide_never_carries_deviceauth_into_anything_that_leaves_the_owner() {
     let root = crate::test_tempdir().expect("scratch root");
