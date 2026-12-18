@@ -4633,11 +4633,7 @@ struct LiveTvView: View {
             }
         }
         .contentShape(Rectangle())
-        .onGeometryChange(for: PlayerFrame.self) { proxy in
-            PlayerFrame(size: CGSize(width: proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing,
-                                     height: proxy.size.height + proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom),
-                        safeTop: proxy.safeAreaInsets.top)
-        } action: { liveFrame = $0 }
+        .reportsPlayerFrame { liveFrame = $0 }
         #if os(tvOS)
         .liveTvRemoteAdapter(
             .root,
