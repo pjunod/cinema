@@ -89,11 +89,12 @@ pub(crate) fn outcome(session_id: &str) -> Option<(bool, bool)> {
     if report.has_changed().is_err() {
         return None;
     }
-    match *report.borrow() {
-        RollingHdr10PlusState::Pending => None,
-        RollingHdr10PlusState::Carrying => Some((true, *generated)),
-        RollingHdr10PlusState::NotCarried(_) => Some((false, *generated)),
-    }
+    let carrying = match *report.borrow() {
+        RollingHdr10PlusState::Pending => return None,
+        RollingHdr10PlusState::Carrying => true,
+        RollingHdr10PlusState::NotCarried(_) => false,
+    };
+    Some((carrying, *generated))
 }
 
 /// Wait at most until `deadline` for the first fragment's outcome. Anything

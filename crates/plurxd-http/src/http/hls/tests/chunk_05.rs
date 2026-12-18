@@ -4451,6 +4451,18 @@ fn source_telemetry_is_explicit_retained_and_independent_of_transport() {
     );
 }
 
+/// Just the `HDR10+ metadata` row of [`session_hdr10plus`].
+fn session_hdr10plus_rows(
+    source: Option<&MediaFile>,
+    kind: &crate::transcode::SessionKind,
+    grade: plurx_core::transcode::OutputGrade,
+    carried: Option<bool>,
+    generated: Option<bool>,
+    display: Option<bool>,
+) -> Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows> {
+    session_hdr10plus(source, kind, grade, carried, generated, display).0
+}
+
 /// The Playback info `HDR10+ metadata` row follows what the session itself
 /// knows: a copy keeps the file's metadata, a re-encode carries it only when
 /// its encoding does, SDR has none, and a re-encode whose owner is another

@@ -3297,22 +3297,6 @@ pub(crate) async fn session_title_scan(
     session_title_scan_in(state.store.as_ref(), source).await
 }
 
-/// The Playback info `HDR10+ metadata` row for a session, from the facts the
-/// session itself holds: what kind of delivery it is, its grade, and whether
-/// its encoding carries the metadata (`None` when this node cannot know).
-/// `display` is the client's
-/// `display.hdr10plus` capability.
-pub(crate) fn session_hdr10plus_rows(
-    source: Option<&MediaFile>,
-    kind: &crate::transcode::SessionKind,
-    grade: plurx_core::transcode::OutputGrade,
-    carried: Option<bool>,
-    generated: Option<bool>,
-    display: Option<bool>,
-) -> Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows> {
-    session_hdr10plus(source, kind, grade, carried, generated, display).0
-}
-
 /// A session's `HDR10+ metadata` row and its `delivered_hdr10plus`
 /// attribute, from one [`session_hdr10plus_delivery`], so the row a viewer
 /// reads and the label a client composes can never disagree.
