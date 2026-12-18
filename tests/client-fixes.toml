@@ -2,6 +2,205 @@ version = 1
 enforce_after = "e8a910f"
 
 [[fixes]]
+id = "android.active-audio-output"
+commits = ["90d57699185cf771f54d33c5e468f1655365f62f", "202d5cc4d84bb255220ce37ab170fdb7f9913468", "d5467221fd3d264b441ff7ad096af87cffbbdcda"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "activeRouteSummary = tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context))"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/DeliveredAudioTest.kt"
+test_anchor = "fun deviceAudioNamesOnlyAnUnambiguousActiveRouteAndLabelsCapacity()"
+
+[[fixes]]
+id = "android.audio-decoder-evidence"
+commits = ["a0aa00312cf952adc3e4ff706d5a6aab41fbebda"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
+source_anchor = "audio = audioCodecClaims(claim)"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
+test_anchor = "fun legacyAudioTracksDecodersAcrossReceiverLoss()"
+
+[[fixes]]
+id = "android.audio-profile-route"
+commits = ["08a5de8ee62f00b81889cab928422b8c67e4a3d2"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
+source_anchor = "limits = AudioLimits(1, dtsPaths)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AudioRouteReopenTest.kt"
+test_anchor = "fun profileLossReopensEvenAtTheSameRateAndChannelCount()"
+
+[[fixes]]
+id = "android.audio-track-output"
+commits = ["d7d093fa30f0ec7336aff5c7a498ebebe152a216"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/AudioTrackOutput.kt"
+source_anchor = "if (current[player] == output) current.remove(player)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/DeliveredAudioTest.kt"
+test_anchor = "fun reverseReleaseOrderCannotRestoreAnOlderOutput()"
+
+# The docked player's heading and transport were two layers in one box; with
+# quality chips the heading reached past the space reserved for it and was
+# drawn over the release date. A dock is one column now.
+[[fixes]]
+id = "android.docked-player-text-overlap"
+commits = ["126befdf00fed368fb0696585b39ffb0385ffb00"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerDock.kt"
+source_anchor = "else heading(Modifier.fillMaxWidth().weight(1f), width >= WideDock)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlayerDockLayoutTest.kt"
+test_anchor = "fun bookFoldableOnATable()"
+
+# 8058cff9: density was missing from MainActivity's configChanges, so folding
+# or unfolding a foldable (screens of different density) relaunched the
+# activity, disposed the player screen and released the player: playback
+# restarted on every fold. The test reads the activity's declared changes.
+[[fixes]]
+id = "android.folding-keeps-the-activity-and-playback"
+commits = ["8058cff9"]
+source = "clients/android/app/src/main/AndroidManifest.xml"
+source_anchor = "screenLayout|density|colorMode|keyboardHidden|uiMode"
+test = "clients/android/app/src/test/java/tv/plurx/app/FoldKeepsActivityTest.kt"
+test_anchor = "fun foldingDoesNotRelaunchTheActivity()"
+
+[[fixes]]
+id = "android.local-audio-route"
+commits = ["443f4b3947de61eed09072f07120a583e9d97fb6"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "private fun decideLocalAudioRoute("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AudioRouteReopenTest.kt"
+test_anchor = "fun aLocalRevisionCannotBecomeAServerPredecessor()"
+
+[[fixes]]
+id = "android.local-route-catalogue"
+commits = ["8e8712c5249782aa0e8045667265fe1e89482c76"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "freshRoute = requestPlan !== plan"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackIntentTest.kt"
+test_anchor = "fun routeReevaluationDoesNotLeakTheIncumbentCandidateOrHeight()"
+
+[[fixes]]
+id = "android.local-route-stage"
+commits = ["e4a6bce7718db58072c567c8c1f6df5354208e9b"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "private suspend fun stageLocalRoute("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AudioRouteReopenTest.kt"
+test_anchor = "fun aLocalHandoffWaitsForTheAlignedFrameAndHonoursSeekability()"
+
+# 6c07e3f8: moving to the next video composes the next player before the
+# last one is disposed, and two media sessions with Media3's default empty id
+# cannot coexist: autoplay of the next episode crashed with "Session ID must
+# be unique". The test holds two player sessions at once.
+[[fixes]]
+id = "android.player-media-session-id-unique"
+commits = ["6c07e3f8"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "mediaSessionTransport(player, null)).setId(playerMediaSessionId()).build()"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlayerMediaSessionIdTest.kt"
+test_anchor = "fun twoPlayersCanHoldSessionsAtOnce()"
+
+[[fixes]]
+id = "android.transcode-delivery-badge"
+commits = ["f76efe935b0cf4778c81dc356ac4ca8a9c1f4802"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/MarqueeComponents.kt"
+source_anchor = "PlaybackMethod.Transcode -> Icons.Filled.Info to colors.info"
+test = "clients/android/app/src/androidTest/java/tv/plurx/app/ui/PlaybackMethodBadgeTest.kt"
+test_anchor = "fun transcodeReasonWrapsOnNarrowPlayer()"
+
+[[fixes]]
+id = "apple.active-audio-output"
+commits = ["8c88d6ecc482f291d88f0e14f1c224164a0b3ce6"]
+source = "clients/apple/Sources/Caps.swift"
+source_anchor = "return current().outputText(channels: session.outputNumberOfChannels, sampleRate: session.sampleRate)"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testDeviceAudioOutputNamesThePortChannelsAndSpatialOnlyWhenReported()"
+
+[[fixes]]
+id = "apple.codec-input-ceiling"
+commits = ["48acb522e29b97d763e9675f46539570dc700c72"]
+source = "clients/apple/Sources/Caps.swift"
+source_anchor = "decodeMaxChannels: decodeLimit"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testAudioSinkClaimIsSpelledAsTheVersionedEvidenceClaim() throws"
+
+[[fixes]]
+id = "apple.direct-audio-route"
+commits = ["a6a4014d3178bf6c16b3adc95e4a4c69e6635325"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "private func refreshDirectAudio("
+test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
+test_anchor = "func testQueuedSeekUsesTheRestoredDirectDecisionAfterAStaleCreate()"
+
+[[fixes]]
+id = "apple.saved-subtitle-title"
+commits = ["c0a16979e6180162dd7b3ed48d6883a2a731ea1a"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "options[$0].renditionName == name && languageCode(options[$0].languageTag) == tag"
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "func testStoredHandoffRefusesDifferentEnglishRendition()"
+
+[[fixes]]
+id = "apple.synchronized-caption-visibility"
+commits = ["44e027cde39fa30eadbd5486dc5749299ca9d12a"]
+source = "clients/apple/Sources/PlayerSurface.swift"
+source_anchor = "visibility.isRemovedOnCompletion = false"
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "func testSynchronizedTextRebindsToSuccessorOriginAndTeardownRemovesIt()"
+
+# The macOS tray never added its own login item, so its icon was gone after
+# the first restart; the installed app's first launch now registers it once.
+[[fixes]]
+id = "desktop.macos-tray-login-default"
+commits = ["20c24a4936c8c6a71c448563a758016d002d22e9"]
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
+source_anchor = "public func applyDefaultTrayLogin() {"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
+test_anchor = "testFirstLaunchRegistersOnceAndNeverAgain"
+
+[[fixes]]
+id = "desktop.macos-tray-login-default-installed-copy"
+commits = ["9ee03d8a825be0a886af4c89971f1ca152f24a7b"]
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
+source_anchor = "guard let environment, environment.isInstalledTrayApp,"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
+test_anchor = "testOnlyTheInstalledCopyTakesTheDefault"
+
+# apply-series.sh used bash 4 `mapfile` and GNU `find -printf`, so the patch
+# series tests failed under macOS's bash 3.2 and BSD find.
+[[fixes]]
+id = "linux-player.apply-series-bash-3-2"
+commits = ["795cb7a6158ade190afb1292389690849c63f129", "eb707a3bb55010a716c2cad7418cdc604ceda5e9"]
+source = "clients/linux-player/packaging/apply-series.sh"
+source_anchor = 'while IFS= read -r name || [ -n "$name" ]; do'
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_the_script_runs_on_bash_3_2_and_bsd_find(self):"
+
+[[fixes]]
+id = "linux-player.codec-input-ceiling"
+commits = ["317f4f70c6690e9dbccc5a24693c45cab77e13a7"]
+source = "clients/linux-player/plurx_player/caps.py"
+source_anchor = "CODEC_CHANNEL_LIMITS.get(codec, 16)"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_codec_ceiling_bounds_receiver_and_pcm_claims(self):"
+
+[[fixes]]
+id = "linux-player.route-ownership"
+commits = ["fd08851d91a6f630c8289e2030ed738899c23d63"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "def route_superseded(self, route_key):"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_reversed_route_at_restart_restores_incumbent_without_refusal(self):"
+
+[[fixes]]
+id = "linux-player.stock-mpv-route"
+commits = ["2d00df94d07e8f82ba7aea1dc7e2e8c99ace6f8d"]
+source = "clients/linux-player/plurx_player/launcher.py"
+source_anchor = "routes=routes, caps_for=caps_for)"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_unscoped_mpv_refreshes_the_route_without_claiming_scoped_carriers(self):"
+
+[[fixes]]
+id = "web.output-capacity"
+commits = ["a6453c560aa8c24943b355da3990a6b843f897d7"]
+source = "crates/plurxd/src/web/player/decode-tiers.js"
+source_anchor = "if(BROWSER_OUTPUT_CHANNELS===undefined) BROWSER_OUTPUT_CHANNELS=browserOutputChannels();"
+test = "tests/playback/web-policy.test.js"
+test_anchor = "an unavailable output stays unknown in diagnostics while negotiation uses stereo"
+
+[[fixes]]
 id = "android.compact-poster-badge-visibility"
 commits = ["baa2bcb09e676f75513a0fa461009087aba46e4a"]
 source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
@@ -4672,7 +4871,7 @@ test_anchor = "testLiveEnvelopeClaimsTheRouteChannelsForAac"
 id = "android.playback-info-reserves-only-a-composed-transport"
 commits = ["f68095d9"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
-source_anchor = "if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null)) {"
+source_anchor = "if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null)"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackTransportOnScreenTest.kt"
 test_anchor = "fun anOpenPanelReplacesTheTransport()"
 

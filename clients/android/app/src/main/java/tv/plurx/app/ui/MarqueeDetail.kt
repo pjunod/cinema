@@ -132,7 +132,7 @@ internal fun MarqueeDetailHeader(
 
 /** One control showing the current audio, subtitle and version; activating it opens the picker. */
 @Composable
-private fun MarqueeSelectionLine(line: String, television: Boolean, onClick: () -> Unit) {
+internal fun MarqueeSelectionLine(line: String, television: Boolean, onClick: () -> Unit) {
     val shape = MaterialTheme.shapes.medium
     Row(
         Modifier

@@ -1270,6 +1270,57 @@ async fn a_cue_indexed_window_reads_only_its_span() {
 }
 
 #[tokio::test]
+async fn a_cold_window_recovers_cues_older_than_its_preroll() {
+    use crate::mkv_sparse::fixture::{Block, Fixture};
+    if !ffmpeg_and_ffprobe_present().await {
+        eprintln!("skipping: ffmpeg/ffprobe not installed");
+        return;
+    }
+    let dir = crate::test_tempdir().expect("dir");
+    // Keep the first subtitle beyond the header probe. The 130 s seek
+    // prerolls to 70 s, after the starts of both still-visible cues.
+    let fixture = || Fixture {
+        clusters: vec![
+            (0, vec![Block::media(0), Block::media(40)]),
+            (10_000, vec![Block::media(0), Block::media(40)]),
+            (20_000, vec![Block::text(2, 0, "first sign", 116_000)]),
+            (40_000, vec![Block::text(2, 0, "second sign", 92_000)]),
+            (55_000, vec![Block::text(2, 0, "expired", 40_000)]),
+            (128_000, vec![Block::media(0)]),
+        ],
+        frames: vec![(2, 3), (3, 0)],
+        ..Default::default()
+    };
+    let file = cue_indexed_file(dir.path(), 9_105, fixture());
+    let path = dir.path().join("window.vtt");
+    extract_vtt_window(&path, &file, 0, 130, 200)
+        .await
+        .expect("cold window");
+    assert_eq!(vtt_routes_for_test(file.id), ["cue-index-window"]);
+    let window = std::fs::read_to_string(path).expect("window VTT");
+    assert!(window.contains("first sign") && window.contains("second sign"));
+    assert!(!window.contains("expired"));
+
+    let reference = cue_indexed_file(
+        dir.path(),
+        9_106,
+        Fixture {
+            frames: Vec::new(),
+            ..fixture()
+        },
+    );
+    let path = dir.path().join("full.vtt");
+    extract_vtt(&path, &reference, 0, TEST_WORK)
+        .await
+        .expect("full track");
+    assert_eq!(vtt_routes_for_test(reference.id), ["demux"]);
+    let full = std::fs::read(path).expect("full VTT");
+    let expected =
+        crate::subtitle_ranges::filter_absolute_window(&full, 130, 390).expect("absolute range");
+    assert_eq!(window.as_bytes(), expected);
+}
+
+#[tokio::test]
 async fn canceled_sparse_attempt_cannot_turn_into_full_source_demux() {
     let directory = crate::test_tempdir().expect("subtitle fixture");
     let file = media_file(directory.path().join("must-not-open-source.mkv"));

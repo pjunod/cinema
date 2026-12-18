@@ -27,6 +27,7 @@ pub mod hdr_devices;
 pub mod intent;
 pub mod picture;
 pub mod sent_stream;
+pub mod subtitle_timing;
 use crate::transcode::OutputGrade;
 pub use audio::{resolve_audio, AudioAction, AudioDelivery, AudioRoute, AudioSink, DownmixMatrix};
 pub use caps::{

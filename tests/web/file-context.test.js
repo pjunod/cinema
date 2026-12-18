@@ -162,7 +162,7 @@ test("shipped preplay choices and every file resource caller retain A/B collisio
   assert.equal(h.requests[1].url,detail().file_base.slice(7)+"/hls/sessions");
   h.attach(shared);
   assert.equal(h.subtitle(0),detail().file_base+"/subs/0");
-  assert.equal(h.thumb({id:"7",fileContext:shared,mtime:123},0),detail().file_base+"/chapters/0/thumb?v=123");
+  assert.equal(h.thumb({id:"7",fileContext:shared,mtime:123},0),detail().file_base+"/chapters/0/thumb");
   const progressive=h.remux(shared,0,4);
   assert.ok(progressive.startsWith(detail().file_base+"/stream.mp4?"));
   assert.match(progressive,/start=4\.0/);assert.match(progressive,/stream=/);
@@ -521,6 +521,7 @@ test("unified subtitle work uses exact local file paths without a playback sessi
   for(const [suffix,query,wire] of [
     ["ai-subtitles",{target:"en",audio_index:0},"target=en&audio_index=0"],
     ["subtitles/search",{language:"pt-BR"},"language=pt-BR"],
+    ["subtitles/2/timing",{track_id:"provider:71",sync_audio_index:1,original_dialogue:true},"track_id=provider%3A71&sync_audio_index=1&original_dialogue=true"],
     ["subtitles/2/timing",{track_id},`track_id=${track_id}`],
     ["subtitles/2",{track_id},`track_id=${track_id}`],
     ["subs/stored.vtt",{track_id},`track_id=${track_id}`],
@@ -531,6 +532,11 @@ test("unified subtitle work uses exact local file paths without a playback sessi
   }
   assert.throws(()=>h.playbackFileUrl(local,"ai-subtitles",{target:"en&token=other"}));
   assert.throws(()=>h.playbackFileUrl(local,"subtitles/2/timing",{track_id:"different-track"}));
+  const sync={track_id:"provider:71",sync_audio_index:1,original_dialogue:true};
+  for(const change of [{track_id},{sync_audio_index:-1},{original_dialogue:false},{extra:1}]){
+    assert.throws(()=>h.playbackFileUrl(local,"subtitles/2/timing",{...sync,...change}));
+  }
+  assert.throws(()=>h.playbackFileUrl(local,"subtitles/2",sync));
   assert.throws(()=>h.playbackFileUrl(local,"subs/stored.vtt"));
   assert.throws(()=>h.playbackFileUrl(local,"subs/stored.vtt",{track_id:"different-track"}));
 });

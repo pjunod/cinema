@@ -84,6 +84,32 @@ def _native_dovi_feature(version):
                if line.startswith("List of enabled features:"))
 
 
+def pipewire_output(binary):
+    """Whether this mpv build lists PipeWire audio output (mpv 0.35+ built with it)."""
+    try:
+        listing = subprocess.run([binary, "--no-config", "--ao=help"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 text=True, encoding="utf-8", errors="replace",
+                                 env=loader_environment(), timeout=3, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return listing.returncode == 0 and any(line.split()[:1] == ["pipewire"]
+                                           for line in listing.stdout.splitlines()[1:])
+
+
+def audio_driver_for(route, pipewire):
+    """mpv's ao for a route: PipeWire when PipeWire reports the route and mpv
+    has that output, otherwise empty, which keeps mpv's own driver list.
+
+    The claim's passthrough codecs (audio-spdif) and the speaker path name
+    PipeWire sinks. Left to probe, an encoded stream whose PipeWire link was
+    late moved to pulse with the same format and skipped mpv's PCM fallback.
+    Pinning PipeWire without a route, or into an mpv without it, would be
+    silent: mpv does not probe past a one-entry list.
+    """
+    return "pipewire" if pipewire and route.sink is not None else ""
+
+
 def native_dovi_capable(binary):
     """Read the compiled renderer contract, even for an explicit override."""
     return _native_dovi_feature(_probe_version(binary))
@@ -98,8 +124,12 @@ def resolve_renderer(explicit=None):
 
 
 class Mpv:
-    def __init__(self, binary, socket_path, title="plurx Player", config_dir=None):
+    def __init__(self, binary, socket_path, title="plurx Player", config_dir=None, audio_driver=None):
         self.binary = binary
+        # mpv's first audio output (see audio_driver_for); playback follows
+        # the route by setting the ao property afterwards. None or empty
+        # lets mpv probe its own list.
+        self.audio_driver = audio_driver
         # plurx Player's own mpv configuration directory instead of the
         # user's ~/.config/mpv: a stray vo= or tone-mapping= there would
         # silently defeat the mapping. Cinema supplies the on-screen controls;
@@ -120,7 +150,8 @@ class Mpv:
     def args(self):
         # Keep the window alive at EOF: the launcher owns next-episode transitions.
         config = [f"--config-dir={self.config_dir}"] if self.config_dir else []
-        return [self.binary, *config, "--idle=yes", "--keep-open=yes", "--force-window=yes", "--no-terminal",
+        audio = [f"--ao={self.audio_driver}"] if self.audio_driver else []
+        return [self.binary, *config, *audio, "--idle=yes", "--keep-open=yes", "--force-window=yes", "--no-terminal",
                 f"--input-ipc-server={self.socket_path}", f"--title={self.title}",
                 *VIDEO_ARGS, *SEEK_ARGS, *SAFETY_ARGS,
                 "--osc=no", f"--script={CINEMA_SCRIPT}"]

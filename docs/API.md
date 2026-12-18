@@ -1265,7 +1265,7 @@ position through their session instead.
 | GET, PUT | `/api/v1/search/settings` | bearer for GET; admin for PUT | GET returns `semantic_enabled`, classification progress and semantic status. PUT accepts `{ "semantic_enabled": true }`; readiness remains advisory |
 | GET, PUT | `/api/v1/items/{id}/classification` | bearer for GET; admin for PUT | GET returns the classification record and `pending`. PUT accepts `expected_revision`, `include` and `exclude` label arrays; returns the new revision or 409 on concurrent metadata/correction changes |
 | GET | `/api/v1/images/{filename}` | bearer | Cached artwork, materialized from a peer on miss |
-| GET | `/api/v1/files/{id}/chapters/{index}/thumb` | bearer | One 320 px JPEG for the chapter at `index` (zero-based, the item detail's `chapters` order), made by one bounded ffmpeg seek on first request and kept under the runtime cache; `ETag` + `If-None-Match`; 404 when the `chapter_thumbnails` setting is off or the frame could not be made, 503 + `Retry-After` when both extraction slots are busy |
+| GET | `/api/v1/files/{id}/chapters/{index}/thumb` | bearer | One 320 px JPEG for the chapter at `index` (zero-based, the item detail's `chapters` order), made by one bounded ffmpeg seek on first request and kept under the runtime cache; `ETag` + `If-None-Match`; 404 when the `chapter_thumbnails` setting is off or the frame could not be made, 503 + `Retry-After` when no extraction slot or CPU thread is free or a viewer needs the thread |
 
 ### 6.1 Listing a library
 
@@ -1719,9 +1719,13 @@ runs one ffmpeg — an input-side seek to the chapter start plus two seconds
 (never past the chapter midpoint), one decoded frame, scaled to 320 px wide,
 JPEG — and keeps the result under the node's runtime cache at
 `chapter-thumbs/<file id>-<size>-<mtime>/<index>.jpg`; later requests are a
-file read. Two extractions run at once per node, each bounded to 15 s and
-2 MiB; a request that cannot get a slot within 10 s is answered 503 with
-`Retry-After`. A failed extraction leaves a marker and the route answers 404
+file read. Two extractions run at once per node, each bounded to 15 s, 2 MiB
+and one CPU thread admitted as companion work beside playback. A request
+that cannot get an extraction slot within 10 s, or a CPU thread within a
+further second (background maintenance or playback fills the node, or a
+viewer is waiting for capacity), is answered 503 with `Retry-After: 5` and
+`no-store`; so is an extraction stopped to give its thread to a waiting
+viewer. None of these leaves a failure marker. A failed extraction leaves a marker and the route answers 404
 for that chapter for an hour without running ffmpeg again. The response
 carries `ETag` (file id, size, mtime, index) and `private, max-age=604800`.
 When Settings → Playback → Chapter thumbnails is off the route answers 404
@@ -3182,7 +3186,7 @@ verify automatically after an administrator enables the route.
 
 | Method | Path | Credential | Meaning |
 |---|---|---|---|
-| GET, PUT | `/api/v1/files/{id}/subtitles/{index}/timing` | bearer with `who` checked for PUT | Read or shift a stored AI track by `offset_ms` within ±15 seconds. The `track_id` query binds the action to the stable track. |
+| GET, PUT | `/api/v1/files/{id}/subtitles/{index}/timing` | bearer with `who` checked for PUT | Read or shift a stored AI track by `offset_ms` within ±15 seconds. The `track_id` query binds the action to the stable track. For a downloaded provider track, GET with `track_id=provider:<id>`, `sync_audio_index` (audio ordinal) and `original_dialogue=true` previews timing against a saved speech transcript of that file revision. Returns `track_id`, `audio_index`, `vtt_sha256` of the original subtitle, `rate`, `offset_ms` and `confidence`. Apply `cue_ms * rate + offset_ms` before manual trim. Missing or inconclusive speech returns 400. A stale track returns 409. The preview never changes shared timing. |
 | GET, PUT | `/api/v1/ai-subtitles/preferences` | bearer | Read or save the current account's subtitle `language` and `mode` (`auto`, `always`, or `off`). Accounts without a saved preference follow the server defaults. |
 | GET | `/api/v1/ai-subtitles/settings` | bearer | The document, its `revision` and each node's `readiness` for it. Before the first save the document is derived from the older text translation, speech translation and managed transcription switches. |
 | PUT | `/api/v1/ai-subtitles/settings` | admin bearer | Replace the document; the body is every field plus `expected_revision`. A stale revision is `409 configuration_conflict`. |

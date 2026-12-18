@@ -8,6 +8,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import tv.plurx.app.ui.FormFactor
 
@@ -65,4 +66,45 @@ internal fun Modifier.playerInputAdapter(
         }
         apply(PlayerInputPolicy.route(surface, state(), input), input, repeatCount)
     }
+}
+
+/** Keys that keep their meaning in the dark: Back leaves at once, volume is the system's. */
+internal fun dimPassesKey(keyCode: Int): Boolean = keyCode == KeyEvent.KEYCODE_BACK ||
+    keyCode == KeyEvent.KEYCODE_ESCAPE ||
+    keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+    keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+    keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
+
+/**
+ * The dark dock's keys, outside [playerInputAdapter]: while dark, the first
+ * key (and its repeats and release) only brings the controls back; a key
+ * while lit restarts the wait and goes on to the contract unchanged.
+ */
+internal fun Modifier.dockDimKeys(dimmer: DockDimmer): Modifier = onPreviewKeyEvent { event ->
+    val native = event.nativeKeyEvent
+    when {
+        dimPassesKey(native.keyCode) -> false
+        native.keyCode == dimmer.wakingKey -> {
+            if (native.action == KeyEvent.ACTION_UP) dimmer.wakingKey = null
+            true
+        }
+        dimmer.dimmed && native.action == KeyEvent.ACTION_DOWN -> {
+            dimmer.wakingKey = native.keyCode
+            dimmer.wake()
+            true
+        }
+        else -> {
+            if (native.action == KeyEvent.ACTION_DOWN) dimmer.touched()
+            false
+        }
+    }
+}
+
+/** Select on the focused touchpad plays or pauses, once per press, on release. */
+internal fun Modifier.playerPadSelect(toggle: () -> Unit): Modifier = onKeyEvent { event ->
+    val native = event.nativeKeyEvent
+    val select = native.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER ||
+        PlayerKeyAdapter.contractInput(native) == PlayerContractInput.Select
+    if (select && native.action == KeyEvent.ACTION_UP) toggle()
+    select
 }

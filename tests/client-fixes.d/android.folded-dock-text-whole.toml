@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.folded-dock-text-whole"
+commits = ["72747063fb662043071e8c8c663167311dde7088"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/DockDimming.kt"
+source_anchor = "private fun FittingColumn("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlayerDockLayoutTest.kt"
+test_anchor = "fun smallClamshellUpright()"

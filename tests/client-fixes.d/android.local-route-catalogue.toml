@@ -1,7 +1,0 @@
-[[fixes]]
-id = "android.local-route-catalogue"
-commits = ["8e8712c5249782aa0e8045667265fe1e89482c76"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
-source_anchor = "freshRoute = requestPlan !== plan"
-test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackIntentTest.kt"
-test_anchor = "fun routeReevaluationDoesNotLeakTheIncumbentCandidateOrHeight()"
