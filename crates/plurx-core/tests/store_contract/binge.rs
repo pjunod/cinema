@@ -3096,7 +3096,18 @@ async fn the_holder_reconcile_catches_up_and_refreshes_a_day_old_hold() {
         }
         assert_eq!(entry.user_ref, None, "{backend}");
         assert_eq!(entry.consent, "anonymous", "{backend}");
-        deliver_rows(store.as_ref()).await;
+        // Settle the claimed row itself: a claimed row is not due again
+        // until its claim lapses, and while it is pending it holds the
+        // person's lane, so the refreshed holder below could not be claimed.
+        store
+            .settle_watched(&OutboxEntry {
+                attempts: 1,
+                status: "ok".into(),
+                next_at: 0,
+                ..entry
+            })
+            .await
+            .expect("settle the catch-up");
 
         store
             .put_progress_at(ash, episode, 70_000, Some(100_000), Some(now - 50))
