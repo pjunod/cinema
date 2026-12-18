@@ -41,6 +41,14 @@ class Setup(unittest.TestCase):
     def play(self, check=checks.CHECKS[1], trace=False):
         return checks.play(check, None, self.root, str(self.root), self.deps, trace)
 
+    def test_setup_opens_audio_on_the_driver_playback_uses(self):
+        from plurx_player.mpv import audio_driver_for
+        with patch.object(checks, "pipewire_output", return_value=True) as probe:
+            self.play()
+        probe.assert_called_once_with("cinema")
+        self.assertEqual(self.mpv_type.call_args.kwargs["audio_driver"],
+                         audio_driver_for(self.routes.current, True))
+
     def test_setup_plays_known_clip_without_handoff_or_implicit_confirmation(self):
         # Select surround, play, skip viewer answer, close results and exit.
         with patch.object(guide, "dialog", side_effect=["1", "", None, None, None]) as dialogs, \
