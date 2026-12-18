@@ -6,6 +6,57 @@ Dated qualification entries moved out of
 [ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md](ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md)
 to keep that ledger within the doc size budget. Append new dated entries here.
 
+## 2026-12-17 Request helper admission (chapter thumbnails)
+
+Chapter thumbnails ran ffmpeg on request with no CPU admission. (Artwork
+derivatives already run as admitted durable jobs; subtitle extraction is
+still unadmitted, see below.) A thumbnail now takes one software thread as
+companion work (`plurxd_admission::request_helpers::admit_companion_helper`):
+
+- It runs beside work that fits and counts in the background totals.
+- It is refused while a viewer waits for capacity or background work is
+  paused, and registers no viewer demand of its own.
+- A running extraction stops and gives its thread back when a live start
+  is waiting for capacity.
+- Placement does not count it as background a start must wait out
+  (`Admissions::preempting_background_is_active`).
+- The child is held to that one thread (`-threads 1 -filter_threads 1`).
+- The private two-at-a-time semaphore stays as the feature's fan-out cap.
+
+A refusal, or an extraction that yielded, answers 503 with
+`Retry-After: 5` and `no-store`. It writes no failure marker, so the next
+page view tries again. A request waits at most 10 s for a fan-out slot,
+then at most one further second for the CPU thread.
+
+The extraction runs in its own task that owns the thread and the fan-out
+slot, and it records its own outcome. A viewer who navigates away cannot
+release the thread while ffmpeg still runs. A timeout or a yield stops the
+child cooperatively (kill, then wait), so both are released only after the
+child is reaped.
+
+The foreground subtitle admission moved into the same module
+(`admit_foreground_helper`, with its permit keeper) for the subtitle slice
+to reuse.
+
+Known gap: thumbnails answer busy while the node's software budget is
+full. Two cases cause it:
+
+- a maintenance pass still charged the whole budget (the fragment index
+  pass and copy preparation), for the length of that pass;
+- playback that fills the budget, such as a software transcode on a small
+  node or a low thread setting.
+
+Before this change thumbnails ran unaccounted beside both. The maintenance
+case closes when those passes are measured and claim their real threads
+(S1b). Ask A-D366E524 records the choice.
+
+Not covered yet: subtitle extraction requested by offline packages, the
+sidecar route, burn-in sources, translation and warm-up. All of these join
+one detached extraction flight (`subtitles::ensure_vtt_at`) that no
+admission owns. That needs its own slice: admit inside the flight with an
+explicit foreground or companion class, escalate a companion flight when a
+viewer joins it, and never memo an admission refusal as a failure.
+
 ## 2026-12-16 Bounded maintenance admission (incomplete adapter)
 
 Idle-node maintenance work (`TranscodeManager::admit_fragment`) used to claim
