@@ -525,22 +525,44 @@ fn proven_extinct_copy_releases_producer_capacity_but_retains_scratch_and_other_
         original.scratch_bytes + unknown_cost.scratch_bytes
     );
     {
-        let state = ledger.inner.lock().expect("private accounting");
+        let mut state = ledger.inner.lock().expect("private accounting");
         let unchanged = &state.entries[&bindings[&unknown_id].reservation];
         assert_eq!(unchanged.resources, unknown_cost);
         assert_eq!(unchanged.durable, Some(unknown_id));
+        assert_eq!(
+            quarantined_extinct_copy_count(&state, &mixed, &bindings, |id| id == extinct_id),
+            1
+        );
+        assert_eq!(
+            quarantined_extinct_copy_count(&state, &mixed, &bindings, |_| false),
+            0
+        );
+        let reservation = bindings[&extinct_id].reservation;
+        state.entries.get_mut(&reservation).unwrap().state = ReservationState::Reaping;
+        assert_eq!(
+            quarantined_extinct_copy_count(&state, &mixed, &bindings, |id| id == extinct_id),
+            0
+        );
+        state.entries.get_mut(&reservation).unwrap().state = ReservationState::UnknownHeld;
     }
     assert!(matches!(
         ledger.reserve(demand),
         Err(AdmissionRefusal::InsufficientEvidence)
     ));
 
-    let (unsupported, _) =
+    let (unsupported, unsupported_bindings) =
         restore_accounting_with_extinct_copies(2, Metric::Known(vector(100)), &mixed, |id| {
             id == unknown_id
         })
         .expect("an unsupported shape still restores with its original charge");
     assert_eq!(unsupported.snapshot().unwrap().used, mixed.total);
+    let state = unsupported.inner.lock().expect("private accounting");
+    assert_eq!(
+        quarantined_extinct_copy_count(&state, &mixed, &unsupported_bindings, |id| {
+            id == unknown_id
+        }),
+        0
+    );
 }
 
 #[test]

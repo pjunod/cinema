@@ -12,12 +12,12 @@ use uuid::Uuid;
 
 use super::{
     physical_graph, AdmissionRefusal, Entry, LedgerSnapshot, ReservationBinding, ReservationState,
-    ResourceLedger, ResourceVector, TaskClaim, MAX_RESERVATIONS,
+    ResourceLedger, ResourceVector, State, TaskClaim, MAX_RESERVATIONS,
 };
 use crate::process::observation::{Metric, ProcessObserver, UnknownReason};
 use crate::resource_custody::{
-    BootIdentity, CustodyError, CustodyJournal, OpenOptions, OwnerIdentity, Phase, PlatformDomain,
-    ProcessIdentity, RecoverySnapshot, Role,
+    BootIdentity, CustodyError, CustodyJournal, ObligationRecord, OpenOptions, OwnerIdentity,
+    Phase, PlatformDomain, ProcessIdentity, RecoverySnapshot, Role,
 };
 
 pub mod application;
@@ -127,6 +127,7 @@ pub struct NodeResourceRuntime {
     #[cfg(target_os = "linux")]
     finite_policy: Mutex<finite_policy::FinitePolicyRegistry>,
     recovered_bindings: BTreeMap<Uuid, ReservationBinding>,
+    quarantined_extinct_copies: BTreeSet<Uuid>,
     // Original restored census custody exists before native imports can open.
     // Only installation of that obligation's runtime placeholder takes it.
     #[cfg_attr(
@@ -205,23 +206,29 @@ impl NodeResourceRuntime {
         // Start with unknown physical capacity and the validated journal. Only
         // the exact extinct-copy proof can remove an old active producer from
         // admission accounting, and only under the canonical scratch fence.
+        #[cfg(target_os = "linux")]
+        let quarantined_extinct_copies: BTreeSet<_> = recovered
+            .obligations
+            .iter()
+            .filter(|record| extinct_copy_admission_charge(record).is_some())
+            .map(|record| record.obligation_id)
+            .filter(|id| {
+                extinct_copy_matches_root(
+                    &journal,
+                    rendition_root
+                        .as_deref()
+                        .filter(|_| rendition_root_is_canonical),
+                    *id,
+                )
+            })
+            .collect();
+        #[cfg(not(target_os = "linux"))]
+        let quarantined_extinct_copies = BTreeSet::new();
         let (ledger, recovered_bindings) = restore_accounting_with_extinct_copies(
             0,
             Metric::Unknown(UnknownReason::InsufficientEvidence),
             &recovered,
-            |_id| {
-                #[cfg(target_os = "linux")]
-                {
-                    rendition_root_is_canonical
-                        && journal
-                            .extinct_copy_admission_path(_id)
-                            .is_some_and(|path| path.parent() == rendition_root.as_deref())
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    false
-                }
-            },
+            |id| quarantined_extinct_copies.contains(&id),
         )?;
         let affected_owners = super::owner_inventory::OwnerInventory::new();
         let recovered_inventory = affected_owners
@@ -253,6 +260,7 @@ impl NodeResourceRuntime {
             #[cfg(target_os = "linux")]
             finite_policy: Mutex::new(finite_policy::FinitePolicyRegistry::default()),
             recovered_bindings,
+            quarantined_extinct_copies,
             recovered_inventory: Mutex::new(recovered_inventory),
             #[cfg(target_os = "linux")]
             recovered_s: Mutex::new(BTreeMap::new()),
@@ -311,6 +319,26 @@ impl NodeResourceRuntime {
 
     pub fn accounting(&self) -> Result<LedgerSnapshot, AdmissionRefusal> {
         self.ledger.snapshot()
+    }
+
+    /// Report accounting and the number of current unknown holds backed by the
+    /// original extinct-copy proof and the canonical output quarantine.
+    /// The count is taken under the same lock as the ordinary accounting.
+    pub fn accounting_with_quarantined_extinct_copies(
+        &self,
+    ) -> Result<(LedgerSnapshot, usize), AdmissionRefusal> {
+        let state = self
+            .ledger
+            .inner
+            .lock()
+            .map_err(|_| AdmissionRefusal::Unavailable)?;
+        let quarantined = quarantined_extinct_copy_count(
+            &state,
+            &self.recovered,
+            &self.recovered_bindings,
+            |id| self.quarantined_extinct_copies.contains(&id),
+        );
+        Ok((self.ledger.snapshot_locked(&state), quarantined))
     }
 
     /// Advisory owner counts only. A busy or oversized book is unavailable,
@@ -502,6 +530,74 @@ fn restore_accounting(
     restore_accounting_with_extinct_copies(epoch, cap, recovered, |_| false)
 }
 
+#[cfg(target_os = "linux")]
+fn extinct_copy_matches_root(
+    journal: &CustodyJournal,
+    root: Option<&Path>,
+    obligation: Uuid,
+) -> bool {
+    root.is_some_and(|root| {
+        journal
+            .extinct_copy_admission_path(obligation)
+            .is_some_and(|path| path.parent() == Some(root))
+    })
+}
+
+fn extinct_copy_admission_charge(record: &ObligationRecord) -> Option<ResourceVector> {
+    crate::resource_custody::extinct_rolling_copy_capacity(record.resources).filter(|_| {
+        record.trial_group_id.is_none()
+            && record.memory_claim == super::MemoryClaim::UnknownProducerPeak
+            && matches!(
+                record.phase,
+                Phase::AcquisitionPossible | Phase::Sealed | Phase::UnknownHeld
+            )
+    })
+}
+
+fn quarantined_extinct_copy_count(
+    state: &State,
+    recovered: &RecoverySnapshot,
+    bindings: &BTreeMap<Uuid, ReservationBinding>,
+    is_extinct_copy: impl Fn(Uuid) -> bool,
+) -> usize {
+    if state.invalid || state.native_overage_fenced {
+        return 0;
+    }
+    recovered
+        .obligations
+        .iter()
+        .filter(|record| {
+            let id = record.obligation_id;
+            if !is_extinct_copy(id) {
+                return false;
+            }
+            let Some(charge) = extinct_copy_admission_charge(record) else {
+                return false;
+            };
+            bindings.get(&id).is_some_and(|binding| {
+                state
+                    .entries
+                    .get(&binding.reservation)
+                    .is_some_and(|entry| {
+                        entry.binding == *binding
+                            && entry.durable == Some(id)
+                            && entry.state == ReservationState::UnknownHeld
+                            && entry.custody.is_none()
+                            && entry.family_role.is_none()
+                            && entry.resources == charge
+                            && matches!(
+                                entry.memory_claim,
+                                super::MemoryClaim::KnownBounded {
+                                    active_producer: false
+                                }
+                            )
+                            && entry.task_claim == TaskClaim::NoProducer
+                    })
+            })
+        })
+        .count()
+}
+
 fn restore_accounting_with_extinct_copies(
     epoch: u64,
     cap: Metric<ResourceVector>,
@@ -619,16 +715,8 @@ fn restore_accounting_with_extinct_copies(
         for record in &recovered.obligations {
             let mut resources = record.resources;
             let mut memory_claim = record.memory_claim;
-            if let Some(charge) = crate::resource_custody::extinct_rolling_copy_capacity(resources)
-                .filter(|_| {
-                    is_extinct_copy(record.obligation_id)
-                        && record.trial_group_id.is_none()
-                        && memory_claim == super::MemoryClaim::UnknownProducerPeak
-                        && matches!(
-                            record.phase,
-                            Phase::AcquisitionPossible | Phase::Sealed | Phase::UnknownHeld
-                        )
-                })
+            if let Some(charge) = extinct_copy_admission_charge(record)
+                .filter(|_| is_extinct_copy(record.obligation_id))
             {
                 // The old process has exited. Its scratch, memory and handles
                 // stay charged while the original output remains protected.

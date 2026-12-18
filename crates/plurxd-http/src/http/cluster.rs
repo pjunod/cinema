@@ -13,7 +13,8 @@ use serde::Deserialize;
 
 use super::cluster_operations::{
     acquire_planned_outage_preflight, local_media_drain_snapshot,
-    run_serialized_planned_outage_task, PlannedOutageOperation,
+    local_media_drain_snapshot_for_maintenance_resume, run_serialized_planned_outage_task,
+    PlannedOutageOperation,
 };
 use super::error::ApiError;
 use super::extract::{AdminUser, AuthUser};
@@ -378,7 +379,8 @@ pub(crate) async fn exit_maintenance_here(
             }
             return Ok(Json(status));
         }
-        let (active_sessions, _owned_work, drain) = local_media_drain_snapshot(&state).await;
+        let (active_sessions, drain) =
+            local_media_drain_snapshot_for_maintenance_resume(&state).await;
         if !drain.drained {
             return Err(ApiError::typed(
                 StatusCode::CONFLICT,
@@ -773,8 +775,8 @@ mod tests {
             .0;
         assert!(exit.contains("if !state.cluster.maintenance_active()"));
         assert!(
-            exit.find("local_media_drain_snapshot")
-                .expect("local inventory")
+            exit.find("local_media_drain_snapshot_for_maintenance_resume(&state)")
+                .expect("resume-specific local inventory")
                 < exit
                     .find(".resume_member(&node_id)")
                     .expect("durable resume"),

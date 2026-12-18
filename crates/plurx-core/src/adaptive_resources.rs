@@ -1381,7 +1381,11 @@ impl ResourceLedger {
             .inner
             .lock()
             .map_err(|_| AdmissionRefusal::Unavailable)?;
-        Ok(LedgerSnapshot {
+        Ok(self.snapshot_locked(&state))
+    }
+
+    fn snapshot_locked(&self, state: &State) -> LedgerSnapshot {
+        LedgerSnapshot {
             limit_epoch: state.epoch,
             capacity: state.cap,
             capacity_observation_age_ms: state
@@ -1472,7 +1476,7 @@ impl ResourceLedger {
                 Metric::Known(state.native_overage_debt)
             },
             native_overage_fenced: state.native_overage_fenced,
-        })
+        }
     }
 }
 

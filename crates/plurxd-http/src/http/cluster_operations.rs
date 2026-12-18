@@ -1472,8 +1472,14 @@ pub(crate) async fn local_owned_media_sessions(state: &AppState) -> usize {
     local_media_sessions(state).await.total()
 }
 
+#[derive(Clone, Copy)]
+enum OwnedWorkScope {
+    Full,
+    MaintenanceResume,
+}
+
 /// These are original registered owners, not sampled CPU/RSS or a refund.
-fn local_owned_work_inventory(state: &AppState) -> OwnedWorkInventory {
+fn local_owned_work_inventory(state: &AppState, scope: OwnedWorkScope) -> OwnedWorkInventory {
     let read = || -> Result<OwnedWorkCounts, OwnedWorkUnknown> {
         #[cfg(target_os = "linux")]
         let registered_adaptive_attempts = state.transcode.adaptive_attempt_drain_count()?;
@@ -1492,15 +1498,22 @@ fn local_owned_work_inventory(state: &AppState) -> OwnedWorkInventory {
             ..OwnedWorkCounts::default()
         };
         if let Some(runtime) = state.resource_runtime.as_ref() {
-            let ledger = runtime
-                .accounting()
-                .map_err(|_| OwnedWorkUnknown::ResourceLedgerUnavailable)?;
+            let (ledger, quarantined) = match scope {
+                OwnedWorkScope::Full => runtime.accounting().map(|ledger| (ledger, 0)),
+                OwnedWorkScope::MaintenanceResume => {
+                    runtime.accounting_with_quarantined_extinct_copies()
+                }
+            }
+            .map_err(|_| OwnedWorkUnknown::ResourceLedgerUnavailable)?;
             counts.planning_metadata_roles = ledger.planning_metadata_held;
             counts.native_producer_roles = ledger
                 .unknown_peak_producers
                 .checked_add(ledger.active_bounded_producers)
                 .ok_or(OwnedWorkUnknown::CounterOverflow)?;
-            counts.unknown_resource_roles = ledger.unknown_held;
+            counts.unknown_resource_roles = ledger
+                .unknown_held
+                .checked_sub(quarantined)
+                .ok_or(OwnedWorkUnknown::ResourceLedgerUnavailable)?;
         }
         Ok(counts)
     };
@@ -1532,13 +1545,35 @@ pub(crate) async fn local_media_drain_snapshot_with_sessions(
     OwnedWorkInventory,
     crate::serving_fence::RestartDrainStatus,
 ) {
+    local_media_drain_snapshot_in_scope(state, OwnedWorkScope::Full).await
+}
+
+/// Leaving maintenance resumes this process with its original journal and
+/// protected scratch still in place. Unlike a restart, it need not drain an
+/// already extinct local producer whose scratch remains under quarantine.
+pub(crate) async fn local_media_drain_snapshot_for_maintenance_resume(
+    state: &AppState,
+) -> (usize, crate::serving_fence::RestartDrainStatus) {
+    let (sessions, _, drain) =
+        local_media_drain_snapshot_in_scope(state, OwnedWorkScope::MaintenanceResume).await;
+    (sessions.total(), drain)
+}
+
+async fn local_media_drain_snapshot_in_scope(
+    state: &AppState,
+    scope: OwnedWorkScope,
+) -> (
+    LocalMediaSessions,
+    OwnedWorkInventory,
+    crate::serving_fence::RestartDrainStatus,
+) {
     let mut sessions = local_media_sessions(state).await;
     let (_, owned, drain) = state
         .cluster
         .operations()
         .drain_status_with_owned_work(sessions.total(), || async {
             sessions = local_media_sessions(state).await;
-            (sessions.total(), local_owned_work_inventory(state))
+            (sessions.total(), local_owned_work_inventory(state, scope))
         })
         .await;
     (sessions, owned, drain)
