@@ -1,7 +1,0 @@
-[[fixes]]
-id = "apple.active-audio-output"
-commits = ["8c88d6ecc482f291d88f0e14f1c224164a0b3ce6"]
-source = "clients/apple/Sources/Caps.swift"
-source_anchor = "return current().outputText(channels: session.outputNumberOfChannels, sampleRate: session.sampleRate)"
-test = "clients/apple/Tests/AppleClientTests.swift"
-test_anchor = "func testDeviceAudioOutputNamesThePortChannelsAndSpatialOnlyWhenReported()"

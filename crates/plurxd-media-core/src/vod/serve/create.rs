@@ -199,6 +199,16 @@ async fn before_split_deadline<T>(
     }
 }
 
+/// A shared rendition can predate a saved subtitle. Keep its processing facts
+/// but freeze both halves of the ordinal mapping at viewer attachment time.
+fn attachment_file(recipe: &MediaFile, incoming: &MediaFile) -> Arc<MediaFile> {
+    Arc::new(MediaFile {
+        subtitle_streams: incoming.subtitle_streams.clone(),
+        downloaded_subtitles: incoming.downloaded_subtitles.clone(),
+        ..recipe.clone()
+    })
+}
+
 impl VodServe {
     /// Finite background obligation in the existing rendition driver. This
     /// never registers a session, reader, wait-pool demand or synthetic GET.
@@ -3204,7 +3214,7 @@ impl VodServe {
             rendition: Some(Arc::clone(&rendition)),
             rendition_key: rendition.key.clone(),
             client: None,
-            file: Arc::new(rendition.recipe.file.clone()),
+            file: attachment_file(&rendition.recipe.file, file),
             playback_id: req.playback_id.clone(),
             user_name: attribution.user_name.to_owned(),
             item_title: attribution.item_title.to_owned(),
@@ -4372,7 +4382,7 @@ impl VodServe {
             rendition: Some(Arc::clone(&rendition)),
             rendition_key: rendition.key.clone(),
             client: None,
-            file: Arc::new(rendition.recipe.file.clone()),
+            file: attachment_file(&rendition.recipe.file, file),
             playback_id: req.playback_id.clone(),
             user_name: attribution.user_name.to_owned(),
             item_title: attribution.item_title.to_owned(),

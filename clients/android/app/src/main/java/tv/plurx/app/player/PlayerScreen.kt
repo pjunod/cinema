@@ -380,6 +380,15 @@ internal fun playerRuntimeLabel(milliseconds: Long): String {
 }
 
 internal enum class PlayerPanel { Tracks, Settings, Info }
+internal enum class TrackMenuOrigin {
+    Local, Companion;
+
+    // The physical D-pad needs TrackMenu, which loads AI options. Only the
+    // paired companion uses the TV's restricted list of remote choices.
+    fun remoteMenu(television: Boolean): RemoteTrackMenuKind? =
+        if (this == Companion && television) RemoteTrackMenuKind.All else null
+}
+
 internal enum class RemoteTrackMenuKind(val wireName: String) {
     All("all"), Audio("audio"), Subtitles("subtitles"), Quality("quality");
     companion object { fun fromWire(kind: String) = entries.firstOrNull { it != All && it.wireName == kind } }
@@ -1977,9 +1986,10 @@ private fun PlayerContent(
                     pendingMs = null
                     poke()
                 },
-                onTracks = {
+                onTracks = { origin ->
                     panelOpener = PlayerControlId.Tracks
-                    if (isTelevision(context)) remoteTrackMenu = RemoteTrackMenuKind.All else panel = PlayerPanel.Tracks
+                    val menu = origin.remoteMenu(isTelevision(context))
+                    if (menu != null) remoteTrackMenu = menu else panel = PlayerPanel.Tracks
                 },
                 onSettings = {
                     panelOpener = PlayerControlId.Settings
@@ -2282,7 +2292,7 @@ internal fun Controls(
     onSeekForward30: () -> Unit,
     onScrub: (Long) -> Unit,
     onScrubEnd: () -> Unit,
-    onTracks: (() -> Unit)?,
+    onTracks: ((TrackMenuOrigin) -> Unit)?,
     onSettings: (() -> Unit)?,
     onInfo: () -> Unit,
     onPip: (() -> Unit)?,
@@ -2331,8 +2341,11 @@ internal fun Controls(
     val tracksOption = onTracks?.let { tracks ->
         PlayerOption(
             Icons.Filled.ClosedCaption, "Audio and subtitles", "Subtitles",
-            transportModifier(PlayerControlId.Tracks).remoteAction("player:Tracks", "Audio and subtitles") { tracks(); RemoteOutcome.Applied },
-            tracks,
+            transportModifier(PlayerControlId.Tracks).remoteAction("player:Tracks", "Audio and subtitles") {
+                tracks(TrackMenuOrigin.Companion)
+                RemoteOutcome.Applied
+            },
+            { tracks(TrackMenuOrigin.Local) },
         )
     }
     val nextOption = onNextEpisode?.let { PlayerOption(Icons.Filled.SkipNext, "Next episode", "Next", onClick = it) }

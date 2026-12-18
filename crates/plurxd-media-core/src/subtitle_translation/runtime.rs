@@ -1149,6 +1149,25 @@ async fn media_program(
         .map_err(|_| failure("engine_unavailable"))
 }
 
+// An unavailable byte grant can interrupt HTTP before the periodic
+// pressure check may wake up. Signal the same attempt before FFmpeg sees EOF.
+#[cfg(unix)]
+struct TranslationBudget {
+    inner: Arc<dyn crate::source_budget::SourceBudget>,
+    attempt: CancellationToken,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl crate::source_budget::SourceBudget for TranslationBudget {
+    async fn allowance(&self, want: usize) -> Result<usize, String> {
+        self.inner
+            .allowance(want)
+            .await
+            .inspect_err(|_| self.attempt.cancel())
+    }
+}
+
 /// Re-probe the held source, then use the same normalized container/audio
 /// mapping advertised by options. Multiple audio tracks are selected by ordinal.
 #[cfg(unix)]
@@ -1166,7 +1185,10 @@ async fn selected_clock(
                 SourceFence::clone_held(&source.fence.handle, source.fence.object_version())
                     .map_err(|_| failure("source_changed"))?,
                 "application/octet-stream",
-                budget,
+                Arc::new(TranslationBudget {
+                    inner: budget,
+                    attempt: cancel.clone(),
+                }),
             )
             .await
             .map_err(|_| failure("worker_source_unavailable"))?,
@@ -1199,6 +1221,7 @@ async fn selected_clock(
             .await
             .map_err(|_| failure("worker_source_unavailable"))?;
     }
+    interrupted(cancel)?;
     let output = output?;
     if output.stderr.iter().any(|byte| !byte.is_ascii_whitespace()) {
         return Err(failure("source_clock_unsupported"));
@@ -1301,7 +1324,10 @@ async fn decode_window(
                     SourceFence::clone_current_held(source)
                         .map_err(|_| failure("source_changed"))?,
                     "application/octet-stream",
-                    budget,
+                    Arc::new(TranslationBudget {
+                        inner: budget,
+                        attempt: cancel.clone(),
+                    }),
                 )
                 .await
                 .map_err(|_| failure("worker_source_unavailable"))?,
@@ -1399,6 +1425,9 @@ async fn decode_window(
             .await
             .map_err(|_| failure("worker_source_unavailable"))?;
     }
+    // The manager watches its own token. A lost heavy turn cancels only
+    // this child, which must yield after the process and input have drained.
+    interrupted(cancel)?;
     let decoded = decoded.map_err(|_| failure("decode_failed"))?;
     if !decoded.status.success() {
         return Err(failure("decode_failed"));
@@ -2558,6 +2587,95 @@ mod tests {
         assert!(
             SourceHash::new(source, identity).is_err(),
             "same-sized mutation changes held identity"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn denied_source_allowance_interrupts_only_this_attempt_before_eof() {
+        use crate::source_budget::SourceBudget;
+        struct Denied;
+        #[async_trait::async_trait]
+        impl SourceBudget for Denied {
+            async fn allowance(&self, _: usize) -> Result<usize, String> {
+                Err("source owner cancelled".into())
+            }
+        }
+        let parent = CancellationToken::new();
+        let attempt = parent.child_token();
+        let budget = TranslationBudget {
+            inner: Arc::new(Denied),
+            attempt: attempt.clone(),
+        };
+        assert_eq!(
+            budget.allowance(1024).await,
+            Err("source owner cancelled".into())
+        );
+        assert!(
+            matches!(interrupted(&attempt), Err(StoreError::Task(code)) if code == "worker_interrupted")
+        );
+        assert!(!parent.is_cancelled());
+        assert!(!parent.child_token().is_cancelled());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_range_decoder_yields_without_cancelling_its_manager() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("decoder workspace");
+        let root = dir.path().canonicalize().expect("canonical workspace");
+        let program = root.join("decoder");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nfor out do :; done\necho ready > \"$out\"\nexec /bin/sleep 10\n",
+        )
+        .expect("write decoder");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))
+            .expect("executable decoder");
+        let source = tempfile::tempfile().expect("held file");
+        let parent = CancellationToken::new();
+        let child = parent.child_token();
+        let window = Window {
+            purpose: Purpose::Range,
+            core_begin_ms: 0,
+            core_end_ms: 30_000,
+            begin_ms: 0,
+            end_ms: 30_000,
+            audio_index: 0,
+            audio_start_samples: 0,
+            input_tolerance_samples: 1,
+        };
+        let decode = plurx_core::process::bounded::cancellable(
+            child.clone(),
+            decode_window(
+                &source,
+                window,
+                &root,
+                program.to_str().expect("decoder path"),
+                &child,
+            ),
+        );
+        tokio::pin!(decode);
+        let marker = root.join("audio.wav");
+        tokio::select! {
+            result = &mut decode => panic!("decoder exited before cancellation: {:?}", result.err()),
+            () = async { while !marker.exists() { tokio::time::sleep(Duration::from_millis(10)).await; } } => child.cancel(),
+        }
+        let error = decode.await.err().expect("interrupted decoder");
+        assert!(
+            matches!(&error, StoreError::Task(code) if code == "worker_interrupted"),
+            "{error:?}"
+        );
+        assert!(!parent.is_cancelled());
+
+        // A failed decoder without preemption must still fail the range.
+        let failure = decode_window(&source, window, &root, "/usr/bin/false", &parent)
+            .await
+            .err()
+            .expect("decoder reported an error");
+        assert!(
+            matches!(&failure, StoreError::Task(code) if code == "decode_failed"),
+            "{failure:?}"
         );
     }
 

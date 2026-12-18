@@ -2322,31 +2322,33 @@ assert.equal(context.ACT_TIMER, null);
         # The post-merge publisher is independent of the test pipeline.
         self.assertNotIn("coverage", workflow_job_blocks(".forgejo/workflows/ci.yml"))
 
+        # The badges live on the build status page, which the README links to.
         readme = read("README.md")
+        build_status = read("docs/ci/BUILD-STATUS.md")
+        self.assertIn("(docs/ci/BUILD-STATUS.md)", readme)
         for badge in (
             "https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges-ci/ci.svg",
             "https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges-lint/lint.svg",
             "https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges/coverage.svg",
         ):
-            self.assertIn(badge, readme)
-        self.assertEqual(
-            sum(line.startswith("[![") for line in readme.splitlines()),
-            3,
-        )
-        self.assertNotIn("../badges-ci/ci.svg", readme)
-        self.assertNotIn("../badges-lint/lint.svg", readme)
-        self.assertNotIn("docs/img/badges/", readme)
-        self.assertNotRegex(
-            readme,
-            r"https?://[^)]+/actions/workflows/[^)]+/badge\.svg",
-        )
-        self.assertNotIn("http://forge.lan:3000", readme)
-        self.assertNotRegex(
-            readme,
-            r"(?:https?://|ssh://git@)forge\.lan(?:[:/]|$)",
-        )
-        self.assertNotIn("img.shields.io/endpoint", readme)
-        self.assertNotIn("raw.githubusercontent.com/pjunod/plurx/badges", readme)
+            self.assertIn(badge, build_status)
+            self.assertNotIn(badge, readme)
+        self.assertEqual(build_status.count("[!["), 3)
+        for page in (readme, build_status):
+            self.assertNotIn("../badges-ci/ci.svg", page)
+            self.assertNotIn("../badges-lint/lint.svg", page)
+            self.assertNotIn("docs/img/badges/", page)
+            self.assertNotRegex(
+                page,
+                r"https?://[^)]+/actions/workflows/[^)]+/badge\.svg",
+            )
+            self.assertNotIn("http://forge.lan:3000", page)
+            self.assertNotRegex(
+                page,
+                r"(?:https?://|ssh://git@)forge\.lan(?:[:/]|$)",
+            )
+            self.assertNotIn("img.shields.io/endpoint", page)
+            self.assertNotIn("raw.githubusercontent.com/pjunod/plurx/badges", page)
 
         badge = workflow_job_blocks(".forgejo/workflows/ci.yml")["badge"]
         self.assertIn(
@@ -2799,6 +2801,7 @@ assert.equal(context.ACT_TIMER, null);
                         "Reauthenticate original native cases before executing the pending selection",
                         "Require native TV navigation journeys",
                         "Preserve TV navigation evidence including failures",
+                        "Preserve short-lived TV diagnostics",
                     }:
                         guard = workflow_step_scalar(step, "if")
                         for tv_adopted in (False, True):

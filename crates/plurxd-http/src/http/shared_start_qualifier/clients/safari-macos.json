@@ -1,0 +1,21 @@
+{"v":2,
+ "client":{"kind":"web","build":"shared-start-qualifier","ua":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15"},
+ "video":[
+  {"codec":"h264","present":["sdr"]},
+  {"codec":"hevc","profiles":["main"],"max_height":2160,"present":["sdr","pq"],"dv_profiles":[5,8]},
+  {"codec":"hevc","profiles":["main10"],"max_height":2160,"present":["sdr","pq"],"dv_profiles":[5,8]}],
+ "audio":["aac","mp3","opus","flac","ac3","eac3"],
+ "audio_sinks":[
+  {"codec":"aac","max_channels":2,"passthrough":false,"sample_rates_hz":[44100,48000]},
+  {"codec":"mp3","max_channels":2,"passthrough":false,"sample_rates_hz":[44100,48000]},
+  {"codec":"flac","max_channels":2,"passthrough":false,"sample_rates_hz":[44100,48000]},
+  {"codec":"ac3","max_channels":2,"passthrough":false,"sample_rates_hz":[44100,48000]},
+  {"codec":"eac3","max_channels":2,"passthrough":false,"sample_rates_hz":[44100,48000]}],
+ "containers":["mp4","webm","mov","m4a","m4b","mp3","aac","flac","wav"],
+ "transports":["progressive","hls","hls-bounded-range-v1"],
+ "progressive_hevc_sample_entries":["hvc1","dvh1","dvhe"],
+ "hls_hevc_sample_entries":["hvc1","hev1"],
+ "dv_transport":"progressive",
+ "display":{"hdr":true,"dolby_vision":true},
+ "learned_limits":[],
+ "max_height":2160}

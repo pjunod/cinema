@@ -70,7 +70,7 @@ pub(super) mod timing {
     use super::*;
     use crate::ai_subtitles::{
         may_start,
-        timing::{read, validate, Timing, Track, LIMIT_MS},
+        timing::{self, validate, Timing, Track, LIMIT_MS},
     };
     use axum::extract::{Path, Query};
     pub(crate) async fn get(
@@ -78,11 +78,10 @@ pub(super) mod timing {
         State(state): State<AppState>,
         Path((id, index)): Path<(i64, i64)>,
         Query(track): Query<Track>,
-    ) -> Result<Json<Timing>, ApiError> {
-        let key = validate(state.store.as_ref(), id, index, track).await?;
-        Ok(Json(Timing {
-            offset_ms: read(state.store.as_ref(), &key).await?,
-        }))
+    ) -> Result<Json<serde_json::Value>, ApiError> {
+        Ok(Json(
+            timing::get(state.store.as_ref(), id, index, track).await?,
+        ))
     }
 
     pub(crate) async fn put(
