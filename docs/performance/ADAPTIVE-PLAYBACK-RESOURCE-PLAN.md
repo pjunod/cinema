@@ -411,11 +411,15 @@ not surrender memory, surfaces or permits.
 Use fair queued service among comparable foreground starts, with aging and a
 bounded wait inside each request's deadline. A refusal includes retry guidance;
 never create an unbounded hidden queue. Interim, until M3 family accounting
-charges helper children to their presentation: a foreground helper child of an
-already playing presentation (a text subtitle track its viewer turned on) may
-take one recorded thread of headroom over the software budget, capped
-node-wide, only when live usage is what fills the budget; otherwise the bounded
-refusal with retry guidance applies. On overload, first stop disposable work
+charges helper children to their presentation: a foreground helper child (a
+text subtitle track a viewer turned on, offline recovery, translation input)
+may take one recorded thread of headroom over the software budget, capped
+node-wide, only when work that will not yield fills the budget: live and
+speculative usage plus companion work. Admission cannot yet tell whose
+presentation that is. Prepared successors are overcommitted past rather than
+pre-empted, which costs less than one recorded thread. Never past yielding
+background work or a trial; otherwise the bounded refusal with retry guidance
+applies. On overload, first stop disposable work
 and new trials, then attempt an eligible peer for the newcomer or an established
 replacement protocol. Only Auto or otherwise explicitly permitted fallbacks may
 change quality. An exact/manual request that cannot be met gets a named refusal

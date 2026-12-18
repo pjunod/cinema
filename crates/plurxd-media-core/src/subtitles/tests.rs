@@ -1829,3 +1829,112 @@ async fn a_window_step_waits_as_a_viewers_helper_and_supersession_cancels_the_wa
     assert!(!extractions().lock().await.contains_key(&cached));
     drop(maintenance);
 }
+
+#[tokio::test]
+async fn companion_steps_answer_pending_while_viewers_fill_the_node_and_run_after() {
+    let (admissions, port) = flight_admission(1).await;
+    let viewer = admissions
+        .try_admit_software(1, 1, crate::admission::Priority::Live)
+        .expect("a viewer holds the budget");
+    let refused = with_companion_steps(
+        port.clone(),
+        std::time::Duration::from_millis(200),
+        on_flight_thread(async { Ok::<_, String>(()) }),
+    )
+    .await
+    .expect_err("spare-capacity work waits for none");
+    assert!(is_sidecar_pending_error(&refused), "{refused}");
+    assert!(
+        !admissions.live_is_waiting(),
+        "a companion registers no demand"
+    );
+    drop(viewer);
+    let in_step = with_companion_steps(
+        port,
+        std::time::Duration::from_millis(200),
+        on_flight_thread(async { Ok::<_, String>(admissions.software_in_use()) }),
+    )
+    .await
+    .expect("a free thread");
+    assert_eq!(in_step, 1, "the step ran on its thread");
+    assert_eq!(admissions.software_in_use(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_timed_out_step_returns_its_thread_only_after_the_child_is_reaped() {
+    let (admissions, port) = flight_admission(2).await;
+    let step = with_companion_steps(
+        port,
+        std::time::Duration::from_secs(5),
+        on_flight_thread(async {
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command.args(["-c", "exec sleep 30"]);
+            let child = crate::ffmpeg::BoundedDiagnosticChild::spawn(
+                &mut command,
+                crate::process_control::ChildWork::background("test"),
+            )
+            .map_err(|error| error.to_string())?;
+            // A real extraction awaits its child here; a timeout drops it.
+            std::future::pending::<()>().await;
+            drop(child);
+            Ok::<(), String>(())
+        }),
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), step)
+            .await
+            .is_err(),
+        "the step outlives its caller's budget"
+    );
+    // The thread travels with the killed child to its reaper and comes back
+    // once ffmpeg is gone.
+    until("the reaped child returns its thread", || {
+        admissions.software_in_use() == 0
+    })
+    .await;
+}
+
+/// A refused cheap step must not fall back to the costlier route: the demux
+/// would need a thread too, and only adds a second wait before the answer.
+#[tokio::test]
+async fn a_refused_cue_index_step_answers_pending_instead_of_demuxing() {
+    if !ffmpeg_and_ffprobe_present().await {
+        eprintln!("skipping: ffmpeg/ffprobe not installed");
+        return;
+    }
+    let dir = crate::test_tempdir().expect("dir");
+    let (admissions, port) = flight_admission(1).await;
+    let viewer = admissions
+        .try_admit_software(1, 1, crate::admission::Priority::Live)
+        .expect("a viewer holds the budget");
+    let wait = std::time::Duration::from_millis(200);
+
+    let indexed = cue_indexed_file(dir.path(), 9_111, Default::default());
+    let whole = dir.path().join("whole.vtt");
+    let refused = with_companion_steps(
+        port.clone(),
+        wait,
+        extract_vtt(&whole, &indexed, 0, TEST_WORK),
+    )
+    .await
+    .expect_err("no thread for the conversion");
+    assert!(is_sidecar_pending_error(&refused), "{refused}");
+    assert!(
+        vtt_routes_for_test(indexed.id).is_empty(),
+        "no demux started"
+    );
+
+    let windowed = cue_indexed_file(dir.path(), 9_112, Default::default());
+    let window = dir.path().join("window.vtt");
+    let refused = with_companion_steps(
+        port,
+        wait,
+        extract_vtt_window(&window, &windowed, 0, 0, 200),
+    )
+    .await
+    .expect_err("no thread for the window conversion");
+    assert!(is_sidecar_pending_error(&refused), "{refused}");
+    assert!(vtt_routes_for_test(windowed.id).is_empty(), "no span demux");
+    drop(viewer);
+}

@@ -1916,7 +1916,7 @@ fn a_child_dropped_off_the_runtime_tells_its_keeper_instead_of_panicking() {
         keeper,
         async {
             let mut command = tokio::process::Command::new("/bin/sh");
-            command.args(["-c", "sleep 30"]);
+            command.args(["-c", "exec sleep 30"]);
             BoundedDiagnosticChild::spawn(
                 &mut command,
                 crate::process_control::ChildWork::background("test"),

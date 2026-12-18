@@ -88,9 +88,10 @@ const MAX_NEGATIVE_ENTRIES: usize = 128;
 ///
 /// **Only the session start uses this.** The other callers of this module —
 /// offline restore, offline package production, and the subtitle VTT endpoint
-/// — have no deadline to protect and map any error to something terminal
-/// (410 Gone, a failed download, 500). For them a slow success must stay a
-/// success, so they keep [`SIDECAR_JOIN_UNBOUNDED`].
+/// — have no deadline to protect, so a slow extraction is joined to its end
+/// with [`SIDECAR_JOIN_UNBOUNDED`]. Every caller maps a pending answer (a step
+/// refused a CPU thread) to a retry: 503 `subtitle_pending`, a yielded offline
+/// package, or `startup_timeout` for a start.
 pub(crate) const SIDECAR_JOIN_BUDGET: Duration = Duration::from_secs(5);
 
 /// The budget of a caller with nothing to protect: long enough that it can
@@ -1432,7 +1433,7 @@ async fn ensure_burn_source_with(
                             derivation,
                             class,
                         ))
-                        .await
+                        .await?
                         {
                             #[cfg(test)]
                             note_burn_route(file.id, "store");
@@ -1736,10 +1737,10 @@ async fn derive_burn_from_store(
     max_bytes: u64,
     derivation: Derivation,
     class: crate::process_control::ChildClass,
-) -> bool {
+) -> Result<bool, String> {
     use crate::subtitle_source::{record_fallback, Fallback};
     let Some(sup) = crate::subtitle_source::open_verified(kept).await else {
-        return false;
+        return Ok(false);
     };
     let run = Box::pin(run_burn_derivation(tmp, &sup, max_bytes, class));
     #[cfg(test)]
@@ -1750,7 +1751,13 @@ async fn derive_burn_from_store(
         run.await
     };
     let (why, reason) = match tokio::time::timeout(derivation.timeout, run).await {
-        Ok(Ok(())) => return true,
+        Ok(Ok(())) => return Ok(true),
+        // Refused a thread: the source read would need one too, so answer
+        // pending instead of falling back to it.
+        Ok(Err(why)) if is_sidecar_pending_error(&why) => {
+            let _ = tokio::fs::remove_file(tmp).await;
+            return Err(why);
+        }
         Ok(Err(why)) => {
             let over_bound = tokio::fs::metadata(tmp)
                 .await
@@ -1780,7 +1787,7 @@ async fn derive_burn_from_store(
     );
     // The source extraction creates this path afresh.
     let _ = tokio::fs::remove_file(tmp).await;
-    false
+    Ok(false)
 }
 
 async fn run_burn_derivation(
@@ -2691,8 +2698,9 @@ const FLIGHT_ADMISSION_WAIT: Duration = Duration::from_secs(5);
 
 /// The admission a flight's ffmpeg steps take their thread from, scoped by
 /// the flight's own task around its extractor. Task-local because the
-/// extractor closures are the callers' own; outside a flight (playhead
-/// windows, tests, tools) there is none and a step runs unadmitted.
+/// extractor closures are the callers' own. Whole-track flights, playhead
+/// windows and [`with_companion_steps`] scope it; elsewhere (tests, tools)
+/// there is none and a step runs unadmitted.
 #[derive(Clone)]
 struct FlightThreads {
     claim: FlightClaim,
@@ -2702,6 +2710,27 @@ struct FlightThreads {
 
 tokio::task_local! {
     static FLIGHT_THREADS: FlightThreads;
+}
+
+/// Run `work` with each of its ffmpeg steps admitted as spare-capacity work:
+/// one companion thread per step, held until that child is reaped, waiting at
+/// most `wait` and otherwise answering [`is_sidecar_pending_error`]. For a
+/// caller outside any flight, such as serving a peer's subtitle range, so
+/// that only the steps hold a thread and never a source open or a wait.
+pub async fn with_companion_steps<T>(
+    admission: crate::subtitle_source::FlightAdmission,
+    wait: Duration,
+    work: impl Future<Output = T>,
+) -> T {
+    let threads = FlightThreads {
+        claim: FlightClaim {
+            admission,
+            foreground: false,
+        },
+        flight: Arc::new(Extraction::new(false)),
+        wait,
+    };
+    FLIGHT_THREADS.scope(threads, work).await
 }
 
 /// Run one child-spawning step of a flight on one admitted CPU thread.
@@ -2716,10 +2745,11 @@ async fn on_flight_thread<T>(step: impl Future<Output = Result<T, String>>) -> R
     let Ok(threads) = FLIGHT_THREADS.try_with(Clone::clone) else {
         return step.await;
     };
-    let budget = tokio::time::timeout(threads.wait, threads.claim.admission.budget())
+    // One deadline bounds the budget read and the wait together.
+    let deadline = tokio::time::Instant::now() + threads.wait;
+    let budget = tokio::time::timeout_at(deadline, threads.claim.admission.budget())
         .await
         .unwrap_or_else(|_| crate::admission::software_budget());
-    let deadline = tokio::time::Instant::now() + threads.wait;
     let Some(permit) = plurxd_admission::request_helpers::admit_escalating_helper(
         threads.claim.admission.admissions(),
         budget,
@@ -2828,6 +2858,7 @@ where
                             index,
                             "subtitle extraction panicked; the next request retries"
                         );
+                        let _ = tokio::fs::remove_file(&tmp).await;
                         Err(sidecar_pending_error("the extraction stopped unexpectedly"))
                     }
                 };
@@ -2999,17 +3030,38 @@ where
     );
     // Each ffmpeg step takes its thread as the whole-track flight's do, and a
     // supersession cancels a step still waiting for one.
-    let outcome = match claim {
-        Some(claim) => {
-            let threads = FlightThreads {
-                claim,
-                flight: Arc::clone(&flight),
-                wait: limits.admission_wait,
-            };
-            FLIGHT_THREADS.scope(threads, publish).await
+    let flight_for_work = Arc::clone(&flight);
+    let work = async move {
+        match claim {
+            Some(claim) => {
+                let threads = FlightThreads {
+                    claim,
+                    flight: flight_for_work,
+                    wait: limits.admission_wait,
+                };
+                FLIGHT_THREADS.scope(threads, publish).await
+            }
+            None => publish.await,
         }
-        None => publish.await,
     };
+    // As for a whole-track flight: a panic must still settle the flight and
+    // let the caller release its warm-up slot, or both stay registered until
+    // restart. It answers pending, unmemoized.
+    let outcome =
+        match futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(work)).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                tracing::warn!(
+                    file_id = file.id,
+                    index,
+                    "subtitle window extraction panicked; the next request retries"
+                );
+                let _ = tokio::fs::remove_file(&tmp).await;
+                WindowExtractionOutcome::Complete(Err(sidecar_pending_error(
+                    "the extraction stopped unexpectedly",
+                )))
+            }
+        };
     match &outcome {
         WindowExtractionOutcome::Complete(Ok(_)) => {
             tracing::info!(
@@ -3116,6 +3168,10 @@ pub(crate) async fn extract_vtt_window(
             Ok(()) => {
                 note_vtt_route(file.id, "cue-index-window");
                 return Ok(());
+            }
+            Err(why) if is_sidecar_pending_error(&why) => {
+                let _ = tokio::fs::remove_file(tmp).await;
+                return Err(why);
             }
             Err(why) => {
                 plurx_core::process::bounded::check_cancellation()
@@ -3483,6 +3539,12 @@ async fn extract_vtt_without_demux(
         Ok(()) => {
             note_vtt_route(file.id, "cue-index");
             Ok(true)
+        }
+        // No thread for the cheap conversion means none for the whole-source
+        // demux either: answer pending rather than start the costlier route.
+        Err(why) if is_sidecar_pending_error(&why) => {
+            let _ = tokio::fs::remove_file(tmp).await;
+            Err(why)
         }
         Err(why) => {
             plurx_core::process::bounded::check_cancellation()

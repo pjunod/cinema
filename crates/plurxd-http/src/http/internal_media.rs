@@ -685,25 +685,20 @@ pub(crate) async fn subtitle_range(
     }
     let _peer_claim = PeerClaim(peer);
     let request = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    // Serving a peer's range is spare-capacity work: one CPU thread as a
-    // companion, refused while a viewer here waits. A refusal is the same 429
-    // as a busy worker, and the peer extracts its own window instead. The
-    // thread is held until this request's ffmpeg children are reaped.
-    let Some(cpu) = plurxd_admission::request_helpers::admit_companion_helper(
-        &state.transcode.admissions(),
-        state.transcode.software_budget().await,
-        tokio::time::Instant::now() + SUBTITLE_RANGE_CPU_WAIT,
-    )
-    .await
-    else {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
-    };
-    let keeper: std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =
-        plurxd_admission::request_helpers::HelperPermitKeeper::new(cpu);
+    // Serving a peer's range is spare-capacity work: each ffmpeg step takes
+    // one companion thread, refused while a viewer here waits, and held until
+    // that child is reaped; the source open and fence checks take none. A
+    // refusal is the same 429 as a busy worker, and the peer extracts its own
+    // window instead.
+    let admission = crate::subtitle_source::FlightAdmission::new(
+        state.transcode.admissions(),
+        std::sync::Arc::clone(&state.store),
+    );
     let answer = tokio::time::timeout(
         crate::subtitle_ranges::WORK_BUDGET,
-        plurx_core::process::bounded::with_original_work_keeper(
-            keeper,
+        plurxd_media_core::subtitles::with_companion_steps(
+            admission,
+            SUBTITLE_RANGE_CPU_WAIT,
             crate::subtitle_ranges::execute(
                 state.store.as_ref(),
                 &state.node_id,
@@ -715,6 +710,9 @@ pub(crate) async fn subtitle_range(
     .await
     .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
     .map_err(|error| {
+        if plurxd_media_core::subtitles::is_sidecar_pending_error(&error) {
+            return StatusCode::TOO_MANY_REQUESTS;
+        }
         tracing::debug!(%error, "subtitle peer range refused");
         StatusCode::CONFLICT
     })?;
@@ -722,7 +720,8 @@ pub(crate) async fn subtitle_range(
     signed_peer_json(&state, &headers, crate::subtitle_ranges::PATH, body)
 }
 
-/// How long a peer's subtitle range request waits for a CPU thread here.
+/// How long each ffmpeg step of a peer's subtitle range request waits for a
+/// CPU thread here.
 const SUBTITLE_RANGE_CPU_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn signed_peer_json(

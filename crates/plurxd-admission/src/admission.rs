@@ -610,8 +610,11 @@ impl SwPool {
     /// sees it, and [`PoolSnapshot::helper_headroom`] reports it. Unlike it,
     /// it is narrow:
     ///
-    /// - only when live usage is what fills the budget — never past
-    ///   background ownership, which still yields through the queue;
+    /// - only when work that will not yield fills the budget: live and
+    ///   speculative usage (prepared successors count as live here; pre-empting
+    ///   them would cost more than one recorded thread) plus companion work,
+    ///   which is never asked to yield. Never past background ownership,
+    ///   which still yields through the queue;
     /// - never across a playback trial or an exclusive family;
     /// - at most `cap` threads node-wide, the core the software budget
     ///   already leaves for the daemon and the OS.
@@ -628,8 +631,9 @@ impl SwPool {
         if permits.family_blocked(None) || permits.preempting_background_active() {
             return None;
         }
-        if permits.software_live_used + WEIGHT <= budget {
-            // Not live-full: the ordinary admission path decides.
+        if permits.software_live_used + permits.software_companion_used + WEIGHT <= budget {
+            // Yielding background work holds part of the budget: the ordinary
+            // admission path waits for it.
             return None;
         }
         if permits.software_helper_headroom + WEIGHT > cap {

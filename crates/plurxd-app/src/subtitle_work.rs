@@ -632,8 +632,9 @@ mod foreground_admission_tests {
     async fn foreground_subtitle_admission_timeout_releases_live_waiter() {
         let admissions = Admissions::new();
         let held = background(&admissions);
-        // Viewer work fills the budget, so a helper would take headroom;
-        // spend it first to exercise the bounded wait itself.
+        // Speculative work fills the budget and counts as non-yielding, so a
+        // helper would take headroom; spend it first to exercise the bounded
+        // wait itself.
         let headroom = admissions
             .try_admit_helper_headroom(2, plurxd_admission::request_helpers::HELPER_HEADROOM_CAP)
             .expect("headroom");
@@ -654,8 +655,9 @@ mod foreground_admission_tests {
     async fn cancelled_foreground_subtitle_admission_releases_live_waiter() {
         let admissions = Admissions::new();
         let held = background(&admissions);
-        // Viewer work fills the budget, so a helper would take headroom;
-        // spend it first to exercise the bounded wait itself.
+        // Speculative work fills the budget and counts as non-yielding, so a
+        // helper would take headroom; spend it first to exercise the bounded
+        // wait itself.
         let headroom = admissions
             .try_admit_helper_headroom(2, plurxd_admission::request_helpers::HELPER_HEADROOM_CAP)
             .expect("headroom");

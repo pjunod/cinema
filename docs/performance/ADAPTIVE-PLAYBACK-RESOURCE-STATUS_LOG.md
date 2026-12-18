@@ -30,16 +30,24 @@ admission. Each ffmpeg step of a flight now takes one software thread:
 - A step waits at most five seconds (`FLIGHT_ADMISSION_WAIT`). A refusal
   answers pending, is never remembered as a failure, and every caller treats
   it as retryable: 503 `subtitle_pending` with `Retry-After` on the sidecar,
-  offline recovery and translation routes, `startup_timeout` for a start, a
-  yielded offline package.
+  offline recovery and translation routes (translation create and retry
+  included), `startup_timeout` for a start, a yielded offline package. A
+  refused cheap step (a cue-indexed conversion, a burn track derived from the
+  store, a sparse window) answers pending too, rather than falling back to the
+  source demux, which would need a thread of its own. The one child outside
+  admission is the cached `ffprobe` of a source's start time
+  (`source_start_seconds`), whose refusal would change the timeline.
 - The step's keeper is scoped around the child alone. A timed-out ffmpeg is
   reaped by `BoundedDiagnosticChild` on a detached task that now carries the
   spawning task's original-work keeper, so the thread comes back only after
   the reap, and a failed reap is reported to it.
-- When a viewer's own software transcode fills the budget, a foreground
-  helper takes one recorded thread of headroom
-  (`SwPool::take_helper_headroom`, `HELPER_HEADROOM_CAP` = 1). It is never
-  taken past background ownership or a trial, it is counted in
+- When work that will not yield fills the budget (live and speculative
+  usage plus companion work, such as a viewer's transcode and their track's
+  warm-up), a foreground helper takes one recorded thread of headroom
+  (`SwPool::take_helper_headroom`, `HELPER_HEADROOM_CAP` = 1). Admission
+  cannot tell whose presentation it serves, and a prepared successor is
+  overcommitted past rather than pre-empted. It is never taken past yielding
+  background ownership or a trial, it is counted in
   `software_used`, and `PoolSnapshot::helper_headroom` reports it. The
   interim rule is in plan section 6.3; ask A-2F71A0F6 records the choice.
 

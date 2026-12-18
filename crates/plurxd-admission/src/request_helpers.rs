@@ -115,7 +115,9 @@ pub async fn admit_escalating_helper(
 /// (`with_original_work_keeper`) report cleanup they could not prove; the
 /// permit is then kept charged for the life of the process rather than
 /// handed back while a child may still run. Other spawn paths do not consult
-/// it: they must reap before dropping the permit themselves.
+/// it: they must reap before dropping the permit themselves. A retained Live
+/// or headroom permit also keeps `live_active()` and the headroom count up
+/// until restart: rare (a failed reap or source close) and fail-closed.
 pub struct HelperPermitKeeper {
     permit: Arc<TranscodePermit>,
     cleanup_unknown: AtomicBool,
@@ -335,5 +337,43 @@ mod tests {
         );
         assert!(admissions.try_admit_helper_headroom(2, 1).is_some());
         drop(playing);
+    }
+
+    #[tokio::test]
+    async fn helper_headroom_counts_companion_work_that_never_yields() {
+        // A viewer's transcode and their own track's whole-track warm-up (a
+        // companion) fill the budget: a window for the playhead must not
+        // starve behind the warm-up it exists to cover.
+        let admissions = Admissions::new();
+        let playing = admissions
+            .try_admit_software(2, 1, Priority::Live)
+            .expect("viewer");
+        let warm_up = admissions
+            .try_admit_software(2, 1, Priority::Companion)
+            .expect("warm-up");
+        let headroom = admissions
+            .try_admit_helper_headroom(2, 1)
+            .expect("live and companion work fill the budget");
+        assert_eq!(admissions.snapshot().helper_headroom, 1);
+        drop((headroom, warm_up, playing));
+        assert_eq!(admissions.software_in_use(), 0);
+    }
+
+    #[tokio::test]
+    async fn helper_headroom_is_taken_past_prepared_successors_without_preempting_them() {
+        // Accepted (plan section 6.3): one recorded thread costs less than
+        // pre-empting a prepared successor, so the helper does not raise the
+        // capacity pressure that would.
+        let admissions = Admissions::new();
+        let prepared = admissions
+            .try_admit_software(1, 1, Priority::Speculative)
+            .expect("prepared successor");
+        let helper =
+            admit_foreground_helper(&admissions, 1, Instant::now() + Duration::from_millis(50))
+                .await
+                .expect("one recorded thread");
+        assert!(!admissions.live_is_waiting());
+        assert_eq!(admissions.software_in_use(), 2);
+        drop((helper, prepared));
     }
 }
