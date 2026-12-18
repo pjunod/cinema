@@ -9,7 +9,7 @@ import tempfile
 import textwrap
 
 from .audio_route import SPDIF_ORDER
-from .mpv import Mpv, MpvError, resolve_renderer
+from .mpv import Mpv, MpvError, audio_driver_for, pipewire_output, resolve_renderer
 
 MEDIA = Path(__file__).resolve().parent / "checks"
 UNKNOWN = "unknown"
@@ -221,7 +221,9 @@ def play(check, binary_override, config, runtime_base, deps, trace):
         route = routes.current
         result.advertised = advertised(route, native)
         with tempfile.TemporaryDirectory(prefix="check-", dir=runtime_base) as directory:
-            mpv = Mpv(binary, str(Path(directory) / "ipc"), title=check.name, config_dir=str(config / "mpv"))
+            # The same first driver playback uses, so the check observes its path.
+            mpv = Mpv(binary, str(Path(directory) / "ipc"), title=check.name, config_dir=str(config / "mpv"),
+                      audio_driver=audio_driver_for(route, pipewire_output(binary)))
             try:
                 mpv.start()
                 result.failure = observe(mpv, routes, route, result, deps, trace)
