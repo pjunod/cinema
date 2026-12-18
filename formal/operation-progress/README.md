@@ -28,7 +28,7 @@ refresh. Mapping drift is not itself a model regression.
 For this package, formal governed inputs are exactly the executable model,
 registered configurations, mapped source files, `mapping.json`,
 `scripts/check-formal`, `scripts/bootstrap-formal-toolchain` and the shared
-`verification/durable-jobs/toolchain.json`. Receipts also show full repository
+`formal/durable-jobs/toolchain.json`. Receipts also show full repository
 dirty/untracked paths, but package docs, tests and `validation/points.toml`
 are not in this package's governed dirty subset. That subset is narrower
 than the original pilot's; a clean governed subset does not certify those

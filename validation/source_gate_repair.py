@@ -391,7 +391,7 @@ def current_formal_mapping(package, current, current_inputs, profile):
                      and retention.digest(runner_raw) == profile['runner_sha256'],
                      'Current formal runner differs from the actual solver producer')
     models = [sha for path, sha in current_inputs.items()
-              if path.startswith('verification/' + package + '/') and path.endswith('.tla')]
+              if path.startswith('formal/' + package + '/') and path.endswith('.tla')]
     receipts.require(models == [profile['model_sha256']], 'Current formal model differs from the actual solver input')
     env = os.environ.copy()
     for secret in ('GITHUB_TOKEN', 'FORGEJO_TOKEN', 'ACTIONS_RUNTIME_TOKEN'):

@@ -477,18 +477,18 @@ mutations remain test-only; never patch production guards to demonstrate them.
 
 ## 9. Proposed artifacts and developer interface
 
-Keep a single pilot directory, `verification/durable-jobs/`, with the TLA+
+Keep a single pilot directory, `formal/durable-jobs/`, with the TLA+
 specification, named TLC configurations, mutation controls, machine-readable
 source/transition mapping and a short README explaining how to reproduce
 results. The [status page](FORMAL-VERIFICATION-PILOT-STATUS.md) records current ownership and acceptance.
 
 | Proposed artifact | Job |
 |---|---|
-| `verification/durable-jobs/DurableJobs.tla` | Protocol state, transitions, invariants and recovery property |
-| `verification/durable-jobs/*.cfg` | Explicit smoke, safety, recovery and control configurations |
-| `verification/durable-jobs/mapping.json` | Source symbols, assumptions, property coverage and conformance links |
-| `verification/durable-jobs/toolchain.json` | Exact TLC release/artifact SHA-256, supported Java version and resolved invocation |
-| `verification/durable-jobs/README.md` | Commands, verdict interpretation, bounds and trusted components |
+| `formal/durable-jobs/DurableJobs.tla` | Protocol state, transitions, invariants and recovery property |
+| `formal/durable-jobs/*.cfg` | Explicit smoke, safety, recovery and control configurations |
+| `formal/durable-jobs/mapping.json` | Source symbols, assumptions, property coverage and conformance links |
+| `formal/durable-jobs/toolchain.json` | Exact TLC release/artifact SHA-256, supported Java version and resolved invocation |
+| `formal/durable-jobs/README.md` | Commands, verdict interpretation, bounds and trusted components |
 | `scripts/check-formal` | Bounded runner, strict completion checks, controls and receipt emission |
 | `tests/operations/test_formal_runner.py` | Meaningful runner controls: incomplete run, bad artifact, missing property, expected mutation and stale source evidence |
 

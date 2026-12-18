@@ -77,7 +77,7 @@ for these authorizers. Handoff precedes cancellation and admission drain.
 | `crates/plurxd/src/http/system.rs`, `http/system/tests.rs` | Move the five remaining raw read-pool/writer telemetry sites to plain observation snapshots. Preserve atomics-only reads, fixed labels, histogram bounds and exact Prometheus output; no new task, timer, Store access or allocation for writer rows. This closes the pre-existing actual-5/pin-3 mismatch by migration, without raising its pin. |
 | `crates/plurxd/src/cluster/census.rs` | Exact reductions and the existing facade-owner exemption without adding an exempt path. Keep transport and legitimate data sites visible. |
 | `tests/playback/rolling-producer-owners.toml` | Review any conservative syntax-count movement against actual task/process ownership; never change the matcher to make counts pass. |
-| `verification/*/mapping.json` | Deliberate source-anchor review and whole-file repins; no semantic acceptance inferred from hashes. |
+| `formal/*/mapping.json` | Deliberate source-anchor review and whole-file repins; no semantic acceptance inferred from hashes. |
 | This plan, cluster index, facade contract, project backlog and `validation/points.toml` | Source delivery, dependency/base identity and qualification evidence. |
 
 ## Dependency integration and qualification

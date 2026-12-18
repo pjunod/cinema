@@ -241,7 +241,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$PLURX_WORKER_CACHE_TOKEN"
-          cache_version="$(sha256sum verification/worker-control/toolchain.json | cut -d' ' -f1)"
+          cache_version="$(sha256sum formal/worker-control/toolchain.json | cut -d' ' -f1)"
           cache_base="$PLURX_WORKER_CACHE_BASE/$cache_version"
           mkdir -p target/worker-control-tools/archives
           curl -q --fail --silent --show-error --proto '=http,https' \
@@ -404,7 +404,7 @@ jobs:
           # No redirects: credentials stay on this Forgejo instance. Bootstrap
           # still verifies the original artifact pins before installing either.
           test -n "$PLURX_FORMAL_CACHE_TOKEN"
-          cache_version="$(sha256sum verification/durable-jobs/toolchain.json | cut -d' ' -f1)"
+          cache_version="$(sha256sum formal/durable-jobs/toolchain.json | cut -d' ' -f1)"
           cache_base="$PLURX_FORMAL_CACHE_BASE/$cache_version"
           mkdir -p target/formal-toolchain-seed
           curl -q --fail --silent --show-error --proto '=http,https' --retry 2 --connect-timeout 15 --max-time 240 --max-filesize 536870912 --user "noirr:$PLURX_FORMAL_CACHE_TOKEN" "$cache_base/temurin-21.0.12+8-linux-x64.tar.gz" -o target/formal-toolchain-seed/temurin-21.0.12+8-linux-x64.tar.gz

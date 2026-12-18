@@ -82,7 +82,7 @@ exempt = [
     "tests/**",
     "tools/**",
     "validation/**",
-    "verification/**",
+    "formal/**",
 ]
 
 # Tests that locate the workspace at run time (`CARGO_MANIFEST_DIR` followed

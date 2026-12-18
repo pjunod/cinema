@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "model_file": "verification/operation-progress/OperationProgress.tla",
+  "model_file": "formal/operation-progress/OperationProgress.tla",
   "model_sha256": "5afb443975ec202d60eda641bdb2b0d29c7355111a43f96cf1529a82675fae99",
   "source_mapping": {
     "status": "reviewed",

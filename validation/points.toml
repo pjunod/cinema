@@ -30,7 +30,7 @@ audit_paths = [
   "scripts/**",
   "tests/**",
   "validation/**",
-  "verification/**",
+  "formal/**",
   "vendor/**",
 ]
 audit_exclude = []
@@ -2103,10 +2103,10 @@ paths = [
   "scripts/install-linux-source-runtime",
   "scripts/bootstrap-formal-toolchain",
   "scripts/check-formal",
-  "verification/durable-jobs/**",
-  "verification/operation-progress/**",
-  "verification/worker-refinement/**",
-  "verification/worker-control/**",
+  "formal/durable-jobs/**",
+  "formal/operation-progress/**",
+  "formal/worker-refinement/**",
+  "formal/worker-control/**",
   "scripts/check-worker-control",
   "validation/worker_control_resume.py",
   "tests/operations/test_worker_control_runner.py",

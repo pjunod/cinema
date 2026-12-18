@@ -61,7 +61,7 @@ Hostname answers retain their existing query and error behavior.
 | `crates/plurxd/src/http/images.rs`, `images_worker.rs` | Artwork roster and authority observation, existing authentication and repair operations through the facade. |
 | `tests/playback/rolling-producer-owners.toml` | Account for two Developer status readers sharing one facade delegate; no process owner or matcher changes. |
 | `crates/plurxd/src/cluster/census.rs` | Exact reductions only; keep transport and legitimate local state pins. |
-| `verification/*/mapping.json` | Review affected source anchors and repin unchanged statements; no semantic acceptance inferred from hashes. |
+| `formal/*/mapping.json` | Review affected source anchors and repin unchanged statements; no semantic acceptance inferred from hashes. |
 | This plan, cluster index, facade contract, project backlog and `validation/points.toml` | Ownership, scope, delivery and qualification evidence in the same change. |
 
 Later operations, generic transport, sharing/custody, applied-mark widening

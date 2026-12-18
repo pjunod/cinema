@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "model_file": "verification/durable-jobs/DurableJobs.tla",
+  "model_file": "formal/durable-jobs/DurableJobs.tla",
   "model_sha256": "a992eb158a077bb34e10d083b52827fc3a593438d64ab3468b056561fd4de676",
   "source_mapping": {
     "status": "reviewed",

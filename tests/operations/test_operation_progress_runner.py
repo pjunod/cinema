@@ -49,8 +49,8 @@ class OperationProgressPackageTests(unittest.TestCase):
             "control-lost-settlement.cfg", "witness-success.cfg",
             "witness-reconcile.cfg", "witness-cancel-cleanup.cfg",
         )
-        self.assertEqual(package["mapping"], "verification/operation-progress/mapping.json")
-        self.assertEqual(package["model_file"], "verification/operation-progress/OperationProgress.tla")
+        self.assertEqual(package["mapping"], "formal/operation-progress/mapping.json")
+        self.assertEqual(package["model_file"], "formal/operation-progress/OperationProgress.tla")
         self.assertEqual(package["config_order"], expected)
         self.assertEqual(formal.select_configs("smoke", None, "operation-progress"), ["progress.cfg", "witness-success.cfg"])
         self.assertEqual(formal.select_configs("full", None, "operation-progress"), list(expected))
@@ -122,19 +122,19 @@ class OperationProgressPackageTests(unittest.TestCase):
             drift, _ = formal.mapping_inputs(mapping, "operation-progress")
             self.assertTrue(any("120-second cap" in item for item in drift))
             mapping["configs"]["contention.cfg"]["timeout_seconds"] = 120
-            mapping["model_file"] = "verification/durable-jobs/DurableJobs.tla"
+            mapping["model_file"] = "formal/durable-jobs/DurableJobs.tla"
             drift, _ = formal.mapping_inputs(mapping, "operation-progress")
             self.assertTrue(any("reviewed package model" in item for item in drift))
 
     def test_repository_path_guard_rejects_external_and_parent_paths(self) -> None:
-        for candidate in ("/etc/passwd", "verification/operation-progress/../durable-jobs/DurableJobs.tla"):
+        for candidate in ("/etc/passwd", "formal/operation-progress/../durable-jobs/DurableJobs.tla"):
             with self.subTest(candidate=candidate), mock.patch.object(formal, "ROOT", Path("/repo")):
                 with self.assertRaises(formal.RunnerError):
                     formal.repo_file(candidate, "model")
 
     def test_progress_affected_paths_exclude_unrelated_durable_model(self) -> None:
         mapping = {
-            "model_file": "verification/operation-progress/OperationProgress.tla",
+            "model_file": "formal/operation-progress/OperationProgress.tla",
             "configs": {name: {} for name in formal.package_spec("operation-progress")["config_order"]},
             "source_mapping": {"tables": [{"source": "crates/plurx-core/src/cluster/operation.rs"}]},
         }
@@ -142,7 +142,7 @@ class OperationProgressPackageTests(unittest.TestCase):
             mock.patch.object(formal, "repo_file", return_value=Path("/reviewed/mapping.json")),
             mock.patch.object(formal, "read_json", return_value=mapping),
             mock.patch.object(formal, "mapping_inputs", return_value=([], {})),
-            mock.patch.object(formal, "changed_paths", return_value=["verification/durable-jobs/DurableJobs.tla"]),
+            mock.patch.object(formal, "changed_paths", return_value=["formal/durable-jobs/DurableJobs.tla"]),
             mock.patch.object(formal, "sha256", return_value="a" * 64),
             contextlib.redirect_stdout(io.StringIO()) as output,
         ):
@@ -171,7 +171,7 @@ class OperationProgressPackageTests(unittest.TestCase):
             model_path.write_text("---- MODULE OperationProgress ----\n", encoding="utf-8")
             config_path.write_text("SPECIFICATION Spec\n", encoding="utf-8")
             mapping = {
-                "model_file": "verification/operation-progress/OperationProgress.tla",
+                "model_file": "formal/operation-progress/OperationProgress.tla",
                 "configs": {
                     "progress.cfg": {
                         "verdict": "pass", "purpose": "safety", "expected_error": None,
@@ -181,7 +181,7 @@ class OperationProgressPackageTests(unittest.TestCase):
             }
             input_hashes = {
                 mapping["model_file"]: "b" * 64,
-                "verification/operation-progress/progress.cfg": "c" * 64,
+                "formal/operation-progress/progress.cfg": "c" * 64,
             }
 
             def resolve(relative: str, label: str) -> Path:

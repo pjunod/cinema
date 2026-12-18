@@ -40,7 +40,7 @@ PROTOCOL_PATHS = {
     'CHANGELOG.md',
     'tests/playback/rolling-producer-owners.toml',
     'tests/client-fixes.toml',
-    'verification/durable-jobs/mapping.json',
+    'formal/durable-jobs/mapping.json',
     '.github/workflows/main-fast-lane.yml',
     'validation/lane_request.py',
     'tests/validation/test_lane_request.py',

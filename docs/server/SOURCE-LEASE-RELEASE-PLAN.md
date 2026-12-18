@@ -129,7 +129,7 @@ Remove what step 1 made dead weight:
   launch-observation hooks that poison witnesses.
 - **Scripts and their tests:** `scripts/source-custody-{recovery,source-census,reader-stop}`.
 - **Compose:** the `/run/plurx-physical-stop` bind.
-- **Formal pins:** the matching entries in `verification/*/mapping.json`.
+- **Formal pins:** the matching entries in `formal/*/mapping.json`.
 
 Keep the store tables until step 3. The source-arbitration schema is pinned
 to its exact SQL, so changing it needs a versioned extension migration.

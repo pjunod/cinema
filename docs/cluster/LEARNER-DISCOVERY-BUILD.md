@@ -47,7 +47,7 @@ Store-free, privacy-safe and accessible to learners and maintenance nodes.
 | `crates/plurxd/src/startup_tests.rs`, associated HTTP/cluster tests | Real lifecycle/router and synthetic-watch regressions using existing advertiser/GDM seams. Preserve current security and identity tests. |
 | `crates/plurxd/src/cluster/census.rs` | Measured reductions only, if any; no new exemptions or raised pins. |
 | `docs/API.md`, this plan, cluster index, audit ruling, project backlog, `validation/points.toml` | Route and delivery ledger in the same change. |
-| `verification/*/mapping.json`, ownership inventory if measured syntax moves | Review unchanged anchors and actual producer ownership before repinning. Keep all sentinels intact. |
+| `formal/*/mapping.json`, ownership inventory if measured syntax moves | Review unchanged anchors and actual producer ownership before repinning. Keep all sentinels intact. |
 
 No core or vendor change is needed: `LocalDbRaftMetrics::wait_for_change`
 already supplies cancellation-safe change notification. Standalone discovery

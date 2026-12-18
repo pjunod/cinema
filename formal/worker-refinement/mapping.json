@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "model_file": "verification/worker-refinement/WorkerRefinement.tla",
+  "model_file": "formal/worker-refinement/WorkerRefinement.tla",
   "model_sha256": "abe9667c462b6275445f5c488456c208885e143e10bb0d017c20870cee63b3b0",
   "correspondence": {
-    "path": "verification/worker-refinement/correspondence.json",
-    "sha256": "04fd9739afe53ff27b78f5ea7456035220911c54c8ff6f6c55b40c0f919cc552"
+    "path": "formal/worker-refinement/correspondence.json",
+    "sha256": "bb301f4cb899772ba5f09f611939a5cc16c3b5b1515afbda7b67726aea402e4e"
   },
   "configs": {
     "progress.cfg": {

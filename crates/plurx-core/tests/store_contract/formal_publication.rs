@@ -7,7 +7,7 @@
 //! `hiqlite-3-voter`. The examples observe return values *and* retained
 //! database state. None of them is a refinement proof; they pin the backend
 //! behaviour that the durable-jobs model
-//! (`verification/durable-jobs/`) abstracts.
+//! (`formal/durable-jobs/`) abstracts.
 //!
 //! Retained prior evidence (names kept, not duplicated here):
 //! - `background_jobs_replayed_claim_never_advances_fence_or_changes_boot`
