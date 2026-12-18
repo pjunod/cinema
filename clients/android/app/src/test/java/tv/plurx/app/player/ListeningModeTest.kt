@@ -56,11 +56,27 @@ class ListeningModeTest {
     }
 
     @Test fun foldOptionsAppearOnlyOnAFoldableAndNeverInADock() {
-        assertEquals(emptyList<NightOption>(), nightOptions(hinge = false, coverWindow = true, propped = false, docked = false))
-        assertEquals(listOf(NightOption.Listen), nightOptions(hinge = true, coverWindow = false, propped = false, docked = false))
-        assertEquals(listOf(NightOption.Listen, NightOption.Bedside), nightOptions(true, coverWindow = true, propped = false, docked = false))
-        assertEquals("propped, the labelled offer stands in for the moon", listOf(NightOption.Listen), nightOptions(true, true, propped = true, docked = false))
-        assertEquals(emptyList<NightOption>(), nightOptions(true, false, false, docked = true))
+        assertEquals(emptyList<NightOption>(), nightOptions(hinge = false, coverWindow = true, docked = false))
+        assertEquals(listOf(NightOption.Listen), nightOptions(hinge = true, coverWindow = false, docked = false))
+        assertEquals(listOf(NightOption.Listen, NightOption.Bedside), nightOptions(true, coverWindow = true, docked = false))
+        assertEquals(emptyList<NightOption>(), nightOptions(true, false, docked = true))
+    }
+
+    // The Razr's cover screen docks its transport, so it never hides: the
+    // offer lives in it, not over the picture, propped or not.
+    @Test fun bedsideFromTheTransportIsRememberedOnlyWhenPropped() {
+        val remembered = mutableListOf<Boolean>()
+        try {
+            nightPlayerOptions(listOf(NightOption.Bedside), propped = true) { remembered += it }.single().onClick()
+            assertEquals(BedsideReason.Manual, PlaybackCarry.bedside)
+            assertEquals(listOf(true), remembered)
+            PlaybackCarry.bedside = null
+            nightPlayerOptions(listOf(NightOption.Bedside), propped = false) { remembered += it }.single().onClick()
+            assertEquals(BedsideReason.Manual, PlaybackCarry.bedside)
+            assertEquals("unpropped, the memory is untouched", listOf(true), remembered)
+        } finally {
+            PlaybackCarry.bedside = null
+        }
     }
 
     @Test fun aTimerSetOnTheCoverEntersBedside() {

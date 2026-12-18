@@ -448,19 +448,25 @@ leaves 25 to 160. A device without the sensor, or one that reports nothing,
 is never propped; the manual doors below still work.
 
 **The first tent is an offer, not a takeover.** Propped, the ordinary cover
-player stays and shows a labelled "Bedside" control (the moon and the word)
-in the picture's corner. Tapping it, or choosing a sleep timer on the cover
+player stays; its transport's Bedside control (the moon over the word) is the
+offer. Tapping it while propped, or choosing a sleep timer on the cover
 screen, opens the bedside view and remembers that (`bedsideOnTent`, off by
 default), so later tents open it by themselves; leaving the tent ends a view
 the tent opened (`bedsideAfterPosture`). Watch (or Back) leaves the view and
 clears the memory, so a viewer who watches films in tent mode is not dimmed
-every time. Unpropped, the moon in the cover transport opens the view
-without touching the memory. Opening the phone leaves it.
+every time. Unpropped, the same control opens the view without touching the
+memory. Opening the phone leaves it.
 
-The cover transport has no room beside the title for more options, so the
-moon and Listen sit at either end of its buttons row (`ButtonsBetween`),
-only on a device with a hinge; a docked transport (408 dp clamshell dock: at
-most seven 48 dp options) gets neither, and has both in its Settings panel.
+Nothing about the offer is drawn over the picture. The cover stage docks its
+transport, which never hides, so a control in the picture's corner would stay
+on the picture for as long as the phone stood propped.
+
+The cover transport has no room beside the title for more options, so
+Bedside and Listen sit at either end of its buttons row (`ButtonsBetween`),
+each its icon over its word like every docked option (`DockOption`, 64 dp
+wide), only on a device with a hinge; a docked transport (408 dp clamshell
+dock: at most seven 48 dp options) gets neither, and has both in its
+Settings panel.
 
 ## 10. Close it and keep listening
 

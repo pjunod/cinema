@@ -1916,7 +1916,7 @@ private fun PlayerContent(
         if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null) && !nightCovers(coverWindow)) {
             Controls(
                 stage = stage,
-                foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, night.propped, stage.docked && stage !is PlayerStage.Cover)),
+                foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, stage.docked && stage !is PlayerStage.Cover), night.propped, vm::setBedsideOnTent),
                 window = stageNode?.let { DpSize(it.width, it.height) } ?: DpSize.Zero,
                 onNextEpisode = tabletopNext?.let { next -> { playNext(next) } },
                 onShowCompanion = if (companionHidden) { { vm.setPlayerCompanion(true) } } else null,
@@ -2040,7 +2040,6 @@ private fun PlayerContent(
                 positionMs = positionMs, durationMs = plan.durationMs, isPlaying = isPlaying,
                 onPlayPause = { controller.playPause() }, onSeekBy = controller::seekBy,
             ),
-            transportShown = controlsVisible && panel == null,
             onRememberBedside = vm::setBedsideOnTent,
         )
 
