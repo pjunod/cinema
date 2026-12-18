@@ -1,6 +1,6 @@
 # Sharing own node — Docker Cinema joins Tailscale itself, no host worker
 
-**Status:** design proposed; implementation pending approval · **Updated:** 2026-12-18
+**Status:** approved 2026-12-18 (key expiry disabled, untagged device); slices A–F implemented, m6 acceptance open · **Updated:** 2026-12-18
 
 Supersedes the Docker half of [host setup](SHARING-HOST-SETUP.md). The native
 macOS and native Linux service paths are unchanged.
@@ -37,7 +37,7 @@ Docker Cinema runs **its own Tailscale node** inside its own container:
    0600 in the node's private directory and is removed as soon as `up` returns.
    The key never appears in argv and is not otherwise stored.
 4. The node gets a stable per-node hostname (`cinema-<server>-<node>`), then plurxd disables
-   key expiry for **its own device ID only**
+   key expiry for **its own device ID only** (with the cluster follow-up: devices of this cluster's nodes)
    (`POST /api/v2/device/{id}/key {"keyExpiryDisabled": true}`), so the node keeps
    working after the user's API key (≤ 90 days) expires.
 5. Inbound: the existing managed-native code path configures Serve **on Cinema's
@@ -114,11 +114,16 @@ manifest holds up to four endpoints, `select_devices` requires exactly one
 non-external device per endpoint, and `issue_inner` creates one device invite per
 distinct FQDN. One shared node would need one node key in several processes,
 which Tailscale disconnects. The API key is sealed in one node's data
-directory (`sharing-network/authorization.json`). That node mints a single-use
-auth key for each other node and delivers it over the existing authenticated
-cluster channel; a node it cannot reach falls back to its own sign-in link. All
-of the cluster's devices then belong to the key's user and tailnet, which
-`select_devices` requires. Recipients accept one share per serving node.
+directory (`sharing-network/authorization.json`). **Deferred to a follow-up:**
+that node mints a single-use auth key for another node on request over the
+authenticated cluster channel (never stored or replicated: the API key is a full
+user credential), and disables expiry and deletes devices for nodes whose name
+matches `cinema-<server>-<node>` for a current member. Until then a node
+without the key shows its own sign-in link (sign in as the key's Tailscale
+user), keeps Tailscale's default key expiry and must be signed in again when it
+lapses. All of the cluster's devices must belong to the key's user and tailnet,
+which `select_devices` requires; a mismatch fails closed with
+`sharing_network_device_mismatch`. Recipients accept one share per serving node.
 
 **Key scopes and expiry.**
 
@@ -170,12 +175,12 @@ plurxd runs in a container. A native install never starts its own node.
    parseable so old node configs start, but own-node mode supersedes them;
    Settings → Sharing shows "A legacy host sharing component is installed" with
    the uninstall command.
-3. A new `scripts/install-sharing-host --uninstall` (not in the script today; one-time, run by the administrator,
+3. `scripts/uninstall-sharing-host` (one-time, run by the administrator,
    because root installed it): stop and remove the unit, registration and
    installed agent; remove the host Serve rule only if its ownership record and
-   target still match; remove the iptables guard; restore the pre-install Compose
-   inputs and node config from the retained backup; leave the state directory's
-   backups for inspection.
+   target still match; remove guard rules of the exact inserted shape; drop the
+   generated overlay from `.env` `COMPOSE_FILE` and delete it; leave the state
+   directory's backups for inspection; print the recreate command.
 4. Peers learn the new endpoint through the published manifest:
    `merge_endpoint` replaces an entry whose SPKI matches, and Cinema's TLS key (and
    so its pin) is unchanged. Open item for slice C: a peer that last fetched the
@@ -186,13 +191,23 @@ plurxd runs in a container. A native install never starts its own node.
    point at the host, not Cinema's node. Slice C adds a one-time re-issue: for each
    live grant, create a share of Cinema's node and retire the host share through
    the existing cleanup journal. Each recipient accepts the new share once.
-6. After one release, `scripts/plurx-sharing-host` and the install path are
-   deleted; only `--uninstall` remains.
+6. `scripts/plurx-sharing-host`, `scripts/install-sharing-host` and the manual
+   bridge recipe are deleted now rather than after a release: step 1 already
+   stops the worker from doing anything for the new image, so they had no
+   remaining use. Only the uninstaller remains.
 
 m6 never completed the install (the Compose-input refusal), so it needs only the
 new image.
 
 ## 7. Implementation slices
+
+Built in one PR. Two slice C items and the step 4 open item are deferred to a
+follow-up and are not in it: the cluster key hand-off (a node without the saved
+API key shows the sign-in link and keeps Tailscale's default key expiry) and
+the host-share re-issue with its cutover ordering. They only matter for a
+cluster or for a host that completed the old install; m6 is neither. Slice D
+resolves names with DNS over TCP to 100.100.100.100 through the node's SOCKS
+port instead of LocalAPI.
 
 | Slice | Content | Focused checks |
 |---|---|---|
