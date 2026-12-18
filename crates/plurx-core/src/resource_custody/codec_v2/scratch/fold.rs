@@ -42,6 +42,40 @@ impl ScratchFold {
     pub(super) fn has_pending(&self) -> bool {
         self.pending.is_some()
     }
+    pub(super) fn pending_read_with_only_reader_copies(&self) -> Option<Id> {
+        let (io, AssetIoV1::ReadRange { lease_id, .. }) = self.pending.as_ref()? else {
+            return None;
+        };
+        if !self
+            .readers
+            .iter()
+            .any(|reader| reader.lease_id == *lease_id)
+            || self.files.iter().any(|file| {
+                file.temporary || file.published.is_none() || !self.only_reader_copies(file)
+            })
+            || self.readers.iter().any(|reader| {
+                !self.files.iter().any(|file| {
+                    file.file_id == reader.file_id && file.held_copy_ids.contains(&reader.copy_id)
+                })
+            })
+        {
+            return None;
+        }
+        Some(*io)
+    }
+
+    pub(super) fn close_extinct_reader_domain(&mut self, io: Id) -> Result<(), CustodyError> {
+        if self.pending_read_with_only_reader_copies() != Some(io) {
+            return Err(codec::invalid());
+        }
+        self.pending = None;
+        self.readers.clear();
+        for file in &mut self.files {
+            file.held_copy_ids.clear();
+        }
+        Ok(())
+    }
+
     pub(super) fn readers(&self) -> &[ReaderLeaseV1] {
         &self.readers
     }

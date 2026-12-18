@@ -1065,6 +1065,18 @@ impl NodeResourceRuntime {
     /// A known native holder and committed adoption replace only that exact
     /// restored S's uncertainty. Every other original obligation remains held.
     pub fn has_unreconciled_custody(&self) -> bool {
+        self.has_unreconciled_custody_outside_quarantine(None)
+    }
+
+    /// Check if unresolved custody extends beyond positively extinct
+    /// rolling-copy graphs whose exact output is protected in the configured
+    /// rendition namespace. This query keeps all original charges and grants
+    /// no capability to reopen or remove scratch.
+    pub fn has_unreconciled_custody_outside_rolling_copy_quarantine(&self) -> bool {
+        self.has_unreconciled_custody_outside_quarantine(self.rendition_root.as_deref())
+    }
+
+    fn has_unreconciled_custody_outside_quarantine(&self, quarantine_root: Option<&Path>) -> bool {
         let Ok(state) = self.ledger.inner.lock() else {
             return true;
         };
@@ -1086,6 +1098,13 @@ impl NodeResourceRuntime {
             return true;
         };
         active.iter().any(|id| {
+            if quarantine_root.is_some_and(|root| {
+                self.journal
+                    .extinct_copy_output_path(*id)
+                    .is_some_and(|path| path.parent() == Some(root))
+            }) {
+                return false;
+            }
             let Some(operation) = adoptions.get(id) else {
                 return true;
             };

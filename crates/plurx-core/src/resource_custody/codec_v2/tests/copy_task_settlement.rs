@@ -3,6 +3,59 @@
 use super::*;
 
 #[test]
+fn rolling_copy_quarantine_selects_only_the_exact_protected_scratch_child() {
+    use scratch::bootstrap::rolling_copy_scratch;
+
+    let (mut manifest, _, _) = never_acquired_v3_fixture();
+    let MemberPlan::SourceV1 {
+        mut slot,
+        mut source,
+    } = manifest.members[1].clone()
+    else {
+        unreachable!();
+    };
+    // A rolling copy owns separate input and executable source slots.
+    slot.member_id = id();
+    source.member_id = slot.member_id;
+    source.holder_id = id();
+    source.planned_copies[0].copy_id = id();
+    source.planned_copies[0].owner = CopyOwner::DaemonSourceCell {
+        owner_id: manifest.owner_id,
+        graph_id: manifest.graph_id,
+        member_id: source.member_id,
+    };
+    manifest.members.push(MemberPlan::SourceV1 { slot, source });
+    let MemberPlan::ScratchAssetsV3 { slot, plan } = &mut manifest.members[2] else {
+        unreachable!();
+    };
+    plan.outputs.naming = scratch::OutputNamingV1::CopyRollingV1;
+    let member = slot.member_id;
+    let MemberPlan::VodOutputTaskV1 { slot, task } = &mut manifest.members[3] else {
+        unreachable!();
+    };
+    task.actor = VodActor::RollingCopyV1;
+    slot.depends_on.push(member);
+
+    validate_manifest(&manifest).expect("valid exact rolling copy shape");
+    let (selected, plan) = rolling_copy_scratch(&manifest).expect("exact scratch protection");
+    assert_eq!(selected, member);
+    assert_eq!(plan.bootstrap().protected_child_path, "/cache/film");
+
+    let mut different_protection = manifest.clone();
+    let MemberPlan::ScratchAssetsV3 { slot, .. } = &mut different_protection.members[2] else {
+        unreachable!();
+    };
+    slot.protected_paths = vec!["/cache/another-film".into()];
+    assert!(rolling_copy_scratch(&different_protection).is_none());
+
+    let MemberPlan::VodOutputTaskV1 { task, .. } = &mut manifest.members[3] else {
+        unreachable!();
+    };
+    task.actor = VodActor::VodGenerationV1;
+    assert!(rolling_copy_scratch(&manifest).is_none());
+}
+
+#[test]
 fn registered_vod_task_close_requires_non_nil_join_and_exact_observed_owner_inventory() {
     let (mut manifest, mut envelopes, mut settlement) = never_acquired_v3_fixture();
     let MemberPlan::VodOutputTaskV1 { task, .. } = &mut manifest.members[3] else {

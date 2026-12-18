@@ -20,6 +20,8 @@ mod direct_exit;
 mod planning_exit;
 #[cfg(target_os = "linux")]
 pub(crate) mod recovery;
+#[cfg(target_os = "linux")]
+mod rolling_copy_reader_exit;
 mod schema;
 mod storage;
 pub(crate) use storage::verify_settled_legacy_installation;
@@ -664,6 +666,11 @@ enum Command {
     #[cfg(target_os = "linux")]
     ClosePreviousPlanning {
         claim: planning_exit::Claim,
+        proof: recovery::PositivePreviousNamespaceExtinction,
+    },
+    #[cfg(target_os = "linux")]
+    ClosePreviousRollingCopyReaders {
+        claim: rolling_copy_reader_exit::Claim,
         proof: recovery::PositivePreviousNamespaceExtinction,
     },
     #[cfg(target_os = "linux")]

@@ -967,6 +967,14 @@ pub(super) fn fingerprint(command: &Command) -> Result<String, CustodyError> {
         #[cfg(target_os = "linux")]
         Command::ClosePreviousPlanning { claim, proof } => planning_exit::fingerprint(claim, proof),
         #[cfg(target_os = "linux")]
+        Command::ClosePreviousRollingCopyReaders { claim, .. } => {
+            scratch::bootstrap::reader_extinction_fingerprint(
+                claim.obligation,
+                claim.graph,
+                &claim.change,
+            )
+        }
+        #[cfg(target_os = "linux")]
         Command::RecoverRetainedS { proof, exit } => serde_json::json!({
             "recover_retained_s_v1": {
                 "journal": proof.journal_id(),
@@ -1111,6 +1119,17 @@ pub(super) fn execute(
                 planning_exit::close(&tx, &storage.witness, owner, operation.id, claim, proof)?
             }
             #[cfg(target_os = "linux")]
+            Command::ClosePreviousRollingCopyReaders { claim, proof } => {
+                scratch::bootstrap::close_previous_readers(
+                    &tx,
+                    &storage.witness,
+                    owner,
+                    operation.id,
+                    claim,
+                    proof,
+                )?
+            }
+            #[cfg(target_os = "linux")]
             Command::RecoverRetainedS { proof, exit } => {
                 recovery::adopt(&tx, &storage.witness, owner, operation.id, proof, exit)?
             }
@@ -1162,6 +1181,7 @@ pub(super) fn execute(
             | Command::RecoverActiveR { .. }
             | Command::ClosePreviousDirect { .. }
             | Command::ClosePreviousPlanning { .. }
+            | Command::ClosePreviousRollingCopyReaders { .. }
     ) {
         snapshot(&storage.connection, &storage.witness).map_err(|mut error| {
             error.certainty = CommitCertainty::Unknown;
@@ -1169,6 +1189,19 @@ pub(super) fn execute(
         })?;
     }
     match (&operation.command, disk_result) {
+        #[cfg(target_os = "linux")]
+        (
+            Command::ClosePreviousRollingCopyReaders { claim, .. },
+            DiskResult::AssetChangedV3(record),
+        ) if record.ack.operation_id == operation.id
+            && record.ack.obligation_id == claim.obligation
+            && record.ack.graph_id == claim.graph
+            && record.ack.sequence > claim.prior_sequence
+            && record.change == claim.change =>
+        {
+            record.validate()?;
+            Ok(OperationResult::Changed(record.ack))
+        }
         #[cfg(target_os = "linux")]
         (Command::ClosePreviousDirect { claim, .. }, DiskResult::Changed(ack))
             if ack.operation_id == operation.id

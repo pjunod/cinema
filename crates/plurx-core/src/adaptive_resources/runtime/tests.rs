@@ -368,6 +368,11 @@ async fn actual_journal_reopen_retains_prepared_trial_cost_paths_and_owner_data(
     ))
     .expect("composed real reconstruction");
     assert!(runtime.has_recovered_obligations());
+    assert!(runtime.has_unreconciled_custody());
+    assert!(
+        runtime.has_unreconciled_custody_outside_rolling_copy_quarantine(),
+        "a prepared legacy owner cannot be classified as extinct rolling copy"
+    );
     let census = runtime
         .affected_owner_inventory()
         .snapshot()

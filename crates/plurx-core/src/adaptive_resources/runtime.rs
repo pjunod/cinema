@@ -335,6 +335,11 @@ impl NodeResourceRuntime {
         self.has_recovered_obligations()
     }
 
+    #[cfg(not(target_os = "linux"))]
+    pub fn has_unreconciled_custody_outside_rolling_copy_quarantine(&self) -> bool {
+        self.has_unreconciled_custody()
+    }
+
     /// Complete only the supported exact recovery operations before ordinary
     /// cleanup/serving. Unknown old domains remain fully held and refuse startup.
     pub async fn reconcile_startup_recovery(&self) -> Result<(), RuntimeOpenError> {
