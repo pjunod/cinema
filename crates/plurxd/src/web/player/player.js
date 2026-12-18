@@ -1971,6 +1971,7 @@ function observeNativeAudio(video,player,episode){
         if(typeof translationRetire==='function') translationRetire('audio changed');
         player.curAudio=ordinal;
         player.mediaAttachment.audioOrdinal=player.audio[ordinal].index;
+        if(typeof externalTimingAudioChanged==='function') externalTimingAudioChanged(player);
         if(!first&&typeof rememberPlaybackSelection==='function') rememberPlaybackSelection('audio',player.audio[ordinal].index);
         if(typeof renderPlayerInfo==='function') renderPlayerInfo();
       }

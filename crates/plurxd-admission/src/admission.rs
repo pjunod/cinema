@@ -1763,6 +1763,16 @@ impl Admissions {
             .background_active()
     }
 
+    /// Does background work hold a permit a live start would have to wait
+    /// out? Companion work does not count: it runs beside a live start that
+    /// fits and yields to one that waits.
+    pub fn preempting_background_is_active(&self) -> bool {
+        self.permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .preempting_background_active()
+    }
+
     /// Hold `estimate` of capacity for one handoff claimant for `ttl`. Taken
     /// while the yielding predecessor still owns its permit, so the pool is
     /// briefly over-counted rather than ever briefly open.

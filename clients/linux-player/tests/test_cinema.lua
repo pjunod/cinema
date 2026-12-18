@@ -2,6 +2,7 @@
 local script = arg[1] or 'plurx_player/scripts/cinema.lua'
 local P, bindings, watchers, events, commands, timers, overlay = {}, {}, {}, {}, {}, {}, {}
 local reads, read_overrides = {}, {}
+local visibility_writes = 0
 -- mpv's Lua loop (player/lua/defaults.lua) handles one event, then, once the
 -- queue is empty, runs due timers and the idle handlers. Each event delivered
 -- here is followed by that drain; watchers and raw_timers keep the bare callbacks so a test can
@@ -19,6 +20,12 @@ package.preload['mp'] = function() return {
         reads[n]=(reads[n] or 0)+1
         if read_overrides[n] then return read_overrides[n]() end
         return P[n]
+    end,
+    set_property_native=function(n,v)
+        assert(n=='user-data/cinema-controls')
+        assert(v.shown==not overlay.removed)
+        visibility_writes=visibility_writes+1
+        P[n]=v
     end,
     set_property=function(n,v) P[n]=v; commands[#commands+1]={'set',n,v} end,
     set_property_number=function(n,v) P[n]=v; commands[#commands+1]={'set',n,v} end,
@@ -86,9 +93,21 @@ P['track-list']={};for i=1,20 do table.insert(P['track-list'],{type='audio',id=i
 reset();click(780,681);for i=1,19 do press('down') end;press('enter');eq(P.aid,20)
 -- Settings don't change any video or colour properties.
 reset();click(1035,681);press('down');press('down');press('down');press('enter');eq(P.speed,1.25)
+-- Visibility telemetry changes once per actual overlay transition, even
+-- under repeated redraws. No renderer sampling on the controls thread.
+eq(visibility_writes,1)
+eq(P['user-data/cinema-controls'].shown,true)
+eq(P['user-data/cinema-controls'].transition,1)
 -- Four-second auto-hide, held open while paused or during a scrub.
 reset();now=5;timers[1]();eq(overlay.removed,true)
+eq(visibility_writes,2)
+eq(P['user-data/cinema-controls'].shown,false)
+eq(P['user-data/cinema-controls'].transition,2)
 press('right');eq(overlay.removed,false);eq(last()[1],'seek')
+eq(visibility_writes,3)
+eq(P['user-data/cinema-controls'].shown,true)
+eq(P['user-data/cinema-controls'].transition,3)
+eq(reads['vo-passes'],nil)
 -- Ordinary keyboard focus still permits auto-hide.
 press('tab');now=10;timers[1]();eq(overlay.removed,true)
 P.pause=true;reset();now=20;timers[1]();eq(overlay.removed,false)
@@ -145,6 +164,26 @@ eq(last()[2],'cinema-autoplay');eq(last()[3],'no')
 reset();update('user-data/cinema',context({quality={selected='auto',choices={}}}));click(930,681)
 assert(overlay.data:find('Quality choices are unavailable',1,true));local count_before=#commands
 press('enter');eq(#commands,count_before)
+-- A disabled route explains itself and cannot dispatch a request. Returning
+-- to Auto can clear a stale saved choice even when Auto is already playing.
+do
+    local scoped=context({output={{id='absolute',label='DV · Absolute'},
+                                  {label='HDR10+',reason='No independent metadata selector'}}})
+    scoped.quality.forget=true
+    reset();update('user-data/cinema',scoped);click(930,681)
+    assert(overlay.data:find('No independent metadata selector',1,true))
+    for i=1,4 do press('down') end
+    press('enter');eq(#commands,0)
+    press('up');press('enter');eq(last()[2],'cinema-title');eq(last()[3],'brightness:absolute')
+    reset();update('user-data/cinema',scoped);click(930,681);press('enter')
+    eq(last()[2],'cinema-quality');eq(last()[3],'auto')
+    reset();update('user-data/cinema',scoped);click(855,681);press('enter')
+    eq(last()[2],'cinema-title');eq(last()[3],'sub:-1')
+    reset();update('user-data/cinema',scoped);click(1035,681)
+    for i=1,11 do press('down') end
+    press('enter');eq(last()[3],'sub_delay:+')
+    reset();update('user-data/cinema',context())
+end
 -- Both Info entry points show playback observations, including changes without
 -- a property notification. This executes the shipped script, not a row replica.
 local function test_info_buttons_report_live_observations()

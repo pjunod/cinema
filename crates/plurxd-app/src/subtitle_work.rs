@@ -2,65 +2,12 @@
 use super::*;
 use crate::background_jobs::{ActiveBackgroundJob, JobFence};
 use crate::fragment_admission::{OriginalDisposableSourceRead, OriginalSourceReadClose};
-use plurx_core::process::bounded::{self, OriginalWorkKeeper, OriginalWorkUncertainty};
+use plurx_core::process::bounded::{self, OriginalWorkKeeper};
 use plurx_core::store::background_jobs::{
     BackgroundJob, EnqueueOutcome, JobKind, JobPayload, JobSettlement,
 };
 
-// Keep foreground pressure registered across the bounded wait so existing
-// background workers observe it and cooperatively release their CPU permits.
-async fn admit_foreground_subtitle(
-    admissions: &crate::admission::Admissions,
-    budget: usize,
-    deadline: tokio::time::Instant,
-) -> Option<crate::admission::TranscodePermit> {
-    let mut waiting = admissions
-        .software_pool()
-        .queue_for_capacity(crate::admission::demand_purpose::SUBTITLE);
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            return None;
-        }
-        if let Some(permit) = admissions.try_admit_bundle(
-            0,
-            budget,
-            &crate::admission::TranscodeResourceEstimate {
-                hardware_slot: false,
-                cpu_threads: 1,
-                decoder_threads: None,
-            },
-            crate::admission::Priority::Live,
-        ) {
-            return Some(permit);
-        }
-        waiting.mark_capacity_blocked();
-        #[cfg(target_os = "linux")]
-        let _ = waiting.request_disposable_background_yield();
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return None;
-        }
-        tokio::time::sleep(crate::transcode::ADMISSION_POLL.min(deadline - now)).await;
-    }
-}
-
-struct OriginalForegroundSubtitleRead {
-    permit: Arc<crate::admission::TranscodePermit>,
-    cleanup_unknown: std::sync::atomic::AtomicBool,
-}
-
-impl OriginalWorkKeeper for OriginalForegroundSubtitleRead {
-    fn retain_uncertainty(&self, _reason: OriginalWorkUncertainty) {
-        if !self.cleanup_unknown.swap(true, Ordering::AcqRel) {
-            std::mem::forget(Arc::clone(&self.permit));
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn requires_group_quiescence(&self) -> bool {
-        true
-    }
-}
+use plurxd_admission::request_helpers::admit_foreground_helper;
 
 async fn yield_unadmitted_subtitle(active: ActiveBackgroundJob) {
     if let Err(error) = active
@@ -278,17 +225,14 @@ impl JobManager {
         let Some((job, active)) = self.claim_subtitle_work(Some(request_id)).await else {
             return false;
         };
-        let Some(permit) = admit_foreground_subtitle(&admissions, budget, deadline).await else {
+        let Some(permit) = admit_foreground_helper(&admissions, budget, deadline).await else {
             yield_unadmitted_subtitle(active).await;
             return false;
         };
         crate::telemetry::record_subtitle_source(
             crate::telemetry::SubtitleSourceMetric::ForegroundSelfClaim,
         );
-        let original = Arc::new(OriginalForegroundSubtitleRead {
-            permit: Arc::new(permit),
-            cleanup_unknown: std::sync::atomic::AtomicBool::new(false),
-        });
+        let original = plurxd_admission::request_helpers::HelperPermitKeeper::new(permit);
         let jobs = Arc::clone(self);
         let runtime_cache = runtime_cache.to_owned();
         let cancellation = CancellationToken::new();
@@ -478,7 +422,7 @@ impl JobManager {
 
 #[cfg(test)]
 mod foreground_admission_tests {
-    use super::admit_foreground_subtitle;
+    use super::admit_foreground_helper;
     use crate::admission::{Admissions, Priority, TranscodeResourceEstimate};
 
     #[tokio::test(start_paused = true)]
@@ -645,7 +589,7 @@ mod foreground_admission_tests {
         let shared = admissions.clone();
         let deadline = tokio::time::Instant::now() + crate::admission::QUEUE_WAIT;
         let waiter =
-            tokio::spawn(async move { admit_foreground_subtitle(&shared, 2, deadline).await });
+            tokio::spawn(async move { admit_foreground_helper(&shared, 2, deadline).await });
         tokio::time::timeout(std::time::Duration::from_secs(1), saw_stop)
             .await
             .expect("direct registered yield, before polling pressure")
@@ -690,7 +634,7 @@ mod foreground_admission_tests {
         let held = background(&admissions);
         let started = tokio::time::Instant::now();
         let deadline = started + crate::admission::QUEUE_WAIT;
-        assert!(admit_foreground_subtitle(&admissions, 2, deadline)
+        assert!(admit_foreground_helper(&admissions, 2, deadline)
             .await
             .is_none());
         assert_eq!(started.elapsed(), crate::admission::QUEUE_WAIT);
@@ -707,7 +651,7 @@ mod foreground_admission_tests {
         let shared = admissions.clone();
         let deadline = tokio::time::Instant::now() + crate::admission::QUEUE_WAIT;
         let waiting =
-            tokio::spawn(async move { admit_foreground_subtitle(&shared, 2, deadline).await });
+            tokio::spawn(async move { admit_foreground_helper(&shared, 2, deadline).await });
         tokio::task::yield_now().await;
         assert!(
             admissions.live_is_waiting(),

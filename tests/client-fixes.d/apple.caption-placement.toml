@@ -1,0 +1,39 @@
+[[fixes]]
+id = "apple.caption-placement"
+commits = ["e6931b1f09180b26504ed2e510e8102a37f3a052"]
+source = "clients/apple/Sources/PlayerSurface.swift"
+source_anchor = "layoutCaptions(videoRect: region)"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testTwoLinesMoveTogetherAndReturnOnExpansionWithoutRescheduling() throws {"
+
+[[fixes]]
+id = "apple.encoded-caption-bars"
+commits = ["603dcd3417016143814f879d79740a015b70b82a"]
+source = "clients/apple/Sources/CaptionBars.swift"
+source_anchor = "self.bars.observe(fraction, at: displayTime)"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testEncodedBarsRequireStableFramesAndWithdrawOnFirstExpansion() throws {"
+
+[[fixes]]
+id = "apple.accessibility-caption-fit"
+commits = ["816875415107bbc320b6a2fa2e231ab49f294219"]
+source = "clients/apple/Sources/CaptionPlacement.swift"
+source_anchor = "if fit.height > safeArea.height {"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testAccessibilityCaptionFitsWholeLabelOnShortScreenAndNeverShrinksForBar() throws {"
+
+[[fixes]]
+id = "apple.pgs-reused-image-position"
+commits = ["ff524a374b2fccbfc3fc0d7d9dbf4a59ade7c163"]
+source = "clients/apple/Sources/PGSAppearance.swift"
+source_anchor = "images[key, default: []].insert(cue.objects[0].image)"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testReusedImagesAtTwoBaselinesKeepBothPositionsInEitherOrder() throws {"
+
+[[fixes]]
+id = "apple.packed-caption-bars"
+commits = ["fd6bdf5e45e172ec2bd31569523088c5d719cbee"]
+source = "clients/apple/Sources/CaptionBars.swift"
+source_anchor = "guard row[offset + 3] == 255 else { return 0 }"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testPackedPQBarsRequireOpaqueNeutralEdgesAndWithdrawOnExpansion() throws {"

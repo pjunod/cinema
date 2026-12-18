@@ -21,7 +21,7 @@ native phones and tablets, Live TV guides, DVR, and browser library layouts.
 
 ## Browsing and recording usability
 
-The three web layouts share playback-first movie, episode and series pages.
+The five web layouts share playback-first movie, episode and series pages.
 Series pages offer the current continuation episode; Home includes readable
 continuation cards, browsing shortcuts and recent saved recordings. Search
 puts exact title matches first and groups remaining results by media kind.

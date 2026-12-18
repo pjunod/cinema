@@ -3,8 +3,11 @@ package tv.plurx.app.player
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
@@ -316,7 +319,10 @@ class PlayerControlsFocusTest {
 
     @Test
     fun transportOptionsFollowTheSharedContractOrder() {
+        val openings = mutableListOf<TrackMenuOrigin>()
         compose.setContent {
+            val inputMode = LocalInputModeManager.current
+            SideEffect { inputMode.requestInputMode(InputMode.Keyboard) }
             PlurxTheme {
                 Controls(
                     title = "Example episode",
@@ -332,7 +338,7 @@ class PlayerControlsFocusTest {
                     onSeekForward30 = {},
                     onScrub = {},
                     onScrubEnd = {},
-                    onTracks = {},
+                    onTracks = { openings.add(it) },
                     onSettings = {},
                     onInfo = {},
                     onPip = {},
@@ -346,6 +352,9 @@ class PlayerControlsFocusTest {
         val pip = compose.onNodeWithContentDescription("Picture in picture")
 
         tracks.performSemanticsAction(SemanticsActions.RequestFocus)
+        tracks.assertIsFocused()
+        compose.onRoot().performKeyInput { pressKey(Key.DirectionCenter) }
+        compose.runOnIdle { assertEquals(listOf(TrackMenuOrigin.Local), openings) }
         tracks.performKeyInput { pressKey(Key.DirectionRight) }
         settings.assertIsFocused()
         settings.performKeyInput { pressKey(Key.DirectionRight) }
