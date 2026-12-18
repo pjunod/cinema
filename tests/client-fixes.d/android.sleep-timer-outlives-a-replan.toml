@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.sleep-timer-outlives-a-replan"
+commits = ["a3e249f85f13351243d96b05df70310d73a7acab"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackCarry.kt"
+source_anchor = "internal fun HoldPlaybackCarry()"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackNightLifecycleTest.kt"
+test_anchor = "fun aReplanKeepsTheTimerListeningAndBedside()"

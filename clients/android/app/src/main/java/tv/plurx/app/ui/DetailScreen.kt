@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -175,6 +176,7 @@ fun DetailScreen(
         }
         else -> DetailContent(
             vm = vm,
+            layout = vm.preferences.collectAsStateWithLifecycle().value.layout,
             detail = load!!.detail!!,
             seriesPlayback = seriesPlayback,
             onPlay = onPlay,
@@ -190,8 +192,9 @@ fun DetailScreen(
 }
 
 @Composable
-private fun DetailContent(
+internal fun DetailContent(
     vm: AppViewModel,
+    layout: tv.plurx.app.data.ViewerLayout,
     detail: ItemDetail,
     seriesPlayback: EpisodePlaybackTarget?,
     onPlay: (Long, Long, Long, PreplayTracks) -> Unit,
@@ -203,9 +206,8 @@ private fun DetailContent(
     onWatchedChanged: () -> Unit,
     onBack: () -> Unit,
 ) {
-    val preferences by vm.preferences.collectAsStateWithLifecycle()
-    val meridian = preferences.layout == tv.plurx.app.data.ViewerLayout.Meridian
-    val marquee = preferences.layout == tv.plurx.app.data.ViewerLayout.Marquee
+    val meridian = layout == tv.plurx.app.data.ViewerLayout.Meridian
+    val marquee = layout == tv.plurx.app.data.ViewerLayout.Marquee
     val formFactor = currentFormFactor()
     val side = formFactor.horizontalPadding()
     val item = detail.item
@@ -251,6 +253,13 @@ private fun DetailContent(
     val split = paneNode?.let {
         detailSplit(it.width, it.span, hasChildren = detail.children.isNotEmpty(), television = formFactor == FormFactor.Television)
     }
+    // Half folded on a table or propped up, the artwork and the words stay
+    // above the hinge and the rest of the page scrolls below it.
+    val tabletop = if (split == null) paneNode?.let {
+        detailTabletop(it.height, it.span, item.kind, television = formFactor == FormFactor.Television)
+    } else null
+    // Whether the synopsis above the hinge was cut short; the list then ends with it whole.
+    var synopsisClipped by remember(item.id) { mutableStateOf(false) }
     val childList = rememberLazyListState()
     // Seasons (or other poster children) fill the right pane as a grid.
     val childColumns = if (split != null && paneNode != null) {
@@ -271,10 +280,10 @@ private fun DetailContent(
         detail = detail,
     )
     RemoteOrder(remoteKeys) { key ->
-        val (pane, index) = detailRemoteTarget(key, marquee, detail, split != null, childColumns)
-        scope.launch { (if (pane == DetailPane.Children) childList else remoteList).scrollToItem(index) }
+        val (pane, index) = detailRemoteTarget(key, marquee, detail, split != null, childColumns, tabletop != null)
+        if (pane != DetailPane.Top) scope.launch { (if (pane == DetailPane.Children) childList else remoteList).scrollToItem(index) }
     }
-    val actions: @Composable () -> Unit = {
+    val actions: @Composable (wide: Boolean) -> Unit = { wide ->
                 Actions(vm = vm, item = item, annotations = annotations, onAnnotations = { annotations = it },
                     onAnnotationsRevert = { list, attempted ->
                         annotations = annotations?.let { now ->
@@ -289,74 +298,101 @@ private fun DetailContent(
                     trackChoices = trackChoices, requestInitialFocus = formFactor == FormFactor.Television,
                     reading = detail.reading, onPlay = onPlay, onViewPhoto = onViewPhoto,
                     onRead = onRead, onReadPdf = onReadPdf,
-                    onMakeChannel = onMakeChannel, onWatchedChanged = onWatchedChanged)
+                    onMakeChannel = onMakeChannel, onWatchedChanged = onWatchedChanged, wide = wide)
     }
+    val tags: @Composable () -> Unit = { if (item.kind == "movie" || item.kind == "show") ItemTagsSection(vm, item.id) }
+    val offload: @Composable () -> Unit = { if (item.hasOffloadedLeaves) OffloadSection(vm, item, onReload = onWatchedChanged) }
     val mediaFocus = remember { FocusRequester() }
+    val selection = best?.takeIf { item.isPlayableVideo }?.let { file ->
+        marqueeSelectionLine(
+            file,
+            (trackChoices[file.id] ?: PreplayTracks.NONE).withCurrentSubtitles(file.subtitle_streams),
+            if (detail.files.size > 1) "${detail.files.indexOfFirst { it.id == file.id } + 1}" else null,
+        )
+    }
+    val onSelection: () -> Unit = {
+        // Opens the existing picker: the Info section's version and
+        // track choices, scrolled into view with focus moved there.
+        val target = detailRemoteTarget("choice:Version", marquee, detail, split != null, childColumns, tabletop != null).second
+        scope.launch {
+            remoteList.animateScrollToItem(target)
+            runCatching { mediaFocus.requestFocus() }
+        }
+    }
     val headerSection: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
-        if (marquee) item {
-            MarqueeDetailHeader(
-                detail = detail,
-                best = best,
-                durationMs = durationMs,
-                annotations = annotations,
-                side = side,
-                formFactor = formFactor,
-                selection = best?.takeIf { item.isPlayableVideo }?.let { file ->
-                    marqueeSelectionLine(
-                        file,
-                        (trackChoices[file.id] ?: PreplayTracks.NONE).withCurrentSubtitles(file.subtitle_streams),
-                        if (detail.files.size > 1) "${detail.files.indexOfFirst { it.id == file.id } + 1}" else null,
-                    )
-                },
-                onSelection = {
-                    // Opens the existing picker: the Info section's version and
-                    // track choices, scrolled into view with focus moved there.
-                    val target = detailRemoteTarget("choice:Version", marquee, detail, split != null, childColumns).second
-                    scope.launch {
-                        remoteList.animateScrollToItem(target)
-                        runCatching { mediaFocus.requestFocus() }
+        item {
+            // The header's stateful parts (the actions' pending writes, the
+            // tags, the offload poll) move between the flat and half-folded
+            // header instead of starting again when the hinge moves.
+            val actionsNow by androidx.compose.runtime.rememberUpdatedState(actions)
+            val movableActions = remember { androidx.compose.runtime.movableContentOf { wide: Boolean -> actionsNow(wide) } }
+            val movableTags = rememberMovable(tags)
+            val movableOffload = rememberMovable(offload)
+            if (tabletop != null) {
+                DetailTabletopBelow(
+                    detail = detail,
+                    best = best,
+                    marquee = marquee,
+                    side = side,
+                    annotations = annotations,
+                    selection = if (marquee) selection else null,
+                    onSelection = onSelection,
+                    onOpenItem = onOpenItem,
+                    actions = { movableActions(true) },
+                    tags = movableTags,
+                    offload = movableOffload,
+                )
+            } else if (marquee) {
+                MarqueeDetailHeader(
+                    detail = detail,
+                    best = best,
+                    durationMs = durationMs,
+                    annotations = annotations,
+                    side = side,
+                    formFactor = formFactor,
+                    selection = selection,
+                    onSelection = onSelection,
+                    onOpenItem = onOpenItem,
+                    onBack = onBack,
+                    actions = { movableActions(false) },
+                    extras = {
+                        movableTags()
+                        movableOffload()
+                    },
+                )
+            } else {
+                if (meridian && item.backdrop != null) {
+                    Box(Modifier.fillMaxWidth().height(if (formFactor == FormFactor.Compact) 180.dp else 260.dp)) {
+                        NetworkImage(imageUrl(item.backdrop), Modifier.fillMaxSize())
+                        Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(MaterialTheme.colorScheme.background.copy(alpha = .3f), MaterialTheme.colorScheme.background))))
+                        DetailBackButton(onBack)
                     }
-                },
-                onOpenItem = onOpenItem,
-                onBack = onBack,
-                actions = actions,
-                extras = {
-                    if (item.kind == "movie" || item.kind == "show") ItemTagsSection(vm, item.id)
-                    if (item.hasOffloadedLeaves) OffloadSection(vm, item, onReload = onWatchedChanged)
-                },
-            )
-        } else item {
-            if (meridian && item.backdrop != null) {
-                Box(Modifier.fillMaxWidth().height(if (formFactor == FormFactor.Compact) 180.dp else 260.dp)) {
-                    NetworkImage(imageUrl(item.backdrop), Modifier.fillMaxSize())
-                    Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(MaterialTheme.colorScheme.background.copy(alpha = .3f), MaterialTheme.colorScheme.background))))
-                    DetailBackButton(onBack)
-                }
-            } else Box(Modifier.fillMaxWidth().height(70.dp)) { DetailBackButton(onBack) }
-            Column(Modifier.fillMaxWidth().padding(horizontal = side), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                if (detail.ancestors.isNotEmpty()) AncestorBreadcrumb(detail.ancestors, onOpenItem)
-                Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.Top) {
-                    NetworkImage(imageUrl(item.poster ?: item.backdrop), Modifier.width(if (formFactor == FormFactor.Television) 160.dp else 82.dp).aspectRatio(2f / 3f).clip(MaterialTheme.shapes.medium))
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(item.title, style = MaterialTheme.typography.headlineMedium)
-                        Text(metaLine(item, best?.duration_ms ?: durationMs), color = Muted, style = MaterialTheme.typography.bodySmall)
-                        best?.let { file ->
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                detailMediaFacts(file).forEach { MediaFactChip(it) }
+                } else Box(Modifier.fillMaxWidth().height(70.dp)) { DetailBackButton(onBack) }
+                Column(Modifier.fillMaxWidth().padding(horizontal = side), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    if (detail.ancestors.isNotEmpty()) AncestorBreadcrumb(detail.ancestors, onOpenItem)
+                    Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.Top) {
+                        NetworkImage(imageUrl(item.poster ?: item.backdrop), Modifier.width(if (formFactor == FormFactor.Television) 160.dp else 82.dp).aspectRatio(2f / 3f).clip(MaterialTheme.shapes.medium))
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(item.title, style = MaterialTheme.typography.headlineMedium)
+                            Text(metaLine(item, best?.duration_ms ?: durationMs), color = Muted, style = MaterialTheme.typography.bodySmall)
+                            best?.let { file ->
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    detailMediaFacts(file).forEach { MediaFactChip(it) }
+                                }
+                                if (item.isPlayableVideo) Text(englishAvailability(file), color = Muted, style = MaterialTheme.typography.bodySmall)
                             }
-                            if (item.isPlayableVideo) Text(englishAvailability(file), color = Muted, style = MaterialTheme.typography.bodySmall)
-                        }
-                        annotations?.ratings?.takeIf { it.isNotEmpty() }?.let { ratings ->
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                ratings.forEach { RatingChip(it) }
+                            annotations?.ratings?.takeIf { it.isNotEmpty() }?.let { ratings ->
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    ratings.forEach { RatingChip(it) }
+                                }
                             }
+                            movableTags()
                         }
-                        if (item.kind == "movie" || item.kind == "show") ItemTagsSection(vm, item.id)
                     }
+                    item.overview?.takeIf { it.isNotBlank() }?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium) }
+                    movableOffload()
+                    movableActions(false)
                 }
-                item.overview?.takeIf { it.isNotBlank() }?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium) }
-                if (item.hasOffloadedLeaves) OffloadSection(vm, item, onReload = onWatchedChanged)
-                actions()
             }
         }
     }
@@ -459,7 +495,7 @@ private fun DetailContent(
             }
             if (detail.children.firstOrNull()?.kind == "episode") {
                 items(detail.children, key = { it.id }) { child ->
-                    EpisodeRow(child, side, starting = startingEpisodeId == child.id) {
+                    EpisodeRow(child, side, starting = startingEpisodeId == child.id, compact = tabletop != null) {
                         if (startingEpisodeId == null) {
                             startingEpisodeId = child.id
                             scope.launch {
@@ -510,14 +546,30 @@ private fun DetailContent(
 
     Box(Modifier.fillMaxSize().then(paneNodeModifier)) {
         if (split == null) {
-            LazyColumn(Modifier.fillMaxSize().navigationBarsPadding(), state = remoteList) {
+            // Flat and half folded share this one list, so its scroll and its
+            // items' state carry across the hinge; half folded it starts
+            // below the hinge and the upper half is drawn over the space above.
+            LazyColumn(Modifier.fillMaxSize().padding(top = tabletop?.listTop ?: 0.dp).navigationBarsPadding(), state = remoteList) {
                 headerSection()
                 if (!marquee) mediaSection()
                 editionsSection()
                 childrenSection()
                 // Marquee: technical detail sits below the episodes, as "Info".
                 if (marquee) mediaSection()
+                if (tabletop != null && synopsisClipped) item.overview?.takeIf { it.isNotBlank() }?.let { overview ->
+                    item(key = "detail:synopsis") { DetailTabletopSynopsis(overview, side) }
+                }
                 item { Spacer(Modifier.height(32.dp)) }
+            }
+            tabletop?.let { arrangement ->
+                DetailTabletopTop(
+                    item = item,
+                    meta = metaLine(item, best?.duration_ms ?: durationMs),
+                    side = side,
+                    onBack = onBack,
+                    onSynopsisClipped = { synopsisClipped = it },
+                    modifier = Modifier.fillMaxWidth().height(arrangement.top),
+                )
             }
         } else {
             // Every section the single column draws, in the same order, with
@@ -578,7 +630,47 @@ internal fun detailSplit(width: Dp, fold: FoldSpanDp?, hasChildren: Boolean, tel
     return DetailSplit(firstWidth = fold.start, gap = fold.end - fold.start)
 }
 
-internal enum class DetailPane { Main, Children }
+/**
+ * The half-folded page (docs/clients/ANDROID-FOLDABLES.md §5): the artwork and
+ * the words above the hinge, [top] tall from the page's top; the list from
+ * [listTop] down. Between them the hinge and [DetailHingeMargin] each side
+ * stay empty.
+ */
+internal data class DetailTabletop(val top: Dp, val listTop: Dp)
+
+/** Above the hinge: Back, two lines of 32 sp title, the meta line and a line of synopsis. */
+internal val DetailTabletopMinTop = 240.dp
+
+/** Below it: the 56 dp primary action, a row of the others, and the first rows of the list. */
+internal val DetailTabletopMinBelow = 240.dp
+
+/** Kept clear each side of the hinge. */
+internal val DetailHingeMargin = 8.dp
+
+/**
+ * The half-folded arrangement, or null for the page as it is flat.
+ *
+ * Only at a half-open hinge running side to side through this page (a
+ * clamshell propped up, a book foldable on a table), never on a television
+ * and never with the hinge flat. Photos and books keep the flat page: a
+ * photo's page is its picture and a book's is its reader, with no artwork
+ * and synopsis to lead with. Either side shorter than its least height keeps
+ * the flat page too.
+ */
+internal fun detailTabletop(height: Dp, fold: FoldSpanDp?, kind: String, television: Boolean): DetailTabletop? {
+    if (television || fold == null || fold.axis != FoldAxis.Horizontal || fold.state != FoldState.HalfOpened) return null
+    if (kind == "photo" || kind == "book") return null
+    val top = fold.start - DetailHingeMargin
+    val listTop = fold.end + DetailHingeMargin
+    if (top < DetailTabletopMinTop || height - listTop < DetailTabletopMinBelow) return null
+    return DetailTabletop(top, listTop)
+}
+
+/**
+ * Which part of the page a companion-remote key scrolls. [Top] is the
+ * half-folded page's upper half, which holds Back and never scrolls.
+ */
+internal enum class DetailPane { Main, Children, Top }
 
 /** Poster width and gap in the split page's grid of seasons. */
 internal val DetailChildWidth = 132.dp
@@ -592,9 +684,13 @@ internal fun detailChildColumns(paneWidth: Dp, side: Dp): Int =
  * Which list a companion-remote key scrolls, and to which item. One column:
  * [detailRemoteListIndex]. Split: the children pane starts with a spacer and
  * its heading; the details pane is the header, the media section and the
- * editions, in that order whatever the layout.
+ * editions, in that order whatever the layout. Half folded: Back is above the
+ * hinge and scrolls nothing; every other key is in the list below, whose items
+ * are the single column's (its first holds the actions and the rest of the
+ * header).
  */
-internal fun detailRemoteTarget(key: String, marquee: Boolean, detail: ItemDetail, split: Boolean, childColumns: Int = 1): Pair<DetailPane, Int> {
+internal fun detailRemoteTarget(key: String, marquee: Boolean, detail: ItemDetail, split: Boolean, childColumns: Int = 1, tabletop: Boolean = false): Pair<DetailPane, Int> {
+    if (tabletop && key == "detail:back") return DetailPane.Top to 0
     if (!split) return DetailPane.Main to detailRemoteListIndex(key, marquee, detail)
     val episode = detail.children.indexOfFirst { "detail-episode:${it.id}" == key }
     val child = detail.children.indexOfFirst { "detail-child:${it.id}" == key }
@@ -695,6 +791,8 @@ private fun Actions(
     onReadPdf: (fileId: Long, expectedSize: Long) -> Unit,
     onMakeChannel: (Item) -> Unit,
     onWatchedChanged: () -> Unit,
+    /** The primary action across the whole width at 56 dp, the others in a row under it (the half-folded page). */
+    wide: Boolean = false,
 ) {
     val scope = rememberCoroutineScope()
     var listBusy by remember(item.id) { mutableStateOf(emptySet<String>()) }
@@ -725,38 +823,75 @@ private fun Actions(
         it.serverInstanceId == vm.serverInstanceId && it.userId == vm.currentUserId &&
             it.fileId == file.id
     } }
-    LazyRow(
-        Modifier.padding(top = 16.dp),
-        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        if (item.kind == "photo") {
-            item {
-                DetailPrimaryActionButton(
-                    onClick = { onViewPhoto(item.id) },
-                    requestInitialFocus = requestInitialFocus,
-                ) {
-                    Icon(Icons.Filled.Image, contentDescription = null)
-                    Text("  View full size")
-                }
+    // The one accent-filled action, drawn first: in the row, or across the
+    // width above it when [wide].
+    val primary: (@Composable (Modifier) -> Unit)? = when {
+        item.kind == "photo" -> { modifier ->
+            DetailPrimaryActionButton(
+                onClick = { onViewPhoto(item.id) },
+                requestInitialFocus = requestInitialFocus,
+                modifier = modifier,
+            ) {
+                Icon(Icons.Filled.Image, contentDescription = null)
+                Text("  View full size")
             }
+        }
+        item.isBook && playable != null && formFactor != FormFactor.Television -> when {
+            playable.isPdfBook && playable.available && playable.size in 1L..MAX_PDF_READER_BYTES -> { modifier ->
+                DetailPrimaryActionButton(
+                    onClick = { onReadPdf(playable.id, playable.size) },
+                    requestInitialFocus = requestInitialFocus,
+                    modifier = modifier,
+                ) { Text("Read PDF", fontWeight = FontWeight.SemiBold) }
+            }
+            offersBookReader(formFactor, playable) -> { modifier ->
+                DetailPrimaryActionButton(
+                    onClick = { onRead(item.id, playable.id) },
+                    requestInitialFocus = requestInitialFocus,
+                    modifier = modifier,
+                ) { Text(bookReadingLabel(reading, playable), fontWeight = FontWeight.SemiBold) }
+            }
+            else -> null
+        }
+        item.isBook -> null
+        seriesPlayback != null -> { modifier ->
+            DetailPrimaryActionButton(
+                onClick = {
+                    val target = seriesPlayback.playback
+                    // A show/season page plays an episode that is a
+                    // different item, with its own detail screen and its
+                    // own defaults.
+                    onPlay(target.itemId, target.fileId, target.startMs, PreplayTracks.NONE)
+                },
+                requestInitialFocus = requestInitialFocus,
+                remoteKey = "detail:play",
+                modifier = modifier,
+            ) {
+                Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                Text("  ${seriesPlayLabel(seriesPlayback)}", fontWeight = FontWeight.SemiBold)
+            }
+        }
+        playable != null && item.isPlayable -> { modifier ->
+            DetailPrimaryActionButton(
+                onClick = {
+                    onPlay(item.id, playable.id, if (canResume) localResume else 0L, chosenTracks)
+                },
+                requestInitialFocus = requestInitialFocus,
+                remoteKey = "detail:play",
+                modifier = modifier,
+            ) {
+                Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                Text(if (canResume) "  Resume  ${formatTime(resumeMs)}" else "  Play", fontWeight = FontWeight.SemiBold)
+            }
+        }
+        else -> null
+    }
+    val rest: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
+        if (item.kind == "photo") {
+            // Its only action is the primary one.
         } else if (item.isBook) {
             if (playable != null && formFactor != FormFactor.Television) {
-                if (playable.isPdfBook && playable.available && playable.size in 1L..MAX_PDF_READER_BYTES) {
-                    item {
-                        DetailPrimaryActionButton(
-                            onClick = { onReadPdf(playable.id, playable.size) },
-                            requestInitialFocus = requestInitialFocus,
-                        ) { Text("Read PDF", fontWeight = FontWeight.SemiBold) }
-                    }
-                } else if (offersBookReader(formFactor, playable)) {
-                    item {
-                        DetailPrimaryActionButton(
-                            onClick = { onRead(item.id, playable.id) },
-                            requestInitialFocus = requestInitialFocus,
-                        ) { Text(bookReadingLabel(reading, playable), fontWeight = FontWeight.SemiBold) }
-                    }
-                } else {
+                if (primary == null) {
                     item {
                         Text(
                             if (playable.isPdfBook && playable.size > MAX_PDF_READER_BYTES) {
@@ -810,35 +945,8 @@ private fun Actions(
                 }
             }
         } else if (seriesPlayback != null) {
-            item {
-                DetailPrimaryActionButton(
-                    onClick = {
-                        val target = seriesPlayback.playback
-                        // A show/season page plays an episode that is a
-                        // different item, with its own detail screen and its
-                        // own defaults.
-                        onPlay(target.itemId, target.fileId, target.startMs, PreplayTracks.NONE)
-                    },
-                    requestInitialFocus = requestInitialFocus,
-                    remoteKey = "detail:play",
-                ) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                    Text("  ${seriesPlayLabel(seriesPlayback)}", fontWeight = FontWeight.SemiBold)
-                }
-            }
+            // Its only action of this kind is the primary one.
         } else if (playable != null && item.isPlayable) {
-            item {
-                DetailPrimaryActionButton(
-                    onClick = {
-                        onPlay(item.id, playable.id, if (canResume) localResume else 0L, chosenTracks)
-                    },
-                    requestInitialFocus = requestInitialFocus,
-                    remoteKey = "detail:play",
-                ) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                    Text(if (canResume) "  Resume  ${formatTime(resumeMs)}" else "  Play", fontWeight = FontWeight.SemiBold)
-                }
-            }
             if (canResume) {
                 item {
                     TvOutlinedButton(modifier = Modifier.remoteAction("detail:start-over", "Start over") { val file = startOverFile?.id ?: playable.id; onPlay(item.id, file, 0L, trackChoices[file] ?: PreplayTracks.NONE); RemoteOutcome.Applied }, onClick = {
@@ -983,7 +1091,26 @@ private fun Actions(
             }
         }
     }
+    val rowPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+    if (wide && primary != null) {
+        Column(Modifier.padding(top = 16.dp)) {
+            primary(Modifier.padding(horizontal = 8.dp, vertical = 6.dp).fillMaxWidth().heightIn(min = DetailWideActionHeight))
+            LazyRow(contentPadding = rowPadding, horizontalArrangement = Arrangement.spacedBy(10.dp)) { rest() }
+        }
+    } else {
+        LazyRow(
+            Modifier.padding(top = 16.dp),
+            contentPadding = rowPadding,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            primary?.let { item { it(Modifier) } }
+            rest()
+        }
+    }
 }
+
+/** The half-folded page's primary action height. */
+internal val DetailWideActionHeight = 56.dp
 
 internal fun bookReadingLabel(reading: ReadingState?, file: MediaFileDto): String {
     if (reading?.file_id != file.id) return "Read"
@@ -1329,8 +1456,9 @@ private fun TrackChoiceRow(
 }
 
 @Composable
-private fun EpisodeRow(item: Item, side: androidx.compose.ui.unit.Dp, starting: Boolean, onClick: () -> Unit) {
+private fun EpisodeRow(item: Item, side: androidx.compose.ui.unit.Dp, starting: Boolean, compact: Boolean = false, onClick: () -> Unit) {
     val focusEndPadding = 12.dp
+    val progress = if (compact) episodeProgress(item) else null
     Row(
         Modifier
             .fillMaxWidth()
@@ -1338,29 +1466,35 @@ private fun EpisodeRow(item: Item, side: androidx.compose.ui.unit.Dp, starting: 
             .tvFocusRing(MaterialTheme.shapes.medium, focusedScale = 1.02f)
             .remoteAction("detail-episode:${item.id}", item.title, enabled = !starting) { onClick(); RemoteOutcome.Applied }
             .clickable(enabled = !starting, onClick = onClick)
-            .padding(horizontal = focusEndPadding, vertical = 9.dp),
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
+            .padding(horizontal = focusEndPadding, vertical = if (compact) 6.dp else 9.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.width(142.dp).aspectRatio(16f / 9f).clip(MaterialTheme.shapes.medium).background(SurfaceHi)) {
+        Box(Modifier.width(if (compact) 96.dp else 142.dp).aspectRatio(16f / 9f).clip(MaterialTheme.shapes.medium).background(SurfaceHi)) {
             NetworkImage(imageUrl(item.backdrop ?: item.poster), Modifier.fillMaxSize())
-            if (item.watch?.watched == true) {
+            if (item.watch?.watched == true && !compact) {
                 Text("✓", color = Color.White, modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).background(Accent).padding(4.dp))
+            }
+            progress?.let { fraction ->
+                // Thin and at the foot of the still, as on Continue Watching.
+                Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color.Black.copy(alpha = 0.5f))) {
+                    Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(Accent))
+                }
             }
         }
         Column(Modifier.weight(1f)) {
             Text(
                 if (item.episode_number != null) "${item.episode_number}. ${item.title}" else item.title,
                 style = MaterialTheme.typography.titleMedium,
-                maxLines = 1,
+                maxLines = if (compact) 2 else 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                listOfNotNull(item.air_date, item.runtime_ms?.let(::compactRuntimeLabel)).joinToString("   "),
+                if (compact) episodeStatusLine(item) else listOfNotNull(item.air_date, item.runtime_ms?.let(::compactRuntimeLabel)).joinToString("   "),
                 color = Muted,
                 style = MaterialTheme.typography.labelMedium,
             )
-            item.overview?.let {
+            if (!compact) item.overview?.let {
                 Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
@@ -1406,6 +1540,27 @@ internal fun metaLine(item: Item, durationMs: Long?): String = buildList {
     item.rollup?.takeIf { it.leaves > 0 }?.let { add("${it.watched} of ${it.leaves} watched") }
 }.joinToString("  ·  ")
 
+/** How far into an episode the viewer is (0 to 1), or null when it is not under way. */
+internal fun episodeProgress(item: Item): Float? {
+    val watch = item.watch ?: return null
+    val duration = watch.duration_ms ?: item.runtime_ms ?: return null
+    if (watch.watched || duration <= 0 || watch.position_ms <= 0) return null
+    return (watch.position_ms.toFloat() / duration).coerceIn(0f, 1f)
+}
+
+/** "42m · watched", "42m · 29 min left" or "42m": the half-folded page's episode line. */
+internal fun episodeStatusLine(item: Item): String {
+    val watch = item.watch
+    val duration = watch?.duration_ms ?: item.runtime_ms
+    val status = when {
+        watch?.watched == true -> "watched"
+        episodeProgress(item) != null && duration != null ->
+            "${((duration - watch!!.position_ms).coerceAtLeast(0) / 60_000).coerceAtLeast(1)} min left"
+        else -> null
+    }
+    return listOfNotNull(item.runtime_ms?.takeIf { it > 0 }?.let(::compactRuntimeLabel), status).joinToString(" · ")
+}
+
 private fun childrenHeading(kind: String): String = when (kind) {
     "show" -> "Seasons"
     "season" -> "Episodes"
@@ -1438,6 +1593,14 @@ private fun markUnwatchedLabel(kind: String): String = when (kind) {
 internal fun DetailBackButton(
     onBack: () -> Unit,
     safeInsets: WindowInsets = safeDisplayInsets(),
+    tint: Color = Color.White,
 ) {
-    SafeBackButton(onBack = onBack, modifier = Modifier.remoteAction("detail:back", "Back") { onBack(); RemoteOutcome.Applied }, safeInsets = safeInsets)
+    SafeBackButton(onBack = onBack, modifier = Modifier.remoteAction("detail:back", "Back") { onBack(); RemoteOutcome.Applied }, safeInsets = safeInsets, tint = tint)
+}
+
+/** [content] as movable content that always draws its latest version. */
+@Composable
+private fun rememberMovable(content: @Composable () -> Unit): @Composable () -> Unit {
+    val current by androidx.compose.runtime.rememberUpdatedState(content)
+    return remember { androidx.compose.runtime.movableContentOf { current() } }
 }
