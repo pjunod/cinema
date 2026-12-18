@@ -6655,7 +6655,9 @@ async function main() {
       if (outcome === "timeout") h.fireAll();
       else {
         if (outcome === "unbuffered") h.spare.ranges = [[320, 330]];
-        else h.live.currentTime += 0.048;
+        // The second seek aims half a frame (20.8ms) ahead after the first
+        // lost 48ms; losing 69ms it still lands 48ms behind, more than a frame.
+        else h.live.currentTime += attempt === 0 ? 0.048 : 0.069;
         h.spare.emit("seeked");
       }
       await flush(); await flush();
