@@ -5238,16 +5238,38 @@ fn segment_audio(init: &Init, segment: &Published) -> Vec<(u64, Vec<u8>)> {
 fn restarted_generations_publish_the_continuous_copied_audio_units() {
     let source = crate::testfixtures::source_with_truehd();
     let evidence = crate::testfixtures::source_audio_evidence(&source, [1; 32]);
-    let units = evidence.header().units;
-    assert!(units > 10_000, "12 s of TrueHD is 14400 units");
+    assert!(
+        evidence.header().units > 10_000,
+        "12 s of TrueHD is 14400 units"
+    );
+    assert_eq!(evidence.header().width, 40, "a TrueHD unit is 1/1200 s");
+    restarts_publish_the_continuous_copied_audio(&source, evidence);
+}
 
-    let (init, fragments, _) = read_all(&crate::testfixtures::copied_audio_pipe(&source, 0.0));
+/// The same for Opus whose frames change duration: every unit is placed
+/// where the source clock puts it, not at a multiple of one width.
+#[test]
+fn restarted_generations_publish_the_continuous_variable_duration_audio() {
+    let source = crate::testfixtures::source_with_variable_opus();
+    let evidence = crate::testfixtures::source_audio_evidence(&source, [1; 32]);
+    assert_eq!(evidence.header().width, 0, "the frames differ in duration");
+    restarts_publish_the_continuous_copied_audio(&source, evidence);
+}
+
+fn restarts_publish_the_continuous_copied_audio(
+    source: &std::path::Path,
+    evidence: std::sync::Arc<CopiedAudioEvidence>,
+) {
+    let units = evidence.header().units;
+    let rate = u64::from(evidence.header().stream.rate);
+
+    let (init, fragments, _) = read_all(&crate::testfixtures::copied_audio_pipe(source, 0.0));
     let video = init.video().expect("video").id;
     let audio = init
         .tracks
         .iter()
         .find(|track| track.kind == TrackKind::Audio)
-        .expect("copied TrueHD")
+        .expect("copied audio")
         .id;
     let timescale = init.video().expect("video").timescale;
     // One plan entry per fragment; the continuous generation is already on
@@ -5268,13 +5290,13 @@ fn restarted_generations_publish_the_continuous_copied_audio_units() {
         .next()
         .expect("a picture")
         .cto;
-    let origin = u64::try_from(first_cto).expect("positive") * 48_000 / u64::from(timescale);
+    let origin = u64::try_from(first_cto).expect("positive") * rate / u64::from(timescale);
     let clock = CopiedAudioClock::new(std::sync::Arc::clone(&evidence), origin);
     // The muxer's second unit is the first one it times faithfully.
     let observed = fragments[0].track(audio).expect("audio");
     assert_eq!(
         observed.base_decode_time + u64::from(observed.samples().next().expect("unit").duration),
-        origin + 40,
+        clock.tick(1).expect("tick"),
         "the origin agrees with the continuous generation"
     );
     let policy = CutPolicy::new(6, 6, 64 * 1024 * 1024, 15, timescale);
@@ -5296,12 +5318,8 @@ fn restarted_generations_publish_the_continuous_copied_audio_units() {
     let expect_source = |units: &[(u64, Vec<u8>)], what: &str| {
         assert_eq!(units.len(), records.len(), "{what}: unit count");
         for (ordinal, ((time, bytes), record)) in units.iter().zip(&records).enumerate() {
-            assert_eq!(
-                *time,
-                origin + 40 * ordinal as u64,
-                "{what}: unit {ordinal} time"
-            );
-            assert!(record.matches(bytes), "{what}: unit {ordinal}");
+            assert_eq!(*time, origin + record.start, "{what}: unit {ordinal} time");
+            assert!(record.record.matches(bytes), "{what}: unit {ordinal}");
         }
     };
     expect_source(&continuous.concat(), "continuous generation");
@@ -5325,7 +5343,7 @@ fn restarted_generations_publish_the_continuous_copied_audio_units() {
         );
         for (seconds, seek) in [inside, earlier] {
             let (second_init, second, _) =
-                read_all(&crate::testfixtures::copied_audio_pipe(&source, seconds));
+                read_all(&crate::testfixtures::copied_audio_pipe(source, seconds));
             let second_video = second_init.video().expect("video").id;
             let observed = video_bytes(&second, second_video);
             let landing = (0..=target)

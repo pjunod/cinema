@@ -6,34 +6,66 @@ use std::io::{Seek, Write};
 const ORIGIN: u64 = 3_984;
 const SOURCE: [u8; 32] = [7; 32];
 
-fn header(units: u64) -> EvidenceHeader {
-    EvidenceHeader {
-        codec: CopiedAudioCodec::TrueHd,
+fn stream(codec: CopiedAudioCodec, time_base: (u32, u32)) -> EvidenceStream {
+    EvidenceStream {
+        codec,
         rate: 48_000,
-        units,
-        first_pts: 0,
-        time_base: (1, 1000),
+        time_base,
         source: SOURCE,
     }
 }
 
-/// Evidence for `units`, written as production writes it.
-pub(crate) fn evidence_file(units: &[Vec<u8>], header: EvidenceHeader) -> std::fs::File {
-    let mut writer =
-        EvidenceWriter::new(tempfile::tempfile().expect("temp"), header).expect("writer");
-    for unit in units {
-        writer
-            .push(UnitRecord::of(unit).expect("record"))
-            .expect("push");
+/// Evidence for `units` at source times `pts`, written as production
+/// writes it. The last unit lasts as long as the one before it.
+pub(crate) fn evidence_file(
+    units: &[Vec<u8>],
+    pts: &[i64],
+    stream: EvidenceStream,
+) -> std::io::Result<std::fs::File> {
+    let mut writer = EvidenceWriter::new(tempfile::tempfile().expect("temp"), stream)?;
+    for (index, unit) in units.iter().enumerate() {
+        let duration = match index {
+            0 => pts.get(1).map_or(1, |next| next - pts[0]),
+            _ => pts[index] - pts[index - 1],
+        };
+        writer.push(pts[index], duration, UnitRecord::of(unit).expect("record"))?;
     }
-    let mut file = writer.finish().expect("finish");
-    file.seek(std::io::SeekFrom::Start(0)).expect("rewind");
-    file
+    writer.finish()
+}
+
+/// TrueHD on a millisecond clock: 40-sample units whose times round.
+fn truehd_pts(count: usize) -> Vec<i64> {
+    (0..count as i64)
+        .map(|n| (n * 40 * 1000 + 24_000) / 48_000)
+        .collect()
+}
+
+fn open(file: std::fs::File) -> Arc<CopiedAudioEvidence> {
+    Arc::new(CopiedAudioEvidence::from_file(file, &SOURCE).expect("evidence"))
 }
 
 fn evidence(units: &[Vec<u8>]) -> Arc<CopiedAudioEvidence> {
-    let file = evidence_file(units, header(0));
-    Arc::new(CopiedAudioEvidence::from_file(file, &SOURCE).expect("evidence"))
+    let file = evidence_file(
+        units,
+        &truehd_pts(units.len()),
+        stream(CopiedAudioCodec::TrueHd, (1, 1000)),
+    )
+    .expect("written");
+    open(file)
+}
+
+/// Opus-like units of 20, 60 and 10 ms in turn, on the sample clock.
+fn variable(count: usize) -> (Vec<Vec<u8>>, Vec<i64>) {
+    let units = (0..count as u32)
+        .map(|n| n.to_be_bytes().to_vec())
+        .collect();
+    let mut pts = Vec::with_capacity(count);
+    let mut at = -312;
+    for n in 0..count {
+        pts.push(at);
+        at += [960, 2880, 480][n % 3];
+    }
+    (units, pts)
 }
 
 /// A TrueHD-shaped stream: every unit is the same silence except a major
@@ -184,12 +216,14 @@ fn evidence_reads_back_any_range_of_its_records() {
     let units: Vec<Vec<u8>> = (0..10_000u32).map(|n| n.to_be_bytes().to_vec()).collect();
     let evidence = evidence(&units);
     assert_eq!(evidence.header().units, 10_000);
-    assert_eq!(evidence.header().unit_ticks(), 40);
+    assert_eq!(evidence.header().width, 40);
+    assert_eq!(evidence.header().end, 400_000);
     let mut records = Vec::new();
     evidence.read(9_990, 100, &mut records).expect("read");
     assert_eq!(records.len(), 10);
-    for (record, unit) in records.iter().zip(&units[9_990..]) {
-        assert!(record.matches(unit));
+    for ((record, unit), ordinal) in records.iter().zip(&units[9_990..]).zip(9_990..) {
+        assert!(record.record.matches(unit));
+        assert_eq!(record.start, ordinal * 40);
     }
     // A clock reads past its window and back again.
     let clock = CopiedAudioClock::new(evidence, ORIGIN);
@@ -203,7 +237,12 @@ fn evidence_reads_back_any_range_of_its_records() {
 
 #[test]
 fn evidence_of_another_version_is_stale() {
-    let mut file = evidence_file(&[vec![1, 2, 3]], header(0));
+    let mut file = evidence_file(
+        &[vec![1, 2, 3]],
+        &[0],
+        stream(CopiedAudioCodec::Other, (1, 48_000)),
+    )
+    .expect("written");
     file.seek(std::io::SeekFrom::Start(8)).expect("seek");
     file.write_all(&(EVIDENCE_VERSION + 1).to_le_bytes())
         .expect("write");
@@ -217,14 +256,27 @@ fn evidence_of_another_version_is_stale() {
 #[test]
 fn truncated_unfinished_or_foreign_evidence_is_refused() {
     let units = silence(64, 16);
-    let file = evidence_file(&units, header(0));
-    file.set_len(evidence::HEADER_BYTES + 63 * evidence::RECORD_BYTES)
-        .expect("truncate");
+    let written = || {
+        evidence_file(
+            &units,
+            &truehd_pts(units.len()),
+            stream(CopiedAudioCodec::TrueHd, (1, 1000)),
+        )
+        .expect("written")
+    };
+    let file = written();
+    let length = file.metadata().expect("length").len();
+    assert_eq!(
+        length,
+        evidence::HEADER_BYTES + 64 * 10,
+        "fixed width is compact"
+    );
+    file.set_len(length - 10).expect("truncate");
     assert!(matches!(
         CopiedAudioEvidence::from_file(file, &SOURCE),
         Err(EvidenceError::Invalid(_))
     ));
-    let file = evidence_file(&units, header(0));
+    let file = written();
     file.set_len(40).expect("truncate");
     assert!(matches!(
         CopiedAudioEvidence::from_file(file, &SOURCE),
@@ -233,7 +285,7 @@ fn truncated_unfinished_or_foreign_evidence_is_refused() {
     // A writer that never finished left its header zeroed.
     let mut unfinished = tempfile::tempfile().expect("temp");
     unfinished
-        .write_all(&[0; (evidence::HEADER_BYTES + evidence::RECORD_BYTES) as usize])
+        .write_all(&[0; (evidence::HEADER_BYTES + 10) as usize])
         .expect("write");
     unfinished
         .seek(std::io::SeekFrom::Start(0))
@@ -242,9 +294,8 @@ fn truncated_unfinished_or_foreign_evidence_is_refused() {
         CopiedAudioEvidence::from_file(unfinished, &SOURCE),
         Err(EvidenceError::Invalid(_))
     ));
-    let file = evidence_file(&units, header(0));
     assert!(matches!(
-        CopiedAudioEvidence::from_file(file, &[8; 32]),
+        CopiedAudioEvidence::from_file(written(), &[8; 32]),
         Err(EvidenceError::Invalid(_))
     ));
 }
@@ -260,6 +311,88 @@ fn a_record_reads_from_its_framehash_line() {
     assert_eq!(UnitRecord::from_hex(0, &hex), None);
     assert_eq!(UnitRecord::from_hex(70_000, &hex), None);
     assert_eq!(UnitRecord::from_hex(18, &hex[..60]), None);
+}
+
+#[test]
+fn variable_units_start_where_the_source_clock_puts_them() {
+    let (units, pts) = variable(300);
+    let file =
+        evidence_file(&units, &pts, stream(CopiedAudioCodec::Other, (1, 48_000))).expect("written");
+    assert_eq!(
+        file.metadata().expect("length").len(),
+        evidence::HEADER_BYTES + 300 * 18,
+        "each record carries its start"
+    );
+    let evidence = open(file);
+    assert_eq!(evidence.header().width, 0);
+    assert_eq!(
+        evidence.header().end,
+        (pts[299] - pts[0] + pts[299] - pts[298]) as u64
+    );
+    let clock = CopiedAudioClock::new(evidence, ORIGIN);
+    for ordinal in [0, 1, 2, 3, 299] {
+        assert_eq!(
+            clock.tick(ordinal).expect("tick"),
+            ORIGIN + (pts[ordinal as usize] - pts[0]) as u64
+        );
+    }
+    // The sample clock rounds nothing: the error is two ticks each way.
+    for jitter in [-4, 0, 4] {
+        assert_eq!(
+            located(&clock, &units, 100, 16, jitter),
+            Located::First(100)
+        );
+    }
+    // Restamped durations are each unit's own: 20, 60, 10 ms in turn.
+    let mut fragment = audio_fragment(&units[100..104], 7, 0, 1024);
+    let mut next = 100;
+    clock
+        .restamp(&mut fragment, 7, &mut next)
+        .expect("verified");
+    let track = &fragment.tracks[0];
+    assert_eq!(track.base_decode_time, clock.tick(100).expect("tick"));
+    let durations: Vec<_> = track.samples().map(|sample| sample.duration).collect();
+    assert_eq!(durations, [2880, 480, 960, 2880]);
+}
+
+#[test]
+fn a_fixed_width_is_recognised_only_when_every_unit_keeps_it() {
+    // AAC on a millisecond clock: 1024-sample units whose times round.
+    let units: Vec<Vec<u8>> = (0..500u32).map(|n| n.to_be_bytes().to_vec()).collect();
+    let pts: Vec<i64> = (0..500)
+        .map(|n| (n * 1024 * 1000 + 24_000) / 48_000)
+        .collect();
+    let fixed = open(
+        evidence_file(&units, &pts, stream(CopiedAudioCodec::Other, (1, 1000))).expect("written"),
+    );
+    assert_eq!(fixed.header().width, 1024);
+    assert_eq!(fixed.start(499).expect("start"), 499 * 1024);
+    assert_eq!(fixed.first_at_or_after(1025).expect("search"), 2);
+    // One unit 10 ms late is a varying stream, not a rounding.
+    let mut late = pts.clone();
+    for pts in &mut late[250..] {
+        *pts += 10;
+    }
+    let varying = open(
+        evidence_file(&units, &late, stream(CopiedAudioCodec::Other, (1, 1000))).expect("written"),
+    );
+    assert_eq!(varying.header().width, 0);
+    assert_eq!(varying.start(250).expect("start"), late[250] as u64 * 48);
+    assert_eq!(
+        varying
+            .first_at_or_after(late[250] as u64 * 48 - 1)
+            .expect("search"),
+        250
+    );
+    // Varying units the clock cannot tell apart cannot be placed.
+    let mut coincident = truehd_pts(400);
+    coincident[300..].iter_mut().for_each(|pts| *pts += 7);
+    let refused = evidence_file(
+        &silence(400, 32),
+        &coincident,
+        stream(CopiedAudioCodec::TrueHd, (1, 1000)),
+    );
+    assert!(refused.is_err());
 }
 
 fn audio_fragment(units: &[Vec<u8>], track_id: u32, tfdt: u64, duration: u32) -> Fragment {

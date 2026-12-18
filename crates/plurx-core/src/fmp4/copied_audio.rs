@@ -6,7 +6,9 @@
 //! seek's skip and the old muxer's fragment flush disagree by whole units,
 //! and a whole-fragment cut serves a gap or a repeat at the join. Instead,
 //! each unit is identified by its ordinal in the prepared source evidence,
-//! verified byte for byte, and placed at `origin + ordinal * width`. A plan
+//! verified byte for byte, and placed at `origin + start(ordinal)`, its
+//! start in the evidence (see [`evidence`] for fixed and variable unit
+//! durations). A plan
 //! entry owns exactly the units whose canonical start lies in its
 //! `[start, end)`, so segment audio is a function of the plan and the source,
 //! never of the generation that produced it.
@@ -19,15 +21,16 @@ use std::sync::{Arc, Mutex};
 
 mod evidence;
 pub use evidence::{
-    CopiedAudioCodec, CopiedAudioEvidence, EvidenceError, EvidenceHeader, EvidenceWriter,
-    UnitRecord, EVIDENCE_VERSION,
+    CopiedAudioCodec, CopiedAudioEvidence, EvidenceError, EvidenceHeader, EvidenceStream,
+    EvidenceUnit, EvidenceWriter, UnitRecord, EVIDENCE_VERSION,
 };
 
 /// Consecutive verified units required before an ordinal is trusted. Silence
 /// can repeat a unit's bytes, so a short run can match at several ordinals.
 pub const MIN_LOCATE_RUN: usize = 16;
 
-/// Records a clock keeps read ahead: 40 KiB, whatever the film's length.
+/// Records a clock keeps read ahead: at most 72 KiB, whatever the film's
+/// length.
 const WINDOW_UNITS: u64 = 4096;
 
 /// The prepared source evidence and where its first unit sits on the film.
@@ -41,7 +44,7 @@ pub struct CopiedAudioClock {
 #[derive(Debug, Default)]
 struct Window {
     first: u64,
-    records: Vec<UnitRecord>,
+    units: Vec<EvidenceUnit>,
 }
 
 impl Clone for CopiedAudioClock {
@@ -70,44 +73,49 @@ impl CopiedAudioClock {
     }
 
     pub fn timescale(&self) -> u32 {
-        self.evidence.header().rate
-    }
-
-    fn width(&self) -> u64 {
-        self.evidence.header().unit_ticks()
+        self.evidence.header().stream.rate
     }
 
     fn units(&self) -> u64 {
         self.evidence.header().units
     }
 
-    /// Whether `bytes` are exactly source unit `ordinal`. Only the records
+    /// Source unit `ordinal`, or `None` past the last. Only the records
     /// around the units being verified are ever read.
-    fn matches(&self, ordinal: u64, bytes: &[u8]) -> Result<bool, Fmp4Error> {
+    fn unit(&self, ordinal: u64) -> Result<Option<EvidenceUnit>, Fmp4Error> {
         if ordinal >= self.units() {
-            return Ok(false);
+            return Ok(None);
         }
         let mut window = self
             .window
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if ordinal < window.first || ordinal - window.first >= window.records.len() as u64 {
-            let Window { first, records } = &mut *window;
+        if ordinal < window.first || ordinal - window.first >= window.units.len() as u64 {
+            let Window { first, units } = &mut *window;
             self.evidence
-                .read(ordinal, WINDOW_UNITS, records)
-                .map_err(|error| {
-                    Fmp4Error::Unsupported(format!("reading copied-audio evidence: {error}"))
-                })?;
+                .read(ordinal, WINDOW_UNITS, units)
+                .map_err(evidence_error)?;
             *first = ordinal;
         }
-        let record = window.records[(ordinal - window.first) as usize];
-        Ok(record.matches(bytes))
+        Ok(Some(window.units[(ordinal - window.first) as usize]))
     }
 
+    /// Whether `bytes` are exactly source unit `ordinal`.
+    fn matches(&self, ordinal: u64, bytes: &[u8]) -> Result<bool, Fmp4Error> {
+        Ok(self
+            .unit(ordinal)?
+            .is_some_and(|unit| unit.record.matches(bytes)))
+    }
+
+    /// Where unit `ordinal` starts on the film; past the last unit, where
+    /// the last ends.
     pub(crate) fn tick(&self, ordinal: u64) -> Result<u64, Fmp4Error> {
-        ordinal
-            .checked_mul(self.width())
-            .and_then(|offset| offset.checked_add(self.origin))
+        let start = match self.unit(ordinal)? {
+            Some(unit) => unit.start,
+            None => self.evidence.header().end,
+        };
+        start
+            .checked_add(self.origin)
             .ok_or_else(|| Fmp4Error::Malformed("copied audio clock overflows".into()))
     }
 
@@ -122,18 +130,21 @@ impl CopiedAudioClock {
         if units.len() < 2 {
             return Ok(Located::Undecided);
         }
-        let width = i128::from(self.width());
-        let error = 2 * i128::from(self.evidence.header().clock_tolerance()) + 2;
-        let offset = i128::from(second) - i128::from(self.origin);
-        let low = (offset - error).div_euclid(width)
-            + i128::from((offset - error).rem_euclid(width) != 0);
-        let high = (offset + error).div_euclid(width);
+        let error = 2 * self.evidence.header().clock_tolerance() + 2;
+        let low = (second.saturating_sub(self.origin)).saturating_sub(error);
+        let high = second.saturating_add(error);
         let mut found = None;
-        for ordinal in low.max(1)..=high {
-            let first = u64::try_from(ordinal - 1).expect("at least one");
+        let mut ordinal = self
+            .evidence
+            .first_at_or_after(low)
+            .map_err(evidence_error)?
+            .max(1);
+        while ordinal < self.units() && self.tick(ordinal)? <= high {
+            let first = ordinal - 1;
+            ordinal += 1;
             let mut all = true;
-            for (unit, ordinal) in units.iter().zip(first..) {
-                if !self.matches(ordinal, unit)? {
+            for (unit, at) in units.iter().zip(first..) {
+                if !self.matches(at, unit)? {
                     all = false;
                     break;
                 }
@@ -153,8 +164,9 @@ impl CopiedAudioClock {
     }
 
     /// Verify one fragment's units from `next` onward and restamp them on
-    /// the canonical clock. Durations and flags follow from the verified
-    /// bytes, so every generation writes the same sample table.
+    /// the canonical clock. Durations follow from the evidence and flags
+    /// from the verified bytes, so every generation writes the same sample
+    /// table.
     fn restamp(
         &self,
         fragment: &mut Fragment,
@@ -184,8 +196,11 @@ impl CopiedAudioClock {
                 if sample.cto != 0 {
                     return malformed("copied audio carries a composition offset");
                 }
-                sample.duration = self.width() as u32;
-                sample.flags = self.evidence.header().codec.sample_flags(unit);
+                let start = self.tick(*next)?;
+                sample.duration = u32::try_from(self.tick(*next + 1)? - start).map_err(|_| {
+                    Fmp4Error::Malformed("a copied audio unit outlasts a sample duration".into())
+                })?;
+                sample.flags = self.evidence.header().stream.codec.sample_flags(unit);
                 first.get_or_insert(*next);
                 *next += 1;
                 offset += unit.len();
@@ -196,6 +211,10 @@ impl CopiedAudioClock {
         }
         Ok(())
     }
+}
+
+fn evidence_error(error: std::io::Error) -> Fmp4Error {
+    Fmp4Error::Unsupported(format!("reading copied-audio evidence: {error}"))
 }
 
 /// The one ownership rule: a unit starting at canonical `tick` (audio clock)

@@ -7182,7 +7182,7 @@ mod finite_segmenter;
 mod prefix_budget;
 pub use copied_audio::{
     CopiedAudioClock, CopiedAudioCodec, CopiedAudioEvidence, EvidenceError, EvidenceHeader,
-    EvidenceWriter, UnitRecord, EVIDENCE_VERSION, MIN_LOCATE_RUN,
+    EvidenceStream, EvidenceUnit, EvidenceWriter, UnitRecord, EVIDENCE_VERSION, MIN_LOCATE_RUN,
 };
 pub use finite_segmenter::FiniteSegmenterLimits;
 

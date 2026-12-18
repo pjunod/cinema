@@ -339,51 +339,99 @@ pub fn copied_audio_pipe(source: &Path, seconds: f64) -> Vec<u8> {
         .args(["-use_editlist", "0", "-f", "mp4", "pipe:1"]))
 }
 
+/// The closed-GOP video with a stereo 48 kHz Opus track whose frames last
+/// 20, 60, 10 and then 40 ms, three seconds each: copied audio whose units
+/// differ in duration.
+pub fn source_with_variable_opus() -> PathBuf {
+    let src = source("closed-gop");
+    let dir = fixture_dir();
+    let path = dir.join("variable-opus.mkv");
+    publish_fixture_if_absent(&path, "variable-opus.mkv", |temporary| {
+        let mut list = String::new();
+        let mut parts = Vec::new();
+        for frame in ["20", "60", "10", "40"] {
+            let part = scratch_path(&dir, "variable-opus-part.mka");
+            run(Command::new(ffmpeg())
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+                .arg("sine=frequency=440:sample_rate=48000:duration=3")
+                .args(["-c:a", "libopus", "-frame_duration", frame, "-ac", "2"])
+                .args(["-f", "matroska"])
+                .arg(&part));
+            list.push_str(&format!("file '{}'\n", part.display()));
+            parts.push(part);
+        }
+        let listing = scratch_path(&dir, "variable-opus.txt");
+        std::fs::write(&listing, list).expect("concat list");
+        run(Command::new(ffmpeg())
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&src)
+            .args(["-f", "concat", "-safe", "0", "-i"])
+            .arg(&listing)
+            .args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"])
+            .args(["-shortest", "-f", "matroska"])
+            .arg(temporary));
+        for scratch in parts.iter().chain([&listing]) {
+            let _ = std::fs::remove_file(scratch);
+        }
+    });
+    path
+}
+
 /// The source's first audio track as copied-audio evidence for `source_id`:
-/// each packet's size and SHA-256 prefix, in order, written as production
-/// writes it. `first_pts` is the first packet's millisecond source time.
+/// each packet's source time, size and SHA-256 prefix, in order, written as
+/// production writes it.
 pub fn source_audio_evidence(
     source: &Path,
     source_id: [u8; 32],
 ) -> std::sync::Arc<crate::fmp4::CopiedAudioEvidence> {
     use std::io::Seek;
-    let probe = run(Command::new(ffprobe())
+    let stream = run(Command::new(ffprobe())
+        .args(["-v", "error", "-select_streams", "a:0"])
+        .args(["-show_entries", "stream=codec_name,sample_rate,time_base"])
+        .args(["-of", "csv=p=0"])
+        .arg(source));
+    let stream = String::from_utf8(stream).expect("ffprobe text");
+    let [codec, rate, time_base] = stream.trim().split(',').collect::<Vec<_>>()[..] else {
+        panic!("unreadable stream {stream:?}");
+    };
+    let (num, den) = time_base.split_once('/').expect("time base");
+    let mut writer = crate::fmp4::EvidenceWriter::new(
+        tempfile::tempfile().expect("temp"),
+        crate::fmp4::EvidenceStream {
+            codec: crate::fmp4::CopiedAudioCodec::from_source(codec),
+            rate: rate.parse().expect("rate"),
+            time_base: (num.parse().expect("num"), den.parse().expect("den")),
+            source: source_id,
+        },
+    )
+    .expect("writer");
+    let packets = run(Command::new(ffprobe())
         .args(["-v", "error", "-select_streams", "a:0", "-show_packets"])
         .args([
             "-show_entries",
-            "packet=pts,size,data_hash",
+            "packet=pts,duration,size,data_hash",
             "-show_data_hash",
             "sha256",
         ])
         .args(["-of", "csv=p=0"])
         .arg(source));
-    let probe = String::from_utf8(probe).expect("ffprobe text");
-    let mut first_pts = None;
-    let records: Vec<_> = probe
-        .lines()
-        .map(|line| {
-            let mut fields = line.split(',');
-            let pts = fields.next().expect("pts");
-            first_pts.get_or_insert_with(|| pts.parse::<i64>().expect("pts"));
-            let size = fields.next().expect("size").parse().expect("size");
-            let hash = fields.next().expect("hash").trim_start_matches("SHA256:");
-            crate::fmp4::UnitRecord::from_hex(size, hash).expect("record")
-        })
-        .collect();
-    let mut writer = crate::fmp4::EvidenceWriter::new(
-        tempfile::tempfile().expect("temp"),
-        crate::fmp4::EvidenceHeader {
-            codec: crate::fmp4::CopiedAudioCodec::TrueHd,
-            rate: 48_000,
-            units: 0,
-            first_pts: first_pts.expect("a packet"),
-            time_base: (1, 1000),
-            source: source_id,
-        },
-    )
-    .expect("writer");
-    for record in records {
-        writer.push(record).expect("push");
+    for line in String::from_utf8(packets).expect("ffprobe text").lines() {
+        // Side data, such as Opus's skip samples, follows the hash.
+        let [pts, duration, size, hash, ..] = line.split(',').collect::<Vec<_>>()[..] else {
+            panic!("unreadable packet {line:?}");
+        };
+        let record = crate::fmp4::UnitRecord::from_hex(
+            size.parse().expect("size"),
+            hash.trim_start_matches("SHA256:"),
+        )
+        .expect("record");
+        writer
+            .push(
+                pts.parse().expect("pts"),
+                duration.parse().unwrap_or(0),
+                record,
+            )
+            .expect("push");
     }
     let mut file = writer.finish().expect("finish");
     file.rewind().expect("rewind");
