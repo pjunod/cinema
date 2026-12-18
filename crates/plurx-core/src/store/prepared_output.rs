@@ -338,8 +338,10 @@ fn a_pending_reservation_is_recognized_exact_and_sealed_but_not_altered() {
     let mut altered = output.clone();
     altered["height"] = json!(1080);
     assert!(!sealed_reservation_matches(&recipe, &response, &sealed.to_string(), &altered.to_string()));
-    // An unrelated reservation's exact JSON is not this reservation's seal.
-    assert!(!sealed_reservation_matches(&recipe, &response, &recipe, &response.replace("2160", "1080")));
+    // A sealed row for a different request is not this reservation's seal.
+    let mut other = sealed.clone();
+    other["request"]["file_id"] = json!(7875);
+    assert!(!sealed_reservation_matches(&recipe, &response, &other.to_string(), &output.to_string()));
 }
 
 // The ownership predicate one seal must satisfy. Shared by the conditional

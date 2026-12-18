@@ -2901,7 +2901,7 @@ final class AppleClientTests: XCTestCase {
         let named = body(.autoCandidate(height: 2_160, candidateId: "0a7ba9bab6fbdd31bab5e5e362a3fac7"))
         for code in PlayerController.staleCandidateCodes {
             let refusal = APIError.conflict(code: code, message: "not available here")
-            let retry = try XCTUnwrap(PlayerController.staleCandidateRetry(for: named, after: refusal))
+            let retry = try XCTUnwrap(PlayerController.staleCandidateRetry(for: named, after: refusal, routeReopen: false))
             XCTAssertEqual(retry.intent?.selection.quality, .auto)
             XCTAssertNil(retry.height, "the named candidate's height is not the server's to keep")
             XCTAssertEqual(retry.qualityAuto, true)
@@ -2911,14 +2911,16 @@ final class AppleClientTests: XCTestCase {
         }
         let stale = APIError.conflict(code: "candidate_identity_absent", message: "not available here")
         // The viewer's own qualities are not replanned.
-        XCTAssertNil(PlayerController.staleCandidateRetry(for: body(.auto), after: stale))
-        XCTAssertNil(PlayerController.staleCandidateRetry(for: body(.original), after: stale))
-        XCTAssertNil(PlayerController.staleCandidateRetry(for: body(.manual(height: 1_080)), after: stale))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: body(.auto), after: stale, routeReopen: false))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: body(.original), after: stale, routeReopen: false))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: body(.manual(height: 1_080)), after: stale, routeReopen: false))
         // Other conflicts and statuses keep the existing path.
         XCTAssertNil(PlayerController.staleCandidateRetry(
-            for: named, after: APIError.conflict(code: "owner_changed", message: "moved")))
-        XCTAssertNil(PlayerController.staleCandidateRetry(for: named, after: APIError.http(409)))
-        XCTAssertNil(PlayerController.staleCandidateRetry(for: named, after: APIError.http(400)))
+            for: named, after: APIError.conflict(code: "owner_changed", message: "moved"), routeReopen: false))
+        // An Auto route switch keeps its still-playing incumbent instead.
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: named, after: stale, routeReopen: true))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: named, after: APIError.http(409), routeReopen: false))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: named, after: APIError.http(400), routeReopen: false))
     }
 
     func testRelativeSeeksAccumulateFromTheLatestTargetAndClampToTheFilm() {

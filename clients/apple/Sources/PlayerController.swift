@@ -4733,27 +4733,30 @@ final class PlayerController: ObservableObject {
                     // on the refused claim. Exactly one retry, only for a bound
                     // attempt, and only for the status that means "that
                     // predecessor is not a thing I can step down from".
-                    if var stale = Self.staleCandidateRetry(for: body, after: createError) {
-                        // The server no longer has the candidate this playback
-                        // last named (its build or catalog changed under a
-                        // recovery). Forget it, refresh the catalog, and ask
-                        // once more as unnamed Auto, which the server plans
-                        // from the source: one retry, never a raw 409.
-                        autoActiveCandidateId = nil
-                        refreshAutoCatalogForViewerRecipe()
-                        if var envelope = stale.intent {
-                            autoRecipeRevision = min(autoRecipeRevision + 1, 9_007_199_254_740_991)
-                            envelope.recipeRevision = autoRecipeRevision
-                            autoEnvelopeSelection = envelope.selection
-                            stale.intent = envelope
-                        }
+                    if var stale = Self.staleCandidateRetry(for: body, after: createError,
+                                                             routeReopen: intent.isRouteReopen) {
+                        // The server no longer has the candidate this reopen
+                        // named (its build or catalog changed under the
+                        // playback). Ask once more as unnamed Auto, which the
+                        // server plans from the source: one retry, never a raw
+                        // 409. The client's Auto state changes only once that
+                        // create succeeds, so a failed retry restores exactly
+                        // what was there.
+                        let revision = min(autoRecipeRevision + 1, 9_007_199_254_740_991)
+                        stale.intent?.recipeRevision = revision
                         hls = try await createRetryingNotYet(
                             model: model,
                             file: requestedFile,
                             body: stale,
                             lifecycle: lifecycle,
-                            generation: generation
+                            generation: generation,
+                            recoveryLinkReceipt: recoveryCause?.receiptForRequest(
+                                previous: stale.previousSessionId, candidate: nil, cause: stale.reopenReason)
                         )
+                        autoRecipeRevision = revision
+                        autoEnvelopeSelection = stale.intent?.selection
+                        autoActiveCandidateId = nil
+                        refreshAutoCatalogForViewerRecipe()
                     } else {
                         guard let unbound = Self.unboundStallRetry(
                             for: body,
@@ -6475,11 +6478,18 @@ final class PlayerController: ObservableObject {
     /// candidate as stale, or `nil` when this failure is not that case. Only
     /// a named Auto choice is replanned: Original and manual qualities are
     /// the viewer's own and stay with the existing restore-and-surface path.
+    /// An Auto route switch is never replanned here either: its incumbent is
+    /// still playing, and swapping to a rung the Auto policy did not choose
+    /// would be a change of its own. Keeping the incumbent is the answer there.
+    /// The retry keeps any stall binding; a refused binding after it surfaces
+    /// through the existing path rather than chaining a second retry.
     nonisolated static func staleCandidateRetry(
         for body: CreateSessionRequest,
-        after error: Error
+        after error: Error,
+        routeReopen: Bool
     ) -> CreateSessionRequest? {
-        guard case .autoCandidate? = body.intent?.selection.quality,
+        guard !routeReopen,
+              case .autoCandidate? = body.intent?.selection.quality,
               let failure = error as? APIError, failure.httpStatus == 409,
               let code = failure.refusalCode, staleCandidateCodes.contains(code)
         else { return nil }
