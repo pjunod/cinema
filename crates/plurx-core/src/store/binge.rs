@@ -1227,14 +1227,17 @@ fn sync_current_sql() -> String {
 /// progress after the hold cutoff), when they are not an active member of
 /// any plan on that show (the trigger's `plan_rows!`), and no `holder` was
 /// queued for it yet, or the last one is at or before the refresh cutoff and
-/// the progress moved since. `CROSS JOIN` keeps the refs first, so each
-/// person's recent rows are read by `idx_watch_updated`, never every row of
-/// `watch_state`.
+/// the progress moved since. Only a regular episode is refreshed, by the
+/// trigger's own rule (`watch_signal::HOLDER_EPISODE_SQL`): Curator refuses
+/// a holder for a special or an unnumbered episode. `CROSS JOIN` keeps the
+/// refs first, so each person's recent rows are read by `idx_watch_updated`,
+/// never every row of `watch_state`.
 fn reconcile_rows(refresh: &str, hold: &str) -> String {
+    let regular = super::watch_signal::HOLDER_EPISODE_SQL;
     format!(
         "FROM binge_holder_ref r \
          CROSS JOIN watch_state w ON w.user_id=r.user_id AND w.updated_at>{hold} AND w.signal_phase=1 \
-         JOIN items i ON i.id=w.item_id AND i.kind='episode' AND i.season_number>0 \
+         JOIN items i ON i.id=w.item_id AND i.kind='episode' AND {regular} \
          JOIN items s ON s.id={SHOW_OF_EPISODE} AND s.kind='show' \
          LEFT JOIN binge_holder_sent h ON h.plan_id=r.plan_id AND h.user_id=r.user_id AND h.item_id=w.item_id \
          WHERE r.plan_id=(SELECT MIN(x.plan_id) FROM binge_plan_show x WHERE x.tmdb=s.tmdb_id OR x.imdb=s.imdb_id) \

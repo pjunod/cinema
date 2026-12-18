@@ -77,6 +77,11 @@
 //!   is sent. `binge_holder_sent` records when it was queued. A holder who
 //!   starts and then unmarks sends nothing more; the hold lasts until
 //!   Curator's 21-day lapse.
+//! - **Object-set version 3 (SQLite v166)** sends a `holder` only for a
+//!   regular episode (season and episode both 1 or later). Curator refuses
+//!   a holder for a special (season 0) or an unnumbered episode with a 400,
+//!   since specials never enter a plan, so version 2's rows for them only
+//!   ever failed. Only the insert and update trigger bodies change.
 //! - A holder row's `user_ref` is `NULL` and the person is in `anon_user`
 //!   (v163), which only version 2 reads: the claim's lane is
 //!   `COALESCE(user_ref, anon_user)` and show, and the user-delete cleanup
@@ -450,9 +455,38 @@ macro_rules! named {
         )
     };
 }
-/// The rows a `holder` is sent for: someone who is not an active member of
-/// the open plan for this show, with a precomputed `holder_ref` for it.
+/// The episodes a `holder` may name, for the episode row `i`: a regular
+/// episode, season 1 or later with an episode number of 1 or later. Curator
+/// refuses a holder with no `holder_ref`, or with a season or episode below 1
+/// (a special, or an episode it cannot place), with a 400 (`Hold`, ADR 0033
+/// §3: specials never enter a plan), so none is queued. The holder refresh
+/// (`binge.rs`) uses the same rule.
+macro_rules! holder_episode {
+    () => {
+        "i.season_number>=1 AND i.episode_number>=1"
+    };
+}
+/// `holder_episode!` for SQL built outside the triggers.
+pub(crate) const HOLDER_EPISODE_SQL: &str = holder_episode!();
+/// The rows a `holder` is sent for: a regular episode watched by someone who
+/// is not an active member of the open plan for this show, with a
+/// precomputed `holder_ref` for it.
 macro_rules! holder_rows {
+    () => {
+        concat!(
+            show_rows!(),
+            plan_rows!(),
+            "JOIN binge_holder_ref r ON r.plan_id=p.plan_id AND r.user_id=w.user_id ",
+            "WHERE w.user_id=NEW.user_id AND w.item_id=NEW.item_id AND m.user_id IS NULL AND ",
+            holder_episode!(),
+            " AND "
+        )
+    };
+}
+/// Version 2's holder rows, as v163 published them (its text never changes):
+/// a special or an episode with no number was queued too, and Curator
+/// refused it.
+macro_rules! holder_rows_v2 {
     () => {
         concat!(
             show_rows!(),
@@ -471,9 +505,9 @@ macro_rules! holder_rows {
 /// `COALESCE(user_ref, anon_user)`, so a holder is ordered with the person's
 /// other rows for the show (`finished: true` never overtakes `false`) and
 /// goes with them. The time it was queued is recorded for the 24-hour
-/// refresh.
+/// refresh. `$rows` is `holder_rows!`, or version 2's.
 macro_rules! holder {
-    ($finished:literal, $due:expr) => {
+    ($finished:literal, $due:expr, $rows:expr) => {
         concat!(
             "INSERT INTO watched_outbox(payload,attempts,last_error,status,next_at,created_at,updated_at,claim_until,event,user_ref,show_ref,seq,plan_show,plan_ref,consent,anon_user) ",
             "SELECT json_patch('{}',json_object('event','holder','kind',i.kind,'tmdb',s.tmdb_id,'imdb',s.imdb_id,",
@@ -481,11 +515,11 @@ macro_rules! holder {
             "'holder_ref',r.ref,'finished',json('", $finished, "'),",
             "'issuer',(SELECT value FROM settings WHERE key='instance.id'))),",
             "0,'','pending',w.updated_at,w.updated_at,w.updated_at,0,'holder',NULL,s.id,NULL,1,p.plan_id,'anonymous',w.user_id ",
-            holder_rows!(),
+            $rows,
             $due,
             ";\n",
             "INSERT INTO binge_holder_sent(plan_id,user_id,item_id,at) SELECT p.plan_id,w.user_id,w.item_id,w.updated_at ",
-            holder_rows!(),
+            $rows,
             $due,
             " ON CONFLICT(plan_id,user_id,item_id) DO UPDATE SET at=excluded.at;\n"
         )
@@ -506,10 +540,12 @@ macro_rules! settle_step {
     };
 }
 
-/// The v2 trigger body: the same steps and markers as v1, with the plan
-/// consent rule on named events and a `holder` at `started` and `watched`.
+/// The trigger body since v2: the same steps and markers as v1, with the
+/// plan consent rule on named events and a `holder` at `started` and
+/// `watched`. Version 3 sends a holder only for a regular episode
+/// (`holder_rows!`); `$rows` is version 2's for its published text.
 macro_rules! signal_body {
-    () => {
+    ($rows:expr) => {
         concat!(
             named!("unwatched", "NULL", unwatched_due!("w.")),
             settle_step!(unwatched_due!(""), "signal_watched=0,signal_phase=0"),
@@ -517,10 +553,10 @@ macro_rules! signal_body {
             rearm_due!(""),
             ";\n",
             named!("started", "NULL", started_due!("w.")),
-            holder!("false", started_due!("w.")),
+            holder!("false", started_due!("w."), $rows),
             settle_step!(started_due!(""), "signal_phase=1"),
             named!("watched", "NEW.signal_source", watched_due!("w.")),
-            holder!("true", watched_due!("w.")),
+            holder!("true", watched_due!("w."), $rows),
             settle_step!(watched_due!(""), "signal_phase=2,signal_watched=1"),
             "UPDATE watch_state SET signal_watched=MAX(signal_watched,watched),",
             "signal_phase=MAX(signal_phase,",
@@ -532,30 +568,47 @@ macro_rules! signal_body {
     };
 }
 
-/// The v2 triggers keep v1's `WHEN` exactly: a playback beat in the middle of
-/// a watch-through still runs no body.
+/// The triggers since v2 keep v1's `WHEN` exactly: a playback beat in the
+/// middle of a watch-through still runs no body. With no argument, the
+/// current version; `insert_trigger_v2!` is v163's published text.
 macro_rules! insert_trigger {
     () => {
+        insert_trigger!(holder_rows!())
+    };
+    ($rows:expr) => {
         concat!(
             "CREATE TRIGGER IF NOT EXISTS watch_signal_insert AFTER INSERT ON watch_state ",
             "WHEN NEW.signal_source IS NOT NULL AND ",
             any_due!(),
             " BEGIN\n",
-            signal_body!(),
+            signal_body!($rows),
             "END"
         )
     };
 }
 macro_rules! update_trigger {
     () => {
+        update_trigger!(holder_rows!())
+    };
+    ($rows:expr) => {
         concat!(
             "CREATE TRIGGER IF NOT EXISTS watch_signal_update AFTER UPDATE OF signal_source ON watch_state ",
             "WHEN NEW.signal_source IS NOT NULL AND ",
             any_due!(),
             " BEGIN\n",
-            signal_body!(),
+            signal_body!($rows),
             "END"
         )
+    };
+}
+macro_rules! insert_trigger_v2 {
+    () => {
+        insert_trigger!(holder_rows_v2!())
+    };
+}
+macro_rules! update_trigger_v2 {
+    () => {
+        update_trigger!(holder_rows_v2!())
     };
 }
 
@@ -752,11 +805,12 @@ pub(crate) const COLUMN_PRESENT_SQL: &str = "SELECT 'watch_state.' || name AS na
 /// counter as one unit. A release that changes any of them raises it (and,
 /// for SQLite, ships a migration that installs the new set). Version 2 adds
 /// the binge-plan consent rule, the `holder` event and the user-delete
-/// `binge_leave` (SQLite v163).
-pub(crate) const OBJECT_SET_VERSION: i64 = 2;
+/// `binge_leave` (SQLite v163). Version 3 queues a `holder` only for a
+/// regular episode, never a special Curator refuses (SQLite v166).
+pub(crate) const OBJECT_SET_VERSION: i64 = 3;
 macro_rules! object_set_version {
     () => {
-        "2"
+        "3"
     };
 }
 
@@ -901,7 +955,7 @@ pub(crate) const SQLITE_V2_SCHEMA: i64 = 163;
 
 /// The v163 step: `anon_user` added, the lane index and the three changed
 /// triggers replaced, the user-delete `binge_leave` trigger added, the
-/// marker raised.
+/// marker raised. Published: its text never changes.
 pub(crate) const SQLITE_V2_MIGRATION: &str = concat!(
     "ALTER TABLE watched_outbox ADD COLUMN anon_user INTEGER;\n",
     "DROP INDEX IF EXISTS watched_outbox_head;\n",
@@ -910,15 +964,32 @@ pub(crate) const SQLITE_V2_MIGRATION: &str = concat!(
     "DROP TRIGGER IF EXISTS watch_signal_insert;\n",
     "DROP TRIGGER IF EXISTS watch_signal_update;\n",
     "DROP TRIGGER IF EXISTS watch_signal_user_delete;\n",
-    insert_trigger!(),
+    insert_trigger_v2!(),
     ";\n",
-    update_trigger!(),
+    update_trigger_v2!(),
     ";\n",
     user_delete_trigger!(),
     ";\n",
     user_leave_trigger!(),
     ";\n",
-    marker_set!(),
+    marker_set!("2"),
+    ";\n",
+);
+
+/// The SQLite migration that installs object-set version 3 over version 2.
+pub(crate) const SQLITE_V3_SCHEMA: i64 = 166;
+
+/// The v166 step: the insert and update triggers replaced, so a `holder` is
+/// queued only for a regular episode, and the marker raised. Only these two
+/// trigger bodies change: no column, index, table or other trigger.
+pub(crate) const SQLITE_V3_MIGRATION: &str = concat!(
+    "DROP TRIGGER IF EXISTS watch_signal_insert;\n",
+    "DROP TRIGGER IF EXISTS watch_signal_update;\n",
+    insert_trigger!(),
+    ";\n",
+    update_trigger!(),
+    ";\n",
+    marker_set!("3"),
     ";\n",
 );
 
@@ -998,6 +1069,7 @@ mod tests {
         for sql in super::OBJECTS.iter().map(|(_, _, sql)| *sql).chain([
             super::SQLITE_MIGRATION,
             super::SQLITE_V2_MIGRATION,
+            super::SQLITE_V3_MIGRATION,
             super::MARKER_BACKFILL,
         ]) {
             crate::store::replicated::ReplicatedSql::new(sql).expect("replayable on every voter");
@@ -1005,8 +1077,9 @@ mod tests {
         }
     }
 
-    /// v161 installed the columns and version 1; v163 carries every object
-    /// version 2 changed or added, and v161 every other one.
+    /// v161 installed the columns and version 1; v166 carries every object
+    /// version 3 changed, v163 every other object version 2 changed or
+    /// added, and v161 every other one.
     #[test]
     fn the_sqlite_migrations_carry_every_column_and_object() {
         for (_, name, column) in super::COLUMNS {
@@ -1017,12 +1090,16 @@ mod tests {
             };
             assert!(migration.contains(column), "{column}");
         }
-        for (name, _, object) in super::OBJECTS {
-            let changed = V1_OBJECTS
+        let changed_from = |older: &[(&str, &str, &str)], name: &str, object: &str| {
+            older
                 .iter()
-                .find(|(v1_name, _, _)| *v1_name == name)
-                .is_none_or(|(_, _, v1)| *v1 != object);
-            let migration = if changed {
+                .find(|(old_name, _, _)| *old_name == name)
+                .is_none_or(|(_, _, old)| *old != object)
+        };
+        for (name, _, object) in super::OBJECTS {
+            let migration = if changed_from(&V2_OBJECTS, name, object) {
+                super::SQLITE_V3_MIGRATION
+            } else if changed_from(&V1_OBJECTS, name, object) {
                 super::SQLITE_V2_MIGRATION
             } else {
                 super::SQLITE_MIGRATION
@@ -1030,8 +1107,143 @@ mod tests {
             assert!(migration.contains(object), "{name}");
             assert!(super::SHAPE_SQL.contains(&format!("'{name}'")), "{name}");
         }
-        assert!(super::SQLITE_V2_MIGRATION.contains(marker_set!()));
+        for (name, _, object) in V2_OBJECTS {
+            let migration = if changed_from(&V1_OBJECTS, name, object) {
+                super::SQLITE_V2_MIGRATION
+            } else {
+                super::SQLITE_MIGRATION
+            };
+            assert!(migration.contains(object), "v2 {name}");
+        }
+        assert!(super::SQLITE_V3_MIGRATION.contains(marker_set!()));
+        assert!(super::SQLITE_V2_MIGRATION.contains(marker_set!("2")));
         assert!(super::SQLITE_MIGRATION.contains(marker_set!("1")));
+    }
+
+    /// Version 3 holds back only a holder Curator refuses: its bodies are
+    /// version 2's with the regular-episode rule on both holder statements
+    /// of each event, and nothing else differs.
+    #[test]
+    fn version_three_adds_only_the_regular_episode_rule_to_holders() {
+        let rule = concat!(" AND ", holder_episode!(), " AND ");
+        for (index, v2) in [(4, insert_trigger_v2!()), (5, update_trigger_v2!())] {
+            let current = super::OBJECTS[index].2;
+            assert_eq!(current.matches(rule).count(), 4, "{current}");
+            assert_eq!(current.replace(rule, " AND "), v2);
+        }
+        assert_eq!(super::HOLDER_EPISODE_SQL, holder_episode!());
+    }
+
+    /// Version 2 as v163 published it, as an older binary plans it.
+    const V2_OBJECTS: [(&str, &str, &str); 9] = [
+        ("watched_seq", "TABLE", counter_table!()),
+        ("watched_outbox_head", "INDEX", head_index!()),
+        ("watched_outbox_seq", "INDEX", seq_index!()),
+        ("watched_outbox_done", "INDEX", done_index!()),
+        ("watch_signal_insert", "TRIGGER", insert_trigger_v2!()),
+        ("watch_signal_update", "TRIGGER", update_trigger_v2!()),
+        (
+            "watch_signal_user_delete",
+            "TRIGGER",
+            user_delete_trigger!(),
+        ),
+        ("watched_outbox_purge", "TRIGGER", purge_trigger!()),
+        ("watch_signal_user_leave", "TRIGGER", user_leave_trigger!()),
+    ];
+    const V2_GUARD: [&str; 2] = [marker_table!(), version_guard!("2")];
+    const V2_SET: super::super::object_set::ObjectSet = super::super::object_set::ObjectSet {
+        label: "watch signal",
+        columns: &super::COLUMNS,
+        column_present_sql: super::COLUMN_PRESENT_SQL,
+        backfill: Some(("signal_phase", super::MARKER_BACKFILL)),
+        objects: &V2_OBJECTS,
+        version: 2,
+        guard: &V2_GUARD,
+        marker_set: marker_set!("2"),
+        marker_name: super::MARKER_NAME,
+        version_sql: super::VERSION_SQL,
+        shape_sql: super::SHAPE_SQL,
+    };
+
+    /// A rolling upgrade from version 2: the version-3 install replaces the
+    /// insert and update triggers and raises the marker, ending exactly
+    /// where v166 does; a version-2 binary that restarts afterwards plans
+    /// nothing, and its guard refuses a stale plan.
+    #[test]
+    fn the_version_three_set_replaces_version_two_and_never_the_reverse() {
+        let fresh = rusqlite::Connection::open_in_memory().expect("catalogue");
+        crate::store::sqlite::SqliteStore::migrate(&fresh).expect("current schema");
+        let current = installed(&fresh);
+
+        let conn = crate::store::sqlite::SqliteStore::open_migrated_through(
+            (super::SQLITE_V3_SCHEMA - 1) as usize,
+        )
+        .expect("v165 catalogue");
+        assert_eq!(version(&conn), 2);
+        assert_eq!(
+            V2_SET.plan(&installed(&conn), 2).expect("v2 plan"),
+            Some(vec![]),
+            "v163 installed the published version 2"
+        );
+        let plan = super::SET
+            .plan(&installed(&conn), version(&conn))
+            .expect("upgrade plan")
+            .expect("an older set is replaced");
+        assert_eq!(
+            plan,
+            vec![
+                "DROP TRIGGER watch_signal_insert".to_owned(),
+                super::OBJECTS[4].2.to_owned(),
+                "DROP TRIGGER watch_signal_update".to_owned(),
+                super::OBJECTS[5].2.to_owned(),
+                marker_set!().to_owned(),
+            ]
+        );
+        apply(&conn, &plan).expect("apply version 3");
+        assert_eq!(version(&conn), super::OBJECT_SET_VERSION);
+        let canonical = |rows: Vec<(String, String)>| {
+            let mut rows = rows
+                .into_iter()
+                .map(|(name, sql)| (name, super::super::object_set::canonical(&sql)))
+                .collect::<Vec<_>>();
+            rows.sort();
+            rows
+        };
+        assert_eq!(canonical(installed(&conn)), canonical(current.clone()));
+
+        // An older binary restarting over version 3 replaces nothing.
+        assert_eq!(
+            V2_SET
+                .plan(&current, super::OBJECT_SET_VERSION)
+                .expect("v2 over v3"),
+            None
+        );
+        // A version-2 plan chosen before version 3 committed is refused whole.
+        let stale = V2_SET
+            .plan(&current, 0)
+            .expect("stale plan")
+            .expect("chosen before any version was installed");
+        assert!(!stale.is_empty());
+        let mut batch = String::from("BEGIN;\n");
+        for statement in V2_GUARD
+            .iter()
+            .copied()
+            .chain(stale.iter().map(String::as_str))
+        {
+            batch.push_str(statement);
+            batch.push_str(";\n");
+        }
+        batch.push_str("COMMIT;");
+        let refused = fresh
+            .execute_batch(&batch)
+            .expect_err("version 3 is installed");
+        let _ = fresh.execute_batch("ROLLBACK;");
+        assert!(refused.to_string().contains("CHECK"), "{refused}");
+        assert_eq!(
+            installed(&fresh),
+            current,
+            "the stale plan changed version 3"
+        );
     }
 
     /// Version 1 as v161 published it, as an older binary plans it.
@@ -1064,10 +1276,10 @@ mod tests {
         shape_sql: super::SHAPE_SQL,
     };
 
-    /// A rolling upgrade from version 1: the version-2 install replaces the
+    /// A rolling upgrade from version 1: the current install replaces the
     /// three changed triggers, adds the leave trigger and raises the marker,
-    /// ending exactly where v163 does; a version-1 binary that restarts
-    /// afterwards plans nothing, and its guard refuses a stale plan.
+    /// ending exactly where the migrations do; a version-1 binary that
+    /// restarts afterwards plans nothing, and its guard refuses a stale plan.
     #[test]
     fn the_version_two_set_replaces_version_one_and_never_the_reverse() {
         let fresh = rusqlite::Connection::open_in_memory().expect("catalogue");
@@ -1106,7 +1318,7 @@ mod tests {
         // The install adds the missing column ahead of the plan.
         let mut with_column = vec![super::COLUMNS[8].2.to_owned()];
         with_column.extend(plan);
-        apply(&conn, &with_column).expect("apply version 2");
+        apply(&conn, &with_column).expect("apply the current set");
         assert_eq!(version(&conn), super::OBJECT_SET_VERSION);
         let canonical = |rows: Vec<(String, String)>| {
             let mut rows = rows
@@ -1118,8 +1330,13 @@ mod tests {
         };
         assert_eq!(canonical(installed(&conn)), canonical(current.clone()));
 
-        // An older binary restarting over version 2 replaces nothing.
-        assert_eq!(V1_SET.plan(&current, 2).expect("v1 over v2"), None);
+        // An older binary restarting over the current set replaces nothing.
+        assert_eq!(
+            V1_SET
+                .plan(&current, super::OBJECT_SET_VERSION)
+                .expect("v1 over current"),
+            None
+        );
         // A version-1 plan chosen before version 2 committed is refused whole.
         let stale = V1_SET
             .plan(&current, 0)
@@ -1138,13 +1355,13 @@ mod tests {
         batch.push_str("COMMIT;");
         let refused = fresh
             .execute_batch(&batch)
-            .expect_err("version 2 is installed");
+            .expect_err("the current set is installed");
         let _ = fresh.execute_batch("ROLLBACK;");
         assert!(refused.to_string().contains("CHECK"), "{refused}");
         assert_eq!(
             installed(&fresh),
             current,
-            "the stale plan changed version 2"
+            "the stale plan changed the current set"
         );
     }
 

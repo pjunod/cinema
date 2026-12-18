@@ -898,8 +898,10 @@ async fn v6_rebuild_preserves_everything() {
     // v164 records queued plan joins (binge object set version 2).
     // v165 keeps started plans until Curator names them (binge object set
     // version 3).
+    // v166 sends holders only for regular episodes (watch-signal object set
+    // version 3).
     assert_eq!(
-        version, 165,
+        version, 166,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

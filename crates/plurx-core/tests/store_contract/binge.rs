@@ -3287,3 +3287,262 @@ async fn a_holder_ref_lands_only_on_the_wire_id_it_was_computed_for() {
     })
     .await;
 }
+
+/// A show with the given TMDB id and one episode per `(season, episode)`
+/// numbering, each under a season item of its number (season 1 when it
+/// has none): `(show, episodes)` in the order given.
+async fn numbered_show(
+    store: &dyn Store,
+    title: &str,
+    tmdb: i64,
+    numbering: &[(Option<i32>, Option<i32>)],
+) -> (i64, Vec<i64>) {
+    let library = store
+        .create_library(&NewLibrary {
+            name: format!("Binge {title}"),
+            kind: LibraryKind::Shows,
+            paths: vec![],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = |kind, parent_id, season, episode, title: String| NewItem {
+        library_id: library.id,
+        kind,
+        parent_id,
+        title,
+        year: None,
+        season_number: season,
+        episode_number: episode,
+    };
+    let show = store
+        .insert_item(&item(ItemKind::Show, None, None, None, title.into()))
+        .await
+        .expect("show");
+    store
+        .apply_metadata(
+            show,
+            &MetadataPatch {
+                tmdb_id: Some(tmdb),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("show ids");
+    let mut seasons = std::collections::BTreeMap::new();
+    let mut episodes = Vec::new();
+    for (index, &(season_number, episode_number)) in numbering.iter().enumerate() {
+        let number = season_number.unwrap_or(1);
+        let season = match seasons.get(&number) {
+            Some(&season) => season,
+            None => {
+                let season = store
+                    .insert_item(&item(
+                        ItemKind::Season,
+                        Some(show),
+                        Some(number),
+                        None,
+                        format!("S{number}"),
+                    ))
+                    .await
+                    .expect("season");
+                seasons.insert(number, season);
+                season
+            }
+        };
+        episodes.push(
+            store
+                .insert_item(&item(
+                    ItemKind::Episode,
+                    Some(season),
+                    season_number,
+                    episode_number,
+                    format!("Episode {index}"),
+                ))
+                .await
+                .expect("episode"),
+        );
+    }
+    (show, episodes)
+}
+
+/// Curator refuses a `holder` whose season or episode is below 1 (a
+/// special, season 0, never enters a plan; ADR 0033 §3) with a 400, so the
+/// watch triggers queue none: someone outside the plan who watches a
+/// special, or an episode with no number, on the plan's show sends
+/// nothing, while the same person's regular episode still sends its
+/// `holder` at `started` and `watched`. No hold is recorded for the others,
+/// so the refresh never picks them up either.
+#[tokio::test]
+async fn a_special_watched_by_a_non_member_queues_no_holder() {
+    for_each_backend(|store, backend| async move {
+        store.instance_id().await.expect("issuer");
+        let ash = store
+            .create_user("ash", "hash", false)
+            .await
+            .expect("ash")
+            .id;
+        let (_, episodes) = numbered_show(
+            store.as_ref(),
+            "Specials",
+            95_396,
+            &[(Some(0), Some(1)), (Some(1), None), (Some(1), Some(1))],
+        )
+        .await;
+        let [special, unnumbered, regular] = episodes[..] else {
+            unreachable!()
+        };
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("plan");
+        store
+            .merge_holder_refs(
+                &wired(
+                    store.as_ref(),
+                    &[BingeHolderRef {
+                        plan_id: 41,
+                        user_id: ash,
+                        holder_ref: "h_ash".into(),
+                    }],
+                )
+                .await,
+                0,
+            )
+            .await
+            .expect("holder refs");
+
+        for item in [special, unnumbered] {
+            for position in [60_000, 96_000] {
+                store
+                    .put_progress(ash, item, position, Some(100_000))
+                    .await
+                    .expect("progress");
+            }
+        }
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts").0,
+            0,
+            "{backend}: a holder was queued for a special or an unnumbered episode"
+        );
+        // Started again and left in progress: still nothing to refresh.
+        for item in [special, unnumbered] {
+            store
+                .put_progress(ash, item, 1_000, Some(100_000))
+                .await
+                .expect("rewatch");
+            store
+                .put_progress(ash, item, 60_000, Some(100_000))
+                .await
+                .expect("restarted");
+        }
+        assert_eq!(
+            store
+                .binge_holder_reconcile(unix_now() + 2 * 86_400)
+                .await
+                .expect("refresh"),
+            0,
+            "{backend}: the refresh queued a holder for a special"
+        );
+
+        for position in [60_000, 96_000] {
+            store
+                .put_progress(ash, regular, position, Some(100_000))
+                .await
+                .expect("progress");
+        }
+        let sent = deliver_rows(store.as_ref()).await;
+        assert_eq!(
+            shape(&sent),
+            vec![
+                row("holder:false", "h_ash", "anonymous", true),
+                row("holder:true", "h_ash", "anonymous", true),
+            ],
+            "{backend}: the regular episode still holds"
+        );
+        for (body, _) in &sent {
+            assert_eq!(
+                (body["season"].as_i64(), body["episode"].as_i64()),
+                (Some(1), Some(1)),
+                "{backend}: {body}"
+            );
+        }
+    })
+    .await;
+}
+
+/// The holder refresh applies the trigger's rule: a special or an
+/// unnumbered episode someone outside the plan is watching through, with no
+/// `holder` yet (they started before their ref existed), is never caught
+/// up, while a regular episode in the same state is.
+#[tokio::test]
+async fn the_holder_refresh_skips_specials() {
+    for_each_backend(|store, backend| async move {
+        store.instance_id().await.expect("issuer");
+        let ash = store
+            .create_user("ash", "hash", false)
+            .await
+            .expect("ash")
+            .id;
+        let (_, episodes) = numbered_show(
+            store.as_ref(),
+            "Refresh",
+            95_396,
+            &[(Some(0), Some(2)), (Some(1), None), (Some(1), Some(3))],
+        )
+        .await;
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("plan");
+        let now = unix_now();
+        for &item in &episodes {
+            store
+                .put_progress_at(ash, item, 60_000, Some(100_000), Some(now - 100))
+                .await
+                .expect("started before the ref");
+        }
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts").0,
+            0,
+            "{backend}: no ref yet, no holder"
+        );
+        store
+            .merge_holder_refs(
+                &wired(
+                    store.as_ref(),
+                    &[BingeHolderRef {
+                        plan_id: 41,
+                        user_id: ash,
+                        holder_ref: "h_ash".into(),
+                    }],
+                )
+                .await,
+                0,
+            )
+            .await
+            .expect("holder refs");
+
+        assert_eq!(
+            store.binge_holder_reconcile(now).await.expect("catch up"),
+            1,
+            "{backend}: only the regular episode is caught up"
+        );
+        let held = take(store.as_ref(), "holder").await;
+        assert_eq!(held.len(), 1, "{backend}: {held:?}");
+        assert_eq!(
+            (held[0].0["season"].as_i64(), held[0].0["episode"].as_i64()),
+            (Some(1), Some(3)),
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .binge_holder_reconcile(now + 2 * 86_400)
+                .await
+                .expect("repeat"),
+            0,
+            "{backend}: a special is never refreshed later"
+        );
+    })
+    .await;
+}

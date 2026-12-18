@@ -144,6 +144,13 @@ const _: () = assert!(
 );
 const _: () = assert!(
     migration_is(
+        super::watch_signal::SQLITE_V3_SCHEMA,
+        super::watch_signal::SQLITE_V3_MIGRATION
+    ),
+    "watch_signal::SQLITE_V3_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
         super::binge::SQLITE_V2_SCHEMA,
         super::binge::SQLITE_V2_MIGRATION
     ),
@@ -1487,6 +1494,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v165: binge object set version 3: the plans people started, kept until
     // Curator names them as requester, and the user-delete detach.
     super::binge::SQLITE_V3_MIGRATION,
+    // v166: watch-signal object set version 3: a `holder` only for a regular
+    // episode, never a special Curator refuses.
+    super::watch_signal::SQLITE_V3_MIGRATION,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
