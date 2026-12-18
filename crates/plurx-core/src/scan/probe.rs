@@ -262,12 +262,12 @@ async fn probe_reporter_identity(bin: &str) -> Option<String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let (mut child, _job) = crate::process::spawn_job_owned(
+    let mut child = crate::process::spawn_job_reaped(
         &mut command,
         crate::process::ChildWork::realtime("ffprobe version check"),
     )
     .ok()?;
-    let mut stdout = child.stdout.take()?;
+    let mut stdout = child.take_stdout()?;
     let mut text = String::new();
     let read = tokio::time::timeout(
         REPORTER_PROBE_TIMEOUT,
@@ -278,8 +278,7 @@ async fn probe_reporter_identity(bin: &str) -> Option<String> {
     .await;
     // Whatever it had to say has been said or has run out of time. Nothing
     // here waits on a pipe this function stopped reading.
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(REPORTER_PROBE_TIMEOUT, child.wait()).await;
+    let _ = tokio::time::timeout(REPORTER_PROBE_TIMEOUT, child.kill()).await;
     read.ok()?.ok()?;
     reporter_name(&text)
 }
@@ -1420,8 +1419,13 @@ pub(crate) mod tests {
     async fn wait_for_pid(mode: &str) -> u32 {
         let path = child_pid_file(mode);
         for _ in 0..200 {
-            if let Ok(pid) = std::fs::read_to_string(&path) {
-                return pid.parse().expect("numeric child pid");
+            // The fixture may be caught between creating the file and
+            // writing its pid: only a whole number counts.
+            if let Some(pid) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+            {
+                return pid;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

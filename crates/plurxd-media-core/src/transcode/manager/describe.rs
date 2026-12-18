@@ -862,13 +862,15 @@ impl TranscodeManager {
         // beside an active speculative or offline encode. If an offline job
         // queues after the probe wins the gate, `offline_waiting` below is its
         // cancellation signal and the probe gives the lane back promptly.
-        let _background_lane = match policy {
+        // Each probe below keeps the lane, with its own permit, until its
+        // child is reaped, so a dropped refresh does not free either early.
+        let background_lane = match policy {
             RateControlProbePolicy::Boot => None,
             RateControlProbePolicy::YieldingBackground => {
-                let Ok(guard) = self.background_producer.try_lock() else {
+                let Ok(guard) = Arc::clone(&self.background_producer).try_lock_owned() else {
                     return RateControlValidation::Deferred;
                 };
-                Some(guard)
+                Some(Arc::new(guard))
             }
         };
 
@@ -916,33 +918,39 @@ impl TranscodeManager {
                 // one oversized job run, and a positive weight makes the next
                 // live waiter visible so this probe can yield to it.
                 let probe_weight = budget.max(1);
-                let Some(_permit) =
+                let Some(permit) =
                     self.admissions
                         .try_admit_software(budget, probe_weight, Priority::Background)
                 else {
                     return RateControlValidation::Deferred;
                 };
-                transcode::validate_quality_rate_control_yielding(
-                    &ffmpeg_bin(),
-                    encoder,
-                    q,
-                    self.caps.forced_idr.wanted_by(encoder),
-                    should_yield,
+                plurxd_admission::request_helpers::PermitKeeper::scope(
+                    (background_lane.clone(), permit),
+                    transcode::validate_quality_rate_control_yielding(
+                        &ffmpeg_bin(),
+                        encoder,
+                        q,
+                        self.caps.forced_idr.wanted_by(encoder),
+                        should_yield,
+                    ),
                 )
                 .await
             } else {
-                let Some(_slot) = self
+                let Some(slot) = self
                     .admissions
                     .try_acquire(self.max_hw_sessions().await, Priority::Background)
                 else {
                     return RateControlValidation::Deferred;
                 };
-                transcode::validate_quality_rate_control_yielding(
-                    &ffmpeg_bin(),
-                    encoder,
-                    q,
-                    self.caps.forced_idr.wanted_by(encoder),
-                    should_yield,
+                plurxd_admission::request_helpers::PermitKeeper::scope(
+                    (background_lane.clone(), slot),
+                    transcode::validate_quality_rate_control_yielding(
+                        &ffmpeg_bin(),
+                        encoder,
+                        q,
+                        self.caps.forced_idr.wanted_by(encoder),
+                        should_yield,
+                    ),
                 )
                 .await
             };

@@ -36,6 +36,9 @@ pub struct ReapedChild {
     child: Option<tokio::process::Child>,
     job: Option<ChildJob>,
     keeper: Option<Arc<dyn OriginalWorkKeeper>>,
+    /// Guards the owner asked to keep until the child is reaped
+    /// ([`ReapedChild::hold_until_reaped`]).
+    held: Vec<Box<dyn std::any::Any + Send>>,
     /// Set once `wait` returned the exit status: nothing is left to reap.
     reaped: bool,
     #[cfg(test)]
@@ -53,6 +56,7 @@ pub fn spawn_job_reaped(
         child: Some(child),
         job: Some(job),
         keeper: bounded::original_keeper(),
+        held: Vec::new(),
         reaped: false,
         #[cfg(test)]
         reaper_done: None,
@@ -113,6 +117,13 @@ impl ReapedChild {
         Ok(())
     }
 
+    /// Keep `guard` (a permit, a slot, a lane guard) until the child is
+    /// reaped: dropped with the child once it has exited, or by the reaper
+    /// after the reap if the child is dropped before that.
+    pub fn hold_until_reaped<T: Send + 'static>(&mut self, guard: T) {
+        self.held.push(Box::new(guard));
+    }
+
     /// Take the child's stderr pipe, if it was piped.
     pub fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
         self.child().stderr.take()
@@ -135,12 +146,14 @@ impl Drop for ReapedChild {
             return;
         };
         let job = self.job.take();
+        let held = std::mem::take(&mut self.held);
         let keeper = self.keeper.take();
         // A child that already exited but was never waited is reaped here, so
         // it needs no reaper and reports no uncertainty, on a runtime or off.
         if self.reaped || matches!(child.try_wait(), Ok(Some(_))) {
             drop(child);
             drop(job);
+            drop(held);
             drop(keeper);
             return;
         }
@@ -155,6 +168,7 @@ impl Drop for ReapedChild {
             }
             drop(child);
             drop(job);
+            drop(held);
             drop(keeper);
             return;
         };
@@ -172,6 +186,7 @@ impl Drop for ReapedChild {
             }
             drop(child);
             drop(job);
+            drop(held);
             drop(keeper);
             #[cfg(test)]
             if let Some(done) = reaper_done {
@@ -266,6 +281,33 @@ mod tests {
             "the keeper was released only after its child was reaped"
         );
         assert!(probe.uncertainty.lock().expect("probe").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_held_guard_is_released_only_after_the_abandoned_child_is_reaped() {
+        // The guard is the Holder itself, with no task keeper in scope.
+        let (guard, probe) = keeper();
+        let held = Arc::downgrade(&guard);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        {
+            let mut child = spawn_job_reaped(&mut sleeper(), work()).expect("child");
+            assert!(child.keeper.is_none(), "no task keeper is in scope");
+            let pid = child.id().expect("pid");
+            probe
+                .pid
+                .store(i32::try_from(pid).expect("pid fits"), Ordering::SeqCst);
+            child.hold_until_reaped(guard);
+            child.reaper_done = Some(done_tx);
+        }
+        tokio::time::timeout(Duration::from_secs(10), done_rx)
+            .await
+            .expect("reaped promptly")
+            .expect("reaper finished");
+        assert!(held.upgrade().is_none(), "released once reaped");
+        assert!(
+            probe.released_after_reap.load(Ordering::SeqCst),
+            "the guard was released only after its child was reaped"
+        );
     }
 
     #[tokio::test]

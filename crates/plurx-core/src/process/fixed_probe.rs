@@ -6332,10 +6332,12 @@ async fn probe_version(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let (mut child, _child_job) =
-        crate::process::spawn_job_owned(&mut command, DECODE_FACT_VERSION_PROBE)
-            .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
-    let stdout = child.stdout.take().ok_or(DecodeFactError::MissingPipe)?;
+    let mut child = crate::process::spawn_job_reaped(&mut command, DECODE_FACT_VERSION_PROBE)
+        .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
+    // The version gate is held until the probe is reaped, also when this
+    // future is dropped mid-probe.
+    child.hold_until_reaped(permit);
+    let stdout = child.take_stdout().ok_or(DecodeFactError::MissingPipe)?;
     let outcome = tokio::time::timeout(VERSION_DEADLINE, async {
         tokio::join!(read_bounded(stdout, MAX_VERSION_BYTES), child.wait())
     })
@@ -6344,11 +6346,10 @@ async fn probe_version(
         Ok(outcome) => outcome,
         Err(_) => {
             let _ = child.kill().await;
-            let _ = child.wait().await;
             return Err(DecodeFactError::Deadline);
         }
     };
-    drop(permit);
+    drop(child);
     let stdout = stdout?;
     let status = status.map_err(|error| DecodeFactError::Read(error.to_string()))?;
     let after = probe_file_identity_from_file(executable.as_file())?;
@@ -8865,10 +8866,13 @@ async fn collect_platform(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let (mut child, _child_job) = crate::process::spawn_job_owned(&mut command, work)
+    let mut child = crate::process::spawn_job_reaped(&mut command, work)
         .map_err(|error| DecodeFactError::Spawn(error.to_string()))?;
-    let stdout = child.stdout.take().ok_or(DecodeFactError::MissingPipe)?;
-    let stderr = child.stderr.take().ok_or(DecodeFactError::MissingPipe)?;
+    // The offset permit is held until the probe is reaped, also when this
+    // future is dropped mid-probe.
+    child.hold_until_reaped(offset_permit);
+    let stdout = child.take_stdout().ok_or(DecodeFactError::MissingPipe)?;
+    let stderr = child.take_stderr().ok_or(DecodeFactError::MissingPipe)?;
     let remaining =
         probe_source_deadline(launch_deadline).saturating_duration_since(std::time::Instant::now());
     if remaining.is_zero() {
@@ -8896,7 +8900,7 @@ async fn collect_platform(
             return Err(DecodeFactError::Deadline);
         }
     };
-    drop(offset_permit);
+    drop(child);
     let mut stdout = stdout?;
     let stderr = stderr?;
     if input_url.is_some() {
@@ -8949,7 +8953,7 @@ async fn collect_platform(
 }
 
 #[cfg(windows)]
-async fn terminate_windows_probe(child: &mut tokio::process::Child) {
+async fn terminate_windows_probe(child: &mut crate::process::ReapedChild) {
     if let Some(pid) = child.id() {
         let _ = crate::process::signal(pid, crate::process::ProcessSignal::Terminate);
     }
