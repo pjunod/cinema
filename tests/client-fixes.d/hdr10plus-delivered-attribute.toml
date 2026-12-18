@@ -1,0 +1,35 @@
+# A copied HDR10+ title read "HDR10+ -> HDR10" in Playback info: the delivered
+# grade had no HDR10+, so HDR10+ is now the `delivered_hdr10plus` attribute of
+# an HDR10 delivery, and every client composes its label from the two
+# (E-F8ACC718B9).
+[[fixes]]
+id = "server.hdr10plus-delivered-attribute"
+commits = ["784262132a8b688313bcea199d601d205b66a472"]
+source = "crates/plurx-core/src/playback/hdr10plus_rows.rs"
+source_anchor = "pub fn delivered_hdr10plus("
+test = "crates/plurx-core/src/playback/hdr10plus_rows.rs"
+test_anchor = "fn the_delivered_attribute_follows_the_row()"
+
+[[fixes]]
+id = "web.hdr10plus-delivered-attribute"
+commits = ["ecbfea0e8fb325a69b10a0068c637aa9e19bf34a"]
+source = "crates/plurxd/src/web/detail/dynamic-range.js"
+source_anchor = "function hdr10PlusLabelRange(range,attribute){"
+test = "tests/web/hdr10plus-delivered.test.js"
+test_anchor = "test('the Picture page draws no change for a copied HDR10+ title'"
+
+[[fixes]]
+id = "android.hdr10plus-delivered-attribute"
+commits = ["cfc26836c1fa9af6657e4149ad1cccb23b5242f9"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/Hdr10PlusDelivery.kt"
+source_anchor = "fun grade(range: String?, value: String?): String? ="
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/MediaFactsHdr10PlusTest.kt"
+test_anchor = "fun copiedHdr10PlusIsAnUnchangedHdr10PlusBadge()"
+
+[[fixes]]
+id = "apple.hdr10plus-delivered-attribute"
+commits = ["b6aeebf12473a7dd785cd1f9a45d28a5e6cdb6cd"]
+source = "clients/apple/Sources/PlayerView.swift"
+source_anchor = "static func deliveredShortLabel(_ grade: String, hdr10Plus: String?) -> String {"
+test = "clients/apple/Tests/HDR10PlusDeliveryTests.swift"
+test_anchor = "func testCopiedKeepsHDR10PlusWithNoChange() {"
