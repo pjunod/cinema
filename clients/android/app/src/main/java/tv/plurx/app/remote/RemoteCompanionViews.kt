@@ -2,7 +2,6 @@ package tv.plurx.app.remote
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -11,13 +10,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.onClick
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.dp
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
@@ -95,56 +90,62 @@ internal fun RemoteRootOverlay(remote: RemoteClientModel, television: Boolean) {
         }
     }
 }
+/** What the viewer has typed or chosen; it outlives a fold, which swaps one layout for the other. */
+internal class RemoteCompanionInput {
+    var code by mutableStateOf("")
+    var challenge by mutableStateOf<String?>(null)
+    var search by mutableStateOf("")
+    var scannerMessage by mutableStateOf("")
+    /** The TV's text request the viewer left for the pad; a new request shows the field again. */
+    var padOverText by mutableStateOf<String?>(null)
+}
+
+/**
+ * One composable for both layouts, so a fold or a resize that swaps them keeps
+ * its effects: leaving it closes the controller, which a layout swap must not.
+ */
 @Composable
-private fun RemoteCompanion(remote: RemoteClientModel) {
-    val context = LocalContext.current
-    var code by remember { mutableStateOf("") }
-    var challenge by remember { mutableStateOf<String?>(null) }
-    var search by remember { mutableStateOf("") }
-    var scannerMessage by remember { mutableStateOf("") }
+internal fun RemoteCompanion(remote: RemoteCompanionModel, insets: WindowInsets = WindowInsets.safeDrawing) {
+    val input = remember { RemoteCompanionInput() }
     val selected = remote.selected
     val nonce = remote.state?.get("text_nonce")?.takeUnless { it == JsonNull }?.jsonPrimitive?.contentOrNull
-    LaunchedEffect(selected?.id, selected?.target) { code = ""; challenge = null }
+    LaunchedEffect(selected?.id, selected?.target) { input.code = ""; input.challenge = null }
     LaunchedEffect(remote.scanRevision, selected?.id, selected?.target) {
-        remote.scannedPairing?.let { parsed -> challenge = parsed.first; code = parsed.second }
+        remote.scannedPairing?.let { parsed -> input.challenge = parsed.first; input.code = parsed.second }
     }
-    LaunchedEffect(nonce) { search = "" }
+    LaunchedEffect(nonce) { input.search = "" }
     DisposableEffect(remote) { onDispose { remote.stopHolding(); remote.closeController() } }
+    val density = LocalDensity.current
+    val direction = LocalLayoutDirection.current
+    val sideInsets = with(density) { (insets.getLeft(density, direction) + insets.getRight(density, direction)).toDp() }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        when (remoteLayout(maxWidth, maxHeight, sideInsets)) {
+            RemoteLayout.Tall -> RemoteTallCompanion(remote, input)
+            RemoteLayout.Short -> RemoteShortCompanion(remote, input, insets)
+        }
+    }
+}
+@Composable
+private fun RemoteTallCompanion(remote: RemoteCompanionModel, input: RemoteCompanionInput) {
+    val selected = remote.selected
+    val nonce = remote.state?.get("text_nonce")?.takeUnless { it == JsonNull }?.jsonPrimitive?.contentOrNull
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("Cinema remote", style = MaterialTheme.typography.headlineMedium)
             TextButton(onClick = { remote.releaseControl(); remote.remotePresented = false }) { Text("Close") }
         }
-        if (selected == null) {
-            Text(remote.status)
-            remote.devices.forEach { device -> Button(enabled = device.available, onClick = { remote.select(device) }) { Text(device.name + if (!device.available) " · Offline" else if (device.busy) " · In use" else "") } }
-            if (remote.devices.isEmpty()) Text("Enable Cinema remotes in Remotes & devices settings on both devices and on the server.")
-            if (remote.unavailableNodes.isNotEmpty()) Text("Some server nodes are unavailable.")
-        } else {
+        if (selected == null) RemoteScreenChoice(remote)
+        else {
             Text(selected.name, style = MaterialTheme.typography.titleLarge)
             TextButton(onClick = { remote.closeController() }) { Text("Choose another screen") }
-            if (!remote.isPaired) {
-                Text("Choose Pair a phone on the TV. Enter its eight-digit code or scan the QR.")
-                OutlinedTextField(code, onValueChange = { value -> if (value.all { it in '0'..'9' } && value.length <= 8) { code = value; challenge = null } }, label = { Text("TV code") })
-                TextButton(onClick = {
-                    val ticket = remote.beginQrScan()
-                    if (ticket != null) {
-                        val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).enableAutoZoom().build()
-                        GmsBarcodeScanning.getClient(context, options).startScan().addOnSuccessListener { barcode ->
-                            if (remote.finishQrScan(ticket, barcode.rawValue.orEmpty())) { scannerMessage = "TV code scanned. Request pairing after returning." }
-                            else scannerMessage = "Choose the same authenticated TV and scan its current code again."
-                        }.addOnFailureListener { scannerMessage = "Scanner unavailable. Enter the TV code instead." }
-                    }
-                }) { Text("Scan TV QR") }
-                Button(enabled = code.length == 8, onClick = { remote.pair(code, challenge) }) { Text("Request pairing") }
-                Text(scannerMessage)
-            } else {
+            if (!remote.isPaired) RemotePairing(remote, input)
+            else {
                 if (!remote.controlling) {
                     Text(if (remote.controlledByOther) (remote.control?.name ?: "Another phone") + " is controlling this screen." else "Tap Use as remote to request or resume control.")
                     Button(onClick = { remote.acquire(remote.controlledByOther) }) { Text(if (remote.controlledByOther) "Take over" else "Use as remote") }
                 }
                 Text(remote.state?.get("focused_label")?.takeUnless { it == JsonNull }?.jsonPrimitive?.contentOrNull ?: "Waiting for safe TV focus")
-                RemoteDirectionPad(remote)
+                RemoteIconPad(remote, RemoteFullPad)
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     listOf("back" to "Back", "home" to "Home", "stop" to "Stop").forEach { (action, label) -> if (remote.supports(action)) Button(enabled = remote.controlling, onClick = { remote.send(RemoteAction(action)) }) { Text(label) } }
                 }
@@ -165,35 +166,40 @@ private fun RemoteCompanion(remote: RemoteClientModel) {
                     }
                 }
                 if (nonce != null && remote.supports("text_replace")) {
-                    OutlinedTextField(search, onValueChange = { if (it.toByteArray().size <= 512) search = it }, label = { Text("Text for TV search") })
-                    Button(enabled = remote.controlling, onClick = { if (remote.state?.get("text_nonce")?.jsonPrimitive?.contentOrNull == nonce) remote.send(RemoteAction("text_replace", buildJsonObject { put("text_nonce", nonce); put("text", search) })) }) { Text("Send search text") }
+                    OutlinedTextField(input.search, onValueChange = { if (it.toByteArray().size <= 512) input.search = it }, label = { Text("Text for TV search") })
+                    Button(enabled = remote.controlling, onClick = { if (remote.state?.get("text_nonce")?.jsonPrimitive?.contentOrNull == nonce) remote.send(RemoteAction("text_replace", buildJsonObject { put("text_nonce", nonce); put("text", input.search) })) }) { Text("Send search text") }
                 }
             }
         }
         Text(remote.commandStatus)
     }
 }
+/** The screens this phone can reach; drawn into the caller's column. */
 @Composable
-private fun RemoteDirectionPad(remote: RemoteClientModel) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        RemoteDirection(remote, "up", "Up")
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            RemoteDirection(remote, "left", "Left")
-            Button(enabled = remote.controlling && remote.supports("select"), onClick = { remote.send(RemoteAction("select")) }, modifier = Modifier.size(92.dp, 72.dp)) { Text("Select") }
-            RemoteDirection(remote, "right", "Right")
-        }
-        RemoteDirection(remote, "down", "Down")
-    }
+internal fun RemoteScreenChoice(remote: RemoteCompanionModel) {
+    Text(remote.status)
+    remote.devices.forEach { device -> Button(enabled = device.available, onClick = { remote.select(device) }) { Text(device.name + if (!device.available) " · Offline" else if (device.busy) " · In use" else "") } }
+    if (remote.devices.isEmpty()) Text("Enable Cinema remotes in Remotes & devices settings on both devices and on the server.")
+    if (remote.unavailableNodes.isNotEmpty()) Text("Some server nodes are unavailable.")
 }
+/** Pairing with the chosen TV by its code or QR; drawn into the caller's column. */
 @Composable
-private fun RemoteDirection(remote: RemoteClientModel, direction: String, label: String) {
-    val enabled = remote.controlling && remote.supports("navigate")
-    val send = { remote.send(RemoteAction("navigate", buildJsonObject { put("direction", direction) })) }
-    Surface(Modifier.size(72.dp).pointerInput(direction, enabled) {
-        if (enabled) detectTapGestures(onPress = { remote.beginHolding(direction); try { tryAwaitRelease() } finally { remote.stopHolding() } })
-    }.semantics { contentDescription = label; role = Role.Button; onClick { if (enabled) send(); enabled } }, shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.secondaryContainer) {
-        Box(contentAlignment = Alignment.Center) { Text(label) }
-    }
+internal fun RemotePairing(remote: RemoteCompanionModel, input: RemoteCompanionInput) {
+    val context = LocalContext.current
+    Text("Choose Pair a phone on the TV. Enter its eight-digit code or scan the QR.")
+    OutlinedTextField(input.code, onValueChange = { value -> if (value.all { it in '0'..'9' } && value.length <= 8) { input.code = value; input.challenge = null } }, label = { Text("TV code") })
+    TextButton(onClick = {
+        val ticket = remote.beginQrScan()
+        if (ticket != null) {
+            val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).enableAutoZoom().build()
+            GmsBarcodeScanning.getClient(context, options).startScan().addOnSuccessListener { barcode ->
+                if (remote.finishQrScan(ticket, barcode.rawValue.orEmpty())) { input.scannerMessage = "TV code scanned. Request pairing after returning." }
+                else input.scannerMessage = "Choose the same authenticated TV and scan its current code again."
+            }.addOnFailureListener { input.scannerMessage = "Scanner unavailable. Enter the TV code instead." }
+        }
+    }) { Text("Scan TV QR") }
+    Button(enabled = input.code.length == 8, onClick = { remote.pair(input.code, input.challenge) }) { Text("Request pairing") }
+    Text(input.scannerMessage)
 }
 @Composable
 internal fun RemoteDeviceSettings(remote: RemoteClientModel, onBack: () -> Unit) {

@@ -1,0 +1,7 @@
+[[fixes]]
+id = "linux-player.pipewire-route-driver"
+commits = ["2601e7305e351266aeb61401b4d5e07749f7ec88", "0bed33266d7ac5a3f485c19a39d9a5fa64a91fb5"]
+source = "clients/linux-player/plurx_player/mpv.py"
+source_anchor = 'return "pipewire" if pipewire and route.sink is not None else ""'
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_a_route_that_appears_moves_mpv_onto_pipewire_before_its_codecs(self):"

@@ -12,19 +12,46 @@ import java.util.UUID
 
 internal data class RemoteDevice(val id: String, val name: String, val platform: String, val target: RemoteTarget?, val available: Boolean, val busy: Boolean)
 internal data class RemoteControl(val epoch: String, val grant: String, val name: String)
+/** What the companion remote's screens read and call; [RemoteClientModel] is the one real one. */
+internal interface RemoteCompanionModel {
+    val status: String
+    val devices: List<RemoteDevice>
+    val unavailableNodes: List<String>
+    val selected: RemoteDevice?
+    val state: JsonObject?
+    val control: RemoteControl?
+    val controlling: Boolean
+    val controlledByOther: Boolean
+    val isPaired: Boolean
+    val commandStatus: String
+    val scannedPairing: Pair<String, String>?
+    val scanRevision: Long
+    var remotePresented: Boolean
+    fun select(device: RemoteDevice)
+    fun closeController(preserveScan: Boolean = false)
+    fun releaseControl()
+    fun acquire(takeover: Boolean = false)
+    fun pair(code: String, challengeId: String?)
+    fun beginQrScan(): RemoteClientModel.ScanTicket?
+    fun finishQrScan(ticket: RemoteClientModel.ScanTicket, payload: String): Boolean
+    fun supports(action: String): Boolean
+    fun send(action: RemoteAction)
+    fun beginHolding(direction: String)
+    fun stopHolding()
+}
 internal object RemoteRuntime {
     private var instance: RemoteClientModel? = null
     fun get(context: Context): RemoteClientModel = instance ?: RemoteClientModel(context.applicationContext).also { instance = it }
     fun scene(resumed: Boolean, background: Boolean) { instance?.sceneChanged(resumed, background) }
 }
-internal class RemoteClientModel(private val app: Context) {
+internal class RemoteClientModel(private val app: Context) : RemoteCompanionModel {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val preferences = app.getSharedPreferences("cinema-remote-options", Context.MODE_PRIVATE)
     var enabled by mutableStateOf(preferences.getBoolean("enabled", false)); private set
     var sceneEligible by mutableStateOf(false); private set
-    var status by mutableStateOf("Cinema remotes disabled."); private set
-    var devices by mutableStateOf<List<RemoteDevice>>(emptyList()); private set
-    var unavailableNodes by mutableStateOf<List<String>>(emptyList()); private set
+    override var status by mutableStateOf("Cinema remotes disabled."); private set
+    override var devices by mutableStateOf<List<RemoteDevice>>(emptyList()); private set
+    override var unavailableNodes by mutableStateOf<List<String>>(emptyList()); private set
     var target by mutableStateOf<RemoteTarget?>(null); private set
     var challenge by mutableStateOf<JsonObject?>(null); private set
     var pairingExpired by mutableStateOf(false); private set
@@ -34,12 +61,12 @@ internal class RemoteClientModel(private val app: Context) {
     private val pairingRestriction = UUID.randomUUID().toString()
     private val pairingRestricted = RemoteRestrictionLifetime()
     var pendingPairings by mutableStateOf<List<JsonObject>>(emptyList()); private set
-    var selected by mutableStateOf<RemoteDevice?>(null); private set
-    var state by mutableStateOf<JsonObject?>(null); private set
-    var control by mutableStateOf<RemoteControl?>(null); private set
-    var controlling by mutableStateOf(false); private set
-    var commandStatus by mutableStateOf(""); private set
-    var remotePresented by mutableStateOf(false)
+    override var selected by mutableStateOf<RemoteDevice?>(null); private set
+    override var state by mutableStateOf<JsonObject?>(null); private set
+    override var control by mutableStateOf<RemoteControl?>(null); private set
+    override var controlling by mutableStateOf(false); private set
+    override var commandStatus by mutableStateOf(""); private set
+    override var remotePresented by mutableStateOf(false)
     var grantList by mutableStateOf<List<JsonObject>>(emptyList()); private set
     var managementStatus by mutableStateOf(""); private set
     private var navigation: RemoteNavigationCoordinator? = null
@@ -86,15 +113,15 @@ internal class RemoteClientModel(private val app: Context) {
     data class ScanTicket(val generation: String, val identity: String, val instance: String, val receiverId: String, val target: RemoteTarget, val deadline: Long)
     private var scanTicket: ScanTicket? = null
     private var pendingScan: Pair<String, String>? = null
-    var scannedPairing by mutableStateOf<Pair<String, String>?>(null); private set
-    var scanRevision by mutableLongStateOf(0); private set
-    fun beginQrScan(): ScanTicket? {
+    override var scannedPairing by mutableStateOf<Pair<String, String>?>(null); private set
+    override var scanRevision by mutableLongStateOf(0); private set
+    override fun beginQrScan(): ScanTicket? {
         val device = selected ?: return null; val bound = device.target ?: return null
         val owner = identity ?: return null; val instance = serverInstance ?: return null
         if (!current(lifecycle)) return null
         return ScanTicket(UUID.randomUUID().toString(), owner, instance, device.id, bound, SystemClock.elapsedRealtime() + 120000).also { scanTicket = it; pendingScan = null; scannedPairing = null }
     }
-    fun finishQrScan(ticket: ScanTicket, payload: String): Boolean {
+    override fun finishQrScan(ticket: ScanTicket, payload: String): Boolean {
         if (scanTicket != ticket || identity != ticket.identity || api?.current != true || SystemClock.elapsedRealtime() >= ticket.deadline) return false
         val parsed = RemotePairingQr.parse(payload, ticket.instance, ticket.target) ?: return false
         pendingScan = parsed; restoreScannedSelection(); return true
@@ -362,24 +389,24 @@ internal class RemoteClientModel(private val app: Context) {
         }
     }
     val localReceiverId get() = receiver?.id ?: vault?.receiver?.id
-    val isPaired get() = selectedGrant != null
-    val controlledByOther get() = control != null && control?.grant != selectedGrant?.id
+    override val isPaired get() = selectedGrant != null
+    override val controlledByOther get() = control != null && control?.grant != selectedGrant?.id
     val localGrants get() = vault?.grants.orEmpty()
     fun ownsCompanionProfile(profile: RemoteProfileScope): Boolean = enabled && active && sceneEligible && identity == profile.identity && api?.current == true
-    fun select(device: RemoteDevice) {
+    override fun select(device: RemoteDevice) {
         closeController(); selected = device
         if (!device.available || device.target == null) return
         selectedGrant = vault?.grants?.firstOrNull { it.receiverId == device.id }
         remotePresented = true
         if (selectedGrant != null) beginStatePoll()
     }
-    fun closeController(preserveScan: Boolean = false) {
+    override fun closeController(preserveScan: Boolean) {
         if (!preserveScan) { scanTicket = null; pendingScan = null; scannedPairing = null }
         pairingGeneration = UUID.randomUUID().toString(); pairingJob?.cancel(); pairingJob = null
         controllerGeneration = UUID.randomUUID().toString(); commandResult.reset(); acquiredGeneration = null; stateJob?.cancel(); renewJob?.cancel(); stopHolding()
         stateJob = null; renewJob = null; controlling = false; selected = null; selectedGrant = null; state = null; control = null; ownerRevision = 0; lastSequence = 0; sendingToken = null
     }
-    fun pair(code: String, challengeId: String?) {
+    override fun pair(code: String, challengeId: String?) {
         val device = selected ?: return; val target = device.target ?: return; val api = api ?: return; val vault = vault ?: return
         val generation = lifecycle
         require(Regex("[0-9]{8}").matches(code))
@@ -430,7 +457,7 @@ internal class RemoteClientModel(private val app: Context) {
         controlling = acquiredGeneration == controllerGeneration && next != null && bound != null && grant != null && next.grant == grant.id && sequences.knows(bound, grant.id, next.epoch)
         if (!controlling) { acquiredGeneration = null; stopHolding() }
     }
-    fun acquire(takeover: Boolean = false) {
+    override fun acquire(takeover: Boolean) {
         val bound = selected?.target ?: return; val grant = selectedGrant ?: return; val api = api ?: return
         val recoveryEpoch = control?.takeIf { it.grant == grant.id && !sequences.knows(bound, grant.id, it.epoch) }?.epoch
         controllerGeneration = UUID.randomUUID().toString(); commandResult.reset(); acquiredGeneration = null; stateJob?.cancel(); renewJob?.cancel(); stopHolding(); controlling = false; sendingToken = null; state = null
@@ -490,13 +517,13 @@ internal class RemoteClientModel(private val app: Context) {
             }
         }
     }
-    fun releaseControl() {
+    override fun releaseControl() {
         val bound = selected?.target; val grant = selectedGrant; val epoch = control?.epoch; val api = api
         closeController()
         if (bound != null && grant != null && epoch != null && api?.current == true) scope.launch { runCatching { api.control(bound, grant.id, "release", epoch, grant.secret) } }
     }
-    fun supports(action: String) = state?.get("capabilities")?.jsonArray?.any { it.jsonPrimitive.content == action } == true
-    fun send(action: RemoteAction) {
+    override fun supports(action: String) = state?.get("capabilities")?.jsonArray?.any { it.jsonPrimitive.content == action } == true
+    override fun send(action: RemoteAction) {
         if (!current(lifecycle) || !effectsEligible() || !controlling || sendingToken != null) return
         val bound = selected?.target ?: return; val grant = selectedGrant ?: return; val control = control ?: return; val state = state ?: return; val api = api ?: return
         if (action.type !in state.getValue("capabilities").jsonArray.map { it.jsonPrimitive.content }) return
@@ -516,8 +543,8 @@ internal class RemoteClientModel(private val app: Context) {
             finally { if (generation == controllerGeneration && sendingToken == token) sendingToken = null }
         }
     }
-    fun beginHolding(direction: String) { stopHolding(); val action = RemoteAction("navigate", buildJsonObject { put("direction", direction) }); send(action); holdJob = scope.launch { delay(350); while (isActive && controlling) { send(action); delay(125) } } }
-    fun stopHolding() { holdJob?.cancel(); holdJob = null }
+    override fun beginHolding(direction: String) { stopHolding(); val action = RemoteAction("navigate", buildJsonObject { put("direction", direction) }); send(action); holdJob = scope.launch { delay(350); while (isActive && controlling) { send(action); delay(125) } } }
+    override fun stopHolding() { holdJob?.cancel(); holdJob = null }
     val suggestions get() = devices.filter { device -> device.available && device.target != null && vault?.grants?.any { it.receiverId == device.id } == true && device.id !in dismissed && preferences.getBoolean("suggest:" + device.id, true) }
     fun dismissSuggestion() { dismissed.addAll(suggestions.map { it.id }) }
     fun suggestionsEnabled(id: String) = preferences.getBoolean("suggest:" + id, true)

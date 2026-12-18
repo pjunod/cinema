@@ -504,6 +504,38 @@ macro_rules! claim_maintenance_reader {
     };
 }
 
+// Seek each distinct kind, then seek its newest row by kind and dedupe key.
+// The winner across kinds must be known before testing cache-repair eligibility.
+macro_rules! latest_job_for_dedupe {
+    ($key:literal) => {
+        concat!(
+            "WITH RECURSIVE kinds(kind) AS (
+               SELECT MIN(kind) FROM background_jobs
+               UNION ALL
+               SELECT (SELECT MIN(kind) FROM background_jobs WHERE kind > kinds.kind)
+               FROM kinds WHERE kinds.kind IS NOT NULL
+             )
+             SELECT winner.id FROM kinds
+             JOIN background_jobs winner ON winner.id = (
+               SELECT id FROM background_jobs WHERE kind = kinds.kind AND dedupe_key = ",
+            $key,
+            " ORDER BY created_at_ms DESC, id DESC LIMIT 1)
+             ORDER BY winner.created_at_ms DESC, winner.id DESC LIMIT 1"
+        )
+    };
+}
+
+pub(super) const CACHE_REPAIR_PREDECESSOR_SQL: &str = concat!(
+    "SELECT json_object('id', original.id, 'created_at_ms', original.created_at_ms) AS result_json
+     FROM background_jobs original WHERE original.id = (",
+    latest_job_for_dedupe!("json_extract($1, '$.dedupe_key')"),
+    ")
+       AND original.kind = 'transcode_prepare' AND original.payload_version = 1 AND original.state = 'succeeded'
+       AND json_valid(original.result_ref) AND NOT EXISTS (SELECT 1 FROM transcode_cache_locations location
+         WHERE location.recipe_hash = CASE WHEN json_valid(original.result_ref) THEN json_extract(original.result_ref, '$.recipe_hash') END
+           AND location.complete = 1)"
+);
+
 pub(super) const ENQUEUE_SQL: &str = concat!(
     r#"
 WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
@@ -547,12 +579,24 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     (SELECT state FROM background_job_waiters
       WHERE request_scope = json_extract(body, '$.request.scope')
         AND request_id = json_extract(body, '$.request.request_id')) AS prior_state,
-    (SELECT id FROM background_jobs WHERE dedupe_key = json_extract(body, '$.dedupe_key')
-      AND (state IN ('queued','running','cancelling') OR (json_type(body, '$.legacy_key') IS NOT NULL
-        AND (id = json_extract(body, '$.id') OR id IN (SELECT mapped.job_id FROM background_job_legacy mapped
-            WHERE mapped.state = 'materialized' AND mapped.kind = 'fragment_index_build'
-              AND json_extract(mapped.snapshot_json, '$.cache_key') = json_extract(body, '$.payload.cache_key')))))
-      ORDER BY CASE WHEN state IN ('queued','running','cancelling') THEN 0 ELSE 1 END, created_at_ms DESC, id LIMIT 1) AS keyed_job,
+    COALESCE(
+      (SELECT id FROM background_jobs
+        WHERE dedupe_key = json_extract(body, '$.dedupe_key')
+          AND state IN ('queued','running','cancelling')),
+      CASE WHEN json_type(body, '$.legacy_key') IS NOT NULL THEN
+        (SELECT id FROM background_jobs
+          WHERE dedupe_key = json_extract(body, '$.dedupe_key')
+            AND id IN (
+              SELECT CAST(json_extract(body, '$.id') AS TEXT)
+              UNION
+              SELECT mapped.job_id FROM background_job_legacy mapped
+               WHERE mapped.state = 'materialized'
+                 AND mapped.kind = 'fragment_index_build'
+                 AND json_extract(mapped.snapshot_json, '$.cache_key')
+                     = json_extract(body, '$.payload.cache_key')
+            )
+          ORDER BY created_at_ms DESC, id LIMIT 1)
+      END) AS keyed_job,
     "#,
     text_join_job!(),
     r#" AS text_job
@@ -792,8 +836,9 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
       SELECT 1 FROM background_jobs original WHERE original.id = json_extract(body, '$.cache_repair_of')
         AND original.kind = 'transcode_prepare' AND original.state = 'succeeded' AND original.payload_version = 1
         AND original.dedupe_key = json_extract(body, '$.dedupe_key')
-        AND original.id = (SELECT latest.id FROM background_jobs latest
-            WHERE latest.dedupe_key = original.dedupe_key ORDER BY latest.created_at_ms DESC, latest.id DESC LIMIT 1)
+        AND original.id = ("#,
+    latest_job_for_dedupe!("original.dedupe_key"),
+    r#")
         AND json_valid(original.result_ref) AND NOT EXISTS (
             SELECT 1 FROM transcode_cache_locations location
             WHERE location.recipe_hash = CASE WHEN json_valid(original.result_ref) THEN json_extract(original.result_ref, '$.recipe_hash') END
@@ -819,9 +864,13 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
       AND json_extract(body, '$.payload.kind') = 'artifact_hydrate' AND NOT EXISTS (
         SELECT 1 FROM cluster_fragment_index_artifacts artifact JOIN files file ON file.id = artifact.file_id
           AND file.size = artifact.source_size AND file.mtime = artifact.source_mtime
-        WHERE 'fragment:' || artifact.cache_key = json_extract(body, '$.payload.artifact_key')
+        WHERE artifact.cache_key = CAST(substr(CAST(json_extract(body, '$.payload.artifact_key') AS BLOB),
+          length(CAST('fragment:' AS BLOB)) + 1) AS TEXT)
+          AND 'fragment:' || artifact.cache_key = json_extract(body, '$.payload.artifact_key')
       UNION ALL SELECT 1 FROM background_artwork_locations artifact
-        WHERE 'artwork:' || artifact.artifact_key = json_extract(body, '$.payload.artifact_key')
+        WHERE artifact.artifact_key = CAST(substr(CAST(json_extract(body, '$.payload.artifact_key') AS BLOB),
+          length(CAST('artwork:' AS BLOB)) + 1) AS TEXT)
+          AND 'artwork:' || artifact.artifact_key = json_extract(body, '$.payload.artifact_key')
       UNION ALL SELECT 1 FROM background_transcode_artifacts artifact JOIN files file ON file.id = artifact.file_id
           AND file.size = artifact.source_size AND file.mtime = artifact.source_mtime
         WHERE 'transcode:' || artifact.recipe_hash || ':' || artifact.manifest_digest = json_extract(body, '$.payload.artifact_key')
@@ -7251,14 +7300,15 @@ LIMIT 1
             && matches!(request.payload, JobPayload::TranscodePrepare { .. })
         {
             self.queue_sql(
-                "SELECT json_object('id', original.id, 'created_at_ms', original.created_at_ms) AS result_json FROM background_jobs original
-                 WHERE original.id = (SELECT id FROM background_jobs WHERE dedupe_key = json_extract($1, '$.dedupe_key')
-                    ORDER BY created_at_ms DESC, id DESC LIMIT 1)
-                   AND original.kind = 'transcode_prepare' AND original.payload_version = 1 AND original.state = 'succeeded'
-                   AND json_valid(original.result_ref) AND NOT EXISTS (SELECT 1 FROM transcode_cache_locations location
-                     WHERE location.recipe_hash = CASE WHEN json_valid(original.result_ref) THEN json_extract(original.result_ref, '$.recipe_hash') END
-                       AND location.complete = 1)".into(), encode(&request)?, false, true,
-            ).await?.first().map(|row| decode::<RepairPredecessor>(row)).transpose()?
+                CACHE_REPAIR_PREDECESSOR_SQL.into(),
+                encode(&request)?,
+                false,
+                true,
+            )
+            .await?
+            .first()
+            .map(|row| decode::<RepairPredecessor>(row))
+            .transpose()?
         } else {
             None
         };
