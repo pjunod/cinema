@@ -481,7 +481,7 @@ class CatalogCase(unittest.TestCase):
         self.assertTrue(test_count_guard["cluster_auth"])
 
         for store_shard_path in (
-            "Dockerfile.store-shard",
+            "docker/Dockerfile.store-shard",
             "validation/store_shard.py",
             "tests/validation/test_store_shard.py",
         ):

@@ -23,7 +23,10 @@ rm -rf "$stage"
 mkdir -p "$stage"
 cp "$target/plurxd.exe" "$stage/plurxd.exe"
 cp "$target/plurxd.pdb" "$stage/$pdb_name"
-cp "$source_root/plurx.example.toml" "$stage/plurx.example.toml"
+example="$source_root/deploy/plurx.example.toml"
+# Trees from before the root layout cleanup keep it at the root.
+[ -f "$example" ] || example="$source_root/plurx.example.toml"
+cp "$example" "$stage/plurx.example.toml"
 cp "$root/deploy/windows/README.md" "$stage/README.md"
 
 mkdir -p "$(dirname "$archive")"

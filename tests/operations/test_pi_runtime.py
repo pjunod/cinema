@@ -177,7 +177,7 @@ class PiRuntimeTests(unittest.TestCase):
         self.assertIn('bubblewrap', plan['apt_packages'])
         docker = runtime.prepare(types.SimpleNamespace(command='plan', role='server', server_runtime='docker', prefix='/opt/pi-plan-only'))
         self.assertNotIn('bubblewrap', docker['apt_packages'])
-        pi = (ROOT / 'Dockerfile.pi').read_text()
+        pi = (ROOT / 'docker/Dockerfile.pi').read_text()
         self.assertIn('install -y --no-install-recommends bubblewrap', pi)
         self.assertIn('chmod 0755 /usr/bin/bwrap', pi)
         self.assertNotIn('bubblewrap', (ROOT / 'Dockerfile').read_text())
@@ -231,7 +231,7 @@ class PiRuntimeTests(unittest.TestCase):
         self.assertIn('devpts', metadata['bubblewrap_audit']['identity_restoration'])
 
     def test_docker_preserves_standard_assets_and_private_runtime(self):
-        dockerfile = (ROOT / "Dockerfile.pi").read_text()
+        dockerfile = (ROOT / "docker/Dockerfile.pi").read_text()
         self.assertIn("FROM ${BASE_IMAGE}", dockerfile)
         self.assertIn("USER plurx", dockerfile)
         self.assertIn("PLURX_FFMPEG=/opt/plurx-runtime/ffmpeg-8.1.3-pi-", dockerfile)

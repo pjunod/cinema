@@ -121,7 +121,7 @@ class PdbPairCase(unittest.TestCase):
             (root / "crates/plurxd").mkdir(parents=True)
             shutil.copy2(SOURCE, root / "crates/plurxd/plurxd.manifest")
             (root / "validation/__init__.py").touch()
-            (root / "plurx.example.toml").write_text("# own fixture\n")
+            (root / "deploy/plurx.example.toml").write_text("# own fixture\n")
             (root / "deploy/windows/README.md").write_text("own fixture\n")
             release = root / "build/x86_64-pc-windows-msvc/release"; release.mkdir(parents=True)
             pair(release)

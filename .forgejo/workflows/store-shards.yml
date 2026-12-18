@@ -49,7 +49,7 @@ jobs:
   build:
     if: github.server_url != 'https://github.com'
     name: replicated Store test binary
-    # Built once, hermetically (Dockerfile.store-shard), and shared by every
+    # Built once, hermetically (docker/Dockerfile.store-shard), and shared by every
     # shard. Building it per shard cost each shard a full debug build of
     # plurx-core and capped the shard count at the Store build hosts.
     runs-on: [ci-nonvoter-store]
@@ -67,7 +67,7 @@ jobs:
         uses: https://github.com/docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
-          file: Dockerfile.store-shard
+          file: docker/Dockerfile.store-shard
           target: store-contract-binary
           platforms: linux/amd64
           outputs: type=local,dest=store-contract-export
@@ -113,7 +113,7 @@ jobs:
     runs-on: [ci-fleet-plurx-store-v1]
     container:
       # Coverage runs need the Rust toolchain's LLVM tools from plurx-ci; every
-      # other run pulls the slim shard runtime (Dockerfile.store-shard-runtime,
+      # other run pulls the slim shard runtime (docker/Dockerfile.store-shard-runtime,
       # 126 MB compressed against plurx-ci's 1.65 GB).
       image: ${{ format(inputs.measure-coverage && '{0}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d' || '{0}/noirr/plurx-store-shard@sha256:fe9d81be0d642915fb60c27b87f38798812cea5bbb45a2e9ac39e5cf6f99c4eb', vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid') }}
       options: --memory 3072m --memory-swap 3072m --cpus 2 --cpuset-cpus 0-1 --pids-limit 4096

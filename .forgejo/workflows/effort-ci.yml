@@ -288,10 +288,10 @@ jobs:
       - name: Require the gate image built from this tree
         run: |
           set -eu
-          want="$(sha256sum Dockerfile.rust-gate | cut -d' ' -f1)"
+          want="$(sha256sum docker/Dockerfile.rust-gate | cut -d' ' -f1)"
           have="$(cat /etc/plurx/rust-gate-input 2>/dev/null || echo none)"
           if [ "$have" != "$want" ]; then
-            echo "::error::The pinned rust-gate image was built from Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
+            echo "::error::The pinned rust-gate image was built from docker/Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
             exit 1
           fi
           rustc --version | grep -F 'rustc 1.97.1 '

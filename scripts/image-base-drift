@@ -62,7 +62,7 @@ def main() -> int:
     parser.add_argument(
         "dockerfile",
         nargs="*",
-        default=["Dockerfile", "Dockerfile.media-runtime"],
+        default=["Dockerfile", "docker/Dockerfile.media-runtime"],
         help="Dockerfiles to report on, relative to the repository root.",
     )
     parser.add_argument(

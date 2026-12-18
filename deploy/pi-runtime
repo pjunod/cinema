@@ -266,7 +266,7 @@ def compose_service(image_prefix=None):
     if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,100}", image_prefix):
         raise ValueError("image prefix must be a lowercase local Docker repository name")
     runtime = "/opt/plurx-runtime/" + RUNTIME_NAME
-    return {"image": image_prefix + ":local", "build": {"context": str(ROOT), "dockerfile": "Dockerfile.pi", "args": {"BASE_IMAGE": image_prefix + "-base:local"}}, "environment": {"PLURX_FFMPEG": runtime + "/bin/ffmpeg", "PLURX_FFPROBE": runtime + "/bin/ffprobe", "PLURX_BOUND_FFPROBE": "/usr/local/lib/plurx/ffprobe", "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/broadcom_icd.json"}, **device_configuration()}
+    return {"image": image_prefix + ":local", "build": {"context": str(ROOT), "dockerfile": "docker/Dockerfile.pi", "args": {"BASE_IMAGE": image_prefix + "-base:local"}}, "environment": {"PLURX_FFMPEG": runtime + "/bin/ffmpeg", "PLURX_FFPROBE": runtime + "/bin/ffprobe", "PLURX_BOUND_FFPROBE": "/usr/local/lib/plurx/ffprobe", "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/broadcom_icd.json"}, **device_configuration()}
 
 
 def device_configuration():

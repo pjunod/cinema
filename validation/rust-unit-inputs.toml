@@ -78,7 +78,7 @@ exempt = [
     "deploy/**",
     "docs/**",
     "fuzz/**",
-    "plurx.example.toml",
+    "deploy/plurx.example.toml",
     "scripts/**",
     "swarm/**",
     "tests/**",

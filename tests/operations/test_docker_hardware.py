@@ -442,7 +442,7 @@ class DockerHardwareTests(unittest.TestCase):
         local_files.start()
         self.addCleanup(local_files.stop)
         runtime = {'service': {'image': 'plurx-pi-fixture:source',
-                   'build': {'context': str(ROOT), 'dockerfile': 'Dockerfile.pi'},
+                   'build': {'context': str(ROOT), 'dockerfile': 'docker/Dockerfile.pi'},
                    'devices': ['/dev/video19:/dev/video19:rw'], 'group_add': ['44'],
                    'environment': {'PLURX_FFMPEG': '/opt/plurx-runtime/pi/bin/ffmpeg'}},
                    'profile': '/var/lib/owned/profile.json'}
@@ -485,7 +485,7 @@ class DockerHardwareTests(unittest.TestCase):
     def test_pi_existing_profile_is_reused_without_duplicate_seccomp(self):
         (self.root / 'docker-compose.yml').touch()
         existing = 'seccomp=/var/lib/previously-owned/pi-worker-seccomp.json'
-        runtime = {'service': {'image': 'pi:verified', 'build': {'dockerfile': 'Dockerfile.pi'}},
+        runtime = {'service': {'image': 'pi:verified', 'build': {'dockerfile': 'docker/Dockerfile.pi'}},
                    'profile': existing[8:]}
         provider = mock.Mock(return_value=runtime)
         with mock.patch.dict(GLOBALS, resolved_compose_inputs=mock.Mock(return_value=({'PLURX_DOCKER_GPU': 'manual'}, {'services': {'plurxd': {'security_opt': [existing]}}})),

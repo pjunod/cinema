@@ -242,7 +242,7 @@ RELEASE_BUILD_PATHS = (
     "crates/plurxd/build_support/**",
     "crates/plurxd-version/build_support/**",
     "Dockerfile",
-    "Dockerfile.media-runtime",
+    "docker/Dockerfile.media-runtime",
     "scripts/media-runtime",
     ".forgejo/workflows/media-runtime.yml",
     # The image compiles the DV helper bundle from these application sources
@@ -277,7 +277,7 @@ CONTAINER_PATHS = (
     "Cargo.lock",
     "Cargo.toml",
     "Dockerfile",
-    "Dockerfile.media-runtime",
+    "docker/Dockerfile.media-runtime",
     "scripts/media-runtime",
     ".forgejo/workflows/media-runtime.yml",
     # The image compiles the DV helper bundle from these application sources
@@ -289,7 +289,7 @@ CONTAINER_PATHS = (
     "vendor/bitvec_helpers/**",
     "crates/plurx-core/tests/fixtures/dv-synthetic/**",
     "deploy/**",
-    "plurx.example.toml",
+    "deploy/plurx.example.toml",
     "rust-toolchain.toml",
     "scripts/container-smoke",
     "scripts/container-restore-smoke",

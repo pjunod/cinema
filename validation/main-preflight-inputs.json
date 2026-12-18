@@ -3954,7 +3954,7 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_runtime_assets_layer_drops_build_time_state",
       "inputs": [
-        "Dockerfile.media-runtime",
+        "docker/Dockerfile.media-runtime",
         "scripts/build-static-ffprobe"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
@@ -3977,21 +3977,21 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_docker_build_frees_each_ffmpeg_download_before_the_next",
       "inputs": [
-        "Dockerfile.media-runtime"
+        "docker/Dockerfile.media-runtime"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_docker_build_requires_the_profile5_renderer_used_at_runtime",
       "inputs": [
-        "Dockerfile.media-runtime"
+        "docker/Dockerfile.media-runtime"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_docker_build_requires_the_atsc3_audio_decoder",
       "inputs": [
-        "Dockerfile.media-runtime"
+        "docker/Dockerfile.media-runtime"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
@@ -3999,7 +3999,7 @@
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_dockerfile_base_images_are_pinned_by_digest",
       "inputs": [
         "Dockerfile",
-        "Dockerfile.media-runtime"
+        "docker/Dockerfile.media-runtime"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
@@ -4015,7 +4015,7 @@
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_docker_build_pins_and_verifies_disk_conversion_tools",
       "inputs": [
         "Dockerfile",
-        "Dockerfile.media-runtime",
+        "docker/Dockerfile.media-runtime",
         ".forgejo/workflows/ci.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
@@ -4163,7 +4163,7 @@
       "inputs": [
         ".forgejo/workflows/ci.yml",
         ".forgejo/workflows/store-shards.yml",
-        "Dockerfile.store-shard"
+        "docker/Dockerfile.store-shard"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },

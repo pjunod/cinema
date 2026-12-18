@@ -69,7 +69,10 @@ install -m 0755 "$binary" "$stage/plurxd"
 install -m 0644 "$binary.dwp" "$stage/plurxd.dwp"
 # The example configuration ships from the tree the binary was built from;
 # PLURX_PKG_SOURCE_ROOT names it when that is not this checkout.
-install -m 0644 "$source_root/plurx.example.toml" "$stage/plurx.example.toml"
+example="$source_root/deploy/plurx.example.toml"
+# Trees from before the root layout cleanup keep it at the root.
+[ -f "$example" ] || example="$source_root/plurx.example.toml"
+install -m 0644 "$example" "$stage/plurx.example.toml"
 python3 "$root/scripts/stage-subtitle-translation-notice.py" "$source_root" "$stage"
 [ -n "$control_dir" ] || { echo "package-linux: --control-dir is required" >&2; exit 2; }
 for name in plurx-control plurx-install-helper plurx-update-worker plurx-service-launch plurx-recovery; do

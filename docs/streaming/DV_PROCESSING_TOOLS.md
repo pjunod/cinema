@@ -57,7 +57,7 @@ The helper bundle is application source: the [Dockerfile](../../Dockerfile)
 compiles it from the build context in its `dv-processing-helpers` stage, so
 the bundle always matches the daemon built beside it. Its dependencies are a
 published, digest-pinned image built by `dv-processing-dependencies` in
-`Dockerfile.media-runtime`; [MEDIA-RUNTIME.md](../ci/MEDIA-RUNTIME.md) says who
+`docker/Dockerfile.media-runtime`; [MEDIA-RUNTIME.md](../ci/MEDIA-RUNTIME.md) says who
 owns what and how a dependency change is published. That image uses the source
 pins above, Rust 1.97.1, Debian snapshot
 `20260928T000000Z`, and hash-pinned Python build tools. The

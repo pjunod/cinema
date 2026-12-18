@@ -1,6 +1,6 @@
 # The Rust gate's image, pool and parallelism
 
-**Status:** built · Added 2026-11-12 (PR #1550) · Owner: `Dockerfile.rust-gate`,
+**Status:** built · Added 2026-11-12 (PR #1550) · Owner: `docker/Dockerfile.rust-gate`,
 `.forgejo/workflows/rust-gate-image.yml`, `scripts/rust-gate-image`
 
 The main fast lane, the full CI workflow, and the effort compile lane
@@ -16,7 +16,7 @@ registry.
    FFmpeg 6, Node 22.23.4 and Rust 1.97.1 with rustfmt and clippy, so the job
    no longer runs `apt-get` or downloads a toolchain.
 3. **Refuses a stale image.** The image records the sha256 of the
-   `Dockerfile.rust-gate` it was built from; the job compares it with the file
+   `docker/Dockerfile.rust-gate` it was built from; the job compares it with the file
    in the checkout and fails with the bump instructions when they differ.
 4. **Sizes Cargo from the container.** `scripts/ci-cargo-jobs` reads the
    job's own `cpu.max` and `memory.max` and sets
@@ -50,7 +50,7 @@ per-run apt and toolchain provisioning whether the cache is warm or cold.
 
 ## Bumping the image (one command per step)
 
-Edit `Dockerfile.rust-gate`, commit and push the branch, then:
+Edit `docker/Dockerfile.rust-gate`, commit and push the branch, then:
 
 ```sh
 scripts/rust-gate-image publish          # dispatches rust-gate-image.yml on this branch, waits, prints the digest

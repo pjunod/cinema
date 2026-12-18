@@ -129,7 +129,7 @@ commit, with its in-tree `dolby_vision` replaced by this directory and
   of the synthetic CM4+ vectors writes back byte for byte, and keeps its
   untyped blocks through the conversion `author_p81` runs.
 - The disk conversion (`crates/plurxd/src/dv_disk.rs`) runs a dovi_tool built
-  from that tree (`dovi-tool-build` in `Dockerfile.media-runtime`) for
+  from that tree (`dovi-tool-build` in `docker/Dockerfile.media-runtime`) for
   `extract-rpu`, `info`, `convert` and `inject-rpu`, and that stage runs
   `controls/test_dovi_tool_unknown_levels.sh` before the binary ships.
 

@@ -67,7 +67,7 @@ binaries, not for plurx. Two ways to stay clean:
 # deploy/install already does on bare metal.
 ```
 
-`Dockerfile.store-shard` installs no ffmpeg and is unaffected.
+`docker/Dockerfile.store-shard` installs no ffmpeg and is unaffected.
 
 **How to read it:** the distinction is linkage, not proximity. Shipping
 ffmpeg *next to* plurx is aggregation and leaves plurx's license alone;

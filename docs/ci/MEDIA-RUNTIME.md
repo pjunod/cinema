@@ -17,7 +17,7 @@ dependency closure contains no APT installs, FFmpeg compilation or subtitle
 engine compilation. A cold application build downloads image layers and Rust
 crates; it does not contact the Debian snapshot service.
 
-`Dockerfile.media-runtime` owns the Debian snapshot, FFmpeg and driver packages,
+`docker/Dockerfile.media-runtime` owns the Debian snapshot, FFmpeg and driver packages,
 static probe, VMAF scorer, subtitle recognizer, the service account, and the
 DV helper *dependencies*: FFmpeg, libplacebo and libdovi built from pinned
 sources, published with the compiler and headers the helpers need. It also

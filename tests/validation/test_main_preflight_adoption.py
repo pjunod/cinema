@@ -423,18 +423,18 @@ class MainPreflightAdoptionCase(unittest.TestCase):
                 "test_docker_build_pins_and_verifies_disk_conversion_tools")
         old, new = "6" * 40, "7" * 40
         files = {path: ("100644", "blob", "1" * 40) for path in
-                 ("Dockerfile", "Dockerfile.media-runtime", "scripts/build-static-ffprobe",
+                 ("Dockerfile", "docker/Dockerfile.media-runtime", "scripts/build-static-ffprobe",
                   ".forgejo/workflows/ci.yml", "unrelated.txt")}
         with mock.patch.dict(adoption._TREE_CACHE, {old: files}, clear=True), \
              mock.patch.dict(adoption._DIGEST_CACHE, {}, clear=True):
             for name in media_only + both:
                 row = adoption.witness("operations:test_contracts.OperationsContractCase." + name, rows)
-                for path in ("Dockerfile.media-runtime", "Dockerfile", "unrelated.txt"):
+                for path in ("docker/Dockerfile.media-runtime", "Dockerfile", "unrelated.txt"):
                     with self.subTest(method=name, changed=path):
                         adoption._TREE_CACHE[new] = {**files, path: ("100644", "blob", "2" * 40)}
                         adoption._DIGEST_CACHE.clear()
                         changed = adoption.input_digest(old, row) != adoption.input_digest(new, row)
-                        self.assertEqual(path == "Dockerfile.media-runtime" or
+                        self.assertEqual(path == "docker/Dockerfile.media-runtime" or
                                          (path == "Dockerfile" and name in both), changed)
 
     def test_release_publication_witness_binds_current_ci_recipe(self):
@@ -445,7 +445,7 @@ class MainPreflightAdoptionCase(unittest.TestCase):
             "test_normal_package_ci_reuses_media_base_and_legacy_publication_remains_supported", rows)
         old, new = "6" * 40, "7" * 40
         paths = ("Dockerfile", ".forgejo/workflows/ci.yml", ".forgejo/workflows/publish-release.yml",
-                 "Dockerfile.media-runtime", "unrelated.txt")
+                 "docker/Dockerfile.media-runtime", "unrelated.txt")
         files = {path: ("100644", "blob", "1" * 40) for path in paths}
         with mock.patch.dict(adoption._TREE_CACHE, {old: files}, clear=True), \
              mock.patch.dict(adoption._DIGEST_CACHE, {}, clear=True):

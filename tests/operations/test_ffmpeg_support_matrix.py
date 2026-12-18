@@ -379,7 +379,7 @@ class MediaSupportMatrixTests(unittest.TestCase):
             self.assertEqual(builder.SOURCE_SHA256, matrix["source_sha256"])
         self.assertEqual(sdk.SOURCE_SHA, linux.SOURCE_SHA256)
         self.assertEqual(sdk.SOURCE_COMMIT, linux.COMMIT)
-        docker = (ROOT / "Dockerfile.media-runtime").read_text()
+        docker = (ROOT / "docker/Dockerfile.media-runtime").read_text()
         self.assertIn(f'ARG JELLYFIN_FFMPEG_VERSION={matrix["required_package"]}-bookworm', docker)
         self.assertIn(f"amd64) jellyfin_sha={sdk.OFFICIAL_SHA}", docker)
         probe = (ROOT / "scripts/build-static-ffprobe").read_text()

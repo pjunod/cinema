@@ -843,7 +843,7 @@ has **not** been observed
 running on a CI runner; it is non-gating by construction, but the claim here
 is only that it is wired, not that it has reported.
 
-`Dockerfile.store-shard:8` pins `rust:1.97.1-bookworm` by version tag and is
+`docker/Dockerfile.store-shard:8` pins `rust:1.97.1-bookworm` by version tag and is
 left alone: the contract test covers `Dockerfile`, which is what ships.
 
 The profile block above — `lto`, `codegen-units`, `debug`, `strip`,
