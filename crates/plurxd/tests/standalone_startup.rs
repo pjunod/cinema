@@ -266,6 +266,10 @@ async fn standalone_starts_control_plane_with_unproven_custody_and_preserves_scr
     std::fs::create_dir_all(old.parent().expect("scratch parent")).expect("create old scratch");
     std::fs::write(&old, b"original scratch bytes").expect("old scratch bytes");
     seed_unproven_custody(&data, &old).await;
+    let incarnation = data.join("cache/runtime/live-tv/incarnation.json");
+    std::fs::create_dir_all(incarnation.parent().expect("incarnation directory"))
+        .expect("old Live TV directory");
+    std::fs::write(&incarnation, b"retained Live TV incarnation").expect("old incarnation");
 
     let probe = fixture.join("unexpected-media-tool");
     let probe_marker = fixture.join("media-tool-ran");
@@ -379,6 +383,10 @@ transcode_dir = {scratch:?}
     );
     assert!(!probe_marker.exists(), "quarantine ran a media probe");
     assert!(!scratch.join(".runtime-cache").exists());
+    assert_eq!(
+        std::fs::read(&incarnation).expect("unchanged prior Live TV incarnation"),
+        b"retained Live TV incarnation"
+    );
 
     // SAFETY: the PID is this test's still-owned child and SIGTERM is constant.
     assert_eq!(
@@ -407,6 +415,10 @@ transcode_dir = {scratch:?}
     );
     assert!(!probe_marker.exists(), "shutdown ran a media probe");
     assert!(!scratch.join(".runtime-cache").exists());
+    assert_eq!(
+        std::fs::read(&incarnation).expect("unchanged prior Live TV incarnation"),
+        b"retained Live TV incarnation"
+    );
     let db = rusqlite::Connection::open_with_flags(
         data.join("resource-custody/obligations.sqlite3"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,

@@ -1772,25 +1772,20 @@ impl PeerStatusCache {
         });
     }
 
-    pub(super) async fn quarantined_peers(&self) -> std::collections::BTreeSet<String> {
-        let cached = self.inner.lock().await;
-        let Some(cached) = cached
-            .as_ref()
-            .filter(|cached| cached.stored_at.elapsed() < PEER_STATUS_CACHE_TTL)
-        else {
-            return std::collections::BTreeSet::new();
+    pub(super) async fn quarantined_peers(&self) -> BTreeSet<String> {
+        let PeerStatusCacheRead::Fresh(statuses, _) = self.fresh().await else {
+            return BTreeSet::new();
         };
-        cached
-            .statuses
-            .iter()
-            .filter(|(id, outcome)| {
-                outcome.state == ObservationState::Answered
-                    && outcome.node_id == **id
-                    && outcome.status.as_ref().is_some_and(|status| {
-                        status.node_id == **id && status.startup_job_quarantine
-                    })
+        statuses
+            .into_iter()
+            .filter_map(|(id, outcome)| {
+                let status = outcome.status?;
+                (outcome.state == ObservationState::Answered
+                    && outcome.node_id == id
+                    && status.node_id == id
+                    && status.startup_job_quarantine)
+                    .then_some(id)
             })
-            .map(|(id, _)| id.clone())
             .collect()
     }
 

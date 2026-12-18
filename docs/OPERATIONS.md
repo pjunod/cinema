@@ -2787,7 +2787,7 @@ deployed; do not infer a tighter absolute SLO from local stopwatch output.
 
 Ready-to-adapt HAProxy, keepalived, and Kubernetes Service/Ingress examples
 live in [`deploy/cluster-routing/`](../deploy/cluster-routing). All three use
-`/readyz`, not `/healthz`, for new traffic. Configure each voter's
+`/readyz?scope=media` for new traffic. Keep `/healthz` for process liveness. Configure each voter's
 `cluster.artwork_url` as its node-specific public base even when
 `cluster.join_url` names the shared VIP or proxy; `GET /api/v1/cluster/ingress`
 returns the other currently reachable node bases to signed-in native clients as

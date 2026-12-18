@@ -3282,6 +3282,38 @@ fn learner_worker_sample() -> super::super::internal_activity::ActivityWorkers {
 }
 
 #[tokio::test(start_paused = true)]
+async fn media_ingress_excludes_fresh_authenticated_quarantined_peers() {
+    let cache = PeerStatusCache::default();
+    let mut quarantined = test_local_status("quarantined", Some(2));
+    quarantined.startup_job_quarantine = true;
+    let report = PeerStatusOutcome {
+        node_id: "quarantined".into(),
+        state: ObservationState::Answered,
+        status: Some(quarantined),
+        transport: None,
+    };
+    let old_peer = PeerStatusOutcome {
+        node_id: "old-peer".into(),
+        state: ObservationState::Answered,
+        status: Some(test_local_status("old-peer", Some(3))),
+        transport: None,
+    };
+    cache
+        .store(&BTreeMap::from([
+            ("quarantined".into(), report.clone()),
+            ("wrong-identity".into(), report),
+            ("old-peer".into(), old_peer),
+        ]))
+        .await;
+    assert_eq!(
+        cache.quarantined_peers().await,
+        BTreeSet::from(["quarantined".to_owned()])
+    );
+    tokio::time::advance(PEER_STATUS_CACHE_TTL).await;
+    assert!(cache.quarantined_peers().await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn learner_workers_require_fresh_answered_bounded_identity() {
     let cache = PeerStatusCache::default();
     let mut status = test_local_status("learner-3", Some(4));
