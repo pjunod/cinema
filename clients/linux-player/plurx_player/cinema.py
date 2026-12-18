@@ -63,43 +63,34 @@ def display_title(info):
     return title.replace("\n", " ").replace("\r", " ")[:600]
 
 
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    name = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False,
+                                         encoding="utf-8") as handle:
+            name = handle.name
+            json.dump(data, handle)
+            handle.write("\n")
+        os.replace(name, path)
+    finally:
+        if name and os.path.exists(name):
+            os.unlink(name)
+
+
 class Preferences:
-    """Only autoplay is saved; no token, URL or library history belongs here."""
+    """Autoplay stays global. A legacy quality has no safe viewer or output identity."""
     def __init__(self, directory):
         self.path = Path(directory) / "playback.json"
         self.autoplay_next = True
-        self.quality = "auto"
+        self.defaults = None
         try:
             value = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(value, dict) and type(value.get("autoplay_next")) is bool:
                 self.autoplay_next = value["autoplay_next"]
-            if isinstance(value, dict):
-                candidate = value.get("quality")
-                if isinstance(candidate, str) and (candidate in ("auto", "original") or
-                        candidate.isdigit() and 0 < int(candidate) <= 2160):
-                    self.quality = candidate
         except (OSError, ValueError):
             pass
 
     def set_autoplay(self, enabled):
-        self._save(enabled, self.quality)
+        write_json(self.path, {"autoplay_next": enabled})
         self.autoplay_next = enabled
-
-    def set_quality(self, choice):
-        self._save(self.autoplay_next, choice)
-        self.quality = choice
-
-    def _save(self, enabled, choice):
-        # Persist before changing the effective setting so a failed Save is visible.
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        name = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent, delete=False,
-                                             encoding="utf-8") as handle:
-                name = handle.name
-                json.dump({"autoplay_next": enabled, "quality": choice}, handle)
-                handle.write("\n")
-            os.replace(name, self.path)
-        finally:
-            if name and os.path.exists(name):
-                os.unlink(name)

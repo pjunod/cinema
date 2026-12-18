@@ -306,7 +306,7 @@ function watchChapters(){
   return file?.chapters||[];
 }
 function watchChapterThumbUrl(file,i){
-  return tok(playbackFileUrl(playbackFileContextForFile(file),`chapters/${i}/thumb`,{v:String(file.mtime||file.size||0)}));
+  return playbackFileUrl(playbackFileContextForFile(file),`chapters/${i}/thumb`);
 }
 function watchRulerHtml(chapters,totalMs,cls){
   if(!chapters.length||!totalMs)return "";
@@ -314,7 +314,9 @@ function watchRulerHtml(chapters,totalMs,cls){
   return `<div class="watch-ruler${cls?" "+cls:""}" aria-hidden="true"><i data-watch-playhead style="width:0%"></i>${marks}</div>`;
 }
 function watchRenderChapters(){
-  const w=WATCH;if(!w?.page)return;
+  const w=WATCH;
+  w?.cancelThumbs?.();
+  if(!w?.page)return;
   const rail=document.getElementById("watch-rail");if(!rail)return;
   const chapters=w.page.item.kind==="episode"?[]:watchChapters();
   rail.hidden=!chapters.length;
@@ -325,48 +327,130 @@ function watchRenderChapters(){
   rail.classList.toggle("watch-rail-open",open);
   rail.innerHTML=`<div class="watch-rail-head"><h2>Chapters</h2><span class="watch-rail-now muted"><b id="watch-chapter-now"></b> · ${chapters.length} chapters · <span id="watch-chapter-pos"></span></span>${open?"":watchRulerHtml(chapters,totalMs,"watch-ruler-mini")}<button type="button" class="watch-fold" data-watch-fold="rail" aria-expanded="${open?"true":"false"}" aria-label="${open?"Hide chapter thumbnails":"Show chapter thumbnails"}">${open?"▴":"▾"}</button></div>${open?watchRulerHtml(chapters,totalMs,"")+`<div class="watch-chapters">${chapters.map((c,i)=>{
     const len=(chapters[i+1]?chapters[i+1].start_ms:totalMs)-c.start_ms;
-    return `<button type="button" class="watch-chapter" data-watch-chapter="${i}" data-start-ms="${c.start_ms}" title="${esc(c.title||`Chapter ${i+1}`)} · ${esc(clockFromSec(c.start_ms/1000))}${len>0?" · "+esc(fmtDur(len))+" long":""}"><span class="watch-chapter-art" data-thumb="${esc(watchChapterThumbUrl(file,i))}"><span class="watch-art-fallback">${String(i+1).padStart(2,"0")}</span><span class="watch-chapter-n">${String(i+1).padStart(2,"0")}</span><span class="watch-chapter-tc">${esc(clockFromSec(c.start_ms/1000))}</span><span class="watch-chapter-prog"><i></i></span></span><strong>${esc(c.title||`Chapter ${i+1}`)}</strong></button>`;
+    return `<button type="button" class="watch-chapter" data-watch-chapter="${i}" data-start-ms="${c.start_ms}" title="${esc(c.title||`Chapter ${i+1}`)} · ${esc(clockFromSec(c.start_ms/1000))}${len>0?" · "+esc(fmtDur(len))+" long":""}"><span class="watch-chapter-art"><span class="watch-art-fallback">${String(i+1).padStart(2,"0")}</span><span class="watch-chapter-n">${String(i+1).padStart(2,"0")}</span><span class="watch-chapter-tc">${esc(clockFromSec(c.start_ms/1000))}</span><span class="watch-chapter-prog"><i></i></span></span><strong>${esc(c.title||`Chapter ${i+1}`)}</strong></button>`;
   }).join("")}</div>`:""}`;
   rail.querySelectorAll('[data-watch-chapter]').forEach(b=>b.addEventListener('click',()=>{if(WATCH===w&&w.accepted)seekTo(Number(b.dataset.startMs)/1000);}));
   rail.querySelectorAll('[data-watch-fold]').forEach(b=>b.addEventListener('click',()=>watchToggleFold(b.dataset.watchFold)));
   w.chapterMarked=-1;
   watchMarkChapter();
-  watchLoadThumbs();
+  if(open&&w.accepted)watchLoadThumbs(w,rail,file);
 }
-// Thumbnails load two at a time, in order, and only once playback has been
-// accepted. Eight <img> tags firing together would take most of the
-// browser's connections to a plain-HTTP origin while the stream is starting,
-// and each first-time request holds its connection for an ffmpeg seek. A
-// failed load gets one retry after a pause (a 503 means the node's two
-// extraction slots were busy); after that the tile keeps its number.
+// Keep the two server extraction slots as the ceiling. Only retain images
+// near the visible strip. On small-memory devices omit speculative reads.
 const WATCH_THUMB_LANES=2;
-function watchLoadThumbs(){
-  const w=WATCH;if(!w?.accepted)return;
-  const rail=document.getElementById("watch-rail");if(!rail||rail.hidden)return;
-  const pending=Array.from(rail.querySelectorAll(".watch-chapter-art[data-thumb]"));
-  if(!pending.length||w.thumbLoading)return;
-  w.thumbLoading=true;
+function watchLoadThumbs(w,rail,file){
+  const strip=rail.querySelector(".watch-chapters");
+  const generation=AUTH_GENERATION;
+  // The rail owns failure history. Visibility owns only the active work.
+  const tiles=new Map(),pending=new Set(),jobs=new Map();
+  const small=Reflect.get(navigator,"deviceMemory")<=2;
   let active=0;
-  const next=()=>{
-    while(active<WATCH_THUMB_LANES&&pending.length){
-      const art=pending.shift();
-      if(WATCH!==w||!art.isConnected)continue;
-      const url=art.dataset.thumb;delete art.dataset.thumb;
+  const current=()=>WATCH===w&&w.cancelThumbs===cancel&&generation===AUTH_GENERATION;
+  function retire(art){
+    const job=jobs.get(art);
+    if(!job)return;
+    jobs.delete(art);
+    pending.delete(job);
+    clearTimeout(job.retry);
+    job.controller?.abort();
+    job.image?.remove();
+  }
+  function cancel(){
+    observer?.disconnect();
+    for(const art of jobs.keys())retire(art);
+    w.cancelThumbs=null;
+  }
+  function pump(){
+    while(current()&&active<WATCH_THUMB_LANES&&pending.size){
+      const job=pending.values().next().value;
+      pending.delete(job);
       active++;
-      const attempt=(retry)=>{
-        const img=new Image();img.decoding="async";
-        img.onload=()=>{if(art.isConnected){img.alt="";art.prepend(img);}active--;next();};
-        img.onerror=()=>{
-          if(retry&&WATCH===w){setTimeout(()=>{if(WATCH===w&&art.isConnected)attempt(false);else{active--;next();}},4000);return;}
-          art.classList.add("watch-art-missing");active--;next();
-        };
-        img.src=url;
-      };
-      attempt(true);
+      void load(job).finally(()=>{active--;pump();});
     }
-    if(!pending.length&&active===0)w.thumbLoading=false;
-  };
-  next();
+  }
+  async function load(job){
+    const {art,tile}=job;
+    const live=()=>current()&&art.isConnected&&jobs.get(art)===job;
+    if(!live())return;
+    // A retry spends its slot on dispatch, even if the viewer then scrolls away.
+    if(tile.retryAt)tile.exhausted=true;
+    const controller=job.controller=new AbortController();
+    // The server can spend 10 s waiting for a permit and 15 s extracting.
+    const deadline=setTimeout(()=>controller.abort(),30000);
+    let transient=true,objectUrl;
+    try{
+      // Video detail has no mtime. Revalidate even a fresh browser entry
+      // against the server's file id, size, mtime and chapter ETag. Shared
+      // uses a revision-bound locator and refuses extra query parameters.
+      const response=await fetch(tile.url,{cache:"no-cache",signal:controller.signal,
+        headers:TOKEN?{authorization:"Bearer "+TOKEN}:{},credentials:"omit",redirect:"error"});
+      if(response.status!==200||response.headers.get("content-type")!=="image/jpeg"){
+        transient=[202,408,429,500,502,503,504].includes(response.status);
+        controller.abort();
+      }else{
+        const blob=await response.blob();
+        if(!live())return;
+        controller.signal.throwIfAborted();
+        transient=false;
+        objectUrl=URL.createObjectURL(blob);
+        const img=new Image();
+        img.alt="";
+        controller.signal.addEventListener("abort",()=>img.removeAttribute("src"),{once:true});
+        img.src=objectUrl;
+        await img.decode();
+        if(!live())return;
+        controller.signal.throwIfAborted();
+        tile.retryAt=0;
+        tile.exhausted=false;
+        job.image=img;
+        art.prepend(img);
+        return;
+      }
+    }catch{
+      // A transport failure can recover. Malformed images keep the number.
+    }finally{
+      clearTimeout(deadline);
+      if(objectUrl)URL.revokeObjectURL(objectUrl);
+      job.controller=null;
+    }
+    if(!live())return;
+    if(transient&&!tile.exhausted){
+      tile.retryAt=performance.now()+4000;
+      schedule(job,4000);
+    }else{
+      tile.exhausted=true;
+      art.classList.add("watch-art-missing");
+      observer?.unobserve(art);
+      retire(art);
+    }
+  }
+  function schedule(job,delay){
+    if(delay<=0){pending.add(job);return;}
+    job.retry=setTimeout(()=>{
+      if(current()&&jobs.get(job.art)===job){pending.add(job);pump();}
+    },Math.ceil(delay));
+  }
+  function enqueue(art){
+    const tile=tiles.get(art);
+    if(jobs.has(art)||tile.exhausted)return;
+    const job={art,tile};
+    jobs.set(art,job);
+    schedule(job,tile.retryAt-performance.now());
+  }
+  const observer=typeof IntersectionObserver==="function"?new IntersectionObserver(entries=>{
+    if(!current())return;
+    for(const entry of entries){
+      if(entry.isIntersecting)enqueue(entry.target);
+      else retire(entry.target);
+    }
+    pump();
+  },{root:strip,rootMargin:small?"0px":"0px 50%"}):null;
+  w.cancelThumbs=cancel;
+  strip.querySelectorAll(".watch-chapter-art").forEach((art,i)=>{
+    tiles.set(art,{url:watchChapterThumbUrl(file,i),retryAt:0,exhausted:false});
+    if(observer)observer.observe(art);else enqueue(art);
+  });
+  pump();
 }
 function watchMarkChapter(){
   if(!WATCH?.page)return;
