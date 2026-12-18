@@ -2262,12 +2262,22 @@ jobs:
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
+          # Reuse needs the receipt and transcript only.
+          path: |
+            ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/receipt.json
+            ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/xcodebuild.log
           if-no-files-found: error
-          # About 300 MB per run. Held 90 days, they reached 29 GB on the forge's
-          # disk and kept growing; 14 is the server default every other evidence
-          # artifact uses. Native receipts adopt journeys from the last 14 days.
           retention-days: 14
+      - name: Preserve short-lived TV diagnostics
+        if: always() && needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: tv-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/screenshots
+            ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/navigation.xcresult
+          if-no-files-found: warn
+          retention-days: 3
       - name: Delete the run's simulators
         if: always() && needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
         run: |
