@@ -2963,6 +2963,7 @@ async fn prepare_window_cache(
 /// holds a stalled mount open. So this runs the extraction inside the caller's
 /// task, where dropping it reaches the ffmpeg child, and reports abortion as a
 /// different outcome from failure.
+#[allow(clippy::too_many_arguments)]
 async fn ensure_window_owned<F, Fut>(
     cached: PathBuf,
     dir: &Path,
