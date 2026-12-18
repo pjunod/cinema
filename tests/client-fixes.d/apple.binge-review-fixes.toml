@@ -1,0 +1,7 @@
+[[fixes]]
+id = "apple.binge-dialog-write-outlives-dialog"
+commits = ["ef7192b248a0537b63d708f9c56992925eb7ce05"]
+source = "clients/apple/Sources/BingeViews.swift"
+source_anchor = 'if self.request?.id == request.id { close() }'
+test = "clients/apple/Tests/BingeModelTests.swift"
+test_anchor = "func testADialogsWriteOutlivesItsDialogAndIsSaidWhereItWasOpened() async throws {"
