@@ -498,8 +498,12 @@ async fn probe_output(ffmpeg: &str, candidate: Candidate) -> Option<(Vec<u8>, Ve
     .await;
     match completed {
         Ok((Ok(status), Ok(media), Ok(trace))) if status.success() => Some((media, trace)),
-        // Dropping the child kills it; its keeper is held until it is reaped.
-        _ => None,
+        _ => {
+            // Give a wedged device a second to let go before the next cell;
+            // a child still unreaped after that is left to the reaper.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.kill()).await;
+            None
+        }
     }
 }
 

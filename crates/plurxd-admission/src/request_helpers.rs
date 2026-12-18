@@ -94,44 +94,86 @@ pub async fn admit_companion_helper(
 pub struct PermitKeeper<T: Send + Sync + 'static> {
     permit: Arc<T>,
     cleanup_unknown: AtomicBool,
+    /// Whether `bounded` children under this keeper must prove their whole
+    /// process group quiescent (Linux). Only a helper permit asks for it.
+    group_quiescence: bool,
 }
 
 /// A helper's one-thread permit, kept as [`PermitKeeper`] keeps any permit.
 pub type HelperPermitKeeper = PermitKeeper<TranscodePermit>;
 
 impl<T: Send + Sync + 'static> PermitKeeper<T> {
+    /// A keeper whose `bounded` children must also prove their process
+    /// group quiescent on Linux, as a helper's do.
     pub fn new(permit: T) -> Arc<Self> {
+        Self::with_group_quiescence(permit, true)
+    }
+
+    fn with_group_quiescence(permit: T, group_quiescence: bool) -> Arc<Self> {
         Arc::new(Self {
             permit: Arc::new(permit),
             cleanup_unknown: AtomicBool::new(false),
+            group_quiescence,
         })
     }
 
     /// Run `work` with `permit` as the task's original-work keeper: the
     /// permit is released once `work` is done (or dropped) and every child it
     /// spawned through a keeper-aware path has been reaped.
-    pub async fn scope<F: std::future::Future>(permit: T, work: F) -> F::Output {
-        let keeper: Arc<dyn OriginalWorkKeeper> = Self::new(permit);
-        plurx_core::process::bounded::with_original_work_keeper(keeper, work).await
+    ///
+    /// This keeper does not ask for group quiescence, so it never moves a
+    /// child onto the `bounded` primitive. A `bounded` child that is dropped
+    /// while scoped here reports `CollectorDropped`, and the permit is then
+    /// kept charged until the daemon restarts: scope only work that cancels
+    /// its bounded children cooperatively, or has none.
+    pub fn scope<F: std::future::Future>(
+        permit: T,
+        work: F,
+    ) -> tokio::task::futures::TaskLocalFuture<Arc<dyn OriginalWorkKeeper>, F> {
+        let keeper: Arc<dyn OriginalWorkKeeper> = Self::with_group_quiescence(permit, false);
+        plurx_core::process::bounded::with_original_work_keeper(keeper, work)
     }
 }
 
 impl<T: Send + Sync + 'static> OriginalWorkKeeper for PermitKeeper<T> {
-    fn retain_uncertainty(&self, _reason: OriginalWorkUncertainty) {
+    fn retain_uncertainty(&self, reason: OriginalWorkUncertainty) {
         if !self.cleanup_unknown.swap(true, Ordering::AcqRel) {
+            tracing::error!(
+                ?reason,
+                permit = std::any::type_name::<T>(),
+                "a child may outlive its admission; keeping the permit charged until restart"
+            );
             std::mem::forget(Arc::clone(&self.permit));
         }
     }
 
     #[cfg(target_os = "linux")]
     fn requires_group_quiescence(&self) -> bool {
-        true
+        self.group_quiescence
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scoped bundle must never divert a child onto the bounded primitive:
+    /// a dropped bounded child would make it forget the whole bundle.
+    #[tokio::test]
+    async fn a_scoped_permit_keeps_children_off_the_bounded_primitive() {
+        PermitKeeper::scope((), async {
+            let keeper = plurx_core::process::bounded::original_keeper().expect("scoped keeper");
+            #[cfg(target_os = "linux")]
+            assert!(!keeper.requires_group_quiescence());
+            let _ = keeper;
+        })
+        .await;
+        #[cfg(target_os = "linux")]
+        assert!(
+            PermitKeeper::new(()).requires_group_quiescence(),
+            "a helper's keeper still asks for group quiescence"
+        );
+    }
 
     #[tokio::test]
     async fn companion_helper_takes_one_thread_beside_fitting_work_and_releases_it() {
