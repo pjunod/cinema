@@ -155,7 +155,9 @@ BUILD_SPECS = {
     # Playback info also runs android-test's Kotlin compiler out of process
     # (one GRADLE_OPTS line; the gradlew line is unchanged); no native recipe
     # changes.
-    'Makefile': 'f351dc4f876092aced271ed663b01ea1f19f65e48fd34be789db3de0be6bd563',
+    # The HDR10+ delivered attribute adds its Node test to web-unit-check; no
+    # native recipe changes.
+    'Makefile': 'abb355c684c69ba20b2279c59b36796ad501e60fca82877a1d59fd67f1dedbb4',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
