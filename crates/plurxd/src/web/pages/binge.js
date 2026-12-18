@@ -12,10 +12,30 @@
 // - `supported: false`, a 404 or a 409 `no_external_ids` draws no binge UI at
 //   all, and nothing here ever holds up a page or playback.
 
-const BINGE={shows:new Map(),overview:null,people:null,peopleAt:0,seasons:new Map(),items:new Map(),poll:null,current:null,stripError:""};
+const BINGE={owner:null,shows:new Map(),seq:new Map(),overviewSeq:0,overview:null,people:null,peopleAt:0,seasons:new Map(),items:new Map(),poll:null,current:null,stripError:"",busy:new Set()};
 const BINGE_POLL_MS=30000;
 const BINGE_FRESH_MS=30000;
 const BINGE_PEOPLE_MS=300000;
+
+// ---- whose answers these are -------------------------------------------------
+/**
+ * Forget everything binge has read or drawn: on sign-out, on an account
+ * switch, and before the first read of a different person. Plans, invitations
+ * and names belong to the person signed in.
+ */
+function bingeRetire(){
+  bingeStopPoll();
+  BINGE.shows.clear(); BINGE.seq.clear(); BINGE.seasons.clear(); BINGE.items.clear(); BINGE.busy.clear();
+  BINGE.overviewSeq++;
+  Object.assign(BINGE,{owner:null,overview:null,people:null,peopleAt:0,current:null,stripError:""});
+  BINGE_HOME=null;
+  if(typeof closeUpNext==="function")closeUpNext(false);
+}
+/** Caches are one person's: a different `ME` starts them empty. */
+function bingeScope(){
+  const who=typeof ME!=="undefined"&&ME&&ME.id!=null?ME.id:null;
+  if(BINGE.owner!==who){ bingeRetire(); BINGE.owner=who; }
+}
 
 // ---- reads ------------------------------------------------------------------
 /** A read that means "no binge UI here", not a failure. @param {any} error */
@@ -24,23 +44,34 @@ function bingeQuietRefusal(error){
 }
 /** The last answer for a show, or null. @param {any} showId */
 function bingeCached(showId){
+  bingeScope();
   const hit=BINGE.shows.get(String(showId));
   return hit?hit.status:null;
 }
 /**
  * The show's plan, with the caller's own local state. A failed read keeps the
  * last answer (null when there is none), so a caller never waits on Curator.
+ * Reads of one show are sequenced: an answer that lands after a newer read
+ * of the same show began (a slow poll overtaken by a write's re-read) is
+ * stale. It is neither cached nor returned; the caller gets null, which every
+ * caller treats as "keep what is on screen".
  * @param {any} showId @param {{force?:boolean}} [options]
  */
 async function bingeShow(showId,{force=false}={}){
+  bingeScope();
   const key=String(showId), hit=BINGE.shows.get(key);
   if(!force&&hit&&Date.now()-hit.at<BINGE_FRESH_MS)return hit.status;
+  const seq=(BINGE.seq.get(key)||0)+1, owner=BINGE.owner;
+  BINGE.seq.set(key,seq);
+  const fresh=()=>BINGE.owner===owner&&BINGE.seq.get(key)===seq;
   try{
     const status=await api(`/binge/shows/${encodeURIComponent(key)}`);
+    if(!fresh())return null;
     BINGE.shows.set(key,{status,at:Date.now()});
     return status;
   }catch(error){
     if(error&&error.status===401)throw error;
+    if(!fresh())return null;
     if(bingeQuietRefusal(error)){
       const status={supported:false,reason:"no_show"};
       BINGE.shows.set(key,{status,at:Date.now()});
@@ -49,17 +80,30 @@ async function bingeShow(showId,{force=false}={}){
     return hit?hit.status:null;
   }
 }
-/** `GET /binge`: the caller's plans for Home, or the last answer. */
+/** An overview answer overtaken by a newer read: draw nothing from it. */
+const BINGE_STALE=Object.freeze({stale:true});
+/** `GET /binge`: the caller's plans for Home, or the last answer; `BINGE_STALE` when overtaken. */
 async function bingeOverview(){
-  try{ BINGE.overview=await api("/binge"); }
-  catch(error){ if(error&&error.status===401)throw error; }
+  bingeScope();
+  const seq=++BINGE.overviewSeq;
+  try{
+    const answer=await api("/binge");
+    if(seq!==BINGE.overviewSeq)return BINGE_STALE;
+    BINGE.overview=answer;
+  }catch(error){
+    if(error&&error.status===401)throw error;
+    if(seq!==BINGE.overviewSeq)return BINGE_STALE;
+  }
   return BINGE.overview;
 }
 /** Who the caller may invite (and whose names invitations carry). @returns {Promise<Array<{id:number, username:string}>>} */
 async function bingePeople(){
+  bingeScope();
+  const owner=BINGE.owner;
   if(BINGE.people&&Date.now()-BINGE.peopleAt<BINGE_PEOPLE_MS)return BINGE.people;
   try{
     const answer=await api("/binge/people");
+    if(BINGE.owner!==owner)return [];
     BINGE.people=answer&&Array.isArray(answer.people)?answer.people:[];
     BINGE.peopleAt=Date.now();
   }catch(error){ if(error&&error.status===401)throw error; }
@@ -117,8 +161,14 @@ function bingeBadgeSlot(ep){
 // ---- drawing ----------------------------------------------------------------
 /** @param {string} action @param {string} label @param {string} [cls] @param {string} [extra] */
 function bingeButton(action,label,cls="ghost sm",extra=""){
-  return `<button type="button" class="${cls}" data-binge-action="${esc(action)}" onclick="bingeAct(this,'${esc(action)}')"${extra}>${esc(label)}</button>`;
+  // A write in flight keeps its button disabled through every repaint, so a
+  // poll that lands meanwhile cannot re-enable it for a second submit.
+  const invite=/data-binge-invite="([^"]*)"/.exec(extra);
+  const busy=BINGE.busy.has(bingeBusyKey(action,invite?invite[1]:""))?" disabled":"";
+  return `<button type="button" class="${cls}" data-binge-action="${esc(action)}" onclick="bingeAct(this,'${esc(action)}')"${extra}${busy}>${esc(label)}</button>`;
 }
+/** The in-flight key of a strip write. @param {string} action @param {string} [invite] */
+function bingeBusyKey(action,invite=""){ return invite?`${action}:${invite}`:action; }
 /**
  * The strip above the season or episode list, by role (PHASE3-PLAN §2.1).
  * @param {any} status @param {{me?:any, people?:any[], now?:number, error?:string, showTitle?:string}} [options]
@@ -148,7 +198,7 @@ function bingeStripHtml(status,{me=null,people=[],now=Math.floor(Date.now()/1000
       if(status.state!=="declined")actions.push(bingeButton("start",bingeText("act.start"),"binge-primary"));
       break;
     case "starting":{
-      const start=local.starting.find(s=>s&&!s.leaving&&!s.accepted)||{};
+      const start=local.starting.find(s=>s&&!s.leaving)||{};
       lines.push(pending(bingeText("local.starting")));
       if(start.from)lines.push(`<p class="binge-line">${esc(bingeText("local.from",{s:start.from.season,e:start.from.episode}))}</p>`);
       actions.push(bingeButton("withdraw",bingeText("act.withdraw")));
@@ -267,12 +317,19 @@ function bingePaint(ctx,status){
   const strip=document.getElementById("binge-strip");
   if(strip){
     const html=bingeStripHtml(status,{me:ME,people,error:BINGE.stripError||"",showTitle:ctx.showTitle});
-    const before=strip.getBoundingClientRect();
+    // Measure what follows the strip, not the strip: a hidden or empty strip
+    // has no box, so its own rect cannot say whether it is above the view.
+    // Compensate only when that content already started above the viewport
+    // (the strip is wholly out of sight above it), by however far it moved.
+    const anchor=bingeScrollAnchor(strip);
+    const before=anchor?anchor.getBoundingClientRect().top:null;
     const hadFocus=strip.contains(document.activeElement);
     bingeMorph(strip,html);
     strip.hidden=!html;
-    const after=strip.getBoundingClientRect();
-    if(before.bottom<=0&&after.height!==before.height)window.scrollBy(0,after.height-before.height);
+    if(anchor&&before!==null&&before<0){
+      const moved=anchor.getBoundingClientRect().top-before;
+      if(moved)window.scrollBy(0,moved);
+    }
     if(hadFocus&&!strip.contains(document.activeElement))bingeFocusFallback();
   }
   for(const slot of Array.from(document.querySelectorAll("[data-binge-ep]"))){
@@ -289,6 +346,15 @@ function bingePaint(ctx,status){
       if(first)first.focus({preventScroll:true});
     }
   }
+}
+/** The first laid-out element after the strip, in document order. @param {Element} strip */
+function bingeScrollAnchor(strip){
+  for(let node=/** @type {Element|null} */(strip);node&&node.id!=="main";node=node.parentElement){
+    for(let next=node.nextElementSibling;next;next=next.nextElementSibling){
+      if(next.getClientRects().length)return next;
+    }
+  }
+  return null;
 }
 /** Focus's next home when the control it was on is gone. */
 function bingeFocusFallback(){
@@ -323,7 +389,7 @@ async function paintBingeStrip(id,generation=PAGE_RENDER_GENERATION){
   };
   try{ await refresh(false); }catch(error){ return; }
   if(!here())return;
-  bingeStartPoll(`show:${ctx.pageId}`,here,()=>refresh(true));
+  bingeStartPoll(`show:${ctx.pageId}:${generation}`,here,()=>refresh(true));
 }
 /** After a layout change re-drew the page: fill the new slots from the cache. @param {any} page */
 function bingeRepaint(page){
@@ -346,9 +412,11 @@ function bingeStopPoll(){
  * @param {string} key @param {() => boolean} alive @param {() => Promise<void>} tick
  */
 function bingeStartPoll(key,alive,tick){
-  if(BINGE.poll&&BINGE.poll.key===key)return;
+  // Reuse a poll only while it still serves a page on screen: a re-render of
+  // the same item (player close, edit save, A → B → A) has a new liveness.
+  if(BINGE.poll&&BINGE.poll.key===key&&BINGE.poll.alive())return;
   bingeStopPoll();
-  const poll={key,busy:false,timer:0,onVisible:()=>{}};
+  const poll={key,alive,busy:false,timer:0,onVisible:()=>{}};
   const run=async()=>{
     if(BINGE.poll!==poll)return;
     if(!alive()){ bingeStopPoll(); return; }
@@ -392,6 +460,9 @@ async function bingeAct(button,action){
   const invite=button.dataset.bingeInvite||"";
   BINGE.stripError="";
   const run=async(op,path,body=null,method="POST",after=null)=>{
+    const busy=bingeBusyKey(action,invite);
+    if(BINGE.busy.has(busy))return;
+    BINGE.busy.add(busy);
     if(button instanceof HTMLButtonElement)button.disabled=true;
     try{
       await bingeWrite(path,body,method);
@@ -401,6 +472,12 @@ async function bingeAct(button,action){
       if(error&&error.status===401)return;
       await bingeStripRefused(error,op);
     }finally{
+      BINGE.busy.delete(busy);
+      // The re-read above may have painted while busy: enable whichever
+      // button now carries this action.
+      for(const el of Array.from(document.querySelectorAll(`[data-binge-action="${action}"]`))){
+        if(el instanceof HTMLButtonElement&&(!invite||el.dataset.bingeInvite===invite))el.disabled=false;
+      }
       if(button.isConnected&&button instanceof HTMLButtonElement)button.disabled=false;
     }
   };
@@ -698,6 +775,7 @@ async function bingeConfirm(button,kind){
 async function bingeHomeRail(){
   let overview=null;
   try{ overview=await bingeOverview(); }catch(error){ return null; }
+  if(overview===BINGE_STALE)return BINGE_STALE;
   if(!overview||overview.supported===false)return null;
   const local=bingeLocal(overview);
   const plans=Array.isArray(overview.plans)?overview.plans:[];
@@ -757,13 +835,17 @@ async function bingeHomeRefresh(){
   const home=BINGE_HOME;
   if(!home||!home.alive())return;
   const value=await bingeHomeRail();
-  if(!home.alive())return;
+  if(!home.alive()||BINGE_HOME!==home||value===BINGE_STALE)return;
   home.page.binge=value;
   const slot=document.querySelector('[data-home-slot="binging"]');
   if(!slot)return;
   const hadFocus=slot.contains(document.activeElement);
   bingeMorph(slot,bingeRailHtml(value));
+  // The morph syncs class attributes from fresh markup, which drops the arrow
+  // state (can-l/can-r) a wired rail box carries; wire new boxes and re-sync
+  // the kept ones.
   if(typeof wireRails==="function")wireRails();
+  if(typeof railSync==="function")for(const box of Array.from(slot.querySelectorAll(".railbox")))railSync(box);
   if(hadFocus&&!slot.contains(document.activeElement)){
     const first=/** @type {HTMLElement|null} */(slot.querySelector(".binge-card")||document.querySelector("#main .home-customize button"));
     if(first)first.focus({preventScroll:true});

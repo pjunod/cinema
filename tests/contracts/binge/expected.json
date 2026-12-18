@@ -34,6 +34,16 @@
       "state_line": "Waiting for Paul to approve", "waiting_line": "Waiting for approval", "pause": null,
       "up_next": {"next": {"season": 1, "episode": 1, "playable": true}, "state": "ready", "line": "Up next", "reason": null, "can_skip": false}
     },
+    "show-start-accepted": {
+      "role": "starting", "member_state": null, "can_end": true, "can_skip": false,
+      "state_line": "Waiting for Paul to approve", "waiting_line": "Waiting for approval", "pause": null,
+      "up_next": {"next": {"season": 1, "episode": 1, "playable": false}, "state": "unavailable", "line": "Not available yet", "reason": "Searching", "can_skip": false}
+    },
+    "show-waiting-group-outsider": {
+      "role": "outsider", "member_state": null, "can_end": false, "can_skip": false,
+      "state_line": "Binging · keeping 3 episodes ready", "waiting_line": "Waiting for sam to catch up", "pause": null,
+      "up_next": {"next": {"season": 1, "episode": 10, "playable": false}, "state": "unavailable", "line": "Not available yet", "reason": "Not downloaded yet", "can_skip": false}
+    },
     "show-starting": {
       "role": "starting", "member_state": null, "can_end": false, "can_skip": false,
       "state_line": null, "waiting_line": null, "pause": null,

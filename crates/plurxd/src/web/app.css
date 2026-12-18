@@ -4917,6 +4917,11 @@ a.binge-card{display:block;color:inherit;text-decoration:none}
 .upnext-reason{margin:4px 0 0;color:var(--muted);font-size:14px}
 .upnext-bar{margin-top:10px;height:6px;border-radius:999px;background:var(--panel2);overflow:hidden}
 .upnext-bar i{display:block;height:100%;background:var(--accent)}
+.upnext-actions{position:sticky;bottom:0;background:var(--panel)}
+.upnext.is-compact{left:8px;right:8px;bottom:8px;width:auto;max-height:calc(100% - 16px);padding:10px 12px}
+.upnext.is-compact .upnext-title{margin:2px 0 4px;font-size:15px}
+.upnext.is-compact .upnext-bar{margin-top:6px}
+.upnext.is-compact .upnext-actions{margin-top:8px}
 @media(max-width:700px){
   .upnext{left:16px;right:16px;width:auto;bottom:calc(env(safe-area-inset-bottom,0px) + 120px)}
   .binge-strip{padding:10px 12px}

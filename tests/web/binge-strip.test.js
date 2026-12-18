@@ -209,3 +209,85 @@ test("Home orders and names the rail like the other built-in rows", () => {
   const home = fs.readFileSync(path.join(WEB, "pages/home.js"), "utf8");
   assert.match(home, /bingeWatchHome\(page,current\)/);
 });
+
+// ---- adversarial review of PR-W ----------------------------------------------
+
+test("a re-render of the same item gets a live poll, not the dead one", () => {
+  const ctx = context();
+  let oldAlive = true;
+  ctx.bingeStartPoll("show:100:1", () => oldAlive, async () => {});
+  const first = ctx.$BINGE.poll;
+  ctx.bingeStartPoll("show:100:1", () => true, async () => {});
+  assert.equal(ctx.$BINGE.poll, first, "a poll still serving its page is kept");
+  oldAlive = false;   // the player closed, an edit saved, or A -> B -> A re-rendered
+  ctx.bingeStartPoll("show:100:1", () => true, async () => {});
+  assert.notEqual(ctx.$BINGE.poll, first, "a poll whose page is gone is replaced");
+  assert.equal(ctx.$BINGE.poll.alive(), true);
+  assert.match(fs.readFileSync(path.join(WEB, "pages/binge.js"), "utf8"), /bingeStartPoll\(`show:\$\{ctx\.pageId\}:\$\{generation\}`/,
+    "each render's poll is keyed by its generation");
+});
+
+test("a slow read overtaken by a newer one is neither cached nor painted", async () => {
+  const pending = [];
+  const ctx = context({api: path => new Promise(resolve => pending.push({path, resolve}))});
+  const slow = ctx.bingeShow("100", {force: true});      // the poll
+  const reread = ctx.bingeShow("100", {force: true});    // the write's re-read
+  pending[1].resolve({supported: true, state: "active", tag: "after-write", local: {}});
+  assert.equal((await reread).tag, "after-write");
+  pending[0].resolve({supported: true, state: "none", tag: "before-write", local: {}});
+  assert.equal(await slow, null, "the overtaken answer is dropped");
+  assert.equal(ctx.bingeCached("100").tag, "after-write", "and never replaces the newer one");
+  const home = ctx.bingeOverview(), again = ctx.bingeOverview();
+  pending[3].resolve({supported: true, plans: [], tag: "new"});
+  pending[2].resolve({supported: true, plans: [], tag: "old"});
+  assert.equal((await again).tag, "new");
+  assert.equal((await home).stale, true, "an overtaken overview is marked stale, and Home keeps its rail");
+  assert.equal(ctx.$BINGE.overview.tag, "new");
+});
+
+test("binge forgets one person's plans before another person's first read", async () => {
+  const ctx = context({api: async () => ({supported: true, state: "active", local: {}, plans: [], people: [{id: 4, username: "jo"}]})});
+  await ctx.bingeShow("100");
+  await ctx.bingeOverview();
+  await ctx.bingePeople();
+  ctx.$BINGE.current = {ctx: {}, status: {}};
+  assert.ok(ctx.bingeCached("100"));
+  ctx.ME = {id: 3, is_admin: false};   // another account on this browser
+  assert.equal(ctx.bingeCached("100"), null);
+  assert.equal(ctx.$BINGE.overview, null);
+  assert.equal(ctx.$BINGE.people, null);
+  assert.equal(ctx.$BINGE.current, null);
+  await ctx.bingeShow("100");
+  ctx.bingeRetire();
+  assert.equal(ctx.bingeCached("100"), null, "sign-out empties every cache");
+  const auth = fs.readFileSync(path.join(WEB, "core/auth.js"), "utf8");
+  const end = auth.slice(auth.indexOf("function clearLocalSession"), auth.indexOf("stopLiveTv()"));
+  assert.match(end, /bingeRetire\(\)/, "sign-out retires binge");
+  assert.equal((auth.match(/if\(typeof bingeRetire==="function"\)bingeRetire\(\);\n      TOKEN=r\.token;/g) || []).length, 2,
+    "both sign-in paths retire the previous person's binge state");
+});
+
+test("a write in flight keeps its button disabled through any repaint", () => {
+  const ctx = context();
+  const strip = () => ctx.bingeStripHtml(fixture("show-starting"), {me: {id: 2}});
+  assert.doesNotMatch(strip(), /data-binge-action="withdraw"[^>]*disabled/);
+  ctx.$BINGE.busy.add("withdraw");
+  assert.match(strip(), /data-binge-action="withdraw"[^>]*disabled>/, "a poll's markup carries disabled while the write runs");
+  const member = ctx.bingeStripHtml(fixture("show-member-active"), {me: {id: 2}});
+  assert.doesNotMatch(member, /data-binge-action="take_back"[^>]*disabled/);
+  ctx.$BINGE.busy.add("take_back:inv-9");
+  assert.match(ctx.bingeStripHtml(fixture("show-member-active"), {me: {id: 2}}), /data-binge-invite="inv-9"[^>]*disabled>/);
+});
+
+test("the starter of a plan Curator accepted but the poller has not absorbed sees only Withdraw", () => {
+  const ctx = context();
+  const html = ctx.bingeStripHtml(fixture("show-start-accepted"), {me: {id: 2}});
+  assert.deepEqual(actions(html), ["withdraw"], "never Start again (409) or Ask to join");
+});
+
+test("a Home re-read keeps the rail's scroll arrows", () => {
+  const source = fs.readFileSync(path.join(WEB, "pages/binge.js"), "utf8");
+  const refresh = source.slice(source.indexOf("async function bingeHomeRefresh"), source.indexOf("function openBingeInvitation"));
+  assert.match(refresh, /bingeMorph\(slot,[\s\S]*wireRails\(\)[\s\S]*railSync\(box\)/, "kept rail boxes are re-synced after the morph");
+  assert.match(refresh, /value===BINGE_STALE\)return/, "an overtaken read never repaints the rail");
+});

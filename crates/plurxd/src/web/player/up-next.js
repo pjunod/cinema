@@ -20,6 +20,8 @@ const UP_NEXT_COUNTDOWN_SEC=10;
 const UP_NEXT_POLL_SEC=30;
 /** @type {any} */
 let UP_NEXT=null;
+/** Below this player height the card goes compact (see upNextFit). */
+const UP_NEXT_COMPACT_PX=480;
 
 /** The show an episode page belongs to. @param {any} page */
 function upNextShowId(page){
@@ -126,6 +128,7 @@ function upNextRender(card,focus=false){
   if(typeof bingeMorph==="function")bingeMorph(card.el,html);else card.el.innerHTML=html;
   const changed=card.state!==view.state;
   card.state=view.state;
+  upNextFit(card);
   // Focus goes into the card when it opens or its state changes under the
   // viewer's focus; a countdown tick or a poll keeps the focused button.
   const keep=focused?/** @type {HTMLElement|null} */(card.el.querySelector(`[data-upnext-action="${focused}"]`)):null;
@@ -134,10 +137,24 @@ function upNextRender(card,focus=false){
     if(first)first.focus({preventScroll:true});
   }else if(focused&&keep&&document.activeElement!==keep)keep.focus({preventScroll:true});
 }
+/**
+ * A player smaller than the full screen (watch-and-browse, a phone) has no
+ * room above its control bar: the card then covers the picture's lower edge
+ * instead, compact, so its actions stay inside the player and on screen.
+ * Re-measured every second, since the player can change size under the card.
+ * @param {any} card
+ */
+function upNextFit(card){
+  const host=card.el&&card.el.parentElement;
+  if(!host||!card.el.classList||typeof host.getBoundingClientRect!=="function")return;
+  const height=host.getBoundingClientRect().height;
+  card.el.classList.toggle("is-compact",height>0&&height<UP_NEXT_COMPACT_PX);
+}
 /** One second of the card's life. @param {any} card */
 function upNextTick(card){
   if(UP_NEXT!==card)return;
   if(!card.continuation()){ closeUpNext(false); return; }
+  upNextFit(card);
   card.ticks++;
   if(card.ticks%UP_NEXT_POLL_SEC===0&&!document.hidden)upNextRefresh(card,true);
   if(card.countdown==null||card.busy)return;

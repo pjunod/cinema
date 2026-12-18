@@ -186,11 +186,12 @@ function bingeRole(status,me){
   // A start the person withdrew, or a plan they are leaving, is pending:
   // nothing else may be offered until Curator has taken it back.
   if(local.leaving.length||local.starting.some(s=>s&&s.leaving))return "leaving";
-  // A start Curator has not answered yet. Once it has, the read names the
-  // plan and the person is a member.
-  if(local.starting.some(s=>s&&!s.leaving&&!s.accepted))return "starting";
   if(local.joined.length)return "member";
   if(local.asked.length)return "asked";
+  // A start that is not yet a membership: unanswered, or accepted by Curator
+  // but not yet absorbed into `joined` by the plan poller. Either way the
+  // person started this plan, so Start and Ask to join must not be offered.
+  if(local.starting.some(s=>s&&!s.leaving))return "starting";
   if(local.invitations.length)return "invited";
   if(bingePlanOpen(status.state))return "outsider";
   return "no_plan";
@@ -350,7 +351,10 @@ function bingeUpNextState(status,next,me,people=[]){
   const ready={state:/** @type {"ready"} */("ready"),line:bingeText("upnext.kicker"),reason:null,pct:null,canSkip:false,countdown:true};
   if(next.playable)return ready;
   const entry=usable&&next.season>0?bingeEpisodeState(usable,next.season,next.episode):null;
-  if(usable&&usable.waiting==="group"&&!(entry&&(entry.state==="ready"||entry.state==="kept"))){
+  // Waiting for the group is the plan holding *this person's* next episode, so
+  // only someone in the plan (or asking to be) is told to wait for it.
+  const inPlan=!!usable&&["member","asked"].includes(bingeRole(usable,me));
+  if(inPlan&&usable.waiting==="group"&&!(entry&&(entry.state==="ready"||entry.state==="kept"))){
     const who=bingeNameText(bingeNames(usable,usable.waiting_for||[],people));
     return {state:"group",line:who?bingeText("upnext.group",{names:who}):bingeText("upnext.group_unknown"),
       reason:null,pct:null,canSkip:false,countdown:false};
