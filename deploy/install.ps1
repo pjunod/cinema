@@ -21,13 +21,21 @@
 
 .PARAMETER Binary
   A prebuilt plurxd.exe, or the plurxd-windows-x86_64.zip release archive.
-  Without it the script runs `cargo build --locked --release -p plurxd --features cluster`.
+  Without it the script builds plurxd from this checkout: SQLite-only, or with
+  `--features cluster` when scripts/plurxd-variant finds cluster configuration
+  or cluster storage for this installation (see -Variant).
 
 .PARAMETER InstallDir
   Where plurxd.exe lives. Default: C:\Program Files\plurx
 
 .PARAMETER ConfigDir
   Where plurx.toml lives. Default: %ProgramData%\plurx
+
+.PARAMETER Variant
+  Which plurxd to build: auto (default, or PLURXD_VARIANT), standalone or
+  cluster. Auto asks scripts/plurxd-variant, which needs Python; without it a
+  machine that already has a config or data directory builds cluster, because
+  only a cluster build can open every existing installation.
 
 .PARAMETER DryRun
   Print every command instead of running it.
@@ -37,6 +45,8 @@ param(
   [string]$Binary = '',
   [string]$InstallDir = (Join-Path $env:ProgramFiles 'plurx'),
   [string]$ConfigDir = (Join-Path $env:ProgramData 'plurx'),
+  [ValidateSet('auto', 'standalone', 'cluster', '')]
+  [string]$Variant = '',
   [switch]$Uninstall,
   [switch]$DryRun
 )
@@ -97,6 +107,32 @@ if (-not $DryRun -and -not (Test-Admin)) {
   exit $elevated.ExitCode
 }
 
+# Standalone plurxd is SQLite-only; cluster support is compiled in only for an
+# installation configured for a cluster (scripts/plurxd-variant decides, and
+# says why). The service's data stays under %ProgramData%\plurx\data unless
+# the config names another directory.
+function Select-Variant {
+  if ($Variant -ne '') { $env:PLURXD_VARIANT = $Variant }
+  $dataDir = Join-Path $ConfigDir 'data'
+  $python = $null
+  foreach ($candidate in @(@('py', '-3'), @('python3'), @('python'))) {
+    if (Get-Command $candidate[0] -ErrorAction SilentlyContinue) { $python = $candidate; break }
+  }
+  if ($python) {
+    $arguments = @($python | Select-Object -Skip 1) + @((Join-Path $root 'scripts\plurxd-variant'), '--default-data-dir', $dataDir)
+    if (Test-Path $config) { $arguments += @('--config', $config) }
+    $answer = (& $python[0] @arguments).Trim()
+    if ($LASTEXITCODE -ne 0 -or @('standalone', 'cluster') -notcontains $answer) { Fail "scripts/plurxd-variant answered '$answer'" }
+    return $answer
+  }
+  if (@('standalone', 'cluster') -contains $env:PLURXD_VARIANT) { return $env:PLURXD_VARIANT }
+  if ((Test-Path $config) -or (Test-Path $dataDir)) {
+    Say "no Python to inspect the existing $ConfigDir; building cluster support so any existing installation still opens (pass -Variant standalone to override)"
+    return 'cluster'
+  }
+  return 'standalone'
+}
+
 function Resolve-Binary {
   if ($Binary -ne '') {
     if (-not (Test-Path $Binary)) { Fail "no such file: $Binary" }
@@ -116,9 +152,11 @@ function Resolve-Binary {
   if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     Fail 'cargo is not on PATH; install the Rust toolchain from rust-toolchain.toml, or pass -Binary <plurxd.exe or release zip>'
   }
+  $features = @()
+  if ((Select-Variant) -eq 'cluster') { $features = @('--features', 'cluster') }
   Say "building plurxd (release, --locked) in $root"
   Push-Location $root
-  try { Invoke-Step 'cargo' @('build', '--locked', '--release', '-p', 'plurxd', '--features', 'cluster') }
+  try { Invoke-Step 'cargo' (@('build', '--locked', '--release', '-p', 'plurxd') + $features) }
   finally { Pop-Location }
   $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
   $built = Join-Path $targetDir 'release\plurxd.exe'

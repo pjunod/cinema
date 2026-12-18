@@ -92,6 +92,18 @@ def ensure_rust_toolchain():
     return rustc
 
 
+def plurxd_features(home=None):
+    """SQLite-only unless this installation is configured for a cluster (scripts/plurxd-variant)."""
+    support = (home or Path.home()) / "Library/Application Support/plurx"
+    command = [sys.executable, str(ROOT / "scripts/plurxd-variant"), "--default-data-dir", str(support)]
+    if (support / "plurx.toml").is_file():
+        command += ["--config", str(support / "plurx.toml")]
+    variant = subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
+    if variant not in ("standalone", "cluster"):
+        raise ValueError(f"scripts/plurxd-variant answered {variant!r}")
+    return ["--features", "cluster"] if variant == "cluster" else []
+
+
 def load_recipe(name):
     loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(ROOT / "scripts" / name))
     spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -250,7 +262,7 @@ def build(args):
         build_target = ROOT / build_target
     binary = args.binary.absolute() if args.binary else build_target / "release/plurxd"
     if not args.binary:
-        run([cargo, "build", "--locked", "--release", "-p", "plurxd", "--features", "cluster"], cwd=ROOT, env=env)
+        run([cargo, "build", "--locked", "--release", "-p", "plurxd", *plurxd_features()], cwd=ROOT, env=env)
     verify_identity(binary, source_commit)
     version = re.search(r'^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', (ROOT / "Cargo.toml").read_text(), re.M).group(1)
     destination.parent.mkdir(parents=True, exist_ok=True)
