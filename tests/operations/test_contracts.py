@@ -796,7 +796,15 @@ assert.equal(context.ACT_TIMER, null);
     def test_compose_keeps_identity_data_and_host_ports_explicit(self):
         compose = read("deploy/docker-compose.yml")
         self.assertRegex(compose, r"(?m)^name: plurx$")
-        self.assertIn('${PLURX_DATA:-/srv/plurx}:/var/lib/plurx', compose)
+        self.assertIn(
+            "      - type: bind\n"
+            "        source: ${PLURX_DATA:-/srv/plurx}\n"
+            "        target: /var/lib/plurx\n"
+            "        bind:\n"
+            "          create_host_path: false\n",
+            compose,
+        )
+        self.assertNotIn(':/var/lib/plurx\n', compose)
         self.assertIn('${PLURX_HTTP_PORT:-32400}:32400', compose)
         self.assertIn('${PLURX_GDM_PORT:-32414}:32414/udp', compose)
         self.assertIn('user: "${PUID:-1000}:${PGID:-1000}"', compose)
