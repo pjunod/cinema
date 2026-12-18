@@ -1455,10 +1455,31 @@ pub(super) fn rewind_watch_signals_to_v160(conn: &rusqlite::Connection) {
     .expect("remove watch signals");
 }
 
+/// Step the v166 watch-signal object set (version 3) back: its insert and
+/// update triggers go and the marker returns to version 2. The version-2
+/// bodies are not restored, because every caller continues past v163, whose
+/// rewind drops them; triggers hold no data.
+fn rewind_watch_signal_v3_to_v165(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("watch signal v3 ordinal");
+    if version != 166 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP TRIGGER watch_signal_insert; \
+         DROP TRIGGER watch_signal_update; \
+         UPDATE watch_signal_schema SET version=2; \
+         PRAGMA user_version=165;",
+    )
+    .expect("remove watch signal version 3");
+}
+
 /// Step the v165 binge object set (version 3) back to version 2: the start
 /// intents (which must be empty: they record what Curator was told), their
 /// triggers and index go and the v164 user-delete trigger returns.
 fn rewind_binge_v3_to_v164(conn: &rusqlite::Connection) {
+    rewind_watch_signal_v3_to_v165(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("binge v3 ordinal");
@@ -1526,7 +1547,8 @@ fn rewind_binge_v2_to_v163(conn: &rusqlite::Connection) {
 /// triggers and the `anon_user` lane key go, the published lane index
 /// returns, and the marker returns to version 1. The version-1 trigger
 /// bodies are not restored, because every caller continues past v161, whose
-/// rewind drops them; triggers hold no data.
+/// rewind drops them; triggers hold no data. `IF EXISTS`: the v166 rewind
+/// already removed the insert and update triggers.
 fn rewind_watch_signal_v2_to_v162(conn: &rusqlite::Connection) {
     rewind_binge_v2_to_v163(conn);
     let version = conn
@@ -1536,8 +1558,8 @@ fn rewind_watch_signal_v2_to_v162(conn: &rusqlite::Connection) {
         return;
     }
     conn.execute_batch(
-        "DROP TRIGGER watch_signal_insert; \
-         DROP TRIGGER watch_signal_update; \
+        "DROP TRIGGER IF EXISTS watch_signal_insert; \
+         DROP TRIGGER IF EXISTS watch_signal_update; \
          DROP TRIGGER watch_signal_user_delete; \
          DROP TRIGGER watch_signal_user_leave; \
          DROP INDEX watched_outbox_head; \

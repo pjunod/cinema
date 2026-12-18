@@ -1859,6 +1859,9 @@ mod tests {
             // v165 adds the start intents. The shared binge v2 rewind steps
             // it back first.
             "CREATE TABLE IF NOT EXISTS binge_start_intent",
+            // v166 replaces two watch-signal triggers. The shared binge v3
+            // rewind steps it back first.
+            "INSERT INTO watch_signal_schema(singleton, version) VALUES (1, 3)",
         ];
 
         assert!(

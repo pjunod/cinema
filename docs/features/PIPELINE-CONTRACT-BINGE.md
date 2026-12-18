@@ -97,6 +97,11 @@ nothing. `unwatched` comes only from a manual unmark.
 - **`holder`** (built at `started` and `watched`) is for anyone not in the
   plan, on a show with an open plan.
   - It carries show ids, season, episode, `at`, `holder_ref` and `finished`.
+  - It is sent only for a regular episode: season and episode both 1 or
+    later. Curator answers a holder with no `holder_ref`, or a season or
+    episode below 1, with a 400, since specials never enter a plan (ADR 0033
+    §3), so cinema queues none for a special or an unnumbered episode
+    (watch-signal object set version 3, SQLite v166).
   - It is sent at `started`, then at most every 24 h while their progress
     moves, and with `finished: true` at the end (the 24 h refresh, and a
     catch-up for a `started` sent before their `holder_ref` existed, are
@@ -202,7 +207,10 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
   lowest plan.
 - Anyone else on a plan's show gets a `holder` at `started` (`finished:
   false`) and `watched` (`finished: true`), whatever the setting, if a
-  `holder_ref` exists. Its body has no `user`, `user_id` or `seq`.
+  `holder_ref` exists and the episode is a regular one (season and episode
+  both 1 or later; object set version 3, SQLite v166, which replaces only
+  the insert and update triggers; version 2 also queued specials, which
+  Curator refused). Its body has no `user`, `user_id` or `seq`.
   `binge_holder_sent` records each one queued. A holder who starts and then
   unmarks the episode sends nothing more: the hold stays until Curator's
   21-day lapse.
@@ -350,7 +358,8 @@ object set version 3, SQLite v165):
   watching through, progress in the last 21 days, when none was ever
   queued (their `started` came before their `holder_ref`), or when the last
   is 24 hours old and their progress moved since. A repeat, or a second
-  lease owner, queues nothing.
+  lease owner, queues nothing. Like the triggers, it skips a special or an
+  unnumbered episode, which Curator refuses.
 - **Holder refs** are merged, not replaced: the set computed for every user
   and open plan is compared with the stored refs, and only the missing ones
   are inserted (none, nothing is written), so a set computed before another
