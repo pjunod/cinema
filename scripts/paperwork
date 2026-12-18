@@ -67,8 +67,8 @@ TEST_RULES: tuple[tuple[str, str, str], ...] = (
     (
         "test_status_page_shape",
         "STATUS.md stays short and indexes the sections moved out of it",
-        "move the oldest status.d/ entries verbatim into their subject folder's STATUS-HISTORY.md, "
-        "delete their files and add one row each to status.d/INDEX.md (status.d/README.md)",
+        "move the oldest docs/status/ entries verbatim into their subject folder's STATUS-HISTORY.md, "
+        "delete their files and add one row each to docs/status/INDEX.md (docs/status/README.md)",
     ),
     (
         "test_status_pr_claims",
@@ -457,6 +457,18 @@ def check_folded_pages(base: str, paths: list[str], title: str) -> Result:
     if not (by_fold or cutover or _is_release_cut(base, paths)):
         forks = fork_points(base)
         for item in fold.FOLDS:
+            if item.page in paths and not any(_at(fork, item.page) for fork in forks):
+                # The page is new at this path: its fold moved (the root layout
+                # cleanup moved STATUS.md). Nothing to conflict with yet, so it
+                # only has to be exactly the fold of its folder already.
+                try:
+                    stale = item.page in fold.changes(ROOT)[0]
+                except fold.FoldError:
+                    stale = False  # reported above
+                if stale:
+                    problems.append(f"{item.page} is new here but is not the fold of {item.source}; "
+                                    "run `scripts/fold --write`")
+                continue
             if item.page in paths:
                 # An edit by hand shows against every fork; what only one lacks, a merge brought.
                 found = [item.guard(_at(fork, item.page), _at(None, item.page)) for fork in forks]
@@ -542,7 +554,7 @@ def print_list() -> None:
     print("  catalog            every governed file maps to a functionality point")
     print("  Regression-Test    fix(/perf( commits need `Regression-Test:` lines in the PR description")
     print("  Changelog          PRs into main carry `Changelog:` lines in the description; CHANGELOG.md is release-only")
-    print("  folded pages       STATUS.md is generated; new client-fixes rows go in tests/client-fixes.d/")
+    print("  folded pages       docs/status/STATUS.md is generated; new client-fixes rows go in tests/client-fixes.d/")
     print("  mobile versions    marketing versions match; build numbers derived, never stored")
     print("  corrective history anchor rows, mappings and landing lines: the merge with main, minus main's own errors")
     for module, guard, hint in TEST_RULES:

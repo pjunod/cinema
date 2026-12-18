@@ -687,8 +687,7 @@
       "id_prefix": "operations:test_status_pr_claims.StatusPullRequestClaimCase.test_no_status_page_calls_a_merged_pull_request_open",
       "inputs": [
         "validation/status_pr_claims.py",
-        "STATUS.md",
-        "status.d/**",
+        "docs/status/**",
         "docs/**"
       ],
       "reason": "Actual status-page subject/history scanner.",
@@ -4648,16 +4647,16 @@
       "id_prefix": "operations:test_status_page_shape.StatusPageShapeCase.test_status_md_stays_short",
       "inputs": [
         "scripts/fold",
-        "status.d/**",
+        "docs/status/**",
         "tests/operations/test_status_pr_claims.py"
       ],
-      "reason": "Renders STATUS.md from status.d/ with scripts/fold and counts its lines; the sibling import supplies constants only."
+      "reason": "Renders docs/status/STATUS.md from docs/status/ with scripts/fold and counts its lines; the sibling import supplies constants only."
     },
     {
       "id_prefix": "operations:test_status_page_shape.StatusPageShapeCase.test_every_document_the_index_rows_link_to_is_a_guarded_status_page",
       "inputs": [
         "scripts/fold",
-        "status.d/INDEX.md",
+        "docs/status/INDEX.md",
         "tests/operations/test_status_pr_claims.py",
         "docs/ci/STATUS-HISTORY.md",
         "docs/clients/STATUS-HISTORY.md",
@@ -4666,7 +4665,7 @@
         "docs/playback-control/STATUS-HISTORY.md",
         "docs/streaming/STATUS-HISTORY.md"
       ],
-      "reason": "Reads status.d/INDEX.md and imports STATUS_PAGES from sibling test module; checks linked document file existence, without invoking sibling history methods. Listed targets are actual current linked paths."
+      "reason": "Reads docs/status/INDEX.md and imports STATUS_PAGES from sibling test module; checks linked document file existence, without invoking sibling history methods. Listed targets are actual current linked paths."
     },
     {
       "id_prefix": "operations:test_release_cut.ReleaseCutCase.test_a_patch_cut_rolls_the_changelog_and_every_version",

@@ -36,9 +36,11 @@ decides what a session costs. Every agent working here, Claude or GPT:
   For a red CI run, `scripts/ci-failures [<sha> | --pr N]` prints just the
   failing jobs' failure lines instead of whole job logs; `--wait SECONDS`
   waits quietly for running jobs and prints only the final state.
-- **Append without reading.** `STATUS.md` and the project backlog carry an
+- **Append without reading.** The project backlog carries an
   `<!-- … insert … -->` anchor line; add new entries just below it with an
-  edit instead of reading the whole file first.
+  edit instead of reading the whole file first. Status goes in your effort's
+  own `docs/status/<YYYY-MM-DD>-<slug>.md`; `docs/status/STATUS.md` is
+  generated from those files ([docs/status/README.md](docs/status/README.md)).
 - **Never edit `CHANGELOG.md`.** A pull request into `main` carries its entries
   in its description, one `Changelog: <Section> — <entry>` line each (or
   `Changelog: none`); paperwork refuses a description without the field and a
@@ -139,8 +141,8 @@ at all, naming what that push brought.
 
 The one exception is the fold's own `chore(fold):` pull request
 (`.forgejo/workflows/fold.yml`). It only moves what is already on `main`:
-client-fix rows from their folder into the ledger, and `status.d/` into
-`STATUS.md`. So it lands on the one check that matters for it, `scripts/fold`'s
+client-fix rows from their folder into the ledger, and the `docs/status/`
+entries into `docs/status/STATUS.md`. So it lands on the one check that matters for it, `scripts/fold`'s
 `verify` (only folded pages change and only absorbed fragments go; no row is
 lost or altered; a second fold changes nothing). The job merges at the head it
 verified, without the requested lane. Paperwork runs the same check on any

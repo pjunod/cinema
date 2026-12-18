@@ -14,7 +14,7 @@ implementation is claimed; “compiled” does not mean tests passed.
 ## Receipt pressure follow-up — the waiter bound is the next cliff
 
 **2026-09-28:** branch `fix/queue-receipt-pressure` (PR link in
-[STATUS.md](../../STATUS.md)), on top of #608. A second read of the same
+[STATUS.md](../status/STATUS.md)), on top of #608. A second read of the same
 production database (media1, 16:27 UTC) while #608 was being built: besides the
 10,000 job rows, `background_job_waiters` held **11,947 of 16,384** — 10,775
 succeeded, 1,110 pending, 62 cancelled — and admission refuses at 16,384

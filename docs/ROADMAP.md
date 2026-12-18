@@ -5,7 +5,7 @@ It reconciles detailed plans with their newer delivery records; the phases below
 keep their original scope and rationale, annotated with what shipped. Status
 was reconciled against `main` and the changelog on 2026-12-18. This page does not
 schedule future work: where a phase is unfinished it says what is shipped and
-points to the plan or the backlog. [STATUS.md](../STATUS.md) lists what is being
+points to the plan or the backlog. [STATUS.md](status/STATUS.md) lists what is being
 built now.
 
 Sized for one developer + AI pair at a steady cadence. Every phase ends with something you actually use in your own living room — no phase is "infrastructure only" except where the infrastructure *is* the product (Phase 4). Phases are gates: a phase's exit criteria must hold before the next starts, but item order inside a phase is flexible.

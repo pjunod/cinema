@@ -4,7 +4,7 @@
 (task T7, the last cinema task of `effort/pipeline-v2`). Current ownership,
 qualification and landing are tracked on [promotion #1469](http://forge.lan:3000/noirr/plurx/pulls/1469).
 The ledger below records the effort as it stood in
-[STATUS.md](../../STATUS.md), moved here verbatim. The seam itself is
+[STATUS.md](../status/STATUS.md), moved here verbatim. The seam itself is
 documented in [INTEGRATION.md](../INTEGRATION.md) §1–§2, written from
 [the contract](../features/PIPELINE-CONTRACT.md); promotion to `main` is
 recorded on the effort pull request.

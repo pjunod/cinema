@@ -31,7 +31,7 @@ consequence of those three.
 project document `PIPELINE_CONTRACT.md`; this copy is what plurx builds
 against. Cinema's slice is §4 (what Curator sends and reads back), §5 (what
 plurx promises) and §6 (rollout). The cinema implementation is tracked in
-[the status page](../../STATUS.md) under *Pipeline contract v2 (cinema
+[the status page](../status/STATUS.md) under *Pipeline contract v2 (cinema
 slice)*, on `effort/pipeline-v2`. Line references to `scan.rs`,
 `library_work.rs`, `scan/mod.rs` and `background_jobs*.rs` are to plurx
 `main` at 2026-11-07; references to `manager.rs`, `deliver.go`, `plurx.go`
