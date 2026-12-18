@@ -115,12 +115,19 @@ pub async fn open_before_cleanup(
 }
 
 fn require_no_unreconciled_custody(runtime: &NodeResourceRuntime) -> anyhow::Result<()> {
-    // Only exact positively imported/committed dormant S can re-enter serving.
-    // Unknown producers, partial effects and unsupported old domains still
-    // retain every charge and cannot be bypassed through legacy startup.
+    #[cfg(target_os = "linux")]
+    let blocked = runtime.has_unreconciled_custody_outside_rolling_copy_quarantine();
+    #[cfg(not(target_os = "linux"))]
+    let blocked = runtime.has_unreconciled_custody();
     anyhow::ensure!(
-        !runtime.has_unreconciled_custody(),
+        !blocked,
         "unreconciled physical resource custody prevents cleanup and competing startup work"
     );
+    if runtime.has_unreconciled_custody() {
+        tracing::warn!(
+            target: "plurxd::resource_runtime",
+            "serving with protected scratch custody from an exited rolling-copy job"
+        );
+    }
     Ok(())
 }
