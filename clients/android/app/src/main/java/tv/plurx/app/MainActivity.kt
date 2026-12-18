@@ -614,6 +614,7 @@ internal fun MainNav(
             OfflinePlayerScreen(
                 downloadId = entry.arguments!!.getString("id").orEmpty(),
                 onExit = { nav.popBackStackFrom(entry) },
+                vm = vm,
             )
             }
         }

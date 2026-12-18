@@ -70,6 +70,65 @@ class WindowFoldTest {
     }
 
     @Test
+    fun theDetailPageHalfFoldsOnlyAtAHalfOpenHingeAcrossIt() {
+        // A clamshell propped up: 408 x 997 dp, hinge at 498 dp.
+        val upright = FoldSpanDp(FoldState.HalfOpened, FoldAxis.Horizontal, 498.dp, 498.dp)
+        assertEquals(DetailTabletop(490.dp, 506.dp), detailTabletop(997.dp, upright, "show", television = false))
+        // A book foldable on a table, under a 48 dp toolbar: the page is 835 dp, the hinge 393 dp into it.
+        val table = upright.copy(start = 393.dp, end = 393.dp)
+        assertEquals(DetailTabletop(385.dp, 401.dp), detailTabletop(835.dp, table, "movie", television = false))
+        // A hinge with a physical gap: the list starts past its far edge.
+        assertEquals(DetailTabletop(490.dp, 530.dp), detailTabletop(997.dp, upright.copy(end = 522.dp), "episode", television = false))
+        for (kind in listOf("season", "episode", "video", "audiobook", "collection")) {
+            assertEquals(kind, DetailTabletop(490.dp, 506.dp), detailTabletop(997.dp, upright, kind, television = false))
+        }
+        // Photos and books keep the flat page.
+        assertNull(detailTabletop(997.dp, upright, "photo", television = false))
+        assertNull(detailTabletop(997.dp, upright, "book", television = false))
+        // Flat, vertical, none, or a television: flat page.
+        assertNull(detailTabletop(997.dp, upright.copy(state = FoldState.Flat), "show", television = false))
+        assertNull(detailTabletop(997.dp, upright.copy(axis = FoldAxis.Vertical), "show", television = false))
+        assertNull(detailTabletop(997.dp, null, "show", television = false))
+        assertNull(detailTabletop(997.dp, upright, "show", television = true))
+        // Either side too short: flat page.
+        assertNull(detailTabletop(997.dp, upright.copy(start = 247.dp, end = 247.dp), "show", television = false))
+        assertEquals(DetailTabletop(240.dp, 256.dp), detailTabletop(997.dp, upright.copy(start = 248.dp, end = 248.dp), "show", television = false))
+        assertNull(detailTabletop(745.dp, upright, "show", television = false))
+        assertEquals(DetailTabletop(490.dp, 506.dp), detailTabletop(746.dp, upright, "show", television = false))
+    }
+
+    @Test
+    fun halfFoldedBackScrollsNothingAndTheRestFollowsTheSingleColumn() {
+        val episodes = (1L..3L).map { Item(id = it, kind = "episode", title = "E$it") }
+        val detail = ItemDetail(item = Item(id = 9, kind = "season", title = "Season 1"), children = episodes)
+        for (marquee in listOf(true, false)) {
+            val keys = detailRemoteKeys(marquee, listOf("detail:back", "detail:play"), listOf("choice:Audio"), detail)
+            keys.forEach { key ->
+                val target = detailRemoteTarget(key, marquee, detail, split = false, tabletop = true)
+                if (key == "detail:back") assertEquals(DetailPane.Top to 0, target)
+                else assertEquals(key, DetailPane.Main to detailRemoteListIndex(key, marquee, detail), target)
+            }
+        }
+        // Flat, Back still scrolls the list to its top.
+        assertEquals(DetailPane.Main to 0, detailRemoteTarget("detail:back", false, detail, split = false))
+    }
+
+    @Test
+    fun episodeRowsSayHowMuchIsLeft() {
+        val episode = Item(id = 1, kind = "episode", title = "Low Water", runtime_ms = 2_520_000)
+        assertEquals("42m", episodeStatusLine(episode))
+        assertNull(episodeProgress(episode))
+        val started = episode.copy(watch = tv.plurx.app.data.Watch(position_ms = 780_000, duration_ms = 2_520_000))
+        assertEquals("42m · 29 min left", episodeStatusLine(started))
+        assertEquals(780_000f / 2_520_000f, episodeProgress(started)!!, 0.001f)
+        val watched = episode.copy(watch = tv.plurx.app.data.Watch(position_ms = 2_500_000, watched = true))
+        assertEquals("42m · watched", episodeStatusLine(watched))
+        assertNull(episodeProgress(watched))
+        // The last seconds still say a minute.
+        assertEquals("42m · 1 min left", episodeStatusLine(episode.copy(watch = tv.plurx.app.data.Watch(position_ms = 2_510_000))))
+    }
+
+    @Test
     fun theReaderPairsPagesLikeABook() {
         val portrait: (Int) -> Boolean = { false }
         assertEquals(ReaderSpread(listOf(0), SpreadLayout.Recto), readerSpread(0, 214, twoUp = true, landscape = portrait))
