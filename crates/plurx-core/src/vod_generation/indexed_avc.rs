@@ -24,6 +24,8 @@ pub(crate) struct IndexedAvc {
 }
 
 impl IndexedAvc {
+    /// Built only by the Linux finite indexed command.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn new(
         plan: SegmentPlan,
         index: FragmentIndex,
@@ -187,6 +189,7 @@ impl IndexedAvc {
         self.command_binding
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn matches_command(&self, binding: [u8; 32]) -> bool {
         self.command_binding == Some(binding)
     }
