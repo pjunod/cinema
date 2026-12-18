@@ -449,10 +449,6 @@ fn fixed_root_task_relation(
         && slot.depends_on.iter().any(|id| id.uuid() == root.member_id)
         && task.root_member_id.uuid() == root.member_id
         && task.graph_id == graph_id
-        && matches!(
-            &task.actor,
-            v2::VodActor::VodGenerationV1 | v2::VodActor::RollingCopyV1
-        )
 }
 
 /// Evidence that all work represented by this manifest was local to the
@@ -531,7 +527,8 @@ fn rolling_copy_local_output<'a>(
     }
     let task = manifest.members.iter().find_map(|member| match member {
         v2::MemberPlan::VodOutputTaskV1 { slot, task }
-            if fixed_root_task_relation(root, slot, task, manifest.graph_id)
+            if task.actor == v2::VodActor::RollingCopyV1
+                && fixed_root_task_relation(root, slot, task, manifest.graph_id)
                 && slot.depends_on.contains(&scratch_member) =>
         {
             Some(task)
@@ -714,7 +711,9 @@ pub(crate) fn prove_previous_fixed_root_exit(
                 slot,
                 task: planned,
             } if task.is_none() => {
-                if !fixed_root_task_relation(root, slot, planned, manifest.graph_id) {
+                if planned.actor != v2::VodActor::VodGenerationV1
+                    || !fixed_root_task_relation(root, slot, planned, manifest.graph_id)
+                {
                     return Err(unavailable());
                 }
                 task = Some(planned);
@@ -733,7 +732,6 @@ pub(crate) fn prove_previous_fixed_root_exit(
                         &plan.outputs.naming,
                         v2::scratch::OutputNamingV1::FiniteVodMetadataV2 { .. }
                             | v2::scratch::OutputNamingV1::StaticArtifactV1 { .. }
-                            | v2::scratch::OutputNamingV1::CopyRollingV1
                     )
                     || plan.bootstrap().authority.installation_id.uuid()
                         != recovered.installation_id
@@ -797,9 +795,7 @@ pub(crate) fn prove_previous_fixed_root_exit(
     let task_slot = task_slot.ok_or_else(unavailable)?;
     let scratch = scratch.ok_or_else(unavailable)?;
     let scratch_slot = scratch_slot.ok_or_else(unavailable)?;
-    if (task.actor == v2::VodActor::RollingCopyV1)
-        != (scratch.outputs.naming == v2::scratch::OutputNamingV1::CopyRollingV1)
-        || executable_sources != 1
+    if executable_sources != 1
         || !(1..=2).contains(&media_sources)
         || !task_slot.depends_on.contains(&scratch_slot.member_id)
         || !manifest
@@ -1450,6 +1446,7 @@ mod namespace_tests {
             unreachable!();
         };
         source.planned_copies[1].owner = v2::CopyOwner::RetainedAssets {
+            asset_id: v2::Id::new(Uuid::new_v4()).unwrap(),
             source_member_id: source.member_id,
         };
         assert!(
