@@ -361,6 +361,7 @@ pub(super) mod retained_support {
             unplaced: StdMutex::new(HashMap::new()),
             landing_origin: tokio::sync::OnceCell::new(),
             copied_audio: tokio::sync::OnceCell::new(),
+            copied_audio_evidence: std::sync::OnceLock::new(),
             capacity_hold: StdMutex::new(None),
             ahead_hold: AtomicBool::new(false),
             init_notify: Notify::new(),

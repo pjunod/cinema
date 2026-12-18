@@ -115,6 +115,10 @@ pub(super) struct Rendition {
     /// generation that needs it has opened the evidence and measured the
     /// origin ([`super::copied_audio::copied_audio_clock`]).
     pub(super) copied_audio: tokio::sync::OnceCell<plurx_core::fmp4::CopiedAudioClock>,
+    /// The copied-audio evidence this rendition was admitted with, held open
+    /// so a generation never finds it evicted.
+    pub(super) copied_audio_evidence:
+        std::sync::OnceLock<Arc<plurx_core::fmp4::CopiedAudioEvidence>>,
     /// The capacity hold this rendition is under, if any, retained across the
     /// producer that was terminated for it.
     ///

@@ -16,10 +16,30 @@ pub(in crate::vodserve) fn truehd_file() -> MediaFile {
     file
 }
 
+/// The fixture whose Opus frames last 20, 60, 10 and 40 ms in turn.
+pub(in crate::vodserve) fn variable_opus_file() -> MediaFile {
+    let mut file = super::super::copy_preparation_fixture::media_file_at(
+        testfixtures::source_with_variable_opus(),
+        12_000,
+    );
+    file.audio_streams = vec![plurx_core::domain::AudioStream {
+        index: 0,
+        codec: "opus".into(),
+        channels: Some(2),
+        sample_rate: Some(48_000),
+        ..Default::default()
+    }];
+    file
+}
+
 pub(in crate::vodserve) fn truehd_copy() -> plurx_core::playback::audio::AudioDelivery {
+    copy_of("truehd")
+}
+
+pub(in crate::vodserve) fn copy_of(codec: &str) -> plurx_core::playback::audio::AudioDelivery {
     plurx_core::playback::audio::AudioDelivery {
         action: plurx_core::playback::audio::AudioAction::Copy {
-            codec: "truehd".into(),
+            codec: codec.into(),
             channels: 2,
         },
         downmix: None,
@@ -55,12 +75,8 @@ fn recipe(
 fn only_copied_audio_beside_indexed_video_needs_evidence() {
     let file = truehd_file();
     let copied = recipe(file.clone(), Some(truehd_copy()));
-    assert!(copied_audio_demand(&copied, true)
-        .expect("TrueHD")
-        .is_some());
-    assert!(copied_audio_demand(&copied, false)
-        .expect("unindexed")
-        .is_none());
+    assert!(copied_audio_demand(&copied, true).is_some());
+    assert!(copied_audio_demand(&copied, false).is_none());
     let mut encoded = truehd_copy();
     encoded.action = plurx_core::playback::audio::AudioAction::Encode {
         codec: "aac".into(),
@@ -69,18 +85,18 @@ fn only_copied_audio_beside_indexed_video_needs_evidence() {
         bitrate_kbps: 256,
         sample_rate: 48_000,
     };
-    assert!(
-        copied_audio_demand(&recipe(file.clone(), Some(encoded)), true)
-            .expect("encoded audio")
-            .is_none()
-    );
+    assert!(copied_audio_demand(&recipe(file.clone(), Some(encoded)), true).is_none());
     let mut split = copied.clone();
     split.audio_excluded = true;
-    assert!(copied_audio_demand(&split, true).expect("split").is_none());
-    // A copied codec without fixed-duration units cannot be verified.
+    assert!(copied_audio_demand(&split, true).is_none());
+    // Every copied codec is admitted, each with evidence of its own.
     let mut flac = file;
     flac.audio_streams[0].codec = "flac".into();
-    assert!(copied_audio_demand(&recipe(flac, Some(truehd_copy())), true).is_err());
+    let flac = copied_audio_demand(&recipe(flac, Some(copy_of("flac"))), true).expect("FLAC");
+    assert_ne!(
+        flac.source,
+        copied_audio_demand(&copied, true).expect("TrueHD").source
+    );
 }
 
 #[test]
@@ -103,9 +119,7 @@ fn a_copied_audio_generation_seeks_one_video_entry_early() {
 #[test]
 fn framehash_lines_become_records_and_a_header() {
     let file = truehd_file();
-    let demand = copied_audio_demand(&recipe(file, Some(truehd_copy())), true)
-        .expect("TrueHD")
-        .expect("demand");
+    let demand = copied_audio_demand(&recipe(file, Some(truehd_copy())), true).expect("TrueHD");
     let mut reader = FramehashReader::default();
     let hash = "07dabffd1ce769a65059e80d39568cc2257ef8ffaca11e350450c435b96011c0";
     for line in [
@@ -118,18 +132,31 @@ fn framehash_lines_become_records_and_a_header() {
     ] {
         assert_eq!(reader.line(line).expect("header"), None);
     }
-    let (pts, record) = reader
+    let packet = reader
         .line(&format!(
             "0,          5,          5,        1,      116, {hash}"
         ))
         .expect("packet")
         .expect("a unit");
-    assert_eq!(pts, 5);
-    assert_eq!(record, UnitRecord::from_hex(116, hash).expect("record"));
-    let header = reader.header(&demand, pts).expect("header");
-    assert_eq!((header.first_pts, header.time_base), (5, (1, 1000)));
+    assert_eq!(
+        packet,
+        FramehashPacket {
+            pts: 5,
+            duration: 1,
+            record: UnitRecord::from_hex(116, hash).expect("record"),
+        }
+    );
+    // Side data after the hash, as Opus's skip samples, is not the unit.
+    let skipped = reader
+        .line(&format!("0, -7, -7, 20, 307, {hash}, S=1, 10, {hash}"))
+        .expect("packet")
+        .expect("a unit");
+    assert_eq!((skipped.pts, skipped.duration), (-7, 20));
+    let stream = reader.stream(&demand).expect("stream");
+    assert_eq!(stream.time_base, (1, 1000));
+    assert_eq!(stream.codec, plurx_core::fmp4::CopiedAudioCodec::TrueHd);
     reader.codec = Some("mlp".into());
-    assert!(reader.header(&demand, pts).is_err());
+    assert!(reader.stream(&demand).is_err());
     assert!(reader.line("1, 0, 0, 1, 10, 00").is_err());
 }
 
@@ -139,10 +166,29 @@ fn framehash_lines_become_records_and_a_header() {
 async fn prepared_evidence_round_trips_and_unusable_evidence_is_prepared_again() {
     testfixtures::require_ffmpeg();
     let runtime = crate::test_tempdir().expect("runtime");
+    // Variable Opus frames keep their starts; TrueHD's fixed width does not.
+    let opus = variable_opus_file();
+    let demand =
+        copied_audio_demand(&recipe(opus.clone(), Some(copy_of("opus"))), true).expect("Opus");
+    prepare_evidence(runtime.path(), &opus, &demand)
+        .await
+        .expect("prepared");
+    let evidence = open_evidence(runtime.path(), &demand)
+        .await
+        .expect("open")
+        .expect("prepared evidence");
+    let reference = testfixtures::source_audio_evidence(&opus.path, demand.source);
+    assert_eq!(evidence.header(), reference.header());
+    assert_eq!(evidence.header().width, 0);
+    let units = evidence.header().units;
+    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    evidence.read(0, units, &mut ours).expect("read");
+    reference.read(0, units, &mut theirs).expect("read");
+    assert_eq!(ours, theirs);
+
     let file = truehd_file();
-    let demand = copied_audio_demand(&recipe(file.clone(), Some(truehd_copy())), true)
-        .expect("TrueHD")
-        .expect("demand");
+    let demand =
+        copied_audio_demand(&recipe(file.clone(), Some(truehd_copy())), true).expect("TrueHD");
     assert!(open_evidence(runtime.path(), &demand)
         .await
         .expect("absent")
@@ -157,6 +203,7 @@ async fn prepared_evidence_round_trips_and_unusable_evidence_is_prepared_again()
     let reference = testfixtures::source_audio_evidence(&file.path, demand.source);
     assert_eq!(evidence.header(), reference.header());
     assert_eq!(evidence.header().units, 14_400);
+    assert_eq!(evidence.header().width, 40);
     let (mut ours, mut theirs) = (Vec::new(), Vec::new());
     evidence.read(0, 14_400, &mut ours).expect("read");
     reference.read(0, 14_400, &mut theirs).expect("read");

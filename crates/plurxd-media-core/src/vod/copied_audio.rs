@@ -4,8 +4,11 @@
 //! indexed copied video serves only once that stream's evidence is prepared:
 //! every restarted generation verifies and places its audio against it
 //! ([`plurx_core::fmp4::CopiedAudioClock`]). Like a missing fragment index,
-//! missing evidence refuses the create as `vod_index_pending` and queues the
-//! one source read that prepares it; the caller keeps its rolling first play.
+//! missing evidence refuses the rendition as `vod_index_pending` and queues
+//! the one source read that prepares it; the caller keeps its rolling first
+//! play. The refusal is made wherever a rendition is built, so a rendition
+//! resurrected from disk or built for a successor is held to it too, and a
+//! built rendition holds its evidence open for its whole life.
 //!
 //! The evidence is node-local, under the runtime cache, keyed by the source
 //! revision and audio stream. Its format version lives in the header, so a
@@ -14,7 +17,7 @@
 use super::*;
 use plurx_core::fmp4::{
     CopiedAudioClock, CopiedAudioCodec, CopiedAudioEvidence, EvidenceError, EvidenceHeader,
-    EvidenceWriter, UnitRecord,
+    EvidenceStream, EvidenceWriter, UnitRecord,
 };
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -29,21 +32,18 @@ const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 pub(super) struct CopiedAudioDemand {
     /// The source audio stream, as ffmpeg's `a:N`.
     ordinal: i64,
-    codec: CopiedAudioCodec,
+    /// The catalogued codec, as ffmpeg names it.
+    codec: String,
     rate: u32,
     /// Names the stream's evidence and is checked inside it.
     source: [u8; 32],
 }
 
 /// Whether `recipe` copies one source audio stream into the fragments of
-/// its indexed copied video. `Err` is the refusal for a copied stream whose
-/// units have no fixed duration: a restart could not be verified.
-pub(super) fn copied_audio_demand(
-    recipe: &Recipe,
-    indexed: bool,
-) -> Result<Option<CopiedAudioDemand>, String> {
+/// its indexed copied video, whatever its codec.
+pub(super) fn copied_audio_demand(recipe: &Recipe, indexed: bool) -> Option<CopiedAudioDemand> {
     if !indexed || recipe.encoding.is_some() || recipe.audio_excluded {
-        return Ok(None);
+        return None;
     }
     let delivery = recipe.audio_delivery.as_ref();
     if delivery.map_or(recipe.aac, |delivery| {
@@ -53,7 +53,7 @@ pub(super) fn copied_audio_demand(
                 plurx_core::playback::audio::AudioAction::None
             )
     }) {
-        return Ok(None);
+        return None;
     }
     let ordinal = delivery
         .map_or(recipe.audio_index, |delivery| {
@@ -61,38 +61,28 @@ pub(super) fn copied_audio_demand(
         })
         .unwrap_or(0);
     // The copy maps `a:N?`: a stream the file does not have is no audio.
-    let Some(stream) = recipe
+    let stream = recipe
         .file
         .audio_streams
         .iter()
-        .find(|stream| stream.index == ordinal)
-    else {
-        return Ok(None);
-    };
+        .find(|stream| stream.index == ordinal)?;
     let rate = stream
         .sample_rate
         .and_then(|rate| u32::try_from(rate).ok())
         .unwrap_or(0);
-    let codec = CopiedAudioCodec::from_source(&stream.codec, rate).ok_or_else(|| {
-        format!(
-            "copied {} audio at {rate} Hz has no fixed unit duration, so a restarted \
-             generation's audio cannot be verified",
-            stream.codec
-        )
-    })?;
     let mut hash = Sha256::new();
     hash.update(b"plurx:copied-audio-evidence\0");
     for value in [recipe.file.id, recipe.file.size, recipe.file.mtime, ordinal] {
         hash.update(value.to_le_bytes());
     }
-    hash.update(codec.name());
+    hash.update(stream.codec.as_bytes());
     hash.update(rate.to_le_bytes());
-    Ok(Some(CopiedAudioDemand {
+    Some(CopiedAudioDemand {
         ordinal,
-        codec,
+        codec: stream.codec.clone(),
         rate,
         source: hash.finalize().into(),
-    }))
+    })
 }
 
 pub(super) fn evidence_root(runtime_cache: &Path) -> PathBuf {
@@ -111,10 +101,13 @@ pub(super) async fn open_evidence(
 ) -> Result<Option<Arc<CopiedAudioEvidence>>, String> {
     let path = evidence_path(runtime_cache, demand);
     let source = demand.source;
-    let (codec, rate) = (demand.codec, demand.rate);
+    let (codec, rate) = (CopiedAudioCodec::from_source(&demand.codec), demand.rate);
     tokio::task::spawn_blocking(move || {
         match CopiedAudioEvidence::open(&path, &source) {
-            Ok(evidence) if evidence.header().codec == codec && evidence.header().rate == rate => {
+            Ok(evidence)
+                if evidence.header().stream.codec == codec
+                    && evidence.header().stream.rate == rate =>
+            {
                 // Recently used for the playback cache's eviction order.
                 let _ = std::fs::File::options()
                     .write(true)
@@ -139,8 +132,9 @@ pub(super) async fn open_evidence(
 
 #[derive(Default)]
 struct Preparations {
-    running: HashSet<[u8; 32]>,
-    failed: HashMap<[u8; 32], (Instant, String)>,
+    /// By evidence path: one pass per stream and runtime cache.
+    running: HashSet<PathBuf>,
+    failed: HashMap<PathBuf, (Instant, String)>,
 }
 
 static PREPARATIONS: LazyLock<StdMutex<Preparations>> = LazyLock::new(StdMutex::default);
@@ -155,28 +149,33 @@ impl Shared {
         recipe: &Recipe,
         indexed: bool,
     ) -> Result<(), String> {
-        let demand = match copied_audio_demand(recipe, indexed) {
-            Ok(Some(demand)) => demand,
-            Ok(None) => return Ok(()),
-            Err(reason) => {
-                return Err(crate::transcode::vod_refusal_error(
-                    "vod_source_unsupported",
-                    reason,
-                ))
-            }
+        self.copied_audio_evidence(recipe, indexed).await.map(drop)
+    }
+
+    /// The prepared evidence a rendition of `recipe` verifies its copied
+    /// audio with, or `None` when it copies none. Missing evidence is the
+    /// `vod_index_pending` refusal, and its preparation is started.
+    pub(super) async fn copied_audio_evidence(
+        &self,
+        recipe: &Recipe,
+        indexed: bool,
+    ) -> Result<Option<Arc<CopiedAudioEvidence>>, String> {
+        let Some(demand) = copied_audio_demand(recipe, indexed) else {
+            return Ok(None);
         };
-        if open_evidence(&self.runtime_cache, &demand).await?.is_some() {
-            return Ok(());
+        if let Some(evidence) = open_evidence(&self.runtime_cache, &demand).await? {
+            return Ok(Some(evidence));
         }
         let reason = {
             let mut preparations = PREPARATIONS.lock().unwrap_or_else(|e| e.into_inner());
-            match preparations.failed.get(&demand.source) {
+            let path = evidence_path(&self.runtime_cache, &demand);
+            match preparations.failed.get(&path) {
                 Some((at, why)) if at.elapsed() < RETRY_AFTER => {
                     format!("copied audio evidence preparation failed: {why}")
                 }
                 _ => {
-                    preparations.failed.remove(&demand.source);
-                    if preparations.running.insert(demand.source) {
+                    preparations.failed.remove(&path);
+                    if preparations.running.insert(path.clone()) {
                         let runtime_cache = self.runtime_cache.clone();
                         let file = recipe.file.clone();
                         tokio::spawn(async move {
@@ -184,7 +183,7 @@ impl Shared {
                             let result = prepare_evidence(&runtime_cache, &file, &demand).await;
                             let mut preparations =
                                 PREPARATIONS.lock().unwrap_or_else(|e| e.into_inner());
-                            preparations.running.remove(&demand.source);
+                            preparations.running.remove(&path);
                             if let Err(error) = result {
                                 tracing::warn!(
                                     target: "plurxd::vodserve",
@@ -192,9 +191,7 @@ impl Shared {
                                     %error,
                                     "copied audio evidence was not prepared"
                                 );
-                                preparations
-                                    .failed
-                                    .insert(demand.source, (Instant::now(), error));
+                                preparations.failed.insert(path, (Instant::now(), error));
                             }
                         });
                     }
@@ -270,30 +267,34 @@ async fn write_stage(
         .stdout
         .take()
         .ok_or("the copied-audio evidence pass has no stdout")?;
-    let out = std::fs::File::create(stage)
+    // Read back too: sealing recognises a fixed unit width from the starts.
+    let out = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(stage)
         .map_err(|error| format!("creating copied-audio evidence: {error}"))?;
     let mut lines = tokio::io::BufReader::new(stdout).lines();
     let mut reader = FramehashReader::default();
     let mut writer = None;
+    let mut out = Some(out);
     while let Some(line) = lines
         .next_line()
         .await
         .map_err(|error| format!("reading the copied-audio evidence pass: {error}"))?
     {
-        let Some((pts, record)) = reader.line(&line)? else {
+        let Some(packet) = reader.line(&line)? else {
             continue;
         };
-        if writer.is_none() {
-            let header = reader.header(demand, pts)?;
-            writer = Some(
-                EvidenceWriter::new(out.try_clone().map_err(|e| e.to_string())?, header)
+        let writer = match &mut writer {
+            Some(writer) => writer,
+            None => writer.insert(
+                EvidenceWriter::new(out.take().expect("one writer"), reader.stream(demand)?)
                     .map_err(|error| error.to_string())?,
-            );
-        }
+            ),
+        };
         writer
-            .as_mut()
-            .expect("created above")
-            .push(record)
+            .push(packet.pts, packet.duration, packet.record)
             .map_err(|error| format!("writing copied-audio evidence: {error}"))?;
     }
     let status = child
@@ -316,7 +317,8 @@ async fn write_stage(
 }
 
 /// ffmpeg's `framehash` text for one stream: header facts, then a packet
-/// per line as `stream, dts, pts, duration, size, sha256`.
+/// per line as `stream, dts, pts, duration, size, sha256`, then any side
+/// data.
 #[derive(Debug, Default)]
 pub(super) struct FramehashReader {
     time_base: Option<(u32, u32)>,
@@ -324,8 +326,16 @@ pub(super) struct FramehashReader {
     rate: Option<u32>,
 }
 
+/// One packet of the pass, times in the stream's time base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FramehashPacket {
+    pub(super) pts: i64,
+    pub(super) duration: i64,
+    pub(super) record: UnitRecord,
+}
+
 impl FramehashReader {
-    pub(super) fn line(&mut self, line: &str) -> Result<Option<(i64, UnitRecord)>, String> {
+    pub(super) fn line(&mut self, line: &str) -> Result<Option<FramehashPacket>, String> {
         if let Some(rest) = line.strip_prefix("#tb 0:") {
             let (num, den) = rest.trim().split_once('/').ok_or("unreadable time base")?;
             self.time_base = Some((
@@ -338,7 +348,7 @@ impl FramehashReader {
             self.rate = Some(rest.trim().parse().map_err(|_| "unreadable sample rate")?);
         } else if !line.starts_with('#') && !line.trim().is_empty() {
             let fields: Vec<&str> = line.split(',').map(str::trim).collect();
-            let [stream, _dts, pts, _duration, size, hash] = fields[..] else {
+            let [stream, _dts, pts, duration, size, hash, ..] = fields[..] else {
                 return Err(format!("unreadable packet line {line:?}"));
             };
             if stream != "0" {
@@ -350,29 +360,31 @@ impl FramehashReader {
             let size = size
                 .parse()
                 .map_err(|_| format!("unreadable size {line:?}"))?;
+            // A duration the demuxer does not know is 0.
+            let duration = duration.parse().unwrap_or(0);
             let record = UnitRecord::from_hex(size, hash)
                 .ok_or_else(|| format!("a {size}-byte unit the evidence cannot record"))?;
-            return Ok(Some((pts, record)));
+            return Ok(Some(FramehashPacket {
+                pts,
+                duration,
+                record,
+            }));
         }
         Ok(None)
     }
 
-    /// The header once the first packet arrives, checked against `demand`.
-    fn header(&self, demand: &CopiedAudioDemand, first_pts: i64) -> Result<EvidenceHeader, String> {
+    /// The stream once the first packet arrives, checked against `demand`.
+    pub(super) fn stream(&self, demand: &CopiedAudioDemand) -> Result<EvidenceStream, String> {
         let codec = self.codec.as_deref().ok_or("the pass named no codec")?;
-        if codec != demand.codec.name() || self.rate != Some(demand.rate) {
+        if codec != demand.codec || self.rate != Some(demand.rate) {
             return Err(format!(
                 "the stream is {codec} at {:?} Hz, not the catalogued {} at {} Hz",
-                self.rate,
-                demand.codec.name(),
-                demand.rate
+                self.rate, demand.codec, demand.rate
             ));
         }
-        Ok(EvidenceHeader {
-            codec: demand.codec,
+        Ok(EvidenceStream {
+            codec: CopiedAudioCodec::from_source(codec),
             rate: demand.rate,
-            units: 0,
-            first_pts,
             time_base: self
                 .time_base
                 .filter(|(num, den)| *num > 0 && *den > 0)
@@ -399,7 +411,7 @@ pub(super) fn copied_audio_origin(
     let cto = row
         .first_cto
         .ok_or("the index has no composition offset for its first picture")?;
-    let (an, ad) = evidence.time_base;
+    let (an, ad) = evidence.stream.time_base;
     let (vn, vd) = video.time_base;
     let ts = i128::from(index.timescale);
     // Seconds as numerator / denominator, all integer.
@@ -408,7 +420,7 @@ pub(super) fn copied_audio_origin(
         - i128::from(video.pts) * i128::from(vn) * i128::from(ad) * ts * 1000
         + (i128::from(row.dts) + i128::from(cto)) * i128::from(ad) * i128::from(vd) * 1000
         + i128::from(audio_offset_ms) * i128::from(ad) * i128::from(vd) * ts;
-    let scaled = numerator * i128::from(evidence.rate);
+    let scaled = numerator * i128::from(evidence.stream.rate);
     let ticks = (2 * scaled + denominator).div_euclid(2 * denominator);
     u64::try_from(ticks).map_err(|_| {
         "copied audio starts before the film's first picture; its first units have no film time"
@@ -418,13 +430,13 @@ pub(super) fn copied_audio_origin(
 
 /// The clock a generation of `rendition` verifies its copied audio with,
 /// or `None` when it copies none. Kept on the rendition after the first
-/// generation, so the evidence stays open for its life.
+/// generation.
 pub(super) async fn copied_audio_clock(
     shared: &Shared,
     rendition: &Rendition,
     retirement: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<CopiedAudioClock>, String> {
-    let Some(demand) = copied_audio_demand(&rendition.recipe, rendition.index.is_some())? else {
+    let Some(demand) = copied_audio_demand(&rendition.recipe, rendition.index.is_some()) else {
         return Ok(None);
     };
     let index = rendition
@@ -434,9 +446,14 @@ pub(super) async fn copied_audio_clock(
     rendition
         .copied_audio
         .get_or_try_init(|| async {
-            let evidence = open_evidence(&shared.runtime_cache, &demand)
-                .await?
-                .ok_or("the rendition's copied-audio evidence is no longer kept")?;
+            // Every built rendition holds its evidence; only one constructed
+            // outside the build reads it here.
+            let evidence = match rendition.copied_audio_evidence.get() {
+                Some(evidence) => Arc::clone(evidence),
+                None => open_evidence(&shared.runtime_cache, &demand)
+                    .await?
+                    .ok_or("the rendition's copied-audio evidence is no longer kept")?,
+            };
             let attested = attested_source_setup(rendition);
             let production = recipe_pipe_args(&rendition.recipe, 0.0, attested);
             let probe = crate::m7_copy::copy_origin_probe_args(&production)

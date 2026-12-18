@@ -2176,6 +2176,44 @@ impl Shared {
         purpose: AttachmentPurpose,
         admission: &crate::vodencode::FiniteAdmissionRequest,
     ) -> Result<Arc<Rendition>, String> {
+        // Every build, a create's, a successor's or one resurrected from
+        // disk, admits copied audio only with its evidence, and the
+        // rendition keeps it.
+        let evidence = self.copied_audio_evidence(&recipe, index.is_some()).await?;
+        let rendition = self
+            .build_admitted_rendition(
+                key,
+                index,
+                recipe,
+                plan,
+                settings,
+                private_storage,
+                ephemeral_processing,
+                processed_instance_allowance,
+                purpose,
+                admission,
+            )
+            .await?;
+        if let Some(evidence) = evidence {
+            let _ = rendition.copied_audio_evidence.set(evidence);
+        }
+        Ok(rendition)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn build_admitted_rendition(
+        self: &Arc<Shared>,
+        key: &str,
+        index: Option<FragmentIndex>,
+        recipe: Recipe,
+        plan: SegmentPlan,
+        settings: &VodSettings,
+        private_storage: Option<Arc<super::copy_preparation::PreparationAllowance>>,
+        ephemeral_processing: bool,
+        processed_instance_allowance: Option<Arc<ProcessedInstanceAllowance>>,
+        purpose: AttachmentPurpose,
+        admission: &crate::vodencode::FiniteAdmissionRequest,
+    ) -> Result<Arc<Rendition>, String> {
         #[cfg(target_os = "linux")]
         if finite_software::selected(
             key,
@@ -2520,6 +2558,7 @@ impl Shared {
             unplaced: StdMutex::new(HashMap::new()),
             landing_origin: tokio::sync::OnceCell::new(),
             copied_audio: tokio::sync::OnceCell::new(),
+            copied_audio_evidence: std::sync::OnceLock::new(),
             capacity_hold: StdMutex::new(None),
             ahead_hold: AtomicBool::new(false),
             init_notify: Notify::new(),
