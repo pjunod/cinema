@@ -55,6 +55,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
+import tv.plurx.app.data.BINGE_POLL_MS
 import tv.plurx.app.data.Features
 import tv.plurx.app.data.HomeSection
 import tv.plurx.app.data.homeSections
@@ -148,6 +154,18 @@ fun HomeScreen(
     val formFactor = currentFormFactor()
     val side = formFactor.horizontalPadding()
     val posterWidth = (preferences.posterSize.widthDp * formFactor.posterScale()).dp
+    // The Binging rail follows its plans while Home is on screen and the app
+    // is in the foreground; loadHome() read it on arrival. A poll replaces
+    // the rail's data, never its cards' identity, so focus stays put.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                delay(BINGE_POLL_MS)
+                catchingUnlessCancelled { vm.refreshBinging() }
+            }
+        }
+    }
 
     Column(Modifier.fillMaxSize().navigationBarsPadding().semantics { testTagsAsResourceId = true }
         .testTag(if (state.hasContent) "plurx-home-ready" else "plurx-home-loading")) {
@@ -198,6 +216,7 @@ fun HomeScreen(
                             is HomeSection.BuiltIn -> when (section.key) {
                                 "continue_watching" -> if (continueShelfItems.isNotEmpty()) add("continue")
                                 "next_up" -> if (state.hubs.next_up.isNotEmpty()) add("next")
+                                "binging" -> if (state.binging != null) add("binging")
                                 "watchlist" -> if (state.watchlist.isNotEmpty()) add("watchlist")
                                 "favorites" -> if (state.favorites.isNotEmpty()) add("favorites")
                                 "recently_added" -> if (state.hubs.recently_added.isNotEmpty()) add("recent")
@@ -217,6 +236,7 @@ fun HomeScreen(
                             is HomeSection.BuiltIn -> when (section.key) {
                                 "continue_watching" -> continueShelfItems.forEach { add("row:Continue watching:item:" + it.id) }
                                 "next_up" -> state.hubs.next_up.forEach { add("row:Next up:item:" + it.id) }
+                                "binging" -> addAll(bingeRailRemoteKeys(state.binging))
                                 "watchlist" -> state.watchlist.forEach { add("row:Watchlist:item:" + it.id) }
                                 "favorites" -> state.favorites.forEach { add("row:Favorites:item:" + it.id) }
                                 "recently_added" -> state.hubs.recently_added.forEach { add("row:Recently added:item:" + it.id) }
@@ -335,6 +355,17 @@ fun HomeScreen(
                         previousRowFocusRequester = previousShelf("next"),
                         nextRowFocusRequester = nextShelf("next"),
                         onOpen = { onOpenItem(it.id) },
+                    )
+                                }
+                                "binging" -> state.binging?.let { binging ->
+                    BingeHomeRail(
+                        vm = vm,
+                        home = binging,
+                        posterWidth = posterWidth,
+                        rowFocusRequester = shelfFocus["binging"],
+                        previousRowFocusRequester = previousShelf("binging"),
+                        nextRowFocusRequester = nextShelf("binging"),
+                        onOpenItem = onOpenItem,
                     )
                                 }
                                 "watchlist" -> {

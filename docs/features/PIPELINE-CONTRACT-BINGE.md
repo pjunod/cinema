@@ -6,8 +6,8 @@ client and plan-show poller, the plan routes, `binge_sync`, the holder refresh a
 history built; the screens' server reads (people, local show ids, `me`, the
 `binging` Home key) built; the web screens built (the show strip, episode badges, Skip, the
 start and join dialogs, the Binging Home rail and the player's Up next card, on provisional
-copy in `tests/contracts/binge/copy.json`); the Apple screens built from the same fixtures; the
-Android screens proposed ·
+copy in `tests/contracts/binge/copy.json`); the Apple and Android screens built from the same
+copy and fixtures ·
 **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
 **Wire:** builds on the watched outbox of [INTEGRATION.md](../INTEGRATION.md) §5 · Curator's
 contract §4.8 and its ADR 0033 (binge plans)

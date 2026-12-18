@@ -7,6 +7,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -58,6 +59,17 @@ import tv.plurx.app.data.SharedDecisionClient
 import tv.plurx.app.data.SharedPlaybackSubject
 import tv.plurx.app.data.PlurxApi
 import tv.plurx.app.data.parseRefusal
+import tv.plurx.app.data.BingeFrom
+import tv.plurx.app.data.BingeFromBody
+import tv.plurx.app.data.BingeOverview
+import tv.plurx.app.data.BingePerson
+import tv.plurx.app.data.BingeRailCard
+import tv.plurx.app.data.BingeStartBody
+import tv.plurx.app.data.BingeStatus
+import tv.plurx.app.data.BingeViewer
+import tv.plurx.app.data.bingeQuietRefusal
+import tv.plurx.app.data.bingeRailCards
+import tv.plurx.app.data.bingeRefusal
 import tv.plurx.app.player.PlaybackClientLog
 import tv.plurx.app.player.postPlaybackClientLog
 import tv.plurx.app.player.normalizedPlaybackMethod
@@ -100,6 +112,8 @@ data class HomeState(
     val libraryItems: Map<Long, List<Item>> = emptyMap(),
     /** The reader's custom-tags Home layout; null until it lands or when the server has none. */
     val homeRows: HomeRows? = null,
+    /** The Binging rail; null when the person has no plan or invitation, or binge is off or failed. */
+    val binging: BingeHome? = null,
     val loading: Boolean = true,
     val error: String? = null,
 ) {
@@ -116,6 +130,21 @@ internal data class PlaybackDecision(
 )
 
 data class PlaybackTarget(val itemId: Long, val fileId: Long, val startMs: Long = 0)
+
+/**
+ * The episode after the one that ended, whether or not its file is here: the
+ * Up next card names it either way. `playback` is null when there is nothing
+ * to play (offloaded, missing, not yet downloaded).
+ */
+data class UpNextTarget(val episode: Item, val showId: Long?, val playback: PlaybackTarget?)
+
+/** What the Home rail draws: the overview, the show items its cards open, and the names invitations carry. */
+data class BingeHome(
+    val overview: BingeOverview,
+    val cards: List<BingeRailCard>,
+    val shows: Map<Long, Item>,
+    val people: List<BingePerson>,
+)
 
 data class EpisodePlaybackTarget(val episode: Item, val playback: PlaybackTarget)
 
@@ -407,6 +436,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         val rows = catchingUnlessCancelled { api().homeRows() }.getOrNull()
                         if (rows != null) _home.value = _home.value.copy(homeRows = rows)
                     }
+                    // The Binging rail, the same way: a failure is no rail.
+                    launch { refreshBinging() }
                     // The reader's lists never cost Home its load.
                     val watchlist = async { catchingUnlessCancelled { api().list("watchlist").items }.getOrDefault(emptyList()) }
                     val favorites = async { catchingUnlessCancelled { api().list("favorite").items }.getOrDefault(emptyList()) }
@@ -981,7 +1012,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         api().markUnwatched(itemId).updated
     }
 
-    suspend fun nextEpisode(itemId: Long): PlaybackTarget? {
+    suspend fun nextEpisode(itemId: Long): PlaybackTarget? = upNext(itemId)?.playback
+
+    /** The episode after [itemId] in its show, with its file when it has one; null at the end or for a non-episode. */
+    suspend fun upNext(itemId: Long): UpNextTarget? {
         val current = itemDetail(itemId)
         if (current.item.kind != "episode") return null
         val season = current.ancestors.lastOrNull() ?: return null
@@ -1004,8 +1038,109 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         val item = next ?: return null
         val detail = itemDetail(item.id)
-        val file = detail.files.firstOrNull { it.available } ?: return null
-        return PlaybackTarget(item.id, file.id)
+        val file = detail.files.firstOrNull { it.available }
+        return UpNextTarget(detail.item, show?.id, file?.let { PlaybackTarget(detail.item.id, it.id) })
+    }
+
+    /** Re-read the card's episode: its file may have landed since. */
+    suspend fun upNextRefresh(target: UpNextTarget): UpNextTarget {
+        val detail = itemDetail(target.episode.id)
+        val file = detail.files.firstOrNull { it.available }
+        return target.copy(episode = detail.item, playback = file?.let { PlaybackTarget(detail.item.id, it.id) })
+    }
+
+    // ---- binge plans (PIPELINE-CONTRACT-BINGE.md, "Screens") ----------------
+    //
+    // Thin calls; every decision is in data/Binge.kt. A read never throws to
+    // a screen: a failure keeps the last answer (null when there is none), and
+    // 404 or 409 `no_external_ids` is an answer with `supported = false`, so
+    // nothing here ever holds up a page or playback. A write throws the
+    // refusal it got, as a `RefusalException` when the server explained it.
+
+    private val bingeShows = java.util.concurrent.ConcurrentHashMap<Long, BingeStatus>()
+    private val bingeShowItems = java.util.concurrent.ConcurrentHashMap<Long, Item>()
+    @Volatile private var bingePeopleCache: Pair<Long, List<BingePerson>>? = null
+
+    /** The viewer the binge model derives roles for. */
+    internal val bingeViewer: BingeViewer
+        get() = BingeViewer(currentUserId ?: currentUser?.id, currentUser?.is_admin == true)
+
+    /** The last answer for a show, or null. */
+    internal fun bingeCached(showId: Long): BingeStatus? = bingeShows[showId]
+
+    internal suspend fun bingeShow(showId: Long): BingeStatus? = try {
+        api().bingeShow(showId).also { bingeShows[showId] = it }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (e: Exception) {
+        if (bingeQuietRefusal(e)) BingeStatus(supported = false, reason = "no_show").also { bingeShows[showId] = it }
+        else bingeShows[showId]
+    }
+
+    /** Who the caller may invite, read at most every five minutes; the last list (or none) when it fails. */
+    internal suspend fun bingePeople(): List<BingePerson> {
+        val now = System.currentTimeMillis()
+        bingePeopleCache?.takeIf { now - it.first < 300_000L }?.let { return it.second }
+        val people = catchingUnlessCancelled { api().bingePeople() }.getOrNull()
+            ?.takeIf { it.supported }?.people ?: return bingePeopleCache?.second.orEmpty()
+        bingePeopleCache = now to people
+        return people
+    }
+
+    private suspend fun <T> bingeWrite(block: suspend () -> T): T = try {
+        block()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (e: Exception) {
+        throw bingeRefusal(e)
+    }
+
+    internal suspend fun bingeStart(showId: Long, from: BingeFrom?, invite: List<Long>) =
+        bingeWrite { api().bingeStart(showId, BingeStartBody(from, invite)) }
+    internal suspend fun bingeJoin(showId: Long, from: BingeFrom?) = bingeWrite { api().bingeJoin(showId, BingeFromBody(from)) }
+    internal suspend fun bingeLeave(showId: Long) = bingeWrite { api().bingeLeave(showId) }
+    internal suspend fun bingeEnd(showId: Long) = bingeWrite { api().bingeEnd(showId) }
+    internal suspend fun bingeSkip(episodeId: Long) = bingeWrite { api().bingeSkip(episodeId) }
+    internal suspend fun bingeUnskip(episodeId: Long) = bingeWrite { api().bingeUnskip(episodeId) }
+    internal suspend fun bingeAccept(invitationId: String, from: BingeFrom?) =
+        bingeWrite { api().bingeAccept(invitationId, BingeFromBody(from)) }
+    internal suspend fun bingeDecline(invitationId: String) = bingeWrite { api().bingeDecline(invitationId) }
+    internal suspend fun bingeTakeBack(invitationId: String) = bingeWrite {
+        val answer = api().bingeTakeBack(invitationId)
+        if (!answer.isSuccessful) throw HttpException(answer)
+    }
+
+    /**
+     * Re-read the Binging rail into [home]. A failure keeps what is drawn; a
+     * `supported = false` answer, or no plan and no invitation, draws none.
+     * A show's title and poster are read once per app run, not every poll.
+     */
+    internal suspend fun refreshBinging() {
+        val overview = try {
+            api().bingeOverview()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return
+        }
+        val cards = bingeRailCards(overview)
+        if (cards.isEmpty()) {
+            _home.value = _home.value.copy(binging = null)
+            return
+        }
+        val shows = coroutineScope {
+            cards.map { it.show }.distinct().take(24).map { id ->
+                async {
+                    bingeShowItems[id]?.let { return@async id to it }
+                    val item = catchingUnlessCancelled { itemDetail(id).item }.getOrNull() ?: return@async null
+                    bingeShowItems[id] = item
+                    id to item
+                }
+            }.awaitAll().filterNotNull().toMap()
+        }
+        val people = if (overview.local.invitations.isNotEmpty()) bingePeople() else emptyList()
+        val drawn = cards.filter { it.show in shows }
+        _home.value = _home.value.copy(binging = if (drawn.isEmpty()) null else BingeHome(overview, drawn, shows, people))
     }
 
     suspend fun seriesPlayback(detail: ItemDetail): EpisodePlaybackTarget? = when (detail.item.kind) {

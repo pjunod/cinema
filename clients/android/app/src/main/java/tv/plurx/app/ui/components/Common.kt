@@ -106,6 +106,8 @@ internal fun PosterCard(
     landscape: Boolean = false,
     remoteEnabled: Boolean = true,
     remoteActivate: (() -> RemoteOutcome)? = null,
+    /** Lines in place of the year or episode number under the title (the Binging rail's state lines). */
+    captions: List<String>? = null,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -225,6 +227,12 @@ internal fun PosterCard(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(top = 6.dp),
         )
+        if (captions != null) {
+            captions.forEach { caption ->
+                Text(caption, style = MaterialTheme.typography.labelMedium, color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            return@Column
+        }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 if (landscape) homeMediaMetadata(item) else subtitleFor(item),
@@ -258,6 +266,8 @@ fun MediaRow(
     previousRowFocusRequester: FocusRequester? = null,
     nextRowFocusRequester: FocusRequester? = null,
     remoteKey: String = title,
+    /** Lines under each card's title instead of its year; null keeps the year. */
+    captions: ((Item) -> List<String>)? = null,
     onOpen: (Item) -> Unit,
 ) {
     if (items.isEmpty()) return
@@ -342,6 +352,7 @@ fun MediaRow(
                 PosterCard(
                     item,
                     modifier = cardFocusOrder,
+                    captions = captions?.invoke(item),
                     width = posterWidth,
                     resolutionPlacement = resolutionPlacement,
                     landscape = landscape,

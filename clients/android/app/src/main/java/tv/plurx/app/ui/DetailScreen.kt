@@ -79,6 +79,8 @@ import tv.plurx.app.data.Item
 import tv.plurx.app.data.ItemDetail
 import tv.plurx.app.data.MediaFileDto
 import tv.plurx.app.data.Picture
+import tv.plurx.app.data.BingeBadge
+import tv.plurx.app.data.bingeBadge
 import tv.plurx.app.data.ReadingState
 import tv.plurx.app.ui.components.ChoicePicker
 import tv.plurx.app.ui.components.LoadingBox
@@ -242,14 +244,21 @@ private fun DetailContent(
     }
     DisposableEffect(remoteNavigation, remoteScope, remotePlayToken) { onDispose { remoteNavigation?.unregisterPlayItem(remoteScope, remotePlayToken) } }
     val remoteList = rememberLazyListState()
+    // The show's binge plan: the strip on show and season pages, the badges
+    // on episode rows, and Skip on an episode page, from one polled read.
+    val binge = rememberBingeShow(vm, detail)
+    val primaryFocus = remember { FocusRequester() }
+    val bingeKeys = bingeRemoteKeys(binge, vm.bingeViewer)
     val remoteKeys = detailRemoteKeys(
         marquee = marquee,
-        actions = buildList {
-            add("detail:back")
-            if (seriesPlayback != null || best != null && item.isPlayable) add("detail:play")
-            if (canResume && best != null && item.isPlayable) add("detail:start-over")
-            if (annotations != null && (item.kind == "movie" || item.kind == "show")) { add("detail:watchlist"); add("detail:favorite") }
-        },
+        actions = detailActionKeys(
+            marquee = marquee,
+            play = seriesPlayback != null || best != null && item.isPlayable,
+            startOver = canResume && best != null && item.isPlayable,
+            lists = annotations != null && (item.kind == "movie" || item.kind == "show"),
+            binge = bingeKeys,
+            bingeIsStrip = binge?.context?.kind != "episode",
+        ),
         choices = buildList {
             if (item.isPlayableVideo && detail.files.size > 1 && best != null) add("choice:Version")
             if (item.isPlayableVideo && best != null) { add("choice:Audio"); add("choice:Subtitles") }
@@ -275,7 +284,8 @@ private fun DetailContent(
                     trackChoices = trackChoices, requestInitialFocus = formFactor == FormFactor.Television,
                     reading = detail.reading, onPlay = onPlay, onViewPhoto = onViewPhoto,
                     onRead = onRead, onReadPdf = onReadPdf,
-                    onMakeChannel = onMakeChannel, onWatchedChanged = onWatchedChanged)
+                    onMakeChannel = onMakeChannel, onWatchedChanged = onWatchedChanged,
+                    primaryFocus = primaryFocus, binge = binge)
     }
     val mediaFocus = remember { FocusRequester() }
     LazyColumn(Modifier.fillMaxSize().navigationBarsPadding(), state = remoteList) {
@@ -313,6 +323,7 @@ private fun DetailContent(
                 extras = {
                     if (item.kind == "movie" || item.kind == "show") ItemTagsSection(vm, item.id)
                     if (item.hasOffloadedLeaves) OffloadSection(vm, item, onReload = onWatchedChanged)
+                    binge?.let { BingeSection(vm, it, primaryFocus) }
                 },
             )
         } else item {
@@ -346,6 +357,7 @@ private fun DetailContent(
                 }
                 item.overview?.takeIf { it.isNotBlank() }?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium) }
                 if (item.hasOffloadedLeaves) OffloadSection(vm, item, onReload = onWatchedChanged)
+                binge?.let { BingeSection(vm, it, primaryFocus) }
                 actions()
             }
         }
@@ -446,7 +458,8 @@ private fun DetailContent(
             }
             if (detail.children.firstOrNull()?.kind == "episode") {
                 items(detail.children, key = { it.id }) { child ->
-                    EpisodeRow(child, side, starting = startingEpisodeId == child.id) {
+                    val badge = bingeBadge(binge?.status, child.season_number ?: 0, child.episode_number ?: 0, child.id, binge?.people.orEmpty())
+                    EpisodeRow(child, side, starting = startingEpisodeId == child.id, badge = badge) {
                         if (startingEpisodeId == null) {
                             startingEpisodeId = child.id
                             scope.launch {
@@ -484,6 +497,27 @@ private fun DetailContent(
         if (marquee) mediaSection()
         item { Spacer(Modifier.height(32.dp)) }
     }
+}
+
+/**
+ * The page's own controls in drawn order. Standard and Meridian draw the
+ * binge strip above the actions; Marquee draws it below them, with the
+ * header's extras. An episode page's binge key is Skip, the last action.
+ */
+internal fun detailActionKeys(
+    marquee: Boolean,
+    play: Boolean,
+    startOver: Boolean,
+    lists: Boolean,
+    binge: List<String>,
+    bingeIsStrip: Boolean,
+): List<String> = buildList {
+    add("detail:back")
+    if (bingeIsStrip && !marquee) addAll(binge)
+    if (play) add("detail:play")
+    if (startOver) add("detail:start-over")
+    if (lists) { add("detail:watchlist"); add("detail:favorite") }
+    if (!bingeIsStrip || marquee) addAll(binge)
 }
 
 /**
@@ -583,6 +617,8 @@ private fun Actions(
     onReadPdf: (fileId: Long, expectedSize: Long) -> Unit,
     onMakeChannel: (Item) -> Unit,
     onWatchedChanged: () -> Unit,
+    primaryFocus: FocusRequester,
+    binge: BingeShowState?,
 ) {
     val scope = rememberCoroutineScope()
     var listBusy by remember(item.id) { mutableStateOf(emptySet<String>()) }
@@ -623,6 +659,7 @@ private fun Actions(
                 DetailPrimaryActionButton(
                     onClick = { onViewPhoto(item.id) },
                     requestInitialFocus = requestInitialFocus,
+                    focusRequester = primaryFocus,
                 ) {
                     Icon(Icons.Filled.Image, contentDescription = null)
                     Text("  View full size")
@@ -635,6 +672,7 @@ private fun Actions(
                         DetailPrimaryActionButton(
                             onClick = { onReadPdf(playable.id, playable.size) },
                             requestInitialFocus = requestInitialFocus,
+                            focusRequester = primaryFocus,
                         ) { Text("Read PDF", fontWeight = FontWeight.SemiBold) }
                     }
                 } else if (offersBookReader(formFactor, playable)) {
@@ -642,6 +680,7 @@ private fun Actions(
                         DetailPrimaryActionButton(
                             onClick = { onRead(item.id, playable.id) },
                             requestInitialFocus = requestInitialFocus,
+                            focusRequester = primaryFocus,
                         ) { Text(bookReadingLabel(reading, playable), fontWeight = FontWeight.SemiBold) }
                     }
                 } else {
@@ -708,6 +747,7 @@ private fun Actions(
                         onPlay(target.itemId, target.fileId, target.startMs, PreplayTracks.NONE)
                     },
                     requestInitialFocus = requestInitialFocus,
+                    focusRequester = primaryFocus,
                     remoteKey = "detail:play",
                 ) {
                     Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
@@ -721,6 +761,7 @@ private fun Actions(
                         onPlay(item.id, playable.id, if (canResume) localResume else 0L, chosenTracks)
                     },
                     requestInitialFocus = requestInitialFocus,
+                    focusRequester = primaryFocus,
                     remoteKey = "detail:play",
                 ) {
                     Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
@@ -870,6 +911,11 @@ private fun Actions(
                 }
             }
         }
+
+        // Skip this episode, beside the watched controls, for an active member.
+        if (binge != null && binge.context.kind == "episode") {
+            item { BingeSkipButton(vm, binge) }
+        }
     }
 }
 
@@ -894,9 +940,9 @@ internal fun DetailPrimaryActionButton(
     requestInitialFocus: Boolean,
     modifier: Modifier = Modifier,
     remoteKey: String? = null,
+    focusRequester: FocusRequester = remember { FocusRequester() },
     content: @Composable RowScope.() -> Unit,
 ) {
-    val focusRequester = remember { FocusRequester() }
     RequestInitialFocus(focusRequester, enabled = requestInitialFocus)
     TvButton(
         onClick = onClick,
@@ -1217,7 +1263,7 @@ private fun TrackChoiceRow(
 }
 
 @Composable
-private fun EpisodeRow(item: Item, side: androidx.compose.ui.unit.Dp, starting: Boolean, onClick: () -> Unit) {
+private fun EpisodeRow(item: Item, side: androidx.compose.ui.unit.Dp, starting: Boolean, badge: BingeBadge? = null, onClick: () -> Unit) {
     val focusEndPadding = 12.dp
     Row(
         Modifier
@@ -1248,6 +1294,7 @@ private fun EpisodeRow(item: Item, side: androidx.compose.ui.unit.Dp, starting: 
                 color = Muted,
                 style = MaterialTheme.typography.labelMedium,
             )
+            badge?.let { BingeEpisodeBadge(it) }
             item.overview?.let {
                 Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }

@@ -942,6 +942,8 @@ private fun PlayerContent(
         java.util.UUID.randomUUID().toString()
     }
     var findingNext by remember { mutableStateOf(false) }
+    // The Up next card, raised at the natural end of an episode.
+    var upNext by remember { mutableStateOf<tv.plurx.app.ui.UpNextTarget?>(null) }
     // The panel, its quality chip, and the wait overlay consume session status.
     // Prepared replacement is also checked by the controller itself.
     SideEffect {
@@ -1364,12 +1366,22 @@ private fun PlayerContent(
                     controlsVisible = true
                     if (plan.nextAudiobookPartId != null) {
                         playNext(PlaybackTarget(itemId, plan.nextAudiobookPartId, 0))
-                    } else if (autoplayNext && !findingNext) {
+                    } else if (!findingNext && upNext == null) {
+                        // One end-of-episode path for every show: the Up next
+                        // card names what comes next, whatever the autoplay
+                        // setting (which only decides whether its countdown
+                        // runs). In picture-in-picture there is no room for a
+                        // card, so autoplay plays a playable next episode as
+                        // it always did.
                         findingNext = true
                         scope.launch {
-                            val next = catchingUnlessCancelled { vm.nextEpisode(itemId) }.getOrNull()
+                            val next = catchingUnlessCancelled { vm.upNext(itemId) }.getOrNull()
                             findingNext = false
-                            if (next != null) playNext(next)
+                            when {
+                                next == null -> Unit
+                                isInPip -> if (autoplayNext) next.playback?.let(playNext)
+                                else -> upNext = next
+                            }
                         }
                     }
                 }
@@ -1699,6 +1711,21 @@ private fun PlayerContent(
                         if (it.isFocused) lastFocusedControl = PlayerControlId.Marker
                     },
             ) { Text(activeMarker.displayLabel, fontWeight = FontWeight.SemiBold) }
+        }
+
+        upNext?.takeIf { !isInPip }?.let { target ->
+            UpNextCard(
+                vm = vm,
+                initial = target,
+                autoplay = autoplayNext,
+                onPlay = { next -> upNext = null; playNext(next) },
+                onClose = {
+                    // Back to what the viewer was on before the episode ended.
+                    upNext = null
+                    controlsVisible = true
+                    focus(PlayerControlId.PlayPause)
+                },
+            )
         }
 
         // A job reference, never message text: the sheet reads the job itself.
