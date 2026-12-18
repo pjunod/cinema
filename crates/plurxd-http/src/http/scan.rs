@@ -578,6 +578,29 @@ async fn answer(
 /// connection-test answer.
 pub const FEATURES: &[&str] = &["removed_paths", "probe_only", "offload"];
 
+/// [`FEATURES`], and `"binge"` while this server sends binge plan state:
+/// every node in the cluster advertises the binge capability (so whichever
+/// holds the outbox lease builds `binge_sync` snapshots) and the Curator
+/// webhook is set. A store error leaves `"binge"` out.
+async fn features(state: &AppState) -> Vec<&'static str> {
+    let mut features = FEATURES.to_vec();
+    let ready = state.store.binge_cluster_ready().await.unwrap_or(false);
+    let paired = matches!(
+        state
+            .store
+            .get_setting_pair(
+                plurx_core::store::keys::MONARR_URL,
+                plurx_core::store::keys::MONARR_API_KEY,
+            )
+            .await,
+        Ok((Some(url), Some(key))) if !url.is_empty() && !key.is_empty()
+    );
+    if ready && paired {
+        features.push("binge");
+    }
+    features
+}
+
 /// The most paths one connection test may name.
 pub const MAX_PROBE_PATHS: usize = 64;
 
@@ -591,6 +614,7 @@ async fn probe_paths(state: &AppState, probe: &[String]) -> Result<Response, Api
         )));
     }
     let libraries = state.store.list_libraries().await?;
+    let features = features(state).await;
     let probe = probe.to_vec();
     let answer = tokio::task::spawn_blocking(move || {
         let (mut visible, mut missing, mut outside) = (Vec::new(), Vec::new(), Vec::new());
@@ -629,7 +653,7 @@ async fn probe_paths(state: &AppState, probe: &[String]) -> Result<Response, Api
             // What this build understands beyond the base contract, so a
             // caller can tell before it sends a request shape that an older
             // plurx would mis-handle (contract amendment §5.3).
-            "features": FEATURES,
+            "features": features,
             "roots": containment::configured_roots(&libraries),
             "visible": visible,
             "missing": missing,

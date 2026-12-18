@@ -26199,6 +26199,71 @@ async fn offloaded_episodes_roll_up_and_ride_the_rails_flagged() {
     );
 }
 
+/// The `features` of a connection test (`probe_paths` with no `path`).
+async fn probe_features(app: &Router, key: &str, path: &Path) -> Value {
+    let (status, body) = call(
+        app,
+        post("/api/v1/scan", Some(key), json!({ "probe_paths": [path] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["features"].clone()
+}
+
+/// The connection test advertises `binge` only while this server sends
+/// binge plan state: the Curator webhook is set and every node in the
+/// cluster advertises the binge capability. Unpaired, or mid-upgrade, it
+/// is left out.
+#[tokio::test]
+async fn the_connection_test_advertises_binge_only_when_paired_and_the_cluster_is_ready() {
+    use plurx_core::store::binge::BINGE_CAPABILITY;
+    let dir = crate::test_tempdir().expect("tmp");
+    let path = dir.path().join("plurx.db");
+    let store = SqliteStore::open(&path).expect("store");
+    let state = test_state_with_store(Arc::new(store), "test-node".into());
+    let app = router(state);
+    let admin = setup_admin(&app).await;
+    let key = scan_key(&app, &admin, json!(["scan:trigger"])).await;
+    let base = json!(["removed_paths", "probe_only", "offload"]);
+    let with_binge = json!(["removed_paths", "probe_only", "offload", "binge"]);
+
+    assert_eq!(
+        probe_features(&app, &key, dir.path()).await,
+        base,
+        "unpaired"
+    );
+    pair_curator(&app, &admin, "http://127.0.0.1:9").await;
+    assert_eq!(probe_features(&app, &key, dir.path()).await, with_binge);
+
+    let roster = rusqlite::Connection::open(&path).expect("roster connection");
+    roster
+        .execute_batch(
+            "CREATE TABLE cluster_nodes(node_id TEXT PRIMARY KEY, last_seen_at INTEGER, removed_at INTEGER);
+             CREATE TABLE cluster_node_capabilities(node_id TEXT, capability TEXT, last_seen_at INTEGER,
+               PRIMARY KEY(node_id, capability));
+             INSERT INTO cluster_nodes VALUES('a', 100, NULL), ('b', 100, NULL);",
+        )
+        .expect("roster");
+    roster
+        .execute(
+            "INSERT INTO cluster_node_capabilities VALUES('a', ?1, 100)",
+            [BINGE_CAPABILITY],
+        )
+        .expect("a advertises binge");
+    assert_eq!(
+        probe_features(&app, &key, dir.path()).await,
+        base,
+        "node b has not upgraded"
+    );
+    roster
+        .execute(
+            "INSERT INTO cluster_node_capabilities VALUES('b', ?1, 100)",
+            [BINGE_CAPABILITY],
+        )
+        .expect("b advertises binge");
+    assert_eq!(probe_features(&app, &key, dir.path()).await, with_binge);
+}
+
 async fn pair_curator(app: &Router, admin: &str, url: &str) {
     let (status, _) = call(
         app,
