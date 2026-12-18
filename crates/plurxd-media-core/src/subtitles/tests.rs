@@ -1394,18 +1394,15 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
 }
 
+/// The boxed future a test extractor returns.
+type ExtractionFuture = std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
 /// An extractor whose one child step (standing in for ffmpeg) runs on the
 /// flight's thread: it counts itself, waits for `release`, then publishes.
 fn child_step_extractor(
     runs: Arc<std::sync::atomic::AtomicUsize>,
     release: Arc<tokio::sync::Semaphore>,
-) -> impl FnOnce(
-    PathBuf,
-    MediaFile,
-    i64,
-) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
-       + Send
-       + 'static {
+) -> impl FnOnce(PathBuf, MediaFile, i64) -> ExtractionFuture + Send + 'static {
     move |tmp, _, _| {
         Box::pin(async move {
             on_flight_thread(async {
