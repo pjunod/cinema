@@ -602,7 +602,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         build_stage = dockerfile.split(" AS build\n", 1)[1].split("\nFROM ", 1)[0]
         builds = [line.strip() for line in build_stage.splitlines() if "cargo build " in line]
         self.assertEqual(len(builds), 2)
-        self.assertTrue(all(line.startswith("&& CARGO_TARGET_DIR=") for line in builds))
+        # The cluster-check build runs inside the cluster-variant `if`.
+        self.assertTrue(all(line.removeprefix("&& ").startswith("CARGO_TARGET_DIR=") for line in builds))
         self.assertTrue(all(" --locked --release " in line for line in builds))
         self.assertNotIn("CARGO_PROFILE_", dockerfile)
         code = [line for line in build_stage.splitlines() if not line.lstrip().startswith("#")]

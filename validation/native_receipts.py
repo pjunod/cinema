@@ -157,7 +157,9 @@ BUILD_SPECS = {
     # Playback info also runs android-test's Kotlin compiler out of process
     # (one GRADLE_OPTS line; the gradlew line is unchanged); no native recipe
     # changes.
-    'Makefile': 'f351dc4f876092aced271ed663b01ea1f19f65e48fd34be789db3de0be6bd563',
+    # The standalone default build chooses the daemon variant in the docker
+    # and docker-up recipes; no native recipe changes.
+    'Makefile': '664cdb398289ba723075ce353900a66d3b0d9909533ad944e55201dd1e5fc6fc',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
