@@ -898,9 +898,13 @@ pub(crate) fn select_active_finite_r(
 
 enum RetainedSImportMode {
     Adoptable(Box<Mutex<Option<BootstrapFold>>>),
-    // No live fold can be taken from this mode. Only the recorded frozen
-    // inventory serves to match the actual directory descriptors.
-    IndexedQuarantine(v2::IndexedOutputEvidence),
+    /// Indexed output adopts with cleanup-only authority: startup takes the
+    /// target fold to close and refund it, and serving selection refuses it.
+    /// Its bytes are never re-verified because nothing reads them again.
+    CleanupOnly {
+        evidence: v2::IndexedOutputEvidence,
+        target: Box<Mutex<Option<BootstrapFold>>>,
+    },
 }
 
 /// Only this private selector can construct a retained import claim. It
@@ -976,12 +980,13 @@ impl RetainedSImportClaim {
     pub(crate) fn media_source_member_count(&self) -> usize {
         self.media_source_member_count
     }
-    pub(crate) fn is_indexed_quarantine(&self) -> bool {
+    /// Adopted only to be closed and refunded at startup, never served.
+    pub(crate) fn is_cleanup_only(&self) -> bool {
         self.indexed_evidence().is_some()
     }
     pub(crate) fn indexed_evidence(&self) -> Option<&v2::IndexedOutputEvidence> {
         match &self.mode {
-            RetainedSImportMode::IndexedQuarantine(evidence) => Some(evidence),
+            RetainedSImportMode::CleanupOnly { evidence, .. } => Some(evidence),
             RetainedSImportMode::Adoptable(_) => None,
         }
     }
@@ -989,12 +994,8 @@ impl RetainedSImportClaim {
     /// Move the replayed current target fold into the native adapter only
     /// after durable adoption. The source frozen fold is inventory evidence.
     pub(crate) fn take_target_for_runtime(&self) -> Result<BootstrapFold, CustodyError> {
-        let RetainedSImportMode::Adoptable(target) = &self.mode else {
-            return Err(CustodyError::new(
-                ErrorKind::Conflict,
-                "quarantined indexed S cannot be adopted",
-            ));
-        };
+        let (RetainedSImportMode::Adoptable(target)
+        | RetainedSImportMode::CleanupOnly { target, .. }) = &self.mode;
         let mut target = target.lock().map_err(|_| {
             CustodyError::new(ErrorKind::Conflict, "recovered S target fold unavailable")
         })?;
@@ -1062,16 +1063,10 @@ pub(crate) fn select_dormant_retained_s(
     let v2::RetainedAssetsDocument::V2(custody) = &asset.custody else {
         return Err(unavailable());
     };
-    let indexed_quarantine = custody.indexed_output.is_some();
-    if indexed_quarantine
-        && recovered
-            .recovered_s_holders
-            .iter()
-            .any(|holder| holder.obligation_id == obligation_id)
-    {
-        // No current Holder can exist for the unopened indexed profile.
-        return Err(unavailable());
-    }
+    // Indexed output is adopted only for cleanup. A holder row means an
+    // earlier startup adopted it and stopped before the refund; the latest
+    // holder chain below lets this startup finish that same disposal.
+    let indexed_output = custody.indexed_output.is_some();
     let ObligationInventory::TypedV2 { manifest, members } = &record.inventory else {
         return Err(unavailable());
     };
@@ -1131,7 +1126,7 @@ pub(crate) fn select_dormant_retained_s(
             });
     let task_association = task_associations.next().ok_or_else(unavailable)?;
     if task_associations.next().is_some()
-        || (!indexed_quarantine && task_association.recipe_source_binding != plan.rendition_id)
+        || (!indexed_output && task_association.recipe_source_binding != plan.rendition_id)
     {
         return Err(unavailable());
     }
@@ -1158,7 +1153,7 @@ pub(crate) fn select_dormant_retained_s(
     }
     if media_sources.len() != 1
         || media_source_member_count == 0
-        || (indexed_quarantine && media_source_member_count != 1)
+        || (indexed_output && media_source_member_count != 1)
     {
         return Err(unavailable());
     }
@@ -1212,7 +1207,10 @@ pub(crate) fn select_dormant_retained_s(
         plan: plan.clone(),
         full,
         mode: if let Some(evidence) = custody.indexed_output {
-            RetainedSImportMode::IndexedQuarantine(evidence)
+            RetainedSImportMode::CleanupOnly {
+                evidence,
+                target: Box::new(Mutex::new(Some(target))),
+            }
         } else {
             RetainedSImportMode::Adoptable(Box::new(Mutex::new(Some(target))))
         },
