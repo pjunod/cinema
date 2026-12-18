@@ -234,7 +234,7 @@ test("alignment telemetry distinguishes seek timeout, buffer loss, and residual 
     if(outcome==="buffer")assert.match(seeks[0].message,/ready_state=2 buffered=false/);
     if(outcome==="drift"){
       assert.match(seeks[0].message,/lead_ms=0 .*drift_ms=-100/);
-      assert.match(seeks[1].message,/lead_ms=50 .*drift_ms=-200/);
+      assert.match(seeks[1].message,/lead_ms=21 .*drift_ms=-229/);
     }
     assert.match(h.failed[0],/could not align: attempt=2/);
   }
@@ -255,22 +255,45 @@ test("a second alignment seek aims ahead by half the latency the first one lost"
   const seeks=h.logs.filter(row=>row.detail==="align_seek");
   assert.equal(seeks.length,2);assert.equal(h.failed.length,0);
   assert.match(seeks[0].message,/lead_ms=0 .*drift_ms=-43/);
-  assert.match(seeks[1].message,/lead_ms=2[12] .*drift_ms=-2[12] /);
-  assert.ok(Math.abs((wanted[1]-wanted[0])*1000-64.5)<1e-6,"43ms of incumbent play plus a 21.5ms lead");
+  assert.match(seeks[1].message,/lead_ms=21 .*drift_ms=-22 /);
+  // Half the 43ms lost is 21.5ms; half a 24 fps frame (20.83ms) caps it.
+  assert.ok(Math.abs((wanted[1]-wanted[0])*1000-(43+1000/48))<1e-6,"43ms of incumbent play plus the capped lead");
+  assert.equal(h.exposed.length,0,"clock alignment still waits for decoded frame proof");
+  h.prove({held:h.spare.currentTime,drift:0.022});
+  assert.equal(h.exposed.length,1);assert.equal(h.failed.length,0);
 });
 
-test("the alignment lead never exceeds a seek bound and backs off an overshoot",async()=>{
+test("the alignment lead stays within half a frame, and an overshoot earns none",async()=>{
   const h=nativeHoldHarness();h.state.hls={};h.spare.currentTime=1034;
   h.ctx.preparedAlignSeek=async(element,at)=>{element.currentTime=at;h.incumbent.currentTime+=5;return true;};
-  // 5s lost would ask for a 2.5s lead; a seek may take 1.5s.
+  // 5s lost would ask for a 2.5s lead; half a 24 fps frame is the most it gets.
   await h.ctx.alignPreparedReplacement(h.player,h.state,h.incumbent,h.spare);
   let seeks=h.logs.filter(row=>row.detail==="align_seek");
-  assert.match(seeks[1].message,/lead_ms=1500 /);assert.match(h.failed[0],/could not align/);
+  assert.match(seeks[1].message,/lead_ms=21 /);assert.match(h.failed[0],/could not align/);
   const o=nativeHoldHarness();o.state.hls={};o.spare.currentTime=1034;let n=0;
   o.ctx.preparedAlignSeek=async(element,at)=>{element.currentTime=at+(n++===0?0.2:0);return true;};
   await o.ctx.alignPreparedReplacement(o.player,o.state,o.incumbent,o.spare);
   seeks=o.logs.filter(row=>row.detail==="align_seek");
   assert.match(seeks[0].message,/drift_ms=200/);assert.match(seeks[1].message,/lead_ms=0 /);
+});
+
+// The lead's worst case: the first seek lost a frame or more and the second is
+// instant, so the successor lands a full lead ahead. The decoded-frame proof
+// cannot slow a successor down; half a frame ahead must still meet it, while a
+// successor more than a frame ahead never does (which is why the lead is capped).
+test("an instant second seek lands at most half a frame ahead and still meets the frame proof",async()=>{
+  const h=nativeHoldHarness();h.state.hls={};h.spare.currentTime=1034;let n=0;
+  h.ctx.preparedAlignSeek=async(element,at)=>{element.currentTime=at;if(n++===0)h.incumbent.currentTime+=0.08;return true;};
+  await h.ctx.alignPreparedReplacement(h.player,h.state,h.incumbent,h.spare);
+  const seeks=h.logs.filter(row=>row.detail==="align_seek");
+  assert.match(seeks[1].message,/lead_ms=21 .*drift_ms=21 /);assert.equal(h.failed.length,0);
+  h.prove({held:h.spare.currentTime,drift:-1/48});
+  assert.equal(h.exposed.length,1);assert.equal(h.failed.length,0);
+  const far=nativeHoldHarness();far.state.hls={};far.spare.currentTime=1034;let m=0;
+  far.ctx.preparedAlignSeek=async(element,at)=>{element.currentTime=at;if(m++===0)far.incumbent.currentTime+=0.08;return true;};
+  await far.ctx.alignPreparedReplacement(far.player,far.state,far.incumbent,far.spare);
+  far.prove({held:far.spare.currentTime,drift:-0.05});
+  assert.equal(far.exposed.length,0,"a successor a frame ahead is never exposed");
 });
 
 // The 21:21 UTC Safari replay had 4338ms of buffer past the incumbent but

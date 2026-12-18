@@ -1022,10 +1022,13 @@ async function alignPreparedReplacement(p,state,v,spare){
   // aiming every attempt at the clock fails every attempt with the target
   // buffered and runway to spare (a production node, 2026-12-10: drift_ms=-43 twice). Each
   // later attempt therefore aims ahead by half the media time the previous one
-  // measurably lost (or back by half what it overshot), never by more than a
-  // seek may take. Half, because the next seek's latency is unknown: anywhere
-  // from none to the last one's, it then lands within half the loss either
-  // way, where a full lead overshoots a fast second seek by the whole loss.
+  // measurably lost; an attempt that overshot earns no lead. Half, because the
+  // next seek's latency is unknown: anywhere from none to the last one's, it
+  // then lands within half the loss either way, where a full lead overshoots a
+  // fast second seek by the whole loss. The lead never exceeds half the clock
+  // slack (half a frame once cadence is known): the decoded-frame proof can
+  // trim a successor that lags but has nothing that pulls back one that leads,
+  // so an instant seek may land at most half a frame ahead, inside that proof.
   let lastAlignment="",lastFailure="alignment_seek",lastDriftMs,leadMs=0;
   for(let attempt=0;attempt<PREPARED_ALIGN_ATTEMPTS;attempt++){
     if(!live()) return false;
@@ -1057,7 +1060,7 @@ async function alignPreparedReplacement(p,state,v,spare){
       lastDriftMs=Math.round(driftMs);
       if(Math.abs(driftMs)<=preparedClockAlignmentSlackMs(p))
         return exposePreparedReplacementAtFrame(p,state,v,spare);
-      leadMs=Math.min(PREPARED_ALIGN_SEEK_MS,Math.max(0,leadMs-driftMs/2));
+      leadMs=Math.min(preparedClockAlignmentSlackMs(p)/2,Math.max(0,leadMs-driftMs/2));
     }
   }
   if(!live()) return false;
