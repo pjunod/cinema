@@ -1,6 +1,6 @@
 # Sharing own node — Docker Cinema joins Tailscale itself, no host worker
 
-**Status:** approved 2026-12-18 (key expiry disabled, untagged device); slices A–F implemented, m6 acceptance open · **Updated:** 2026-12-18
+**Status:** approved 2026-12-18 (key expiry disabled, untagged device); slices A–F implemented, lab6 acceptance open · **Updated:** 2026-12-18
 
 Supersedes the Docker half of [host setup](SHARING-HOST-SETUP.md). The native
 macOS and native Linux service paths are unchanged.
@@ -151,7 +151,7 @@ of a 4K remux needs ≈ 80–120 Mbit/s. Behind Docker's NAT the node usually st
 gets a direct path, because Docker's masquerade is endpoint-independent. If it
 falls back to a DERP relay, that rate is not achievable. Acceptance therefore
 asserts a direct connection (`tailscale ping` reports direct) as well as the
-measured rate on m6. If the path is not direct, the documented remedy is one
+measured rate on lab6. If the path is not direct, the documented remedy is one
 optional Compose line publishing the node's fixed UDP port (`41641/udp`). That
 is a port mapping, not a host daemon. If throughput falls short on a direct path,
 the fallback is TUN mode as an opt-in Developer setting (advisory, not gating),
@@ -196,7 +196,7 @@ plurxd runs in a container. A native install never starts its own node.
    stops the worker from doing anything for the new image, so they had no
    remaining use. Only the uninstaller remains.
 
-m6 never completed the install (the Compose-input refusal), so it needs only the
+lab6 never completed the install (the Compose-input refusal), so it needs only the
 new image.
 
 ## 7. Implementation slices
@@ -205,7 +205,7 @@ Built in one PR. Two slice C items and the step 4 open item are deferred to a
 follow-up and are not in it: the cluster key hand-off (a node without the saved
 API key shows the sign-in link and keeps Tailscale's default key expiry) and
 the host-share re-issue with its cutover ordering. They only matter for a
-cluster or for a host that completed the old install; m6 is neither. Slice D
+cluster or for a host that completed the old install; lab6 is neither. Slice D
 resolves names with DNS over TCP to 100.100.100.100 through the node's SOCKS
 port instead of LocalAPI.
 
@@ -218,7 +218,7 @@ port instead of LocalAPI.
 | E | Settings → Sharing states; legacy-component notice | sharing-management web checks |
 | F | `--uninstall`, docs (this file, SHARING-HOST-SETUP, deploy/README) | installer unit tests |
 
-Acceptance on m6: fresh image, saved key only, sharing on → node joins, Serve on
+Acceptance on lab6: fresh image, saved key only, sharing on → node joins, Serve on
 the node, direct path to the M4 Air, invitation created and imported by the
 M4 Air, 4K shared playback at the measured rate; sharing off → node offline, Serve
 removed. Also: a container restart keeps the same device; with the API key expired
