@@ -78,7 +78,7 @@ voter_hosts = ["lab6", "lab4", "media1"]
 # legacy labels grant no eligibility for that alias. Record its two physical
 # nonvoter carriers only after actual registration and Store qualification.
 # See `gha-lab2-android-01` below for what a false eligibility claim cost.
-host_exclusive_labels = ["ci-nonvoter-store", "ci-topology"]
+host_exclusive_labels = ["ci-nonvoter-store", "ci-topology", "ci-nonvoter-release-amd64"]
 
 # CI Fleet registers a runner with this exact label for one approved attempt
 # and removes the registration after the job. It trusts the attempt by the
@@ -165,14 +165,8 @@ arch = "X64"
 implicit_labels = false
 labels = ["maintenance-lab1-exclusive"]
 
-# The one `ci-nonvoter-release-amd64` carrier. The publishing jobs that ran on
-# heavy (the
-# main and release image publishers' AMD legs, the media runtime's AMD leg and
-# the Linux player APT releases) asks for that label and nothing else carries
-# it: a release image must not change build host with queue order. Keep it on
-# exactly one capacity-one runner; moving it is a deliberate re-pin, not a
-# capacity change. The worker also stays in the multi-host heavy test pool
-# (`ci-nonvoter-heavy-amd64`), the compile pool, Store and `incus`.
+# Release carriers are capacity-one workers on independent nonvoters. Keep
+# the publishing role separate from general and heavy-test eligibility.
 [[runners]]
 name = "gha-lab1-plurx-heavy-01"
 host = "lab1"
@@ -180,6 +174,14 @@ os = "Linux"
 arch = "X64"
 implicit_labels = false
 labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus", "ci-nonvoter-release-amd64"]
+
+[[runners]]
+name = "gha-jump1-plurx-heavy-01"
+host = "jump1"
+os = "Linux"
+arch = "X64"
+implicit_labels = false
+labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "ci-nonvoter-release-amd64"]
 
 # Retired from CI eligibility 2026-11-13: Forgejo registration 62 shared
 # `lab1`'s same 20 GiB `plurx-heavy.slice` with -01, so it added no independent
@@ -254,11 +256,9 @@ labels = ["lab", "incus", "ubuntu-24.04", "android-kvm"]
 # Two labels promise the same 20 GiB / 4 CPU / cpuset 0-3 / 4096 PIDs /
 # no-swap box but answer different questions:
 #
-# - `ci-nonvoter-release-amd64` answers "which host built this release?".
-#   The publishing jobs that ran on heavy ask for it, and exactly one runner
-#   carries it
-#   (`gha-lab1-plurx-heavy-01`): a release image must not change build host
-#   with queue order. Publishers on the general pools
+# - `ci-nonvoter-release-amd64` admits the named independent nonvoters with
+#   verified runner and BuildKit resource containment. Each host may carry
+#   one release worker. Publishers on the general pools
 #   (`publish-qualified-main.yml`, `ci-image.yml`, `rust-gate-image.yml`,
 #   `cinema-main-publish.yml`) are not pinned yet; that is a follow-up.
 # - `ci-nonvoter-heavy-amd64` is the multi-host heavy *test* pool: host-mode

@@ -3809,21 +3809,23 @@ assert.equal(context.ACT_TIMER, null);
             self.assertEqual((row["os"], row["arch"]), ("Linux", "X64"))
             # Every heavy slot also serves the bounded compile pool.
             self.assertIn("ci-nonvoter-compile-amd64", row["labels"])
-        # Exactly one release carrier, on lab1, which also carries Store and incus.
         release = [row for row in fleet["runners"] if "ci-nonvoter-release-amd64" in row["labels"]]
-        self.assertEqual(len(release), 1, "exactly one fixed build host may carry the release label")
-        self.assertEqual(release[0]["host"], "lab1", "the release worker is bound to its verified physical nonvoter")
-        self.assertEqual(set(release[0]["labels"]),
-                         {"ci-nonvoter-release-amd64", "ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64",
-                          "ci-nonvoter-store", "incus"})
+        self.assertCountEqual([row["host"] for row in release], ["lab1", "jump1"])
+        release_roles = {"ci-nonvoter-release-amd64", "ci-nonvoter-heavy-amd64",
+                         "ci-nonvoter-compile-amd64", "ci-nonvoter-store"}
+        for row in release:
+            self.assertNotIn(row["host"], fleet["voter_hosts"])
+            self.assertIs(row.get("implicit_labels"), False)
+            self.assertEqual((row["os"], row["arch"]), ("Linux", "X64"))
+            expected_roles = release_roles | {"incus"} if row["host"] == "lab1" else release_roles
+            self.assertEqual(set(row["labels"]), expected_roles)
         compile_pool = [row for row in fleet["runners"] if "ci-nonvoter-compile-amd64" in row["labels"]]
         self.assertIn("lab5", {row["host"] for row in compile_pool})
         self.assertTrue(all(row["host"] not in fleet["voter_hosts"] for row in compile_pool))
         self.assertTrue(all(row.get("implicit_labels") is False for row in compile_pool))
         self.assertTrue(all((row["os"], row["arch"]) == ("Linux", "X64") for row in compile_pool))
         store = [row for row in fleet["runners"] if "ci-nonvoter-store" in row["labels"]]
-        self.assertEqual(len(store), 2, "two actual nonvoter Store carriers are required")
-        self.assertEqual({row["host"] for row in store}, {"lab1", "lab2"})
+        self.assertCountEqual([row["host"] for row in store], ["lab1", "lab2", "jump1"])
         self.assertTrue(all(row["host"] not in fleet["voter_hosts"] for row in store))
         self.assertTrue(all((row["os"], row["arch"]) == ("Linux", "X64") for row in store))
 
@@ -3839,8 +3841,11 @@ assert.equal(context.ACT_TIMER, null);
         store = {"name": "fixture-store", "host": "lab2", "os": "Linux", "arch": "X64",
                  "labels": ["ci-nonvoter-store"]}
         protected = ["media1", "lab3", "lab4", "lab6"]
-        def check_carriers(first, second):
-            fixture = {"voter_hosts": protected, "runners": [first, second, compile_carrier]}
+        backup = {**heavy, "name": "fixture-release-backup", "host": "jump1",
+                  "labels": [label for label in heavy["labels"] if label != "incus"]}
+
+        def check_carriers(first, second, alternate=backup):
+            fixture = {"voter_hosts": protected, "runners": [first, second, alternate, compile_carrier]}
             with mock.patch(__name__ + ".runner_fleet", return_value=fixture):
                 self.test_full_unit_suite_has_dedicated_bounded_resident_capacity()
         check_carriers(heavy, store)
@@ -3850,12 +3855,11 @@ assert.equal(context.ACT_TIMER, null);
                               (heavy, {**store, "host": "lab1"})):
             with self.subTest(heavy=first["host"], store=second["host"]), self.assertRaises(AssertionError):
                 check_carriers(first, second)
+        for host in ("lab1", "lab4"):
+            with self.subTest(backup_host=host), self.assertRaises(AssertionError):
+                check_carriers(heavy, store, {**backup, "host": host})
 
-    def test_every_publishing_job_runs_on_the_one_release_host(self):
-        # A release image must not change build host with queue order. The
-        # heavy test pool may span hosts, so the publishing jobs that ran on
-        # heavy ask for the release label instead, and exactly one rostered
-        # runner carries it. Publishers on the general pools are not pinned yet.
+    def test_publishing_jobs_use_the_qualified_release_pool(self):
         release = ("ci-nonvoter-release-amd64",)
         publishing = {
             (".forgejo/workflows/ci.yml", "publish_main"),
@@ -3880,7 +3884,9 @@ assert.equal(context.ACT_TIMER, null);
                         self.assertEqual(amd64, [release])
         self.assertEqual(asking, publishing)
         carriers = [row for row in runner_fleet()["runners"] if release[0] in row["labels"]]
-        self.assertEqual([row["name"] for row in carriers], ["gha-lab1-plurx-heavy-01"])
+        self.assertCountEqual([row["name"] for row in carriers],
+                              ["gha-lab1-plurx-heavy-01", "gha-jump1-plurx-heavy-01"])
+        self.assertIn(release[0], runner_fleet()["host_exclusive_labels"])
 
     def test_web_layout_budget_covers_cold_build_and_all_browser_stages(self):
         job = workflow_job_blocks(".forgejo/workflows/ci.yml")["web_layout"]
