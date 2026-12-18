@@ -141,9 +141,10 @@ pub const OBJECT_RENDER_CELLS: &[(Packager, &str, &str, u32)] = &[
     (MuxedRemux, "pcm_s24le", "7.1.4", 48_000),
 ];
 
-/// Each receipt covers one codec, speaker map and sample rate.
+/// Each receipt covers one codec, speaker map and sample rate. The render
+/// reaches the producer as an inherited pipe, which only Unix hosts wire.
 pub fn carries_object_render(packager: Packager, codec: &str, layout: &str, rate: u32) -> bool {
-    OBJECT_RENDER_CELLS.contains(&(packager, codec, layout, rate))
+    cfg!(unix) && OBJECT_RENDER_CELLS.contains(&(packager, codec, layout, rate))
 }
 
 /// How `packager` carries `codec` (any case, surrounding space ignored).

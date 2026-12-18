@@ -6,7 +6,9 @@
 //! "7.1.4 PCM (object render)" and never "Dolby Atmos".
 //!
 //! The upstream decoder is experimental: callers must treat every
-//! [`RenderError`] as "no object render" and fall back to the lossless bed.
+//! [`RenderError`] as the end of the render and never keep its output (Plurx
+//! ends the session's producer, so playback fails over rather than
+//! continuing with no audio).
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
@@ -29,8 +31,10 @@ const LFE_OUT: usize = 3;
 const PRESENTATION: usize = 3;
 /// Access units without a major sync are tolerated for this many samples.
 const MAX_PREROLL: i64 = SAMPLE_RATE as i64;
-/// Longest gap of silence synthesised before the first decoded sample.
-const MAX_LEADING_SILENCE: i64 = 2 * SAMPLE_RATE as i64;
+/// Longest gap of silence synthesised before the first decoded sample: a
+/// late-audio A/V offset (Plurx clamps them to 15 s) near the start of a
+/// title, plus the preroll.
+const MAX_LEADING_SILENCE: i64 = 20 * SAMPLE_RATE as i64;
 const FULL_SCALE: f64 = 8_388_608.0;
 /// Largest value representable in s24 after clamping, as a fraction of full scale.
 const MAX_SAMPLE: f64 = 1.0 - 1.0 / FULL_SCALE;
@@ -799,13 +803,13 @@ mod tests {
         let pcm = ramp_pcm();
         let mut r = Renderer::new(0);
         let err = r
-            .process_unit(unit(96_001, 0, &pcm, vec![]), &mut Vec::new())
+            .process_unit(unit(960_001, 0, &pcm, vec![]), &mut Vec::new())
             .unwrap_err();
         assert_eq!(
             err,
             RenderError::Discontinuity {
                 expected: 0,
-                got: 96_001
+                got: 960_001
             }
         );
     }

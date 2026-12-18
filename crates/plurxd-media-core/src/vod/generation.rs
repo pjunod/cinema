@@ -989,7 +989,7 @@ async fn spawn_generation_with_input(
         let (render_pcm, object_render) = object_render.unzip();
         render_producer = object_render
             .as_ref()
-            .map(crate::object_render_stage::ObjectRenderStage::producer_pid);
+            .map(crate::object_render_stage::ObjectRenderStage::producer);
         output.retain_source(audio_source);
         let writer = VodGenerationOwner {
             shared: Arc::clone(shared),
@@ -1046,7 +1046,7 @@ async fn spawn_generation_with_input(
         work.producer_registered(&registration);
     }
     if let Some(producer) = render_producer {
-        producer.store(pid.unwrap_or(0), std::sync::atomic::Ordering::Release);
+        producer.bind(pid.unwrap_or(0));
     }
     rendition.last_child_pid.store(pid.unwrap_or(0), Relaxed);
     // Child, capacity and ACTUAL writer handle already belong to the slot.

@@ -21,6 +21,7 @@ Objects are panned as point sources at their OAMD position.
 ## Failing closed
 
 The upstream decoder is experimental. Callers must treat any `RenderError`
-(including `Unsupported` and `Discontinuity`) as "no object render" and fall
-back to the lossless bed. Bump `RENDERER_VERSION` whenever output bytes change,
+(including `Unsupported` and `Discontinuity`) as the end of the render and never
+keep its output. Plurx ends the session's producer, so playback fails over
+rather than continuing with no audio. Bump `RENDERER_VERSION` whenever output bytes change,
 and repeat the render golden check when upgrading the `truehd` or `oamd` pins.
