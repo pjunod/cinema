@@ -6328,7 +6328,7 @@ impl LiveTvManager {
                     result?;
                     return Err(LiveTvError::DeviceUnavailable(match refused {
                         Ok(Ok(_)) => {
-                            "this node no longer holds the guide refresh; another node took it over, and cached guides remain available"
+                            "this node no longer holds the guide refresh, so nothing was published; cached guides remain available"
                                 .to_owned()
                         }
                         Ok(Err(error)) => format!(
