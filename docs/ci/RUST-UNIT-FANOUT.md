@@ -75,7 +75,8 @@ provenance, every required CI surface, enrolled per-body Rust coverage and
 creator-bound completion artifacts; no status alias or untested acceptance is
 used. The fast-lane-only worker proof is retained only when its complete governed staged-source,
 library-binding, manifest and tool inputs are byte-identical to both current
-main and its authenticated origin. Gate-local paperwork binds the current PR
+main and its authenticated origin; a proof the origin's lane skipped because its
+diff left those inputs alone is accepted on that identity alone. Gate-local paperwork binds the current PR
 body/title. Release publishers still reject schema2 source-gate receipts.
 
 Before any Rust body, a bounded owned-child capability probe logs the kernel,

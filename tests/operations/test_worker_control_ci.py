@@ -44,10 +44,17 @@ class WorkerControlCiTests(unittest.TestCase):
         self.assertIn("github.event.pull_request.draft == false", condition)
         self.assertIn("needs.scope.outputs.lane_requested == 'true'", condition)
         self.assertIn("needs.scope.outputs.worker_control == 'true'", condition)
-        selection = step_block(self.proof, "Select affected worker controller proof inputs")
-        self.assertIn('git diff --name-only "$PR_BASE_SHA...$PR_HEAD_SHA"', selection)
+        # Scope decides selection (validation/worker_control_scope.py); the job
+        # carries no second, divergent path list and runs every step it has.
+        self.assertNotIn("Select affected worker controller proof inputs", self.proof)
+        self.assertNotIn("worker-control-inputs", self.workflow)
+        self.assertNotIn("git diff", self.proof)
+
+    def test_scope_owns_the_one_list_of_proof_inputs(self) -> None:
+        from validation import source_gate_landing, worker_control_scope as selection
+
         for path in (
-            "crates/plurx-worker-control/*",
+            "crates/plurx-worker-control/src/lib.rs",
             "crates/plurxd-app/src/library_work.rs",
             "crates/plurxd-app/src/library_work/env.rs",
             "crates/plurxd/Cargo.toml",
@@ -57,11 +64,22 @@ class WorkerControlCiTests(unittest.TestCase):
             "rust-toolchain.toml",
             "scripts/check-worker-control",
             "validation/worker_control_resume.py",
-            "verification/worker-control/*",
-            ".forgejo/workflows/main-fast-lane.yml",
+            "verification/worker-control/toolchain.json",
+            WORKFLOW,
         ):
             with self.subTest(path=path):
-                self.assertIn(path, selection)
+                self.assertTrue(selection.is_input(path))
+        for path in ("crates/plurxd-app/src/library_work/other.rs", "crates/plurx-worker-controller/x",
+                     "docs/ci/REQUESTED-LANE.md", "crates/plurxd/src/main.rs", "Cargo.toml.orig"):
+            with self.subTest(path=path):
+                self.assertFalse(selection.is_input(path))
+        # Every file input exists, and the landing verifier governs the same files.
+        for path in selection.INPUT_FILES:
+            self.assertTrue((ROOT / path).is_file(), path)
+        self.assertEqual(set(source_gate_landing.WORKER_REQUIRED_PATHS) - set(selection.INPUT_FILES),
+                         {"tests/operations/test_worker_control_runner.py"})
+        self.assertEqual(set(selection.INPUT_FILES) - set(source_gate_landing.WORKER_REQUIRED_PATHS),
+                         {WORKFLOW})
 
     def test_selected_inputs_run_pinned_full_proof_and_preserve_attempt(self) -> None:
         # Kani's goto-cc needs gcc; the pinned CI image carries it, Python
@@ -75,7 +93,6 @@ class WorkerControlCiTests(unittest.TestCase):
         self.assertNotIn("dtolnay/rust-toolchain", self.proof)
         self.assertNotIn("python-build-standalone", self.proof)
         prerequisites = step_block(self.proof, "Require the pinned image's proof prerequisites")
-        self.assertIn("steps.worker-control-inputs.outputs.affected == 'true'", prerequisites)
         self.assertIn("sys.version_info[:3] == (3, 12, 15)", prerequisites)
         self.assertIn("rustc +1.97.1 --version | grep -F 'rustc 1.97.1 '", prerequisites)
         self.assertIn("gcc -dumpfullversion", prerequisites)
@@ -86,12 +103,11 @@ class WorkerControlCiTests(unittest.TestCase):
         self.assertIn('chown -R "$owner" "$GITHUB_WORKSPACE"', ownership)
 
         resume = step_block(self.proof, "Prepare same-PR worker proof resumption")
-        self.assertIn("steps.worker-control-inputs.outputs.affected == 'true'", resume)
         self.assertIn("GITHUB_TOKEN: ${{ github.token }}", resume)
         self.assertIn("python3 -m validation.worker_control_resume", resume)
 
         run = step_block(self.proof, "Run the pinned production worker controller proof")
-        self.assertIn("steps.worker-control-inputs.outputs.affected == 'true'", run)
+        self.assertNotIn("        if:", run)
         self.assertIn("scripts/check-worker-control full", run)
         self.assertIn("--cache-dir target/worker-control-tools", run)
         self.assertIn("target/verification/worker-control-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT", run)
@@ -101,8 +117,7 @@ class WorkerControlCiTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", run)
 
         artifact = step_block(self.proof, "Preserve worker controller proof receipts and logs")
-        self.assertIn("always()", artifact)
-        self.assertIn("steps.worker-control-inputs.outputs.affected == 'true'", artifact)
+        self.assertIn("if: always()\n", artifact)
         self.assertIn("target/verification/worker-control-${{ github.run_id }}-${{ github.run_attempt }}/", artifact)
         self.assertIn("if-no-files-found: error", artifact)
         self.assertRegex(artifact, r"retention-days:\s*90\b")
@@ -114,7 +129,6 @@ class WorkerControlCiTests(unittest.TestCase):
 
     def test_worker_cache_uses_its_manifest_and_drops_auth_before_proof(self) -> None:
         cache = step_block(self.proof, "Cache the pinned worker controller toolchain")
-        self.assertIn("if: steps.worker-control-inputs.outputs.affected == 'true'", cache)
         self.assertIn(
             "PLURX_WORKER_CACHE_BASE: ${{ github.server_url }}/api/packages/noirr/generic/plurx-worker-control-toolchain",
             cache,
@@ -201,8 +215,171 @@ Path(option('--output')).write_bytes(b'offline pinned archive fixture')
     def test_promotion_gate_requires_worker_proof_success(self) -> None:
         self.assertIn("- worker_control_proof", self.gate)
         self.assertIn("WORKER_CONTROL_RESULT: ${{ needs.worker_control_proof.result }}", self.gate)
-        self.assertIn('if [ "$WORKER_CONTROL_RESULT" != success ]; then', self.gate)
+        self.assertIn("WORKER_CONTROL_REQUIRED: ${{ needs.scope.outputs.worker_control }}", self.gate)
         self.assertIn('echo "The required production worker controller proof ended with:', self.gate)
+
+    def run_gate(self, **outputs) -> subprocess.CompletedProcess:
+        """Run the gate's actual prerequisite shell block."""
+        run = self.gate.split("        run: |\n", 1)[1]
+        lines = []
+        for line in run.splitlines():
+            if line.strip() and not line.startswith("          "):
+                break
+            lines.append(line.removeprefix("          "))
+        values = dict(PAPERWORK_RESULT="success", SCOPE_RESULT="success", STRUCTURE_RESULT="success",
+                      PREFLIGHT_RESULT="success", RUST_UNITS_REQUIRED="true", RUST_UNITS_RESULT="success",
+                      RUST_RESULT="skipped", WEB_RESULT="skipped", APPLE_RESULT="skipped",
+                      ANDROID_RESULT="skipped", **outputs)
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in {"WORKER_CONTROL_REQUIRED", "WORKER_CONTROL_RESULT"}}
+        environment.update({key: value for key, value in values.items() if value is not None})
+        return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", "\n".join(lines)],
+                              env=environment, capture_output=True, text=True)
+
+    def test_gate_accepts_a_skipped_proof_only_when_scope_left_it_unselected(self) -> None:
+        unaffected = self.run_gate(WORKER_CONTROL_REQUIRED="false", WORKER_CONTROL_RESULT="skipped")
+        self.assertEqual(unaffected.returncode, 0, unaffected.stdout + unaffected.stderr)
+        for result in ("success", "failure", "cancelled", ""):
+            with self.subTest(unselected=result):
+                self.assertNotEqual(self.run_gate(WORKER_CONTROL_REQUIRED="false",
+                                                  WORKER_CONTROL_RESULT=result).returncode, 0)
+
+    def test_gate_requires_a_selected_proof_to_succeed(self) -> None:
+        affected = self.run_gate(WORKER_CONTROL_REQUIRED="true", WORKER_CONTROL_RESULT="success")
+        self.assertEqual(affected.returncode, 0, affected.stdout + affected.stderr)
+        for result in ("skipped", "failure", "cancelled", ""):
+            with self.subTest(selected=result):
+                refused = self.run_gate(WORKER_CONTROL_REQUIRED="true", WORKER_CONTROL_RESULT=result)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("required production worker controller proof", refused.stdout)
+
+    def test_gate_refuses_a_missing_or_invalid_proof_scope(self) -> None:
+        for required in (None, "", "TRUE", "maybe"):
+            with self.subTest(required=required):
+                for result in ("success", "skipped"):
+                    self.assertNotEqual(self.run_gate(WORKER_CONTROL_REQUIRED=required,
+                                                      WORKER_CONTROL_RESULT=result).returncode, 0)
+
+
+class WorkerControlSelectionTests(unittest.TestCase):
+    """validation/worker_control_scope.py against a real Git history."""
+
+    def setUp(self) -> None:
+        from validation import worker_control_scope as selection
+
+        self.selection = selection
+        scratch = ROOT / "target/worker-control-scope-fixtures"
+        scratch.mkdir(parents=True, exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(temporary.cleanup)
+        self.repo = Path(temporary.name)
+        self.git("init", "--quiet")
+        self.write("README.md", "base\n")
+        self.write("crates/plurx-worker-control/src/lib.rs", "pub fn proof() {}\n")
+        self.base = self.commit()
+
+    def git(self, *arguments: str) -> str:
+        return subprocess.check_output(["git", *arguments], cwd=self.repo,
+                                       stderr=subprocess.DEVNULL).decode().strip()
+
+    def write(self, path: str, text: str) -> None:
+        target = self.repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+
+    def commit(self) -> str:
+        self.git("add", "-A")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "--quiet", "--allow-empty", "-m", "fixture")
+        return self.git("rev-parse", "HEAD")
+
+    def event(self, base, head):
+        return {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
+
+    def test_an_unaffected_pr_does_not_select_the_proof(self) -> None:
+        self.write("README.md", "changed\n")
+        self.write("crates/plurxd/src/main.rs", "fn main() {}\n")
+        head = self.commit()
+        self.assertFalse(self.selection.affected(self.base, head, self.repo))
+        self.assertFalse(self.selection.affected_by_event(self.event(self.base, head), self.repo))
+
+    def test_an_input_change_selects_the_proof(self) -> None:
+        for path in ("crates/plurx-worker-control/src/lib.rs", "Cargo.lock",
+                     ".forgejo/workflows/main-fast-lane.yml", "verification/worker-control/new.json"):
+            with self.subTest(path=path):
+                self.write(path, f"changed {path}\n")
+                head = self.commit()
+                self.assertTrue(self.selection.affected_by_event(self.event(self.base, head), self.repo))
+                self.base = head
+
+    def test_a_deleted_input_selects_the_proof(self) -> None:
+        (self.repo / "crates/plurx-worker-control/src/lib.rs").unlink()
+        head = self.commit()
+        self.assertTrue(self.selection.affected(self.base, head, self.repo))
+
+    def test_missing_shas_or_an_unreadable_diff_select_the_proof(self) -> None:
+        head = self.commit()
+        for event in ({}, None, {"pull_request": None}, {"pull_request": {}},
+                      self.event(None, head), self.event(self.base, None), self.event("", head),
+                      self.event(self.base, ""), {"pull_request": {"base": self.base, "head": head}}):
+            with self.subTest(event=event):
+                self.assertTrue(self.selection.affected_by_event(event, self.repo))
+        self.assertTrue(self.selection.affected(self.base, "f" * 40, self.repo))
+        self.assertTrue(self.selection.affected(self.base, head, self.repo / "absent"))
+
+    def test_lane_scope_publishes_the_selection(self) -> None:
+        from validation.lane_request import scope
+
+        self.write("README.md", "changed\n")
+        unaffected = self.commit()
+        # An upstream `worker_control` line never survives: scope replaces it.
+        lines = ["rust=true", "worker_control=true"]
+        def selected(event):
+            return self.selection.affected_by_event(event, self.repo)
+        out = dict(line.split("=", 1) for line in scope(lines, self.event(self.base, unaffected), selected))
+        self.assertEqual(out["worker_control"], "false")
+        out = dict(line.split("=", 1) for line in scope(["worker_control=false"], {}, selected))
+        self.assertEqual(out["worker_control"], "true")
+
+
+class SourceGateWorkerProofTests(unittest.TestCase):
+    """The manual source-gate route accepts a proof its origin lane did not select."""
+
+    def verify(self, status: str):
+        from validation import source_gate_landing as source
+
+        job = {"id": 9, "name": "production worker controller proof", "run_id": 5, "repo_id": 1,
+               "owner_id": 2, "attempt": 1, "status": status}
+        api = unittest.mock.Mock()
+        api.pages.return_value = [job]
+        api.bytes.return_value = b"task 77 worker_control_proof pull_request\n"
+        with patch.object(source, "require_unchanged_worker_inputs", return_value="d" * 64) as unchanged:
+            result = source.worker_proof(api, "a" * 40, "b" * 40, {"run": 5, "prior": "c" * 40},
+                                         ROOT, 1, 2)
+        unchanged.assert_called_once()
+        return result, api
+
+    def test_an_unselected_proof_is_accepted_on_identical_inputs(self) -> None:
+        result, api = self.verify("skipped")
+        self.assertEqual(result, "d" * 64)
+        api.bytes.assert_not_called()
+
+    def test_a_failed_or_cancelled_proof_is_refused(self) -> None:
+        from validation import python_unit_receipts as receipts
+
+        for status in ("failure", "cancelled", "waiting"):
+            with self.subTest(status=status), self.assertRaises(receipts.ReceiptError):
+                self.verify(status)
+
+    def test_changed_inputs_refuse_before_any_status(self) -> None:
+        from validation import python_unit_receipts as receipts
+        from validation import source_gate_landing as source
+
+        api = unittest.mock.Mock()
+        with patch.object(source, "require_unchanged_worker_inputs",
+                          side_effect=receipts.ReceiptError("changed")), self.assertRaises(receipts.ReceiptError):
+            source.worker_proof(api, "a" * 40, "b" * 40, {"run": 5, "prior": "c" * 40}, ROOT, 1, 2)
+        api.pages.assert_not_called()
 
 
 class WorkerControlResumeFixtures(unittest.TestCase):

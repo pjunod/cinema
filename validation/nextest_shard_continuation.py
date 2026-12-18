@@ -212,8 +212,13 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # cpuset 0-2) and the matching first-step cgroup bounds check change, plus comments. The image,
 # every select, shard, verdict, merge-base and archive command, filter and partition are unchanged.
 # TV diagnostics upload separately. Rust compile and test steps are unchanged.
+# main-fast-lane.yml re-reviewed for scope-selected worker_control_proof: scope now decides
+# whether the proof's inputs changed (validation/worker_control_scope.py), so the job's own
+# input-selection step and its steps' `affected` conditions go, and the promotion gate takes
+# scope's `worker_control` to require success when selected and skipped otherwise. No Rust
+# compile or test command, filter, image or resource bound changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': '5677e9fd2bb049b4bbd9e6926cb3f853a0132ca51c1a07a7fd85ca7478e33f82',
+ '.github/workflows/main-fast-lane.yml': '0af37c1b6721a802922695ff2412c855535f92d2eba6fd1a570667bae706fc81',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.

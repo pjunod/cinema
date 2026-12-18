@@ -24,7 +24,13 @@ head you mean to land, when you ask for it.
    PR by hand). That label event starts one **full run** for that head:
    preflight, the worker controller proof, the Rust unit fan-out, the Apple
    compile and native TV journeys, the Node unit suite, every cheap job again,
-   and the `Main promotion gate`.
+   and the `Main promotion gate`. The worker controller proof runs only when
+   the PR's diff touches one of its inputs
+   (`validation/worker_control_scope.py` lists them; a missing base or head
+   SHA or an unreadable diff counts as touching them). Scope decides this, so
+   an unaffected PR never queues on the two-slot heavy pool, and the gate
+   requires the proof to pass when scope selected it and to be skipped when
+   scope did not.
 3. **Wait for it:** `ci-fleet lane wait --pr N --head SHA`.
 4. **Land it:** `scripts/land <pr> --head <sha>`, never the raw merge API. The
    script requires a green `Main promotion gate` on that exact head; one green
