@@ -202,6 +202,16 @@ field has none, has a group its page lacks, or names an unknown session kind.
 on an 834 pt screen the picture would be under 400 pt wide; below it, the
 sheet keeps it full width. Only a 13-inch iPad (1024 pt) docks in portrait.
 
+**Bottom sheet: compact transport over the picture (2026-12-17).** While the
+bottom sheet is open, the chrome stays in the picture strip above it. When
+the full chrome does not fit, on any device, it shows only close, Info, skip
+back, play/pause, skip forward and the timeline; the title and menus return
+when the sheet closes. It stays while the sheet is open (input contract §7);
+a tap on the picture closes the sheet. The chrome never resizes the player:
+the frame that places the panel is the space the player is offered, not what
+it draws, or the overflow feeds back as a larger panel (the iPhone froze on
+Info).
+
 **Docking refits the viewport and nothing else.** The player keeps its aspect
 ratio, its attachment, its quality level, its position and its telemetry. The
 docked viewport size is never reported as the player's picture size.
@@ -292,13 +302,15 @@ map are as in revision 3. What changed is below; every rendering was redrawn.
 | §1.2: a wait over 1 s shows progress | "Starting" | "Starting · 4 s": elapsed time after the first second. After 10 s the reason names what is awaited when the client knows it |
 
 **Checked, and already met.** Captions are never covered: docking and the
-phone sheet leave the picture clear, and the television panel moves captions
-into the visible 60%. One scroll container per surface, the panel itself;
-television pages do not scroll. Back closes from any depth and restores
-focus to Info. Live TV keeps playing behind the panel. Page names and order
-are the same on every client. No hover-only control. Every state has a
-design (§4). The web dock rule is a container measurement of the player
-(at least 900 px left after the panel), not a viewport breakpoint.
+side sheet leave the picture clear once the chrome has hidden; the compact
+transport over the bottom sheet can sit over low captions, as visible chrome
+does; the television panel moves captions into the visible 60%. One scroll
+container per surface, the panel itself; television pages do not scroll.
+Back closes from any depth and restores focus to Info. Live TV keeps playing
+behind the panel. Page names and order are the same on every client. No
+hover-only control. Every state has a design (§4). The web dock rule is a
+container measurement of the player (at least 900 px left after the panel),
+not a viewport breakpoint.
 
 **Contrast, computed with the WCAG 2.2 formula** for every text pair in the
 renderings, default palette then Marquee: primary text 15.9 and 16.7 ·

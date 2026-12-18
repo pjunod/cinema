@@ -1,0 +1,12 @@
+# Opening Playback info on an iPhone in portrait froze the player: the
+# chrome overflowed the picture strip above the sheet, the measured player
+# frame grew with it, and the sheet grew with the frame, pass after pass.
+# The frame is now measured from the space offered, and the chrome takes a
+# compact form when the full one does not fit the strip.
+[[fixes]]
+id = "apple.phone-playback-info-sheet-chrome"
+commits = ["adc61f0b21bfca68364e9a5d06f62b36e31bcabb", "e71af8a349f1afe1e03a72af0fd48c9e669ed7a5"]
+source = "clients/apple/Sources/PlayerView.swift"
+source_anchor = "func reportsPlayerFrame(_ action: @escaping (PlayerFrame) -> Void) -> some View {"
+test = "clients/apple/UITests/PhonePlayerTapTests.swift"
+test_anchor = "func testOpeningPlaybackInfoKeepsThePlayerResponsive() throws {"

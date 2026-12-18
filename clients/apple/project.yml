@@ -242,6 +242,10 @@ targets:
       - path: UITests/LibraryRowsNavigationTests.swift
       - path: UITests/DiagnosticReportingTests.swift
       - path: UITests/ViewerNavigationQueries.swift
+      - path: UITests/TVNavigationServer.swift
+      - path: UITests/PhonePlayerTapTests.swift
+      - path: UITests/Fixtures/navigation.mp4
+        buildPhase: resources
     dependencies:
       - target: plurx-iOS
     settings:
