@@ -98,6 +98,8 @@ fn obligations(command: &Command) -> Vec<Uuid> {
         #[cfg(target_os = "linux")]
         Command::ClosePreviousPlanning { claim, .. } => vec![claim.obligation],
         #[cfg(target_os = "linux")]
+        Command::ClosePreviousBootEndedS { claim, .. } => vec![claim.obligation],
+        #[cfg(target_os = "linux")]
         Command::RecoverRetainedS { proof, .. } => vec![proof.obligation_id()],
         #[cfg(target_os = "linux")]
         Command::RecoverActiveR { proof } => vec![proof.obligation_id()],
@@ -164,6 +166,10 @@ impl CustodyJournal {
         // same-boot init proved the namespace destroyed (planning_exit.rs).
         #[cfg(target_os = "linux")]
         let snapshot = planning_exit::close_previous(&mut storage, &options, snapshot)?;
+        // Retained S output from an earlier kernel boot: the reboot ended its
+        // producers; identify it by inode and dispose (reboot_exit.rs).
+        #[cfg(target_os = "linux")]
+        let snapshot = reboot_exit::close_previous(&mut storage, &options, snapshot)?;
         #[cfg(target_os = "linux")]
         let recovery_candidates = snapshot
             .retained_assets
@@ -579,7 +585,8 @@ impl CustodyJournal {
                 #[cfg(target_os = "linux")]
                 Command::RecoverActiveR { .. }
                 | Command::ClosePreviousDirect { .. }
-                | Command::ClosePreviousPlanning { .. } => {
+                | Command::ClosePreviousPlanning { .. }
+                | Command::ClosePreviousBootEndedS { .. } => {
                     unreachable!("change constructs only a transition")
                 }
             },

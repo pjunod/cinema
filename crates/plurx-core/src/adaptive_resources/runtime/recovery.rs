@@ -448,14 +448,7 @@ fn native_matches(file: &File, expected: &v2::NativeObject, domain: &v2::Filesys
 }
 
 fn filename(output: OutputKey) -> String {
-    match output {
-        OutputKey::Init => "init.mp4".into(),
-        OutputKey::Segment { index } => crate::fmp4::segment_name(u64::from(index)),
-        OutputKey::Playlist => "index.m3u8".into(),
-        OutputKey::IdentityMetadata => "identity.json".into(),
-        OutputKey::EncodedProcessMetadata => "encoded-process".into(),
-        OutputKey::CompleteArtifactManifest => "complete-v1.json".into(),
-    }
+    output.file_name()
 }
 
 /// Match recorded native identity and allocation without acquiring another
@@ -1031,8 +1024,8 @@ impl NodeResourceRuntime {
         )))
     }
 
-    /// A different still-charged recovery owner at the same immutable
-    /// directory blocks a fresh indexed build. The startup
+    /// A different still-charged recovery owner at the same immutable indexed
+    /// directory (`<key>.ix1`) blocks a fresh indexed build. The startup
     /// snapshot itself never authorizes replacing or removing this path.
     pub(super) fn require_no_recovered_output_conflict(
         &self,
@@ -1045,8 +1038,12 @@ impl NodeResourceRuntime {
             .as_ref()
             .and_then(|path| path.to_str())
             .ok_or_else(unavailable)?;
-        let (child, _) = super::finite_vod::finite_directory_path(root, rendition_id)
-            .map_err(|_| unavailable())?;
+        let (child, _) = super::finite_vod::finite_directory_path(
+            root,
+            rendition_id,
+            super::finite_vod::FiniteOutputKind::Indexed,
+        )
+        .map_err(|_| unavailable())?;
         let state = self.ledger.inner.lock().map_err(|_| unavailable())?;
         for obligation in &self.recovered.obligations {
             let protects_child = match &obligation.inventory {

@@ -189,6 +189,70 @@ pub(crate) fn prove_previous_daemon_exit(
     })
 }
 
+/// The old owner ran on an earlier kernel boot of this node. A reboot ends
+/// every process of that boot, so neither the daemon nor any producer it left
+/// can still hold anything. It proves nothing about native object identity:
+/// the closer re-identifies the output itself and only disposes of it.
+#[cfg(target_os = "linux")]
+pub(crate) struct PositivePreviousBootEnd {
+    journal_id: Uuid,
+    installation_id: Uuid,
+    old_owner: OwnerIdentity,
+    current_owner: OwnerIdentity,
+}
+
+#[cfg(target_os = "linux")]
+impl PositivePreviousBootEnd {
+    pub(crate) fn owner_id(&self) -> Uuid {
+        self.old_owner.owner_id
+    }
+    pub(crate) fn closing_owner_id(&self) -> Uuid {
+        self.current_owner.owner_id
+    }
+    pub(crate) fn matches(
+        &self,
+        recovered: &RecoverySnapshot,
+        current: &OwnerIdentity,
+        old_owner_id: Uuid,
+    ) -> bool {
+        self.journal_id == recovered.journal_id
+            && self.installation_id == recovered.installation_id
+            && self.old_owner.owner_id == old_owner_id
+            && same_owner(&self.current_owner, current)
+            && recovered
+                .owners
+                .iter()
+                .any(|owner| same_owner(owner, &self.old_owner))
+            && super::planning_exit::earlier_boot_of_same_node(&self.old_owner, &self.current_owner)
+    }
+}
+
+/// Startup only, under the held installation lock that `OpenOptions` owns.
+#[cfg(target_os = "linux")]
+pub(crate) fn prove_previous_boot_ended(
+    options: &OpenOptions,
+    recovered: &RecoverySnapshot,
+    old_owner_id: Uuid,
+) -> Result<PositivePreviousBootEnd, CustodyError> {
+    let unavailable =
+        || CustodyError::new(ErrorKind::IdentityMismatch, "previous boot end unproven");
+    let old = recovered
+        .owners
+        .iter()
+        .find(|owner| owner.owner_id == old_owner_id)
+        .ok_or_else(unavailable)?;
+    if !super::planning_exit::earlier_boot_of_same_node(old, &options.owner) {
+        return Err(unavailable());
+    }
+    let _held_installation_lock = &options.daemon_lock;
+    Ok(PositivePreviousBootEnd {
+        journal_id: recovered.journal_id,
+        installation_id: recovered.installation_id,
+        old_owner: old.clone(),
+        current_owner: options.owner.clone(),
+    })
+}
+
 /// Positive destruction of the PID namespace whose init was the old daemon,
 /// and therefore of every process that daemon's graphs could have left.
 /// It closes only graphs whose whole custody lived in that process graph.
