@@ -211,6 +211,20 @@ fn rearm_after(error_code: Option<&str>) -> i64 {
 }
 pub(super) const TIMED_OUT: &str = "audio_packet_prepare_timed_out";
 
+/// The whole-file census outlived the worker's wall limit. Only this error,
+/// not any other timeout on the way, settles a preparation as timed out.
+#[derive(Debug)]
+pub(super) struct WallLimit;
+impl std::fmt::Display for WallLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("packet census exceeded the worker wall limit")
+    }
+}
+impl std::error::Error for WallLimit {}
+pub(super) fn exceeded_wall_limit(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<WallLimit>())
+}
+
 async fn lookup(
     manager: &TranscodeManager,
     store: &dyn Store,
@@ -384,7 +398,10 @@ async fn collect(
     if stop.is_cancelled() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    let output = output?;
+    let output = output.map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut => io::Error::new(io::ErrorKind::TimedOut, WallLimit),
+        _ => error,
+    })?;
     if !current || !output.status.success() || !output.stderr.is_empty() {
         return Err(io::Error::other("packet census incomplete"));
     }
@@ -506,6 +523,13 @@ mod tests {
             clock_reporter: "clock".into(),
             scanner: "scanner".into(),
         }
+    }
+    #[test]
+    fn only_the_wall_limit_counts_as_a_timed_out_preparation() {
+        let wall = io::Error::new(io::ErrorKind::TimedOut, WallLimit);
+        assert!(exceeded_wall_limit(&wall));
+        assert!(!exceeded_wall_limit(&io::ErrorKind::TimedOut.into()));
+        assert!(!exceeded_wall_limit(&io::Error::other("stall")));
     }
     #[test]
     fn failed_preparation_rearms_by_cause() {

@@ -254,9 +254,11 @@ pub async fn work_one(
                 },
                 // The wall limit bounds one whole-file read; another attempt
                 // over the same storage would only reread the file again.
-                io::ErrorKind::TimedOut if packets => JobSettlement::Fail {
-                    error_code: super::packet_work::TIMED_OUT.into(),
-                },
+                _ if packets && super::packet_work::exceeded_wall_limit(&error) => {
+                    JobSettlement::Fail {
+                        error_code: super::packet_work::TIMED_OUT.into(),
+                    }
+                }
                 io::ErrorKind::InvalidData => JobSettlement::Fail {
                     error_code: (if packets {
                         "audio_packet_source_invalid"
