@@ -769,7 +769,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(profiles["transport-recovery"]["package"]["*"], {"debug": 1})
 
     def test_hiqlite_spike_omits_debug_information(self):
-        spike = read("spikes/hiqlite-m0/Cargo.toml")
+        spike = read("tests/workspaces/hiqlite-m0/Cargo.toml")
         for name in ("dev", "test"):
             with self.subTest(workspace="hiqlite-m0", profile=name):
                 profile = spike.split(f"[profile.{name}]", 1)[1].split("[", 1)[0]
@@ -3210,7 +3210,7 @@ assert.equal(context.ACT_TIMER, null);
         # sharded execution without changing the required verdict name.
         gate = makefile.split(".PHONY: ci-rust-gate", 1)[1].split(".PHONY:", 1)[0]
         self.assertIn("--workspace --locked --exclude plurx-cluster-check", gate)
-        # The lockfile check sits in front of Clippy on purpose. `spikes/
+        # The lockfile check sits in front of Clippy on purpose. `tests/workspaces/
         # hiqlite-m0` is a separate workspace that path-depends on plurx-core,
         # so adding a dependency to plurx-core strands its lockfile — and the
         # thing that used to notice was `cargo clippy --locked` in a different
@@ -3628,7 +3628,7 @@ assert.equal(context.ACT_TIMER, null);
                 "  fi",
                 '  if [ "$RUN_HIQLITE_SPIKE" = true ]; then',
                 "    cargo clippy --locked --manifest-path "
-                "spikes/hiqlite-m0/Cargo.toml \\",
+                "tests/workspaces/hiqlite-m0/Cargo.toml \\",
                 "      --tests --no-deps -- -D warnings",
                 "    make hiqlite-spike",
                 "  fi",
@@ -3659,7 +3659,7 @@ assert.equal(context.ACT_TIMER, null);
         for command in (
             "make hiqlite-vendor-clippy",
             "make cluster-harness-check",
-            "cargo clippy --locked --manifest-path spikes/hiqlite-m0/Cargo.toml "
+            "cargo clippy --locked --manifest-path tests/workspaces/hiqlite-m0/Cargo.toml "
             "--tests --no-deps -- -D warnings",
             "make hiqlite-spike",
         ):
@@ -4682,7 +4682,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn('TMPDIR="$scratch" make cluster-daemon-check', daemon)
         self.assertIn("name: Verify the cluster fixture media tools", daemon)
         self.assertIn("command -v ffmpeg", daemon)
-        self.assertNotIn("spikes/hiqlite-m0/target", workflow)
+        self.assertNotIn("tests/workspaces/hiqlite-m0/target", workflow)
         self.assertIn("name: cluster-topology-semantic", topology)
         self.assertIn(
             "path: target/validation/cluster-topology-semantic.json", topology

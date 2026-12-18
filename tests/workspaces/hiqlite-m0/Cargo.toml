@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 hiqlite = { version = "=0.14.0", default-features = false, features = ["macros", "sqlite"] }
-plurx-core = { path = "../../crates/plurx-core" }
+plurx-core = { path = "../../../crates/plurx-core" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
@@ -16,7 +16,7 @@ walkdir = "2"
 
 # The isolated spike uses the same patched Dolby Vision API as plurx-core.
 [patch.crates-io]
-dolby_vision = { path = "../../vendor/dolby_vision" }
+dolby_vision = { path = "../../../vendor/dolby_vision" }
 
 # This is a validation-only workspace. Debug symbols multiply every worker's
 # retained target directory without improving the semantic cluster proof.

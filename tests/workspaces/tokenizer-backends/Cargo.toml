@@ -14,7 +14,7 @@
 # checks each against the ids recorded in plurxd's testdata, checks the
 # fancy-regex graph holds no `onig_sys`, and `cmp`s the two outputs.
 #
-# A separate workspace, like spikes/hiqlite-m0: validation only, never shipped.
+# A separate workspace, like tests/workspaces/hiqlite-m0: validation only, never shipped.
 [workspace]
 
 [package]

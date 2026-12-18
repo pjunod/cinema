@@ -1,7 +1,7 @@
 """K-08 M4's two-backend tokenizer comparison stays a comparison of plurx's
 tokenizer.
 
-`make tokenizer-backends` builds spikes/tokenizer-backends, a separate workspace
+`make tokenizer-backends` builds tests/workspaces/tokenizer-backends, a separate workspace
 that depends only on `tokenizers`, once per regex backend. It proves something
 about plurxd only while it builds the tokenizers release plurxd resolves, over
 the dependency versions plurxd resolves. These assertions hold its manifest and
@@ -18,7 +18,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-HARNESS = ROOT / "spikes/tokenizer-backends"
+HARNESS = ROOT / "tests/workspaces/tokenizer-backends"
 
 # tokenizers 0.22 requires fancy-regex ^0.14 and plurxd never builds that
 # backend, so this is the one crate version the root lock cannot share.
@@ -60,14 +60,14 @@ class TokenizerBackendHarnessCase(unittest.TestCase):
             drift,
             [],
             "the harness resolves crate versions plurxd does not; align them "
-            "with `cargo update --manifest-path spikes/tokenizer-backends/"
+            "with `cargo update --manifest-path tests/workspaces/tokenizer-backends/"
             "Cargo.toml -p <crate>@<version> --precise <root version>`",
         )
 
     def test_it_is_its_own_workspace(self):
         self.assertIn("workspace", self.manifest)
         members = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-        self.assertNotIn("spikes/tokenizer-backends", members["workspace"]["members"])
+        self.assertNotIn("tests/workspaces/tokenizer-backends", members["workspace"]["members"])
 
 
 if __name__ == "__main__":

@@ -1063,7 +1063,7 @@ jobs:
               fi
             fi
             if [ "$RUN_HIQLITE_SPIKE" = true ]; then
-              cargo clippy --locked --manifest-path spikes/hiqlite-m0/Cargo.toml \
+              cargo clippy --locked --manifest-path tests/workspaces/hiqlite-m0/Cargo.toml \
                 --tests --no-deps -- -D warnings
               make hiqlite-spike
             fi
@@ -1096,7 +1096,7 @@ jobs:
           fi
           if [ "$RUN_HIQLITE_SPIKE" = true ]; then
             receipt+=(
-              --command "cargo clippy --locked --manifest-path spikes/hiqlite-m0/Cargo.toml --tests --no-deps -- -D warnings"
+              --command "cargo clippy --locked --manifest-path tests/workspaces/hiqlite-m0/Cargo.toml --tests --no-deps -- -D warnings"
               --command "make hiqlite-spike"
             )
           fi

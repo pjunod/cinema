@@ -245,8 +245,8 @@ Two limits worth stating rather than hiding. This table reproduces each
 crate's declared SPDX expression only: `onig_sys` and `lz4-sys`
 statically link bundled C whose own upstream notices are not carried here.
 And the repo has more lockfiles than the root one. `fuzz/Cargo.lock`,
-`fuzz/parsers/Cargo.lock`, `spikes/hiqlite-m0/Cargo.lock` and
-`spikes/tokenizer-backends/Cargo.lock` resolve crate versions the root lock
+`fuzz/parsers/Cargo.lock`, `tests/workspaces/hiqlite-m0/Cargo.lock` and
+`tests/workspaces/tokenizer-backends/Cargo.lock` resolve crate versions the root lock
 does not (`libfuzzer-sys`, `arbitrary`, `rkyv`, `fancy-regex` 0.14.0, and
 others), and `vendor/hiqlite/Cargo.lock`, `vendor/hiqlite-wal/Cargo.lock`,
 `vendor/dolby_vision/Cargo.lock` and `vendor/bitvec_helpers/Cargo.lock` pin

@@ -6,8 +6,8 @@
 /fuzz/target
 /fuzz/parsers/artifacts
 /fuzz/parsers/target
-/spikes/hiqlite-m0/target
-/spikes/tokenizer-backends/target
+/tests/workspaces/hiqlite-m0/target
+/tests/workspaces/tokenizer-backends/target
 /vendor/*/target/
 /data
 *.db

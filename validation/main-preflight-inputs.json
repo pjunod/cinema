@@ -3490,7 +3490,7 @@
     {
       "id_prefix": "operations:test_tokenizer_backends.",
       "inputs": [
-        "spikes/tokenizer-backends/**",
+        "tests/workspaces/tokenizer-backends/**",
         "Cargo.toml",
         "Cargo.lock"
       ],
@@ -3501,7 +3501,7 @@
       "inputs": [
         "Cargo.lock",
         "scripts/vendor-audit-lock",
-        "spikes/hiqlite-m0/Cargo.lock",
+        "tests/workspaces/hiqlite-m0/Cargo.lock",
         "validation/dolby-vision-registry-provenance.lock",
         "vendor/gemm-common/registry-provenance.lock",
         "vendor/ksni/registry-provenance.lock",
@@ -3849,7 +3849,7 @@
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_rust_test_artifacts_omit_replicated_debug_information",
       "inputs": [
         "Cargo.toml",
-        "spikes/hiqlite-m0/Cargo.toml"
+        "tests/workspaces/hiqlite-m0/Cargo.toml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },

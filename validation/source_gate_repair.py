@@ -534,8 +534,13 @@ def python_selection(old, binding, outcomes, inventories, current_inventory, cha
 
 def reviewed_inputs(old, current, paths):
     from validation import paperwork_continuation as paperwork
-    trees = [{path: paperwork.git('.', 'rev-parse', revision + ':' + path) for path in paths}
-             for revision in (old, current)]
+    def tree(revision, path):
+        # A path one side lacks (moved, as spikes/ was) is a changed input, not a crash.
+        try:
+            return paperwork.git('.', 'rev-parse', '--verify', '--quiet', revision + ':' + path)
+        except subprocess.CalledProcessError:
+            return None
+    trees = [{path: tree(revision, path) for path in paths} for revision in (old, current)]
     receipts.require(trees[0] == trees[1], 'Retained command inputs changed: ' + ', '.join(paths))
     return trees[1]
 
@@ -595,7 +600,7 @@ def topology_coverage(api, artifacts, job, prior, current, base, root):
     # for the FEL merge. Neither topology workload decodes media. Its HLS
     # failure drill serves synthetic responses to the proxy.
     inputs = reviewed_inputs(prior, current, ('Makefile', 'crates/plurx-cluster-check', 'vendor/hiqlite',
-                            'spikes/hiqlite-m0', 'crates/plurx-core/src/store', 'validation/ci_lane_receipt.py'))
+                            'tests/workspaces/hiqlite-m0', 'crates/plurx-core/src/store', 'validation/ci_lane_receipt.py'))
     raw = retention.git_bytes(current, nextest_base_bridge.PROFILE)
     receipts.require(retention.digest(raw) == nextest_base_bridge.PROFILE_SHA256,
                      'Unknown topology runtime source projection')
@@ -603,9 +608,12 @@ def topology_coverage(api, artifacts, job, prior, current, base, root):
     receipts.require(profile['source_before'] == prior, 'Topology projection names another execution source')
     selection = nextest_base_bridge.current_projection(profile, current, base)
     evidence = cluster_contract_receipt(api, artifacts, job, 'cluster_topology', prior, root)
-    receipts.require(evidence['commands'] == ['make hiqlite-vendor-clippy', 'make cluster-harness-check',
-                     'cargo clippy --locked --manifest-path spikes/hiqlite-m0/Cargo.toml --tests --no-deps -- -D warnings',
-                     'make hiqlite-spike'], 'Missing required actual topology or isolated spike command')
+    # The isolated workspace moved from spikes/ to tests/workspaces/ in the root
+    # layout cleanup; evidence from either side of that move names its own path.
+    receipts.require(evidence['commands'] in [['make hiqlite-vendor-clippy', 'make cluster-harness-check',
+                     f'cargo clippy --locked --manifest-path {spike}/Cargo.toml --tests --no-deps -- -D warnings',
+                     'make hiqlite-spike'] for spike in ('tests/workspaces/hiqlite-m0', 'spikes/hiqlite-m0')],
+                     'Missing required actual topology or isolated spike command')
     for archive in ('cluster-topology-semantic', 'cluster-failure-drills'):
         member = archive + '.json'
         result = landing.uploaded(api, artifacts, archive, job, 'cluster_topology', {member})

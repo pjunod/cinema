@@ -885,8 +885,8 @@ fn clippy_refuses_every_spawning_method_outside_tests() {
     // policy also reaches every separate workspace below the root. A spike
     // is not daemon code: each carries its own clippy.toml, without the
     // policy, or its own clippy lane in CI fails on a spawn it is allowed.
-    let spikes = workspace.join("spikes");
-    for spike in std::fs::read_dir(&spikes).expect("spikes directory") {
+    let spikes = workspace.join("tests/workspaces");
+    for spike in std::fs::read_dir(&spikes).expect("tests/workspaces directory") {
         let spike = spike.expect("spike entry").path();
         let Ok(manifest) = std::fs::read_to_string(spike.join("Cargo.toml")) else {
             continue;

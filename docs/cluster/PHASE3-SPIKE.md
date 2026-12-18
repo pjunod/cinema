@@ -73,7 +73,7 @@ backend behind it in Phase 4.
 M0 reran the storage decision against the contracts the clustering review
 identified as blockers. The semantic proof is
 `make hiqlite-spike`; the optimized cost gate is `make hiqlite-baseline`.
-Both M0 probes run from the standalone, non-shipping `spikes/hiqlite-m0`
+Both M0 probes run from the standalone, non-shipping `tests/workspaces/hiqlite-m0`
 manifest.
 
 **That separate manifest path-depends on `plurx-core`, so adding a dependency
@@ -87,7 +87,7 @@ second, and fails with the same "cannot update the lock file" message. The fix
 when it fires is one command:
 
 ```bash
-cargo update --manifest-path spikes/hiqlite-m0/Cargo.toml --workspace
+cargo update --manifest-path tests/workspaces/hiqlite-m0/Cargo.toml --workspace
 ``` M1b now resolves Hiqlite in the root workspace only when the
 `hiqlite-store` feature is enabled by `plurx-cluster-check`; an ordinary
 `plurxd` build excludes that feature and retains its pre-M1b dependency

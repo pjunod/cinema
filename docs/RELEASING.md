@@ -86,7 +86,7 @@ CI passes the tag name automatically when it publishes an image.
    (`clients/apple/README.md`, `clients/android/README.md`,
    `docs/clients/APPLE-CLIENT-PARITY.md`) so the tree it leaves passes
    `make operations-check`, and lets Cargo relock `Cargo.lock` and
-   `spikes/hiqlite-m0/Cargo.lock`. It never tags, and it touches no build
+   `tests/workspaces/hiqlite-m0/Cargo.lock`. It never tags, and it touches no build
    number: those are derived at build time by `scripts/build-number`.
 
    Review the exact-file fingerprints before pushing. The cut re-pins
