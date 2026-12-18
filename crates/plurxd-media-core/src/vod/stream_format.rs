@@ -220,8 +220,8 @@ fn vod_sent_hdr10plus(
     if encoding.preserves_processed_dv() {
         return None;
     }
-    let delivery = if encoding.delivered_output_grade() == plurx_core::transcode::OutputGrade::Sdr
-    {
+    let sdr = encoding.delivered_output_grade() == plurx_core::transcode::OutputGrade::Sdr;
+    let delivery = if sdr {
         D::ToneMappedSdr
     } else if encoding.hdr10plus_generated.is_some() {
         D::ReEncodedGenerated

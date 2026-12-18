@@ -4090,7 +4090,10 @@ fn progressive_sent_stream(
         .video_codec
         .as_ref()
         .filter(|codec| !codec.is_empty())
-        .map(|_| SentVideo::planned_copy(video_signalling.0, video_signalling.1, video_signalling.2));
+        .map(|_| {
+            let (range, profile, hdr10plus) = video_signalling;
+            SentVideo::planned_copy(range, profile, hdr10plus)
+        });
     let language_of = |index: i64| {
         media
             .audio_streams
