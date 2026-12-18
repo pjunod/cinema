@@ -379,6 +379,15 @@ so a liveness probe must allow for it: the container image's `HEALTHCHECK`
 start period does. Several lab scripts read `/healthz` 200 as "the app is up",
 which is why it is not answered early.
 
+**Startup job quarantine.** If the custody journal is readable and a prior
+job still has unresolved resource ownership, the node serves the web app,
+sign-in, catalog reads, and diagnostics. Local media, background jobs, and
+scratch cleanup stay paused for that boot. Requests outside this surface
+receive `503 local_job_quarantine` with `Retry-After: 5`. `/readyz` still
+reports application and Store readiness, and `/metrics` exposes
+`plurx_startup_job_quarantine` as 1 while local media is paused. A later boot
+can activate media after custody recovery succeeds.
+
 **The maintenance allowlist** keeps enough surface alive to administer the
 node and to drain capabilities already issued: `/healthz`, `/readyz`,
 `/metrics`, `/`, the web assets, `GET`/`POST` of `/api/v1/auth/login` and
@@ -406,7 +415,7 @@ families. No `/api/v1/cluster/*` path matches either.
 | Method | Path | Auth | What it does |
 |---|---|---|---|
 | GET | `/api/v1/server` | public | Identity, version, and whether first-run setup is required |
-| GET | `/api/v1/server/discovery` | public | Store-free `{ "advertise": bool }`: standalone/voter true, learner/absent false; available through learner, maintenance and fenced admission, with `Cache-Control: no-store` |
+| GET | `/api/v1/server/discovery` | public | Store-free `{ "advertise": bool }`: standalone/voter true, learner/absent/quarantine false; available through learner, maintenance, fenced admission and quarantine, with `Cache-Control: no-store` |
 | GET | `/api/v1/server/node` | bearer | The answering node's `hostname` and the `display_name` clients show for this server |
 | POST | `/api/v1/setup` | public, only while zero users exist | Creates the first admin and returns a token |
 | POST | `/api/v1/auth/login` | public | Verifies credentials, mints a token |
