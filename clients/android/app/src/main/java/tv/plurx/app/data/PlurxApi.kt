@@ -235,6 +235,56 @@ interface PlurxApi {
     @GET("items/{id}/offload-status")
     suspend fun offloadStatus(@Path("id") id: Long): OffloadAnswer
 
+    // Binge plans (docs/API.md, "binge"). Writes answer at once; what they did
+    // shows in the next read, so every caller re-reads after one. A refusal is
+    // `{code, message}`, read through `bingeRefusal`.
+
+    /** The caller's plans and invitations for Home. */
+    @GET("binge")
+    suspend fun bingeOverview(): BingeOverview
+
+    /** One show's plan, with the caller's own pending state. 404 / 409 `no_external_ids`: no binge UI. */
+    @GET("binge/shows/{id}")
+    suspend fun bingeShow(@Path("id") showId: Long): BingeStatus
+
+    /** Who the caller may invite (and whose names invitations carry). */
+    @GET("binge/people")
+    suspend fun bingePeople(): BingePeople
+
+    @POST("binge/shows/{id}/start")
+    suspend fun bingeStart(@Path("id") showId: Long, @Body body: BingeStartBody)
+
+    /** Ask to join the show's open plan, or pick up again after a pause. */
+    @POST("binge/shows/{id}/join")
+    suspend fun bingeJoin(@Path("id") showId: Long, @Body body: BingeFromBody)
+
+    /** Leave the plan, or withdraw a start or an ask. */
+    @POST("binge/shows/{id}/leave")
+    suspend fun bingeLeave(@Path("id") showId: Long)
+
+    @POST("binge/shows/{id}/end")
+    suspend fun bingeEnd(@Path("id") showId: Long)
+
+    @POST("binge/episodes/{id}/skip")
+    suspend fun bingeSkip(@Path("id") episodeId: Long)
+
+    /** Takes a skip back here only; Curator keeps it skipped. */
+    @DELETE("binge/episodes/{id}/skip")
+    suspend fun bingeUnskip(@Path("id") episodeId: Long)
+
+    @GET("binge/invitations")
+    suspend fun bingeInvitations(): BingeInvitations
+
+    @POST("binge/invitations/{id}/accept")
+    suspend fun bingeAccept(@Path("id") invitationId: String, @Body body: BingeFromBody)
+
+    @POST("binge/invitations/{id}/decline")
+    suspend fun bingeDecline(@Path("id") invitationId: String)
+
+    /** The inviter takes back a pending invitation: 204, or 404 when it is already answered. */
+    @DELETE("binge/invitations/{id}")
+    suspend fun bingeTakeBack(@Path("id") invitationId: String): Response<Unit>
+
     @GET("hubs")
     suspend fun hubs(): Hubs
 

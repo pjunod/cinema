@@ -1,0 +1,277 @@
+package tv.plurx.app.data
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import retrofit2.HttpException
+import retrofit2.Response
+import retrofit2.http.DELETE
+import retrofit2.http.GET
+import retrofit2.http.POST
+
+/**
+ * Binge plans' pure model over the shared fixtures in tests/contracts/binge/,
+ * which the web and Apple clients derive from too (tests/web/binge-model.test.js
+ * is the web's half). A change to a role, a status line, an Up next state or
+ * a string fails here and in every client that reads them.
+ */
+class BingeTest {
+    private fun text(name: String): String =
+        checkNotNull(javaClass.classLoader?.getResource("binge/$name.json")) { "tests/contracts/binge/$name.json" }.readText()
+    private fun fixture(name: String): BingeStatus = Net.json.decodeFromString(BingeStatus.serializer(), text(name))
+    private val expected = Json.parseToJsonElement(text("expected")).jsonObject
+    private val now = expected.getValue("now").jsonPrimitive.long
+    private val viewer = BingeViewer(isAdmin = expected.getValue("viewer").jsonObject["is_admin"]?.jsonPrimitive?.booleanOrNull == true)
+    private val shows = expected.getValue("shows").jsonObject
+    private fun JsonElement?.textOrNull(): String? = if (this == null || this is JsonNull) null else jsonPrimitive.content
+
+    @Test
+    fun theCopyTableIsCopyJsonKeyForKey() {
+        val copy = Json.parseToJsonElement(text("copy")).jsonObject.mapValues { it.value.jsonPrimitive.content }
+        assertEquals(copy.keys.toList(), BingeCopy.table.keys.toList())
+        assertEquals(copy, BingeCopy.table)
+    }
+
+    @Test
+    fun everySharedFixtureDecodes() {
+        for (name in shows.keys) fixture(name)
+        val overview = Net.json.decodeFromString(BingeOverview.serializer(), text("overview"))
+        assertEquals(listOf(41L, 42L, 45L), overview.plans.map { it.plan_id })
+        assertEquals(listOf(100L, 101L, null), overview.plans.map { it.show })
+        assertTrue(overview.plans[1].invited)
+        assertEquals("inv-3", overview.local.invitations.single().id)
+        val people = Net.json.decodeFromString(BingePeople.serializer(), text("people"))
+        assertEquals(listOf("jo", "sam"), people.people.map { it.username })
+        val invitations = Net.json.decodeFromString(BingeInvitations.serializer(), text("invitations"))
+        assertEquals(3L, invitations.received.single().inviter)
+        assertEquals(4L, invitations.sent.single().invitee)
+        // A member's pause time and an episode's progress keep their values.
+        val active = fixture("show-member-active")
+        assertEquals(1765772800L, bingeSeconds(active.members.first().pauses_at))
+        assertEquals(0.62, active.episodes.first { it.state == "downloading" }.progress!!, 1e-9)
+        assertEquals(listOf(3L, null), active.episodes.first { it.reason == "waiting_for" }.waiting_for)
+        assertFalse(fixture("show-unsupported").supported)
+    }
+
+    @Test
+    fun aNewerCuratorsValuesSurviveDecodingAndDrawNothing() {
+        val odd = Net.json.decodeFromString(
+            BingeStatus.serializer(),
+            """{"supported":true,"state":"hibernating","waiting":"moon","future":1,"episodes":[
+                {"season":1,"episode":1,"state":"teleporting"},{"season":1,"episode":2,"state":"kept","reason":"mystery"}]}""",
+        )
+        assertEquals("hibernating", odd.state)
+        assertEquals(BingeStatusLine(null, null), bingeStatusLine(odd))
+        assertNull(bingeBadge(odd, 1, 1))
+        assertNull(bingeBadge(odd, 1, 2))
+        assertEquals(BingeRole.Outsider, bingeRole(odd, viewer))
+    }
+
+    @Test
+    fun everyShowFixtureDerivesTheExpectedRoleLinesAndPauseNotice() {
+        for ((name, element) in shows) {
+            val want = element.jsonObject
+            val status = fixture(name)
+            assertEquals("$name: role", want.getValue("role").jsonPrimitive.content, bingeRole(status, viewer).wire)
+            want["member_state"].textOrNull()?.let { assertEquals("$name: member state", it, bingeMemberState(status, viewer)) }
+            assertEquals("$name: can_end", want.getValue("can_end").jsonPrimitive.content.toBoolean(), bingeCanEnd(status, viewer))
+            assertEquals("$name: can_skip", want.getValue("can_skip").jsonPrimitive.content.toBoolean(), bingeCanSkip(status, viewer))
+            val line = bingeStatusLine(status)
+            assertEquals("$name: state line", want["state_line"].textOrNull(), line.state)
+            assertEquals("$name: waiting line", want["waiting_line"].textOrNull(), line.waiting)
+            assertEquals("$name: pause notice", want["pause"].textOrNull(), bingePauseNotice(status, viewer, now)?.text)
+            (want["badges"] as? JsonObject)?.forEach { (key, value) ->
+                val (season, episode) = key.split(":").map(String::toInt)
+                val badge = bingeBadge(status, season, episode, null)
+                assertEquals("$name: badge $key", value.textOrNull(), badge?.text)
+                if (badge != null) assertTrue("$name: badge $key carries an icon, not colour alone", badge.icon.isNotEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun everyShowFixtureGivesTheExpectedUpNextState() {
+        for ((name, element) in shows) {
+            val want = element.jsonObject.getValue("up_next").jsonObject
+            val next = want.getValue("next").jsonObject
+            val facts = UpNextFacts(
+                season = next.getValue("season").jsonPrimitive.int,
+                episode = next.getValue("episode").jsonPrimitive.int,
+                playable = next.getValue("playable").jsonPrimitive.content.toBoolean(),
+                offloaded = next["offloaded"]?.jsonPrimitive?.booleanOrNull == true,
+            )
+            val card = bingeUpNextState(fixture(name), facts, viewer)
+            assertEquals("$name: state", want.getValue("state").jsonPrimitive.content, card.state.wire)
+            assertEquals("$name: line", want.getValue("line").jsonPrimitive.content, card.line)
+            assertEquals("$name: reason", want["reason"].textOrNull(), card.reason)
+            assertEquals("$name: can skip", want.getValue("can_skip").jsonPrimitive.content.toBoolean(), card.canSkip)
+            assertEquals("$name: the countdown runs only when ready", card.state == UpNextState.Ready, card.countdown)
+        }
+    }
+
+    @Test
+    fun aFailedOrSlowBingeReadLeavesTheCardReadyFromTheLibrary() {
+        val playable = UpNextFacts(season = 1, episode = 2, playable = true)
+        assertEquals(UpNextState.Ready, bingeUpNextState(null, playable, viewer).state)
+        assertEquals(UpNextState.Ready, bingeUpNextState(BingeStatus(supported = false, reason = "upgrading"), playable, viewer).state)
+        // A playable file is never held back by what the read says about it.
+        val downloading = UpNextFacts(season = 1, episode = 8, playable = true)
+        assertEquals(UpNextState.Ready, bingeUpNextState(fixture("show-member-active"), downloading, viewer).state)
+    }
+
+    @Test
+    fun refusalsRenderAsThePlansErrorTableSays() {
+        for (row in expected.getValue("errors").jsonArray.map { it.jsonObject }) {
+            val op = BingeOp.entries.single { it.name.equals(row.getValue("op").jsonPrimitive.content.replace("_", ""), ignoreCase = true) }
+            val status = row.getValue("status").jsonPrimitive.int
+            val code = row["code"].textOrNull()
+            val plan = bingeErrorPlan(status, code, "server words", op)
+            val label = "${row["op"]} $status $code"
+            assertEquals("$label: mode", row.getValue("mode").jsonPrimitive.content, plan.mode.name.lowercase())
+            assertEquals("$label: text", row.getValue("text").jsonPrimitive.content, plan.text)
+            assertEquals("$label: a toast closes the dialog, inline keeps it open", plan.mode == BingeErrorMode.Toast, plan.close)
+        }
+        assertTrue("the invitation is kept to try again", bingeErrorPlan(409, "no_open_plan", null, BingeOp.Accept).keep)
+        assertEquals("from needs a season", bingeErrorPlan(400, null, "from needs a season", BingeOp.Start).text)
+    }
+
+    @Test
+    fun aRefusalBodyReachesTheErrorTableThroughHttpException() {
+        fun refused(status: Int, body: String) =
+            HttpException(Response.error<Unit>(status, body.toResponseBody("application/json".toMediaType())))
+        val conflict = bingeRefusal(refused(409, """{"code":"plan_exists","message":"this show already has a binge plan"}"""))
+        assertTrue(conflict is RefusalException)
+        assertEquals("plan_exists", (conflict as RefusalException).code)
+        assertEquals(BingeCopy.text("err.plan_exists"), bingeErrorPlan(conflict, BingeOp.Start).text)
+        // A 403 is matched on its status, whatever its code.
+        assertEquals(BingeCopy.text("err.forbidden"), bingeErrorPlan(refused(403, "{}"), BingeOp.Leave).text)
+        // No answer at all is the generic retry, inline.
+        val offline = bingeErrorPlan(java.io.IOException("unreachable"), BingeOp.Start)
+        assertEquals(BingeErrorMode.Inline, offline.mode)
+        assertEquals(BingeCopy.text("err.generic"), offline.text)
+        // A read that means "no binge UI here" is told apart from a failure.
+        assertTrue(bingeQuietRefusal(refused(404, """{"code":"not_found","message":"show not found"}""")))
+        assertTrue(bingeQuietRefusal(refused(409, """{"code":"no_external_ids","message":"no TMDB or IMDb id"}""")))
+        assertFalse(bingeQuietRefusal(refused(502, """{"code":"curator_unreachable","message":"down"}""")))
+    }
+
+    @Test
+    fun theRoutesMatchTheServerContract() {
+        fun route(name: String): Pair<String, String> {
+            val method = PlurxApi::class.java.declaredMethods.single { it.name == name }
+            method.getAnnotation(GET::class.java)?.let { return "GET" to it.value }
+            method.getAnnotation(POST::class.java)?.let { return "POST" to it.value }
+            method.getAnnotation(DELETE::class.java)?.let { return "DELETE" to it.value }
+            error("$name has no route")
+        }
+        assertEquals("GET" to "binge", route("bingeOverview"))
+        assertEquals("GET" to "binge/shows/{id}", route("bingeShow"))
+        assertEquals("GET" to "binge/people", route("bingePeople"))
+        assertEquals("POST" to "binge/shows/{id}/start", route("bingeStart"))
+        assertEquals("POST" to "binge/shows/{id}/join", route("bingeJoin"))
+        assertEquals("POST" to "binge/shows/{id}/leave", route("bingeLeave"))
+        assertEquals("POST" to "binge/shows/{id}/end", route("bingeEnd"))
+        assertEquals("POST" to "binge/episodes/{id}/skip", route("bingeSkip"))
+        assertEquals("DELETE" to "binge/episodes/{id}/skip", route("bingeUnskip"))
+        assertEquals("GET" to "binge/invitations", route("bingeInvitations"))
+        assertEquals("POST" to "binge/invitations/{id}/accept", route("bingeAccept"))
+        assertEquals("POST" to "binge/invitations/{id}/decline", route("bingeDecline"))
+        assertEquals("DELETE" to "binge/invitations/{id}", route("bingeTakeBack"))
+    }
+
+    @Test
+    fun writeBodiesCarryWhatTheServerReads() {
+        assertEquals(
+            """{"from":{"season":2,"episode":3},"invite":[4,7]}""",
+            Net.json.encodeToString(BingeStartBody.serializer(), BingeStartBody(BingeFrom(2, 3), listOf(4, 7))),
+        )
+        // No start point is left out (the server defaults to S1 E1); no invitees is an empty list.
+        assertEquals("""{"invite":[]}""", Net.json.encodeToString(BingeStartBody.serializer(), BingeStartBody(null, emptyList())))
+        assertEquals("""{"from":{"season":1,"episode":1}}""", Net.json.encodeToString(BingeFromBody.serializer(), BingeFromBody(BingeFrom(1, 1))))
+    }
+
+    @Test
+    fun namesNeverGuessUnknownPeopleAreCountedKnownOnesNamed() {
+        val status = fixture("show-member-active")
+        assertEquals("sam", bingeNameText(bingeNames(status, listOf(3))))
+        assertEquals("sam and mia", bingeNameText(bingeNames(status, listOf(3, 2))))
+        assertNull(bingeNameText(bingeNames(status, listOf(null))))
+        val people = Net.json.decodeFromString(BingePeople.serializer(), text("people")).people
+        assertEquals("jo", bingeNameText(bingeNames(status, listOf(4), people)))
+        assertEquals("a, b and c", bingeJoinNames(listOf("a", "b", "c")))
+        assertEquals("Someone", bingePersonName(99, people))
+    }
+
+    @Test
+    fun aSkipShowsOnTheRowAndSpecialsNeverShowBingeState() {
+        val status = fixture("show-member-active")
+        assertEquals("Skipped", bingeBadge(status, 1, 11, 1110)?.text)
+        assertNull("season 0 never shows binge state", bingeBadge(status, 0, 1))
+        assertEquals("binge:unskip", bingeSkipAction(status, viewer, 1110))
+        assertEquals("binge:skip", bingeSkipAction(status, viewer, 1111))
+        assertNull("only an active member skips", bingeSkipAction(fixture("show-member-paused"), viewer, 1111))
+    }
+
+    @Test
+    fun aPauseIsAnnouncedAtMostThreeDaysAheadAndOnlyToTheMember() {
+        val status = fixture("show-member-active")
+        fun pausingAt(value: JsonElement) = status.copy(members = status.members.mapIndexed { i, m -> if (i == 0) m.copy(pauses_at = value) else m })
+        assertNull(bingePauseNotice(pausingAt(JsonPrimitive(now + 4 * 86_400)), viewer, now))
+        val iso = java.time.Instant.ofEpochSecond(now + 3_600).toString()
+        assertEquals("You'll stop holding episodes in 1 day", bingePauseNotice(pausingAt(JsonPrimitive(iso)), viewer, now)?.text)
+        assertNull(bingePauseNotice(fixture("show-outsider"), viewer, now))
+        val paused = bingePauseNotice(fixture("show-member-paused"), viewer, now)
+        assertEquals(BingeFrom(1, 3), (paused as BingePauseNotice.Paused).from)
+    }
+
+    @Test
+    fun anAdminOutsiderMayEndThePlanTheRequesterMayEndTheirOwn() {
+        assertTrue(bingeCanEnd(fixture("show-outsider"), BingeViewer(isAdmin = true)))
+        assertFalse("nothing open to end", bingeCanEnd(fixture("show-none"), BingeViewer(isAdmin = true)))
+        assertTrue(bingeCanEnd(fixture("show-pending-approval"), viewer))
+    }
+
+    @Test
+    fun theRailPutsInvitationsFirstAndLeavesOutShowsThisLibraryLacks() {
+        val overview = Net.json.decodeFromString(BingeOverview.serializer(), text("overview"))
+        val cards = bingeRailCards(overview)
+        assertEquals(listOf(102L, 100L, 101L), cards.map { it.show })
+        assertTrue(cards[0] is BingeRailCard.Invitation)
+        assertTrue(cards[1] is BingeRailCard.Plan)
+        assertTrue(cards[2] is BingeRailCard.PlanInvite)
+        val people = Net.json.decodeFromString(BingePeople.serializer(), text("people")).people
+        assertEquals(listOf("sam invited you to binge Severance"), bingeRailLines(cards[0], "Severance", overview.me, people))
+        assertEquals(listOf("Binging · keeping 3 episodes ready", "Next S1 E7"), bingeRailLines(cards[1], "Show", overview.me, people))
+        assertEquals(listOf("You're invited to binge Pluribus"), bingeRailLines(cards[2], "Pluribus", overview.me, people))
+        assertTrue(bingeRailCards(BingeOverview(supported = false)).isEmpty())
+    }
+
+    @Test
+    fun aPageHasABingeContextOnlyInsideAShowAndOutsideSpecials() {
+        val show = Item(id = 100, kind = "show", title = "Severance")
+        val season = Item(id = 110, kind = "season", title = "Season 1", season_number = 1, parent_id = 100)
+        val episode = Item(id = 1111, kind = "episode", title = "Good News", season_number = 1, episode_number = 1, parent_id = 110)
+        assertEquals(BingePageContext(100, "Severance", "show", 100, null, null), bingePageContext(ItemDetail(show)))
+        assertEquals(100L, bingePageContext(ItemDetail(season, ancestors = listOf(show)))?.showId)
+        val context = checkNotNull(bingePageContext(ItemDetail(episode, ancestors = listOf(show, season))))
+        assertEquals(1, context.episode)
+        assertEquals(1111L, context.itemId)
+        assertNull(bingePageContext(ItemDetail(Item(id = 1, kind = "movie", title = "Heat"))))
+        assertNull(bingePageContext(ItemDetail(season.copy(season_number = 0), ancestors = listOf(show))))
+    }
+}
