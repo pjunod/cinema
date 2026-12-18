@@ -164,6 +164,8 @@ pub struct NodeResourceRuntime {
     operations: Mutex<operations::Operations>,
     // Immutable actual daemon configuration, not a path authorized by audit JSON.
     rendition_root: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    rendition_root_is_canonical: bool,
 }
 
 impl NodeResourceRuntime {
@@ -254,6 +256,8 @@ impl NodeResourceRuntime {
             },
             operations: Mutex::new(operations::Operations::default()),
             rendition_root: None,
+            #[cfg(target_os = "linux")]
+            rendition_root_is_canonical: false,
         })
     }
 
@@ -270,6 +274,10 @@ impl NodeResourceRuntime {
         root: PathBuf,
     ) -> Result<Self, RuntimeOpenError> {
         let mut runtime = Self::open(options)?;
+        #[cfg(target_os = "linux")]
+        {
+            runtime.rendition_root_is_canonical = recovery::canonical_quarantine_root(&root);
+        }
         runtime.rendition_root = Some(root);
         #[cfg(target_os = "linux")]
         {
