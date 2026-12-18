@@ -102,8 +102,9 @@ identities per 15-minute tick, so 332 pending files (≈400 identities once
 Dolby Vision titles ask for two) is on the order of **25 hours of wall clock**
 before the library is current, and M1 makes that number bigger, not smaller.
 
-**How to read it if the number does not fall:** check `vod_index_mins` is not
-zero, then check the pass is not being preempted — `pretranscode_worker_idle`
+**How to read it if the number does not fall:** check analysis is not paused
+in Activity (`vod_index_mins` has a 15-minute floor and can no longer turn
+indexing off), then check the pass is not being preempted — `pretranscode_worker_idle`
 returning false ends a pass immediately, and a node that is always transcoding
 never indexes.
 

@@ -2899,24 +2899,20 @@ pub async fn build(
     runtime_cache: &Path,
     budget: Duration,
 ) -> IndexOutcome {
-    first_build(build_shared_fenced(file, &[video], runtime_cache, budget, None, None, None).await)
+    first_build(build_shared_fenced(file, &[video], runtime_cache, budget).await)
         .outcome
 }
 
 /// [`build`] for several identities from one read of a source this function
-/// holds and fences itself, in `videos` order, also keeping the file's PGS
-/// tracks when `ride_along` allows. Every build carries the same
+/// holds and fences itself, in `videos` order. Every build carries the same
 /// `source_unchanged`: one held source, one fence, the same `fstat` identity
-/// the cluster worker's `source_still_matches` compares.
-#[allow(clippy::too_many_arguments)]
+/// the cluster worker's `source_still_matches` compares. Fixtures and tests
+/// only: no progress, no PGS ride-along, no store, as [`build`] says.
 pub(crate) async fn build_shared_fenced(
     file: &MediaFile,
     videos: &[transcode::CopyVideoOptions],
     runtime_cache: &Path,
     budget: Duration,
-    ride_along: Option<&RideAlongGate>,
-    progress: Option<SharedIndexProgress>,
-    store: Option<&dyn plurx_core::store::Store>,
 ) -> Vec<IndexBuild> {
     let source = match crate::fragment_index_cluster::open_source_fence(file, None).await {
         Ok(source) => source,
@@ -2939,10 +2935,10 @@ pub(crate) async fn build_shared_fenced(
         videos,
         runtime_cache,
         budget,
-        progress,
-        ride_along,
         None,
-        store,
+        None,
+        None,
+        None,
     )
     .await;
     let unchanged = source.unchanged().await;

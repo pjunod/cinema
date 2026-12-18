@@ -2546,9 +2546,6 @@ exec /bin/sleep 60
             &videos,
             cache.path(),
             Duration::from_secs(7200),
-            None,
-            None,
-            None,
         )
         .await;
         let lead = builds.into_iter().next().expect("lead");

@@ -4032,8 +4032,8 @@ product, not only from metrics:
     on and the gate is closed, *off* when the switch is off;
   - what the store occupies (bytes and file count from the last full sweep
     walk, and how long ago that was), and its cap. Until a sweep has run in
-    this process it says *not measured yet*; with background analysis paused
-    (`vod_index_mins` = 0) it says the sweep does not run;
+    this process it says *Size not measured yet*. Every node sweeps its own
+    store on its own indexing tick, also while analysis is paused in Activity;
   - each ride-along running now, by title (linked to the item), with its track
     count, bytes written and how long it has run;
   - since the process started: tracks attempted and their verdicts, bytes
@@ -5946,7 +5946,7 @@ analysis** and the `health` block of `GET /api/v1/analysis/summary`, and a
 | Verdict | What it means | What to do |
 |---|---|---|
 | `healthy` | Indexes were built in the last 24 hours and most claims finished. | Nothing. |
-| `idle` | Nothing waiting, nothing picked up, nothing built, no lapsed lease. There is genuinely nothing to judge. | Nothing, unless you expected work: check that `vod_index_mins` is not `0` and that the library is not already fully indexed. |
+| `idle` | Nothing waiting, nothing picked up, nothing built, no lapsed lease. There is genuinely nothing to judge. | Nothing, unless you expected work: check that analysis is not paused in Activity (Run/Drain/Pause) and that the library is not already fully indexed. |
 | `degraded` | Producing, but losing a quarter of the claims this process watched, or a tenth of the jobs it picked up are exhausting their retry budget, or a row has sat `running` past its lease across two samples. | Read `attempt_errors` on the failing rows in the workspace — it names what each attempt actually hit. A standing `running_past_lease` means the claim sweep is not running: check that a node is draining the queue at all. |
 | `dead` | Nothing built in 24 hours, and either twenty or more jobs were picked up in that window, or twenty or more are sitting claimable and **none** were picked up at all. | This is the shape of the 2026-08-31 outage. The two halves point different ways: jobs picked up and none finished is a worker or source fault — check the daemon log for `analysis lease` warnings, then `plurx_analysis_lease_total{event="renew_failed"}`, since a renewal that always errors is a store or statement fault. A backlog nobody touched means no node is claiming: check that a daemon is running the queue at all. |
 
