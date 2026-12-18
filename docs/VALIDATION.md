@@ -1,6 +1,6 @@
 # Validation — make cascading change impact explicit
 
-Companion to [FEATURES.md](FEATURES.md) (what plurx does) and
+Companion to [FEATURES.md](FEATURES.md) (what Cinema does) and
 [ARCHITECTURE.md](ARCHITECTURE.md) (how it is built) — this is how a behavior
 becomes a named contract with an automatic test obligation.
 [DEVELOPMENT_PIPELINE.md](DEVELOPMENT_PIPELINE.md) owns the separate question
@@ -341,7 +341,7 @@ teaches a workflow to ask for it.
 
 The roster also carries two invariants the same check enforces. `ci-store` and
 `ci-topology` each select a three-voter hiqlite test, so at most one runner per
-physical host may carry either, and neither may sit on a production plurx
+physical host may carry either, and neither may sit on a production Cinema
 voter. Two heavy replicated-cluster runs on one loaded host is the quorum flake
 that produced the artwork-fence failures.
 
@@ -472,7 +472,7 @@ the source of truth for installed toolchains.
 
 The ready-PR fast Rust gate retains **ffmpeg 6** in its Ubuntu 24.04 job
 container. It runs `make unit`, including the live session test in
-`crates/plurxd/src/transcode/tests/chunk_05.rs`: the ahead-window and
+`crates/plurxd-media-core/src/transcode/tests/chunk_05.rs`: the ahead-window and
 suspend-resume assertions run on a build that honours
 `-readrate_initial_burst`, rather than being skipped on ffmpeg 8. The nightly
 deep-validation lane also remains on its `ffmpeg-6` runner label.
@@ -761,7 +761,7 @@ current UI structure    ──▶ target/ui-baseline/structure.txt
                     same ── pass ◀────┴────▶ different ── fail + readable diff
 ```
 
-In plurx, the committed golden is **not a screenshot**. For every supported
+In Cinema, the committed golden is **not a screenshot**. For every supported
 layout, route, and viewport, it records portable structural facts:
 
 - which DOM shapes and accessibility states exist, and how many;
