@@ -5023,8 +5023,9 @@ final class AppleClientTests: XCTestCase {
         // The reveal surface is full-screen, focusable and carries the
         // remote adapter. Drawn beside the retry buttons it consumed every
         // direction, and `failed × up/down` is `ignore` — only Menu escaped.
+        // Nor under the Up next card, whose buttons it would cover.
         let source = try playerViewSource()
-        XCTAssertTrue(source.contains("if !controlsVisible && !controller.isPlaybackBlocked {"))
+        XCTAssertTrue(source.contains("if !controlsVisible && !controller.isPlaybackBlocked && upNext == nil {"))
     }
 
     func testThePhonePanelSwallowsTheTapsThatMissIt() throws {
@@ -9938,27 +9939,21 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(visible.playbackInfo)
     }
 
-    func testNaturalPlaybackEndDismissesUnlessOnlineAutoplayCanLookForNext() {
+    func testNaturalPlaybackEndLooksForUpNextUnlessOffline() {
         XCTAssertNil(PlayerView.naturalEndAction(
             finished: false,
-            autoplay: false,
             offline: false
         ))
+        // Autoplay off still raises the Up next card; it only holds the
+        // countdown, so the lookup no longer depends on it.
         XCTAssertEqual(PlayerView.naturalEndAction(
             finished: true,
-            autoplay: false,
-            offline: false
-        ), .dismiss)
-        XCTAssertEqual(PlayerView.naturalEndAction(
-            finished: true,
-            autoplay: true,
-            offline: true
-        ), .dismiss)
-        XCTAssertEqual(PlayerView.naturalEndAction(
-            finished: true,
-            autoplay: true,
             offline: false
         ), .findNext)
+        XCTAssertEqual(PlayerView.naturalEndAction(
+            finished: true,
+            offline: true
+        ), .dismiss)
         XCTAssertNil(PlayerView.audiobookNaturalEndAction(
             finished: false,
             alreadyFinding: false

@@ -149,6 +149,11 @@ struct PlurxAPI {
     func getTagsJSON<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T { try await get(path, query: query) }
     func putTagsJSON<B: Encodable, T: Decodable>(_ path: String, body: B) async throws -> T { try await put(path, body: body) }
     func postTagsJSON<B: Encodable, T: Decodable>(_ path: String, body: B) async throws -> T { try await post(path, body: body) }
+    // Binge.swift's extension reads and writes through the seams above, and
+    // deletes through these two: a decoding one, so a refusal keeps its typed
+    // code, and a bodiless one for a 204 answer.
+    func deleteBridgeJSON<T: Decodable>(_ path: String) async throws -> T { try await delete(path) }
+    func deleteBridgeNoContent(_ path: String) async throws { try await deleteNoContent(path) }
 
     private func get<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T {
         guard let url = makeURL(path, query: query) else { throw APIError.badURL }
@@ -202,6 +207,14 @@ struct PlurxAPI {
         Session.shared.authorize(&req)
         let (_, resp) = try await ReadAfterHTTP.shared.data(for: req, using: session)
         try Self.check(resp)
+    }
+
+    private func delete<T: Decodable>(_ path: String) async throws -> T {
+        guard let url = makeURL(path) else { throw APIError.badURL }
+        var req = URLRequest(url: url)
+        req.httpMethod = "DELETE"
+        Session.shared.authorize(&req)
+        return try await run(req)
     }
 
     private func deleteNoContent(_ path: String, query: [URLQueryItem] = []) async throws {
