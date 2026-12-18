@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.lock-then-shut-stays-silent"
+commits = ["9b766c68a01495a97ed532c324b0628cce78177c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/ListeningMode.kt"
+source_anchor = "closingAtStop = watch.angle.let { it != null && it < ClosingMaxAngle }"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackNightLifecycleTest.kt"
+test_anchor = "fun lockingAnOpenPhoneThenShuttingItStartsNothing()"

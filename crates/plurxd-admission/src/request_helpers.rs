@@ -114,9 +114,11 @@ pub async fn admit_escalating_helper(
 /// through `plurx_core::process::bounded` while it is the task's keeper
 /// (`with_original_work_keeper`) report cleanup they could not prove; the
 /// permit is then kept charged for the life of the process rather than
-/// handed back while a child may still run. Other spawn paths do not consult
-/// it: they must reap before dropping the permit themselves. A retained Live
-/// or headroom permit also keeps `live_active()` and the headroom count up
+/// handed back while a child may still run. Children of
+/// `plurx_core::process::spawn_job_reaped` (and so `output_job_owned` and
+/// `status_job_owned`) also carry it to their reap; other spawn paths do not
+/// consult it and must reap before dropping the permit themselves. A retained
+/// Live or headroom permit also keeps `live_active()` and the headroom count up
 /// until restart: rare (a failed reap or source close) and fail-closed.
 pub struct HelperPermitKeeper {
     permit: Arc<TranscodePermit>,

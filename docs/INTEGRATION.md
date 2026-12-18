@@ -1,9 +1,9 @@
-# Integration — plurx's seams with Curator, and how to prove they work
+# Integration — Cinema's seams with Curator, and how to prove they work
 
 The scan seam (§1–§2) is written from
 [PIPELINE-CONTRACT.md](features/PIPELINE-CONTRACT.md) §4–§6, pipeline contract
 v2, with every status, body, code, header and limit read from
-`crates/plurxd/src/http/scan.rs`, `crates/plurx-core/src/store/scan_request_v2.rs`
+`crates/plurxd-http/src/http/scan.rs`, `crates/plurx-core/src/store/scan_request_v2.rs`
 and `crates/plurx-core/src/scan/containment.rs`.
 
 Companion to [INTEGRATION-PLAN.md](features/INTEGRATION-PLAN.md) (the master plan and
@@ -12,8 +12,8 @@ day) — this is *what each seam does, where you look at it, and the exact
 command that proves it*. The trust model behind the scoped-key wall is in
 [SECURITY.md](SECURITY.md).
 
-plurx is the **last stage** of a three-application pipeline. It plays what the
-other two put on disk. Its only integration partner is Curator: plurx and Runner
+Cinema is the **last stage** of a three-application pipeline. It plays what the
+other two put on disk. Its only integration partner is Curator: Cinema and Runner
 have no seam at all, by design — every path between them runs through Curator,
 after the import, when the files are actually in place.
 
@@ -21,7 +21,7 @@ after the import, when the files are actually in place.
 
 ```
    ┌──────────────┐   grab   ┌──────────────┐
-   │    Curator    │ ───────▶ │     Runner     │      Runner and plurx never
+   │    Curator    │ ───────▶ │     Runner     │      Runner and Cinema never
    │  (decides)   │ ◀─────── │ (downloads)  │      speak. There is no seam
    └──┬────────▲──┘   SSE    └──────────────┘      between them, on purpose.
       │        │
@@ -33,12 +33,12 @@ after the import, when the files are actually in place.
       │ GET  /api/v1/scan/requests/{id} (reads back what it asked for)
       ▼        │
    ┌───────────┴──┐
-   │    plurx     │
+   │   Cinema     │
    │  (plays it)  │
    └──────────────┘
 ```
 
-Default ports: Runner 6789 · Curator 7676 · **plurx 32400**.
+Default ports: Runner 6789 · Curator 7676 · **Cinema 32400**.
 
 ## Wiring the two together in Docker
 
@@ -52,7 +52,7 @@ That is the recommended setup, not merely one that works.
 docker network create media          # once, on the host
 ```
 
-Then in **each** compose file — plurx's, Curator's, Runner's — attach the service
+Then in **each** compose file — Cinema's, Curator's, Runner's — attach the service
 and declare the network as external:
 
 ```yaml
@@ -106,15 +106,13 @@ host→container; container→container traffic goes straight to the *internal*
 port and works even with no published port at all. Keep the published ones for
 your own browser, and stop reasoning about them when debugging a seam.
 
-**`host.docker.internal` is a per-container setting, and it is the wrong tool
+**`host.docker.internal` is a per-container setting, and the wrong tool
 here.** It only exists in a container whose compose declares
-`extra_hosts: ["host.docker.internal:host-gateway"]`. plurx is the process
-making this call, so that line has to be on *plurx's* service — putting it on
-Curator's does nothing, which is exactly the trap: Curator→Runner works, plurx→
-Curator does not, and the two look symmetric from the settings screen. It also
-routes container→host→container for traffic that never needed to leave the
-bridge. A valid fallback when you cannot edit every compose file; not the good
-answer.
+`extra_hosts: ["host.docker.internal:host-gateway"]`. Cinema makes this call, so
+that line has to be on *Cinema's* service — on Curator's it does nothing, and
+Curator→Runner works while Cinema→Curator does not. It also routes
+container→host→container for traffic that never needed to leave the bridge: a
+fallback, not the good answer.
 
 **How to tell which one you are hitting.** Test connection reports the root
 cause, not the wrapper: `dns error: failed to lookup address information`
@@ -122,24 +120,24 @@ means the name is not resolvable from this container — wrong network, or a
 missing `extra_hosts`. `Connection refused` means the name resolved and
 nothing was listening on that port.
 
-## The seams plurx has
+## The seams Cinema has
 
 | # | Seam | Direction | Transport | Who starts it |
 |---|---|---|---|---|
 | 1 | Targeted scan | **inbound** | `POST /api/v1/scan`, `GET /api/v1/scan/requests/{id}` | Curator, from its outbox after each import |
 | 2 | Scoped API keys | the wall around §1 | `/api/v1/keys` | you, once |
-| 3 | Coming soon rail | outbound | `GET {Curator}/api/v1/calendar` | plurx, every 15 min |
+| 3 | Coming soon rail | outbound | `GET {Curator}/api/v1/calendar` | Cinema, every 15 min |
 | 4 | Test connection | outbound | `GET {Curator}/api/v1/system/status` | you |
-| 5 | Watched outbox | outbound, durable | `POST {Curator}/api/v1/webhooks/plurx` | plurx, on watch |
+| 5 | Watched outbox | outbound, durable | `POST {Curator}/api/v1/webhooks/plurx` | Cinema, on watch |
 
 ---
 
 ## 1. Targeted scan — "this exact folder changed"
 
 **What it does.** When Curator finishes importing a publication, it tells
-plurx which directories changed and which files it placed in each. plurx
+Cinema which directories changed and which files it placed in each. Cinema
 indexes exactly those files, ahead of any pending full scan, and reports back
-per file. Curator calls the import **visible** only when plurx's report agrees
+per file. Curator calls the import **visible** only when Cinema's report agrees
 with what Curator wrote ([contract](features/PIPELINE-CONTRACT.md) §4.2). One
 request per directory: a season pack that lands ten episodes in one folder is
 one request, naming ten files.
@@ -166,7 +164,7 @@ failures. Curator gives up permanently only on `401`/`403` (the key), `400`
 (the body) and `422 path_outside_roots` (contract §4.1).
 
 **Wire.** `POST /api/v1/scan` with a key of scope `scan:trigger`, as
-`Authorization: Bearer plx_…` or `X-Api-Key: plx_…`. plurx accepts the second
+`Authorization: Bearer plx_…` or `X-Api-Key: plx_…`. Cinema accepts the second
 header because every *arr application already uses it. The `plx_` prefix is
 what separates a key from a login token, whichever header carries it.
 
@@ -196,7 +194,7 @@ what separates a key from a login token, whichever header carries it.
 |---|---|---|
 | `path` | yes, unless `probe_paths` | Absolute directory or file under a configured library root |
 | `request_key` | no | Curator's idempotency key, attempt number last. The same key from the same API key returns the same `request_id` and result, so a lost response never becomes a second scan. A new attempt suffix is a new request |
-| `expected_files` | no | `[{"path","bytes","mtime_ns"}]`, each path absolute. Every in-scope file is probed whatever plurx's size+mtime cache says, and reported in `files`; outside paths and paths below a symlink are skipped without probing their targets |
+| `expected_files` | no | `[{"path","bytes","mtime_ns"}]`, each path absolute. Every in-scope file is probed whatever Cinema's size+mtime cache says, and reported in `files`; outside paths and paths below a symlink are skipped without probing their targets |
 | `removed_paths` | no | Paths gone under `path`; probe-only (§1.10) |
 | `probe_only` | no | Default `false`; walk nothing (§1.10) |
 | `offloaded_paths` | no | Deleted to free disk; item kept (§1.11) |
@@ -209,16 +207,16 @@ what separates a key from a login token, whichever header carries it.
 | `source` | no | Who asked, for the log |
 | `probe_paths` | no | Connection test (§1.6); takes no `path` |
 
-Unknown fields are ignored, so an older plurx simply does not see
+Unknown fields are ignored, so an older Cinema simply does not see
 `request_key`, `wait_ms`, `expected_files`, `removed_paths`, `probe_only` or `probe_paths` (§1.8).
 
-An episode's own id does not identify its series, and plurx never falls back
+An episode's own id does not identify its series, and Cinema never falls back
 from item-level `ids.tmdb` to the show. The series id is applied after
 placement with an absent-or-equal guard: the first hint wins, repeats are
 idempotent, and a different known id is kept. That disagreement does not fail
 the import or remove its playable file; the result carries a bounded problem
 naming the show and both ids, and the correlated log records it. A `book`
-object is accepted only under a Books root; plurx never invents an edition
+object is accepted only under a Books root; Cinema never invents an edition
 relation from title plus author.
 
 **Limits** — each read from the code; `tests/operations/test_integration_doc_literals.py`
@@ -250,7 +248,7 @@ fails if one drifts:
 | `422` | plain text, no `code` | The JSON extractor refused the body: a missing required field or a field of the wrong type. Curator tells this from `path_outside_roots` by the body. Malformed JSON is a plain-text `400`, a missing JSON `Content-Type` a `415` |
 | `500` | `{"code":"scan_failed","message","status":"failed","request_id","error","correlation_id"}` | The request, or the finished request a replayed `request_key` names, failed for a reason other than an unreadable root |
 | `500` | `{"code":"cancelled","message","status":"failed","request_id","error","correlation_id"}` | The same failed shape for a request whose job was cancelled (Activity's Cancel). Send a new attempt |
-| `503` | `{"code":"path_unreadable","error":"library root could not be read: …","path","root","retry_after_s":60}` + `Retry-After: 60` | Under a root plurx cannot read right now — **transient**; the same request succeeds once the share is back. When a waited-for or replayed request failed because its root dropped mid-scan, the body also carries `request_id` and `"status":"failed"` and has no `root` |
+| `503` | `{"code":"path_unreadable","error":"library root could not be read: …","path","root","retry_after_s":60}` + `Retry-After: 60` | Under a root Cinema cannot read right now — **transient**; the same request succeeds once the share is back. When a waited-for or replayed request failed because its root dropped mid-scan, the body also carries `request_id` and `"status":"failed"` and has no `root` |
 | `503` | `{"error":"library work was not accepted: …"}` | The durable queue refused it: the library already has 256 pending requests, another queue bound is reached, or the same request is being cancelled. Nothing is lost; retry later |
 
 `files` lists one entry per expected file, tagged by `state`:
@@ -264,7 +262,7 @@ fails if one drifts:
 
 Removed paths add entries after these (§1.10).
 
-`placed` carries the size and nanosecond mtime from plurx's own fresh `stat`,
+`placed` carries the size and nanosecond mtime from Cinema's own fresh `stat`,
 not the caller's claim. `items` lists every file the scan placed,
 `{"item_id","file_id","path"}`, expected or not; `report` is the scan's
 counters (`added`, `updated`, `unchanged`, `skipped`, `unreadable`,
@@ -273,7 +271,7 @@ counters (`added`, `updated`, `unchanged`, `skipped`, `unreadable`,
 **How Curator reads it** (contract §4.2). A directory is **visible** only when
 every expected file is `placed` with matching `bytes` and `mtime_ns`. A
 `scanned` result that indexed an old sibling and skipped or missed the new
-file is a `warning` that names plurx's reason. Curator **reuses** the
+file is a `warning` that names Cinema's reason. Curator **reuses** the
 `request_key` after an ambiguous outcome (a timeout, a connection error, no
 response), so the replay returns the original result, and **advances** the
 attempt after a confirmed retryable one (`scanned` without the file, `503
@@ -325,7 +323,7 @@ the provider cap); a worker pass that leaves it queued rewrites it:
 | `root_unreadable:<path>` | The node that tried to claim it cannot read that root |
 | `queue_position:<n>` | It joined a targeted pass already running, with `n` requests ahead |
 
-The contract also names `heavy_lane:<holder>`; plurx never writes it, because
+The contract also names `heavy_lane:<holder>`; Cinema never writes it, because
 a targeted job takes neither the heavy lane nor a background source reader.
 Request receipts and results persist for seven days. The recent list is
 bounded to 256 records; an older record can still be read by id until its
@@ -333,7 +331,7 @@ receipt expires.
 
 On `202`, Curator polls this record on the outbox schedule until `done` or
 `failed`, for at most 30 minutes; then the sub-delivery is a `warning` showing
-plurx's `waiting_on`, not a failure (contract §4.2).
+Cinema's `waiting_on`, not a failure (contract §4.2).
 
 ### 1.5 The targeted job
 
@@ -361,18 +359,18 @@ in a rolling upgrade decode it and leave it alone.
 
 `{"probe_paths":["/media/tv","/media/movies"]}` with no `path` answers
 `200 {"features","roots","visible","missing","outside_roots"}`: which of
-Curator's library roots plurx can see; `features` is `["removed_paths"]`
+Curator's library roots Cinema can see; `features` is `["removed_paths"]`
 (§1.10). Only a configured root, or a path under one, is ever
 `stat`ed. A symlink beneath a root is found with `lstat`, listed under
 `outside_roots` and never followed. Nothing is scanned or queued. It needs
 `scan:trigger`, and it counts as a received notification, never as a scan.
 
 Curator's notifier **Test** sends its configured library roots this way and
-fails with the two paths side by side when plurx cannot see one. Against an
-older plurx, which requires `path`, the JSON extractor answers `422` with no
+fails with the two paths side by side when Cinema cannot see one. Against an
+older Cinema, which requires `path`, the JSON extractor answers `422` with no
 `roots`; Curator tells that from the handler's `path_outside_roots` by the
 body, falls back to its legacy probe and reports that path checking needs a
-newer plurx (contract §4.3).
+newer Cinema (contract §4.3).
 
 ### 1.7 Reconcile
 
@@ -385,7 +383,7 @@ every library at startup' is on (it is off by default)."*
 
 ### 1.8 Compatibility
 
-| Curator | plurx | Works because |
+| Curator | Cinema | Works because |
 |---|---|---|
 | v2 | older | `wait_ms`, `request_key`, `expected_files` and `probe_paths` are ignored; `202` is handled; the status poll gets `403`, so the delivery shows `queued (cinema does not report results)`; the Test falls back to the legacy probe; the old single `422` stays permanent |
 | older | v2 | Nothing changes: an old Curator sends none of the new fields and gets the same `200`/`202` it always did, now with the typed `422`/`503` bodies |
@@ -397,7 +395,7 @@ Settings → **Libraries** shows the scan running: `scanning… N / M files` →
 `fetching metadata…` → `X added, Y updated, Z unchanged`. It does not name the
 trigger (see the honest gaps). The inbound request itself is visible in
 Settings → **System → Logs** at `Info+`, target `plurxd::integrate`, and
-Curator's delivery log shows `visible → plurx item <id>` or plurx's exact
+Curator's delivery log shows `visible → plurx item <id>` or Cinema's exact
 `waiting_on` or skip reason.
 
 ```bash
@@ -440,16 +438,20 @@ token. The difference is not cosmetic: a token **is** a user, so an admin
 token handed to a neighbouring app also hands over every secret in
 `GET /api/v1/settings`. A key carries a scope list and cannot widen itself.
 
-**Scopes.** Exactly two exist. `scan:trigger` asks for scans, runs the
-`probe_paths` test and reads back the requests this same key created — all
-Curator needs. `status:read` reads **any** scan request, for monitoring or an
-operator; Curator does not need it, so do not grant it to Curator's key.
-Creating a key with an unknown scope is rejected rather than stored, because a
-typo'd scope produces a key that looks correct in a list and authorizes nothing.
+**Scopes.** Exactly three exist. `scan:trigger` asks for scans, runs the
+`probe_paths` test and reads back the requests this same key created — all the
+scan seam needs. `status:read` reads **any** scan request, for monitoring or an
+operator. `playback:read` reads `GET /api/v1/playback/devices` — each signed-in
+device's label, client family and decode capabilities, no secrets — so Curator
+can rank releases by what the household's screens show; grant it only if you use
+that. Give Curator's key `scan:trigger` (plus `playback:read` if wanted), never
+`status:read`. An unknown scope is rejected rather than stored, because a typo'd
+scope produces a key that looks correct in a list and authorizes nothing.
 
 **Where you mint one.** Settings → Integrations → Access tokens →
-**Generate token** → *API key*; the same card edits and revokes it later.
-Scripted, use an administrator's personal access token (API.md §4.6):
+**Generate token** → *API key*; the same card renames, re-scopes, disables,
+re-dates, replaces the secret of and revokes it. Scripted, use an
+administrator's personal access token (`plt_…`, [API.md](API.md) §4.6):
 
 ```bash
 curl -sS -X POST "$PLURX/api/v1/keys" \
@@ -466,14 +468,13 @@ curl -sS -H "Authorization: Bearer $TOKEN" "$PLURX/api/v1/keys"   # shows last_u
 curl -sS -X DELETE -H "Authorization: Bearer $TOKEN" "$PLURX/api/v1/keys/<id>"
 ```
 
-**When the list comes back empty.** The keys live in plurx's database, so an
+**When the list comes back empty.** The keys live in Cinema's database, so an
 empty `/api/v1/keys` on a system that had a working key means the database is
-gone — and users, libraries and watch state went with it. The shipped compose
-bind-mounts `${PLURX_DATA:-/srv/plurx}` to `/var/lib/plurx` for exactly this
-reason: a named volume lives at a path Docker chose, and pointing a container
-at one that does not exist is not an error — Docker makes an empty one, plurxd
-initialises a fresh database, and the first-run setup screen appears. Check
-what is really mounted before minting a replacement:
+gone — users, libraries and watch state too. The shipped compose bind-mounts
+`${PLURX_DATA:-/srv/plurx}` to `/var/lib/plurx` for exactly this reason: Docker
+silently makes an empty volume for a missing one, plurxd initialises a fresh
+database, and the first-run setup screen appears. Check what is mounted before
+minting a replacement:
 
 ```bash
 docker inspect -f '{{range .Mounts}}{{.Type}} {{.Source}} -> {{.Destination}}{{"\n"}}{{end}}' <container>
@@ -494,20 +495,22 @@ leaving it out means it cannot leak from there.
 
 ---
 
-## 3. Coming soon rail — plurx reading Curator's calendar
+## 3. Coming soon rail — Cinema reading Curator's calendar
 
 **What it does.** The home screen shows episodes airing and films due in the
-next four weeks, read from Curator's calendar. plurx proxies the call
+next four weeks, read from Curator's calendar. Cinema proxies the call
 server-side so the Curator key never reaches a browser.
 
 **Wire.** `GET {monarr_url}/api/v1/calendar?start=&end=` with
 `X-Api-Key: <Curator key>` and UA `plurx/<version>`. Cache TTL **15 minutes**,
 horizon **28 days**.
 
-**Where you configure it.** Settings → **Metadata** → the **Curator** card:
-`Curator URL` (placeholder `http://curator:7676`), `Curator API key` (from
-Curator's Settings → Security → Reveal), and the `Send watch state to Curator`
-checkbox (§5).
+**Where you configure it.** Settings → **Integrations** → the **Curator** card:
+`Curator URL` (placeholder `http://curator:7676`), `API key` (from Curator's
+Settings → Security), and the `Send watch state to monarr` toggle (§5). Under
+it, **Manage optional Curator sign-in connections** opens the household
+sign-in registration ([SECURITY.md](SECURITY.md#credential-kinds)); that is a
+separate credential from the calendar and watch-state key.
 
 **The URL is completed on save.** A bare host — `Curator`,
 `host.docker.internal` — becomes `http://<host>:7676`, Curator's own default
@@ -521,22 +524,21 @@ below — in a container setup, the URL is only half the problem.
 
 **Where you see it.** Home → the **Coming soon** rail.
 
-**Artwork is served by plurx, even before the title arrives.** Each entry
+**Artwork is served by Cinema, even before the title arrives.** Each entry
 carries the item's external ids and provider poster path — the SHOW's, for an
-episode. plurx first resolves the ids against its own library and uses that
+episode. Cinema first resolves the ids against its own library and uses that
 cached poster when it exists. Otherwise it downloads Curator's provider path
 from TMDB, TVmaze, or Open Library into the same artwork cache. The browser and
-native apps therefore call only plurx; they never receive the provider URL.
+native apps therefore call only Cinema; they never receive the provider URL.
 Unknown hosts, non-HTTPS absolute URLs, redirects outside those three hosts,
 non-image responses, and files larger than 15 MiB are rejected, because a peer
 calendar must not become an SSRF or unbounded-download surface. Repeated
-episodes share one cached file, and at most four distinct posters download at
-once so a full four-week rail does not serialize its network waits.
+episodes share one cached file, and at most four posters download at once.
 
 Local resolution and provider-cache checks happen **after** the 15-minute
 calendar cache read. A show that finished scanning two minutes ago therefore
 switches to its library poster immediately, while a future film or a TVmaze
-series outside plurx's TMDB id space still gets the art Curator already knows.
+series outside Cinema's TMDB id space still gets the art Curator already knows.
 Only an entry whose provider named no poster falls back to initials.
 
 **How to verify.**
@@ -571,7 +573,7 @@ reached it and the key was rejected, reached it and it works.
 `GET {monarr_url}/api/v1/system/status` with `X-Api-Key`, UA
 `plurx/<version>`, 10 s timeout.
 
-**Where you see it.** Settings → **Metadata → Curator**. Literal results:
+**Where you see it.** Settings → **Integrations → Curator**. Literal results:
 
 | Shown | Means |
 |---|---|
@@ -593,9 +595,8 @@ Saving the card runs the test automatically. Beneath it, the queue line —
 `Watch notifications — N sent, N waiting, N failed` — appears when any counter
 is nonzero (§5).
 
-Note the card's `Paired.` line, above the fields, is an **echo of stored
-config**: it means a URL and a key are saved, nothing more. The status span is
-the probe.
+The card's `paired` pill is an **echo of stored config**: a URL and a key are
+saved, nothing more. The status span is the probe.
 
 **How to verify.**
 
@@ -609,14 +610,14 @@ the ceiling.
 
 ---
 
-## 5. Watched outbox — plurx's only outbound push, off until you say so
+## 5. Watched outbox — Cinema's only outbound push, off until you say so
 
-**What it does.** When someone finishes something, plurx tells Curator — which
+**What it does.** When someone finishes something, Cinema tells Curator — which
 records it, displays it, and prefers upgrades for actively watched shows.
 Nothing is deleted or unmonitored as a result; that path does not exist in
 either application.
 
-**Opt-in.** The `Send watch state to Curator` checkbox is off by default,
+**Opt-in.** The `Send watch state to monarr` toggle is off by default,
 because the payload names the user who watched it. Per-user with usernames is
 the deliberate choice — an aggregate "someone watched this" is useless for the
 one thing Curator does with it — and that choice is precisely why it is opt-in
@@ -630,11 +631,11 @@ rather than on.
 ```
 
 `kind` is `movie` or `episode`. For an episode, `tmdb` is the **show's** id —
-plurx walks episode → show to find it, because an episode's own id is not what
+Cinema walks episode → show to find it, because an episode's own id is not what
 identifies the series it belongs to.
 
 **Durability.** Deliveries go through a SQLite outbox with the retry schedule
-as a column: backoff `5s → 30s → 2m`, batch of 20. Restart plurx mid-retry and
+as a column: backoff `5s → 30s → 2m`, batch of 20. Restart Cinema mid-retry and
 the retry still happens. A queue that lives in memory loses everything on the
 one event you most want it to survive — a restart.
 
@@ -665,7 +666,7 @@ rejected key, a 4xx that will never become a 2xx) rather than retried every
 two minutes forever. `sent` moving while Curator shows nothing means the ids
 did not match: Curator matches on TMDB/IMDb id and never on title, and answers
 `{"matched": false}` with a **200** for anything it does not manage. That is
-not an error, and plurx correctly does not retry it.
+not an error, and Cinema correctly does not retry it.
 
 ---
 
@@ -692,30 +693,30 @@ that is not this plurx.
 ```bash
 PLURX=http://127.0.0.1:32400;  MONARR=http://127.0.0.1:7676
 PLXKEY=plx_…                   # §2
-MKEY=<Curator Settings → Security → Reveal>
+MKEY=<Curator Settings → Security>
 ```
 
-1. **plurx can reach Curator** — Settings → Integrations → Curator →
+1. **Cinema can reach Curator** — Settings → Integrations → Curator →
    **Test connection** → `✓ connected · Curator <version>`.
 2. **The calendar half works too** (Test does not cover it) —
    `curl -sS -H "Authorization: Bearer $TOKEN" "$PLURX/api/v1/coming-soon"` returns entries, and the
    home screen shows a **Coming soon** rail.
-3. **Curator can reach plurx, and plurx can see Curator's roots** — on
-   Curator: Settings → Notifications → the plurx notifier's Test. It sends
-   Curator's library roots as `probe_paths` (§1.6) and passes only when plurx
+3. **Curator can reach Cinema, and Cinema can see Curator's roots** — on
+   Curator: Settings → Notifications → the Cinema notifier's Test. It sends
+   Curator's library roots as `probe_paths` (§1.6) and passes only when Cinema
    lists every one as `visible`.
-4. **plurx is visible from Curator** — Curator: System → Connections lists
+4. **Cinema is visible from Curator** — Curator: System → Connections lists
    `plurx` as `calls Curator` / `calling`.
 5. **End to end** — grab something in Curator. When it imports, Curator's
    delivery log reads `visible → plurx item <id>` for each directory,
    `plurx_scan_total{trigger="targeted"}` increments, and the file appears in
-   plurx without you touching a scan button.
+   Cinema without you touching a scan button.
 6. **Watch state, if enabled** — play something to the end;
    `watched_sent` increments on the Curator card and Curator records the watch.
 
 ---
 
-## What plurx deliberately does not do
+## What Cinema deliberately does not do
 
 - **Integrations never write media storage.** Scanning, metadata, playback, and
   every integration in this document use read-only libraries and never rename,
@@ -723,7 +724,7 @@ MKEY=<Curator Settings → Security → Reveal>
   admin-only, per-library, off-by-default Dolby Vision on-disk conversion under
   the explicit storage contract in [OPERATIONS.md](OPERATIONS.md); no integration
   can enable or invoke it.
-- **Never talks to Runner.** There is no seam. plurx learns about new files from
+- **Never talks to Runner.** There is no seam. Cinema learns about new files from
   Curator, after the import, when they are actually in place — telling it
   earlier would only announce files that are not there yet.
 - **Never accepts a scan from a login token.** `POST /api/v1/scan` is
@@ -734,7 +735,7 @@ MKEY=<Curator Settings → Security → Reveal>
 - **Never blocks playback on an integration.** Every outbound call is queued or
   cached; Curator being down costs you a rail and a queued notification.
 
-## Honest gaps, as of 2026-11-08
+## Honest gaps, as of 2026-12-18
 
 Recorded rather than quietly fixed, because a reader who knows the gap can
 work around it and a reader who doesn't will misread the UI:
@@ -742,16 +743,14 @@ work around it and a reader who doesn't will misread the UI:
 - **The Coming soon rail fails silently** (§3). Absence of the rail is not
   evidence of an empty calendar, and Test connection does not cover the
   calendar path.
-- **plurx surfaces no inbound integration state in its UI.**
-  `GET /api/v1/system` returns `notifications_received`, `scans_by_trigger`,
-  `last_notification_at`, `last_notification_source`, `last_correlation_id`
-  and `scan_requests` — and nothing renders them. Today the only way to see
-  that Curator is calling is the Logs card or `/metrics`. This is the mirror of
-  the gap Curator's inbound caller registry was written to close.
+- **Cinema renders no inbound integration state.** `GET /api/v1/system` returns
+  `notifications_received`, `scans_by_trigger`, `last_notification_at`,
+  `last_notification_source`, `last_correlation_id` and `scan_requests`, but
+  no screen shows them. To see that Curator is calling, use the Logs card or
+  `/metrics`.
 - **Library scan status does not name its trigger.** A scan shows the same
   way whether you clicked it or Curator asked for it, even though the request
   record carries `source` and `correlation_id`.
-- **No keys UI** (§2). Minting is a curl.
 
 ## Keeping this honest
 

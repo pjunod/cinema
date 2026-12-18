@@ -65,10 +65,29 @@ test("a viewer's row leads with the machine name, never the id", () => {
   assert.doesNotMatch(html.replace(/(data-key|data-row-key|data-open-key|onclick|aria-label)=("[^"]*"|'[^']*')/g, ""), new RegExp(NODE_A), "no visible text carries the id");
 });
 
-test("without a roster map the row still shows the id it always showed", () => {
-  const html = watching(load(baseDetail()));
+test("a cluster member whose reader has no roster map still shows the id", () => {
+  const html = watching(load(baseDetail({clustered: true})));
   assert.match(nodeCell(html), new RegExp(`^${NODE_A}`));
   assert.doesNotMatch(html, /undefined/);
+});
+
+// One machine and no roster: an id there tells nothing apart, and it printed
+// as a UUID wrapped over three lines beside every row.
+test("a standalone server names no node on a row or in a sentence", () => {
+  const h = load(baseDetail({clustered: false, local_node_id: NODE_A}));
+  const html = watching(h);
+  assert.equal(nodeCell(html), "HLS copy", "the cell keeps how the stream is delivered and names no machine");
+  assert.doesNotMatch(html.replace(/(data-key|data-row-key|data-open-key|onclick|aria-label)=("[^"]*"|'[^']*')/g, ""), new RegExp(NODE_A));
+  assert.equal(h.run(`activityNodeName(${j(NODE_A)})`), "");
+  assert.equal(h.run(`activityOnNode(${j(NODE_A)})`), "");
+  assert.equal(h.run(`activityCauseWhere({code:"x",nodes:[${j(NODE_A)}]})`).includes(NODE_A), false);
+  assert.doesNotMatch(h.run(`activityCauseWhere({code:"x",nodes:[${j(NODE_A)}]})`), /^All on/);
+  assert.equal(h.run(`activityJobWaitText({state:"queued",target_node_id:${j(NODE_A)}})`), "Waiting for this server");
+  // The job inspector: who refused it, and where it runs.
+  const facts = h.run(`activityJobDetailHtml({id:"j1",kind:"library_scan",state:"queued",blocked:true,refused_by:${j(NODE_A)},attempts:0,created_at_ms:Date.now()})`);
+  assert.match(facts, /This server can’t run it/);
+  assert.doesNotMatch(facts, /Any node/);
+  assert.doesNotMatch(facts.replace(/(data-[a-z-]+|onclick|aria-label)=("[^"]*"|'[^']*')/g, ""), new RegExp(NODE_A));
 });
 
 test("a node the roster could not name keeps its id while its neighbours are named", () => {
@@ -110,7 +129,7 @@ test("a non-string name is refused rather than printed", () => {
 test("names never survive into a snapshot that did not carry them", () => {
   const h = load(baseDetail({node_hostnames: {[NODE_A]: "lab3"}}));
   assert.match(watching(h), /lab3/);
-  h.run(`ACTIVITY_DATA.detail = ${j(baseDetail())}; ACTIVITY_DATA.overview = null`);
+  h.run(`ACTIVITY_DATA.detail = ${j(baseDetail({clustered: true}))}; ACTIVITY_DATA.overview = null`);
   const html = watching(h);
   assert.doesNotMatch(html, /lab3/);
   assert.match(nodeCell(html), new RegExp(`^${NODE_A}`));
@@ -781,4 +800,16 @@ test("the new-rows marker carries a key, so it never replaces the held list it s
   assert.match(marker, /data-key="new:work"/);
   assert.match(marker, />2 new</);
   assert.equal(h.run(`activityNewMarker("work", 0)`), "");
+});
+
+// The global poll paints the server's list, which is ordered by channel and
+// then title; the page's own copy must lead with the same capture, or the pill
+// changes its subject when Activity opens.
+test("the pill names captures in the server's order", () => {
+  const h = load(baseDetail({clustered: false, deliveries: []}));
+  const row = (title, number) => ({id: title, title, guide_number: number, channel_name: "Ch", capture_start: NOW - 60, capture_end: NOW + 600});
+  h.run("globalThis.PlurxLiveTv={dvrRecordingDetail:()=>'',dvrCaptureProgress:()=>0}; globalThis.liveTvNowSeconds=()=>0");
+  h.run(`ACTIVITY_DVR.rows = ${j([row("Low Orbit", "7.1"), row("Zebra", "2.1"), row("Harbour Watch", "2.1")])}`);
+  const labels = JSON.parse(h.run("JSON.stringify(activityPillSummary().filter(a=>a.kind==='record').map(a=>a.label))"));
+  assert.deepEqual(labels, ["Recording Harbour Watch", "Recording Zebra", "Recording Low Orbit"]);
 });

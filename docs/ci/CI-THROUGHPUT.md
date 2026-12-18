@@ -37,7 +37,7 @@ head guard anyway (33 of the 117 analysed preflight failures). It is now
 | preflight Python/Node units | successes from earlier *finished* runs are adopted as before; successes the cancelled run earned are not (it publishes no final journal) and run again |
 | fast Rust gate | reruns; the runner-local Cargo cache it had filled stays warm |
 | Apple, Android, web | rerun; native receipts only adopt other PRs' merged sources, so a superseded head never reused them |
-| worker controller proof | reruns, resuming from the evidence of earlier finished runs only |
+| worker controller proof | reruns, resuming from the evidence of earlier finished runs only; runs at all only when the PR touches its inputs (validation/worker_control_scope.py) |
 
 The receipt rules treat a cancelled preflight as a terminal job, so a cancel
 never wedges a PR ([PYTHON-UNIT-PR-RECEIPTS.md](PYTHON-UNIT-PR-RECEIPTS.md)).

@@ -42,4 +42,26 @@ class PlaybackLifecycleTest {
             lifecyclePlaybackTransition(stopped.ownerPaused, false, false, false, true),
         )
     }
+
+    @Test fun listeningKeepsTheSoundWhenTheActivityStops() {
+        assertEquals(
+            LifecyclePlaybackTransition(false, LifecyclePlaybackEffect.None),
+            lifecyclePlaybackTransition(false, false, false, false, true, listening = true),
+        )
+    }
+
+    @Test fun aCloseKnownJustAfterTheStopLiftsTheOwnerPause() {
+        val stopped = lifecyclePlaybackTransition(false, false, false, false, true)
+        assertEquals(
+            LifecyclePlaybackTransition(false, LifecyclePlaybackEffect.ResumeVideo),
+            lifecyclePlaybackTransition(stopped.ownerPaused, false, false, false, true, listening = true),
+        )
+    }
+
+    @Test fun listeningNeverStartsWhatTheViewerPaused() {
+        assertEquals(
+            LifecyclePlaybackTransition(false, LifecyclePlaybackEffect.None),
+            lifecyclePlaybackTransition(true, false, false, false, false, listening = true),
+        )
+    }
 }

@@ -79,7 +79,11 @@ fun imageUrl(path: String?): String? = path?.let { Session.url(it) }
 
 
 @Composable
-fun NetworkImage(url: String?, modifier: Modifier = Modifier) {
+fun NetworkImage(
+    url: String?,
+    modifier: Modifier = Modifier,
+    contentScale: androidx.compose.ui.layout.ContentScale = androidx.compose.ui.layout.ContentScale.Crop,
+) {
     if (url == null) {
         Box(modifier.background(SurfaceHi))
         return
@@ -88,7 +92,7 @@ fun NetworkImage(url: String?, modifier: Modifier = Modifier) {
         model = ImageRequest.Builder(LocalContext.current).data(url).crossfade(true).build(),
         contentDescription = null,
         modifier = modifier,
-        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+        contentScale = contentScale,
     )
 }
 

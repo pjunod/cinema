@@ -32,7 +32,10 @@ function activityPillSummary(){
   const d=ACTIVITY_DATA.detail||{},o=ACTIVITY_DATA.overview,acts=[];
   const missing=activityNodeFailures(d);
   if(missing.length)acts.push({label:"Activity incomplete",detail:`${missing.length} cluster ${missing.length===1?"node":"nodes"} did not answer`});
-  for(const row of (ACTIVITY_DVR.rows||[])){
+  // In the server's order (channel, then title), so the pill does not swap
+  // which capture it names when the reader opens Activity.
+  const captures=(ACTIVITY_DVR.rows||[]).slice().sort((a,b)=>{const k=r=>[String(r.guide_number),String(r.title)],[x,y]=[k(a),k(b)];return x[0]<y[0]?-1:x[0]>y[0]?1:x[1]<y[1]?-1:x[1]>y[1]?1:0;});
+  for(const row of captures){
     const now=liveTvNowSeconds();
     acts.push({kind:"record",label:`Recording ${row.title}`,detail:PlurxLiveTv.dvrRecordingDetail(row,now),percent:Math.round(PlurxLiveTv.dvrCaptureProgress(row,now)*100)});
   }
@@ -243,7 +246,7 @@ function activityAttentionItems(d){
   if(o&&admin){
     for(const c of (o.causes||[]).slice(0,3))items.push({key:`attn:cause:${c.group}:${c.code}`,tone:"bad",at:c.last_ms,t:`${actNum(c.count)} ${activityGroupLabel(c.group).toLowerCase()} ${c.count===1?"job":"jobs"} failed: ${activityCauseTitle(c.code).toLowerCase()}`,s:activityCauseWhere(c),
       acts:activityCauseShowButton(c,"Show them")+activityCauseRetryButton(c)});
-    for(const j of (o.blocked||[]))items.push({key:"attn:blocked:"+j.id,node:j.refused_by||undefined,tone:"warn",at:j.created_ms,t:`${j.title||activityKindLabel(j.kind)} is blocked${j.refused_by?` on ${activityNodeName(j.refused_by)}`:""}`,s:j.reason||"It can’t start as things are.",
+    for(const j of (o.blocked||[]))items.push({key:"attn:blocked:"+j.id,node:j.refused_by||undefined,tone:"warn",at:j.created_ms,t:`${j.title||activityKindLabel(j.kind)} is blocked${activityOnNode(j.refused_by)}`,s:j.reason||"It can’t start as things are.",
       acts:`${j.library_id!=null?'<a class="act-btn" href="#/settings/libraries">Review library locations</a>':""}${activityRunOnButtons(j)}`});
     // The analysis queue's own verdict, when it says the queue is not producing
     // or is struggling; the counts behind it are on Work › Analysis.
