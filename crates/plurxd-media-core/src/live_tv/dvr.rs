@@ -1344,12 +1344,6 @@ pub struct DvrObservationSnapshot {
     pub storage_free_bytes: Option<u64>,
 }
 
-impl DvrSink {
-    fn final_path(&self) -> PathBuf {
-        final_path(&self.base)
-    }
-}
-
 fn reserve_sink_queue_bytes(queued: &AtomicU64, bytes: usize) -> bool {
     reserve_queue_bytes(queued, bytes, DVR_SINK_QUEUE_BYTES)
 }
@@ -1708,12 +1702,9 @@ pub struct DvrActivity {
     pub title: String,
     pub channel_number: String,
     pub channel_name: String,
-    pub owner_node_id: String,
-    pub rule_name: Option<String>,
     pub bytes: u64,
     pub seconds_left: i64,
     pub percent: Option<u8>,
-    pub path: Option<String>,
 }
 
 impl LiveTvManager {
@@ -1842,12 +1833,9 @@ impl LiveTvManager {
                     title: sink.title.clone(),
                     channel_number: transport.channel.guide_number.clone(),
                     channel_name: transport.channel.guide_name.clone(),
-                    owner_node_id: self.node_id.clone(),
-                    rule_name: None,
                     bytes: sink.bytes.load(Ordering::Relaxed),
                     seconds_left: (end - now).max(0),
                     percent: u8::try_from(elapsed.saturating_mul(100) / span).ok(),
-                    path: sink.final_path().to_str().map(str::to_owned),
                 });
             }
         }

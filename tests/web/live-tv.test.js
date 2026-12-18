@@ -2281,12 +2281,13 @@ async function main() {
     assert.match(shipped("liveTvStopRecording"), /\/dvr\/recordings\//);
   });
 
-  await test("a running capture describes itself for the row that can stop it", () => {
+  await test("a running capture says its channel and time left, as the server's pill does", () => {
+    // The size and the capture-window share are on the Activity row; the pill
+    // has room for a few words in every look.
     assert.equal(
       liveTv.dvrRecordingDetail(airing({ state: "recording", capture_end: NOW + 720, bytes: 1_430_000_000 }), NOW),
-      "7.1 WABC · 12 min left · 1.4 GB");
-    // A capture that has written nothing yet says nothing about bytes rather
-    // than claiming 0.0 GB, and a finished one never counts backwards.
+      "7.1 WABC · 12 min left");
+    // A finished capture never counts backwards.
     assert.equal(liveTv.dvrRecordingDetail(airing({ capture_end: NOW - 600 }), NOW), "7.1 WABC · 0 min left");
     assert.equal(liveTv.dvrRecordingDetail(null, NOW), "");
   });

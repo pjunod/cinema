@@ -804,17 +804,15 @@
     };
   }
 
-  // One running capture, for the row beside Activity's Stop. The pill at the
-  // top of every page prints the server's own sentence from `/activity`; this
-  // sentence exists because that list carries no recording id, so the page has
-  // to read the rows themselves to be able to stop one.
+  // One running capture, as the header pill says it: the channel and the time
+  // left, after a label that carries the title. `/activity` sends the same
+  // sentence (`dvr_activity_detail`); the page builds its own while Activity is
+  // open because it reads the recording rows instead of polling that list. The
+  // two stay word for word alike, and neither names a file or a node.
   function dvrRecordingDetail(row, now) {
     if (!row) return "";
-    const parts = [`${row.guide_number} ${row.channel_name}`.trim()];
     const left = Math.max(0, Math.round((Number(row.capture_end) - now) / 60));
-    parts.push(`${left} min left`);
-    if (Number(row.bytes) > 0) parts.push(`${(Number(row.bytes) / 1e9).toFixed(1)} GB`);
-    return parts.join(" · ");
+    return `${`${row.guide_number} ${row.channel_name}`.trim()} · ${left} min left`;
   }
 
   return Object.freeze({
