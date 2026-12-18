@@ -486,7 +486,7 @@ pub(crate) fn rolling_copy_quarantine_path<'a>(
 }
 
 #[cfg(target_os = "linux")]
-fn rolling_copy_local_output<'a>(
+pub(super) fn rolling_copy_local_output<'a>(
     manifest: &'a v2::Manifest,
     owner: &OwnerIdentity,
     graph_id: Uuid,

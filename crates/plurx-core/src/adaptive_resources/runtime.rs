@@ -172,6 +172,17 @@ impl NodeResourceRuntime {
     /// Blocking startup composition. There is deliberately no empty fallback on
     /// open or reconstruction failure, and no retry as FirstInstallation.
     pub fn open(options: OpenOptions) -> Result<Self, RuntimeOpenError> {
+        Self::open_for_rendition_root(options, None)
+    }
+
+    fn open_for_rendition_root(
+        options: OpenOptions,
+        rendition_root: Option<PathBuf>,
+    ) -> Result<Self, RuntimeOpenError> {
+        #[cfg(target_os = "linux")]
+        let rendition_root_is_canonical = rendition_root
+            .as_deref()
+            .is_some_and(recovery::canonical_quarantine_root);
         #[cfg(target_os = "linux")]
         let history_directory = options.data_dir.clone();
         let owner = options.owner.clone();
@@ -191,12 +202,26 @@ impl NodeResourceRuntime {
                 unix_ms,
             )))
         };
-        // Physical hard bounds have not been observed yet. Unknown is NOT an
-        // unbounded cap or zero usage; every recovered cost still counts in full.
-        let (ledger, recovered_bindings) = restore_accounting(
+        // Start with unknown physical capacity and the validated journal. Only
+        // the exact extinct-copy proof can remove an old active producer from
+        // admission accounting, and only under the canonical scratch fence.
+        let (ledger, recovered_bindings) = restore_accounting_with_extinct_copies(
             0,
             Metric::Unknown(UnknownReason::InsufficientEvidence),
             &recovered,
+            |_id| {
+                #[cfg(target_os = "linux")]
+                {
+                    rendition_root_is_canonical
+                        && journal
+                            .extinct_copy_admission_path(_id)
+                            .is_some_and(|path| path.parent() == rendition_root.as_deref())
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    false
+                }
+            },
         )?;
         let affected_owners = super::owner_inventory::OwnerInventory::new();
         let recovered_inventory = affected_owners
@@ -255,9 +280,9 @@ impl NodeResourceRuntime {
                     .map(|metadata| metadata.ino())
             },
             operations: Mutex::new(operations::Operations::default()),
-            rendition_root: None,
+            rendition_root,
             #[cfg(target_os = "linux")]
-            rendition_root_is_canonical: false,
+            rendition_root_is_canonical,
         })
     }
 
@@ -273,12 +298,7 @@ impl NodeResourceRuntime {
         options: OpenOptions,
         root: PathBuf,
     ) -> Result<Self, RuntimeOpenError> {
-        let mut runtime = Self::open(options)?;
-        #[cfg(target_os = "linux")]
-        {
-            runtime.rendition_root_is_canonical = recovery::canonical_quarantine_root(&root);
-        }
-        runtime.rendition_root = Some(root);
+        let runtime = Self::open_for_rendition_root(options, Some(root))?;
         #[cfg(target_os = "linux")]
         {
             runtime
@@ -473,10 +493,20 @@ fn role_key(role: Role) -> u8 {
 /// Runs after complete journal validation, before publishing the runtime. Fresh
 /// local bindings replace disk IDs as accounting identity. No ResourceReservation,
 /// RetainedRole, CleanupAuthority or graph acquisition capability is returned.
+#[cfg(test)]
 fn restore_accounting(
     epoch: u64,
     cap: Metric<ResourceVector>,
     recovered: &RecoverySnapshot,
+) -> Result<(ResourceLedger, BTreeMap<Uuid, ReservationBinding>), AdmissionRefusal> {
+    restore_accounting_with_extinct_copies(epoch, cap, recovered, |_| false)
+}
+
+fn restore_accounting_with_extinct_copies(
+    epoch: u64,
+    cap: Metric<ResourceVector>,
+    recovered: &RecoverySnapshot,
+    is_extinct_copy: impl Fn(Uuid) -> bool,
 ) -> Result<(ResourceLedger, BTreeMap<Uuid, ReservationBinding>), AdmissionRefusal> {
     let invalid = AdmissionRefusal::Unavailable;
     if recovered.journal_id.is_nil()
@@ -585,7 +615,33 @@ fn restore_accounting(
     {
         let mut state = ledger.inner.lock().map_err(|_| invalid)?;
         let mut trial_members = BTreeSet::new();
+        let mut effective_total = ResourceVector::default();
         for record in &recovered.obligations {
+            let mut resources = record.resources;
+            let mut memory_claim = record.memory_claim;
+            if is_extinct_copy(record.obligation_id) {
+                if record.trial_group_id.is_some()
+                    || resources.processes != 1
+                    || resources.hardware_slots != 0
+                    || resources.tuner_slots != 0
+                    || memory_claim != super::MemoryClaim::UnknownProducerPeak
+                    || !matches!(
+                        record.phase,
+                        Phase::AcquisitionPossible | Phase::Sealed | Phase::UnknownHeld
+                    )
+                {
+                    return Err(invalid);
+                }
+                // The original process and its descendants have exited. Keep
+                // the full scratch, memory and handles charged while the old
+                // output remains fenced. This is no cleanup or refund.
+                resources.cpu_ns_per_second = 0;
+                resources.processes = 0;
+                memory_claim = super::MemoryClaim::KnownBounded {
+                    active_producer: false,
+                };
+            }
+            effective_total = effective_total.checked_add(resources).ok_or(invalid)?;
             let id = state.next_reservation;
             state.next_reservation = id.checked_add(1).ok_or(invalid)?;
             let binding = ReservationBinding {
@@ -604,11 +660,11 @@ fn restore_accounting(
                     // process only holds their validated role projection.
                     // No single live family is allowed to adopt old custody.
                     family_role: None,
-                    resources: record.resources,
-                    memory_claim: record.memory_claim,
+                    resources,
+                    memory_claim,
                     // Contained ceilings are not persisted, so a restored
                     // root never proves its task bound and stays serialized.
-                    task_claim: TaskClaim::from_processes(record.resources.processes),
+                    task_claim: TaskClaim::from_processes(resources.processes),
                     contained: None,
                     state: ReservationState::UnknownHeld,
                     custody: None,
@@ -620,7 +676,7 @@ fn restore_accounting(
                 trial_members.insert(id);
             }
         }
-        state.used = total;
+        state.used = effective_total;
         // Conflicting restored producer claims keep complete custody and
         // accounting, while refusing every new expansion until reconciled.
         if state.memory_claims_fit(&[]).is_err() {

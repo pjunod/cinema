@@ -749,3 +749,48 @@ fn scratch_v3_old_decoder_rejects_new_results_without_sql_schema_change() {
 
     snapshot(&f.storage.connection, &f.storage.witness).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_keeps_unknown_peak_without_an_exact_rolling_copy_extinction() {
+    use crate::adaptive_resources::MemoryClaim;
+
+    let mut f = bootstrap();
+    let Command::PrepareTyped { batch, trial, .. } = &mut f.command.command else {
+        unreachable!();
+    };
+    batch.trial = false;
+    *trial = None;
+    batch.obligations[0].memory_claim = MemoryClaim::UnknownProducerPeak;
+    let incoming = [(MemoryClaim::default(), vector(1))];
+    let (handle, member, plan) = arm(&mut f);
+    let assert_producer_conflict = |storage: &mut storage::Storage| {
+        let tx = storage.connection.transaction().unwrap();
+        let result = check_memory_claim_combination(&tx, incoming);
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Conflict);
+    };
+    assert_producer_conflict(&mut f.storage);
+
+    // Even at the tail, a marker-looking result from another graph
+    // vocabulary cannot change the effective producer occupancy.
+    let command = root_arm(&f, &handle, member, &plan);
+    execute(&mut f.storage, &command, f.owner).unwrap();
+    let mut result: DiskResult = codec::decode(&result_json(&f, command.id)).unwrap();
+    let DiskResult::AssetChangedV3(record) = &mut result else {
+        unreachable!();
+    };
+    record.change.event = AssetEventV3::RollingCopyReadersExtinctV1 {
+        owner_id: v2::Id::new(f.owner).unwrap(),
+        witness_owner_id: id(),
+        closing_owner_id: id(),
+        pending_read_id: id(),
+    };
+    f.storage
+        .connection
+        .execute(
+            "UPDATE operations SET result_json=?2 WHERE operation_id=?1",
+            params![command.id.as_bytes(), codec::encode(&result).unwrap()],
+        )
+        .unwrap();
+    assert_producer_conflict(&mut f.storage);
+}

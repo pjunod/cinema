@@ -1380,6 +1380,15 @@ fn check_memory_claim_combination(
                 return Err(codec::invalid());
             }
         }
+        #[cfg(target_os = "linux")]
+        if claim == MemoryClaim::UnknownProducerPeak
+            && version >= 7
+            && scratch::bootstrap::extinct_rolling_copy_admission_path(tx, id)?.is_some()
+        {
+            // Preserve the original durable vector and scratch authority.
+            // A positively extinct local graph no longer owns a live peak.
+            continue;
+        }
         if !claim.is_processless_known(resources.processes) {
             include_memory_claim(claim, &mut active, &mut unknown)?;
         }

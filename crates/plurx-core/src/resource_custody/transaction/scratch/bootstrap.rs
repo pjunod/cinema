@@ -169,6 +169,94 @@ pub(in crate::resource_custody::transaction) fn close_previous_readers(
     )
 }
 
+/// The old allocation stays durable. Only its eligibility to block live
+/// producers can change, and only at the immutable reader-extinction head of
+/// a wholly local graph that has never been transferred or adopted.
+#[cfg(target_os = "linux")]
+pub(in crate::resource_custody) fn extinct_rolling_copy_admission_path(
+    connection: &Connection,
+    obligation: Uuid,
+) -> Result<Option<PathBuf>, CustodyError> {
+    let row = connection.query_row(
+        "SELECT o.owner_id,o.graph_id,o.manifest_json,o.phase,o.sequence,o.last_operation_id,p.result_json
+         FROM obligations o JOIN operations p ON p.operation_id=o.last_operation_id
+         WHERE o.obligation_id=?1 AND o.phase IN ('acquisition_possible','sealed','unknown_held')
+           AND o.trial_group_id IS NULL AND o.memory_claim='unknown_producer'",
+        [obligation.as_bytes()],
+        |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, i64>(4)?,
+            row.get::<_, Vec<u8>>(5)?, row.get::<_, String>(6)?)),
+    ).optional()?;
+    let Some((owner, graph, manifest, phase, sequence, operation, result)) = row else {
+        return Ok(None);
+    };
+    let DiskResult::AssetChangedV3(record) = codec::decode(&result)? else {
+        return Ok(None);
+    };
+    let AssetEventV3::RollingCopyReadersExtinctV1 { .. } = record.change.event else {
+        return Ok(None);
+    };
+    let owner = codec::uuid_from_bytes(&owner)?;
+    let graph = codec::uuid_from_bytes(&graph)?;
+    let operation = codec::uuid_from_bytes(&operation)?;
+    if record.ack.obligation_id != obligation
+        || record.ack.graph_id != graph
+        || record.ack.operation_id != operation
+        || record.ack.sequence != sequence
+        || record.ack.phase != Phase::parse(&phase)?
+    {
+        return Err(codec::invalid());
+    }
+    // This event follows the same-owner read only. An import or transfer
+    // would confer new authority and invalidate the projection.
+    let reowned: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM recovered_r_holders WHERE obligation_id=?1)
+             OR EXISTS(SELECT 1 FROM recovered_s_holders WHERE obligation_id=?1)
+             OR EXISTS(SELECT 1 FROM retained_asset_owners WHERE obligation_id=?1)",
+        [obligation.as_bytes()],
+        |row| row.get(0),
+    )?;
+    if reowned {
+        return Ok(None);
+    }
+    let v2::ManifestDocument::V2(manifest) = v2::decode_manifest(&manifest)? else {
+        return Ok(None);
+    };
+    let old = super::super::direct_exit::owner_for_audit(connection, owner)?;
+    let installation: Vec<u8> = connection.query_row(
+        "SELECT installation_id FROM journal_meta WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let Some(path) = crate::resource_custody::recovery::rolling_copy_local_output(
+        &manifest,
+        &old,
+        graph,
+        codec::uuid_from_bytes(&installation)?,
+    ) else {
+        return Ok(None);
+    };
+    let (member, plan) = rolling_copy_scratch(&manifest).ok_or_else(codec::invalid)?;
+    validate_record_binding(connection, &record)?;
+    let restored = restore(
+        connection,
+        obligation,
+        graph,
+        member,
+        plan,
+        Some(&record.after),
+    )?;
+    let (asset, bootstrap) = restored.state_ref();
+    if asset.lifecycle != ScratchLifecycleV1::Open
+        || bootstrap.phase != BootstrapPhase::SinkReady
+        || asset.totals.readers != 0
+        || asset.totals.pending_jobs != 0
+    {
+        return Err(codec::invalid());
+    }
+    Ok(Some(path.to_owned()))
+}
+
 pub(in crate::resource_custody::transaction) fn validate_record_binding(
     connection: &Connection,
     record: &AssetChangedV3,

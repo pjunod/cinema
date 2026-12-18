@@ -454,6 +454,89 @@ fn recovered_unknown_peak_keeps_full_charge_and_excludes_new_producers() {
 }
 
 #[test]
+fn proven_extinct_copy_releases_producer_capacity_but_retains_scratch_and_other_holds() {
+    let mut recovered = snapshot(&[Phase::Sealed], false);
+    let old = &mut recovered.obligations[0];
+    old.memory_claim = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    old.resources.processes = 1;
+    old.resources.hardware_slots = 0;
+    old.resources.tuner_slots = 0;
+    let extinct_id = old.obligation_id;
+    let original = old.resources;
+    recovered.total = original;
+    let capacity = Metric::Known(ResourceVector {
+        cpu_ns_per_second: 1,
+        processes: 1,
+        ..vector(100)
+    });
+    let (ledger, bindings) =
+        restore_accounting_with_extinct_copies(2, capacity, &recovered, |id| id == extinct_id)
+            .expect("restore an extinct producer's original scratch hold");
+    let accounting = ledger.snapshot().expect("effective capacity");
+    assert_eq!(accounting.held, 1);
+    assert_eq!(accounting.unknown_held, 1);
+    assert_eq!(accounting.unknown_peak_producers, 0);
+    assert_eq!(accounting.unknown_task_peak_producers, 0);
+    assert_eq!(accounting.used.cpu_ns_per_second, 0);
+    assert_eq!(accounting.used.processes, 0);
+    assert_eq!(accounting.used.scratch_bytes, original.scratch_bytes);
+    assert_eq!(
+        accounting.used.peak_memory_bytes,
+        original.peak_memory_bytes
+    );
+    assert_eq!(accounting.used.handles, original.handles);
+    assert_eq!(recovered.obligations[0].resources, original);
+    assert_eq!(recovered.total, original);
+    {
+        let state = ledger.inner.lock().expect("private accounting");
+        let entry = &state.entries[&bindings[&extinct_id].reservation];
+        assert_eq!(entry.durable, Some(extinct_id));
+        assert_eq!(entry.binding, bindings[&extinct_id]);
+    }
+    let demand = WorkloadDemand {
+        resources: Metric::Known(vector(1)),
+        limit_epoch: 2,
+        trial: false,
+    };
+    let _new_work = ledger.reserve(demand).expect("available producer capacity");
+
+    let mut mixed = snapshot(&[Phase::Sealed, Phase::UnknownHeld], false);
+    let [extinct, unknown] = mixed.obligations.as_mut_slice() else {
+        unreachable!();
+    };
+    extinct.memory_claim = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    extinct.resources = original;
+    unknown.memory_claim = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    let extinct_id = extinct.obligation_id;
+    let unknown_id = unknown.obligation_id;
+    let unknown_cost = unknown.resources;
+    mixed.total = original.checked_add(unknown_cost).unwrap();
+    let (ledger, bindings) =
+        restore_accounting_with_extinct_copies(2, Metric::Known(vector(100)), &mixed, |id| {
+            id == extinct_id
+        })
+        .expect("restore exact proof beside an unrelated unresolved producer");
+    let accounting = ledger.snapshot().expect("mixed hold summary");
+    assert_eq!(accounting.unknown_held, 2);
+    assert_eq!(accounting.unknown_peak_producers, 1);
+    assert_eq!(accounting.unknown_task_peak_producers, 1);
+    assert_eq!(
+        accounting.used.scratch_bytes,
+        original.scratch_bytes + unknown_cost.scratch_bytes
+    );
+    {
+        let state = ledger.inner.lock().expect("private accounting");
+        let unchanged = &state.entries[&bindings[&unknown_id].reservation];
+        assert_eq!(unchanged.resources, unknown_cost);
+        assert_eq!(unchanged.durable, Some(unknown_id));
+    }
+    assert!(matches!(
+        ledger.reserve(demand),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    ));
+}
+
+#[test]
 fn conflicting_recovered_claims_keep_every_hold_and_fence_new_work() {
     let mut recovered = snapshot(&[Phase::Sealed, Phase::Prepared], false);
     recovered.obligations[0].memory_claim =

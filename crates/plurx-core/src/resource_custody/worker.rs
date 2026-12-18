@@ -60,6 +60,8 @@ pub struct CustodyJournal {
     #[cfg(target_os = "linux")]
     extinct_copy_output_paths: BTreeMap<Uuid, PathBuf>,
     #[cfg(target_os = "linux")]
+    extinct_copy_admission_paths: BTreeMap<Uuid, PathBuf>,
+    #[cfg(target_os = "linux")]
     recovery_candidates_r: Mutex<
         Vec<(
             recovery::ActiveFiniteRImportClaim,
@@ -205,6 +207,8 @@ impl CustodyJournal {
         let (mut extinct_copy_output_paths, mut extinct_namespaces) =
             (BTreeMap::new(), BTreeMap::new());
         #[cfg(target_os = "linux")]
+        let mut extinct_copy_admission_paths = BTreeMap::new();
+        #[cfg(target_os = "linux")]
         for record in &snapshot.obligations {
             if !matches!(
                 record.phase,
@@ -229,6 +233,17 @@ impl CustodyJournal {
                 if extinct {
                     extinct_copy_output_paths.insert(record.obligation_id, path.to_owned());
                 }
+            }
+            if let Some(path) =
+                transaction::scratch::bootstrap::extinct_rolling_copy_admission_path(
+                    &storage.connection,
+                    record.obligation_id,
+                )?
+            {
+                extinct_copy_admission_paths.insert(record.obligation_id, path);
+                // A projected ledger entry cannot also become a native
+                // adopted producer whose exact original vector will refund.
+                continue;
             }
             let previous_holder = snapshot
                 .recovered_r_holders
@@ -314,6 +329,8 @@ impl CustodyJournal {
                 #[cfg(target_os = "linux")]
                 extinct_copy_output_paths,
                 #[cfg(target_os = "linux")]
+                extinct_copy_admission_paths,
+                #[cfg(target_os = "linux")]
                 recovery_candidates_r: Mutex::new(recovery_candidates_r),
             },
             snapshot,
@@ -341,6 +358,13 @@ impl CustodyJournal {
     #[cfg(target_os = "linux")]
     pub(crate) fn extinct_copy_output_path(&self, obligation: Uuid) -> Option<&std::path::Path> {
         self.extinct_copy_output_paths
+            .get(&obligation)
+            .map(PathBuf::as_path)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn extinct_copy_admission_path(&self, obligation: Uuid) -> Option<&std::path::Path> {
+        self.extinct_copy_admission_paths
             .get(&obligation)
             .map(PathBuf::as_path)
     }
