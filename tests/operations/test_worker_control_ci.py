@@ -76,8 +76,7 @@ class WorkerControlCiTests(unittest.TestCase):
         # Every file input exists, and the landing verifier governs the same files.
         for path in selection.INPUT_FILES:
             self.assertTrue((ROOT / path).is_file(), path)
-        self.assertEqual(set(source_gate_landing.WORKER_REQUIRED_PATHS) - set(selection.INPUT_FILES),
-                         {"tests/operations/test_worker_control_runner.py"})
+        self.assertEqual(set(source_gate_landing.WORKER_REQUIRED_PATHS) - set(selection.INPUT_FILES), set())
         self.assertEqual(set(selection.INPUT_FILES) - set(source_gate_landing.WORKER_REQUIRED_PATHS),
                          {WORKFLOW})
 
@@ -314,6 +313,18 @@ class WorkerControlSelectionTests(unittest.TestCase):
 
     def test_a_deleted_input_selects_the_proof(self) -> None:
         (self.repo / "crates/plurx-worker-control/src/lib.rs").unlink()
+        head = self.commit()
+        self.assertTrue(self.selection.affected(self.base, head, self.repo))
+
+    def test_renaming_an_input_out_of_the_proof_paths_selects_the_proof(self) -> None:
+        # Git's default rename detection would list only docs/moved.rs.
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "crates/plurx-worker-control/src/lib.rs").rename(self.repo / "docs/moved.rs")
+        head = self.commit()
+        self.assertTrue(self.selection.affected(self.base, head, self.repo))
+
+    def test_the_runner_tests_landing_governs_select_the_proof(self) -> None:
+        self.write("tests/operations/test_worker_control_runner.py", "# changed\n")
         head = self.commit()
         self.assertTrue(self.selection.affected(self.base, head, self.repo))
 

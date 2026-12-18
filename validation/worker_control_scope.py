@@ -38,6 +38,10 @@ INPUT_FILES = (
     'rust-toolchain.toml',
     'scripts/check-worker-control',
     'validation/worker_control_resume.py',
+    # Landing governs the runner's tests as a proof source too
+    # (validation/source_gate_landing.py); select the proof for them here so a
+    # green gate never meets a landing refusal.
+    'tests/operations/test_worker_control_runner.py',
     WORKFLOW,
 )
 
@@ -52,10 +56,15 @@ def is_input(path: str) -> bool:
 
 
 def changed(base: str, head: str, repo_root: Path = REPO_ROOT) -> tuple[str, ...]:
-    """The paths `base...head` changes; raises on any Git failure."""
+    """The paths `base...head` changes; raises on any Git failure.
+
+    `--no-renames` lists both sides of a rename, so moving a proof input out of
+    the governed paths still selects the proof.
+    """
     # A hook's repository-local variables would answer for another tree.
     environment = {key: value for key, value in os.environ.items() if key not in _GIT_LOCATION}
-    result = subprocess.run(['git', 'diff', '--name-only', '-z', f'{base}...{head}', '--'],
+    result = subprocess.run(['git', 'diff', '--no-renames', '--no-ext-diff', '--no-textconv',
+                             '--name-only', '-z', f'{base}...{head}', '--'],
                             cwd=repo_root, check=True, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, env=environment, timeout=60)
     return tuple(part.decode('utf-8', 'surrogateescape') for part in result.stdout.split(b'\0') if part)

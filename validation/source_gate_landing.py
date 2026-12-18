@@ -65,11 +65,11 @@ def expected_paperwork(api, pull, binding, environment, root):
     return record
 
 
-# The proof's own inputs (validation/worker_control_scope.py) plus its runner
-# test. The workflow is compared separately, as its projected recipe.
+# The proof's own inputs (validation/worker_control_scope.py), its runner
+# test included. The workflow is compared separately, as its projected recipe.
 WORKER_REQUIRED_PATHS = tuple(
     path for path in worker_control_scope.INPUT_FILES if path != worker_control_scope.WORKFLOW
-) + ('tests/operations/test_worker_control_runner.py',)
+)
 
 
 def worker_input_identity(tree):
