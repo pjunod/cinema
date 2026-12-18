@@ -179,52 +179,58 @@ pub async fn start(
     status.comparison = None;
     tokio::spawn(async move {
         let run = async {
-            let _admission = transcode
+            let admission = transcode
                 .admit_transcoder_benchmark()
                 .await
                 .ok_or_else(|| anyhow::anyhow!("The node is busy; run optimization when idle"))?;
-            let caps = plurx_core::transcode::detect_encoders(&system.ffmpeg).await;
-            // Qualify the same production graph selector for every encoder,
-            // then apply production's per-source session routing to it.
-            let scratch = tempfile::tempdir_in(&runtime_cache_dir)?;
-            let mut proven = Vec::new();
-            for encoder in ENCODERS
-                .into_iter()
-                .filter(|encoder| caps.available(*encoder))
-            {
-                let pipe = if encoder == Encoder::Software {
-                    plurx_core::transcode::Pipeline::Cpu
-                } else {
-                    crate::pipeprobe::probe(scratch.path(), &runtime_cache_dir, encoder)
-                        .await
-                        .selected()
+            // The admission is the run's original-work keeper: when playback
+            // or the time limit drops this future, it is handed back only
+            // after the children it was measuring are reaped.
+            plurxd_admission::request_helpers::PermitKeeper::scope(admission, async {
+                let caps = plurx_core::transcode::detect_encoders(&system.ffmpeg).await;
+                // Qualify the same production graph selector for every encoder,
+                // then apply production's per-source session routing to it.
+                let scratch = tempfile::tempdir_in(&runtime_cache_dir)?;
+                let mut proven = Vec::new();
+                for encoder in ENCODERS
+                    .into_iter()
+                    .filter(|encoder| caps.available(*encoder))
+                {
+                    let pipe = if encoder == Encoder::Software {
+                        plurx_core::transcode::Pipeline::Cpu
+                    } else {
+                        crate::pipeprobe::probe(scratch.path(), &runtime_cache_dir, encoder)
+                            .await
+                            .selected()
+                    };
+                    proven.push((encoder, pipe));
+                }
+                let comparison = comparison::measure(
+                    &system.ffmpeg,
+                    &caps,
+                    &runtime_cache_dir,
+                    &proven,
+                    &transcode,
+                )
+                .await?;
+                if comparison.status != "complete" {
+                    return Err(anyhow::anyhow!(comparison
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "Representative comparison incomplete".into())));
+                }
+                let report = Report {
+                    measured_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64,
+                    results: Vec::new(),
+                    comparison: Some(comparison),
                 };
-                proven.push((encoder, pipe));
-            }
-            let comparison = comparison::measure(
-                &system.ffmpeg,
-                &caps,
-                &runtime_cache_dir,
-                &proven,
-                &transcode,
-            )
-            .await?;
-            if comparison.status != "complete" {
-                return Err(anyhow::anyhow!(comparison
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "Representative comparison incomplete".into())));
-            }
-            let report = Report {
-                measured_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64,
-                results: Vec::new(),
-                comparison: Some(comparison),
-            };
-            save(&store, &node_id, &report).await?;
-            Ok::<_, anyhow::Error>(report)
+                save(&store, &node_id, &report).await?;
+                Ok::<_, anyhow::Error>(report)
+            })
+            .await
         };
         let playback = async {
             loop {

@@ -82,7 +82,8 @@ pub async fn admit_companion_helper(
     }
 }
 
-/// The original-work keeper for a helper's admitted permit. Children owned
+/// The original-work keeper for an admitted permit (or a bundle of them,
+/// such as a heavy-lane permit with its transcode permit). Children owned
 /// through `plurx_core::process::bounded` while it is the task's keeper
 /// (`with_original_work_keeper`) report cleanup they could not prove; the
 /// permit is then kept charged for the life of the process rather than
@@ -90,21 +91,32 @@ pub async fn admit_companion_helper(
 /// `plurx_core::process::spawn_job_reaped` (and so `output_job_owned` and
 /// `status_job_owned`) also carry it to their reap; other spawn paths do not
 /// consult it and must reap before dropping the permit themselves.
-pub struct HelperPermitKeeper {
-    permit: Arc<TranscodePermit>,
+pub struct PermitKeeper<T: Send + Sync + 'static> {
+    permit: Arc<T>,
     cleanup_unknown: AtomicBool,
 }
 
-impl HelperPermitKeeper {
-    pub fn new(permit: TranscodePermit) -> Arc<Self> {
+/// A helper's one-thread permit, kept as [`PermitKeeper`] keeps any permit.
+pub type HelperPermitKeeper = PermitKeeper<TranscodePermit>;
+
+impl<T: Send + Sync + 'static> PermitKeeper<T> {
+    pub fn new(permit: T) -> Arc<Self> {
         Arc::new(Self {
             permit: Arc::new(permit),
             cleanup_unknown: AtomicBool::new(false),
         })
     }
+
+    /// Run `work` with `permit` as the task's original-work keeper: the
+    /// permit is released once `work` is done (or dropped) and every child it
+    /// spawned through a keeper-aware path has been reaped.
+    pub async fn scope<F: std::future::Future>(permit: T, work: F) -> F::Output {
+        let keeper: Arc<dyn OriginalWorkKeeper> = Self::new(permit);
+        plurx_core::process::bounded::with_original_work_keeper(keeper, work).await
+    }
 }
 
-impl OriginalWorkKeeper for HelperPermitKeeper {
+impl<T: Send + Sync + 'static> OriginalWorkKeeper for PermitKeeper<T> {
     fn retain_uncertainty(&self, _reason: OriginalWorkUncertainty) {
         if !self.cleanup_unknown.swap(true, Ordering::AcqRel) {
             std::mem::forget(Arc::clone(&self.permit));

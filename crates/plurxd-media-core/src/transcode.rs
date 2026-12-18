@@ -1037,7 +1037,7 @@ pub struct TranscodeManager {
     /// Scheduled and user-requested cache producers share one writer. A queued
     /// offline request asks speculative work to stop at its next published
     /// segment boundary, then takes this gate before resuming its own claim.
-    background_producer: Mutex<()>,
+    background_producer: Arc<Mutex<()>>,
     /// Shared by every heavy durable worker, independently of CPU/GPU cost.
     /// The owned guard follows the physical child through cancellation/join.
     background_heavy: Arc<tokio::sync::Semaphore>,

@@ -96,6 +96,23 @@ impl ReapedChild {
         })
     }
 
+    /// Check whether the child has exited without waiting; an exited child
+    /// is reaped by this call.
+    pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        let status = self.child().try_wait()?;
+        if status.is_some() {
+            self.reaped = true;
+        }
+        Ok(status)
+    }
+
+    /// Kill the child and wait for it to exit.
+    pub async fn kill(&mut self) -> io::Result<()> {
+        self.child().kill().await?;
+        self.reaped = true;
+        Ok(())
+    }
+
     /// Take the child's stderr pipe, if it was piped.
     pub fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
         self.child().stderr.take()

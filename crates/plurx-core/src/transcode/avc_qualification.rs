@@ -469,13 +469,13 @@ async fn probe_output(ffmpeg: &str, candidate: Candidate) -> Option<(Vec<u8>, Ve
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let (mut child, _job) = crate::process::spawn_job_owned(
+    let mut child = crate::process::spawn_job_reaped(
         &mut command,
         crate::process::ChildWork::background("SDR AVC qualification"),
     )
     .ok()?;
-    let stdout = child.stdout.take()?;
-    let stderr = child.stderr.take()?;
+    let stdout = child.take_stdout()?;
+    let stderr = child.take_stderr()?;
     let completed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
         let media = async {
             let mut bytes = Vec::new();
@@ -498,11 +498,8 @@ async fn probe_output(ffmpeg: &str, candidate: Candidate) -> Option<(Vec<u8>, Ve
     .await;
     match completed {
         Ok((Ok(status), Ok(media), Ok(trace))) if status.success() => Some((media, trace)),
-        _ => {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
-            None
-        }
+        // Dropping the child kills it; its keeper is held until it is reaped.
+        _ => None,
     }
 }
 

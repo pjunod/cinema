@@ -347,14 +347,16 @@ impl TranscodeManager {
         pub(crate) async fn admit_transcoder_benchmark(
             &self,
         ) -> Option<(
-            tokio::sync::MutexGuard<'_, ()>,
+            tokio::sync::OwnedMutexGuard<()>,
             tokio::sync::OwnedSemaphorePermit,
             crate::admission::TranscodePermit,
         )> {
             if !self.pretranscode_worker_idle() {
                 return None;
             }
-            let lane = self.background_producer.try_lock().ok()?;
+            let lane = Arc::clone(&self.background_producer)
+                .try_lock_owned()
+                .ok()?;
             let heavy = Arc::clone(&self.background_heavy)
                 .try_acquire_owned()
                 .ok()?;
