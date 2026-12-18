@@ -19,6 +19,11 @@
 //! `requested_by` is shown only to the plan's members and to admins. An
 //! invitation's invitee is shown to its inviter only, and an invite to a
 //! user who does not exist answers the same 404 as any other.
+//!
+//! **Who may be invited.** This server has no per-user visibility: every
+//! signed-in person sees every show and may invite every other user. The
+//! start route checks only that an invitee exists, and `GET /binge/people`
+//! lists that same set (id and username, never a wire id).
 
 use std::collections::{HashMap, HashSet};
 
@@ -441,8 +446,67 @@ fn ids_of(item: &Item) -> ShowIds {
 // Reads
 // ---------------------------------------------------------------------------
 
+/// A plan entry's own show ids, if it names any.
+fn ids_in(entry: &Value) -> ShowIds {
+    ShowIds {
+        tmdb: entry.get("tmdb").and_then(Value::as_i64),
+        imdb: entry
+            .get("imdb")
+            .and_then(Value::as_str)
+            .filter(|imdb| !imdb.is_empty())
+            .map(str::to_owned),
+    }
+}
+
+/// Each of the answer's `plans` gains `show`: the local show item its plan
+/// is for, or `null` when this server has no show with its ids. The ids come
+/// from the entry itself, else from its `plan_shows` entry.
+async fn plan_items(state: &AppState, answer: &mut Value) -> Result<(), ApiError> {
+    let by_plan = answer
+        .get("plan_shows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some((entry.get("plan_id")?.as_i64()?, ids_in(entry))))
+        .collect::<HashMap<_, _>>();
+    let Some(plans) = answer.get_mut("plans").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    let mut found = HashMap::<ShowIds, Option<i64>>::new();
+    for plan in plans.iter_mut() {
+        let mut ids = ids_in(plan);
+        if ids.tmdb.is_none() && ids.imdb.is_none() {
+            if let Some(listed) = plan
+                .get("plan_id")
+                .and_then(Value::as_i64)
+                .and_then(|id| by_plan.get(&id))
+            {
+                ids = listed.clone();
+            }
+        }
+        let item = match found.get(&ids).copied() {
+            Some(item) => item,
+            None if ids.tmdb.is_none() && ids.imdb.is_none() => None,
+            None => {
+                let item = state
+                    .store
+                    .item_by_external_id(ItemKind::Show, ids.tmdb, ids.imdb.as_deref())
+                    .await?
+                    .map(|item| item.id);
+                found.insert(ids, item);
+                item
+            }
+        };
+        if let Some(object) = plan.as_object_mut() {
+            object.insert("show".into(), item.map_or(Value::Null, Value::from));
+        }
+    }
+    Ok(())
+}
+
 /// GET /api/v1/binge — the caller's open plans as Curator reports them
-/// (`plans`, `plan_shows`), with their own local state under `local`.
+/// (`plans`, each with its local `show` item id, and `plan_shows`), with
+/// `me` (the caller's user id) and their own local state under `local`.
 pub async fn overview(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
@@ -461,13 +525,16 @@ pub async fn overview(
         member_of: &member_of,
     };
     let mut answer = localize(&state, &answer, &viewer).await?;
+    plan_items(&state, &mut answer).await?;
     answer["supported"] = true.into();
+    answer["me"] = user.id.into();
     answer["local"] = overlay(&state, user.id, None).await?;
     Ok(Json(answer))
 }
 
 /// GET /api/v1/binge/shows/{id} — the show's plan as Curator reports it,
-/// with the caller's own local state for the show under `local`.
+/// with `me` (the caller's user id, to find their own `members` row) and
+/// their own local state for the show under `local`.
 pub async fn show_status(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
@@ -490,8 +557,30 @@ pub async fn show_status(
     let mut answer = localize(&state, &answer, &viewer).await?;
     answer["supported"] = true.into();
     answer["show"] = item.id.into();
+    answer["me"] = user.id.into();
     answer["local"] = overlay(&state, user.id, Some(&item)).await?;
     Ok(Json(answer))
+}
+
+/// GET /api/v1/binge/people — the people the caller may invite to a plan:
+/// every other user of this server (the set the start route accepts), as
+/// `{id, username}` by username.
+pub async fn people(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(reason) = off_reason(&state).await? {
+        return Ok(unsupported(reason));
+    }
+    let people = state
+        .store
+        .list_users()
+        .await?
+        .into_iter()
+        .filter(|other| other.id != user.id)
+        .map(|other| json!({"id": other.id, "username": other.username}))
+        .collect::<Vec<_>>();
+    Ok(Json(json!({"supported": true, "people": people})))
 }
 
 /// GET /api/v1/binge/invitations — invitations to the caller, and the

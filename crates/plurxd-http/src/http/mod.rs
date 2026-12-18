@@ -1936,6 +1936,7 @@ pub fn router(state: AppState) -> Router {
             post(offline::complete_package),
         )
         .route("/binge", get(binge::overview))
+        .route("/binge/people", get(binge::people))
         .route("/binge/shows/{id}", get(binge::show_status))
         .route("/binge/shows/{id}/start", post(binge::start))
         .route("/binge/shows/{id}/join", post(binge::join))

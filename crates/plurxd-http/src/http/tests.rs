@@ -28007,8 +28007,11 @@ async fn binge_curator(
                                        {"user_id": "someone-elsewhere", "state": "active"}],
                            "waiting_for": [wire]})
                 } else {
-                    json!({"plans": [{"plan_id": 41, "tmdb": 95_396,
-                                      "requested_by": {"user_id": wire}}],
+                    // Plan 41 names its show only in `plan_shows`; plan
+                    // 42 carries ids of a show this server does not have.
+                    json!({"plans": [{"plan_id": 41,
+                                      "requested_by": {"user_id": wire}},
+                                     {"plan_id": 42, "imdb": "tt0000001"}],
                            "plan_shows": [{"plan_id": 41, "tmdb": 95_396}]})
                 };
                 axum::Json(answer)
@@ -28078,7 +28081,12 @@ async fn binge_routes_say_why_plans_are_off() {
 
     let (status, _) = call(&app, get("/api/v1/binge", None)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    for uri in ["/api/v1/binge", "/api/v1/binge/invitations", show.as_str()] {
+    for uri in [
+        "/api/v1/binge",
+        "/api/v1/binge/invitations",
+        "/api/v1/binge/people",
+        show.as_str(),
+    ] {
         let (status, body) = call(&app, get(uri, Some(&admin))).await;
         assert_eq!(status, StatusCode::OK, "{uri}: {body}");
         assert_eq!(
@@ -28499,6 +28507,85 @@ async fn binge_routes_start_join_skip_leave_and_end_without_wire_ids() {
     for body in &bodies {
         assert!(!body.contains(&paul_wire), "{body}");
         assert!(!body.contains(&bo_wire), "{body}");
+        assert!(!body.contains("someone-elsewhere"), "{body}");
+        assert!(!body.contains("curator-issuer"), "{body}");
+    }
+}
+
+/// The reads the screens need beyond Curator's answer: `GET /binge/people`
+/// lists every other user by id and username only, the overview names each
+/// plan's local show item (`null` when this server has no such show) and
+/// `me`, the show read names `me`, and someone outside the plan never sees
+/// its requester or a wire id.
+#[tokio::test]
+async fn binge_people_and_reads_carry_local_ids_only() {
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    state
+        .store
+        .apply_metadata(
+            seed.show,
+            &plurx_core::domain::MetadataPatch {
+                tmdb_id: Some(95_396),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("tmdb");
+    let paul = state
+        .store
+        .get_user_by_username("paul")
+        .await
+        .expect("paul")
+        .expect("admin")
+        .id;
+    let (bo, bo_token) = binge_user(&app, &state, &admin, "bo").await;
+    let (cy, cy_token) = binge_user(&app, &state, &admin, "cy").await;
+    let paul_wire = binge_wire(&state, paul).await;
+    let (base, _) = binge_curator(paul_wire.clone(), true).await;
+    pair_curator(&app, &admin, &base).await;
+    let mut bodies = Vec::new();
+
+    let (status, body) = call(&app, get("/api/v1/binge/people", Some(&bo_token))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"supported": true, "people": [
+            {"id": cy, "username": "cy"},
+            {"id": paul, "username": "paul"},
+        ]}),
+        "everyone but the caller, by username"
+    );
+    bodies.push(body.to_string());
+
+    let (status, body) = call(&app, get("/api/v1/binge", Some(&cy_token))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["me"], cy, "{body}");
+    assert_eq!(body["plans"][0]["show"], seed.show, "{body}");
+    assert_eq!(body["plans"][1]["show"], Value::Null, "{body}");
+    assert!(
+        body["plans"][0].get("requested_by").is_none(),
+        "not a member: {body}"
+    );
+    bodies.push(body.to_string());
+
+    let (status, body) = call(&app, get("/api/v1/binge", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["me"], paul, "{body}");
+    assert_eq!(body["plans"][0]["requested_by"]["user_id"], paul, "{body}");
+    bodies.push(body.to_string());
+
+    let show = format!("/api/v1/binge/shows/{}", seed.show);
+    let (status, body) = call(&app, get(&show, Some(&bo_token))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["me"], bo, "{body}");
+    assert_eq!(body["show"], seed.show, "{body}");
+    assert!(body.get("requested_by").is_none(), "{body}");
+    bodies.push(body.to_string());
+
+    for body in &bodies {
+        assert!(!body.contains(&paul_wire), "{body}");
         assert!(!body.contains("someone-elsewhere"), "{body}");
         assert!(!body.contains("curator-issuer"), "{body}");
     }
