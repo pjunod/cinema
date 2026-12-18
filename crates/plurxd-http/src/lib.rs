@@ -150,6 +150,7 @@ pub(crate) use sharing_connection_custody::SharingConnectionCancellation;
 mod sharing_diagnosis;
 mod sharing_host;
 mod sharing_network;
+mod sharing_node;
 #[cfg(test)]
 mod sharing_protocol_fixture;
 pub(crate) use plurxd_media_core::source_custody;

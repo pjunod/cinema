@@ -87,7 +87,13 @@ pub(crate) struct SharingManager {
     /// container), so connection checks can consult this host's netmap.
     native_host: std::sync::atomic::AtomicBool,
     automatic_egress: RwLock<Option<std::net::IpAddr>>,
-    host_egress_guard: std::sync::atomic::AtomicBool,
+    /// Set when this Cinema runs its own Tailscale node: that node's control
+    /// socket. Its sockets then have no route but the node.
+    own_node_socket: RwLock<Option<PathBuf>>,
+    /// The own node's SOCKS listener, published only while setup is ready.
+    own_node_route: RwLock<Option<std::net::SocketAddr>>,
+    /// Held by whoever changes the own node: the setup loop or its removal.
+    pub(crate) own_node_lock: tokio::sync::Mutex<()>,
     key_directory: PathBuf,
     status: RwLock<SharingStatus>,
     lifetime: Mutex<Option<CancellationToken>>,
@@ -497,7 +503,9 @@ impl SharingManager {
             key,
             key_directory,
             automatic_egress: RwLock::new(None),
-            host_egress_guard: std::sync::atomic::AtomicBool::new(false),
+            own_node_socket: RwLock::new(None),
+            own_node_route: RwLock::new(None),
+            own_node_lock: tokio::sync::Mutex::new(()),
             status: RwLock::new(SharingStatus {
                 host_setup: Default::default(),
                 source_activation_at_boot: None,
@@ -587,22 +595,20 @@ impl SharingManager {
         lifetime.as_ref().expect("new sharing lifetime").clone()
     }
     pub fn egress(&self) -> PinnedEgress {
-        #[cfg(unix)]
-        // SAFETY: geteuid has no pointer arguments or side effects.
-        let privileged_source = unsafe { libc::geteuid() } == 0;
-        #[cfg(not(unix))]
-        let privileged_source = true;
-        if self.network.require_host_egress_guard
-            && (privileged_source
-                || !self
-                    .host_egress_guard
-                    .load(std::sync::atomic::Ordering::Acquire))
+        if self
+            .own_node_socket
+            .read()
+            .expect("own node socket")
+            .is_some()
         {
-            // This hosting profile has not yet established its concrete
-            // private route. Never send a socket through an unguarded bridge.
-            return PinnedEgress::LocalAddress(std::net::IpAddr::V4(
-                std::net::Ipv4Addr::UNSPECIFIED,
-            ));
+            // A container's only private route is its own node. Until that
+            // node is ready, no socket source exists: never the bridge.
+            return match *self.own_node_route.read().expect("own node route") {
+                Some(proxy) => PinnedEgress::OwnNode(proxy),
+                None => PinnedEgress::LocalAddress(std::net::IpAddr::V4(
+                    std::net::Ipv4Addr::UNSPECIFIED,
+                )),
+            };
         }
         // The historical default names a Linux interface. Native non-Linux
         // hosts discover their own Tailnet source address instead; explicit
@@ -628,6 +634,20 @@ impl SharingManager {
             .expect("node TLS directory parent")
             .join("sharing-host")
     }
+    /// Where Cinema's own Tailscale node keeps its state and socket.
+    pub(crate) fn own_node_directory(&self) -> PathBuf {
+        self.key_directory
+            .parent()
+            .expect("node TLS directory parent")
+            .join("sharing-node")
+    }
+    pub(crate) fn observe_own_node(&self, socket: PathBuf) {
+        *self.own_node_socket.write().expect("own node socket") = Some(socket);
+    }
+    /// The own node's control socket, when this Cinema runs one.
+    pub(crate) fn own_node_socket(&self) -> Option<PathBuf> {
+        self.own_node_socket.read().expect("own node socket").clone()
+    }
     pub(crate) fn observe_native_host(&self, native: bool) {
         self.native_host
             .store(native, std::sync::atomic::Ordering::Release);
@@ -639,10 +659,9 @@ impl SharingManager {
         &self,
         setup: crate::sharing_host::SetupStatus,
         ip: Option<std::net::IpAddr>,
-        guard: bool,
+        own_node_route: Option<std::net::SocketAddr>,
     ) {
-        self.host_egress_guard
-            .store(guard, std::sync::atomic::Ordering::Release);
+        *self.own_node_route.write().expect("own node route") = own_node_route;
         *self
             .automatic_egress
             .write()

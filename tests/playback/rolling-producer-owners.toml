@@ -5076,6 +5076,7 @@ pattern = "(?<![:.\\w])spawn(?:_blocking|_local)?\\s*\\("
 
 [[module_structures]]
 id = "namespaced-time-constructor"
+# Sharing own node: sharing_node.rs supervises one reaped tailscaled child (spawn_job_reaped) with a bounded restart backoff.
 # AI subtitle promotion (#2348): bounded store lookups and retry deadlines for the
 # background SHA-256 promotion; test fixtures bound waits. No unowned production timer.
 # The existing custody regression wait moves to the daemon-only source file.
@@ -5370,6 +5371,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/sharing_diagnosis.rs" = 1
 "crates/plurxd-http/src/sharing_host.rs" = 4
 "crates/plurxd-http/src/sharing_network.rs" = 2
+"crates/plurxd-http/src/sharing_node.rs" = 1
 "crates/plurxd-http/src/startup_tests.rs" = 31
 "crates/plurxd-http/src/state.rs" = 1
 "crates/plurxd-http/src/subtitle_downloads.rs" = 5
@@ -7348,6 +7350,7 @@ pattern = "use\\s+tokio::time"
 
 [[module_structures]]
 id = "process-command-construction"
+# Sharing own node: sharing_node.rs supervises one reaped tailscaled child (spawn_job_reaped) with a bounded restart backoff.
 # Cinema regression fixtures add four FFmpeg command shapes for the cover,
 # source media, decoded output frames, and embedded chapter fixture. The
 # synchronous helpers wait for the children to exit.
@@ -7893,6 +7896,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-http/src/http/stream/tests.rs" = 6
 "crates/plurxd-http/src/http/tests.rs" = 9
 "crates/plurxd-http/src/sharing_host.rs" = 1
+"crates/plurxd-http/src/sharing_node.rs" = 1
 "crates/plurxd-http/src/subtitle_translation/installer.rs" = 1
 # +2: `a_metadata_probe_killed_from_outside_is_an_interruption` runs two
 # `/bin/sh` children through `metadata_probe_output`, which owns, kills on
@@ -8005,6 +8009,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 
 [[module_structures]]
 id = "process-capable-launch-method"
+# Sharing own node: +1 lexical match, the own-node removal route reads sharing.status().
 # The plan-refusal response status() assertion moves with the daemon HTTP test.
 # The Cinema remux regression adds a status() assertion on the Axum response.
 # Source-budget audit (8ab61a779 -> bbc5c1664): +3 broad lexical matches.
@@ -8170,7 +8175,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 2
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 1
-"crates/plurxd-http/src/http/sharing.rs" = 1
+"crates/plurxd-http/src/http/sharing.rs" = 2
 "crates/plurxd-http/src/http/sharing_ingress_close.rs" = 1
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 8
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 4
@@ -9082,6 +9087,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*syscall\\s*\\(\\s*(?:[A-Za-z_]\\w*::)*SYS_(?:clon
 
 [[module_structures]]
 id = "process-lifecycle-method"
+# Sharing own node: sharing_node.rs supervises one reaped tailscaled child (spawn_job_reaped) with a bounded restart backoff.
 # AI subtitle read attestation (#2348): the hash lane awaits its own cancellable
 # spawn_blocking chunk; no OS process is started.
 # Source-budget audit (8ab61a779 -> bbc5c1664): +1 net lifecycle shape.
@@ -9157,6 +9163,7 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd-http/src/http/stream.rs" = 4
 "crates/plurxd-http/src/http/tests.rs" = 5
 "crates/plurxd-http/src/https.rs" = 1
+"crates/plurxd-http/src/sharing_node.rs" = 1
 "crates/plurxd-http/src/startup_tests.rs" = 2
 "crates/plurxd-http/src/subtitle_translation/installer.rs" = 2
 # DV levels pass: LevelsTask::stop cancels and awaits the owned read.

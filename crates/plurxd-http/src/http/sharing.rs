@@ -102,6 +102,7 @@ pub(crate) fn admin_router(state: AppState) -> Router<AppState> {
             "/sharing/network-authorization",
             get(network_authorization_status).put(network_authorization),
         )
+        .route("/sharing/own-node", delete(remove_own_node))
         .route("/sharing/connection", post(connection))
         .route("/sharing/endpoints", get(manifest).put(save_manifest))
         .route("/sharing/invitations", get(open_invitations).post(invite))
@@ -1466,6 +1467,46 @@ async fn network_authorization(
         })?;
     tracing::info!("Tailscale account authorization saved on this node");
     Ok(Json(json!({"configured":true})))
+}
+/// Remove this Cinema's own Tailscale device: delete it from the tailnet with
+/// the saved API key, then wipe its stored node key, so a copy of the data
+/// directory cannot rejoin. Only while sharing is off and the node is stopped.
+async fn remove_own_node(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    if state.sharing.own_node_socket().is_none() {
+        return Err(failure(StatusCode::NOT_FOUND, "sharing_own_node_absent"));
+    }
+    let _owner = state.sharing.own_node_lock.lock().await;
+    if state.sharing.status().host_setup.state != crate::sharing_host::SetupState::Disabled {
+        return Err(failure(StatusCode::CONFLICT, "sharing_own_node_enabled"));
+    }
+    let directory = state.sharing.own_node_directory();
+    let device = crate::sharing_host::read_json(&directory.join("device.json"))
+        .ok()
+        .and_then(|v| v["device"].as_str().map(str::to_owned));
+    let device_removed = match device {
+        None => true,
+        Some(device) => match crate::sharing_network::delete_device(&state, &device).await {
+            Ok(()) | Err("sharing_network_not_found") => true,
+            // Without a saved key the device cannot be removed here; the
+            // owner removes it in the Tailscale admin console.
+            Err("sharing_network_authorization_required") => false,
+            Err(code) => return Err(failure(StatusCode::BAD_GATEWAY, code)),
+        },
+    };
+    match std::fs::remove_dir_all(&directory) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "sharing_own_node_storage_unavailable",
+            ))
+        }
+        _ => {}
+    }
+    tracing::info!(device_removed, "Cinema's own Tailscale device removed from this node");
+    Ok(Json(json!({"device_removed":device_removed})))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
