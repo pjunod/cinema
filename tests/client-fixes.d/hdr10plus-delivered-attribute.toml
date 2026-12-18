@@ -33,3 +33,13 @@ source = "clients/apple/Sources/PlayerView.swift"
 source_anchor = "static func deliveredShortLabel(_ grade: String, hdr10Plus: String?) -> String {"
 test = "clients/apple/Tests/HDR10PlusDeliveryTests.swift"
 test_anchor = "func testCopiedKeepsHDR10PlusWithNoChange() {"
+
+# Review follow-up: without an attribute the Picture panel's source column
+# must stay HDR10, or an older server's description reads HDR10+ -> HDR10.
+[[fixes]]
+id = "apple.hdr10plus-source-needs-an-answer"
+commits = ["801e7b2f569c87c552a1df7c70974d16aa0afe9f"]
+source = "clients/apple/Sources/PlaybackInfoModel.swift"
+source_anchor = "let sentPlus = DynamicRange.hdr10PlusDelivery(sent?.video?.hdr10plus?.value)"
+test = "clients/apple/Tests/HDR10PlusDeliveryTests.swift"
+test_anchor = "func testSentColumnComposesTheMark() throws {"
