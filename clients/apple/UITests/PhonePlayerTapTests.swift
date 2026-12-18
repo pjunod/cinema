@@ -13,6 +13,7 @@ final class PhonePlayerTapTests: XCTestCase {
         let origin = try server.start()
         defer { server.stop() }
         XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
         let app = XCUIApplication()
         app.launch()
         defer { app.terminate() }
@@ -45,7 +46,9 @@ final class PhonePlayerTapTests: XCTestCase {
 
         // The field action: Info opens Playback info over the playing video.
         let info = app.buttons["player-playback-info"]
-        if !info.exists { app.buttons["Show or hide playback controls"].firstMatch.tap() }
+        // The tap surface is not a button: reach it by position, on the picture.
+        let picture = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12))
+        if !info.exists { picture.tap() }
         XCTAssertTrue(info.waitForExistence(timeout: 5), app.debugDescription)
         info.tap()
         // A hung main thread fails here: XCUITest can neither quiesce the app
@@ -75,15 +78,16 @@ final class PhonePlayerTapTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 10), .completed, app.debugDescription)
         XCTAssertTrue(pause.waitForExistence(timeout: 10), app.debugDescription)
         keepScreenshot(app, "playback-info-closed")
+        // Closing brings the chrome back; pause there, so it stays for the rest.
+        pause.tap()
         // A tap on the picture closes an open sheet (input contract: info ×
         // tap_surface = close_info).
         info.tap()
         XCTAssertTrue(health.waitForExistence(timeout: 10), app.debugDescription)
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)).tap()
+        picture.tap()
         let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: health)
         XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 10), .completed, app.debugDescription)
         XCTAssertTrue(pause.waitForExistence(timeout: 10), app.debugDescription)
-        pause.tap()
     }
 
     private func keepScreenshot(_ app: XCUIApplication, _ name: String) {

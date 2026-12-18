@@ -204,11 +204,13 @@ sheet keeps it full width. Only a 13-inch iPad (1024 pt) docks in portrait.
 
 **Bottom sheet: compact transport over the picture (2026-12-17).** While the
 bottom sheet is open, the player chrome stays inside the picture strip above
-it: close, Info, skip back, play/pause, skip forward and the timeline. The
-title, synopsis and option menus are not drawn (the sheet's Overview carries
-the title; the menus return when the sheet closes). The compact form is
-chosen when the full chrome does not fit the strip, whatever the device, so
-a wide film on an iPad in portrait gets it too. It stays while the sheet is
+it. When the full chrome does not fit the strip, whatever the device (so a
+wide film on an iPad in portrait gets it too), it takes a compact form:
+close, Info, skip back, play/pause, skip forward and the timeline. The
+compact form draws no title, synopsis or option menus (the sheet's Overview
+carries the title; the menus return when the sheet closes). The chrome never
+resizes the player: at the largest text sizes the compact form may run
+under the sheet. It stays while the sheet is
 open, as chrome does beside every open panel (input contract §7); a tap on
 the picture closes the sheet. Nothing is drawn under the sheet. The side
 sheet and docked inspector keep the full chrome beside the panel. The player

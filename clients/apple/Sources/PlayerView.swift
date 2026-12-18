@@ -1370,14 +1370,22 @@ struct PlayerView: View {
     /// the picture strip above the sheet; when the full chrome does not fit
     /// there, the compact form keeps the transport live (design §3, portrait
     /// sheet). The choice is SwiftUI's own fit test against the offered strip,
-    /// never a measurement fed back into the layout.
+    /// never a measurement fed back into the layout. The chrome is an overlay
+    /// on a clear layer that takes exactly the strip: if even the compact form
+    /// is taller (very large text, a very wide film) it runs under the sheet
+    /// rather than growing the player, whose bounds must not change.
     @ViewBuilder private var playerChrome: some View {
         #if os(iOS)
         if showStats && playbackInfoLayout.surface == .sheet {
-            ViewThatFits(in: .vertical) {
-                fullPlayerChrome
-                compactPlayerChrome
-            }
+            Color.clear
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .overlay(alignment: .top) {
+                    ViewThatFits(in: .vertical) {
+                        fullPlayerChrome
+                        compactPlayerChrome
+                    }
+                }
         } else {
             fullPlayerChrome
         }
