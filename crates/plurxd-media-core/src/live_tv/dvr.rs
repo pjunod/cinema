@@ -971,7 +971,6 @@ pub(crate) struct DvrSink {
     /// `[capture_start, capture_end)`. Bytes outside it belong to a different
     /// programme and are simply not written here.
     pub(crate) window: (i64, i64),
-    pub(crate) base: PathBuf,
     /// The fan-out owns only this bounded queue. The writer task is the sole
     /// owner of the file, so a slow filesystem can never stall the tuner read.
     writer: std::sync::Mutex<Option<SinkQueue>>,
@@ -3179,7 +3178,6 @@ impl LiveTvManager {
             title: row.title.clone(),
             attempt,
             window: (row.capture_start, row.capture_end),
-            base: base.clone(),
             writer: std::sync::Mutex::new(None),
             writer_task: OriginalTask::default(),
             bytes: AtomicU64::new(0),
