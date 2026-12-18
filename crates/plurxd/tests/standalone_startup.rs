@@ -248,13 +248,9 @@ async fn standalone_starts_control_plane_with_unproven_custody_and_preserves_scr
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("workspace root");
     let root = tempfile::Builder::new()
         .prefix(".plurx-quarantine.")
-        .tempdir_in(workspace)
+        .tempdir()
         .expect("durable quarantine fixture");
     let fixture = root.path().canonicalize().expect("canonical fixture root");
     let data = fixture.join("data");
