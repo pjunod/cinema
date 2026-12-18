@@ -3347,7 +3347,10 @@ pub(crate) fn session_hdr10plus_delivery(
     grade: plurx_core::transcode::OutputGrade,
     carried: Option<bool>,
     generated: Option<bool>,
-) -> Option<(bool, plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivery)> {
+) -> Option<(
+    bool,
+    plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivery,
+)> {
     use plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivery;
     use plurx_core::transcode::OutputGrade;
     let file = source?;

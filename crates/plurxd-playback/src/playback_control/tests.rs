@@ -17698,7 +17698,10 @@ fn prepared_hdr10plus_attribute_survives_wire_and_legacy_absence() {
     assert_eq!(wire["delivered_hdr10plus"], "copied");
     let round_trip: ControlAction = serde_json::from_value(wire.clone()).expect("Prepare decoding");
     assert_eq!(round_trip, action);
-    assert!(believable(&round_trip), "the attribute survives a response relay");
+    assert!(
+        believable(&round_trip),
+        "the attribute survives a response relay"
+    );
     wire.as_object_mut()
         .expect("Prepare object")
         .remove("delivered_hdr10plus");

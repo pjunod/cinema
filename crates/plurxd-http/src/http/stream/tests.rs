@@ -2913,10 +2913,16 @@ fn progressive_sent_stream_follows_the_remux_plan() {
         })
     );
     // Converted from Profile 7 to 8.1: Dolby Vision, Profile 8.
-    let converted =
-        progressive_sent_stream("pb-1", &file, ("dolby_vision", Some(8), None), None, false, 1)
-            .video
-            .expect("video");
+    let converted = progressive_sent_stream(
+        "pb-1",
+        &file,
+        ("dolby_vision", Some(8), None),
+        None,
+        false,
+        1,
+    )
+    .video
+    .expect("video");
     // An HDR10+ title copied: HDR10, with its dynamic metadata kept.
     let hdr10plus = progressive_sent_stream(
         "pb-1",

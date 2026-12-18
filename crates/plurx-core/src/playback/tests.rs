@@ -267,7 +267,10 @@ fn an_hdr10plus_title_copied_reports_hdr10plus_beside_the_hdr10_grade() {
     let native = profile("directplay-any").expect("profile");
     let copied = decide(&plus, native, &RenderCaps::proven(true));
     assert_ne!(copied.method, PlaybackMethod::Transcode);
-    assert_eq!(copied.delivered_dynamic_range, "hdr10", "the control token is unchanged");
+    assert_eq!(
+        copied.delivered_dynamic_range, "hdr10",
+        "the control token is unchanged"
+    );
     assert_eq!(copied.delivered_hdr10plus, Some(Hdr10PlusDelivered::Copied));
     let wire = serde_json::to_value(&copied).expect("decision");
     assert_eq!(wire["delivered_dynamic_range"], "hdr10");
@@ -276,13 +279,17 @@ fn an_hdr10plus_title_copied_reports_hdr10plus_beside_the_hdr10_grade() {
     let transcoded = decide(&plus, default_profile(), &RenderCaps::proven(true));
     assert_eq!(transcoded.method, PlaybackMethod::Transcode);
     assert_eq!(transcoded.delivered_hdr10plus, None);
-    assert!(serde_json::to_value(&transcoded).expect("decision")
+    assert!(serde_json::to_value(&transcoded)
+        .expect("decision")
         .get("delivered_hdr10plus")
         .is_none());
 
     let mut plain = plus.clone();
     plain.hdr_format = Some("HDR10".to_owned());
-    assert_eq!(decide(&plain, native, &RenderCaps::proven(true)).delivered_hdr10plus, None);
+    assert_eq!(
+        decide(&plain, native, &RenderCaps::proven(true)).delivered_hdr10plus,
+        None
+    );
 }
 
 // A browser that reports HEVC (e.g. Safari) turns a would-be transcode into
