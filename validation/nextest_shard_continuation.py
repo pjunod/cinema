@@ -215,12 +215,16 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # job's runs-on (ci-fleet-plurx-shards-v1), its container options (7168m, no swap, 3 CPUs,
 # cpuset 0-2) and the matching first-step cgroup bounds check change, plus comments. The image,
 # every select, shard, verdict, merge-base and archive command, filter and partition are unchanged.
+# rust-units.yml re-reviewed for measured shard VM sizing: only the shard job's container options
+# (4096m, no swap, 2 CPUs, cpuset 0-1), the matching cgroup bounds check and comments change.
+# Test threads (2), the image and every command, filter and partition are unchanged.
+# TV diagnostics upload separately. Rust compile and test steps are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': '73b9a3bbcc2aad573541cf6477c7942d29322f540bf791e114b3f0b4a7307e48',
+ '.github/workflows/main-fast-lane.yml': '5677e9fd2bb049b4bbd9e6926cb3f853a0132ca51c1a07a7fd85ca7478e33f82',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '04d19e3d7695c5453bc40646849bd4563e2fd37fe71ce45c0472720ec5d77051',
+ '.github/workflows/rust-units.yml': '628670655712b8bccd8009467940c75ff37da9b2740e42ffcaf29754d9aeb870',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',

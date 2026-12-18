@@ -2801,6 +2801,7 @@ assert.equal(context.ACT_TIMER, null);
                         "Reauthenticate original native cases before executing the pending selection",
                         "Require native TV navigation journeys",
                         "Preserve TV navigation evidence including failures",
+                        "Preserve short-lived TV diagnostics",
                     }:
                         guard = workflow_step_scalar(step, "if")
                         for tv_adopted in (False, True):
@@ -5954,7 +5955,7 @@ assert.equal(context.ACT_TIMER, null);
         # The shards run in CI Fleet VMs sized to them; every general job
         # keeps the general-job cap in the same image.
         self.assertEqual(
-            "--memory 7168m --memory-swap 7168m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096",
+            "--memory 4096m --memory-swap 4096m --cpus 2 --cpuset-cpus 0-1 --pids-limit 4096",
             expected.group(2),
         )
         general_container = expected.group(0).replace(

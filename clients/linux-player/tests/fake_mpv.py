@@ -128,6 +128,8 @@ def main():
             elif name == "loadfile":
                 loaded["count"] += 1
                 current = state().get("props", {})
+                props["playlist/0/id"] = loaded["count"]
+                send({"event": "start-file", "playlist_entry_id": loaded["count"]})
                 if current.get("load-error-on") == loaded["count"]:
                     send(reply)
                     send({"event": "end-file", "reason": "error", "file_error": "fixture decode failure"})
@@ -136,8 +138,7 @@ def main():
                 props["path"] = command[1]
                 props["time-pos"] = float(props.get("start", 0) or 0)
                 send(reply)
-                for event in ("start-file", "file-loaded"):
-                    send({"event": event})
+                send({"event": "file-loaded"})
                 if current.get("skip-restart-on") != loaded["count"]:
                     send({"event": "playback-restart"})
                 continue
