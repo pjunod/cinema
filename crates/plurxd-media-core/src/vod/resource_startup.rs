@@ -62,15 +62,6 @@ pub async fn open_before_cleanup(
     }
     let dirs = crate::dirs::configured_dirs(&config.storage);
     let rendition_root = dirs.renditions.clone();
-    #[cfg(target_os = "linux")]
-    let native_root = std::env::var_os("PLURX_NATIVE_CGROUP_ROOT").map(std::path::PathBuf::from);
-    #[cfg(target_os = "linux")]
-    let native_leaf_limits = std::env::var_os("PLURX_NATIVE_CGROUP_LEAF_LIMITS")
-        .map(|value| {
-            parse_native_leaf_limits(value.to_str().context("native leaf limits must be UTF-8")?)
-        })
-        .transpose()
-        .context("reading PLURX_NATIVE_CGROUP_LEAF_LIMITS")?;
     let mut excluded = vec![
         dirs.transcode,
         dirs.artwork,
@@ -84,37 +75,60 @@ pub async fn open_before_cleanup(
         .context("retaining actual daemon lock for resource custody")?;
     // Enqueued blocking startup is not raced against a cancellation timeout.
     // Its real owner drains and retains the lock even if its async waiter goes.
-    let runtime = tokio::task::spawn_blocking(move || {
-        let runtime = NodeResourceRuntime::open_with_rendition_root(options, rendition_root)
-            .context("opening authoritative resource custody before cleanup")?;
-        #[cfg(target_os = "linux")]
-        let runtime = {
-            let mut runtime = runtime;
-            runtime
-                .configure_finite_native_root(native_root, native_leaf_limits)
-                .context(
-                    "validating PLURX_NATIVE_CGROUP_LEAF_LIMITS against its delegated parent",
-                )?;
-            if let Err(error) =
-                runtime.configure_fixed_planning_engine_package(&crate::ffmpeg::ffmpeg_bin())
-            {
-                tracing::debug!(target: "plurxd::resource_runtime", %error, "installed FFmpeg planning package authority unavailable");
-            }
-            runtime
-        };
-        Ok::<_, anyhow::Error>(runtime)
+    let mut runtime = tokio::task::spawn_blocking(move || {
+        NodeResourceRuntime::open_for_daemon_startup(options, rendition_root)
+            .context("opening authoritative resource custody before cleanup")
     })
     .await
     .context("resource custody startup owner failed")??;
     runtime
-        .finish_daemon_startup()
+        .reconcile_daemon_startup()
         .await
         .context("reconciling exact recovered resource custody")?;
+    if requires_startup_job_quarantine(Some(&runtime)) {
+        tracing::warn!(
+            target: "plurxd::resource_runtime",
+            "physical resource custody is unresolved; starting with media work and scratch cleanup quarantined"
+        );
+        return Ok(Some(Arc::new(runtime)));
+    }
     if runtime.has_unreconciled_custody() {
         tracing::warn!(
             target: "plurxd::resource_runtime",
             "serving with protected scratch custody from an exited rolling-copy job"
         );
     }
+    #[cfg(target_os = "linux")]
+    let runtime = tokio::task::spawn_blocking(move || configure_runtime_for_media(runtime))
+        .await
+        .context("resource custody native configuration owner failed")??;
     Ok(Some(Arc::new(runtime)))
+}
+
+/// An open, validated journal can retain unresolved effects. Keep job
+/// admission and generic cleanup closed while the control plane serves it.
+pub fn requires_startup_job_quarantine(runtime: Option<&NodeResourceRuntime>) -> bool {
+    runtime.is_some_and(NodeResourceRuntime::requires_startup_job_quarantine)
+}
+
+#[cfg(target_os = "linux")]
+fn configure_runtime_for_media(
+    mut runtime: NodeResourceRuntime,
+) -> anyhow::Result<NodeResourceRuntime> {
+    let native_root = std::env::var_os("PLURX_NATIVE_CGROUP_ROOT").map(PathBuf::from);
+    let native_leaf_limits = std::env::var_os("PLURX_NATIVE_CGROUP_LEAF_LIMITS")
+        .map(|value| {
+            parse_native_leaf_limits(value.to_str().context("native leaf limits must be UTF-8")?)
+        })
+        .transpose()
+        .context("reading PLURX_NATIVE_CGROUP_LEAF_LIMITS")?;
+    runtime
+        .configure_finite_native_root(native_root, native_leaf_limits)
+        .context("validating PLURX_NATIVE_CGROUP_LEAF_LIMITS against its delegated parent")?;
+    if let Err(error) =
+        runtime.configure_fixed_planning_engine_package(&crate::ffmpeg::ffmpeg_bin())
+    {
+        tracing::debug!(target: "plurxd::resource_runtime", %error, "installed FFmpeg planning package authority unavailable");
+    }
+    Ok(runtime)
 }

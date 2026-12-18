@@ -1850,6 +1850,26 @@ async fn always_on_playback_settings_are_seeded_once() {
     );
 }
 
+#[test]
+fn custody_quarantine_reports_configured_paths_without_claiming_media_probes() {
+    let tmp = crate::test_tempdir().expect("tempdir");
+    let config = config_in(tmp.path());
+    let system = system_without_media_probes(&config);
+    assert_eq!(
+        system.data_dir,
+        config.storage.data_dir.display().to_string()
+    );
+    assert_eq!(system.ffmpeg, crate::ffmpeg::ffmpeg_bin());
+    assert_eq!(system.ffprobe, crate::ffmpeg::ffprobe_bin());
+    assert!(system.ffmpeg_version.is_none());
+    assert!(system.decode_probe_identity.is_none());
+    assert!(system.ffprobe_build_digest.is_none());
+    assert!(system.decoders.is_empty());
+    assert!(!system.tone_map.ran);
+    assert!(!system.dv_disk.available);
+    assert!(system.dv_disk.unavailable_reason().is_some());
+}
+
 /// The settings page and every session read this record, so the encoder it
 /// names has to be the one the probe actually chose.
 #[test]

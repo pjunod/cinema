@@ -1575,22 +1575,31 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
         let resource_runtime =
             resource_runtime::open_before_cleanup(&mut selected, &config).await?;
         let dirs = create_dirs_for_config_with_runtime(&config, resource_runtime.as_deref())?;
-        if let Err(error) = configure_source_access_roots(&config, &dirs).await {
-            tracing::warn!(%error, "source-access roots unavailable; launches remain unverified");
-        }
-        // Probing only measures ffmpeg and the host, so cancelling it leaves
-        // nothing half-written. Racing it is what keeps `docker stop` during a
-        // slow probe from waiting out its grace period while this process
-        // finishes measuring hardware it is about to stop using.
-        let probed = tokio::select! {
-            biased;
-            () = shutdown.clone().signalled() => None,
-            probed = probe_system(&config, &store, &identity.node_id, &dirs.transcode, &dirs.runtime_cache) => Some(probed?),
-        };
-        let Some((encoder_caps, system)) = probed else {
-            tracing::info!("shutdown signal received during system probing; not serving");
-            return Ok(());
-        };
+        let (encoder_caps, system) =
+            if crate::vodserve::resource_startup::requires_startup_job_quarantine(
+                resource_runtime.as_deref(),
+            ) {
+                let system = system_without_media_probes(&config);
+                (system.encoders.clone(), system)
+            } else {
+                if let Err(error) = configure_source_access_roots(&config, &dirs).await {
+                    tracing::warn!(%error, "source-access roots unavailable; launches remain unverified");
+                }
+                // Probing only measures ffmpeg and the host, so cancelling it leaves
+                // nothing half-written. Racing it is what keeps `docker stop` during a
+                // slow probe from waiting out its grace period while this process
+                // finishes measuring hardware it is about to stop using.
+                let probed = tokio::select! {
+                    biased;
+                    () = shutdown.clone().signalled() => None,
+                    probed = probe_system(&config, &store, &identity.node_id, &dirs.transcode, &dirs.runtime_cache) => Some(probed?),
+                };
+                let Some(probed) = probed else {
+                    tracing::info!("shutdown signal received during system probing; not serving");
+                    return Ok(());
+                };
+                probed
+            };
         let parts = Boot {
             source_activation_at_boot: Some(source_layout_ready),
             resource_runtime,
@@ -1837,6 +1846,25 @@ fn create_dirs(data_dir: &std::path::Path) -> anyhow::Result<crate::dirs::Dirs> 
         data_dir: data_dir.to_owned(),
         ..Default::default()
     })
+}
+
+/// Configured paths still describe this node. Probe-derived values are left
+/// unavailable for the life of this startup, so the control plane never
+/// advertises capability evidence that was not gathered.
+fn system_without_media_probes(config: &Config) -> SystemInfo {
+    let reason = "startup media probes skipped while physical resource custody is unresolved";
+    SystemInfo {
+        data_dir: config.storage.data_dir.display().to_string(),
+        ffmpeg: crate::ffmpeg::ffmpeg_bin(),
+        ffprobe: crate::ffmpeg::ffprobe_bin(),
+        tone_map: pipeprobe::PipelineReport::cpu_only(reason),
+        dv_disk: crate::dv_disk::DvDiskCapabilities {
+            reason: Some(reason.to_owned()),
+            ..Default::default()
+        },
+        dolby_vision_convert: dv_convert_enabled(std::env::var("PLURX_DV_CONVERT").ok().as_deref()),
+        ..Default::default()
+    }
 }
 
 /// Measure this node's encoders and tone-map graph, and record what was found.

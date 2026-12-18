@@ -642,8 +642,10 @@ pub(super) async fn local_worker_capacity(state: &AppState) -> ActivityWorkers {
 
 async fn local_workers_with_details(state: &AppState, detailed: bool) -> ActivityWorkers {
     let runtime = state.transcode.media_node_runtime().await;
-    let accepting_work =
-        state.cluster.authority().state().ready && !state.cluster.maintenance_active();
+    let accepting_work = !state.startup_job_quarantine
+        && state.cluster.authority().state().ready
+        && !state.cluster.maintenance_active();
+    let detailed = detailed && !state.startup_job_quarantine;
     let children = plurx_core::process::priority::running();
     let heavy_in_use = usize::from(state.transcode.background_worker_in_use());
     ActivityWorkers {

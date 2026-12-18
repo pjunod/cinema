@@ -4029,9 +4029,38 @@ impl LiveTvManager {
         scratch_root: PathBuf,
         guide_store: PathBuf,
     ) -> Arc<Self> {
+        Self::new_for_startup(
+            store,
+            system,
+            encoding,
+            serving,
+            node_id,
+            scratch_root,
+            guide_store,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_startup(
+        store: Arc<dyn Store>,
+        system: Arc<SystemInfo>,
+        encoding: Arc<dyn LiveTvEncoding>,
+        serving: crate::serving_fence::ServingAuthority,
+        node_id: String,
+        scratch_root: PathBuf,
+        guide_store: PathBuf,
+        activate_media: bool,
+    ) -> Arc<Self> {
         let metrics = Arc::new(LiveTvMetrics::default());
-        let incarnation = OwnerIncarnation::adopt(Some(guide_store.join(INCARNATION_FILE)));
-        let guide_cache = GuideCache::with_store(guide_store);
+        let (incarnation, guide_cache) = if activate_media {
+            (
+                OwnerIncarnation::adopt(Some(guide_store.join(INCARNATION_FILE))),
+                GuideCache::with_store(guide_store),
+            )
+        } else {
+            (OwnerIncarnation::adopt(None), GuideCache::default())
+        };
         let lineup_wake = Arc::clone(&guide_cache.wake);
         let applied = plurx_core::store::AppliedView::authority(Arc::clone(&store));
         let manager = Arc::new(Self {

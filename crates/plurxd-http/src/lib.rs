@@ -709,13 +709,46 @@ fn start_bonjour(
 /// gated: its expiry sweep is one of the two above, but claiming the next
 /// queued package is not a sweep at all — it pops from a cluster-wide queue
 /// and binds the work to this node. See `offline::prepare_loop`.
+/// Start the Store, quorum, clock and operator status loops in both boot modes.
+fn spawn_control_loops(state: &AppState, background_shutdown: tokio_util::sync::CancellationToken) {
+    tokio::spawn(plurx_core::process::observation::sample_loop(
+        background_shutdown.clone(),
+    ));
+    tokio::spawn(crate::clock_offset::run(
+        state.clone(),
+        background_shutdown.clone(),
+    ));
+    tokio::spawn(state.clone().store_metrics_loop());
+    tokio::spawn(
+        crate::http::cluster_operations::membership_status_cache_loop(
+            state.clone(),
+            background_shutdown.clone(),
+        ),
+    );
+    tokio::spawn(
+        crate::http::internal_auth_revocation::cache_admin_revocation_activation_loop(
+            state.clone(),
+            background_shutdown.clone(),
+        ),
+    );
+    tokio::spawn(crate::http::cluster_operations::peer_status_cache_loop(
+        state.clone(),
+        background_shutdown.clone(),
+    ));
+    tokio::spawn(crate::http::cluster_operations::worker_status_cache_loop(
+        state.clone(),
+        background_shutdown.clone(),
+    ));
+    state
+        .cluster
+        .spawn_fence_and_metrics(background_shutdown.clone());
+    state.cluster.start_heartbeat(!state.startup_job_quarantine);
+}
+
 fn spawn_background_loops(
     state: &AppState,
     background_shutdown: tokio_util::sync::CancellationToken,
 ) {
-    tokio::spawn(plurx_core::process::observation::sample_loop(
-        background_shutdown.clone(),
-    ));
     tokio::spawn(http::remote::invitations::worker::run(
         state.clone(),
         background_shutdown.clone(),
@@ -737,10 +770,6 @@ fn spawn_background_loops(
             background_shutdown.clone(),
         ),
     );
-    tokio::spawn(crate::clock_offset::run(
-        state.clone(),
-        background_shutdown.clone(),
-    ));
     tokio::spawn(crate::cluster_feature_facts::background_loop(
         state.clone(),
         background_shutdown.clone(),
@@ -765,40 +794,15 @@ fn spawn_background_loops(
         state.clone(),
         background_shutdown.clone(),
     ));
-    tokio::spawn(state.clone().store_metrics_loop());
     tokio::spawn(http::plex_census::flush_loop(
         Arc::clone(&state.plex_census),
         background_shutdown.clone(),
     ));
     tokio::spawn(Arc::clone(&state.backup).schedule_loop(background_shutdown.clone()));
     tokio::spawn(
-        crate::http::cluster_operations::membership_status_cache_loop(
-            state.clone(),
-            background_shutdown.clone(),
-        ),
-    );
-    tokio::spawn(
-        crate::http::internal_auth_revocation::cache_admin_revocation_activation_loop(
-            state.clone(),
-            background_shutdown.clone(),
-        ),
-    );
-    tokio::spawn(crate::http::cluster_operations::peer_status_cache_loop(
-        state.clone(),
-        background_shutdown.clone(),
-    ));
-    tokio::spawn(crate::http::cluster_operations::worker_status_cache_loop(
-        state.clone(),
-        background_shutdown.clone(),
-    ));
-    state
-        .cluster
-        .spawn_fence_and_metrics(background_shutdown.clone());
-    tokio::spawn(
         std::sync::Arc::clone(&state.transcode)
             .serving_fence_loop(state.cluster.subscribe_authority()),
     );
-    state.cluster.start_heartbeat_with_relay();
     tokio::spawn(std::sync::Arc::clone(&state.media_pool).poll_loop());
     tokio::spawn(
         std::sync::Arc::clone(&state.media_pool)
@@ -2165,60 +2169,66 @@ pub async fn boot_observing(
         );
         state.clock_observer = observer;
     }
-    let sharing_boot = state.cluster.sharing_boot();
-    sharing_boot.record_custody_boot(Some(state.sharing.accepted_drivers.boot_id()));
-    sharing_boot
-        .announce_custody_boot()
-        .await
-        .context("publishing actual accepted-driver custody boot")?;
-    sharing_boot
-        .qualify_purpose_master(purpose_master)
-        .await
-        .context("qualifying coordinated sharing purpose master")?;
-    match tokio::time::timeout(Duration::from_secs(5), sharing_boot.coordinate_purposes()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!(code = error.code(), "sharing purpose factory is pending"),
-        Err(_) => tracing::warn!(code = "deadline", "sharing purpose factory is pending"),
-    }
-
-    // The stored request is not an ffmpeg contract. Exercise the exact
-    // production rate-control arguments against this boot's real drivers and
-    // publish only the effective result before any session can start.
-    state.transcode.initialize_rate_control().await?;
-    log_unknown_capacity(&state).await;
-    if let Err(error) = state
-        .transcode
-        .initialize_ordinary_finalizer(std::time::Instant::now() + Duration::from_secs(30))
-        .await
-    {
-        // The root retains any allocated original actor. New ordinary R is
-        // refused; captured static S can still serve without a new encoder.
-        tracing::warn!(%error, "ordinary finite finalizer is unavailable");
-    }
     #[cfg(target_os = "linux")]
     let mut adaptive_attempt_root =
         plurx_core::adaptive_resources::runtime::attempt_root::AttemptRootLifecycle::default();
-    #[cfg(target_os = "linux")]
-    if let Err(error) = state
-        .transcode
-        .initialize_adaptive_attempt_root(
-            &mut adaptive_attempt_root,
-            std::time::Instant::now() + Duration::from_secs(30),
-        )
-        .await
-    {
-        tracing::warn!(%error, "adaptive attempt root is unavailable");
+    let startup_job_quarantine = state.startup_job_quarantine;
+    if !startup_job_quarantine {
+        let sharing_boot = state.cluster.sharing_boot();
+        sharing_boot.record_custody_boot(Some(state.sharing.accepted_drivers.boot_id()));
+        sharing_boot
+            .announce_custody_boot()
+            .await
+            .context("publishing actual accepted-driver custody boot")?;
+        sharing_boot
+            .qualify_purpose_master(purpose_master)
+            .await
+            .context("qualifying coordinated sharing purpose master")?;
+        match tokio::time::timeout(Duration::from_secs(5), sharing_boot.coordinate_purposes()).await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(code = error.code(), "sharing purpose factory is pending")
+            }
+            Err(_) => tracing::warn!(code = "deadline", "sharing purpose factory is pending"),
+        }
+
+        // The stored request is not an ffmpeg contract. Exercise the exact
+        // production rate-control arguments against this boot's real drivers and
+        // publish only the effective result before any session can start.
+        state.transcode.initialize_rate_control().await?;
+        log_unknown_capacity(&state).await;
+        if let Err(error) = state
+            .transcode
+            .initialize_ordinary_finalizer(std::time::Instant::now() + Duration::from_secs(30))
+            .await
+        {
+            // The root retains any allocated original actor. New ordinary R is
+            // refused; captured static S can still serve without a new encoder.
+            tracing::warn!(%error, "ordinary finite finalizer is unavailable");
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = state
+            .transcode
+            .initialize_adaptive_attempt_root(
+                &mut adaptive_attempt_root,
+                std::time::Instant::now() + Duration::from_secs(30),
+            )
+            .await
+        {
+            tracing::warn!(%error, "adaptive attempt root is unavailable");
+        }
+        state.live_tv.start_caption_probe();
+        // Which artifact identity this node plans into, before anything can plan,
+        // and the only time it is decided. It is part of every cache key the node
+        // computes, so moving it on a live node would move the key space under
+        // work already running; the request is stored when written and read here.
+        state.transcode.publish_artifact_qualification().await;
+        // Recovery authorization changes no artifact identity, but it still has
+        // to be published before the listener accepts the first session.
+        state.transcode.publish_automatic_decoder_recovery().await;
+        state.transcode.publish_macos_video_processing().await;
     }
-    state.live_tv.start_caption_probe();
-    // Which artifact identity this node plans into, before anything can plan,
-    // and the only time it is decided. It is part of every cache key the node
-    // computes, so moving it on a live node would move the key space under
-    // work already running; the request is stored when written and read here.
-    state.transcode.publish_artifact_qualification().await;
-    // Recovery authorization changes no artifact identity, but it still has
-    // to be published before the listener accepts the first session.
-    state.transcode.publish_automatic_decoder_recovery().await;
-    state.transcode.publish_macos_video_processing().await;
     // One bounded telemetry writer owns all node-local event persistence.
     // Register it before the listener can accept the first producer.
     crate::telemetry::initialize(Arc::clone(&state.store))
@@ -2237,23 +2247,26 @@ pub async fn boot_observing(
         .await;
     let plex_census = Arc::clone(&state.plex_census);
     let background_loops = BackgroundLoopGuard::new();
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let native_managed = desktop.is_some();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let native_managed = false;
-    sharing_host::claim_own_node_egress(&state);
-    tokio::spawn(sharing_host::run(
-        state.clone(),
-        background_loops.token(),
-        native_managed,
-    ));
-    tokio::spawn(sharing_network::run(
-        state.clone(),
-        background_loops.token(),
-    ));
+    spawn_control_loops(&state, background_loops.token());
+    if !startup_job_quarantine {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let native_managed = desktop.is_some();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let native_managed = false;
+        sharing_host::claim_own_node_egress(&state);
+        tokio::spawn(sharing_host::run(
+            state.clone(),
+            background_loops.token(),
+            native_managed,
+        ));
+        tokio::spawn(sharing_network::run(
+            state.clone(),
+            background_loops.token(),
+        ));
+        spawn_background_loops(&state, background_loops.token());
+    }
     // Independent of every captured manager/sink/transport graph.
     let capture_owners = Arc::clone(&state.live_tv.capture_owners);
-    spawn_background_loops(&state, background_loops.token());
 
     let progress = Arc::clone(&state.progress);
     let telemetry_store = Arc::clone(&state.store);
@@ -2272,7 +2285,8 @@ pub async fn boot_observing(
     let discovery_standing = state.cluster.standing_watch();
     let jellyfin_standard_port = Arc::clone(&state.jellyfin_standard_port);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let desktop_server = if let Some(desktop) = &desktop {
+    let desktop_server = if let Some(desktop) = desktop.as_ref().filter(|_| !startup_job_quarantine)
+    {
         let bind = config.server.bind;
         let ip = match bind.ip() {
             std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
@@ -2317,13 +2331,17 @@ pub async fn boot_observing(
     trigger_shutdown_registration_failpoint("after-listener-bind");
     let discovery_node_id =
         (!config.cluster.advertise_host.trim().is_empty()).then_some(node_id.as_str());
-    let mdns = start_discovery(
-        &config,
-        &instance_id,
-        discovery_node_id,
-        advertiser,
-        discovery_standing,
-    );
+    let mdns = if startup_job_quarantine {
+        None
+    } else {
+        start_discovery(
+            &config,
+            &instance_id,
+            discovery_node_id,
+            advertiser,
+            discovery_standing,
+        )
+    };
     let jellyfin = JellyfinStandardListener::open(
         config.server.jellyfin_bind(),
         &app,
@@ -2358,7 +2376,9 @@ pub async fn boot_observing(
         // this drain also reaches FFmpeg, and the producer failures it causes
         // are this node going away, which a takeover exists for, not
         // verdicts that end their routes.
-        drain_transcode.begin_process_drain();
+        if !startup_job_quarantine {
+            drain_transcode.begin_process_drain();
+        }
         // The drain's first act, while Raft and every listener are still
         // fully up: a stopping leader moves leadership to a caught-up voter
         // (bounded at 10 s), and every replicated node stops campaigning, so
@@ -2378,12 +2398,14 @@ pub async fn boot_observing(
             .unwrap_or(u64::MAX);
         let _ = operations_shutdown.prepare_restart_fence(expires).await;
         crate::telemetry::drain_for_shutdown(&telemetry_store).await;
-        if let Err(error) = live_tv_shutdown.shutdown().await {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if let Some(desktop) = &desktop_shutdown {
-                desktop.record_auxiliary_failure();
+        if !startup_job_quarantine {
+            if let Err(error) = live_tv_shutdown.shutdown().await {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if let Some(desktop) = &desktop_shutdown {
+                    desktop.record_auxiliary_failure();
+                }
+                tracing::warn!(%error, "Live TV shutdown could not confirm complete cleanup");
             }
-            tracing::warn!(%error, "Live TV shutdown could not confirm complete cleanup");
         }
         // The main listener stops accepting when this future completes;
         // the Jellyfin standard port stops at the same moment.
@@ -2413,9 +2435,13 @@ pub async fn boot_observing(
         )
         .await
     };
-    let capture_result = capture_owners
-        .shutdown(tokio::time::Instant::now() + Duration::from_secs(30))
-        .await;
+    let capture_result = if startup_job_quarantine {
+        Ok(())
+    } else {
+        capture_owners
+            .shutdown(tokio::time::Instant::now() + Duration::from_secs(30))
+            .await
+    };
     if let Err(error) = &capture_result {
         tracing::warn!(%error, "capture originals retain native custody");
     }
@@ -2430,18 +2456,24 @@ pub async fn boot_observing(
     // Attempt originals still need ordinary collector services and gates. Their
     // external root must drain before ordinary finalizer seals those services.
     #[cfg(target_os = "linux")]
-    let attempt_root_result = ordinary_finalizer_root
-        .shutdown_adaptive_attempt_root(
-            &mut adaptive_attempt_root,
-            std::time::Instant::now() + Duration::from_secs(30),
-        )
-        .await;
+    let attempt_root_result = if startup_job_quarantine {
+        Ok(())
+    } else {
+        ordinary_finalizer_root
+            .shutdown_adaptive_attempt_root(
+                &mut adaptive_attempt_root,
+                std::time::Instant::now() + Duration::from_secs(30),
+            )
+            .await
+    };
     #[cfg(target_os = "linux")]
     if let Err(error) = &attempt_root_result {
         tracing::warn!(%error, "adaptive attempt shutdown retains original custody");
     }
     #[cfg(target_os = "linux")]
-    let ordinary_finalizer_result = if attempt_root_result.is_ok() {
+    let ordinary_finalizer_result = if startup_job_quarantine {
+        Ok(())
+    } else if attempt_root_result.is_ok() {
         ordinary_finalizer_root
             .shutdown_ordinary_finalizer(std::time::Instant::now() + Duration::from_secs(30))
             .await
@@ -2452,9 +2484,13 @@ pub async fn boot_observing(
         )
     };
     #[cfg(not(target_os = "linux"))]
-    let ordinary_finalizer_result = ordinary_finalizer_root
-        .shutdown_ordinary_finalizer(std::time::Instant::now() + Duration::from_secs(30))
-        .await;
+    let ordinary_finalizer_result = if startup_job_quarantine {
+        Ok(())
+    } else {
+        ordinary_finalizer_root
+            .shutdown_ordinary_finalizer(std::time::Instant::now() + Duration::from_secs(30))
+            .await
+    };
     if let Err(error) = &ordinary_finalizer_result {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(desktop) = &desktop {

@@ -1155,13 +1155,13 @@ impl Cluster {
         tokio::spawn(self.fence.clone().monitor_loop(shutdown));
     }
 
-    /// Advertise media-relay acquisition, then start the membership
-    /// heartbeat that publishes it. A standalone node has no roster to
-    /// heartbeat into.
-    pub fn start_heartbeat_with_relay(&self) {
+    /// Start the roster heartbeat. A quarantined node does not offer media relay.
+    pub fn start_heartbeat(&self, _media_relay: bool) {
         #[cfg(feature = "cluster")]
         if let Backend::Raft(raft) = &self.backend {
-            raft.membership.register_media_relay_acquisition();
+            if _media_relay {
+                raft.membership.register_media_relay_acquisition();
+            }
             tokio::spawn(raft.membership.clone().heartbeat_loop());
         }
     }

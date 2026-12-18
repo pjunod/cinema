@@ -85,8 +85,16 @@ mod tests {
                 crate::StartupScratchCleanup::Clear,
             )
             .expect("initial clean scratch claim");
-            let retained = dirs.transcode.join("retained-native-entry");
-            std::fs::write(&retained, b"original native bytes").expect("retained fixture");
+            let live_tv = dirs.transcode.join("live-tv").join("live-tv-old");
+            std::fs::create_dir_all(&live_tv).expect("retained Live TV directory");
+            let retained = [
+                dirs.transcode.join("retained-native-entry"),
+                live_tv.join("retained-tv-segment"),
+                dirs.renditions.join("retained-rendition"),
+            ];
+            for path in &retained {
+                std::fs::write(path, b"original native bytes").expect("retained fixture");
+            }
             crate::create_dirs_for_storage_with_protected_policy(
                 &storage,
                 &[],
@@ -94,10 +102,12 @@ mod tests {
                 crate::StartupScratchCleanup::PreserveRecovered,
             )
             .expect("preserve scratch with old obligations");
-            assert_eq!(
-                std::fs::read(&retained).expect("original entry remains"),
-                b"original native bytes"
-            );
+            for path in retained {
+                assert_eq!(
+                    std::fs::read(path).expect("original entry remains"),
+                    b"original native bytes"
+                );
+            }
         }
     }
 

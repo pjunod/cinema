@@ -174,11 +174,29 @@ impl VodServe {
 
     /// `base` is the renditions root directory (created lazily).
     pub fn new(base: PathBuf, store: Arc<dyn Store>) -> Arc<VodServe> {
+        Self::new_for_startup(base, store, true)
+    }
+
+    pub(crate) fn new_for_startup(
+        base: PathBuf,
+        store: Arc<dyn Store>,
+        activate_media: bool,
+    ) -> Arc<VodServe> {
         let runtime_cache = base
             .parent()
             .unwrap_or(base.as_path())
             .join(".runtime-cache");
-        Self::new_configured(base, runtime_cache, store, None, None, None, None, None)
+        Self::new_configured(
+            base,
+            runtime_cache,
+            store,
+            None,
+            None,
+            None,
+            None,
+            None,
+            activate_media,
+        )
     }
 
     /// [`Self::new`] holding the node resource runtime, as the daemon's
@@ -202,6 +220,7 @@ impl VodServe {
             None,
             None,
             resource_runtime,
+            true,
         )
     }
 
@@ -480,6 +499,31 @@ impl VodServe {
         directory: Option<crate::cluster::Directory>,
         resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
     ) -> Arc<VodServe> {
+        Self::new_cluster_for_startup(
+            base,
+            runtime_cache,
+            store,
+            node_id,
+            cluster_index_root,
+            calls,
+            directory,
+            resource_runtime,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_cluster_for_startup(
+        base: PathBuf,
+        runtime_cache: PathBuf,
+        store: Arc<dyn Store>,
+        node_id: String,
+        cluster_index_root: PathBuf,
+        calls: Option<crate::cluster::calls::PeerTransport>,
+        directory: Option<crate::cluster::Directory>,
+        resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
+        activate_media: bool,
+    ) -> Arc<VodServe> {
         Self::new_configured(
             base,
             runtime_cache,
@@ -489,6 +533,7 @@ impl VodServe {
             calls,
             directory,
             resource_runtime,
+            activate_media,
         )
     }
 
@@ -502,14 +547,19 @@ impl VodServe {
         cluster_calls: Option<crate::cluster::calls::PeerTransport>,
         cluster_directory: Option<crate::cluster::Directory>,
         resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
+        activate_media: bool,
     ) -> Arc<VodServe> {
         let mut encoded_generation_scanner = EncodedGenerationScanner::new(base.clone());
-        let obsolete_encoded_generations = encoded_generation_scanner.discover(
-            crate::ffmpeg::encoded_process_identity(),
-            ENCODED_RECONCILE_BATCH,
-            ENCODED_RECONCILE_BATCH,
-            &HashSet::new(),
-        );
+        let obsolete_encoded_generations = if activate_media {
+            encoded_generation_scanner.discover(
+                crate::ffmpeg::encoded_process_identity(),
+                ENCODED_RECONCILE_BATCH,
+                ENCODED_RECONCILE_BATCH,
+                &HashSet::new(),
+            )
+        } else {
+            Vec::new()
+        };
         let rendition_builds = shared::RenditionBuildDirectory::default();
         #[cfg(target_os = "linux")]
         let ordinary_finalizer = Some(Arc::new(Mutex::new(

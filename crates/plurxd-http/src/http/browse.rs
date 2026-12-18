@@ -210,16 +210,20 @@ pub(crate) async fn vod_index_coverage(
             }
         }
     }
-    let cluster_present: std::collections::HashSet<usize> = lookup_slots
-        .into_iter()
-        .zip(
-            state
-                .transcode
-                .cluster_index_availability(&state.catalogue, &lookups)
-                .await,
-        )
-        .filter_map(|(slot, present)| present.then_some(slot))
-        .collect();
+    let cluster_present: std::collections::HashSet<usize> = if state.startup_job_quarantine {
+        std::collections::HashSet::new()
+    } else {
+        lookup_slots
+            .into_iter()
+            .zip(
+                state
+                    .transcode
+                    .cluster_index_availability(&state.catalogue, &lookups)
+                    .await,
+            )
+            .filter_map(|(slot, present)| present.then_some(slot))
+            .collect()
+    };
     let mut coverage = Vec::with_capacity(files.len());
     for (file, (range, _)) in files.iter().zip(prepared) {
         if file.video_codec.is_none() {
@@ -630,21 +634,37 @@ pub async fn item_detail(
         |personal| personal.apply(display.prefs.clone()),
     );
     let convert_setting = display.dv_convert;
-    let availability = state
-        .detail_availability
-        .observe_many(
-            &files
-                .iter()
-                .map(|file| file.path.clone())
-                .collect::<Vec<_>>(),
-        )
-        .await;
+    let availability = if state.startup_job_quarantine {
+        vec![
+            crate::availability::Observation {
+                state: crate::availability::Availability::Unknown,
+                observed_at_ms: None,
+                stat: None,
+            };
+            files.len()
+        ]
+    } else {
+        state
+            .detail_availability
+            .observe_many(
+                &files
+                    .iter()
+                    .map(|file| file.path.clone())
+                    .collect::<Vec<_>>(),
+            )
+            .await
+    };
     let mut file_dtos: Vec<FileDto> = Vec::with_capacity(files.len());
     let mut part_offset_ms = 0_i64;
     let has_video = files
         .iter()
         .any(|file| crate::copyseg::supports(file.video_codec.as_deref()));
-    let have_dovi = has_video && crate::ffmpeg::has_dovi_rpu().await;
+    let have_dovi = has_video
+        && if state.startup_job_quarantine {
+            state.system.dovi_rpu
+        } else {
+            crate::ffmpeg::has_dovi_rpu().await
+        };
     let convert = has_video && convert_setting;
     let mut probes = Vec::with_capacity(files.len());
     let mut probe_bytes = 0_usize;
@@ -930,14 +950,16 @@ pub async fn hubs(
             .map_err(ApiError::from)
     };
     let ((in_progress, next), recent) = tokio::try_join!(progress_rows, recent_rows)?;
-    if let Some(slot) = state
-        .subtitle_models
-        .translation
-        .try_borrow_read_preparation_slot()
-    {
-        state
-            .transcode
-            .offer_predicted_resume(user.id, &in_progress, &state.shutdown, slot);
+    if !state.startup_job_quarantine {
+        if let Some(slot) = state
+            .subtitle_models
+            .translation
+            .try_borrow_read_preparation_slot()
+        {
+            state
+                .transcode
+                .offer_predicted_resume(user.id, &in_progress, &state.shutdown, slot);
+        }
     }
     let mut continue_watching: Vec<ItemDto> =
         in_progress.into_iter().map(in_progress_dto).collect();
@@ -1209,6 +1231,61 @@ mod tests {
         .await
         .expect("detail");
         serde_json::to_value(body).expect("body")
+    }
+
+    #[tokio::test]
+    async fn quarantined_item_detail_still_requires_auth_and_uses_catalogue_facts() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let mut page = index_page(1, true).await;
+        page.state.startup_job_quarantine = true;
+        let token = "quarantined-detail-token";
+        page.state
+            .store
+            .create_token(&plurx_core::auth::hash_token(token), page.user.id, None)
+            .await
+            .expect("test token");
+        let app = crate::http::router(page.state);
+        let shell = app
+            .clone()
+            .oneshot(Request::builder().uri("/web/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(shell.status(), StatusCode::OK);
+        assert!(shell.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html"));
+        let item = format!("/api/v1/items/{}", page.item);
+        let unauthenticated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(item.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(item)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let detail: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(detail["item"]["title"], "detail fixture");
+        assert_eq!(detail["files"][0]["availability"], "unknown");
     }
 
     #[tokio::test]

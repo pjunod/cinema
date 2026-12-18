@@ -57,6 +57,7 @@ pub(crate) mod internal_media;
 pub(crate) mod internal_media_sessions;
 mod items;
 mod jellyfin;
+mod job_quarantine;
 mod offload;
 pub(crate) use jellyfin::{
     standard_port_app as jellyfin_standard_port_app, StandardPort as JellyfinStandardPort,
@@ -2550,6 +2551,8 @@ pub fn router(state: AppState) -> Router {
         .without_v07_checks()
         // `/` serves the web app for browsers, Plex capabilities for Plex clients.
         .route("/", get(root_dispatch))
+        .route("/web", get(web::index))
+        .route("/web/", get(web::index))
         .route("/assets/cluster-panel.js", get(web::cluster_panel_js))
         .route("/assets/playback-policy.js", get(web::playback_policy_js))
         .route("/assets/playback-control.js", get(web::playback_control_js))
@@ -2785,7 +2788,7 @@ pub fn router(state: AppState) -> Router {
         )
         .merge(shared_source_playback::internal_forwarding_router());
 
-    Router::new()
+    let routes = Router::new()
         // Also opted out of the v0.7 checks so the merged Plex `:` routes pass.
         .without_v07_checks()
         .nest("/api/v1", api)
@@ -2795,7 +2798,13 @@ pub fn router(state: AppState) -> Router {
         .merge(jellyfin_json)
         .merge(plex_routes)
         .merge(public_short)
-        .merge(public_media)
+        .merge(public_media);
+    let routes = if state.startup_job_quarantine {
+        routes.layer(axum::middleware::from_fn(job_quarantine::guard))
+    } else {
+        routes
+    };
+    routes
         // Never put capability credentials or query-string tokens in a span.
         // HLS session ids and offline media tokens are bearer credentials even
         // though they live in the path; query strings can also contain Plex

@@ -90,6 +90,8 @@ pub struct AppState {
     /// None means unsupported/unconfigured custody, NEVER zero resource usage.
     pub(crate) resource_runtime:
         Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
+    /// Original job custody at boot requires this process to serve without media workers.
+    pub(crate) startup_job_quarantine: bool,
     /// Addressed-node HTTPS intent and the actually loaded public identity.
     pub(crate) https: Option<Arc<crate::https::Control>>,
     pub store: Arc<dyn Store>,
@@ -507,6 +509,10 @@ impl AppState {
             credential_key_path,
             backup_source,
         } = config;
+        let startup_job_quarantine =
+            crate::vodserve::resource_startup::requires_startup_job_quarantine(
+                resource_runtime.as_deref(),
+            );
         let copy_observation_dir = (!data_dir.as_os_str().is_empty())
             .then(|| data_dir.join("copy-ranges").join("observations"));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -605,11 +611,12 @@ impl AppState {
             Arc::clone(&store),
         );
         let transcode = Arc::new(
-            TranscodeManager::new(
+            TranscodeManager::new_for_startup(
                 Arc::clone(&store),
                 transcode_dir,
                 encoder_caps,
                 system.tone_map.selected(),
+                !startup_job_quarantine,
             )
             .with_build_label(crate::version::BUILD)
             .with_source_identity(node_id.clone(), sharing.accepted_drivers.boot_id())
@@ -638,7 +645,7 @@ impl AppState {
                     .tone_map
                     .parity(plurx_core::transcode::Pipeline::VtToneMapMetal),
             )
-            .with_cache_layout(
+            .with_cache_layout_for_startup(
                 cache_dir.clone(),
                 runtime_cache.clone(),
                 subs_dir.clone(),
@@ -648,6 +655,7 @@ impl AppState {
                 Some(cluster.calls()),
                 Some(cluster.directory()),
                 resource_runtime.clone(),
+                !startup_job_quarantine,
             )
             .with_subtitle_jobs(jobs.clone())
             .with_serving_authority(cluster.authority())
@@ -715,7 +723,7 @@ impl AppState {
         let cache_only_admin_proofs =
             crate::http::CacheOnlyAdminProofCache::new(cluster.role().is_clustered());
         let live_tv_peers = cluster.calls();
-        let live_tv = crate::live_tv::LiveTvManager::new(
+        let live_tv = crate::live_tv::LiveTvManager::new_for_startup(
             Arc::clone(&store),
             Arc::clone(&system),
             transcode.clone(),
@@ -723,6 +731,7 @@ impl AppState {
             node_id.clone(),
             live_tv_scratch,
             runtime_cache.join("live-tv"),
+            !startup_job_quarantine,
         );
         live_tv.set_settings_changes(settings_changes.clone());
         live_tv.set_applied_view(applied.clone());
@@ -730,6 +739,7 @@ impl AppState {
 
         AppState {
             resource_runtime,
+            startup_job_quarantine,
             https: None,
             store,
             sharing,

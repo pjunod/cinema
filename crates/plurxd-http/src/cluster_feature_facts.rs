@@ -49,6 +49,9 @@ const ADMISSION_REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_
 /// handles, kernel tasks or scratch by design and remote adaptive placement
 /// does not run there, so there is no verdict to judge the node on.
 pub(crate) fn local_admission(state: &crate::state::AppState) -> Option<NodeAdmission> {
+    if state.startup_job_quarantine {
+        return Some(NodeAdmission::default());
+    }
     crate::media_pool::local_admission_from(state.resource_runtime.as_deref())
 }
 

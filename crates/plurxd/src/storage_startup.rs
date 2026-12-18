@@ -504,7 +504,9 @@ pub(super) fn create_dirs_for_config_with_runtime(
     // The recovered inventory's path strings are advisory for this decision:
     // even one unknown native effect can share an alias with scratch. Keep the
     // entire managed scratch root until its original obligation is settled.
-    let cleanup = if runtime.is_some_and(|runtime| runtime.has_recovered_obligations()) {
+    let cleanup = if runtime.is_some_and(|runtime| runtime.has_recovered_obligations())
+        || crate::vodserve::resource_startup::requires_startup_job_quarantine(runtime)
+    {
         StartupScratchCleanup::PreserveRecovered
     } else {
         StartupScratchCleanup::Clear

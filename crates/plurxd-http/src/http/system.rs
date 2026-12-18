@@ -71,7 +71,8 @@ pub(crate) async fn discovery_eligibility(
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(crate::discovery::Eligibility {
-            advertise: crate::discovery::visible(state.cluster.role().standing),
+            advertise: !state.startup_job_quarantine
+                && crate::discovery::visible(state.cluster.role().standing),
         }),
     )
 }

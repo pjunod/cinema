@@ -128,6 +128,7 @@ pub struct NodeResourceRuntime {
     finite_policy: Mutex<finite_policy::FinitePolicyRegistry>,
     recovered_bindings: BTreeMap<Uuid, ReservationBinding>,
     quarantined_extinct_copies: BTreeSet<Uuid>,
+    startup_recovery_unresolved: bool,
     // Original restored census custody exists before native imports can open.
     // Only installation of that obligation's runtime placeholder takes it.
     #[cfg_attr(
@@ -261,6 +262,7 @@ impl NodeResourceRuntime {
             finite_policy: Mutex::new(finite_policy::FinitePolicyRegistry::default()),
             recovered_bindings,
             quarantined_extinct_copies,
+            startup_recovery_unresolved: false,
             recovered_inventory: Mutex::new(recovered_inventory),
             #[cfg(target_os = "linux")]
             recovered_s: Mutex::new(BTreeMap::new()),
@@ -315,6 +317,58 @@ impl NodeResourceRuntime {
                 .begin_recovered_r_imports(Instant::now() + std::time::Duration::from_secs(30))?;
         }
         Ok(runtime)
+    }
+
+    /// Open the authoritative journal, then separately attempt to import native
+    /// owners. A missing physical proof after valid replay leaves the original
+    /// accounting in custody and prevents media activation on this boot.
+    pub fn open_for_daemon_startup(
+        options: OpenOptions,
+        root: PathBuf,
+    ) -> Result<Self, RuntimeOpenError> {
+        let runtime = Self::open_for_rendition_root(options, Some(root))?;
+        #[cfg(target_os = "linux")]
+        let mut runtime = runtime;
+        #[cfg(target_os = "linux")]
+        {
+            let import = runtime
+                .begin_recovered_s_imports(Instant::now() + std::time::Duration::from_secs(30))
+                .and_then(|()| {
+                    runtime.begin_recovered_r_imports(
+                        Instant::now() + std::time::Duration::from_secs(30),
+                    )
+                });
+            runtime.keep_unresolved_startup_recovery(import)?;
+        }
+        Ok(runtime)
+    }
+
+    pub async fn reconcile_daemon_startup(&mut self) -> Result<(), RuntimeOpenError> {
+        if !self.startup_recovery_unresolved {
+            let result = self.reconcile_startup_recovery().await;
+            self.keep_unresolved_startup_recovery(result)?;
+        }
+        Ok(())
+    }
+
+    pub fn requires_startup_job_quarantine(&self) -> bool {
+        self.startup_recovery_unresolved
+            || self.has_unreconciled_custody_outside_rolling_copy_quarantine()
+    }
+
+    fn keep_unresolved_startup_recovery(
+        &mut self,
+        result: Result<(), RuntimeOpenError>,
+    ) -> Result<(), RuntimeOpenError> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) if self.has_recovered_obligations() && error.can_retain_custody() => {
+                self.startup_recovery_unresolved = true;
+                tracing::warn!(%error, "native job recovery remains unresolved");
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn accounting(&self) -> Result<LedgerSnapshot, AdmissionRefusal> {
@@ -397,7 +451,7 @@ impl NodeResourceRuntime {
     }
 
     /// Complete only the supported exact recovery operations before ordinary
-    /// cleanup/serving. Unknown old domains remain fully held and refuse startup.
+    /// cleanup/serving. Unknown old domains remain fully held.
     pub async fn reconcile_startup_recovery(&self) -> Result<(), RuntimeOpenError> {
         #[cfg(target_os = "linux")]
         {
@@ -464,6 +518,20 @@ pub enum RuntimeOpenError {
     Accounting(AdmissionRefusal),
     #[error("unreconciled physical resource custody prevents cleanup and competing startup work")]
     Unreconciled,
+}
+
+impl RuntimeOpenError {
+    fn can_retain_custody(&self) -> bool {
+        use crate::resource_custody::ErrorKind;
+
+        match self {
+            Self::Accounting(_) => true,
+            Self::Custody(error) => matches!(
+                error.kind,
+                ErrorKind::Conflict | ErrorKind::QueueFull | ErrorKind::Deadline
+            ),
+        }
+    }
 }
 
 impl From<AdmissionRefusal> for RuntimeOpenError {

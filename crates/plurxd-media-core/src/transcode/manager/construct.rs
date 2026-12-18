@@ -1,5 +1,15 @@
 use super::*;
 
+fn create_runtime_cache(path: &std::path::Path) {
+    if let Err(err) = std::fs::create_dir_all(path) {
+        tracing::warn!(
+            target: "plurxd::transcode",
+            path = %path.display(),
+            "could not create ffmpeg runtime cache: {err}"
+        );
+    }
+}
+
 struct HeavyTurnWait<'a>(&'a tokio::sync::watch::Sender<usize>);
 
 impl Drop for HeavyTurnWait<'_> {
@@ -170,18 +180,26 @@ impl TranscodeManager {
         caps: EncoderCaps,
         pipeline: Pipeline,
     ) -> Self {
+        Self::new_for_startup(store, work_dir, caps, pipeline, true)
+    }
+
+    /// Construct the managers required by the HTTP state. A quarantined boot
+    /// leaves the transcode tree untouched and does not inspect old renditions.
+    pub fn new_for_startup(
+        store: Arc<dyn Store>,
+        work_dir: PathBuf,
+        caps: EncoderCaps,
+        pipeline: Pipeline,
+        activate_media: bool,
+    ) -> Self {
         // Managers without a finished-transcode cache (mainly tests and
         // embedded uses) still get a writable location without reaching
         // outside their scratch root. `with_cache` moves this beside the
         // persistent caches in a normal daemon.
         let runtime_cache = work_dir.join(".runtime-cache");
         let subtitle_cache = work_dir.join(".subtitle-cache");
-        if let Err(err) = std::fs::create_dir_all(&runtime_cache) {
-            tracing::warn!(
-                target: "plurxd::transcode",
-                path = %runtime_cache.display(),
-                "could not create ffmpeg runtime cache: {err}"
-            );
+        if activate_media {
+            create_runtime_cache(&runtime_cache);
         }
         let macos_video_probe = Arc::new(crate::macos_video::MacosVideoProbe::new(
             runtime_cache.clone(),
@@ -203,7 +221,11 @@ impl TranscodeManager {
             source_workers: source_actor::SourceWorkerRegistry::default(),
             #[cfg(target_os = "linux")]
             local_direct_owners: local_direct::LocalDirectOwners::default(),
-            vod: crate::vodserve::VodServe::new(work_dir.join("renditions"), Arc::clone(&store)),
+            vod: crate::vodserve::VodServe::new_for_startup(
+                work_dir.join("renditions"),
+                Arc::clone(&store),
+                activate_media,
+            ),
             #[cfg(target_os = "linux")]
             resource_runtime: None,
             store,
@@ -212,7 +234,9 @@ impl TranscodeManager {
             native_fel_head: Mutex::new(None),
             #[cfg(target_os = "linux")]
             native_fel_target: std::sync::Mutex::new(
-                super::manager_native_fel::FelHeadTarget::load(&runtime_cache),
+                activate_media
+                    .then(|| super::manager_native_fel::FelHeadTarget::load(&runtime_cache))
+                    .flatten(),
             ),
             #[cfg(target_os = "linux")]
             native_fel_backend: std::sync::Mutex::new(None),
@@ -526,6 +550,33 @@ impl TranscodeManager {
     /// legacy child is a relocation symlink.
     #[allow(clippy::too_many_arguments)]
     pub fn with_cache_layout(
+        self,
+        cache_dir: PathBuf,
+        runtime_cache: PathBuf,
+        subtitle_cache: PathBuf,
+        rendition_cache: PathBuf,
+        ffmpeg_build: String,
+        node_id: String,
+        cluster_calls: Option<crate::cluster::calls::PeerTransport>,
+        cluster_directory: Option<crate::cluster::Directory>,
+        resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
+    ) -> Self {
+        self.with_cache_layout_for_startup(
+            cache_dir,
+            runtime_cache,
+            subtitle_cache,
+            rendition_cache,
+            ffmpeg_build,
+            node_id,
+            cluster_calls,
+            cluster_directory,
+            resource_runtime,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_cache_layout_for_startup(
         mut self,
         cache_dir: PathBuf,
         runtime_cache: PathBuf,
@@ -536,6 +587,7 @@ impl TranscodeManager {
         cluster_calls: Option<crate::cluster::calls::PeerTransport>,
         cluster_directory: Option<crate::cluster::Directory>,
         resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
+        activate_media: bool,
     ) -> Self {
         self.runtime_cache = runtime_cache;
         self.macos_video_probe =
@@ -550,7 +602,7 @@ impl TranscodeManager {
         // Renditions are durable state — admitted ones are the copy cache the
         // plan promises — so they live beside the persistent caches rather
         // than in scratch. Replaced before serving starts, like the caches.
-        self.vod = crate::vodserve::VodServe::new_cluster_with_runtime(
+        self.vod = crate::vodserve::VodServe::new_cluster_for_startup(
             rendition_cache,
             self.runtime_cache.clone(),
             Arc::clone(&self.store),
@@ -559,13 +611,10 @@ impl TranscodeManager {
             cluster_calls,
             cluster_directory,
             resource_runtime,
+            activate_media,
         );
-        if let Err(err) = std::fs::create_dir_all(&self.runtime_cache) {
-            tracing::warn!(
-                target: "plurxd::transcode",
-                path = %self.runtime_cache.display(),
-                "could not create ffmpeg runtime cache: {err}"
-            );
+        if activate_media {
+            create_runtime_cache(&self.runtime_cache);
         }
         if let Some(identity) = &self.source_identity {
             self.vod.set_source_identity(identity.clone());
