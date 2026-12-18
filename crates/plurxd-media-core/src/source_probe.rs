@@ -173,20 +173,39 @@ async fn snapshot(path: &Path) -> Option<(i64, i64)> {
     .ok()?;
     Some((size, mtime))
 }
-/// Keep the current lane owner polled while a higher-priority admission waits.
-/// Pressure retires that owner before the pending admission can acquire its lane.
+/// Keep the lane's lower occupants (an F+ fit, a DV levels or audio
+/// equivalence read, an HDR10+ generation scan) polled while a playback
+/// admission waits for the node's heavy permit one of them holds. Pressure
+/// retires them all before the pending admission can take the permit: they
+/// are futures only the lane polls, so a holder left unpolled would keep the
+/// permit until the admission gave up.
 #[cfg(target_os = "linux")]
 async fn drive_playback_admission<T>(
     admission: impl std::future::Future<Output = T>,
     pressure: impl std::future::Future<Output = ()>,
     refit: &mut Option<refit_work::RefitTask>,
+    levels: &mut Option<levels_work::LevelsTask>,
+    hdr10plus: &mut Option<hdr10plus_work::Hdr10PlusTask>,
     shutdown: &CancellationToken,
 ) -> Option<T> {
     tokio::pin!(admission, pressure);
+    let mut pressed = false;
     loop {
-        let has_refit = refit.is_some();
+        let occupied = refit.is_some() || levels.is_some() || hdr10plus.is_some();
         let fit = async {
             match refit.as_mut() {
+                Some(work) => work.work.as_mut().await,
+                None => std::future::pending().await,
+            }
+        };
+        let read = async {
+            match levels.as_mut() {
+                Some(work) => work.work.as_mut().await,
+                None => std::future::pending().await,
+            }
+        };
+        let generation = async {
+            match hdr10plus.as_mut() {
                 Some(work) => work.work.as_mut().await,
                 None => std::future::pending().await,
             }
@@ -194,14 +213,35 @@ async fn drive_playback_admission<T>(
         tokio::select! {
             result = &mut admission => return Some(result),
             _ = fit => { refit.take(); }
-            () = &mut pressure, if has_refit => {
-                if let Some(work) = refit.take() { work.stop().await; }
+            _ = read => { levels.take(); }
+            _ = generation => { hdr10plus.take(); }
+            () = &mut pressure, if occupied && !pressed => {
+                pressed = true;
+                retire_lower_occupants(refit, levels, hdr10plus).await;
             }
             () = shutdown.cancelled() => {
-                if let Some(work) = refit.take() { work.stop().await; }
+                retire_lower_occupants(refit, levels, hdr10plus).await;
                 return None;
             }
         }
+    }
+}
+
+/// Stop and reap every lower occupant of the lane.
+#[cfg(target_os = "linux")]
+async fn retire_lower_occupants(
+    refit: &mut Option<refit_work::RefitTask>,
+    levels: &mut Option<levels_work::LevelsTask>,
+    hdr10plus: &mut Option<hdr10plus_work::Hdr10PlusTask>,
+) {
+    if let Some(work) = refit.take() {
+        work.stop().await;
+    }
+    if let Some(work) = levels.take() {
+        work.stop().await;
+    }
+    if let Some(work) = hdr10plus.take() {
+        work.stop().await;
     }
 }
 
@@ -331,7 +371,16 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     title_work::TitleDispatch::Playback,
                 )
             });
-            match drive_playback_admission(admission, requested, &mut refit, &shutdown).await {
+            match drive_playback_admission(
+                admission,
+                requested,
+                &mut refit,
+                &mut levels,
+                &mut hdr10plus,
+                &shutdown,
+            )
+            .await
+            {
                 Some(Ok(work)) => title = work,
                 Some(Err(error)) => {
                     tracing::warn!(%error,"playback qualification demand unavailable")
@@ -1654,7 +1703,9 @@ mod tests {
         let shutdown = CancellationToken::new();
         let admitted = tokio::time::timeout(
             Duration::from_secs(1),
-            drive_playback_admission(admission, requested, &mut refit, &shutdown),
+            drive_playback_admission(
+                admission, requested, &mut refit, &mut None, &mut None, &shutdown,
+            ),
         )
         .await
         .expect("admission cannot wait behind an unpolled fit")
@@ -1663,6 +1714,64 @@ mod tests {
             .await
             .expect("fit physically completed before successor");
         assert!(refit.is_none());
+        drop(admitted);
+    }
+
+    /// An HDR10+ generation scan holds the node's heavy permit for its turn.
+    /// A playback admission waiting for that permit retires the scan (its
+    /// progress is kept) instead of waiting out the turn behind a future
+    /// nobody polls.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn playback_admission_reaps_the_hdr10plus_scan_that_holds_the_permit() {
+        let heavy = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = Arc::clone(&heavy)
+            .acquire_owned()
+            .await
+            .expect("scan permit");
+        let cancel = CancellationToken::new();
+        let stopped = cancel.clone();
+        let (reaped, observed) = tokio::sync::oneshot::channel();
+        let scan = async move {
+            stopped.cancelled().await;
+            drop(held);
+            reaped.send(()).expect("reap observed");
+            true
+        };
+        let mut hdr10plus = Some(hdr10plus_work::Hdr10PlusTask::owned_lane_fixture(
+            Box::pin(scan),
+            cancel,
+        ));
+        let (waiters, mut pressure) = tokio::sync::watch::channel(0usize);
+        let admission = async {
+            waiters.send_replace(1);
+            heavy
+                .acquire_owned()
+                .await
+                .expect("qualified successor permit")
+        };
+        let requested = async {
+            pressure.wait_for(|n| *n > 0).await.expect("pressure");
+        };
+        let shutdown = CancellationToken::new();
+        let admitted = tokio::time::timeout(
+            Duration::from_secs(1),
+            drive_playback_admission(
+                admission,
+                requested,
+                &mut None,
+                &mut None,
+                &mut hdr10plus,
+                &shutdown,
+            ),
+        )
+        .await
+        .expect("admission cannot wait behind an unpolled scan")
+        .expect("not shut down");
+        observed
+            .await
+            .expect("scan physically completed before successor");
+        assert!(hdr10plus.is_none());
         drop(admitted);
     }
 

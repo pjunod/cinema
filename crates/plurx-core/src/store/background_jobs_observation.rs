@@ -338,18 +338,14 @@ pub fn job_group(kind: &str) -> &'static str {
 pub fn kind_supports_retry(kind: &str) -> bool {
     matches!(
         kind,
-        "transcode_prepare"
-            | "fragment_index_build"
-            | "artifact_hydrate"
-            | "dv_refit"
-            | "hdr10plus_generation"
+        "transcode_prepare" | "fragment_index_build" | "artifact_hydrate" | "dv_refit"
     )
 }
 
 /// [`kind_supports_retry`] as a SQL list, for `kind IN ...`; a test holds
 /// the two equal for every kind.
 pub(crate) const RETRYABLE_KINDS_SQL: &str =
-    "('transcode_prepare','fragment_index_build','artifact_hydrate','dv_refit','hdr10plus_generation')";
+    "('transcode_prepare','fragment_index_build','artifact_hydrate','dv_refit')";
 
 /// [`job_group`] as a SQL expression over the kind column `$kind`.
 macro_rules! job_group_sql {

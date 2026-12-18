@@ -7245,7 +7245,6 @@ LIMIT 1
             JobPayload::TranscodePrepare { .. }
                 | JobPayload::ArtifactHydrate { .. }
                 | JobPayload::DvRefit { .. }
-                | JobPayload::Hdr10plusGeneration { .. }
         ) {
             return Err(invalid("retry requires a domain generation adapter"));
         }

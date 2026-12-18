@@ -12,6 +12,7 @@ use plurx_core::domain::MediaFile;
 use plurx_core::hdr10plus_gen::ShotMark;
 use plurx_core::transcode::hdr10plus_scan::{
     parse_rpu_listing, proxy_decode_args, proxy_size, rpu_marks, GeneratedShot, GenerationScan,
+    PixelStart,
 };
 use plurx_core::transcode::vod_hdr10plus::metadata_span_reads;
 use plurx_core::transcode::VodSourceClock;
@@ -36,6 +37,24 @@ const RPU_READ_CEILING: std::time::Duration =
     std::time::Duration::from_secs(6 * RPU_SPAN_SECONDS as u64);
 
 /// The absolute index of the file's first video stream, from its probe.
+/// The video stream's first presentation time in seconds, as the probe
+/// gave it; 0 when it gave none.
+fn stream_start_seconds(probe_json: &str, stream: usize) -> f64 {
+    serde_json::from_str::<serde_json::Value>(probe_json)
+        .ok()
+        .and_then(|document| {
+            document["streams"]
+                .as_array()?
+                .iter()
+                .find(|entry| entry["index"].as_u64() == Some(stream as u64))?["start_time"]
+                .as_str()?
+                .parse::<f64>()
+                .ok()
+        })
+        .filter(|start| start.is_finite())
+        .unwrap_or(0.0)
+}
+
 pub(crate) fn video_stream_index(probe_json: &str) -> Option<usize> {
     let document: serde_json::Value = serde_json::from_str(probe_json).ok()?;
     document["streams"]
@@ -62,12 +81,17 @@ pub enum ScanError {
     /// overran its ceiling. Nothing is recorded, and the walk leaves that
     /// device alone for a while rather than starting another title on it.
     Starved(String),
+    /// The scan kept its progress and ended its turn: the lane offers the
+    /// node's background read to every other kind of work first, then the
+    /// scan resumes where it stopped. Nothing is recorded.
+    Yielded,
 }
 
 impl std::fmt::Display for ScanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Title(why) | Self::Transient(why) | Self::Starved(why) => f.write_str(why),
+            Self::Yielded => f.write_str("the scan ended its turn"),
         }
     }
 }
@@ -163,19 +187,27 @@ pub(crate) async fn title_identity(path: &Path) -> std::io::Result<((i64, i64), 
 /// A decode that delivers no frame for this long has stalled.
 const PIXEL_READ_STALL: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// A scan's RPU spans, kept on this node as they finish, so a scan that is
-/// interrupted (a starved disk, a restart, a lost lease) resumes at its next
-/// span instead of reading the title again from the start.
+/// A scan's progress, kept on this node as it is made, so a scan that is
+/// interrupted (its turn ended, a starved disk, a restart, a lost lease)
+/// resumes where it stopped instead of reading the title again from the
+/// start: RPU spans, then the pixel read's finished shots.
 ///
 /// The file is append-only: each finished span appends its pictures and then
-/// a `done` line, and a load keeps only what a `done` line closed, so a write
-/// cut short by a crash costs that span and nothing more. It is fenced to the
+/// a `done` line; each pixel checkpoint appends the shots it closed and then
+/// a `pixels` line. A load keeps only what such a line closed, so a write
+/// cut short by a crash costs that step and nothing more. It is fenced to the
 /// title's identity and the scan version, and it is node-local scratch: a
 /// scan that moves to another node starts over there, which is correct, only
 /// slower.
 pub(crate) struct Resume {
     path: std::path::PathBuf,
     fence: String,
+    /// Film seconds of pixels a turn reads before it keeps its shots and
+    /// ends.
+    pixel_turn: f64,
+    /// The file's length up to its last closed step, as this scan last read
+    /// or wrote it.
+    committed: std::sync::atomic::AtomicU64,
 }
 
 /// What a [`Resume`] file held.
@@ -185,6 +217,22 @@ pub(crate) struct Resumed {
     pub(crate) next_span: u32,
     pub(crate) time_base: Option<(u32, u32)>,
     pub(crate) pictures: BTreeMap<i64, Option<ShotMark>>,
+    /// The picture the pixel read resumes at, the first of a shot; 0 for
+    /// none kept.
+    pub(crate) pixel_frame: usize,
+    /// The shots the pixel read closed before `pixel_frame`.
+    pub(crate) shots: Vec<GeneratedShot>,
+    /// The file's length up to its last closed step: anything after it was
+    /// cut short, and the next write replaces it.
+    pub(crate) committed_len: u64,
+}
+
+/// Lines of a step not yet closed.
+#[derive(Default)]
+struct Pending {
+    base: Option<(u32, u32)>,
+    pictures: Vec<(i64, Option<ShotMark>)>,
+    shots: Vec<GeneratedShot>,
 }
 
 const RESUME_MAGIC: &str = "plurx-hdr10plus-scan-progress 1";
@@ -194,71 +242,134 @@ impl Resume {
         Self {
             path: dir.join(format!("{file_id}.progress")),
             fence: format!("{file_id} {size} {mtime} {version}"),
+            pixel_turn: RPU_SPAN_SECONDS,
+            committed: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    fn with_pixel_turn(mut self, seconds: f64) -> Self {
+        self.pixel_turn = seconds;
+        self
     }
 
     /// What earlier attempts finished, or nothing for a missing, foreign or
     /// damaged file.
     pub(crate) async fn load(&self) -> Resumed {
-        let Ok(text) = tokio::fs::read_to_string(&self.path).await else {
-            return Resumed::default();
+        let resumed = match tokio::fs::read_to_string(&self.path).await {
+            Ok(text) => Self::parse(&text, &self.fence).unwrap_or_default(),
+            Err(_) => Resumed::default(),
         };
-        Self::parse(&text, &self.fence).unwrap_or_default()
+        self.committed
+            .store(resumed.committed_len, std::sync::atomic::Ordering::Relaxed);
+        resumed
     }
 
     fn parse(text: &str, fence: &str) -> Option<Resumed> {
-        let mut lines = text.lines();
-        if lines.next()? != RESUME_MAGIC || lines.next()? != fence {
+        let mut lines = text.split_inclusive('\n');
+        let magic = lines.next()?;
+        let named = lines.next()?;
+        if magic.strip_suffix('\n')? != RESUME_MAGIC || named.strip_suffix('\n')? != fence {
             return None;
         }
-        let mut done = Resumed::default();
-        let mut pending = Vec::new();
-        let mut pending_base = None;
+        let mut offset = magic.len() + named.len();
+        let mut done = Resumed {
+            committed_len: offset as u64,
+            ..Resumed::default()
+        };
+        let mut pending = Pending::default();
         for line in lines {
-            let mut fields = line.split(' ');
-            match fields.next()? {
-                "base" => {
-                    let num = fields.next()?.parse().ok()?;
-                    let den = fields.next()?.parse().ok()?;
-                    pending_base = Some((num, den));
-                }
-                "p" => {
-                    let pts: i64 = fields.next()?.parse().ok()?;
-                    let mark = match fields.next()? {
-                        "-" => None,
-                        refresh => {
-                            let refresh = refresh == "1";
-                            let level1 = match fields.next()? {
-                                "-" => None,
-                                min => Some((
-                                    min.parse().ok()?,
-                                    fields.next()?.parse().ok()?,
-                                    fields.next()?.parse().ok()?,
-                                )),
-                            };
-                            Some(ShotMark { level1, refresh })
-                        }
-                    };
-                    pending.push((pts, mark));
-                }
-                "done" => {
-                    let span: u32 = fields.next()?.parse().ok()?;
-                    if span != done.next_span {
-                        return Some(done);
-                    }
-                    if done.time_base.is_none() {
-                        done.time_base = pending_base;
-                    }
-                    pending_base = None;
-                    for (pts, mark) in pending.drain(..) {
-                        merge_picture(&mut done.pictures, pts, mark);
-                    }
-                    done.next_span = span + 1;
-                }
-                _ => return Some(done),
+            offset += line.len();
+            // A line without its end was cut short.
+            let Some(line) = line.strip_suffix('\n') else {
+                break;
+            };
+            match Self::parse_line(line, &mut done, &mut pending) {
+                Some(true) => done.committed_len = offset as u64,
+                Some(false) => {}
+                None => break,
             }
         }
         Some(done)
+    }
+
+    /// Fold one line in: `Some(true)` when it closes a step, `Some(false)`
+    /// for a line of a step still open, `None` where the record stops being
+    /// usable.
+    fn parse_line(line: &str, done: &mut Resumed, pending: &mut Pending) -> Option<bool> {
+        let mut fields = line.split(' ');
+        match fields.next()? {
+            "base" => {
+                let num = fields.next()?.parse().ok()?;
+                let den = fields.next()?.parse().ok()?;
+                pending.base = Some((num, den));
+                Some(false)
+            }
+            "p" => {
+                let pts: i64 = fields.next()?.parse().ok()?;
+                let mark = match fields.next()? {
+                    "-" => None,
+                    refresh => {
+                        let refresh = refresh == "1";
+                        let level1 = match fields.next()? {
+                            "-" => None,
+                            min => Some((
+                                min.parse().ok()?,
+                                fields.next()?.parse().ok()?,
+                                fields.next()?.parse().ok()?,
+                            )),
+                        };
+                        Some(ShotMark { level1, refresh })
+                    }
+                };
+                pending.pictures.push((pts, mark));
+                Some(false)
+            }
+            "done" => {
+                let span: u32 = fields.next()?.parse().ok()?;
+                if span != done.next_span {
+                    return None;
+                }
+                if done.time_base.is_none() {
+                    done.time_base = pending.base;
+                }
+                pending.base = None;
+                for (pts, mark) in pending.pictures.drain(..) {
+                    merge_picture(&mut done.pictures, pts, mark);
+                }
+                done.next_span = span + 1;
+                Some(true)
+            }
+            "shot" => {
+                let first_pts = fields.next()?.parse().ok()?;
+                let end_pts = fields.next()?.parse().ok()?;
+                let payload = hex::decode(fields.next()?).ok()?;
+                pending.shots.push(GeneratedShot {
+                    first_pts,
+                    end_pts,
+                    payload,
+                });
+                Some(false)
+            }
+            "pixels" => {
+                let frame: usize = fields.next()?.parse().ok()?;
+                let shots: usize = fields.next()?.parse().ok()?;
+                if done.shots.len() + pending.shots.len() != shots || frame <= done.pixel_frame {
+                    return None;
+                }
+                done.shots.append(&mut pending.shots);
+                done.pixel_frame = frame;
+                Some(true)
+            }
+            // A pixel read that starts over drops what earlier ones kept.
+            "pixels-reset" => {
+                pending.shots.clear();
+                done.shots.clear();
+                done.pixel_frame = 0;
+                Some(true)
+            }
+            _ => None,
+        }
     }
 
     fn span_text(
@@ -302,20 +413,71 @@ impl Resume {
         time_base: (u32, u32),
         pictures: &[(i64, Option<ShotMark>)],
     ) -> std::io::Result<()> {
+        let text = self.span_text(span, time_base, pictures);
+        if span != 0 {
+            return self.append(&text).await;
+        }
         use tokio::io::AsyncWriteExt;
         if let Some(dir) = self.path.parent() {
             tokio::fs::create_dir_all(dir).await?;
         }
-        let text = self.span_text(span, time_base, pictures);
+        let mut file = tokio::fs::File::create(&self.path).await?;
+        file.write_all(text.as_bytes()).await?;
+        file.flush().await?;
+        self.committed
+            .store(text.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Add a closed step after the last one, dropping anything a write cut
+    /// short after it.
+    async fn append(&self, text: &str) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
         let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
             .write(true)
-            .append(span != 0)
-            .truncate(span == 0)
             .open(&self.path)
             .await?;
+        let at = self
+            .committed
+            .load(Ordering::Relaxed)
+            .min(file.metadata().await?.len());
+        file.set_len(at).await?;
+        file.seek(std::io::SeekFrom::Start(at)).await?;
         file.write_all(text.as_bytes()).await?;
-        file.flush().await
+        file.flush().await?;
+        self.committed
+            .store(at + text.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Record a pixel checkpoint: the shots closed since the last one, and
+    /// the picture the next read starts at.
+    async fn finish_pixels(
+        &self,
+        frame: usize,
+        total: usize,
+        new: &[GeneratedShot],
+    ) -> std::io::Result<()> {
+        use std::fmt::Write;
+        let mut text = String::new();
+        for shot in new {
+            let _ = writeln!(
+                text,
+                "shot {} {} {}",
+                shot.first_pts,
+                shot.end_pts,
+                hex::encode(&shot.payload)
+            );
+        }
+        let _ = writeln!(text, "pixels {frame} {total}");
+        self.append(&text).await
+    }
+
+    /// Drop the pixel read's kept shots: it starts over from the first
+    /// picture.
+    async fn reset_pixels(&self) -> std::io::Result<()> {
+        self.append("pixels-reset\n").await
     }
 
     /// Forget the scan: it finished, or its title was judged.
@@ -550,62 +712,67 @@ pub(crate) async fn scan_title(
     }
     let duration = title.duration_ms as f64 / 1_000.0;
 
-    // 0. A title with HDR10+ of its own carries that, never a generated
-    // message: the scan labels a Dolby Vision title by its Dolby Vision
-    // profile, so its own HDR10+ is looked for here.
-    let own = |url: &str| {
-        plurx_core::transcode::vod_hdr10plus::hdr10plus_span_reads(
-            url,
-            plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec::Hevc,
-            VodSourceClock::ReportedOrigin(0),
-            stream,
-            0.0,
-            plurx_core::transcode::vod_hdr10plus::HDR10PLUS_SPAN_SECONDS,
-        )
-    };
-    let own_listing = read(
-        program,
-        source,
-        |url| own(url).listing,
-        runtime_cache,
-        cancel,
-        RPU_LISTING_MAX_BYTES,
-    )
-    .await?;
-    let own_payloads = read(
-        program,
-        source,
-        |url| own(url).payloads,
-        runtime_cache,
-        cancel,
-        RPU_PAYLOAD_MAX_BYTES,
-    )
-    .await?;
-    let carries_own = tokio::task::spawn_blocking(move || {
-        let listing = plurx_core::transcode::vod_hdr10plus::parse_hdr10plus_listing(
-            &String::from_utf8_lossy(&own_listing),
-        )?;
-        plurx_core::transcode::vod_hdr10plus::assemble_hdr10plus_span(
-            plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec::Hevc,
-            &listing,
-            &own_payloads,
-        )
-        .map(|timeline| timeline.frozen().carrying() > 0)
-    })
-    .await
-    .map_err(|error| transient(error.to_string()))?
-    .map_err(verdict)?;
-    if carries_own {
-        return Err(verdict("the title carries HDR10+ of its own"));
-    }
-
-    // 1. RPUs, span by span, merged by presentation time, resuming after
-    // the spans an earlier attempt finished.
+    // What earlier turns kept.
     let spans = (duration / RPU_SPAN_SECONDS).ceil().max(1.0) as u32;
     let resumed = match resume {
         Some(resume) => resume.load().await,
         None => Resumed::default(),
     };
+
+    // 0. A title with HDR10+ of its own carries that, never a generated
+    // message: the scan labels a Dolby Vision title by its Dolby Vision
+    // profile, so its own HDR10+ is looked for here. A kept span means an
+    // earlier turn already looked.
+    if resumed.next_span == 0 {
+        let own = |url: &str| {
+            plurx_core::transcode::vod_hdr10plus::hdr10plus_span_reads(
+                url,
+                plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec::Hevc,
+                VodSourceClock::ReportedOrigin(0),
+                stream,
+                0.0,
+                plurx_core::transcode::vod_hdr10plus::HDR10PLUS_SPAN_SECONDS,
+            )
+        };
+        let own_listing = read(
+            program,
+            source,
+            |url| own(url).listing,
+            runtime_cache,
+            cancel,
+            RPU_LISTING_MAX_BYTES,
+        )
+        .await?;
+        let own_payloads = read(
+            program,
+            source,
+            |url| own(url).payloads,
+            runtime_cache,
+            cancel,
+            RPU_PAYLOAD_MAX_BYTES,
+        )
+        .await?;
+        let carries_own = tokio::task::spawn_blocking(move || {
+            let listing = plurx_core::transcode::vod_hdr10plus::parse_hdr10plus_listing(
+                &String::from_utf8_lossy(&own_listing),
+            )?;
+            plurx_core::transcode::vod_hdr10plus::assemble_hdr10plus_span(
+                plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec::Hevc,
+                &listing,
+                &own_payloads,
+            )
+            .map(|timeline| timeline.frozen().carrying() > 0)
+        })
+        .await
+        .map_err(|error| transient(error.to_string()))?
+        .map_err(verdict)?;
+        if carries_own {
+            return Err(verdict("the title carries HDR10+ of its own"));
+        }
+    }
+
+    // 1. RPUs, span by span, merged by presentation time, resuming after
+    // the spans an earlier turn finished. A kept span ends the turn.
     let mut span = resumed.next_span.min(spans);
     let mut time_base = resumed.time_base;
     let mut pictures = resumed.pictures;
@@ -665,13 +832,18 @@ pub(crate) async fn scan_title(
         }
         let span_pictures: Vec<(i64, Option<ShotMark>)> =
             span_pictures.into_iter().zip(marks).collect();
+        let mut kept = false;
         if let Some(resume) = resume {
-            // Losing the record costs a re-read later, never the scan.
-            if let Err(error) = resume
+            // Losing the record costs a re-read later, never the scan: a
+            // span not kept does not end the turn.
+            match resume
                 .finish_span(span, listing.time_base, &span_pictures)
                 .await
             {
-                tracing::warn!(%error, span, "HDR10+ generation: keeping scan progress");
+                Ok(()) => kept = true,
+                Err(error) => {
+                    tracing::warn!(%error, span, "HDR10+ generation: keeping scan progress");
+                }
             }
         }
         for (pts, mark) in span_pictures {
@@ -679,6 +851,9 @@ pub(crate) async fn scan_title(
         }
         span += 1;
         update_scan_status(|status| status.spans_done = span);
+        if kept {
+            return Err(ScanError::Yielded);
+        }
     }
     update_scan_status(|status| status.step = "pixels");
     let time_base = time_base.ok_or_else(|| verdict("the title has no pictures"))?;
@@ -687,40 +862,116 @@ pub(crate) async fn scan_title(
         return Err(verdict("no picture carries a readable Dolby Vision RPU"));
     }
 
-    // 2. Pixels, streamed and folded into shots.
+    // 2. Pixels, streamed and folded into shots, from the shot an earlier
+    // turn stopped at.
     let mut scan = GenerationScan::new(pictures, &marks, size);
-    let opened = source.open().await?;
-    let spawned = plurx_core::process::source_lifetime::mediated_spawn(|| {
-        crate::producer_spawn::spawn(
-            program,
-            &proxy_decode_args(&opened.url, stream, size),
-            crate::producer_spawn::SpawnOptions {
-                runtime_cache,
-                progress: crate::producer_spawn::Progress::None,
-                descriptors: crate::producer_spawn::Descriptors::default(),
-                env: &[],
-                work: crate::process_control::ChildWork::background(ACTIVITY),
-            },
-        )
-    })
-    .map_err(transient);
-    let spawned = match spawned {
-        Ok(spawned) => spawned,
-        Err(error) => {
-            opened.close().await;
-            return Err(error);
-        }
+    let resumed_at = match resumed.pixel_frame {
+        0 => 0,
+        frame => match scan.resume_at(frame, resumed.shots) {
+            Ok(()) => frame,
+            Err(why) => {
+                tracing::warn!(%why, "HDR10+ generation: pixel progress does not fit the title");
+                0
+            }
+        },
     };
-    let crate::producer_spawn::Spawned {
-        mut child,
-        child_job,
-        mut stdout,
-        stderr,
-    } = spawned;
-    let diagnostics = tokio::spawn(crate::ffmpeg::drain_diagnostics(stderr));
-    let frame_bytes = scan.frame_bytes();
-    let mut frame = vec![0u8; frame_bytes];
-    let outcome: Result<GenerationScan, ScanError> = async move {
+    // A read from the first picture drops whatever earlier reads kept; one
+    // that cannot record that keeps nothing this turn.
+    let keep = match resume {
+        Some(resume) if resumed_at == 0 => match resume.reset_pixels().await {
+            Ok(()) => Some(resume),
+            Err(error) => {
+                tracing::warn!(%error, "HDR10+ generation: keeping scan progress");
+                None
+            }
+        },
+        other => other,
+    };
+    let start = scan.resume_start(time_base, stream_start_seconds(title.probe_json, stream));
+    match read_pixels(
+        program,
+        source,
+        runtime_cache,
+        cancel,
+        stream,
+        size,
+        start,
+        scan,
+        time_base,
+        keep,
+    )
+    .await
+    {
+        Ok(shots) => Ok((time_base, shots)),
+        // A resumed read whose frames do not line up with the title's
+        // pictures starts over next turn; it says nothing about the title.
+        Err(ScanError::Title(why)) if resumed_at > 0 => {
+            if let Some(resume) = resume {
+                let _ = resume.reset_pixels().await;
+            }
+            Err(transient(format!(
+                "the resumed pixel read did not line up: {why}"
+            )))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The pixel read from `start` (the title's first picture without one),
+/// folded into `scan`. With `keep`, the first shot boundary a turn's length
+/// past where it began is recorded and ends the turn.
+#[allow(clippy::too_many_arguments)]
+fn read_pixels<'a>(
+    program: &'a Path,
+    source: &'a dyn TitleSource,
+    runtime_cache: &'a Path,
+    cancel: &'a tokio_util::sync::CancellationToken,
+    stream: usize,
+    size: (u32, u32),
+    start: Option<PixelStart>,
+    scan: GenerationScan,
+    time_base: (u32, u32),
+    keep: Option<&'a Resume>,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Vec<GeneratedShot>, ScanError>> + Send + 'a>,
+> {
+    Box::pin(async move {
+        let mut scan = scan;
+        let opened = source.open().await?;
+        let spawned = plurx_core::process::source_lifetime::mediated_spawn(|| {
+            crate::producer_spawn::spawn(
+                program,
+                &proxy_decode_args(&opened.url, stream, size, start),
+                crate::producer_spawn::SpawnOptions {
+                    runtime_cache,
+                    progress: crate::producer_spawn::Progress::None,
+                    descriptors: crate::producer_spawn::Descriptors::default(),
+                    env: &[],
+                    work: crate::process_control::ChildWork::background(ACTIVITY),
+                },
+            )
+        })
+        .map_err(transient);
+        let spawned = match spawned {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                opened.close().await;
+                return Err(error);
+            }
+        };
+        let crate::producer_spawn::Spawned {
+            mut child,
+            child_job,
+            mut stdout,
+            stderr,
+        } = spawned;
+        let diagnostics = tokio::spawn(crate::ffmpeg::drain_diagnostics(stderr));
+        let frame_bytes = scan.frame_bytes();
+        let mut frame = vec![0u8; frame_bytes];
+        let turn_from = scan.frame();
+        let kept = scan.shots().len();
+        let mut keep = keep;
+        let outcome: Result<GenerationScan, ScanError> = async move {
         loop {
             let mut filled = 0;
             while filled < frame_bytes {
@@ -754,28 +1005,54 @@ pub(crate) async fn scan_title(
             scan = returned_scan;
             frame = returned_frame;
             pushed.map_err(verdict)?;
+            if let Some(resume) = keep {
+                let seconds = |from: usize, to: usize| match (scan.picture(from), scan.picture(to)) {
+                    (Some(from), Some(to)) => {
+                        (to - from) as f64 * f64::from(time_base.0) / f64::from(time_base.1)
+                    }
+                    _ => 0.0,
+                };
+                if seconds(turn_from, scan.frame()) >= resume.pixel_turn
+                    && scan.close_finished_shot().map_err(verdict)?
+                {
+                    let total = scan.shots().len();
+                    match resume
+                        .finish_pixels(scan.frame(), total, &scan.shots()[kept..])
+                        .await
+                    {
+                        Ok(()) => return Err(ScanError::Yielded),
+                        // Unrecorded, the scan carries on and keeps
+                        // nothing more this turn.
+                        Err(error) => {
+                            tracing::warn!(%error, "HDR10+ generation: keeping scan progress");
+                            keep = None;
+                        }
+                    }
+                }
+            }
         }
     }
     .await;
-    if outcome.is_err() {
-        let _ = child.start_kill();
-    }
-    let status = child.wait().await.map_err(|e| transient(e.to_string()));
-    drop(child_job);
-    opened.close().await;
-    let status = status?;
-    let diagnostics = diagnostics.await.unwrap_or_default();
-    let scan = outcome?;
-    if !status.success() {
-        return Err(transient(format!(
-            "the pixel read exited {status}: {diagnostics}"
-        )));
-    }
-    let shots = tokio::task::spawn_blocking(move || scan.finish())
-        .await
-        .map_err(|e| transient(e.to_string()))?
-        .map_err(verdict)?;
-    Ok((time_base, shots))
+        if outcome.is_err() {
+            let _ = child.start_kill();
+        }
+        let status = child.wait().await.map_err(|e| transient(e.to_string()));
+        drop(child_job);
+        opened.close().await;
+        let status = status?;
+        let diagnostics = diagnostics.await.unwrap_or_default();
+        let scan = outcome?;
+        if !status.success() {
+            return Err(transient(format!(
+                "the pixel read exited {status}: {diagnostics}"
+            )));
+        }
+        let shots = tokio::task::spawn_blocking(move || scan.finish())
+            .await
+            .map_err(|e| transient(e.to_string()))?
+            .map_err(verdict)?;
+        Ok(shots)
+    })
 }
 
 /// One RPU read through its own input: `args` builds the child's arguments
@@ -888,6 +1165,109 @@ mod tests {
         for pair in shots.windows(2) {
             assert_eq!(pair[0].end_pts, pair[1].first_pts);
         }
+    }
+
+    /// A scan taken in turns, each ending at a kept step and the next
+    /// resuming there, gives exactly the shots of a scan read straight
+    /// through. (A pixel read resumed at a shot boundary is checked against
+    /// a straight one in `hdr10plus_scan_tests`, on a title with several
+    /// shots.)
+    #[tokio::test]
+    async fn a_scan_taken_in_turns_gives_the_shots_of_a_straight_scan() {
+        use plurx_core::testfixtures;
+        testfixtures::require_ffmpeg();
+        let stream = testfixtures::with_dolby_vision_rpus(&testfixtures::pipe("open-gop"));
+        let path = testfixtures::fixture_dir()
+            .join(format!("hdr10plus-gen-turns-{}.mp4", std::process::id()));
+        std::fs::write(&path, &stream).expect("fixture");
+        let probe = testfixtures::run(
+            std::process::Command::new(testfixtures::ffprobe())
+                .args(["-v", "error", "-show_streams", "-of", "json"])
+                .arg(&path),
+        );
+        let probe = String::from_utf8(probe).expect("utf-8 probe");
+        let program = std::path::PathBuf::from(testfixtures::ffmpeg());
+        let title = || ScanTitle {
+            width: 640,
+            height: 360,
+            duration_ms: 12_000,
+            probe_json: &probe,
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let straight = scan_title(
+            &program,
+            title(),
+            &PathSource(&path),
+            &std::env::temp_dir(),
+            None,
+            &cancel,
+        )
+        .await
+        .expect("a straight scan");
+        let dir = std::env::temp_dir().join(format!("hdr10plus-turns-{}", std::process::id()));
+        let resume = Resume::new(&dir, 9, 1, 1, "v1").with_pixel_turn(1.0);
+        let mut turns = 0;
+        let taken = loop {
+            assert!(turns < 64, "the scan makes progress every turn");
+            turns += 1;
+            match scan_title(
+                &program,
+                title(),
+                &PathSource(&path),
+                &std::env::temp_dir(),
+                Some(&resume),
+                &cancel,
+            )
+            .await
+            {
+                Ok(scanned) => break scanned,
+                Err(ScanError::Yielded) => {}
+                Err(error) => panic!("turn {turns}: {error}"),
+            }
+        };
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(turns >= 2, "the kept span ended a turn");
+        assert_eq!(taken, straight);
+    }
+
+    /// A pixel checkpoint keeps its shots; a torn one, or one after a reset,
+    /// is not resumed from.
+    #[tokio::test]
+    async fn pixel_progress_resumes_only_what_a_checkpoint_closed() {
+        let dir = std::env::temp_dir().join(format!("hdr10plus-pixels-{}", std::process::id()));
+        let resume = Resume::new(&dir, 3, 10, 20, "v1");
+        resume
+            .finish_span(0, (1, 24000), &[(0, None)])
+            .await
+            .expect("span 0");
+        let shot = |first_pts, end_pts| GeneratedShot {
+            first_pts,
+            end_pts,
+            payload: vec![0xB5, first_pts as u8],
+        };
+        resume.reset_pixels().await.expect("reset");
+        resume
+            .finish_pixels(24, 1, &[shot(0, 1001)])
+            .await
+            .expect("first");
+        resume
+            .finish_pixels(48, 2, &[shot(1001, 2002)])
+            .await
+            .expect("second");
+        let loaded = resume.load().await;
+        assert_eq!(loaded.pixel_frame, 48);
+        assert_eq!(loaded.shots, vec![shot(0, 1001), shot(1001, 2002)]);
+        assert_eq!(loaded.next_span, 1);
+
+        // Shots without their `pixels` line are not kept.
+        resume.append("shot 2002 3003 b5\n").await.expect("torn");
+        assert_eq!(resume.load().await.pixel_frame, 48);
+
+        resume.reset_pixels().await.expect("reset");
+        let reset = resume.load().await;
+        assert_eq!((reset.pixel_frame, reset.shots.len()), (0, 0));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The scan runs as a background job on a Tokio worker (2 MiB stack). Its

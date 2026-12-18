@@ -11,8 +11,15 @@
 //!
 //! A read that starves (no output for the stall time) yields the job and
 //! leaves that device alone for a while on this node, rather than handing the
-//! busy disk the next title. Finished RPU spans are kept on this node, so a
-//! yielded scan resumes where it stopped.
+//! busy disk the next title. Finished RPU spans and the pixel read's finished
+//! shots are kept on this node, so a yielded scan resumes where it stopped.
+//!
+//! A scan holds the node's one heavy background permit, and a title can take
+//! hours, so it never holds it for long: each kept span, and each kept
+//! stretch of pixels (about ten minutes of film), ends its turn. The lane
+//! then offers the permit to title scans, F+ fits, DV levels and audio
+//! equivalence first, through their own starts, and the scan resumes when
+//! none of them takes it.
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use crate::background_jobs::{claim_with_resolution, ActiveBackgroundJob};
@@ -111,6 +118,10 @@ impl Hdr10PlusTask {
             if let Some(task) =
                 Self::start_one(state, file, candidate.probe_json, probe_pipeline, boot).await?
             {
+                // The next walk starts at this title again: a scan that
+                // ends its turn resumes before another title is begun, and
+                // a finished or judged one is no candidate any more.
+                *after = candidate.id - 1;
                 return Ok(Some(task));
             }
         }
@@ -204,6 +215,19 @@ impl Hdr10PlusTask {
             probe_pipeline,
             probe_after: None,
         }))
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn owned_lane_fixture(
+        work: Pin<Box<dyn Future<Output = bool> + Send>>,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            work,
+            cancel,
+            probe_pipeline: String::new(),
+            probe_after: None,
+        }
     }
 
     /// An ordinary probe or loss of voter authority preempts a scan; its
@@ -410,6 +434,14 @@ async fn run(
             tracing::warn!(file_id = file.id, %why, "HDR10+ generation: no shots for this title");
             Ok(generation(&why))
         }
+        // Progress kept: the job is free to be claimed at once, after the
+        // lane has offered this node's background read to every other kind
+        // of work.
+        Err(ScanError::Yielded) => Err(JobSettlement::Yield {
+            error_code: None,
+            checkpoint: None,
+            not_before_ms: now,
+        }),
         Err(ScanError::Starved(why)) => {
             // The disk, not the title: leave the device alone on this node,
             // and try the title again when the device is. The device's
