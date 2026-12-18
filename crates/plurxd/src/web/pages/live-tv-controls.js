@@ -111,6 +111,7 @@ async function watchLiveTv(index,isCompatibilityRetry=false){
   if(PLAYER&&PLAYER.fileId) closePlayer();
   LIVE_TV.lastChannel=index; LIVE_TV.selected=channel.id; LIVE_TV.tuningChannel=channel.id;
   LIVE_TV.starting=serial;
+  LIVE_TV.tune={serial,at:liveTvNow(),startedIn:null};
   liveTvShowHost();
   liveTvPlaybackState("starting",`Tuning ${channel.guide_number} · ${channel.guide_name}…`);
   try{
@@ -172,6 +173,11 @@ async function liveTvAttachSession(info,index,serial,generation){
       else liveTvPlaybackFailure(error);
     };
     video.onplaying=()=>{ if(owned()&&!failing) liveTvPlaybackState("playing","Playing live"); };
+    // Playback info's "Started in": the first frame, timed from the press.
+    video.onloadeddata=()=>{
+      const tune=LIVE_TV.tune;
+      if(owned()&&tune&&tune.serial===serial&&tune.startedIn==null) tune.startedIn=liveTvNow()-tune.at;
+    };
     video.onwaiting=()=>{
       if(owned()&&!failing&&LIVE_TV.playbackState!=="blocked"&&LIVE_TV.playbackState!=="paused")
         liveTvPlaybackState("buffering","Buffering live video…");

@@ -462,10 +462,12 @@ Version needs section '.gnu.version_r' contains 1 entry:
             (root / "build-static-ffprobe").write_bytes(b"actual recipe")
             source = {"source_sha256": "a" * 64, "source_commit": "b" * 40,
                       "local_patch_sha256": "c" * 64, "upstream_quilt": {"one.patch": "d" * 64},
-                      "mat_eof_patch_sha256": "e" * 64}
+                      "mat_eof_patch_sha256": "e" * 64,
+                      "dovi_feature_flags_patch_sha256": "f" * 64}
             union = {"archive_sha256": source["source_sha256"], "commit": source["source_commit"],
                      "local_patch_sha256": source["local_patch_sha256"],
                      "mat_eof_patch_sha256": source["mat_eof_patch_sha256"],
+                     "dovi_feature_flags_patch_sha256": source["dovi_feature_flags_patch_sha256"],
                      "quilt_digest": module.canonical_digest(source["upstream_quilt"])}
             sealed = {"schema_version": 1, "kind": "sealed-source-parser", "source": union,
                       "executable_sha256": module.sha(binary),
@@ -663,8 +665,8 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
         facts = {
             "schema_version": 1,
             "source": {
-                "archive_sha256": "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140",
-                "commit": "253db2a7b0a8045c54ce68ce33d7f601229b1822",
+                "archive_sha256": "f8fefe98e57cb02b884bc67b843712071b7c652822b86786fd64da7e015e4078",
+                "commit": "7250de8375a4959ac1c25c139ce9789fdac199fb",
                 "local_patch_sha256": "467cecbbf0e70a406cb6bc47130ad49cdda2d81adcdf4d6d4e2d960c5e3b9fe8",
             },
             "executables": {
@@ -689,6 +691,26 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
             self.assertEqual(module.verify_shipping_runtime(package), facts)
             (package / "ffmpeg").write_bytes(b"changed executable")
             with self.assertRaisesRegex(ValueError, "shipping executable changed"):
+                module.verify_shipping_runtime(package)
+
+    def test_release_tag_selects_a_single_exact_jellyfin_source_pair(self):
+        module = recipe()
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            facts, _ = self.shipping_runtime_fixture(module, package)
+            capsule = package / "provenance/linux-dolby-package.json"
+            old = "8.1.3-1-bookworm"
+            with self.assertRaisesRegex(ValueError, "source union"):
+                module.verify_shipping_runtime(package, version=old)
+            facts["source"]["commit"] = "253db2a7b0a8045c54ce68ce33d7f601229b1822"
+            capsule.write_text(json.dumps(facts))
+            for version in (old, "8.1.3-2-bookworm"):
+                with self.assertRaisesRegex(ValueError, "source union"):
+                    module.verify_shipping_runtime(package, version=version)
+            facts["source"]["archive_sha256"] = "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140"
+            capsule.write_text(json.dumps(facts))
+            self.assertEqual(module.verify_shipping_runtime(package, version=old), facts)
+            with self.assertRaisesRegex(ValueError, "source union"):
                 module.verify_shipping_runtime(package)
 
     def test_shipping_runtime_binds_truehd_mat_source_offer(self):
@@ -732,6 +754,29 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
             self.assertEqual(module.validate_shipping_package(package, require_hls_seek=True), facts)
             offered.write_bytes(b"replacement patch")
             with self.assertRaisesRegex(ValueError, "shipping HLS seek patch is missing or changed"):
+                module.validate_shipping_package(package)
+
+    def test_shipping_runtime_binds_dovi_feature_flags_patch(self):
+        module = recipe()
+        preparer = module.load("prepare-linux-dolby-ffmpeg")
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            facts, _ = self.shipping_runtime_fixture(module, package)
+            # Existing audited packages remain verifiable. New installs require the patch.
+            self.assertEqual(module.validate_shipping_package(package), facts)
+            with self.assertRaisesRegex(ValueError, "feature flags patch"):
+                module.validate_shipping_package(package, require_dovi_flags=True)
+            source = Path(preparer.__file__).with_name("linux-video-ffmpeg-patches") / preparer.DOVI_FLAGS_PATCH
+            offered = package / "provenance/source-offer" / source.name
+            offered.parent.mkdir()
+            offered.write_bytes(source.read_bytes())
+            with self.assertRaisesRegex(ValueError, "source union differs"):
+                module.validate_shipping_package(package, require_dovi_flags=True)
+            facts["source"]["dovi_feature_flags_patch_sha256"] = module.sha(source)
+            (package / "provenance/linux-dolby-package.json").write_text(json.dumps(facts))
+            self.assertEqual(module.validate_shipping_package(package, require_dovi_flags=True), facts)
+            offered.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "feature flags patch"):
                 module.validate_shipping_package(package)
 
     def test_shipping_runtime_binds_all_profile7_splitter_patches(self):

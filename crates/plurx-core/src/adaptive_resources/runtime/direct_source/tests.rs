@@ -75,7 +75,7 @@ fn local_request(path: PathBuf, file_id: i64, chunks: usize) -> DirectSourceRequ
 
 #[tokio::test]
 async fn actual_direct_owners_share_one_cpu_domain_until_last_known_close_and_app_drop() {
-    let root = tempfile::tempdir().expect("actual isolated journal");
+    let root = crate::test_tempdir().expect("actual isolated journal");
     let first = root.path().join("first.bin");
     let second = root.path().join("second.bin");
     std::fs::write(&first, b"first").expect("fixture file");
@@ -226,7 +226,7 @@ async fn actual_direct_owners_share_one_cpu_domain_until_last_known_close_and_ap
 
 #[tokio::test]
 async fn cancelled_waiter_keeps_original_read_job_and_full_chunk_credit_until_join() {
-    let root = tempfile::tempdir().expect("actual isolated journal");
+    let root = crate::test_tempdir().expect("actual isolated journal");
     let path = root.path().join("read.bin");
     std::fs::write(&path, b"read content").expect("fixture file");
     let runtime = actual_runtime(root.path());
@@ -308,7 +308,7 @@ async fn cancelled_waiter_keeps_original_read_job_and_full_chunk_credit_until_jo
 
 #[tokio::test]
 async fn one_byte_chunks_consume_full_configured_slot_cardinality() {
-    let root = tempfile::tempdir().expect("actual isolated journal");
+    let root = crate::test_tempdir().expect("actual isolated journal");
     let path = root.path().join("chunks.bin");
     std::fs::write(&path, b"ab").expect("fixture file");
     let runtime = actual_runtime(root.path());
@@ -414,7 +414,7 @@ fn restart_closes_only_positive_old_direct_domains_and_validates_close_history()
         unreachable!("fixture exit skips all native and application Drop");
     }
     for current_boot_known in [true, false] {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_tempdir().unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "adaptive_resources::runtime::direct_source::tests::restart_closes_only_positive_old_direct_domains_and_validates_close_history", "--nocapture"])
             .env(CHILD_ROOT, root.path())
@@ -488,7 +488,7 @@ fn restart_closes_only_positive_old_direct_domains_and_validates_close_history()
 // request. No absence receipt is manufactured from a missing returned owner.
 #[tokio::test]
 async fn expired_invalid_and_overflow_direct_requests_are_before_reservation() {
-    let root = tempfile::tempdir().expect("isolated runtime");
+    let root = crate::test_tempdir().expect("isolated runtime");
     let runtime = actual_runtime(root.path());
     let path = root.path().join("unopened.bin");
     std::fs::write(&path, b"actual unopened source").expect("actual source");
@@ -541,7 +541,7 @@ async fn expired_invalid_and_overflow_direct_requests_are_before_reservation() {
 
 #[tokio::test]
 async fn last_shared_domain_restores_original_selector_after_busy_finalization() {
-    let root = tempfile::tempdir().expect("actual isolated journal");
+    let root = crate::test_tempdir().expect("actual isolated journal");
     let path = root.path().join("busy-domain.bin");
     std::fs::write(&path, b"original").unwrap();
     let runtime = actual_runtime(root.path());
@@ -606,7 +606,7 @@ async fn last_shared_domain_restores_original_selector_after_busy_finalization()
 
 #[tokio::test]
 async fn source_retry_finishes_after_other_member_finalizes_shared_domain() {
-    let root = tempfile::tempdir().expect("actual isolated journal");
+    let root = crate::test_tempdir().expect("actual isolated journal");
     let first = root.path().join("first-last.bin");
     let second = root.path().join("second-busy.bin");
     std::fs::write(&first, b"first").unwrap();

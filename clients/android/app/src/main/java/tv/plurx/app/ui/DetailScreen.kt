@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -69,6 +71,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -242,8 +245,19 @@ private fun DetailContent(
     }
     DisposableEffect(remoteNavigation, remoteScope, remotePlayToken) { onDispose { remoteNavigation?.unregisterPlayItem(remoteScope, remotePlayToken) } }
     val remoteList = rememberLazyListState()
+    // Opened on a foldable, the show stays left of the hinge and its
+    // episodes go right of it (docs/clients/ANDROID-FOLDABLES.md).
+    val (paneNodeModifier, paneNode) = rememberNodeFold()
+    val split = paneNode?.let {
+        detailSplit(it.width, it.span, hasChildren = detail.children.isNotEmpty(), television = formFactor == FormFactor.Television)
+    }
+    val childList = rememberLazyListState()
+    // Seasons (or other poster children) fill the right pane as a grid.
+    val childColumns = if (split != null && paneNode != null) {
+        detailChildColumns(paneNode.width - split.firstWidth - split.gap, side)
+    } else 1
     val remoteKeys = detailRemoteKeys(
-        marquee = marquee,
+        marquee = marquee && split == null,
         actions = buildList {
             add("detail:back")
             if (seriesPlayback != null || best != null && item.isPlayable) add("detail:play")
@@ -257,8 +271,8 @@ private fun DetailContent(
         detail = detail,
     )
     RemoteOrder(remoteKeys) { key ->
-        val index = detailRemoteListIndex(key, marquee, detail)
-        scope.launch { remoteList.scrollToItem(index) }
+        val (pane, index) = detailRemoteTarget(key, marquee, detail, split != null, childColumns)
+        scope.launch { (if (pane == DetailPane.Children) childList else remoteList).scrollToItem(index) }
     }
     val actions: @Composable () -> Unit = {
                 Actions(vm = vm, item = item, annotations = annotations, onAnnotations = { annotations = it },
@@ -278,7 +292,7 @@ private fun DetailContent(
                     onMakeChannel = onMakeChannel, onWatchedChanged = onWatchedChanged)
     }
     val mediaFocus = remember { FocusRequester() }
-    LazyColumn(Modifier.fillMaxSize().navigationBarsPadding(), state = remoteList) {
+    val headerSection: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
         if (marquee) item {
             MarqueeDetailHeader(
                 detail = detail,
@@ -297,11 +311,7 @@ private fun DetailContent(
                 onSelection = {
                     // Opens the existing picker: the Info section's version and
                     // track choices, scrolled into view with focus moved there.
-                    val target = 1 + (if (detail.editions.isNotEmpty()) 2 else 0) + when {
-                        detail.children.isEmpty() -> 0
-                        detail.children.first().kind == "episode" -> 1 + detail.children.size
-                        else -> 2
-                    }
+                    val target = detailRemoteTarget("choice:Version", marquee, detail, split != null, childColumns).second
                     scope.launch {
                         remoteList.animateScrollToItem(target)
                         runCatching { mediaFocus.requestFocus() }
@@ -349,6 +359,7 @@ private fun DetailContent(
                 actions()
             }
         }
+    }
 
         val mediaSection: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = { if (detail.files.isNotEmpty()) {
             item {
@@ -410,8 +421,8 @@ private fun DetailContent(
                 }
             }
         } }
-        if (!marquee) mediaSection()
 
+        val editionsSection: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
         if (detail.editions.isNotEmpty()) {
             item {
                 Text(
@@ -435,7 +446,9 @@ private fun DetailContent(
                 }
             }
         }
+        }
 
+        val childrenSection: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
         if (detail.children.isNotEmpty()) {
             item {
                 Text(
@@ -463,6 +476,19 @@ private fun DetailContent(
                         }
                     }
                 }
+            } else if (split != null) {
+                items(detail.children.chunked(childColumns), key = { row -> "child-row:${row.first().id}" }) { row ->
+                    Row(
+                        Modifier.padding(start = side, end = side, bottom = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(DetailChildGap),
+                    ) {
+                        row.forEach { child ->
+                            CompositionLocalProvider(LocalRemoteItemPrefix provides "detail-child") {
+                                PosterCard(child, width = DetailChildWidth) { onOpenItem(child.id) }
+                            }
+                        }
+                    }
+                }
             } else {
                 item {
                     LazyRow(
@@ -480,9 +506,38 @@ private fun DetailContent(
                 }
             }
         }
-        // Marquee: technical detail sits below the episodes, as "Info".
-        if (marquee) mediaSection()
-        item { Spacer(Modifier.height(32.dp)) }
+        }
+
+    Box(Modifier.fillMaxSize().then(paneNodeModifier)) {
+        if (split == null) {
+            LazyColumn(Modifier.fillMaxSize().navigationBarsPadding(), state = remoteList) {
+                headerSection()
+                if (!marquee) mediaSection()
+                editionsSection()
+                childrenSection()
+                // Marquee: technical detail sits below the episodes, as "Info".
+                if (marquee) mediaSection()
+                item { Spacer(Modifier.height(32.dp)) }
+            }
+        } else {
+            // Every section the single column draws, in the same order, with
+            // the children moved to their own pane right of the hinge.
+            Row(Modifier.fillMaxSize()) {
+                LazyColumn(Modifier.width(split.firstWidth).fillMaxHeight().navigationBarsPadding(), state = remoteList) {
+                    headerSection()
+                    mediaSection()
+                    editionsSection()
+                    item { Spacer(Modifier.height(32.dp)) }
+                }
+                Spacer(Modifier.width(split.gap))
+                LazyColumn(Modifier.weight(1f).fillMaxHeight().navigationBarsPadding(), state = childList) {
+                    // Level with the details: clear the status bar as they do.
+                    item { Spacer(Modifier.padding(bottom = 24.dp).windowInsetsTopHeight(WindowInsets.statusBars)) }
+                    childrenSection()
+                    item { Spacer(Modifier.height(32.dp)) }
+                }
+            }
+        }
     }
 }
 
@@ -495,6 +550,63 @@ internal fun detailRemoteKeys(marquee: Boolean, actions: List<String>, choices: 
     val editions = detail.editions.map { "detail-edition:${it.id}" }
     val children = detail.children.map { if (it.kind == "episode") "detail-episode:${it.id}" else "detail-child:${it.id}" }
     return if (marquee) actions + editions + children + choices else actions + choices + editions + children
+}
+
+/** The fold-split series page's two panes (docs/clients/ANDROID-FOLDABLES.md). */
+internal data class DetailSplit(val firstWidth: Dp, val gap: Dp)
+
+/** The details pane's least usable width: the action row, two lines of title, a readable synopsis. */
+internal val DetailMinFirstPane = 300.dp
+
+/** The episode pane's least width: a 142 dp still and a title beside it. */
+internal val DetailMinSecondPane = 320.dp
+
+/**
+ * Two panes split at a vertical hinge, or null for today's single column.
+ *
+ * Only a page with children (episodes, seasons, parts) splits, and only at a
+ * hinge that runs top to bottom through this page, flat or half open. When
+ * the hinge leaves either side narrower than its least width, the page keeps
+ * one column: a wide navigation rail (Meridian's 208 dp) next to an 850 dp
+ * inner screen leaves about 220 dp left of the fold, too narrow for the
+ * details, and a split anywhere but the hinge would put the hinge through a
+ * pane. A television never splits.
+ */
+internal fun detailSplit(width: Dp, fold: FoldSpanDp?, hasChildren: Boolean, television: Boolean): DetailSplit? {
+    if (television || !hasChildren || fold == null || fold.axis != FoldAxis.Vertical) return null
+    if (fold.start < DetailMinFirstPane || width - fold.end < DetailMinSecondPane) return null
+    return DetailSplit(firstWidth = fold.start, gap = fold.end - fold.start)
+}
+
+internal enum class DetailPane { Main, Children }
+
+/** Poster width and gap in the split page's grid of seasons. */
+internal val DetailChildWidth = 132.dp
+internal val DetailChildGap = 16.dp
+
+/** How many posters fit across the right pane between its [side] margins. */
+internal fun detailChildColumns(paneWidth: Dp, side: Dp): Int =
+    ((paneWidth - side * 2 + DetailChildGap) / (DetailChildWidth + DetailChildGap)).toInt().coerceAtLeast(1)
+
+/**
+ * Which list a companion-remote key scrolls, and to which item. One column:
+ * [detailRemoteListIndex]. Split: the children pane starts with a spacer and
+ * its heading; the details pane is the header, the media section and the
+ * editions, in that order whatever the layout.
+ */
+internal fun detailRemoteTarget(key: String, marquee: Boolean, detail: ItemDetail, split: Boolean, childColumns: Int = 1): Pair<DetailPane, Int> {
+    if (!split) return DetailPane.Main to detailRemoteListIndex(key, marquee, detail)
+    val episode = detail.children.indexOfFirst { "detail-episode:${it.id}" == key }
+    val child = detail.children.indexOfFirst { "detail-child:${it.id}" == key }
+    val edition = detail.editions.any { "detail-edition:${it.id}" == key }
+    val mediaOffset = if (detail.files.isNotEmpty()) 1 else 0
+    return when {
+        episode >= 0 -> DetailPane.Children to 2 + episode
+        child >= 0 -> DetailPane.Children to 2 + child / childColumns.coerceAtLeast(1)
+        edition -> DetailPane.Main to 1 + mediaOffset + 1
+        key.startsWith("choice:") -> DetailPane.Main to 1
+        else -> DetailPane.Main to 0
+    }
 }
 
 /** The LazyColumn item a companion-remote key scrolls to. */

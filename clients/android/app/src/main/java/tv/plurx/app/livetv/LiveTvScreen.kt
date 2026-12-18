@@ -8,11 +8,23 @@ import tv.plurx.app.remote.*
 import kotlinx.serialization.json.*
 import java.util.UUID
 
-import tv.plurx.app.player.PlaybackInfoPanel
-import tv.plurx.app.player.PlaybackInfoFact
-import tv.plurx.app.player.PlaybackStatsMode
-import tv.plurx.app.player.playerStateLabel
-import tv.plurx.app.player.playbackInfoExplanation
+import tv.plurx.app.data.SentStream
+import tv.plurx.app.player.InfoPage
+import tv.plurx.app.player.InfoPhase
+import tv.plurx.app.player.LiveReadings
+import tv.plurx.app.player.PlaybackInfo
+import tv.plurx.app.player.PlaybackInfoDetails
+import tv.plurx.app.player.PlaybackInfoHost
+import tv.plurx.app.player.PlaybackInfoNavigator
+import tv.plurx.app.player.PlaybackInfoSheetContent
+import tv.plurx.app.player.PlaybackStatsStrip
+import tv.plurx.app.player.SessionKind
+import tv.plurx.app.player.SourceAudioTrack
+import tv.plurx.app.player.SourcePicture
+import tv.plurx.app.player.audioLabel
+import tv.plurx.app.player.buildPlaybackInfo
+import tv.plurx.app.player.pictureReadings
+import tv.plurx.app.player.videoFramesSummary
 
 import android.Manifest
 import android.app.PictureInPictureParams
@@ -38,6 +50,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -68,6 +81,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
+import tv.plurx.app.ui.LocalWindowFold
+import tv.plurx.app.ui.rememberNodeFold
 import tv.plurx.app.ui.components.TvIconButton
 import tv.plurx.app.ui.components.TvTextButton as TextButton
 import tv.plurx.app.ui.components.RequestInitialFocus
@@ -77,7 +92,9 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.foundation.focusable
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.runtime.Composable
@@ -161,6 +178,8 @@ fun LiveTvScreen(
     var overlayVisible by remember { mutableStateOf(true) }
     var temporaryGuide by remember { mutableStateOf(false) }
     var showingInfo by remember { mutableStateOf(false) }
+    // The stats strip is pinned for the channel being watched only.
+    var liveStripPinned by remember { mutableStateOf(false) }
     var showingCaptions by remember { mutableStateOf(false) }
     var showingMore by remember { mutableStateOf(false) }
     var lastInteraction by remember { mutableIntStateOf(0) }
@@ -170,7 +189,27 @@ fun LiveTvScreen(
     val backFocus = remember { FocusRequester() }
     val formFactor = currentFormFactor()
     val television = formFactor == FormFactor.Television
+    val liveInfo = state.watching?.takeIf { showingInfo || liveStripPinned }?.let { channel ->
+        rememberLiveTvPlaybackInfo(channel, state.status, state.statusSession, controller.player, state.paused, state.statusObservedAtMs)
+    }
+    LaunchedEffect(state.watching?.id) { liveStripPinned = false }
+    // Full screen and picture-in-picture are full-bleed video: the shell hides
+    // its chrome and inset, and the system bars hide, while either holds.
     val wideBrowser = formFactor != FormFactor.Compact
+    // Half folded on a table while watching: the picture takes everything
+    // above the hinge and the browser everything below it, in place of the
+    // top bar and of full screen, which comes back on unfolding
+    // (docs/clients/ANDROID-FOLDABLES.md §4).
+    val (screenNodeModifier, screenNode) = rememberNodeFold()
+    val tabletopPicture = if (!television && !isInPip && liveTvHoldsPicture(state.playing, state.busy, state.watching != null)) {
+        liveTvTabletopPicture(screenNode, if (wideBrowser) LiveTvTabletopMinGuide else LiveTvUprightMinGuide)
+    } else null
+    val tabletop = tabletopPicture != null
+    // Full screen's More menu is not drawn in tabletop. Left open, it would
+    // hold the remote and the idle timer with nothing on screen, and come
+    // back on unfolding.
+    LaunchedEffect(tabletop) { if (tabletop) showingMore = false }
+    tv.plurx.app.ui.ImmersiveSurface(active = fullscreen || isInPip || tabletop)
     // `backFocus` is attached to the phone nav bar's Back button, which no
     // longer exists on television. Asking for it there is a silent no-op that
     // leaves the guide layouts opening with nothing focused; the television
@@ -322,7 +361,7 @@ fun LiveTvScreen(
     LaunchedEffect(isInPip) { controller.setRetained(isInPip) }
     DisposableEffect(controller) { onDispose { controller.stopUnlessRetained() } }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { controller.stopUnlessRetained() }
-    BackHandler(fullscreen) {
+    BackHandler(fullscreen && !tabletop) {
         when {
             temporaryGuide -> temporaryGuide = false
             showingCaptions -> showingCaptions = false
@@ -451,7 +490,7 @@ fun LiveTvScreen(
 
     val surface = if (television) LiveTvInputSurface.TenFoot else LiveTvInputSurface.Touch
     fun inputState(): LiveTvInputState = when {
-        !fullscreen -> LiveTvInputState.Browser
+        !fullscreen || tabletop -> LiveTvInputState.Browser
         temporaryGuide -> LiveTvInputState.TemporaryGuide
         showingInfo -> LiveTvInputState.StreamInfo
         showingCaptions || showingMore -> LiveTvInputState.Menu
@@ -523,9 +562,15 @@ fun LiveTvScreen(
     DisposableEffect(remoteClient, remoteOwnerToken) { onDispose { remoteClient?.playback?.detach(remoteOwnerToken) } }
     if (isInPip || showingInfo || showingMore || showingCaptions || searchOpen || recordingsOpen || stopRecordingFor != null || deleteFileFor != null) RemoteRestricted()
     if (remoteCaptions) RemoteChoiceDialog("Captions", captionOptions().map { option -> RemoteChoice(option.id, option.label, option.selected, activate = option.choose) }) { remoteCaptions = false; lastInteraction += 1 }
-    // Each host builds its own PlayerView; see LiveTvPlayerSurface.
-    val playerSurface: @Composable () -> Unit = remember(controller) {
-        { LiveTvPlayerSurface(controller) }
+    // Each host builds its own PlayerView; see LiveTvPlayerSurface. With the
+    // panel open over the fullscreen picture, the phone sheet refits the
+    // picture above it and the television panel moves captions out from under
+    // it, as in the library player (design §3.1: captions are never covered).
+    val liveInfoOver = showingInfo && fullscreen && !isInPip && !tabletop
+    val livePictureInsets = tv.plurx.app.player.playbackInfoPictureInsets(liveInfoOver)
+    val liveCaptionInsets = tv.plurx.app.player.playbackInfoCaptionInsets(liveInfoOver)
+    val playerSurface: @Composable () -> Unit = {
+        LiveTvPlayerSurface(controller, livePictureInsets, liveCaptionInsets)
     }
 
     val touchRecordingsPanel: @Composable (Modifier) -> Unit = { panelModifier ->
@@ -554,11 +599,11 @@ fun LiveTvScreen(
     }
 
 
-    val screenModifier = if (fullscreen || isInPip) {
+    val screenModifier = if (fullscreen || isInPip || tabletop) {
         Modifier.fillMaxSize()
     } else {
         Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).padding(16.dp)
-    }
+    }.then(screenNodeModifier)
     CompositionLocalProvider(LocalRemoteLiveTune provides { channel ->
         RemoteDeferredEffect(RemoteDeferredBinding(remoteScope, controller.remoteOwnerToken, channel.id), { remoteNavigation?.scope == remoteScope }, { check -> controller.admitRemoteChannel(channel, check) })
     }) {
@@ -569,7 +614,7 @@ fun LiveTvScreen(
             // vocabulary. A press on a hidden overlay is consumed whatever it
             // decides, so the focus engine cannot move focus behind a picture
             // that is showing no chrome.
-            .liveTvInputAdapter(enabled = fullscreen && state.playing && !isInPip) { input ->
+            .liveTvInputAdapter(enabled = fullscreen && state.playing && !isInPip && !tabletop) { input ->
                 val handled = applyOutcome(LiveTvInputPolicy.route(surface, inputState(), input))
                 if (!handled && fullscreen && overlayVisible) lastInteraction += 1
                 handled
@@ -578,7 +623,7 @@ fun LiveTvScreen(
         // The Back button, the headline, the title line and the status line
         // were four bands of chrome above the content. The phone gets a nav
         // bar; the television gets one 24 dp toolbar inside the browser.
-        if (!television && !fullscreen && !isInPip) {
+        val phoneTopBar: @Composable () -> Unit = {
             LiveTvPhoneTopBar(
                 onBack = onBack,
                 backFocus = backFocus,
@@ -591,6 +636,7 @@ fun LiveTvScreen(
                 onLeave = { controller.stop(); onBack() },
             )
         }
+        if (!television && !fullscreen && !isInPip && !tabletop) phoneTopBar()
         if (!fullscreen && !isInPip && !recordingsOpen && !state.busy && !state.playing) {
             state.capacityOffer?.let { offer ->
                 val choices = liveTvWatchableChoices(offer, state.channels)
@@ -604,8 +650,10 @@ fun LiveTvScreen(
                 }
             }
         }
-        if (wideBrowser && !fullscreen && !isInPip) {
+        if (wideBrowser && (!fullscreen || tabletop) && !isInPip) {
             WideLiveTvBrowser(
+                tabletopPicture = tabletopPicture,
+                onInfo = if (tabletop) ({ showingInfo = true }) else null,
                 state = state,
                 controller = controller,
                 channels = visible,
@@ -684,9 +732,30 @@ fun LiveTvScreen(
                 },
             )
         } else {
+        // An upright clamshell on a table: this phone browser, with the
+        // picture and what is on above the hinge and every control below it.
+        // Full screen is remembered meanwhile and returns on unfolding.
+        val wholeScreen = fullscreen && !tabletop
+        // In tabletop the playing channel is already on screen: choosing it
+        // must not stop it and tune it again.
+        fun watch(channel: LiveTvChannel) {
+            if (!tabletop || state.watching?.id != channel.id) controller.watch(channel)
+        }
+        val nowBand = liveTvNowBand(tabletopPicture ?: 0.dp, androidx.compose.ui.platform.LocalDensity.current.fontScale)
         if (state.playing) {
             val tap = remember { MutableInteractionSource() }
-            val picture = if (fullscreen || isInPip) {
+            // Hiding the controls disposes the button that had focus, and a
+            // remote press with nothing focused never reaches the input
+            // adapter above, so the controls could not come back. While they
+            // are hidden on a television the picture itself holds focus.
+            val pictureFocus = remember { FocusRequester() }
+            val pictureHoldsFocus = liveTvPictureHoldsFocus(television, wholeScreen, overlayVisible, isInPip)
+            // The controls can hide behind the captions picker or programme
+            // details; when either closes, focus must come back here too.
+            RequestInitialFocus(pictureFocus, enabled = pictureHoldsFocus, token = remoteCaptions to (detail != null), reinforce = false)
+            val picture = if (tabletopPicture != null) {
+                Modifier.fillMaxWidth().height(tabletopPicture - nowBand).background(Color.Black)
+            } else if (wholeScreen || isInPip) {
                 Modifier.weight(1f).fillMaxWidth().background(Color.Black)
             } else {
                 Modifier.fillMaxWidth().heightIn(min = 160.dp, max = 260.dp).background(Color.Black)
@@ -695,13 +764,18 @@ fun LiveTvScreen(
                 // A tap toggles the chrome, which is the touch table's whole
                 // contract for this surface. Never on a television, where the
                 // D-pad owns it and a tap would be a phantom press.
-                if (television) picture else picture.clickable(
+                if (television) {
+                    picture.focusProperties { canFocus = pictureHoldsFocus }
+                        .focusRequester(pictureFocus)
+                        .focusable()
+                } else picture.clickable(
+                    enabled = !tabletop,
                     interactionSource = tap,
                     indication = null,
                 ) { applyOutcome(LiveTvInputPolicy.route(surface, inputState(), LiveTvContractInput.TapSurface)) },
             ) {
                 playerSurface()
-                if (!fullscreen && !isInPip) {
+                if (!wholeScreen && !isInPip && !tabletop) {
                     // The chips live on the picture. Six lines of `nowBar`
                     // under it left one list row on an iPhone-sized screen.
                     Column(
@@ -772,7 +846,7 @@ fun LiveTvScreen(
                             .height(3.dp),
                     )
                 }
-                if (fullscreen && overlayVisible && !isInPip) {
+                if (wholeScreen && overlayVisible && !isInPip) {
                     LiveTvOverlay(
                         player = controller.player,
                         channel = state.watching,
@@ -822,11 +896,39 @@ fun LiveTvScreen(
                         },
                         onStop = { controller.stop(); fullscreen = false },
                         onLeave = { controller.stop(); onBack() },
+                        info = liveInfo,
+                        stripPinned = liveStripPinned,
+                        onToggleStrip = { liveStripPinned = !liveStripPinned },
+                        onPin = { liveStripPinned = true; showingInfo = false; lastInteraction += 1 },
+                    )
+                }
+                // The pinned strip, for this channel only; on a phone the open sheet replaces it.
+                if (wholeScreen && !isInPip && liveStripPinned && liveInfo != null &&
+                    !(showingInfo && !television)
+                ) {
+                    PlaybackStatsStrip(
+                        info = liveInfo,
+                        onExpand = { showingInfo = true; overlayVisible = true; lastInteraction += 1 },
+                        onClose = { liveStripPinned = false },
                     )
                 }
             }
-            if (!isInPip && !fullscreen) {
+            if (tabletopPicture != null) {
+                LiveTvNowBand(
+                    channel = state.watching,
+                    logo = state.watching?.let(controller::stationLogo),
+                    airing = state.watching?.let { controller.airing(it, now) } ?: LiveTvAiring(),
+                    recording = state.watching?.let { dvrRecordingContext(dvrState, it, controller.airing(it, now).now, now) },
+                    now = now,
+                    modifier = Modifier.fillMaxWidth().height(nowBand),
+                )
+                LiveTvHinge()
+                phoneTopBar()
+            }
+            if (!isInPip && !wholeScreen) {
                 LiveTvPhoneCaption(
+                    // Above the hinge the band already says what is on.
+                    actionsOnly = tabletop,
                     channel = state.watching,
                     airing = state.watching?.let { controller.airing(it, now) } ?: LiveTvAiring(),
                     now = now,
@@ -837,16 +939,26 @@ fun LiveTvScreen(
                     onInfo = { showingInfo = true },
                     onCaptions = { if (television) remoteCaptions = true else showingCaptions = true },
                     onStop = { controller.stop() },
+                    onPip = if (tabletop && canUsePip) ::enterPip else null,
                 )
             }
+        } else if (tabletopPicture != null) {
+            // Tuning: the picture area waits, black, with what is starting.
+            Box(Modifier.fillMaxWidth().height(tabletopPicture).background(Color.Black), contentAlignment = Alignment.Center) {
+                Text(state.message, color = Color.White, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(24.dp))
+            }
+            LiveTvHinge()
+            phoneTopBar()
+            TextButton(onClick = { controller.stop() }) { Text("Stop / retry cleanup") }
         } else if (!isInPip) {
             TextButton(onClick = { controller.stop() }) { Text("Stop / retry cleanup") }
         }
-        if (!fullscreen && !isInPip) {
+        if (!wholeScreen && !isInPip) {
             // One 48 dp toolbar: On now · Guide · Favorites, and the count.
             // The FlowRow of four buttons and the always-visible search field
             // were another 130 dp of chrome above a one-row list.
-            LiveTvStatusLine(state.message)
+            // Tuning in tabletop, the picture area already says this.
+            if (!tabletop || state.playing) LiveTvStatusLine(state.message)
             LiveTvPhoneToolbar(
                 browse = browse,
                 favoritesOnly = favoritesOnly,
@@ -900,7 +1012,7 @@ fun LiveTvScreen(
                     playingChannelId = state.watching?.id,
                     marks = dvrState.marks,
                     now = now,
-                    onAiring = { controller.watch(it) },
+                    onAiring = { watch(it) },
                     onFuture = { channel, programme -> detail = channel to programme },
                     modifier = Modifier.weight(1f),
                 )
@@ -921,7 +1033,7 @@ fun LiveTvScreen(
                     guide = state.guide,
                     now = now,
                     onChannel = { scheduleChannelId = it.id },
-                    onAiring = { channel -> controller.watch(channel) },
+                    onAiring = { channel -> watch(channel) },
                     onFuture = { channel, programme -> detail = channel to programme },
                     onGrid = {
                         mobileGuideGrid = true
@@ -940,7 +1052,7 @@ fun LiveTvScreen(
                             logo = controller.stationLogo(channel),
                             airing = controller.airing(channel, now),
                             selected = state.watching?.id == channel.id,
-                            onWatch = { controller.watch(channel) },
+                            onWatch = { watch(channel) },
                         )
                     }
                 }
@@ -1091,13 +1203,20 @@ fun LiveTvScreen(
         }
     }
     LaunchedEffect(controller.player) { showingCaptions = false }
-    if (showingInfo && !fullscreen) {
-        ModalBottomSheet(onDismissRequest = { showingInfo = false }) {
-            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                Text("Stream info", style = MaterialTheme.typography.titleMedium)
-                state.watching?.let { LiveTvPlaybackInformation(it, state.status, controller.player, { showingInfo = false }, Modifier.fillMaxWidth().heightIn(max = 760.dp)) }
-                TextButton(onClick = { showingInfo = false }) { Text("Close") }
-            }
+    // In tabletop the remembered full screen is not drawn, so info is the sheet.
+    if (showingInfo && (!fullscreen || tabletop) && liveInfo != null) {
+        ModalBottomSheet(
+            onDismissRequest = { showingInfo = false },
+            containerColor = tv.plurx.app.ui.theme.VideoChrome.background,
+        ) {
+            LiveTvPlaybackInformation(
+                liveInfo,
+                onClose = { showingInfo = false },
+                stripPinned = false,
+                onToggleStrip = {},
+                onPin = { showingInfo = false; liveStripPinned = true; fullscreen = true },
+                sheetContent = true,
+            )
         }
     }
 }
@@ -1158,7 +1277,9 @@ private fun LiveTvPhoneTopBar(
 
 /** One 56 dp caption line where the six-line now bar used to be. */
 @Composable
-private fun LiveTvPhoneCaption(
+internal fun LiveTvPhoneCaption(
+    /** The controls alone, at full touch size, where something else says what is on. */
+    actionsOnly: Boolean = false,
     channel: LiveTvChannel?,
     airing: LiveTvAiring,
     now: Long,
@@ -1169,6 +1290,7 @@ private fun LiveTvPhoneCaption(
     onInfo: () -> Unit,
     onCaptions: () -> Unit,
     onStop: () -> Unit,
+    onPip: (() -> Unit)? = null,
 ) {
     val detail = listOfNotNull(
         airing.now?.let { "${liveTvTime(it.start)}–${liveTvTime(it.end)}" },
@@ -1178,9 +1300,10 @@ private fun LiveTvPhoneCaption(
     Row(
         Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = if (actionsOnly) Arrangement.SpaceEvenly else Arrangement.spacedBy(8.dp),
     ) {
-        Column(Modifier.weight(1f)) {
+        val target = if (actionsOnly) 48.dp else 32.dp
+        if (!actionsOnly) Column(Modifier.weight(1f)) {
             Text(
                 airing.now?.title ?: channel?.guide_name ?: "Live television",
                 style = MaterialTheme.typography.titleSmall,
@@ -1195,28 +1318,105 @@ private fun LiveTvPhoneCaption(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        TvIconButton(onClick = onTogglePause, modifier = Modifier.size(32.dp)) {
+        TvIconButton(onClick = onTogglePause, modifier = Modifier.size(target)) {
             Icon(
                 if (paused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
                 contentDescription = if (paused) "Play live" else "Pause",
             )
         }
-        TvIconButton(onClick = onToggleMute, modifier = Modifier.size(32.dp)) {
+        TvIconButton(onClick = onToggleMute, modifier = Modifier.size(target)) {
             Icon(
                 if (muted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
                 contentDescription = if (muted) "Unmute" else "Mute",
             )
         }
-        TvIconButton(onClick = onCaptions, modifier = Modifier.size(32.dp)) {
+        TvIconButton(onClick = onCaptions, modifier = Modifier.size(target)) {
             Icon(Icons.Filled.ClosedCaption, contentDescription = "Captions")
         }
-        TvIconButton(onClick = onInfo, modifier = Modifier.size(32.dp)) {
+        TvIconButton(onClick = onInfo, modifier = Modifier.size(target)) {
             Icon(Icons.Filled.Info, contentDescription = "Stream info")
         }
-        TvIconButton(onClick = onStop, modifier = Modifier.size(32.dp)) {
+        onPip?.let {
+            TvIconButton(onClick = it, modifier = Modifier.size(target)) {
+                Icon(Icons.Filled.PictureInPictureAlt, contentDescription = "Picture-in-picture")
+            }
+        }
+        TvIconButton(onClick = onStop, modifier = Modifier.size(target)) {
             Icon(Icons.Filled.Stop, contentDescription = "Stop")
         }
     }
+}
+
+/** What is on, between the picture and the hinge of an upright clamshell. Nothing here takes a touch. */
+@Composable
+internal fun LiveTvNowBand(
+    channel: LiveTvChannel?,
+    logo: String?,
+    airing: LiveTvAiring,
+    recording: String?,
+    now: Long,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier.background(MaterialTheme.colorScheme.background).padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            // Without its logo the chip would only repeat the name beside it.
+            channel?.takeIf { logo != null }?.let {
+                LiveTvStationChip(
+                    name = it.guide_name,
+                    logo = logo,
+                    width = 36.dp,
+                    height = 20.dp,
+                    style = MaterialTheme.typography.labelSmall,
+                    shape = MaterialTheme.shapes.small,
+                    background = MaterialTheme.colorScheme.surfaceVariant,
+                    textColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    padding = 2.dp,
+                )
+            }
+            Text(
+                listOfNotNull("● LIVE", channel?.let { "${it.guide_number} ${it.guide_name}" }, recording).joinToString(" · "),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Text(
+            airing.now?.title ?: channel?.guide_name ?: "Live television",
+            style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.onBackground,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            listOfNotNull(
+                airing.now?.let { "${liveTvTime(it.start)}–${liveTvTime(it.end)}" },
+                airing.now?.takeIf { it.end > now }?.let { "${(it.end - now) / 60} min left" },
+                airing.next?.let { "Next: ${it.title}" },
+            ).joinToString(" · "),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.weight(1f))
+        LinearProgressIndicator(
+            progress = { airing.progress ?: 0f },
+            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.fillMaxWidth().height(4.dp),
+        )
+    }
+}
+
+/** The gap a physical hinge leaves, and room for a finger beside it. */
+@Composable
+private fun LiveTvHinge() {
+    val fold = LocalWindowFold.current
+    val gap = with(androidx.compose.ui.platform.LocalDensity.current) { fold?.let { (it.bottom - it.top).toDp() } ?: 0.dp }
+    Spacer(Modifier.height(gap + 8.dp))
 }
 
 /** 48 dp: On now · Guide · Recordings · Favorites, and what the lineup holds. */
@@ -1414,6 +1614,10 @@ private fun WideLiveTvBrowser(
     onRuleDelete: (String) -> Unit,
     onRuleMove: (String, Int) -> Unit,
     onManual: (String, Long, Long, String) -> Unit,
+    /** Half folded on a table: the picture's height above the hinge (LiveTvScreen). */
+    tabletopPicture: androidx.compose.ui.unit.Dp? = null,
+    /** Tabletop: stream info, which full screen offers elsewhere, joins More. */
+    onInfo: (() -> Unit)? = null,
 ) {
     var layoutOpen by remember { mutableStateOf(false) }
     var moreOpen by remember { mutableStateOf(false) }
@@ -1450,6 +1654,28 @@ private fun WideLiveTvBrowser(
     var searchOpen by remember { mutableStateOf(false) }
     val type = LiveTvTypography.current()
 
+    // Tabletop: the picture fills the half above the hinge, the same player
+    // drawn by one more host (LiveTvPlayerSurface); everything else is below.
+    if (tabletopPicture != null) {
+        Box(Modifier.fillMaxWidth().height(tabletopPicture).background(Color.Black)) {
+            playerSurface()
+            // A channel change keeps tabletop: the picture area waits, black,
+            // with what is starting, until the new channel attaches.
+            if (!state.playing) {
+                Text(
+                    state.message,
+                    color = Color.White,
+                    style = type.primary,
+                    modifier = Modifier.align(Alignment.Center).padding(16.dp),
+                )
+            }
+        }
+        LocalWindowFold.current?.let { fold ->
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            Spacer(Modifier.height(with(density) { (fold.bottom - fold.top).toDp() } + 8.dp))
+        } ?: Spacer(Modifier.height(8.dp))
+    }
+
     // One 24 dp row. Earlier / Now / Later moved into the grid header, Return
     // to live went away because the picture is a focus target, and the search
     // field became a dialog — three bands of chrome became one.
@@ -1458,11 +1684,23 @@ private fun WideLiveTvBrowser(
     // font scale moves at all. The trailing actions are declared before the
     // status text takes the slack, so a long search term cannot push Layout
     // and More off the row.
+    // Tabletop draws edge to edge for the picture; the rest keeps a margin.
+    val tabletopMargin = if (tabletopPicture != null) 16.dp else 0.dp
     FlowRow(
-        Modifier.fillMaxWidth().padding(bottom = 12.dp),
+        Modifier.fillMaxWidth().padding(horizontal = tabletopMargin).padding(bottom = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
+        // Leaving and stopping are basic controls, so they lead the row
+        // rather than closing out the More menu.
+        TextButton(onClick = onLeave, compact = true, modifier = Modifier.testTag("live-tv-leave")) {
+            Text("‹ Leave", style = type.primary)
+        }
+        if (state.playing) {
+            TextButton(onClick = { controller.stop() }, compact = true, modifier = Modifier.testTag("live-tv-stop")) {
+                Text("■ Stop", style = type.primary)
+            }
+        }
         LiveTvSegment("On now", !recordingsOpen && browse == LiveTvBrowseView.List) {
             onRecordings(false)
             onBrowse(LiveTvBrowseView.List)
@@ -1476,7 +1714,8 @@ private fun WideLiveTvBrowser(
             onBrowse(LiveTvBrowseView.Guide)
         }
         LiveTvSegment("Recordings", recordingsOpen) { onRecordings(true) }
-        Text(
+        // Tabletop drops the status line so the toolbar keeps to one row.
+        if (tabletopPicture == null) Text(
             buildString {
                 val shown = channels.size
                 val total = state.channels.size
@@ -1537,6 +1776,12 @@ private fun WideLiveTvBrowser(
                         onClick = { moreOpen = false; onCaptions() },
                     )
                 }
+                if (state.playing && onInfo != null) {
+                    DropdownMenuItem(
+                        text = { Text("Stream info") },
+                        onClick = { moreOpen = false; onInfo() },
+                    )
+                }
                 DropdownMenuItem(
                     text = { Text("Refresh channels") },
                     enabled = !state.busy,
@@ -1546,8 +1791,6 @@ private fun WideLiveTvBrowser(
                     text = { Text(if (hideProtected) "Show protected" else "Hide protected") },
                     onClick = { moreOpen = false; onToggleProtected() },
                 )
-                DropdownMenuItem(text = { Text("Stop") }, onClick = { moreOpen = false; controller.stop() })
-                DropdownMenuItem(text = { Text("Leave Live TV") }, onClick = { moreOpen = false; onLeave() })
             }
         }
     }
@@ -1602,7 +1845,8 @@ private fun WideLiveTvBrowser(
 
     if (channels.isEmpty()) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
-            if (state.playing) playerSurface()
+            // In tabletop the picture is already drawn above the hinge.
+            if (state.playing && tabletopPicture == null) playerSurface()
             Column(
                 Modifier.align(Alignment.Center)
                     .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)).padding(20.dp),
@@ -1621,7 +1865,13 @@ private fun WideLiveTvBrowser(
 
     val selectAiring: (LiveTvChannel) -> Unit = { channel ->
         onFocusedChannel(channel)
-        if (state.watching?.id == channel.id && state.playing) onFullscreen() else controller.watch(channel)
+        // Choosing the channel being watched goes full screen, except on a
+        // table, where full screen would put the hinge through the picture.
+        if (state.watching?.id == channel.id && state.playing) {
+            if (tabletopPicture == null) onFullscreen()
+        } else {
+            controller.watch(channel)
+        }
     }
     val paging = LiveTvGuidePaging(
         canEarlier = canGuideEarlier,
@@ -1631,8 +1881,55 @@ private fun WideLiveTvBrowser(
         onLater = onGuideLater,
     )
 
+    // Tabletop: under the toolbar, what is on and the guide or On now list.
+    if (tabletopPicture != null) {
+        Column(Modifier.fillMaxSize().padding(horizontal = tabletopMargin)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    listOfNotNull(
+                        state.watching?.let { "${it.guide_number} ${it.guide_name}" },
+                        state.watching?.let { controller.airing(it, now).now?.title },
+                    ).joinToString(" · ").ifEmpty { "Guide" },
+                    style = type.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onCaptions, enabled = state.playing, compact = true) { Text("Captions", style = type.primary) }
+            }
+            if (browse == LiveTvBrowseView.Guide) {
+                LiveTvTelevisionGrid(
+                    state = state,
+                    channels = channels,
+                    now = now,
+                    guideWindowStart = guideWindowStart,
+                    paging = paging,
+                    playingChannelId = state.watching?.id,
+                    marks = dvr.marks,
+                    onAiring = selectAiring,
+                    onFuture = onDetail,
+                    guideFocusTarget = guideFocusTarget,
+                    guideAnchorTime = guideAnchorTime,
+                    onGuideNavigation = onGuideNavigation,
+                    onFocusedChannel = onFocusedChannel,
+                    onToolbarBoundary = { guideFocus.requestFocus() },
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                LiveTvOnNowList(
+                    channels = channels,
+                    controller = controller,
+                    now = now,
+                    watchingChannelId = state.watching?.id,
+                    focusedChannelId = focusedChannelId,
+                    onFocused = onFocusedChannel,
+                    onSelect = selectAiring,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
     // Lists are tall and narrow; grids are wide.
-    if (layout.presented == TvLiveLayout.GuideOverlay) {
+    } else if (layout.presented == TvLiveLayout.GuideOverlay) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             // The picture draws full-bleed but its focus rect stops at the top
             // of the panel. A focus target whose bounds are the whole screen
@@ -1821,6 +2118,41 @@ private fun WideLiveTvBrowser(
             }
         }
     }
+}
+
+/**
+ * Whether Live TV holds the picture area: while a channel plays, and while
+ * one is tuning in place of another or for the first time (busy with a
+ * channel being watched). Not while the lineup loads, after a stop or after
+ * a failure, which clear `busy` and `watching`.
+ */
+internal fun liveTvHoldsPicture(playing: Boolean, busy: Boolean, watching: Boolean): Boolean =
+    playing || busy && watching
+
+/** Least picture height above the hinge, and least room for the guide below it. */
+internal val LiveTvTabletopMinPicture = 140.dp
+internal val LiveTvTabletopMinGuide = 180.dp
+
+/** On a compact width the top bar, the actions and the toolbar stack above the list. */
+internal val LiveTvUprightMinGuide = 320.dp
+
+/** What is on takes this much of an upright clamshell's top half, whose picture leaves far more. */
+internal fun liveTvNowBand(above: androidx.compose.ui.unit.Dp, fontScale: Float = 1f): androidx.compose.ui.unit.Dp =
+    minOf(40.dp + 80.dp * fontScale, above / 3)
+
+/**
+ * The picture's height when Live TV is half folded on a table, or null to
+ * keep the layout the width calls for. The picture takes everything above
+ * the hinge; the guide or the On now list everything below it.
+ */
+internal fun liveTvTabletopPicture(
+    node: tv.plurx.app.ui.NodeFold?,
+    minGuide: androidx.compose.ui.unit.Dp = LiveTvTabletopMinGuide,
+): androidx.compose.ui.unit.Dp? {
+    val span = node?.span ?: return null
+    if (span.state != tv.plurx.app.ui.FoldState.HalfOpened || span.axis != tv.plurx.app.ui.FoldAxis.Horizontal) return null
+    if (span.start < LiveTvTabletopMinPicture || node.height - span.end < minGuide) return null
+    return span.start
 }
 
 /**
@@ -2254,14 +2586,17 @@ private fun LiveTvOverlay(
     onClosePanel: () -> Unit,
     onStop: () -> Unit,
     onLeave: () -> Unit,
+    info: PlaybackInfo? = null,
+    stripPinned: Boolean = false,
+    onToggleStrip: () -> Unit = {},
+    onPin: () -> Unit = {},
 ) {
+    // Closing the panel puts focus back on Info, from any depth (design §3.1).
+    val infoFocus = remember { FocusRequester() }
+    var returnToInfo by remember { mutableStateOf(false) }
     if (showingInfo) {
-        BoxWithConstraints(Modifier.fillMaxSize().padding(20.dp)) {
-            channel?.let {
-                LiveTvPlaybackInformation(it, status, player, onClosePanel,
-                    Modifier.align(Alignment.TopEnd).widthIn(max = 900.dp).fillMaxWidth().heightIn(max = maxHeight))
-            }
-        }
+        returnToInfo = true
+        info?.let { LiveTvPlaybackInformation(it, onClosePanel, stripPinned, onToggleStrip, onPin) }
         return
     }
     val remoteTune = LocalRemoteLiveTune.current
@@ -2274,7 +2609,7 @@ private fun LiveTvOverlay(
     })
     val guideFocus = remember { FocusRequester() }
     val type = LiveTvTypography.current()
-    RequestInitialFocus(guideFocus, enabled = !temporaryGuide && !showingInfo && !moreOpen)
+    RequestInitialFocus(if (returnToInfo) infoFocus else guideFocus, enabled = !temporaryGuide && !showingInfo && !moreOpen)
     Column(
         Modifier
             .fillMaxSize()
@@ -2414,7 +2749,10 @@ private fun LiveTvOverlay(
                 TextButton(modifier = Modifier.remoteAction("live-overlay:playing", if (paused) "Play live" else "Pause") { onTogglePause(); RemoteOutcome.Applied }, onClick = onTogglePause) {
                     Text(if (paused) "Play live" else "Pause", color = Color.White)
                 }
-                TextButton(onClick = onInfo) { Text("Info", color = Color.White) }
+                TextButton(modifier = Modifier.remoteAction("live-overlay:stop", "Stop") { onStop(); RemoteOutcome.Applied }, onClick = onStop) {
+                    Text("Stop", color = Color.White)
+                }
+                TextButton(modifier = Modifier.focusRequester(infoFocus), onClick = { returnToInfo = false; onInfo() }) { Text("Info", color = Color.White) }
                 tv.plurx.app.diagnostics.DiagnosticReportButton(category="playback")
                 TextButton(modifier = Modifier.remoteAction("live-overlay:captions", "Captions") { onCaptions(); RemoteOutcome.Applied }, onClick = onCaptions) { Text("Captions", color = Color.White) }
                 listOf("previous" to previousChannel, "next" to nextChannel).forEach { (direction, candidate) ->
@@ -2434,10 +2772,6 @@ private fun LiveTvOverlay(
                                 onClick = { onLayout(choice) },
                             )
                         }
-                        DropdownMenuItem(
-                            text = { Text("Stop") },
-                            onClick = { onDismissMore(); onStop() },
-                        )
                         DropdownMenuItem(
                             text = { Text("Leave Live TV") },
                             onClick = { onDismissMore(); onLeave() },
@@ -2479,7 +2813,11 @@ private fun LiveTvOverlay(
  * covers that case and is a no-op on every other API level.
  */
 @Composable
-private fun LiveTvPlayerSurface(controller: LiveTvPlayer) {
+private fun LiveTvPlayerSurface(
+    controller: LiveTvPlayer,
+    pictureInsets: androidx.compose.foundation.layout.PaddingValues = androidx.compose.foundation.layout.PaddingValues(),
+    captionInsets: androidx.compose.foundation.layout.PaddingValues = androidx.compose.foundation.layout.PaddingValues(),
+) {
     val state by controller.state.collectAsStateWithLifecycle()
     AndroidView(
         factory = { context ->
@@ -2500,28 +2838,33 @@ private fun LiveTvPlayerSurface(controller: LiveTvPlayer) {
         update = { view ->
             view.player = controller.player
             view.keepScreenOn = state.playing
+            val captionEnd = kotlin.math.round(
+                captionInsets.calculateEndPadding(androidx.compose.ui.unit.LayoutDirection.Ltr).value * view.resources.displayMetrics.density,
+            ).toInt()
+            view.subtitleView?.let { if (it.paddingEnd != captionEnd) it.setPaddingRelative(0, 0, captionEnd, 0) }
         },
         // Unbinding clears this view's surface from the player only while it
         // is still the player's output (ExoPlayer ignores a clear for any
         // other holder), so it cannot blank the box that took over.
         onRelease = { view -> view.player = null },
-        modifier = Modifier.fillMaxSize().background(Color.Black),
+        modifier = Modifier.fillMaxSize().background(Color.Black).padding(pictureInsets),
     )
 }
 
+/**
+ * What the delivery plan and the last observed broadcast say about the
+ * source, and what the attached sample adds. Every member is null (or false)
+ * when nothing reports it: the panel draws no placeholder for it.
+ */
 internal data class LiveTvPictureInfo(
-    val sourceFrame: String,
-    val sourceNote: String,
-    val streamFrame: String,
-    val streamNote: String,
-    val streamPixelAspect: String,
-    val sourcePixelAspect: String,
-    val sourceDisplayAspect: String,
-    val frameComparison: String,
-    val aspectComparison: String,
-    val planConflict: String?,
-    val reason: String,
-    val streamFormat: String,
+    val source: SourcePicture? = null,
+    /** True when [source] comes from the last observed broadcast, not the session's probe. */
+    val sourceObserved: Boolean = false,
+    val sourceAudio: SourceAudioTrack? = null,
+    val streamPixelAspect: String? = null,
+    /** True only when the attached stream's shape was checked against the source and differs. */
+    val shapeDiffers: Boolean = false,
+    val reasons: List<String> = emptyList(),
 )
 
 internal data class LiveTvEligibleVideoSample(
@@ -2549,168 +2892,209 @@ internal fun liveTvPictureInfo(
     attachmentCurrent: Boolean = true,
 ): LiveTvPictureInfo {
     fun dimension(value: Int?): Int? = value?.takeIf { it in 1..16_384 }
-    fun frame(width: Int?, height: Int?): String = when {
-        dimension(width) != null && dimension(height) != null -> "$width×$height"
-        dimension(height) != null -> "Height $height"
-        else -> "Unavailable"
-    }
-    val source = plan?.source
+    val probe = plan?.source
     val observation = channel?.measuredSource?.takeIf { it.observed_at + 1_200 > nowSeconds }
-    val sourceWidth = dimension(source?.width ?: if (source == null) observation?.validVideoWidth else null)
-    val sourceHeight = dimension(source?.height ?: if (source == null) observation?.validVideoHeight else null)
-    val sourceNote = if (source != null) "Source probe" else if (observation != null) "Last observed broadcast" else "Unavailable"
+    val sourceWidth = dimension(probe?.width ?: if (probe == null) observation?.validVideoWidth else null)
+    val sourceHeight = dimension(probe?.height ?: if (probe == null) observation?.validVideoHeight else null)
     val eligible = (if (attachmentCurrent) readAttachedSample() else null)?.let {
         eligibleLiveTvVideoSample(it.width, it.height, it.unappliedRotationDegrees, it.pixelWidthHeightRatio)
     }
-    val streamWidth = dimension(eligible?.width ?: plan?.output?.width)
-    val streamHeight = dimension(eligible?.height ?: plan?.output?.height)
-    val streamNote = if (eligible != null) "Measured stream · decoded/cropped frame" else if (plan != null) "Planned output" else "Unavailable"
-    val ratio = source?.sample_aspect_ratio?.takeIf { Regex("^[1-9][0-9]*:[1-9][0-9]*$").matches(it) }
+    val ratio = probe?.sample_aspect_ratio?.takeIf { Regex("^[1-9][0-9]*:[1-9][0-9]*$").matches(it) }
         ?.split(':')?.let { pieces ->
             val n = pieces[0].toLongOrNull()
             val d = pieces[1].toLongOrNull()
             if (n != null && d != null && n > 0 && d > 0) n to d else null
         }
     fun gcd(a: Long, b: Long): Long { var x = a; var y = b; while (y != 0L) { val next = x % y; x = y; y = next }; return x }
-    val sourceSar = ratio?.let { (n, d) -> val g = gcd(n, d); "${n / g}:${d / g}" } ?: "Unavailable"
+    val sourceSar = ratio?.let { (n, d) -> val g = gcd(n, d); "${n / g}:${d / g}" }
     val sourceDar = if (ratio != null && sourceWidth != null && sourceHeight != null) {
         try {
             val n = Math.multiplyExact(sourceWidth.toLong(), ratio.first)
             val d = Math.multiplyExact(sourceHeight.toLong(), ratio.second)
             val g = gcd(n, d)
             "${n / g}:${d / g}"
-        } catch (_: ArithmeticException) { "Unavailable" }
-    } else "Unavailable"
-    val frameComparison = if (source != null && sourceWidth != null && sourceHeight != null && streamWidth != null && streamHeight != null) {
-        val dw = streamWidth - sourceWidth
-        val dh = streamHeight - sourceHeight
-        val planned = eligible == null
-        when {
-            dw == 0 && dh == 0 -> if (planned) "No resize planned" else "Frame dimensions unchanged"
-            dw <= 0 && dh <= 0 -> if (planned) "Resolution reduction planned" else "Stream resolution reduced"
-            dw >= 0 && dh >= 0 -> if (planned) "Larger frame dimensions planned" else "Stream frame dimensions increased"
-            else -> if (planned) "Frame dimensions change planned" else "Stream frame dimensions changed"
-        }
-    } else "Unavailable"
+        } catch (_: ArithmeticException) { null }
+    } else null
     val sampleSar = eligible?.pixelWidthHeightRatio?.takeIf { it.isFinite() && it > 0f }
     val streamSar = when {
-        sampleSar == null -> "Not measured"
+        sampleSar == null -> null
         sampleSar == 1f -> "1:1"
         kotlin.math.abs(sampleSar - 40f / 33f) <= 0.0001f -> "≈40:33"
         kotlin.math.abs(sampleSar - 10f / 11f) <= 0.0001f -> "≈10:11"
         else -> String.format(java.util.Locale.US, "≈%.4f:1", sampleSar)
     }
-    // Media3 videoSize is a decoded/cropped frame. Compare aspect only when
+    // Media3 videoSize is a decoded/cropped frame. Compare shapes only when
     // the attached format establishes that no crop changed its frame basis.
     val compatibleBasis = eligible != null && format?.let {
         it.width == eligible.width && it.height == eligible.height
     } == true
-    val aspectComparison = if (compatibleBasis && sampleSar != null && ratio != null &&
-        sourceWidth != null && sourceHeight != null) {
-        val expectedWidth = eligible!!.height.toDouble() * sourceWidth * ratio.first /
-            (sourceHeight.toDouble() * ratio.second)
-        val observedWidth = eligible.width.toDouble() * sampleSar
-        if (expectedWidth.isFinite() && observedWidth.isFinite()) {
-            if (observedWidth >= kotlin.math.floor(expectedWidth) && observedWidth <= kotlin.math.ceil(expectedWidth))
-                "Stream aspect agrees with source"
-            else "Stream aspect differs from source"
-        } else "Not verified"
-    } else "Not verified"
-    val reasons = LinkedHashMap<String, String>()
-    plan?.reasons?.forEach { item ->
-        val explanation = item.explanation?.trim().orEmpty()
-        if (explanation.isNotEmpty()) reasons["${item.code.orEmpty()}\u0000$explanation"] = explanation
-    }
-    val scan = when {
-        plan?.deinterlace == true -> "Progressive planned"
-        plan?.video_action == "copy" && source?.field_order in listOf("tt", "bb", "tb", "bt") -> "Interlaced"
-        else -> null
-    }
-    val cadence = plan?.output?.frame_rate?.takeIf { it.num > 0 && it.den > 0 }
-        ?.let { String.format(java.util.Locale.US, "%.2f frames/s (planned)", it.num.toDouble() / it.den) }
+    val shapeDiffers = compatibleBasis && sampleSar != null && ratio != null &&
+        sourceWidth != null && sourceHeight != null && run {
+            val expectedWidth = eligible.height.toDouble() * sourceWidth * ratio.first /
+                (sourceHeight.toDouble() * ratio.second)
+            val observedWidth = eligible.width.toDouble() * sampleSar
+            expectedWidth.isFinite() && observedWidth.isFinite() &&
+                (observedWidth < kotlin.math.floor(expectedWidth) || observedWidth > kotlin.math.ceil(expectedWidth))
+        }
+    val reasons = LinkedHashSet<String>()
+    plan?.reasons?.forEach { item -> item.explanation?.trim()?.takeIf { it.isNotEmpty() }?.let(reasons::add) }
+    val source = if (sourceWidth != null || sourceHeight != null || probe?.video_codec != null) {
+        SourcePicture(
+            width = sourceWidth?.toLong(),
+            height = sourceHeight?.toLong(),
+            codec = probe?.video_codec,
+            frameRate = probe?.frame_rate?.takeIf { it.num > 0 && it.den > 0 }?.let { it.num.toDouble() / it.den },
+            pixelAspect = sourceSar,
+            displayAspect = sourceDar,
+        )
+    } else null
     return LiveTvPictureInfo(
-        sourceFrame = frame(sourceWidth, sourceHeight), sourceNote = sourceNote,
-        streamFrame = frame(streamWidth, streamHeight), streamNote = streamNote,
-        streamPixelAspect = streamSar, sourcePixelAspect = sourceSar, sourceDisplayAspect = sourceDar,
-        frameComparison = frameComparison,
-        aspectComparison = aspectComparison,
-        planConflict = plan?.let { planned -> eligible?.takeIf {
-            it.width != planned.output.width || it.height != planned.output.height
-        }?.let { "Stream differs from the delivery plan · planned ${planned.output.width}×${planned.output.height}" } },
-        reason = reasons.values.joinToString(" · ").ifEmpty { "The server did not provide a conversion reason." },
-        streamFormat = listOfNotNull(plan?.output?.video_codec?.uppercase(), scan, cadence).joinToString(" · ").ifEmpty { "Not reported" },
+        source = source,
+        sourceObserved = probe == null && source != null,
+        sourceAudio = observation?.validAudioChannels?.let { SourceAudioTrack(channels = it) },
+        streamPixelAspect = streamSar,
+        shapeDiffers = shapeDiffers,
+        reasons = reasons.toList(),
     )
 }
 
+/** What the attached tuner player reported at one sample; null is not reported. */
+internal data class LiveTvPlayerReadings(
+    val phase: InfoPhase = InfoPhase.Starting,
+    val startingElapsedMs: Long? = null,
+    val playerSize: String? = null,
+    val audioTrack: String? = null,
+    val deviceAudio: String? = null,
+    val subtitles: String? = null,
+    val bufferedMs: Long? = null,
+    val liveEdgeMs: Long? = null,
+    val decoder: String? = null,
+    val frames: String? = null,
+)
+
+/**
+ * Live TV's readings, as the playback-info model takes them. The sent stream
+ * is the live session's own description, used only when it names the session
+ * the status was read for. Reception the tuner does not report is absent and
+ * listed under Data availability. Nothing in the live player counts buffering
+ * interruptions, so there is no such reading.
+ */
+internal fun liveTvPlaybackDetails(
+    channel: LiveTvChannel,
+    picture: LiveTvPictureInfo,
+    status: LiveTvStatus?,
+    statusSession: String?,
+    player: LiveTvPlayerReadings,
+    build: String? = null,
+    statusAgeMs: Long? = null,
+): PlaybackInfoDetails = PlaybackInfoDetails(
+    kind = SessionKind.LiveTv,
+    statusAgeMs = statusAgeMs,
+    title = channel.title,
+    phase = player.phase,
+    liveCopiesBothTracks = status?.delivery?.let { it.video_action == "copy" && it.audio_action == "copy" } == true,
+    startingElapsedMs = player.startingElapsedMs,
+    reasons = picture.reasons,
+    clientLoadedSeconds = player.bufferedMs?.takeIf { it >= 0 }?.let { it / 1_000.0 },
+    source = picture.source,
+    sourceAudio = picture.sourceAudio,
+    playerSize = player.playerSize,
+    streamPixelAspect = picture.streamPixelAspect,
+    playerAudio = player.audioTrack,
+    deviceAudio = player.deviceAudio,
+    subtitles = player.subtitles,
+    subtitlesShownBy = player.subtitles?.takeIf { it != "Off" }?.let { "Drawn by this device" },
+    decoder = player.decoder,
+    frames = player.frames,
+    encoder = status?.encoder?.takeUnless { it == "pending" },
+    build = build,
+    transport = "Live HLS · Android Media3",
+    sessionId = statusSession,
+    liveServerState = status?.state,
+    sentStream = statusSession?.let { session -> SentStream.fromJson(status?.sent_stream)?.forSession("live_tv", session) },
+    sentStreamAnswered = status != null,
+    live = LiveReadings(
+        liveEdgeMs = player.liveEdgeMs?.takeIf { it >= 0 },
+        signalStrength = status?.signal?.strength_percent,
+        signalQuality = status?.signal?.quality_percent,
+        symbolQuality = status?.signal?.symbol_quality_percent,
+        shapeDiffers = picture.shapeDiffers,
+    ),
+)
+
+/** The live panel's model, resampled once a second while it is composed. */
 @Composable
-private fun LiveTvPlaybackInformation(
+private fun rememberLiveTvPlaybackInfo(
     channel: LiveTvChannel,
     status: LiveTvStatus?,
+    statusSession: String?,
     player: androidx.media3.exoplayer.ExoPlayer?,
-    onClose: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    var mode by remember { mutableStateOf(PlaybackStatsMode.Standard) }
+    paused: Boolean,
+    statusObservedAtMs: Long? = null,
+): PlaybackInfo {
     var sample by remember(player) { mutableLongStateOf(0L) }
     LaunchedEffect(player) {
         while (true) { sample += 1; delay(1_000) }
     }
+    val openedAt = remember(player) { android.os.SystemClock.elapsedRealtime() }
     // The sample only exists while the panel is composed; it never polls or
     // renews a tuner lease. A replaced player creates a fresh observation set.
     val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
-    val facts = remember(player, channel, status, sample) {
-        val audioRoute = tv.plurx.app.data.Caps.audioOutputRoute(appContext)
-        val plan = status?.delivery
-        val picture = liveTvPictureInfo(plan, { player?.videoSize }, channel,
+    return remember(player, channel, status, statusSession, paused, sample, statusObservedAtMs) {
+        val attached = player?.takeIf { it.currentMediaItem != null }
+        val picture = liveTvPictureInfo(status?.delivery, { player?.videoSize }, channel,
             format = player?.videoFormat,
-            attachmentCurrent = player?.currentMediaItem != null)
-        fun seconds(value: Long?) = value?.takeIf { it >= 0 }?.let { String.format(java.util.Locale.US, "%.1f s", it / 1_000.0) } ?: "Not reported"
-        val buffered = player?.takeIf { it.currentMediaItem != null }?.let { (it.bufferedPosition - it.currentPosition).coerceAtLeast(0) }
-        val edge = player?.takeIf { it.isCurrentMediaItemLive && it.duration != androidx.media3.common.C.TIME_UNSET && it.duration >= 0 }
-            ?.let { (it.duration - it.currentPosition).coerceAtLeast(0) }
-        val reception = listOfNotNull(
-            status?.signal?.strength_percent?.let { "Strength $it%" },
-            status?.signal?.quality_percent?.let { "Quality $it%" },
-            status?.signal?.symbol_quality_percent?.let { "Symbol $it%" },
-        ).joinToString(" · ").ifEmpty { "Not reported" }
-        val method = plan?.let {
-            when {
-                it.video_action == "copy" && it.audio_action == "copy" -> "Remux"
-                it.video_action == "copy" -> "Audio converted for this player"
-                else -> "Video converted for this player"
-            }
-        } ?: "Not reported"
-        buildList {
-            add(PlaybackInfoFact("decode_resolution", "Player display size", "Unavailable", "Not reported by this player"))
-            add(PlaybackInfoFact("source_resolution", "Source frame", picture.sourceFrame, picture.sourceNote))
-            add(PlaybackInfoFact("source_pixel_aspect", "Source pixel aspect", picture.sourcePixelAspect))
-            add(PlaybackInfoFact("source_display_aspect", "Source display aspect", picture.sourceDisplayAspect, "Derived from source frame and pixel aspect"))
-            add(PlaybackInfoFact("stream_frame", "Stream frame", picture.streamFrame, picture.streamNote))
-            add(PlaybackInfoFact("stream_pixel_aspect", "Stream pixel aspect", picture.streamPixelAspect))
-            add(PlaybackInfoFact("frame_comparison", "Frame comparison", picture.frameComparison))
-            add(PlaybackInfoFact("aspect_comparison", "Aspect comparison", picture.aspectComparison, "Output aspect and compatible crop basis are not verified."))
-            add(PlaybackInfoFact("stream_format", "Stream format", picture.streamFormat, "Codec, scan and cadence; dimensions are in Stream frame."))
-            add(PlaybackInfoFact("reason", "Reason", picture.reason, group = "Server work"))
-            add(PlaybackInfoFact("decode_audio", "Stream audio track", player?.audioFormat?.let { "${it.sampleMimeType ?: "Codec not reported"} · ${it.channelCount.takeIf { count -> count > 0 }?.let { count -> "$count channels" } ?: "Channels not reported"}" } ?: "Not reported", playbackInfoExplanation("decode_audio")))
-            add(PlaybackInfoFact("device_audio", "Device audio output", tv.plurx.app.data.deviceAudioSummary(audioRoute) ?: "Not reported"))
-            add(PlaybackInfoFact("method", "Method", method, group = "Server work"))
-            add(PlaybackInfoFact("player_state", "Player state", player?.let(::playerStateLabel) ?: "Not reported"))
-            add(PlaybackInfoFact("subtitles", "Subtitles", player?.let { p -> liveTvCaptionSummary(p.currentTracks, p.currentCues.cues.isNotEmpty()) } ?: "Not reported"))
-            add(PlaybackInfoFact("client_loaded", "Buffered on device", seconds(buffered), playbackInfoExplanation("client_loaded"), "Buffer & delivery"))
-            add(PlaybackInfoFact("live_edge", "Behind stream live edge", seconds(edge), "Behind latest available media; not broadcast delay.", "Live stream & reception"))
-            add(PlaybackInfoFact("reception", "Tuner reception", reception, group = "Live stream & reception"))
-            add(PlaybackInfoFact("stalls", "Buffering interruptions", "Not reported", "This live player does not expose an interruption counter.", "Buffer & delivery"))
-            add(PlaybackInfoFact("status", "Server state", status?.state ?: "Not reported", playbackInfoExplanation("status"), "Server work"))
-            status?.encoder?.let { add(PlaybackInfoFact("encoder", "Encoder", it, group = "Server work")) }
-            status?.owner_node_id?.let { add(PlaybackInfoFact("owner", "Server owner", it, group = "Session & history", diagnosticOnly = true)) }
-            add(PlaybackInfoFact("sample", "Player sampled", java.text.DateFormat.getTimeInstance().format(java.util.Date()), group = "Session & history"))
-            picture.planConflict?.let { add(PlaybackInfoFact("plan_conflict", "Delivery plan conflict", it, group = "Session & history", diagnosticOnly = true)) }
-            plan?.reasons?.takeIf { it.isNotEmpty() }?.let { reasons ->
-                add(PlaybackInfoFact("delivery_reasons", "Delivery reasons", reasons.joinToString(" · ") { "${it.code ?: "unknown"}: ${it.explanation.orEmpty()}" }, group = "Session & history", diagnosticOnly = true))
-            }
+            attachmentCurrent = attached != null)
+        val started = attached != null && (attached.currentPosition > 0 || attached.playbackState == androidx.media3.common.Player.STATE_READY)
+        val phase = when {
+            attached?.playerError != null -> InfoPhase.Failed
+            !started -> InfoPhase.Starting
+            attached.playbackState == androidx.media3.common.Player.STATE_BUFFERING -> InfoPhase.Buffering
+            attached.playbackState == androidx.media3.common.Player.STATE_ENDED -> InfoPhase.Ended
+            paused || !attached.isPlaying -> InfoPhase.Paused
+            else -> InfoPhase.Playing
         }
+        // Status refreshes only while the watchdog sees frames: during a stall
+        // its readings age and are drawn with their age (design §2.7, Stale).
+        val statusAgeMs = statusObservedAtMs?.takeIf { status != null }
+            ?.let { (android.os.SystemClock.elapsedRealtime() - it).coerceAtLeast(0) }
+        buildPlaybackInfo(liveTvPlaybackDetails(channel, picture, status, statusSession, statusAgeMs = statusAgeMs, player = LiveTvPlayerReadings(
+            phase = phase,
+            startingElapsedMs = (android.os.SystemClock.elapsedRealtime() - openedAt).takeIf { phase == InfoPhase.Starting },
+            playerSize = attached?.let { pictureReadings(it.videoSize).playerSize },
+            audioTrack = attached?.audioFormat?.let(::audioLabel),
+            deviceAudio = tv.plurx.app.data.deviceAudioSummary(tv.plurx.app.data.Caps.audioOutputRoute(appContext)),
+            subtitles = attached?.let { p -> liveTvCaptionSummary(p.currentTracks, p.currentCues.cues.isNotEmpty()) },
+            bufferedMs = attached?.let { (it.bufferedPosition - it.currentPosition).coerceAtLeast(0) },
+            liveEdgeMs = attached?.takeIf { it.isCurrentMediaItemLive && it.duration != androidx.media3.common.C.TIME_UNSET && it.duration >= 0 }
+                ?.let { (it.duration - it.currentPosition).coerceAtLeast(0) },
+            decoder = attached?.videoFormat?.let { it.codecs ?: it.sampleMimeType },
+            frames = attached?.let(::videoFramesSummary),
+        ), build = "${tv.plurx.app.BuildConfig.VERSION_NAME} (${tv.plurx.app.BuildConfig.VERSION_CODE})"))
     }
-    PlaybackInfoPanel(title = channel.title, facts = facts, mode = mode, onMode = { mode = it }, onClose = onClose, modifier = modifier, isLive = true)
+}
+
+/**
+ * The Live TV panel: the same panel as the library player, in the container
+ * the surface calls for. [sheetContent] draws only the sheet's content, for
+ * the browse page's Material bottom sheet, which brings its own scrim and drag.
+ */
+@Composable
+private fun LiveTvPlaybackInformation(
+    info: PlaybackInfo,
+    onClose: () -> Unit,
+    stripPinned: Boolean,
+    onToggleStrip: () -> Unit,
+    onPin: () -> Unit,
+    sheetContent: Boolean = false,
+) {
+    // Live TV always opens on Overview (design §3, "Stored setting").
+    val navigator = remember { PlaybackInfoNavigator(InfoPage.Overview) }
+    if (sheetContent) {
+        PlaybackInfoSheetContent(info, navigator, onClose, onPin = onPin)
+    } else {
+        PlaybackInfoHost(info, navigator, onClose, stripPinned = stripPinned, onToggleStrip = onToggleStrip, onPin = onPin)
+    }
 }
 
 @Composable
@@ -2824,3 +3208,16 @@ private fun LiveTvProgrammeDetail(
         TextButton(modifier = closeModifier, onClick = onClose) { Text("Close") }
     }
 }
+
+/**
+ * Whether the full-screen picture is the focus target. On a television the
+ * remote's presses reach Live TV only through a focused node; with the
+ * controls hidden there is no button left, so the picture takes focus and a
+ * press reveals the controls. Touch screens tap the picture instead.
+ */
+internal fun liveTvPictureHoldsFocus(
+    television: Boolean,
+    fullscreen: Boolean,
+    overlayVisible: Boolean,
+    inPictureInPicture: Boolean,
+): Boolean = television && fullscreen && !overlayVisible && !inPictureInPicture

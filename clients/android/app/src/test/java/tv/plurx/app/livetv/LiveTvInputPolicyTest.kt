@@ -207,7 +207,8 @@ class LiveTvScreenWiringTest {
     fun `every press goes through the shared table`() {
         // Key spellings and the handler both live in LiveTvKeyAdapter, which is
         // the only file `scripts/player-input-fence` lets hold them.
-        assertTrue(screen.contains(".liveTvInputAdapter(enabled = fullscreen && state.playing && !isInPip)"))
+        // Tabletop draws the browser, not full screen, so it takes no full-screen presses.
+        assertTrue(screen.contains(".liveTvInputAdapter(enabled = fullscreen && state.playing && !isInPip && !tabletop)"))
         assertTrue(screen.contains("applyOutcome(LiveTvInputPolicy.route(surface, inputState(), input))"))
         val adapter = java.io.File(
             "src/main/java/tv/plurx/app/livetv/LiveTvKeyAdapter.kt",
@@ -219,6 +220,21 @@ class LiveTvScreenWiringTest {
         // And hidden controls are `FullscreenHidden`, whose direction
         // rows say `reveal` and nothing else.
         assertTrue(screen.contains("else -> LiveTvInputState.FullscreenHidden"))
+    }
+
+    @Test
+    fun aRemotePressBringsHiddenControlsBack() {
+        // Hiding the controls disposes the focused button; the picture must
+        // take focus, or no press reaches the adapter that reveals them.
+        assertTrue(liveTvPictureHoldsFocus(television = true, fullscreen = true, overlayVisible = false, inPictureInPicture = false))
+        assertTrue(!liveTvPictureHoldsFocus(television = true, fullscreen = true, overlayVisible = true, inPictureInPicture = false))
+        assertTrue(!liveTvPictureHoldsFocus(television = true, fullscreen = false, overlayVisible = false, inPictureInPicture = false))
+        assertTrue(!liveTvPictureHoldsFocus(television = true, fullscreen = true, overlayVisible = false, inPictureInPicture = true))
+        assertTrue(!liveTvPictureHoldsFocus(television = false, fullscreen = true, overlayVisible = false, inPictureInPicture = false))
+        assertTrue(screen.contains("RequestInitialFocus(pictureFocus, enabled = pictureHoldsFocus, token = remoteCaptions to (detail != null), reinforce = false)"))
+        assertTrue(screen.contains("picture.focusProperties { canFocus = pictureHoldsFocus }"))
+        // The picture sits inside the column that carries the adapter.
+        assertTrue(screen.indexOf(".liveTvInputAdapter(") < screen.indexOf(".focusRequester(pictureFocus)"))
     }
 
     @Test

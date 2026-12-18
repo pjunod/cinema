@@ -113,6 +113,8 @@ mod access_tokens;
 mod applied_view;
 #[path = "store_contract/background_jobs.rs"]
 mod background_jobs;
+#[path = "store_contract/channel_subject_prune.rs"]
+mod channel_subject_prune;
 #[path = "store_contract/claim_selection.rs"]
 mod claim_selection;
 #[path = "store_contract/delegation.rs"]
@@ -630,6 +632,7 @@ const MEDIA_METHODS: &[&str] = &[
     "merge_file_probe_hevc_scan",
     "merge_file_probe_content_encoding",
     "merge_file_probe_dv_levels",
+    "files_missing_audio_equivalence",
     "files_missing_dv_levels",
     "files_missing_probe",
     "library_file_paths",
@@ -777,6 +780,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "put_dv_fel_verdict",
     "request_dv_fel_variant",
     "request_dv_fel_head",
+    "retire_dv_fel_requalification",
     "dv_fel_verdict_counts",
     "dv_fel_stale_titles",
     "retire_obsolete_dv_fel",
@@ -808,6 +812,8 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "probe_can_preempt_title",
     "active_dv_levels_job",
     "publish_dv_levels_job",
+    "active_audio_equivalence_job",
+    "publish_audio_equivalence_job",
     // F+ curve fits: demand, the one-write fenced publication, the current
     // and digest-addressed curve tables, the generation rebind, retention
     // and the Developer card's counts, on every backend in
@@ -6174,6 +6180,48 @@ async fn media_session_maintenance_reaps_an_abandoned_preparation() {
             .unwrap_or_else(|| panic!("{backend}: the current stream survives"));
         assert_eq!(current.incarnation_id, predecessor, "{backend}");
         assert_eq!(current.state, "active", "{backend}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn media_session_maintenance_prunes_only_stale_session_orphan_leases() {
+    use plurx_core::cluster::coordination::LeaseClaim;
+
+    for_each_backend(|store, backend| async move {
+        const NOW: i64 = 86_410_000;
+        let cases = [
+            ("session:orphan-census", 1_000, 1),
+            ("SESSION:orphan-census", 1_000, 1),
+            ("session:fresh-orphan-census", NOW - 1_000, 2),
+            ("catalogue:unrelated-census", 1_000, 2),
+        ];
+        for (resource, started, _) in cases {
+            assert!(
+                matches!(
+                    store.acquire_lease(resource, "census-first", started, started + 100)
+                        .await.expect("seed lease"),
+                    LeaseClaim::Acquired(lease) if lease.fence == 1
+                ),
+                "{backend}: seed {resource}"
+            );
+        }
+
+        store
+            .maintain_media_sessions(NOW)
+            .await
+            .expect("maintain sessions");
+
+        for (resource, _, expected_fence) in cases {
+            let LeaseClaim::Acquired(lease) = store
+                .acquire_lease(resource, "census-second", NOW, NOW + 100)
+                .await
+                .expect("check existing lease fence")
+            else {
+                panic!("{backend}: {resource} should be available");
+            };
+            assert_eq!(lease.fence, expected_fence, "{backend}: {resource}");
+        }
     })
     .await;
 }
@@ -12914,10 +12962,11 @@ async fn api_key_activity_authority_read_burst_survives_on_one_store() {
         .path()
         .join("api-key-authority-read-burst-telemetry.db");
     let store = bootstrap_contract_hiqlite_store_at(client, &telemetry, 1_000).await;
-    store
-        .validation_reset_contract_state()
+    assert!(store
+        .list_api_keys()
         .await
-        .expect("reset replicated API-key authority-read state");
+        .expect("fresh API-key fixture")
+        .is_empty());
     let key = store
         .create_api_key(
             "authority-read-burst",
@@ -13199,12 +13248,18 @@ async fn drop_baseline_sharing_schema(client: &Client) {
             "populated sharing table {table} cannot be rewound"
         );
     }
+    let dispatch_drops = replicated_dispatch_drops(client).await;
     client
         .txn(
-            tables
+            dispatch_drops
                 .into_iter()
-                .rev()
-                .map(|table| (format!("DROP TABLE {table}"), hiqlite::params!()))
+                .chain(
+                    tables
+                        .into_iter()
+                        .rev()
+                        .map(|table| format!("DROP TABLE {table}")),
+                )
+                .map(|sql| (sql, hiqlite::params!()))
                 .collect::<Vec<_>>(),
         )
         .await
@@ -13439,10 +13494,14 @@ async fn replicated_dispatch_turn_upgrade_preserves_pending_turns() {
     let catalog =
         "SELECT name,sql FROM sqlite_master WHERE name GLOB 'dispatch_turn_*' ORDER BY name";
     let current = replicated_fixture_shape(&client, catalog).await;
-    // The deployed turn definitions preceded the lease overlays.
-    let lease_rewind = replicated_source_lease_rewind(&client)
-        .await
-        .expect("empty current lease tail");
+    // Remove the empty dispatch extension before the lease tables it uses.
+    // The deployed turn definitions preceded both extensions.
+    let mut lease_rewind = replicated_dispatch_drops(&client).await;
+    lease_rewind.extend(
+        replicated_source_lease_rewind(&client)
+            .await
+            .expect("empty current lease tail"),
+    );
     for result in client
         .txn(
             lease_rewind
@@ -13544,10 +13603,13 @@ async fn replicated_managed_v4_upgrades_to_v6_and_a_restart_is_a_no_op() {
         queue_fixture::source_extensions_fixture::CUSTODY_RETENTION_FIXTURE_SHAPE_SQL;
     let custody_before = replicated_fixture_shape(&client, custody_shape).await;
     // Restore the pre-lease generation before selecting a historical managed
-    // generation; a contracted lease catalogue requires its live root overlay.
-    let rewind = replicated_source_lease_rewind(&client)
-        .await
-        .expect("empty current lease tail");
+    // generation. Dispatch depends on the lease extension being rewound.
+    let mut rewind = replicated_dispatch_drops(&client).await;
+    rewind.extend(
+        replicated_source_lease_rewind(&client)
+            .await
+            .expect("empty current lease tail"),
+    );
     for result in client
         .txn(
             rewind
@@ -13930,13 +13992,14 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
         }
     };
     let held = enqueue(0).await;
-    assert!(matches!(
-        store
-            .claim_job(claim(&held, "node-a", 1_001))
-            .await
-            .expect("claim the v1 holder"),
-        ClaimOutcome::Claimed { .. }
-    ));
+    let ClaimOutcome::Claimed { job: held_job } = store
+        .claim_job(claim(&held, "node-a", 1_001))
+        .await
+        .expect("claim the v1 holder")
+    else {
+        panic!("the v1 holder must claim its job");
+    };
+    let token = held_job.token.expect("claimed job token");
     // The v1 store: v1 source owners, the two-slot claim effects, and a
     // live job reader recorded only by its job and its reservation.
     use queue_fixture::{
@@ -13948,9 +14011,12 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
         title_fixture_shape(4)
     );
     require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 4).await;
-    let mut rewind = replicated_source_lease_rewind(&client)
-        .await
-        .expect("current store has a lease tail");
+    let mut rewind = replicated_dispatch_drops(&client).await;
+    rewind.extend(
+        replicated_source_lease_rewind(&client)
+            .await
+            .expect("current store has a lease tail"),
+    );
     rewind.extend(published_title_v3_restore_plan());
     rewind.extend(published_title_v2_restore_plan());
     client
@@ -13998,6 +14064,42 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
         "SELECT CAST(COALESCE((SELECT version FROM source_lease_schema),0) AS TEXT) AS value";
     let catalogue = "SELECT type||' '||name||' '||COALESCE(sql,'') AS value FROM sqlite_master ORDER BY type,name";
     let leases = "SELECT lease_id AS value FROM source_leases ORDER BY lease_id";
+    async fn assert_dispatch_route(
+        client: &Client,
+        store: &HiqliteAuthStore,
+        token: plurx_core::store::background_jobs::JobToken,
+        expected: &str,
+    ) {
+        for sql in [
+            "CREATE TABLE fixture_service_route (value TEXT NOT NULL)",
+            "CREATE TRIGGER fixture_legacy_service BEFORE INSERT ON background_job_commands
+             WHEN NEW.operation='source_service' BEGIN INSERT INTO fixture_service_route VALUES ('legacy'); END",
+            "CREATE TRIGGER fixture_family_service BEFORE INSERT ON background_job_source_commands
+             WHEN NEW.operation='source_service' BEGIN INSERT INTO fixture_service_route VALUES ('family'); END",
+        ] {
+            client.execute(sql, hiqlite::params!()).await.expect("service path probe");
+        }
+        let owner =
+            plurx_core::store::background_jobs_resources::BackgroundSourceOwner::Job { token };
+        store
+            .claim_background_source_service(owner, 1_002)
+            .await
+            .expect("source-service command");
+        assert_eq!(
+            text(client, "SELECT value FROM fixture_service_route").await,
+            [expected]
+        );
+        for sql in [
+            "DROP TRIGGER fixture_legacy_service",
+            "DROP TRIGGER fixture_family_service",
+            "DROP TABLE fixture_service_route",
+        ] {
+            client
+                .execute(sql, hiqlite::params!())
+                .await
+                .expect("remove service path probe");
+        }
+    }
     assert!(
         text(&client, claim_effects).await[0].contains("SELECT 0 AS slot UNION ALL SELECT 1"),
         "the fixture has the v1 two-slot claim effects"
@@ -14009,6 +14111,7 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
         HiqliteAuthStore::open_or_migrate(client.clone(), &other_telemetry),
     )
     .expect("concurrent starts settle the title and lease expansions");
+    assert_dispatch_route(&client, &first, token.clone(), "legacy").await;
     drop((first, second));
     assert_eq!(
         extension_shape(&client, TITLE_FIXTURE_SHAPE_SQL).await,
@@ -14072,6 +14175,7 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
         HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry),
     )
     .expect("concurrent starts settle the same contract");
+    assert_dispatch_route(&client, &first, token, "family").await;
     drop((first, second));
     assert_eq!(text(&client, lease_version).await, ["3"], "contracted");
     let contracted = text(&client, catalogue).await;
@@ -14423,6 +14527,166 @@ async fn extension_shape(client: &Client, sql: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+#[cfg(feature = "hiqlite-contract-tests")]
+async fn replicated_dispatch_drops(client: &Client) -> Vec<String> {
+    use queue_fixture::source_extensions_fixture::{
+        dispatch_fixture_empty_queries, dispatch_fixture_rewind, DISPATCH_FIXTURE_SHAPE_SQL,
+    };
+    let shape = extension_shape(client, DISPATCH_FIXTURE_SHAPE_SQL).await;
+    if !shape.iter().any(|(name, _)| {
+        name.starts_with("job_dispatch_")
+            || name.starts_with("background_job_") && name.ends_with("_commands")
+    }) {
+        // Another historical fixture step may already have removed dispatch.
+        return Vec::new();
+    }
+    let drops = dispatch_fixture_rewind(&shape);
+    for query in dispatch_fixture_empty_queries(&shape) {
+        let rows: Vec<I64Value> = client
+            .query_consistent_map(query, hiqlite::params!())
+            .await
+            .expect("command family envelope inventory");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, 0, "command family must be empty");
+    }
+    drops
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicated_strict_open_requires_voter_installed_dispatch() {
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let client = Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("dispatch compatibility client");
+    let telemetry = cluster._root.path().join("dispatch-compatibility.db");
+    let store = HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
+        .await
+        .expect("bootstrap with dispatch");
+    drop(store);
+    let drops = replicated_dispatch_drops(&client).await;
+    assert!(!drops.is_empty(), "current bootstrap installs dispatch");
+    let statements = drops
+        .into_iter()
+        .map(|sql| (sql, hiqlite::params!()))
+        .collect::<Vec<_>>();
+    client
+        .txn(statements)
+        .await
+        .expect("rewind only dispatch")
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("commit pre-dispatch catalog");
+
+    let error = match HiqliteAuthStore::open(client.clone(), &telemetry).await {
+        Ok(_) => panic!("strict open admitted a writer to a pre-dispatch cluster"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("command dispatch migration has not been committed by a voter"),
+        "{error}"
+    );
+    let store = HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+        .await
+        .expect("voter installs dispatch");
+    drop(store);
+    HiqliteAuthStore::open(client, &telemetry)
+        .await
+        .expect("strict open after voter migration");
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicated_dvr_airing_page_migration_keeps_populated_cursor() {
+    use plurx_core::store::DvrStore;
+
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let client = Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("DVR migration client");
+    let telemetry = cluster._root.path().join("dvr-airing-paging.db");
+    let store = HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
+        .await
+        .expect("bootstrap with the DVR paging index");
+    drop(store);
+    client
+        .txn([
+            ("DROP INDEX dvr_recordings_airing_page", hiqlite::params!()),
+            (
+                "INSERT INTO dvr_recordings(id,origin,channel_id,guide_number,channel_name,airing_start,airing_end,capture_start,capture_end,title,state,created_at_ms,updated_at_ms) VALUES
+                 ('a','manual','a','1','Channel A',300,320,290,320,'Newest A','scheduled',1,1),
+                 ('b','manual','b','2','Channel B',300,320,280,320,'Newest B','done',1,1),
+                 ('c','manual','c','3','Channel C',200,220,190,220,'Older C','deleted',1,1),
+                 ('d','manual','d','4','Channel D',100,120,90,120,'Older D','scheduled',1,1)",
+                hiqlite::params!(),
+            ),
+        ])
+        .await
+        .expect("construct populated pre-index DVR catalog")
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("commit populated pre-index rows");
+
+    let before = HiqliteAuthStore::open(client.clone(), &telemetry)
+        .await
+        .expect("strict open can read old DVR layout");
+    let filter = plurx_core::dvr::DvrRecordingFilter::default();
+    let first = before
+        .list_dvr_recordings(&filter, None, 1)
+        .await
+        .expect("read the pre-index first page");
+    assert_eq!(first[0].id, "a");
+    let cursor = plurx_core::dvr::recording_cursor(&first[0]);
+    let expected = before
+        .list_dvr_recordings(&filter, Some(&cursor), 10)
+        .await
+        .expect("read the pre-index continuation");
+    assert_eq!(
+        expected
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["b", "d"]
+    );
+    drop(before);
+
+    let upgraded = HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+        .await
+        .expect("voter adds the DVR index without changing recordings");
+    drop(upgraded);
+    let reopened = HiqliteAuthStore::open_or_migrate(client, &telemetry)
+        .await
+        .expect("DVR index migration is safe to reopen");
+    let page = reopened
+        .list_dvr_recordings(&filter, Some(&cursor), 10)
+        .await
+        .expect("read the upgraded continuation");
+    let titles = |rows: &[plurx_core::dvr::DvrRecording]| {
+        rows.iter()
+            .map(|row| (row.id.clone(), row.title.clone(), row.airing_start))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(titles(&page), titles(&expected));
+}
+
 /// Plan removal of an exact, empty replicated fixture extension before an
 /// older migration reconstructs its dependencies.
 /// A historical queue fixture cannot retain half of the independent managed
@@ -14431,6 +14695,7 @@ async fn extension_shape(client: &Client, sql: &str) -> Vec<(String, String)> {
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn rewind_empty_managed_subtitle_extension(client: &Client) {
     assert_unactivated_contract_baseline(client).await;
+    let dispatch_drops = replicated_dispatch_drops(client).await;
     // These independently recognized current extensions must be validated
     // before the queue teardown. Their drops join the one transaction below.
     let coordination_drops = replicated_coordination_drops(client).await;
@@ -14619,8 +14884,9 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
     assert_eq!(jobs.len(), 1);
     let translation_drops =
         queue_fixture::validated_empty_translation_rewind(&shape, &counts, jobs[0].value);
-    let mut statements: Vec<_> = scan_request_drops
+    let mut statements: Vec<_> = dispatch_drops
         .into_iter()
+        .chain(scan_request_drops)
         .chain(coordination_drops)
         .chain(source_drops)
         .chain(tail_drops)
@@ -19483,10 +19749,11 @@ async fn replicated_analysis_handoff_is_atomic_and_fenced() {
     let store = HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
         .await
         .expect("bootstrap analysis handoff store");
-    store
-        .validation_reset_contract_state()
+    assert!(store
+        .list_libraries()
         .await
-        .expect("empty analysis handoff fixture");
+        .expect("fresh analysis handoff fixture")
+        .is_empty());
     client
         .txn([
             (
@@ -23439,7 +23706,17 @@ fn contract_inventory_matches_every_store_method() {
     // never declines). Named in BACKGROUND_JOB_METHODS, covered on both
     // backends by activity_later_runs_request_failures_and_continuations_agree.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 689, "review the Store method count");
+    // 689 -> 690: `retire_dv_fel_requalification` ends a node's own
+    // stale-verdict sweep reopens once it can no longer measure (upkeep ends
+    // a removed node's). Exercised on both backends by
+    // stale_sweep_reopen_waits_for_its_node_without_lapsing.
+    // 690 -> 693: the audio equivalence pass pages its sources
+    // (`files_missing_audio_equivalence`, MEDIA_METHODS) and reads and
+    // publishes its job under the claim (`active_audio_equivalence_job`,
+    // `publish_audio_equivalence_job`, BACKGROUND_JOB_METHODS). Covered on
+    // both backends by
+    // dv_title_probe_provenance::audio_equivalence_jobs_page_claim_once_and_fence_publication.
+    assert_eq!(declared.len(), 693, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -33093,7 +33370,7 @@ async fn clustered_page_read_primitives_have_bounded_client_calls() {
     assert_eq!(counts.non_consistent_query_calls, 0);
     assert_eq!(counts.write_calls, 0);
 
-    // Home's catalog primitive is one window query whether the roster has
+    // Home's catalog primitive is one batched query whether the roster has
     // one library or fifty. Mixed Home rows keep every annotation primitive
     // non-vacuous so this also gates the handler-equivalent Store sequence.
     let dynamic_store: Arc<dyn Store> = Arc::new(store.clone());
@@ -33712,10 +33989,14 @@ async fn clustered_promotion_requires_the_exact_claim_and_rolls_back_on_token_fa
     .await
     .expect("connect promotion contract client");
     let store = open_contract_hiqlite_store(&cluster).await;
-    store
-        .validation_reset_contract_state()
-        .await
-        .expect("reset promotion contract state");
+    assert!(
+        store
+            .list_users()
+            .await
+            .expect("read fresh promotion fixture users")
+            .is_empty(),
+        "the promotion contract needs fresh voters"
+    );
     client
         .execute(
             "CREATE TABLE cluster_cache_admin_revocation_leases (\
@@ -34349,6 +34630,100 @@ async fn scan_identity_directory_contract() {
                 .collect::<Vec<_>>(),
             vec![movie],
             "{backend}: a contradictory filename cannot lend collection-folder ownership"
+        );
+        // Curator's generated copy folder belongs to the movie's directory in
+        // both directions, and so does a file spelling the title with other
+        // punctuation than its folder.
+        let family = store
+            .insert_item(&NewItem {
+                library_id: movies.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Ash Crown: The Long Road".into(),
+                year: Some(2001),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("family movie");
+        store
+            .upsert_file(
+                family,
+                "/contract/movies/Ash Crown The Long Road (2001)/Ash Crown - The Long Road (2001) [Bluray].mkv",
+                1,
+                1,
+                &ProbeResult::default(),
+            )
+            .await
+            .expect("family movie file");
+        // The upgrade kept in the generated copy folder is evidence for the
+        // same movie, found from either folder through the widened range.
+        store
+            .upsert_file(
+                family,
+                "/contract/movies/Ash Crown The Long Road (2001) (Manual copy 82714fcad8)/Ash Crown - The Long Road (2001) [Bluray 2160p].mkv",
+                1,
+                1,
+                &ProbeResult::default(),
+            )
+            .await
+            .expect("family copy file");
+        let copy_only = store
+            .insert_item(&NewItem {
+                library_id: movies.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Copper Road: Restored".into(),
+                year: Some(2024),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("copy-only movie");
+        store
+            .upsert_file(
+                copy_only,
+                "/contract/movies/Copper Road (2024) (Manual copy 0123456789)/Copper Road (2024).mkv",
+                1,
+                1,
+                &ProbeResult::default(),
+            )
+            .await
+            .expect("copy-only file");
+        assert_eq!(
+            store
+                .find_movies_by_directory(movies.id, "/contract/movies/Copper Road (2024)")
+                .await
+                .expect("copy-only family")
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![copy_only],
+            "{backend}: a movie held only in a copy folder owns its base directory"
+        );
+        for directory in [
+            "/contract/movies/Ash Crown The Long Road (2001)",
+            "/contract/movies/Ash Crown The Long Road (2001) (Manual copy 82714fcad8)",
+        ] {
+            let ids = store
+                .find_movies_by_directory(movies.id, directory)
+                .await
+                .expect("family movies")
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>();
+            assert_eq!(ids, vec![family], "{backend}: {directory}");
+        }
+        assert!(
+            store
+                .find_movies_by_directory(
+                    movies.id,
+                    "/contract/movies/Ash Crown The Long Road (2001) (Extended)"
+                )
+                .await
+                .expect("edition movies")
+                .is_empty(),
+            "{backend}: an edition folder is not a generated copy"
         );
     })
     .await;
@@ -37095,6 +37470,27 @@ async fn home_preview_contract_runs_through_dyn_store() {
             })
             .await
             .expect("empty preview library");
+        let child_only = store
+            .create_library(&NewLibrary {
+                name: "Home Preview Child Only".into(),
+                kind: LibraryKind::Shows,
+                paths: vec![PathBuf::from("/preview/child-only")],
+                anime: false,
+            })
+            .await
+            .expect("child-only preview library");
+        store
+            .insert_item(&NewItem {
+                library_id: child_only.id,
+                kind: ItemKind::Episode,
+                parent_id: None,
+                title: "Child without a top-level item".into(),
+                year: None,
+                season_number: Some(1),
+                episode_number: Some(1),
+            })
+            .await
+            .expect("child-only episode");
         let movies = store
             .create_library(&NewLibrary {
                 name: "Home Preview Movies".into(),
@@ -37193,7 +37589,9 @@ async fn home_preview_contract_runs_through_dyn_store() {
             .await
             .expect("populated Home previews");
         assert!(
-            previews.iter().all(|page| page.library_id != empty.id),
+            previews
+                .iter()
+                .all(|page| page.library_id != empty.id && page.library_id != child_only.id),
             "the Store result contains only populated pages on {backend}"
         );
         let movie_preview = previews
@@ -37219,6 +37617,24 @@ async fn home_preview_contract_runs_through_dyn_store() {
                 .collect::<Vec<_>>(),
             "Added ordering drifted on {backend}"
         );
+
+        assert!(
+            previews
+                .windows(2)
+                .all(|pages| pages[0].library_id < pages[1].library_id),
+            "library order drifted on {backend}"
+        );
+        let clamped_low = store
+            .home_preview_pages(0)
+            .await
+            .expect("minimum Home previews");
+        assert_eq!(clamped_low.len(), previews.len(), "backend {backend}");
+        for (first, page) in clamped_low.iter().zip(&previews) {
+            assert_eq!(first.library_id, page.library_id, "backend {backend}");
+            assert_eq!(first.total, page.total, "backend {backend}");
+            assert_eq!(first.items.len(), 1, "backend {backend}");
+            assert_eq!(first.items[0].id, page.items[0].id, "backend {backend}");
+        }
 
         let home_preview = previews
             .iter()
@@ -45315,6 +45731,17 @@ async fn replicated_v47_store_migrates_the_read_indexes_on_daemon_open() {
         "a fresh cluster is created with them"
     );
 
+    let live_tv_rows: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT (SELECT COUNT(*) FROM live_tv_resource_records)
+                  + (SELECT COUNT(*) FROM dvr_capture_custody_grants)
+                  + (SELECT COUNT(*) FROM dvr_capture_custody_transports) AS value",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("check that later Live TV tables are empty");
+    assert_eq!(live_tv_rows[0].value, 0);
+
     rewind_non_idempotent_columns(&client).await;
     let mut rewind = ITEM_READ_INDEXES
         .iter()
@@ -45323,8 +45750,7 @@ async fn replicated_v47_store_migrates_the_read_indexes_on_daemon_open() {
     for sql in [
         "DROP TRIGGER live_tv_capture_revision_update",
         "DROP TRIGGER live_tv_capture_revision_delete",
-        // Drops both custody triggers. Remove their tables in the same
-        // transaction so the daemon can reinstall the complete extension.
+        // Dropping the base table also removes the two attached custody triggers.
         "DROP TABLE live_tv_resource_records",
         "DROP TABLE dvr_capture_custody_grants",
         "DROP TABLE dvr_capture_custody_transports",
@@ -45371,6 +45797,7 @@ async fn replicated_v47_store_migrates_the_read_indexes_on_daemon_open() {
         )])
         .await
         .expect("rewind the marker under the migrated shape");
+    assert_eq!(replicated_schema_marker(&client).await, 47);
     let reopened = HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
         .await
         .expect("an idempotent step forgives a repeated attempt");
@@ -47768,6 +48195,133 @@ async fn library_path_removal_runs_through_dyn_store() {
             RootFingerprintStatus::Established,
             "{backend}"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn library_path_removal_only_prunes_tv_parents_without_qualifying_children() {
+    for_each_backend(|store, backend| async move {
+        let root = PathBuf::from(format!("/contract/tv-prune-{backend}"));
+        let retained_root = root.join("retained");
+        let retired_root = root.join("retired");
+        let other_root = root.join("other");
+        let library = store
+            .create_library(&NewLibrary {
+                name: format!("TV parent prune {backend}"),
+                kind: LibraryKind::Shows,
+                paths: vec![retained_root.clone(), retired_root.clone()],
+                anime: false,
+            })
+            .await
+            .expect("target library");
+        let other = store
+            .create_library(&NewLibrary {
+                name: format!("Related TV {backend}"),
+                kind: LibraryKind::Shows,
+                paths: vec![other_root.clone()],
+                anime: false,
+            })
+            .await
+            .expect("other library");
+        let mut retained = Vec::new();
+        let mut removed = Vec::new();
+        let mut outside = Vec::new();
+        for (name, ids, file_root, retire) in [
+            (
+                "Retained season",
+                [library.id, library.id, other.id],
+                &other_root,
+                false,
+            ),
+            (
+                "Retained show",
+                [library.id, other.id, other.id],
+                &other_root,
+                false,
+            ),
+            (
+                "Retired show",
+                [library.id, library.id, library.id],
+                &retired_root,
+                true,
+            ),
+        ] {
+            let mut parent = None;
+            for (library_id, kind, season_number, episode_number) in [
+                (ids[0], ItemKind::Show, None, None),
+                (ids[1], ItemKind::Season, Some(1), None),
+                (ids[2], ItemKind::Episode, Some(1), Some(1)),
+            ] {
+                let id = store
+                    .insert_item(&NewItem {
+                        library_id,
+                        kind,
+                        parent_id: parent,
+                        title: format!("{name} {kind:?}"),
+                        year: None,
+                        season_number,
+                        episode_number,
+                    })
+                    .await
+                    .expect("hierarchy item");
+                parent = Some(id);
+                if retire {
+                    removed.push(id);
+                } else {
+                    retained.push(id);
+                }
+            }
+            let file = store
+                .upsert_file(
+                    parent.expect("episode"),
+                    &file_root.join(format!("{name}.mkv")).to_string_lossy(),
+                    1,
+                    1,
+                    &ProbeResult::default(),
+                )
+                .await
+                .expect("episode file");
+            if retire {
+                outside.push(file);
+            }
+        }
+        let current = store
+            .update_library(
+                library.id,
+                &NewLibrary {
+                    name: library.name.clone(),
+                    kind: library.kind,
+                    paths: vec![retained_root],
+                    anime: false,
+                },
+            )
+            .await
+            .expect("update library")
+            .expect("current library");
+        assert_eq!(
+            store
+                .remove_files_outside_library_roots(library.id, &current.paths, &outside)
+                .await
+                .expect("remove retired files"),
+            RootRemovalOutcome::Applied {
+                deleted_files: 1,
+                pruned_items: 3,
+            },
+            "{backend}"
+        );
+        for id in retained {
+            assert!(
+                store.get_item(id).await.expect("retained item").is_some(),
+                "{backend}"
+            );
+        }
+        for id in removed {
+            assert!(
+                store.get_item(id).await.expect("removed item").is_none(),
+                "{backend}"
+            );
+        }
     })
     .await;
 }

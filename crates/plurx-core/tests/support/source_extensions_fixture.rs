@@ -75,8 +75,12 @@ pub(crate) const SOURCE_FIXTURE_SCHEMA: &str = concat!(
     include_str!("../../src/store/background_jobs_source_service.sql"),
 );
 
+// These two receipt triggers attach to a Source table but belong to the
+// command dispatch catalogue, which its own exact rewind checks separately.
 pub(crate) const SOURCE_TAIL_SHAPE: &str = "SELECT type,name,sql FROM sqlite_master
- WHERE sql IS NOT NULL AND (
+ WHERE sql IS NOT NULL AND name NOT IN (
+ 'job_dispatch_source_lease_receipt_insert', 'job_dispatch_source_lease_receipt_update'
+ ) AND (
  name GLOB 'foreground_source_*' OR name GLOB 'background_source_*'
  OR name GLOB 'playback_analysis_*' OR name='analysis_source_checkpoints'
  OR name='source_io_occupancy' OR name GLOB 'dispatch_turn_*'
@@ -1291,6 +1295,127 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
+pub(crate) const DISPATCH_FIXTURE_SHAPE_SQL: &str =
+    "SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND ( \
+     name GLOB 'job_dispatch_*' OR name GLOB 'background_job_*_commands' \
+     OR name IN ('background_analysis_cancelled','background_prediction_retired', \
+                 'background_artifact_repair_stopped','background_transcode_producer_recorded')) ORDER BY name";
+
+fn dispatch_fixture_shape(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    conn.prepare(DISPATCH_FIXTURE_SHAPE_SQL)
+        .expect("command family fixture catalog")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("command family fixture query")
+        .collect::<Result<_, _>>()
+        .expect("command family fixture rows")
+}
+
+pub(crate) fn dispatch_fixture_empty_queries(shape: &[(String, String)]) -> Vec<String> {
+    shape
+        .iter()
+        .filter(|(_, ddl)| ddl.starts_with("CREATE TABLE"))
+        .map(|(name, _)| {
+            if name == "job_dispatch_schema" {
+                "SELECT 1 - count(*) AS value FROM job_dispatch_schema WHERE singleton=1 AND version=1"
+                    .to_owned()
+            } else {
+                assert!(name.starts_with("background_job_") && name.ends_with("_commands"));
+                assert!(name.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_'));
+                format!("SELECT count(*) AS value FROM {name}")
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn dispatch_fixture_rewind(shape: &[(String, String)]) -> Vec<String> {
+    let witness = rusqlite::Connection::open_in_memory().expect("dispatch fixture");
+    witness
+        .execute_batch(
+            "CREATE TABLE analysis_requests(id);
+         CREATE TABLE background_predictions(id);
+         CREATE TABLE background_artifact_repairs(id);
+         CREATE TABLE background_job_waiters(id);
+         CREATE TABLE background_transcode_artifacts(id);
+         CREATE TABLE background_library_requests(id);
+         CREATE TABLE background_source_service_grants(id);",
+        )
+        .expect("dispatch dependencies");
+    let legacy = [
+        (
+            "background_analysis_cancelled",
+            "analysis_requests",
+            include_str!("../../src/store/background_jobs_schema.sql"),
+        ),
+        (
+            "background_prediction_retired",
+            "background_predictions",
+            include_str!("../../src/store/background_jobs_predictions.sql"),
+        ),
+        (
+            "background_artifact_repair_stopped",
+            "background_artifact_repairs",
+            include_str!("../../src/store/background_jobs_integrity.sql"),
+        ),
+        (
+            "background_transcode_producer_recorded",
+            "background_transcode_artifacts",
+            include_str!("../../src/store/background_jobs_integrity.sql"),
+        ),
+    ];
+    for (name, table, _) in legacy {
+        witness
+            .execute_batch(&format!(
+                "CREATE TRIGGER {name} AFTER UPDATE ON {table} BEGIN SELECT 1; END;"
+            ))
+            .expect("legacy trigger fixture");
+    }
+    witness
+        .execute_batch(include_str!(
+            "../../src/store/background_job_dispatch_expand.sql"
+        ))
+        .expect("expanded dispatch fixture");
+    assert_eq!(shape, dispatch_fixture_shape(&witness));
+    let mut statements = Vec::new();
+    for kind in ["TRIGGER", "VIEW", "TABLE"] {
+        let prefix = format!("CREATE {kind} ");
+        for (name, ddl) in shape {
+            if ddl.starts_with(&prefix) {
+                statements.push(format!("DROP {kind} {name};"));
+            }
+        }
+    }
+    for (name, _, sql) in legacy {
+        let create = format!("CREATE TRIGGER IF NOT EXISTS {name}");
+        let start = sql.find(&create).expect("published legacy trigger");
+        let end = sql[start..].find("\nEND;").expect("legacy trigger end") + "\nEND;".len();
+        statements.push(sql[start..start + end].to_owned());
+    }
+    statements
+}
+
+pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("dispatch ordinal");
+    if !matches!(version, 160 | 161) {
+        return;
+    }
+    let shape = dispatch_fixture_shape(conn);
+    let mut plan = dispatch_fixture_rewind(&shape);
+    for query in dispatch_fixture_empty_queries(&shape) {
+        let count: i64 = conn
+            .query_row(&query, [], |row| row.get(0))
+            .expect("dispatch envelope inventory");
+        assert_eq!(count, 0, "dispatch family must be empty: {query}");
+    }
+    if version == 161 {
+        plan.push("DROP INDEX dvr_recordings_airing_page;".to_owned());
+    }
+    plan.push("PRAGMA user_version=159;".to_owned());
+    conn.execute_batch(&plan.join("\n"))
+        .expect("rewind empty dispatch fixture");
+}
+
 /// Remove the v159 Activity later-run indexes: two indexes over tables that
 /// stay, with no marker of their own. Indexes hold no data.
 fn rewind_later_run_indexes_to_v158(conn: &rusqlite::Connection) {
@@ -1769,19 +1894,44 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Remove the empty native identity extension from a historical Store fixture.
+pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("native identity ordinal");
+    if version != 162 {
+        return;
+    }
+    within_fixture_savepoint(conn, || {
+        let identities: i64 = conn
+            .query_row("SELECT count(*) FROM storage_identity", [], |r| r.get(0))
+            .expect("native identity row count");
+        assert_eq!(
+            identities, 0,
+            "historical fixture must not discard a native identity"
+        );
+        conn.execute_batch("DROP TABLE storage_identity; PRAGMA user_version=161;")
+            .expect("rewind the unused native identity extension");
+    });
+}
+
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: the Activity later-run
-    // indexes (v159) are the newest, then terminal history sweep version 2
-    // (v158), then provisional subtitle source proofs (v157), then F+
-    // retention by key (v156), then the terminal history sweep (v155), then the
-    // apply-path indexes (v154), then per-job required resources (v153), then
-    // access tokens (v152), then the title Prepare request (v151), then the
-    // AI authority overlay and older ones.
+    // Rewind appended extensions in reverse order: native identity (v162)
+    // is the newest, then DVR paging (v161) and dispatch (v160), the Activity
+    // later-run indexes (v159), then terminal history sweep version 2 (v158),
+    // then provisional subtitle source proofs (v157), then F+ retention by key
+    // (v156), then the terminal history sweep (v155), then the apply-path
+    // indexes (v154), then per-job required resources (v153), then access
+    // tokens (v152), then the title Prepare request (v151), then the AI
+    // authority overlay and older ones. Keep the lease rewind inside the same
+    // savepoint.
     // The v152 ordinal with the per-job view exists only inside this
     // transaction, so a refused later step leaves the fixture unchanged.
     within_fixture_savepoint(conn, || {
+        rewind_empty_native_identity_to_v161(conn);
+        rewind_dispatch_to_v159(conn);
         rewind_later_run_indexes_to_v158(conn);
         rewind_history_sweep_v2_to_v157(conn);
         rewind_empty_provisional_proof_to_v156(conn);
@@ -1791,8 +1941,6 @@ fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
         rewind_job_resources_to_v152(conn);
         rewind_empty_access_tokens_to_v151(conn);
         rewind_title_v4_to_v150(conn);
-    });
-    within_fixture_savepoint(conn, || {
         // The lease rewind also removes the v148 AI overlay. Keep the
         // intermediate ordinals inside this transaction.
         rewind_ai_authority_to_v144(conn);

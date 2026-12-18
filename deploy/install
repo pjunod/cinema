@@ -306,12 +306,12 @@ resolve_binary() {
         *) say "note: $path_rustc comes before rustup on PATH, so plain cargo and make builds use it rather than Rust $channel (Homebrew: brew uninstall rust)" ;;
       esac
     fi
-    (cd "$root" && run env PATH="$toolchain_bin:$PATH" RUSTC="$toolchain_bin/rustc" cargo build --locked --release -p plurxd)
+    (cd "$root" && run env PATH="$toolchain_bin:$PATH" RUSTC="$toolchain_bin/rustc" cargo build --locked --release -p plurxd --features cluster)
   else
     command -v cargo >/dev/null 2>&1 \
       || die "cargo is not on PATH; install the Rust toolchain from rust-toolchain.toml, or pass --binary <prebuilt plurxd>"
     say "building plurxd (release, --locked) in $root"
-    (cd "$root" && run cargo build --locked --release -p plurxd)
+    (cd "$root" && run cargo build --locked --release -p plurxd --features cluster)
   fi
   binary=${CARGO_TARGET_DIR:-$root/target}/release/plurxd
   [ "$dry_run" = 1 ] || [ -x "$binary" ] || die "build produced no $binary"
@@ -571,14 +571,14 @@ macos_place_plist() {
   fi
 }
 
-# The media engine on macOS is Jellyfin FFmpeg 8.1.3-1, the official portable
+# The media engine on macOS is Jellyfin FFmpeg 8.1.3-2, the official portable
 # build: it carries the VideoToolbox, tone-mapping, AC-4 and Dolby Vision
 # pieces the macOS video path is built and qualified against. Homebrew's
 # ffmpeg is a different build and is never used. The release and checksums
 # are the ones scripts/build-macos-video-ffmpeg pins (a test holds the two
 # copies equal); a new pin is a new versioned directory beside the old one.
-jellyfin_ffmpeg_version=8.1.3-1
-jellyfin_ffmpeg_sha256_arm64=22445d7299742749ad2eeb9ce87963d50def0357e45b3e6c7b69987c8365dbf6
+jellyfin_ffmpeg_version=8.1.3-2
+jellyfin_ffmpeg_sha256_arm64=d898cc819e7c4e9219d6410ddbdaada0838f14bec6ff89e283639915394cb43f
 macos_ffmpeg=
 macos_ffprobe=
 

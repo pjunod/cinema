@@ -310,9 +310,20 @@ pub(crate) fn truehd_audio_channels(init: &Init) -> Result<u16, Fmp4Error> {
 }
 
 pub fn aac_lc_sample_entry_facts(init: &Init) -> Result<AacSampleEntryFacts, Fmp4Error> {
+    source_aac_lc_sample_entry_facts(init, 48000)
+}
+
+pub(crate) fn source_aac_lc_sample_entry_facts(
+    init: &Init,
+    rate: u32,
+) -> Result<AacSampleEntryFacts, Fmp4Error> {
     let (kind, sample_rate, config) = audio_sample_entry(init)?;
-    if kind != *b"mp4a" || sample_rate != 48_000 << 16 || init.tracks[0].timescale != 48_000 {
-        return malformed("shared AAC requires a 48 kHz mp4a track");
+    if kind != *b"mp4a"
+        || !matches!(rate, 44100 | 48000)
+        || sample_rate != rate << 16
+        || init.tracks[0].timescale != rate
+    {
+        return malformed("AAC sample entry and media clock must match the recipe");
     }
     let bytes = &init.bytes;
     let esds = only_audio_box(bytes, config, b"esds")?;
@@ -339,7 +350,7 @@ pub fn aac_lc_sample_entry_facts(init: &Init) -> Result<AacSampleEntryFacts, Fmp
     if tag != 5 || !specific.is_empty() {
         return malformed("shared AAC has ambiguous AudioSpecificConfig");
     }
-    parse_shared_aac_config(asc)
+    parse_aac_config_at_rate(asc, rate)
 }
 
 /// Codec and channel count proved by a Dolby audio-only init. The channel
@@ -349,7 +360,10 @@ pub fn aac_lc_sample_entry_facts(init: &Init) -> Result<AacSampleEntryFacts, Fmp
 pub struct DolbyAudioSampleEntryFacts {
     pub codec: &'static str,
     pub channels: u16,
-    pub joc: bool,
+    /// The E-AC-3 JOC (Dolby Atmos) complexity index from the `dec3`
+    /// extension, `None` for a channel-based stream. HLS signals it as
+    /// `CHANNELS="{n}/JOC"`.
+    pub joc_complexity: Option<u8>,
 }
 
 pub fn dolby_audio_sample_entry_facts(
@@ -373,7 +387,7 @@ pub fn dolby_audio_sample_entry_facts(
             Ok(DolbyAudioSampleEntryFacts {
                 codec: "ac-3",
                 channels: dolby_base_channels(mode >> 2),
-                joc: false,
+                joc_complexity: None,
             })
         }
         b"ec-3" => {
@@ -437,15 +451,19 @@ fn ec3_config_facts(config: &[u8]) -> Result<DolbyAudioSampleEntryFacts, Fmp4Err
         }
         rest
     };
-    let joc = match extension {
-        [] | [0] => false,
-        [1, _] => true,
+    // ETSI TS 102 366 F.6: flag_ec3_extension_type_a, then
+    // complexity_index_type_a, 1 to 16. A JOC stream always names its object
+    // count, and the value is written verbatim into the HLS master.
+    let joc_complexity = match extension {
+        [] | [0] => None,
+        [1, complexity @ 1..=16] => Some(*complexity),
+        [1, _] => return malformed("dec3 JOC complexity index is outside 1 to 16"),
         _ => return malformed("unsupported dec3 extension"),
     };
     Ok(DolbyAudioSampleEntryFacts {
         codec: "ec-3",
         channels,
-        joc,
+        joc_complexity,
     })
 }
 
@@ -474,7 +492,11 @@ fn read_audio_descriptor<'a>(input: &mut &'a [u8]) -> Result<(u8, &'a [u8]), Fmp
     malformed("MPEG-4 audio descriptor length exceeds four bytes")
 }
 
+#[cfg(test)]
 fn parse_shared_aac_config(config: &[u8]) -> Result<AacSampleEntryFacts, Fmp4Error> {
+    parse_aac_config_at_rate(config, 48000)
+}
+fn parse_aac_config_at_rate(config: &[u8], rate: u32) -> Result<AacSampleEntryFacts, Fmp4Error> {
     if config.len() < 2 {
         return malformed("truncated AAC AudioSpecificConfig");
     }
@@ -483,12 +505,12 @@ fn parse_shared_aac_config(config: &[u8]) -> Result<AacSampleEntryFacts, Fmp4Err
     // Accept no extension, or the encoder's explicit absent-SBR extension.
     // HE-AAC, PCE, short frames and unknown extensions need another family.
     if bits >> 11 != 2
-        || (bits >> 7) & 15 != 3
+        || (bits >> 7) & 15 != if rate == 44100 { 4 } else { 3 }
         || bits & 7 != 0
         || !(1..=7).contains(&channel_config)
         || (!config[2..].is_empty() && config[2..] != [0x56, 0xe5, 0x00])
     {
-        return malformed("shared AAC requires AAC-LC, 48 kHz and 1024-sample frames");
+        return malformed("AAC requires LC at the declared rate and 1024-sample frames");
     }
     Ok(AacSampleEntryFacts {
         codec: "mp4a.40.2",
@@ -497,7 +519,7 @@ fn parse_shared_aac_config(config: &[u8]) -> Result<AacSampleEntryFacts, Fmp4Err
         } else {
             channel_config
         },
-        sample_rate: 48_000,
+        sample_rate: rate,
         samples_per_frame: 1_024,
     })
 }
@@ -511,6 +533,51 @@ pub enum HevcSampleEntryLayout {
     NotHevc,
     Single,
     Multiple { count: usize },
+}
+
+/// RFC 6381 identifier from the HEVCDecoderConfigurationRecord in `hvcC`.
+pub fn hevc_codec_from_init(init: &[u8], sample_entry: &str) -> Option<String> {
+    let type_at = init.windows(4).position(|window| window == b"hvcC")?;
+    let box_start = type_at.checked_sub(4)?;
+    let box_size = u32::from_be_bytes(init.get(box_start..type_at)?.try_into().ok()?) as usize;
+    let box_end = box_start.checked_add(box_size)?;
+    if box_size < 21 || box_end > init.len() {
+        return None;
+    }
+    let payload = init.get(type_at + 4..box_end)?;
+    if payload.len() < 13 || payload[0] != 1 {
+        return None;
+    }
+
+    let profile_byte = payload[1];
+    let profile_space = match profile_byte >> 6 {
+        0 => "",
+        1 => "A",
+        2 => "B",
+        3 => "C",
+        _ => return None,
+    };
+    let profile = profile_byte & 0x1f;
+    let tier = if profile_byte & 0x20 == 0 { 'L' } else { 'H' };
+    let compatibility = u32::from_be_bytes(payload.get(2..6)?.try_into().ok()?).reverse_bits();
+    let level = payload[12];
+    let constraints = payload.get(6..12)?;
+    let constraints_len = constraints
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |last| last + 1);
+    let constraints = constraints[..constraints_len]
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<String>();
+
+    let mut codec =
+        format!("{sample_entry}.{profile_space}{profile}.{compatibility:X}.{tier}{level}");
+    if !constraints.is_empty() {
+        codec.push('.');
+        codec.push_str(&constraints);
+    }
+    Some(codec)
 }
 
 /// Derive the exact RFC 6381 AVC identity from the selected video track.
@@ -3452,6 +3519,8 @@ pub struct CopyVideoSampleEntryFacts {
     pub width: u16,
     pub height: u16,
     pub profile_idc: u8,
+    /// AVC constraint flags validated against all SPS declarations.
+    pub avc_profile_compatibility: Option<u8>,
     pub level_idc: u8,
     pub bit_depth: u8,
     pub chroma_format_idc: u8,
@@ -3476,6 +3545,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
         configuration,
         sample_entry,
         profile_idc,
+        avc_profile_compatibility,
         level_idc,
         bit_depth,
         chroma_format_idc,
@@ -3501,6 +3571,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
                 *b"avcC",
                 location.sample_entry,
                 profile,
+                Some(record[2]),
                 level,
                 depth,
                 chroma,
@@ -3578,6 +3649,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
                 *b"hvcC",
                 sample_entry,
                 profile,
+                None,
                 record[12],
                 depth,
                 record[16] & 3,
@@ -3645,6 +3717,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
         width,
         height,
         profile_idc,
+        avc_profile_compatibility,
         level_idc,
         bit_depth,
         chroma_format_idc,
@@ -6872,13 +6945,17 @@ impl PlannedAudioSegmenter {
         );
         let refuse = || {
             Fmp4Error::Unsupported(
-                "soundtrack requires one 48 kHz track and a contiguous sample-clock plan".into(),
+                "soundtrack requires one matching audio track and a contiguous sample-clock plan"
+                    .into(),
             )
         };
         if init.tracks.len() != 1
             || init.tracks[0].kind != TrackKind::Audio
-            || init.tracks[0].timescale != 48_000
-            || plan.timescale != 48_000
+            || init.tracks[0].timescale != plan.timescale
+            || plan.timescale
+                != source_copy
+                    .as_ref()
+                    .map_or(48000, crate::transcode::VodSourceAudio::sample_rate)
             || plan.version != crate::segplan::SEGPLAN_VERSION
             || plan.entries.is_empty()
             || plan.entries.len() > 100_000
@@ -7080,7 +7157,7 @@ impl PlannedAudioSegmenter {
                     } else {
                         CutReason::Clean
                     },
-                    seconds: entry.duration_ticks as f64 / 48_000.0,
+                    seconds: entry.duration_ticks as f64 / f64::from(self.plan.timescale),
                 });
                 self.entry += 1;
                 self.pending.clear();
@@ -7320,7 +7397,7 @@ pub struct Segmenter {
     video_timescale: u32,
     pending: Vec<Fragment>,
     finite_limits: Option<FiniteSegmenterLimits>,
-    copy_pending_limit: Option<(usize, usize)>,
+    copy_limits: Option<(usize, usize, usize)>,
     pending_bytes: usize,
     pending_ticks: u64,
     next_index: u64,
@@ -7340,7 +7417,7 @@ impl Segmenter {
             video_timescale,
             pending: Vec::new(),
             finite_limits: None,
-            copy_pending_limit: None,
+            copy_limits: None,
             pending_bytes: 0,
             pending_ticks: 0,
             next_index: 0,
@@ -7354,20 +7431,27 @@ impl Segmenter {
 
     /// Use the exact pending-fragment allocation reserved before the selected
     /// copy root entered. The parser cannot grow this vector or retain more
-    /// media bytes than the admitted copy graph declared.
+    /// media bytes than the admitted copy graph declared. The sink's physical
+    /// output capacity takes precedence over even the six-second cut floor.
+    /// The soft byte threshold in CutPolicy remains subject to that floor.
     pub fn new_copy_bounded(
         init: Init,
         policy: CutPolicy,
         pending: Vec<Fragment>,
         max_pending_bytes: usize,
+        max_output_bytes: usize,
     ) -> Result<Segmenter, Fmp4Error> {
-        if !pending.is_empty() || pending.capacity() == 0 || max_pending_bytes == 0 {
+        if !pending.is_empty()
+            || pending.capacity() == 0
+            || max_pending_bytes == 0
+            || max_output_bytes == 0
+        {
             return Err(Fmp4Error::Unsupported(
                 "invalid bounded copy pending reservation".into(),
             ));
         }
         let mut segmenter = Self::new(init, policy);
-        segmenter.copy_pending_limit = Some((pending.capacity(), max_pending_bytes));
+        segmenter.copy_limits = Some((pending.capacity(), max_pending_bytes, max_output_bytes));
         segmenter.pending = pending;
         Ok(segmenter)
     }
@@ -7528,7 +7612,7 @@ impl Segmenter {
         // Publish what is pending in front of the fragment that would not
         // fit; refuse only a fragment that cannot fit even on its own.
         let mut reservation_full = false;
-        if let Some((max_fragments, max_bytes)) = self.copy_pending_limit {
+        if let Some((max_fragments, max_bytes, output_limit)) = self.copy_limits {
             let exceeds = |count: usize, bytes: usize| {
                 count
                     .checked_add(1)
@@ -7537,10 +7621,20 @@ impl Segmenter {
                         .checked_add(fragment.len())
                         .is_none_or(|bytes| bytes > max_bytes)
             };
-            if exceeds(self.pending.len(), self.pending_bytes) {
-                if self.pending.is_empty() || self.boundaries.is_some() || exceeds(0, 0) {
+            // Pending memory includes one extra reader unit. The writer
+            // has a separate hard limit, even before the cut floor.
+            let output_full = |pending: &[Fragment]| {
+                merge_budget::copy_output_bytes(pending, &fragment, &self.init)
+                    .map(|bytes| bytes > output_limit)
+            };
+            if exceeds(self.pending.len(), self.pending_bytes) || output_full(&self.pending)? {
+                if self.pending.is_empty()
+                    || self.boundaries.is_some()
+                    || exceeds(0, 0)
+                    || output_full(&[])?
+                {
                     return Err(Fmp4Error::Unsupported(
-                        "copy pending fragments exceed admitted reservation".into(),
+                        "copy exceeds admitted pending or output reservation".into(),
                     ));
                 }
                 reservation_full = true;
@@ -7724,6 +7818,51 @@ impl Segmenter {
             .video()
             .and_then(|video| fragment.track(video.id))
             .map(|track| track.base_decode_time)
+    }
+
+    /// Only the final indexed video entry may absorb a short overhang
+    /// that the immutable playlist has no separate audio entry for. Keep
+    /// the ordinary split for long tails, incomplete grids and strict limits.
+    pub(crate) fn finish_copy_video(
+        &mut self,
+        planned: u64,
+        target_seconds: u32,
+    ) -> Result<Vec<Published>, Fmp4Error> {
+        if self.next_index.checked_add(1) != Some(planned)
+            || self.boundaries.is_none()
+            || self.policy.strict_max_ticks.is_some()
+            || self.pending_ticks == 0
+            || self.encoded_audio_boundaries
+        {
+            return self.finish();
+        }
+        let scale = u128::from(self.video_timescale);
+        let video = u128::from(self.pending_ticks);
+        let fits = self.init.tracks.iter().all(|track| {
+            if track.kind == TrackKind::Video {
+                return true;
+            }
+            let rate = u128::from(track.timescale);
+            let ticks: u128 = self.pending.iter()
+                .filter_map(|fragment| fragment.track(track.id))
+                .map(|data| u128::from(data.duration()))
+                .sum();
+            let overhang = (ticks * scale).saturating_sub(video * rate);
+            track.kind == TrackKind::Audio && rate != 0
+                && overhang * 1000 <= crate::segplan::COPY_AUDIO_TAIL_TOLERANCE_MS as u128 * rate * scale
+                && ticks * scale <= u128::from(self.policy.max_ticks) * rate
+                // The nearest whole second must fit EXT-X-TARGETDURATION.
+                && ticks * 2 < (2 * u128::from(target_seconds) + 1) * rate
+        });
+        if !fits {
+            return self.finish();
+        }
+        // No video boundary remains. Let both splitters use the same
+        // duration ceiling, including the finite memory preflight.
+        let boundaries = self.boundaries.take();
+        let result = self.finish();
+        self.boundaries = boundaries;
+        result
     }
 
     /// End of stream: whatever is still pending becomes the final segment(s).
@@ -8144,6 +8283,7 @@ pub fn segment_name(index: u64) -> String {
     format!("seg{index:05}.m4s")
 }
 
+pub mod dts_core;
 pub mod track_projection;
 pub mod video_splice;
 mod video_splice_format;

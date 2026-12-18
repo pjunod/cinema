@@ -1210,6 +1210,31 @@ enum PlaybackFirstOutputEvidence {
     }
 }
 
+/// Whether this attachment has presented anything yet: the one fact the
+/// Starting phase is decided from (design §2.1). Unlike the TTFF metric,
+/// which a failure resets and a pending seek defers, it only ever becomes
+/// true, and only a new attachment starts it over.
+struct PlaybackFirstOutputFact: Equatable {
+    private(set) var presented = false
+    private var advancedMs = 0
+    private var lastPlayingPositionMs: Int?
+
+    /// `localFrameExpected`: a video source drawn on this device, where only
+    /// a ready frame counts. Otherwise (audio only, or a picture on AirPlay)
+    /// the film clock advancing while playing is the evidence.
+    mutating func observe(positionMs: Int, playing: Bool, frameReady: Bool, localFrameExpected: Bool) {
+        guard !presented else { return }
+        if frameReady && localFrameExpected { presented = true; return }
+        guard !localFrameExpected, playing else { lastPlayingPositionMs = nil; return }
+        // A jump (a seek) is not progress; only small forward steps add up.
+        if let last = lastPlayingPositionMs, positionMs > last, positionMs - last <= 2_000 {
+            advancedMs += positionMs - last
+            if advancedMs >= 250 { presented = true }
+        }
+        lastPlayingPositionMs = positionMs
+    }
+}
+
 /// Monotonic, one-shot observation of a local ready frame or confirmed audio progress.
 struct ApplePlaybackTTFFState: Equatable {
     private var openedAt: TimeInterval?
@@ -2653,6 +2678,14 @@ struct PlaybackRecoveryMonitor: Equatable {
 struct SubtitleRenditionOption: Equatable {
     var languageTag: String?
     var displayName: String
+    var authoredTitles: [String] = []
+
+    // AVFoundation can localize displayName and omit the identifying suffix.
+    // An ambiguous authored name cannot prove a saved track's identity.
+    var renditionName: String? {
+        if authoredTitles.isEmpty { return displayName }
+        return authoredTitles.count == 1 ? authoredTitles.first : nil
+    }
 }
 
 /// What one subtitle selection costs: media selection inside the current item,

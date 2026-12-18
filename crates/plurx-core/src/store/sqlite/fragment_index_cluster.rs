@@ -3,12 +3,12 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::SqliteStore;
 use crate::error::StoreError;
+use crate::store::fragment_index_cluster::ANALYSIS_CANONICAL_CTE;
 use crate::store::fragment_index_cluster::{
-    analysis_request_id_is_valid, bounded_analysis_backoff_base_secs,
+    analysis_request_id_is_valid, analysis_status_summary_sql, bounded_analysis_backoff_base_secs,
     bounded_analysis_backoff_max_secs, bounded_analysis_max_attempts,
     new_analysis_request_id_is_valid, valid_subtitle_source_publication,
 };
-use crate::store::fragment_index_cluster::{ANALYSIS_CANONICAL_CTE, ANALYSIS_SUMMARY_CTE};
 use crate::store::fragment_index_cluster::{
     SUBTITLE_BACKFILL_CANDIDATES, SUBTITLE_BACKFILL_DIAGNOSTICS, SUBTITLE_BACKFILL_QUEUED,
     SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS, SUBTITLE_SOURCE_READY_UNCOVERED,
@@ -2216,25 +2216,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
 
     async fn analysis_status_summary(&self) -> Result<AnalysisStatusSummary, StoreError> {
         self.with_read(|conn| {
-            let sql = format!(
-                "{ANALYSIS_SUMMARY_CTE}
-                 SELECT COUNT(*) AS total,
-                        COALESCE(SUM(CASE WHEN disposition IN ('working', 'automatic') THEN 1 ELSE 0 END), 0) AS working,
-                        COALESCE(SUM(CASE WHEN state = 'queued' THEN 1 ELSE 0 END), 0) AS queued,
-                        COALESCE(SUM(CASE WHEN state = 'running' THEN 1 ELSE 0 END), 0) AS running,
-                        COALESCE(SUM(CASE WHEN state = 'submitted' THEN 1 ELSE 0 END), 0) AS submitted,
-                        COALESCE(SUM(CASE WHEN disposition = 'attention' THEN 1 ELSE 0 END), 0) AS attention,
-                        COALESCE(SUM(CASE WHEN disposition IN ('expected', 'unsupported') THEN 1 ELSE 0 END), 0) AS expected,
-                        COALESCE(SUM(CASE WHEN disposition = 'ready' THEN 1 ELSE 0 END), 0) AS ready,
-                        COALESCE((SELECT COALESCE(NULLIF(job_error_code, ''), request_error_code)
-                          FROM summary_classified WHERE disposition = 'attention'
-                          ORDER BY updated_at_ms DESC, row_key LIMIT 1), '') AS latest_error_code,
-                        COALESCE((SELECT file_id FROM summary_classified WHERE disposition = 'attention'
-                          ORDER BY updated_at_ms DESC, row_key LIMIT 1), 0) AS latest_error_file_id,
-                        COALESCE((SELECT updated_at_ms FROM summary_classified WHERE disposition = 'attention'
-                          ORDER BY updated_at_ms DESC, row_key LIMIT 1), 0) AS latest_error_updated_at_ms
-                   FROM summary_classified"
-            );
+            let sql = analysis_status_summary_sql();
             conn.query_row(&sql, [], |row| {
                 Ok(AnalysisStatusSummary {
                     total: row.get(0)?,

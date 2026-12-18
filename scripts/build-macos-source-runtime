@@ -250,7 +250,7 @@ def build(args):
         build_target = ROOT / build_target
     binary = args.binary.absolute() if args.binary else build_target / "release/plurxd"
     if not args.binary:
-        run([cargo, "build", "--locked", "--release", "-p", "plurxd"], cwd=ROOT, env=env)
+        run([cargo, "build", "--locked", "--release", "-p", "plurxd", "--features", "cluster"], cwd=ROOT, env=env)
     verify_identity(binary, source_commit)
     version = re.search(r'^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', (ROOT / "Cargo.toml").read_text(), re.M).group(1)
     destination.parent.mkdir(parents=True, exist_ok=True)

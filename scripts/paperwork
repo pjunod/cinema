@@ -96,7 +96,7 @@ TEST_RULES: tuple[tuple[str, str, str], ...] = (
         "a strict (deny_unknown_fields) envelope change, an enum variant added/removed (no "
         "#[serde(other)]), a changed tag/rename_all, or a removed/retyped lenient field — on an "
         "envelope or any in-repo type its fields name — needs a PROTOCOL_VERSION bump in "
-        "crates/plurxd/src/media_pool.rs and a dated `protocol <N>` line under \"Rolling upgrades\" "
+        "crates/plurxd-media-core/src/media_pool.rs and a dated `protocol <N>` line under \"Rolling upgrades\" "
         "in docs/OPERATIONS.md; a new lenient field needs #[serde(default)]",
     ),
     (
@@ -104,7 +104,7 @@ TEST_RULES: tuple[tuple[str, str, str], ...] = (
         "the cluster-facade census only tightens against the merge base",
         "ask `state.cluster` instead of reaching around it; never raise CEILING or a pin, add a "
         "(file, class) pin, grow EXEMPT or NOT_CLUSTER, or drop a name from TYPES/ROLE/ROSTER in "
-        "crates/plurxd/src/cluster/census.rs",
+        "crates/plurxd-http/src/cluster/census.rs",
     ),
     (
         "test_doc_size_budget",
@@ -167,6 +167,18 @@ def resolve_base(requested: str | None, merge_target: str) -> str:
     if requested:
         return git("rev-parse", "--verify", f"{requested}^{{commit}}")
     return git("merge-base", "HEAD", merge_target)
+
+
+def fork_points(base: str) -> list[str]:
+    """Where this branch left `base`, which the lane passes as the target's current tip.
+
+    A rule that asks what this change did compares against these, never the
+    tip: what main gained since the fork is not the branch's doing. There is
+    one, except in a criss-cross history.
+    """
+    found = subprocess.run(["git", "merge-base", "--all", base, "HEAD"], cwd=ROOT,
+                           capture_output=True, text=True)
+    return found.stdout.split() or [base]
 
 
 def changed_paths(base: str) -> list[str]:
@@ -353,9 +365,7 @@ def _is_release_cut(base: str, paths: list[str]) -> bool:
 
     if "Cargo.toml" not in paths:
         return False
-    merge_base = subprocess.run(["git", "merge-base", base, "HEAD"], cwd=ROOT,
-                                capture_output=True, text=True).stdout.strip() or base
-    before = _semver(_workspace_version(_at(merge_base, "Cargo.toml")))
+    before = _semver(_workspace_version(_at(fork_points(base)[0], "Cargo.toml")))
     after = _semver(_workspace_version(_at(None, "Cargo.toml")))
     return before is not None and after is not None and after > before
 
@@ -443,15 +453,15 @@ def check_folded_pages(base: str, paths: list[str], title: str) -> Result:
     if by_fold:
         # Against the merge base, as `paths` is: `main` may have gained
         # fragments since the fold branched, and the merge keeps them.
-        fork = subprocess.run(["git", "merge-base", base, "HEAD"], cwd=ROOT, capture_output=True,
-                              text=True).stdout.strip() or base
-        problems.extend(fold.verify(ROOT, fork, paths))
+        problems.extend(fold.verify(ROOT, fork_points(base)[0], paths))
     if not (by_fold or cutover or _is_release_cut(base, paths)):
+        forks = fork_points(base)
         for item in fold.FOLDS:
             if item.page in paths:
-                problem = item.guard(_at(base, item.page), _at(None, item.page))
-                if problem:
-                    problems.append(problem)
+                # An edit by hand shows against every fork; what only one lacks, a merge brought.
+                found = [item.guard(_at(fork, item.page), _at(None, item.page)) for fork in forks]
+                if all(found):
+                    problems.append(found[0])
     return Result(name, not problems, time.monotonic() - start, "\n".join(problems), hint)
 
 
