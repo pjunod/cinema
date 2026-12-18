@@ -2733,8 +2733,8 @@ jobs:
   # dispatch proves that exact main tree before moving the fleet image alias.
   # Build on one X64 runner because every deployed voter is X64; versioned
   # release tags keep their separate multi-architecture publisher. The release
-  # label has exactly one carrier, so an image never changes build host with
-  # queue order (validation/runner-fleet.toml).
+  # label is the publishing pool: two or more carriers on different nonvoters,
+  # so one host being down never stalls a publish (validation/runner-fleet.toml).
   publish_main:
     name: publish merged image (Forgejo registry)
     needs:
