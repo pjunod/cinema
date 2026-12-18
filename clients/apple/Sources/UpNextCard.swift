@@ -130,8 +130,19 @@ final class UpNextModel: ObservableObject {
             if let answer = try await write.value { status = answer }
         } catch {
             _ = app.noteAuthFailure(error)
-            guard !Task.isCancelled else { return true }
-            let text = bingeErrorPlan(error, op: .skip).text
+            let plan = bingeErrorPlan(error, op: .skip)
+            guard !Task.isCancelled else {
+                // The card closed while the write ran: the refusal is said
+                // on the page the person returned to, and that page re-reads
+                // when the plan says the answer may have changed.
+                if let showId = skipped.showId {
+                    BingeShowStore.refused(plan.text, show: showId, user: user)
+                    // Not this cancelled task's: it would cancel the read.
+                    if plan.reread { Task { _ = try? await BingeShowStore.read(api, show: showId, user: user) } }
+                }
+                return true
+            }
+            let text = plan.text
             self.error = text
             bingeAnnounce(text)
             return true

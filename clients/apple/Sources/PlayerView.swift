@@ -1331,8 +1331,10 @@ struct PlayerView: View {
                 // setting, which decides only whether its countdown runs. The
                 // lookup shows its spinner only to someone who asked for
                 // autoplay; anything with no next episode closes as before.
-                // In Picture in Picture too: the card waits over the ended
-                // player and is there when the person returns to it.
+                // In Picture in Picture the card cannot be seen, so with
+                // autoplay on and a playable next episode the player goes
+                // straight on, as it always did; otherwise the card waits
+                // over the ended player for the person's return.
                 findingNext = model.autoplay
                 nextEpisodeTask = Task {
                     let next = onPlayNext == nil ? nil : await model.upNextTarget(after: itemId)
@@ -1344,6 +1346,12 @@ struct PlayerView: View {
                     }
                     // Seeking back during the lookup made it play again.
                     guard controller.finished else { return }
+                    if Self.upNextArrival(pictureInPicture: pictureInPicture.isActive, autoplay: model.autoplay,
+                                          playable: next.facts.playable) == .playNow,
+                       let context = next.context, let onPlayNext {
+                        finishPlayback(continuingPlayback: true) { onPlayNext(context) }
+                        return
+                    }
                     hideControls()
                     upNext = next
                 }
@@ -1476,6 +1484,17 @@ struct PlayerView: View {
     ) -> PlayerNaturalEndAction? {
         guard finished else { return nil }
         return offline ? .dismiss : .findNext
+    }
+
+    enum UpNextArrival: Equatable { case playNow, showCard }
+
+    /// What an episode's end does once its next episode is found. In
+    /// Picture in Picture nobody can see the card, so autoplay with a
+    /// playable file plays it at once, as before the card existed. Every
+    /// other case raises the card: on screen, or waiting for the person's
+    /// return from PiP (autoplay off, or nothing playable yet).
+    static func upNextArrival(pictureInPicture: Bool, autoplay: Bool, playable: Bool) -> UpNextArrival {
+        pictureInPicture && autoplay && playable ? .playNow : .showCard
     }
 
     static func audiobookNaturalEndAction(

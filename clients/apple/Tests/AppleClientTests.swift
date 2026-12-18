@@ -9939,6 +9939,17 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(visible.playbackInfo)
     }
 
+    func testAnEpisodeEndingInPictureInPictureWithAutoplayPlaysTheNextOneThere() {
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: true, autoplay: true, playable: true), .playNow,
+                       "nobody can see the card in PiP: autoplay goes straight on, as before the card")
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: true, autoplay: false, playable: true), .showCard,
+                       "autoplay off: the card waits for the person's return")
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: true, autoplay: true, playable: false), .showCard,
+                       "nothing playable yet: the card says why on return")
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: false, autoplay: true, playable: true), .showCard,
+                       "on screen the card counts down itself")
+    }
+
     func testNaturalPlaybackEndLooksForUpNextUnlessOffline() {
         XCTAssertNil(PlayerView.naturalEndAction(
             finished: false,

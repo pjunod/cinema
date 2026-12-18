@@ -285,6 +285,28 @@ final class BingeModelTests: XCTestCase {
         XCTAssertFalse(paths.contains { $0.contains("/items/") }, "a closed card looks for no next episode")
     }
 
+    func testASkipRefusedAfterTheCardClosedIsSaidOnTheShowPage() async throws {
+        BingeHTTP.configure([
+            "POST /api/v1/binge/episodes/11/skip": .init(status: 502, body: #"{"code":"curator_unreachable","message":"down"}"#, delay: 0.3),
+        ])
+        let page = model(1)
+        let other = model(2)
+        let api = self.api()
+        let app = AppModel(startServices: false, makeAPI: { _ in api })
+        defer { app.discovery.stop() }
+        let card = UpNextModel(target: UpNextTarget(item: Item(id: 11, kind: "episode", title: "Episode"), showId: 1,
+                                                    context: nil, playable: false),
+                               autoplay: false, viewer: BingeViewer(id: 1))
+        let skip = Task { await card.skip(app) }
+        try await Task.sleep(for: .milliseconds(50))
+        skip.cancel()
+        _ = await skip.value
+        XCTAssertEqual(page.notice?.text, BingeCopy.text("err.curator_unreachable"),
+                       "the refusal is said where the person now is, not dropped with the card")
+        XCTAssertEqual(page.notice?.isError, true)
+        XCTAssertNil(other.notice, "a page for another show hears nothing")
+    }
+
     func testAnUnchangedPollPublishesNothing() async throws {
         BingeHTTP.configure(["GET /api/v1/binge/shows/1": .init(status: 200, body: try fixture("show-outsider"))])
         let model = model(1)

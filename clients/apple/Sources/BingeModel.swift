@@ -70,15 +70,30 @@ enum BingeShowStore {
         guard read > landed[key, default: 0] else { return false }
         landed[key] = read
         answers[key] = answer
-        for watcher in watchers.values { watcher(key, answer) }
+        for watcher in watchers.values { watcher(key, .answer(answer)) }
         return true
     }
 
-    private static var watchers: [UUID: (Key, BingeStatus) -> Void] = [:]
+    /// What a page showing a show hears from another screen.
+    enum Event {
+        /// A read of the show landed.
+        case answer(BingeStatus)
+        /// A write whose own screen has closed was refused: say it here.
+        case refused(String)
+    }
 
-    /// Hear every landed answer until `unwatch`.
-    static func watch(_ id: UUID, _ heard: @escaping (Key, BingeStatus) -> Void) { watchers[id] = heard }
+    private static var watchers: [UUID: (Key, Event) -> Void] = [:]
+
+    /// Hear every landed answer and late refusal until `unwatch`.
+    static func watch(_ id: UUID, _ heard: @escaping (Key, Event) -> Void) { watchers[id] = heard }
     static func unwatch(_ id: UUID) { watchers[id] = nil }
+
+    /// Tell the pages showing this show that a write from a screen that has
+    /// since closed (the Up next card's Skip) was refused.
+    static func refused(_ text: String, show: Int, user: Int?) {
+        let key = Key(user: user, show: show)
+        for watcher in watchers.values { watcher(key, .refused(text)) }
+    }
 
     /// Read a show's plan: nil when the answer was overtaken.
     static func read(_ api: PlurxAPI, show: Int, user: Int?) async throws -> BingeStatus? {
@@ -146,9 +161,16 @@ final class BingeShowModel: ObservableObject {
         // Another screen's read of this show (the Up next card's Skip, which
         // may finish after the card closed) is drawn here too. The store has
         // already dropped it if a newer read landed first.
-        BingeShowStore.watch(watcher) { [weak self] key, answer in
-            guard let self, key.show == self.showId, key.user == self.viewer.id, self.status != answer else { return }
-            self.status = answer
+        // A refusal for a write whose screen closed is said in this page's
+        // message line (the strip, or the episode's Skip line).
+        BingeShowStore.watch(watcher) { [weak self] key, event in
+            guard let self, key.show == self.showId, key.user == self.viewer.id else { return }
+            switch event {
+            case .answer(let answer):
+                if self.status != answer { self.status = answer }
+            case .refused(let text):
+                self.say(text, isError: true)
+            }
         }
     }
 
