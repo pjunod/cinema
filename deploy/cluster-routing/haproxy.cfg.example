@@ -17,7 +17,7 @@ frontend plurx_http
 
 backend plurx_ready_voters_safe
     balance leastconn
-    option httpchk GET /readyz
+    option httpchk GET /readyz?scope=media
     http-check expect status 200
     # `secure` assumes TLS terminates in front of this; drop it only for a
     # plaintext LAN deployment, and know that you are then handing every
@@ -37,7 +37,7 @@ backend plurx_ready_voters_safe
 # mechanically visible instead of depending on an operator remembering it.
 backend plurx_ready_voters_unsafe
     balance leastconn
-    option httpchk GET /readyz
+    option httpchk GET /readyz?scope=media
     http-check expect status 200
     cookie PLURX_NODE insert indirect nocache httponly secure attr SameSite=Lax
     default-server inter 10s fall 3 rise 2 slowstart 10s

@@ -10,15 +10,19 @@ cloud load balancer, or a local appliance.
 
 | Boundary | Required behavior |
 |---|---|
-| New traffic | Probe `GET /readyz`; start with a 10 s interval, 2 s timeout, and three failures before ejection. `/healthz` is process liveness only. |
+| New traffic | Probe `GET /readyz?scope=media`; start with a 10 s interval, 2 s timeout, and three failures before ejection. `/healthz` is process liveness only. |
 | HLS and segments | Keep `/hls/` playlists and segments on one ready backend with a cookie or source hash. If it leaves rotation, move the next request to a survivor and preserve the playlist discontinuity. |
 | Other requests | Distribution may be round-robin or least-connections. Do not route everything to the Raft leader. |
 | Connection bound | Cap backend connection establishment at 2 s so an unavailable host cannot consume the recovery budget. |
 | Drain bound | Stop new traffic immediately, preserve existing connections for at most 75 s, then close them before maintenance. Confirm node-local transcode/remux sessions separately. |
 | Retry safety | A proxy may retry `GET` or `HEAD` after a connection failure. It must never automatically replay `POST`, `PUT`, `PATCH`, or `DELETE`; the client or application owns idempotency. |
 
+The query keeps older nodes compatible during a rollout. It asks upgraded
+nodes whether they can accept media traffic, so a quarantined node can keep
+its direct web and catalog surfaces without receiving new streams.
+
 Stickiness improves locality; it is not an availability dependency. A learner
-is eligible only while `/readyz` and its declared route matrix permit the
+is eligible only while `/readyz?scope=media` and its declared route matrix permit the
 request. It is never voter redundancy and must not receive authority mutations.
 
 Run the executable local contract fixture without installing a proxy product:
@@ -36,7 +40,7 @@ interface, and secret below for your network before enabling one.
 ## HAProxy
 
 Copy `haproxy.cfg.example` into an existing HAProxy deployment. It illustrates
-`/readyz`, ejects a voter only after repeated failures, and gives browsers a
+`/readyz?scope=media`, ejects a voter only after repeated failures, and gives browsers a
 sticky cookie for HLS/cache locality. Separate method-selected backends permit
 bounded `GET`/`HEAD` redispatch while setting mutation retries to zero; HAProxy
 does not replay failed writes, and clients decide whether a mutation is safe to
@@ -46,14 +50,14 @@ retry.
 
 Install `keepalived.conf.example` on each bare-metal voter, changing `state`,
 `priority`, `interface`, `unicast_src_ip`, and peers per host. The VIP moves
-only to a machine whose local `/readyz` succeeds. This is failover, not load
+only to a machine whose local `/readyz?scope=media` succeeds. This is failover, not load
 distribution; use HAProxy behind the VIP when both are required.
 
 ## Kubernetes
 
 `kubernetes-service.yaml` illustrates a sticky Service and an optional
 ingress-nginx Ingress. The plurxd workload remains responsible for its
-readiness probe, anti-affinity, stable data, media mounts, GPU resources, and
+readiness probe (use `/readyz?scope=media` for media Service traffic), anti-affinity, stable data, media mounts, GPU resources, and
 the private Raft/API ports. Do not scale a shared data directory as though it
 were stateless storage.
 

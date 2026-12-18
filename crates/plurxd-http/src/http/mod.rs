@@ -3453,9 +3453,18 @@ pub(crate) async fn evaluate_readiness(state: &AppState) -> ReadinessEvaluation 
     }
 }
 
-/// Readiness: this node can do work (storage answers).
-async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+/// Readiness for the app, or for new media traffic when explicitly requested.
+async fn readyz(
+    State(state): State<AppState>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> impl IntoResponse {
+    let media = query
+        .as_deref()
+        .is_some_and(|query| query.split('&').any(|parameter| parameter == "scope=media"));
     match evaluate_readiness(&state).await {
+        ReadinessEvaluation { ready: true, .. } if media && state.startup_job_quarantine => {
+            (StatusCode::SERVICE_UNAVAILABLE, "local job quarantine\n")
+        }
         ReadinessEvaluation { ready: true, .. } => (StatusCode::OK, "ready\n"),
         ReadinessEvaluation {
             reason: Some(ReadinessFailure::Maintenance),

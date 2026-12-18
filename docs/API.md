@@ -384,7 +384,9 @@ job still has unresolved resource ownership, the node serves the web app,
 sign-in, catalog reads, and diagnostics. Local media, background jobs, and
 scratch cleanup stay paused for that boot. Requests outside this surface
 receive `503 local_job_quarantine` with `Retry-After: 5`. `/readyz` still
-reports application and Store readiness, and `/metrics` exposes
+reports application and Store readiness. Ingress probes can use
+`/readyz?scope=media` to exclude quarantined nodes from media traffic.
+`/metrics` exposes
 `plurx_startup_job_quarantine` as 1 while local media is paused. A later boot
 can activate media after custody recovery succeeds.
 
@@ -4949,6 +4951,8 @@ watermark *is* the recent store proof and **no store ping is issued**: turning
 readiness into another multi-second store request is exactly wrong at the
 moment an isolated node needs to self-fence promptly. Only a single-node
 SQLite deployment, which has no quorum proof, falls through to a ping.
+`GET /readyz?scope=media` additionally returns 503 `local job quarantine`
+when the app is ready and local media is paused by startup custody.
 
 `GET /metrics` is unauthenticated and safe to be so **by construction**: the
 handler's state is a projection carrying only process-local counters and

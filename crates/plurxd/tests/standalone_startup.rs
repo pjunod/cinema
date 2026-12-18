@@ -336,6 +336,16 @@ transcode_dir = {scratch:?}
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let media_readiness = client
+        .get(format!("{base}/readyz?scope=media"))
+        .send()
+        .await
+        .expect("media readiness");
+    assert_eq!(media_readiness.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        media_readiness.text().await.expect("media readiness body"),
+        "local job quarantine\n"
+    );
     let web = client
         .get(format!("{base}/web/"))
         .send()
