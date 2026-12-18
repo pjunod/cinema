@@ -1816,8 +1816,7 @@ mod tests {
             // v151 adds the Prepare column and its index to the title demand
             // table. The guarded title rewind removes the entire v4 extension.
             "ADD COLUMN prepare_until_ms",
-            // v152 adds the access token extension; the source-tail rewind
-            // removes it while it is empty.
+            // The source-tail rewind removes empty access-token tables.
             "CREATE TABLE IF NOT EXISTS access_tokens_schema",
             // v153 replaces background_job_required_resources with the per-job
             // view. The source-tail rewind steps its ordinal back and the lease
@@ -1835,6 +1834,19 @@ mod tests {
             // v157 adds the provisional source proof columns; the source-tail
             // rewind drops them while no local proof exists.
             "ADD COLUMN promoted_sha256",
+            // v158 carries the whole retention rule in the history sweep; the
+            // source-tail rewind restores the version-1 trigger and marker.
+            "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 2)",
+            // v159 adds the Activity later-run indexes; the source-tail
+            // rewind drops both.
+            "CREATE INDEX IF NOT EXISTS background_jobs_later_run",
+            // v160 installs command dispatch. Both historical fixtures use
+            // the shared rewind to remove its exact empty catalogue first.
+            "CREATE TABLE job_dispatch_schema",
+            // v161 adds only the DVR paging index; the fixture drops it before v160.
+            "CREATE INDEX dvr_recordings_airing_page",
+            // v162 adds the empty native identity table.
+            "CREATE TABLE storage_identity",
         ];
 
         assert!(

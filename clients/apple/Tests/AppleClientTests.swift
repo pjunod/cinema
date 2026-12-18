@@ -230,11 +230,24 @@ private struct PlaybackInfoFieldsFixture: Decodable {
     struct Field: Decodable {
         let id: String
         let label: String
-        let modes: [String]
+        let home: String
+        let group: String?
+        let appliesTo: [String]
+        let summary: [String]?
+        let foldsInto: String?
+        let subRows: [String]?
         let availableOn: [String]?
     }
 
+    struct Page: Decodable {
+        let id: String
+        let label: String
+        let groups: [String]?
+    }
+
+    let pages: [Page]
     let fields: [Field]
+    let plannedFields: [Field]
 }
 
 /// `tests/playback/playback-surface-contract.json`, decoded literally.
@@ -2981,8 +2994,7 @@ final class AppleClientTests: XCTestCase {
                 .standardizedFileURL,
             encoding: .utf8
         )
-        // PlaybackStatsView has a `closeButton` of its own further down the
-        // file; anchor on the player's, which is the iOS-only one.
+        // Anchor on the player's own close button, the iOS-only one.
         let closeButton = try XCTUnwrap(
             playerSource.range(of: "#if os(iOS)\n    private var closeButton: some View {")
         )
@@ -4941,22 +4953,25 @@ final class AppleClientTests: XCTestCase {
             PlaybackInfoFieldsFixture.self,
             from: Data(contentsOf: fixtureURL)
         )
-        for mode in PlaybackStatsMode.allCases {
-            let expected = fixture.fields.filter { field in
-                field.modes.contains(mode.rawValue)
-                    && (field.availableOn == nil || field.availableOn?.contains("apple") == true)
-            }.map(\.label)
-            XCTAssertEqual(
-                PlaybackStatsView.contractFieldLabels(for: mode),
-                expected,
-                mode.rawValue
-            )
+        XCTAssertEqual(PlaybackInfoPage.allCases.map(\.rawValue), fixture.pages.map(\.id))
+        XCTAssertEqual(PlaybackInfoPage.allCases.map(\.label), fixture.pages.map(\.label))
+        let diagnostics = try XCTUnwrap(fixture.pages.first { $0.id == "diagnostics" })
+        XCTAssertEqual(PlaybackDiagnosticsGroup.allCases.map(\.rawValue), diagnostics.groups)
+
+        let ours = applePlaybackInfoFields.filter { !$0.planned }
+        let planned = applePlaybackInfoFields.filter(\.planned)
+        XCTAssertEqual(ours.map(\.id), fixture.fields.map(\.id), "same rows, same order")
+        XCTAssertEqual(planned.map(\.id), fixture.plannedFields.map(\.id))
+        for (field, contract) in zip(ours + planned, fixture.fields + fixture.plannedFields) {
+            XCTAssertEqual(field.label, contract.label, field.id)
+            XCTAssertEqual(field.home.rawValue, contract.home, field.id)
+            XCTAssertEqual(field.group?.rawValue, contract.group, field.id)
+            XCTAssertEqual(Set(field.appliesTo.map(\.rawValue)), Set(contract.appliesTo), field.id)
+            XCTAssertEqual(Set(field.summary.map(\.rawValue)), Set(contract.summary ?? []), field.id)
+            XCTAssertEqual(field.foldsInto, contract.foldsInto, field.id)
+            XCTAssertEqual(field.subRows, contract.subRows ?? [], field.id)
+            XCTAssertEqual(field.measuredHere, contract.availableOn?.contains("apple") ?? true, field.id)
         }
-        let compact = fixture.fields.filter { $0.modes.contains("mini")
-            && ($0.availableOn == nil || $0.availableOn?.contains("apple") == true) }
-        XCTAssertEqual(PlaybackInfoPanel.compactFields.map(\.id),
-                       ["decode_resolution", "stream_frame", "player_state", "client_loaded"])
-        XCTAssertEqual(PlaybackInfoPanel.compactFields.map(\.label), compact.map(\.label))
     }
 
     func testPlayerRootCarriesTheRemoteAdapter() throws {
@@ -4985,23 +5000,14 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(adapterSource.contains("PlayerInputRouting.route("))
     }
 
-    func testMiniInfoIsAStripAndDoesNotSuppressTheIdleHide() {
-        // Mini keeps the transport live and is not the `info` state, so
-        // `transport × idle → hide` still applies. Treating it as a modal
-        // meant the chrome never hid while the strip was up, and `back` then
-        // hid the chrome and stranded the strip with no producer to close it.
-        XCTAssertFalse(
-            PlayerView.infoSuppressesAutoHide(showStats: true, statsMode: .mini)
-        )
-        XCTAssertTrue(
-            PlayerView.infoSuppressesAutoHide(showStats: true, statsMode: .standard)
-        )
-        XCTAssertTrue(
-            PlayerView.infoSuppressesAutoHide(showStats: true, statsMode: .debug)
-        )
-        XCTAssertFalse(
-            PlayerView.infoSuppressesAutoHide(showStats: false, statsMode: .standard)
-        )
+    func testTheStripIsNotThePanelAndTheInfoStateIsThePanelOnly() throws {
+        // The pinned strip keeps the transport live and is not the `info`
+        // state, so `transport × idle → hide` still applies under it. The
+        // panel is the `info` state and holds the chrome.
+        let source = try playerViewSource()
+        XCTAssertTrue(source.contains("if showStats { return .info }"))
+        XCTAssertTrue(source.contains("infoOpen: showStats,"))
+        XCTAssertFalse(source.contains("statsMode != .mini"))
     }
 
     func testRevealDoesNotRestoreFocusToAMarkerThatIsNoLongerOffered() {
@@ -5027,16 +5033,15 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(source.contains("if !controlsVisible && !controller.isPlaybackBlocked {"))
     }
 
-    func testThePhonePanelSwallowsTheTapsThatMissIt() throws {
+    func testATapThatMissesThePanelClosesIt() throws {
+        // `info × tap_surface` is `close_info` on the touch table: the
+        // picture's tap surface routes through the table, and while the panel
+        // is open the state is `info`, so a tap beside the panel closes it
+        // instead of pressing whatever is behind it.
         let source = try playerViewSource()
-        let backdropStart = try XCTUnwrap(source.range(of: "struct PlaybackStatsView: View {"))
-        let backdrop = String(source[backdropStart.lowerBound...].prefix(1600))
-        // Hit-testable, and it acts: `info × tap_surface` is `close_info` on
-        // the touch table, so a tap that misses the panel closes it instead of
-        // pressing whatever is behind it.
-        XCTAssertTrue(backdrop.contains("Color.clear"))
-        XCTAssertTrue(backdrop.contains(".contentShape(Rectangle())"))
-        XCTAssertTrue(backdrop.contains(".onTapGesture { onDismiss() }"))
+        XCTAssertTrue(source.contains("let input = PlayerContractInput.tapSurface"))
+        XCTAssertTrue(source.contains("if showStats { return .info }"))
+        XCTAssertTrue(source.contains("case .closeInfo:\n            dismissPlaybackInfo()"))
     }
 
     func testTheLockScreenRoutesThroughTheContract() throws {
@@ -5047,13 +5052,14 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(try playerViewSource().contains("controller.remoteInput = { input in"))
     }
 
-    func testTheLedgerHeaderPillReadsServerStateRatherThanStalls() throws {
-        let source = try playerViewSource()
-        XCTAssertTrue(source.contains("private var playbackServerStatus: ContractFieldValue"))
+    func testTheServerStatusRowReadsServerStateRatherThanStalls() throws {
+        let source = try sharedClientSource("PlayerPlaybackInfo.swift")
+        XCTAssertTrue(source.contains("var reading = PlaybackServerJobState.reading(producerState: status.producerState,"))
         XCTAssertFalse(
             source.contains("healthLabel"),
-            "the stall count is the Stalls row; the pill is server state"
+            "the stall count is the Stalls row; the server status is server state"
         )
+        XCTAssertEqual(PlaybackServerJobState.reading(producerState: "failed", suspended: nil, holdReason: nil)?.value, "Failed")
     }
 
     private func playerViewSource() throws -> String {
@@ -8727,9 +8733,11 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(byCodec["eac3"]?.sampleRatesHz.contains(48_000) == true)
         // AVPlayer decodes AC-3/E-AC-3 itself and sends LPCM or Dolby MAT, so
         // even a multichannel HDMI receiver is never a passthrough claim.
+        let ceilings = ["ac3": 6, "mp3": 2]
         for sink in receiver {
             XCTAssertEqual(sink.evidence,
-                           AudioSinkEvidence(decode: true, offload: false, passthrough: false, objects: false),
+                           AudioSinkEvidence(decode: true, offload: false, passthrough: false,
+                                             objects: false, decodeMaxChannels: ceilings[sink.codec]),
                            sink.codec)
             XCTAssertFalse(sink.passthrough, sink.codec)
             XCTAssertEqual(sink.passthrough, sink.evidence?.passthrough, sink.codec)
@@ -8744,6 +8752,9 @@ final class AppleClientTests: XCTestCase {
         // at stereo, never a guessed surround claim.
         for channels in [2, 1, 0] {
             let route = Caps.audioSinks(route: AudioRouteFacts(outputChannels: channels))
+            for sink in route {
+                XCTAssertEqual(sink.evidence?.decodeMaxChannels, ceilings[sink.codec], sink.codec)
+            }
             XCTAssertTrue(route.allSatisfy { $0.maxChannels == 2 && !$0.passthrough }, "\(channels)")
         }
         XCTAssertEqual(
@@ -8774,7 +8785,10 @@ final class AppleClientTests: XCTestCase {
         XCTAssertNotNil(sinks.first?["sample_rates_hz"] as? [Int])
         for sink in sinks {
             let codec = try XCTUnwrap(sink["codec"] as? String)
-            let evidence = try XCTUnwrap(sink["evidence"] as? [String: Bool], codec)
+            var fields = try XCTUnwrap(sink["evidence"] as? [String: Any], codec)
+            let ceiling = ["ac3": 6, "mp3": 2][codec]
+            XCTAssertEqual(fields.removeValue(forKey: "decode_max_channels") as? Int, ceiling, codec)
+            let evidence = try XCTUnwrap(fields as? [String: Bool], codec)
             XCTAssertEqual(Set(evidence.keys), ["decode", "offload", "passthrough", "objects"], codec)
             XCTAssertTrue(evidence["decode"] == true || evidence["offload"] == true
                           || evidence["passthrough"] == true, codec)
@@ -8797,11 +8811,15 @@ final class AppleClientTests: XCTestCase {
     }
 
     func testDeviceAudioOutputNamesThePortChannelsAndSpatialOnlyWhenReported() {
-        XCTAssertEqual(AudioRouteFacts(outputChannels: 8, port: AVAudioSession.Port.HDMI.rawValue, spatial: true)
-            .displayText, "HDMI · 8 ch · Spatial")
-        XCTAssertEqual(AudioRouteFacts(outputChannels: 2, port: AVAudioSession.Port.builtInSpeaker.rawValue)
-            .displayText, "Built-in speaker · 2 ch")
-        XCTAssertEqual(AudioRouteFacts(outputChannels: 0).displayText, "No output · 0 ch")
+        let route = AudioRouteFacts(outputChannels: 8, port: AVAudioSession.Port.HDMI.rawValue, spatial: true)
+        let claim = Caps.audioSinks(route: route)
+        XCTAssertEqual(route.outputText(channels: 2, sampleRate: 48_000), "HDMI · 2 ch · 48000 Hz · Spatial enabled")
+        XCTAssertEqual(route.outputText(channels: 6, sampleRate: 44_100), "HDMI · 6 ch · 44100 Hz · Spatial enabled")
+        XCTAssertEqual(claim, Caps.audioSinks(route: route))
+        XCTAssertEqual(claim.first { $0.codec == "eac3" }?.maxChannels, 8)
+        let speaker = AudioRouteFacts(outputChannels: 2, port: AVAudioSession.Port.builtInSpeaker.rawValue)
+        XCTAssertEqual(speaker.outputText(channels: 0, sampleRate: .nan), "Built-in speaker")
+        XCTAssertEqual(AudioRouteFacts(outputChannels: 0).outputText(channels: 2, sampleRate: 48_000), "No output")
     }
 
     func testDeliveryRequiresHLSDecodesAndDefaultsForOldResponses() throws {
@@ -9111,15 +9129,20 @@ final class AppleClientTests: XCTestCase {
         let report = EffectiveProcessingReport(generation: generation, hdr10Enhanced: true,
             felContributed: false, appliedOperations: ["DisplayTargetMapping:600"])
         func pills(_ peak: Int? = nil, _ source: String? = nil,
-                   _ processing: EffectiveProcessingReport? = nil, _ active: String? = nil) -> [PlayerMetadataBadge] {
+                   _ processing: EffectiveProcessingReport? = nil, _ active: String? = nil,
+                   toneMapped: Bool? = nil) -> [PlayerMetadataBadge] {
             PlayerView.playbackBadges(source: nil, audio: nil, delivered: "hdr10",
                 effectiveProcessing: processing, activeGeneration: active,
-                toneMapPeakNits: peak, toneMapPeakSource: source).filter { $0.kind == .toneMapping }
+                toneMapped: toneMapped, toneMapPeakNits: peak,
+                toneMapPeakSource: source).filter { $0.kind == .toneMapping }
         }
         XCTAssertTrue(pills().isEmpty)
         XCTAssertTrue(pills(0, "cll").isEmpty)
         XCTAssertTrue(pills(1000, "unknown").isEmpty)
         XCTAssertEqual(pills(1000, "cll").map(\.mark), ["Tone mapping"])
+        XCTAssertEqual(pills(toneMapped: true).map(\.mark), ["Tone mapping"])
+        XCTAssertTrue(pills(1000, "cll", toneMapped: false).isEmpty)
+        XCTAssertEqual(pills(nil, nil, report, generation, toneMapped: false).count, 1)
         XCTAssertEqual(pills(nil, nil, report, generation).map(\.accessibilityLabel), ["Cinema tone mapping active"])
         XCTAssertTrue(pills(nil, nil, report, "22222222-2222-4222-8222-222222222222").isEmpty)
         let enhancementOnly = EffectiveProcessingReport(generation: generation, hdr10Enhanced: true,
@@ -9391,7 +9414,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     func testRefitPlaybackReportKeepsFittedGainAndIdentityReasonDistinct() throws {
-        XCTAssertEqual(playbackInfoExplanation("dv_refit"),
+        XCTAssertEqual(PlayerPlaybackInfoSource.refitNote,
             "Held-out squared code error removed by the served mapping, relative to identity curves. A display may ignore this mapping.")
         let decoder = JSONDecoder()
         let fitted = try decoder.decode(DolbyVisionRefitPlaybackReport.self,
@@ -9407,9 +9430,14 @@ final class AppleClientTests: XCTestCase {
     func testToneMapPeakSummaryKeepsPolicyDistinctFromSourceTruth() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let hardware = try decoder.decode(PlaybackSessionStatus.self,
+            from: Data(#"{"id":"hardware","tone_mapped":true}"#.utf8))
+        XCTAssertEqual(hardware.toneMapped, true)
+        XCTAssertNil(hardware.toneMapPeakNits)
         let measured = try decoder.decode(PlaybackSessionStatus.self, from: Data(#"""
         {"id":"s1","tone_map_peak_nits":4000,"tone_map_peak_source":"cll"}
         """#.utf8))
+        XCTAssertNil(measured.toneMapped)
         XCTAssertEqual(
             PlayerView.toneMapPeakSummary(measured),
             "Tone-map peak 4,000 nits · source MaxCLL"
@@ -10439,7 +10467,134 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    func testPlayerQualityPillsBreakOntoLinesInsteadOfOutgrowingTheirWidth() {
+        let pill = { (width: CGFloat) in CGSize(width: width, height: 18) }
+        let sizes = [pill(60), pill(140), pill(50), pill(70), pill(170)]
+
+        let unbounded = PlayerChromeFlow.lines(sizes: sizes, width: nil, spacing: 5)
+        XCTAssertEqual(unbounded.map(\.indices), [[0, 1, 2, 3, 4]])
+        XCTAssertEqual(unbounded.first?.width, 510)
+
+        let portrait = PlayerChromeFlow.lines(sizes: sizes, width: 353, spacing: 5)
+        XCTAssertEqual(portrait.map(\.indices), [[0, 1, 2, 3], [4]])
+        XCTAssertEqual(portrait.map(\.width), [335, 170])
+        XCTAssertTrue(portrait.allSatisfy { $0.width <= 353 })
+
+        // A pill wider than the row still gets a line of its own rather than
+        // being dropped or looping.
+        let narrow = PlayerChromeFlow.lines(sizes: sizes, width: 100, spacing: 5)
+        XCTAssertEqual(narrow.map(\.indices), [[0], [1], [2], [3], [4]])
+        XCTAssertTrue(PlayerChromeFlow.lines(sizes: [], width: 100, spacing: 5).isEmpty)
+    }
+
     #if os(iOS)
+    /// Hosts `row` the way the player hosts its chrome (a leading `VStack`
+    /// inside the padded root `ZStack`) and returns the chrome's frame.
+    @MainActor
+    private func playerChromeFrame<Row: View>(
+        viewport: CGSize,
+        padding: CGFloat,
+        @ViewBuilder row: () -> Row
+    ) -> CGRect {
+        var chromeFrame: CGRect = .null
+        let controller = UIHostingController(rootView:
+            ZStack {
+                Color.black
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("Title")
+                    row()
+                }
+                .frame(maxWidth: .infinity)
+                .reportLayoutFrame()
+                .padding(padding)
+            }
+            .onPreferenceChange(LayoutFramePreferenceKey.self) {
+                chromeFrame = $0
+            }
+        )
+        controller.view.frame = CGRect(origin: .zero, size: viewport)
+        let window = UIWindow(frame: controller.view.frame)
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+        window.isHidden = true
+        return chromeFrame
+    }
+
+    @MainActor
+    private func assertInsideViewport(
+        _ frame: CGRect,
+        viewport: CGSize,
+        padding: CGFloat,
+        _ message: String,
+        line: UInt = #line
+    ) {
+        XCTAssertFalse(frame.isNull, message, line: line)
+        XCTAssertGreaterThanOrEqual(frame.minX, padding - 0.5, message, line: line)
+        XCTAssertLessThanOrEqual(frame.maxX, viewport.width - padding + 0.5, message, line: line)
+    }
+
+    /// The pills and option buttons are rigid; on a portrait phone their sum
+    /// exceeds the screen. Each row must wrap inside the chrome instead of
+    /// widening it, which is what pushed the close button and title off the
+    /// display while the controls were up.
+    @MainActor
+    func testPortraitPhonePlaybackPillRowStaysInsideTheViewport() {
+        let viewport = CGSize(width: 320, height: 568)
+        let padding: CGFloat = 20
+        let pill = { (kind: PlayerMetadataBadge.Kind, tone: PlayerMetadataBadge.Tone, mark: String) in
+            PlayerMetadataBadge(kind: kind, tone: tone, mark: mark, accessibilityLabel: mark)
+        }
+        var dolbyVision = pill(.dynamicRange, .dolbyVision, "DV P7")
+        dolbyVision.renderedMark = "DV P8"
+        dolbyVision.dimmed = true
+        let badges = [
+            pill(.resolution, .resolution, "2160P"),
+            dolbyVision,
+            pill(.enhancement, .enhancement, "DYN"),
+            pill(.audio, .audio, "DD 5.1"),
+        ]
+
+        // The player's own pill row, with the pending chip trailing it.
+        assertInsideViewport(
+            playerChromeFrame(viewport: viewport, padding: padding) {
+                PlayerMetadataBadgeRow(badges: badges) {
+                    PlayerMetadataBadgeView(
+                        badge: pill(.enhancement, .enhancement, "Enhancement · qualifying")
+                    )
+                }
+            },
+            viewport: viewport, padding: padding, "quality pills"
+        )
+
+        // The player's own portrait option row at its fullest: eight buttons.
+        assertInsideViewport(
+            playerChromeFrame(viewport: viewport, padding: padding) {
+                PlayerCompactOptionRow {
+                    ForEach(0..<8, id: \.self) { _ in
+                        Color.clear.frame(
+                            width: IOSPlayerControlButtonStyle.width,
+                            height: IOSPlayerControlButtonStyle.height
+                        )
+                    }
+                }
+            },
+            viewport: viewport, padding: padding, "portrait option buttons"
+        )
+
+        // One item wider than the whole row still may not widen the chrome.
+        assertInsideViewport(
+            playerChromeFrame(viewport: viewport, padding: padding) {
+                PlayerChromeFlow {
+                    Color.clear.frame(width: 600, height: 18).fixedSize()
+                }
+            },
+            viewport: viewport, padding: padding, "one over-wide item"
+        )
+    }
+
     @MainActor
     func testIPadPlaybackWideRowExpandsTheTimelineAcrossThePlayer() {
         let viewportWidth: CGFloat = 1_366
@@ -11262,42 +11417,28 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(PlayerView.tvShortValue("A very long commentary track title").count, 12)
     }
 
-    func testTVPlaybackInfoFitsTheSafeCanvasAtCompactTenFootScale() {
-        XCTAssertLessThanOrEqual(
-            TVPlaybackInfoPresentation.panelMaxWidth,
-            1_480,
-            "the standard panel must not reserve unused television width"
-        )
-        XCTAssertGreaterThanOrEqual(TVPlaybackInfoPresentation.titleFontSize, 28)
-        XCTAssertLessThanOrEqual(TVPlaybackInfoPresentation.titleFontSize, 34)
-        XCTAssertGreaterThanOrEqual(TVPlaybackInfoPresentation.valueFontSize, 18)
-        XCTAssertLessThanOrEqual(TVPlaybackInfoPresentation.valueFontSize, 20)
-        XCTAssertLessThanOrEqual(TVPlaybackInfoPresentation.cardMinimumHeight, 250)
-        XCTAssertLessThanOrEqual(
-            TVPlaybackInfoPresentation.debugPanelMaxWidth
-                + (TVPlaybackInfoPresentation.debugEdgeInset * 2),
-            1_920
-        )
-        XCTAssertLessThanOrEqual(
-            TVPlaybackInfoPresentation.debugPanelMaxHeight
-                + (TVPlaybackInfoPresentation.debugEdgeInset * 2),
-            1_080,
-            "debug diagnostics must remain inside the tvOS canvas"
-        )
+    func testTVPlaybackInfoFitsTheSafeCanvasAtTenFootScale() {
+        let layout = PlaybackInfoLayout.resolve(size: CGSize(width: 1920, height: 1080), safeTop: 0,
+                                                regularWidth: true, compactHeight: false,
+                                                television: true, videoAspect: nil)
+        XCTAssertEqual(layout.panel.width, 1920 * PlaybackInfoLayout.televisionShare)
+        XCTAssertLessThanOrEqual(layout.panel.maxX, 1920)
+        XCTAssertLessThanOrEqual(layout.panel.maxY, 1080)
+        #if os(tvOS)
+        XCTAssertEqual(PlaybackInfoStyle.target, 66)
+        #endif
     }
 
     func testPlaybackInfoResolutionKeepsUnknownDistinctFromAValidPicture() {
-        XCTAssertEqual(playbackInfoResolution(nil), "Not reported")
-        XCTAssertEqual(playbackInfoResolution(.zero), "Not reported")
-        XCTAssertEqual(playbackInfoResolution(CGSize(width: 1920, height: 0)), "Not reported")
-        XCTAssertEqual(playbackInfoResolution(CGSize(width: 1920, height: 1080)), "1920×1080")
+        XCTAssertNil(PlaybackInfoFormat.resolution(nil, nil))
+        XCTAssertNil(PlaybackInfoFormat.resolution(0, 0))
+        XCTAssertNil(PlaybackInfoFormat.resolution(1920, 0))
+        XCTAssertEqual(PlaybackInfoFormat.resolution(1920, 1080), "1920×1080")
     }
 
     func testPlaybackInfoPreservesStoredModesAndAddsDetails() {
-        XCTAssertEqual(
-            PlaybackStatsMode.allCases.map(\.label),
-            ["Compact", "Overview", "Details", "Diagnostics"]
-        )
+        XCTAssertEqual(PlaybackStatsMode.allCases.map(\.rawValue), ["mini", "standard", "details", "debug"])
+        XCTAssertEqual(PlaybackStatsMode.defaultsKey, "plurx.playbackInfoMode")
     }
 
     func testShelfMetadataUsesMediaFactsInsteadOfLibraryCategory() throws {

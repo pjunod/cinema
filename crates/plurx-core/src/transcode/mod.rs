@@ -12,6 +12,7 @@
 //! graphs that keeps frames on the GPU. Which a node uses is decided by probe,
 //! not by version (PERF-PLAN §5).
 
+pub mod audio_packets;
 mod avc_qualification;
 mod decode;
 pub mod decoder_inventory;
@@ -2312,6 +2313,15 @@ fn hls_args_inner(
         args.extend(proof.flags());
     }
 
+    if plan.is_some_and(|plan| {
+        plan.options().video_sample_envelope == VideoSampleEnvelope::AvcConstrainedBaseline
+    }) {
+        // Allow libx264 to signal the level this rendition actually needs.
+        // The planner bounds the top of the ladder at Level 4.0; a smaller
+        // rendition must still work for a decoder below that level.
+        args.extend(["-profile:v", "baseline", "-bf", "0"].map(str::to_owned));
+    }
+
     if plan
         .and_then(|plan| plan.output_contract().normalized_geometry())
         .and_then(|geometry| geometry.rate_profile)
@@ -2526,6 +2536,18 @@ pub fn keyframe_probe_args(source_path: &str, start_seconds: f64) -> Vec<String>
         "csv=p=0".into(),
         source_path.to_owned(),
     ]
+}
+
+/// Shared canonical index recipe, before codec-specific output transforms.
+pub fn indexed_copy_video_args(source: &MediaFile, options: CopyVideoOptions) -> Vec<String> {
+    let mut args = copy_video_args(source, options);
+    if options.dolby_vision_refit().is_none() && options.hdr10plus_generated().is_none() {
+        args.push(format!(
+            "--plurx-copy-landing-clock={}",
+            crate::segplan::COPY_LANDING_CLOCK_REVISION
+        ));
+    }
+    args
 }
 
 /// The arguments that decide the **video** bytes of a copy pipe.
@@ -2763,7 +2785,8 @@ pub fn push_audio_delivery_args(
             sample_rate,
         } => {
             args.extend(["-c:a".into(), codec.clone()]);
-            if !legacy_copy_conversion {
+            let lossless = matches!(codec.as_str(), "flac" | "alac");
+            if lossless || !legacy_copy_conversion {
                 args.extend(["-ac".into(), channels.to_string()]);
                 if let Some(layout) = layout {
                     args.extend(["-channel_layout:a".into(), layout.clone()]);
@@ -2771,10 +2794,12 @@ pub fn push_audio_delivery_args(
             }
             // A lossless encoder has no target rate; its bitrate is only a
             // planning budget.
-            if !matches!(codec.as_str(), "flac" | "alac") {
+            if lossless {
+                args.extend(["-bits_per_raw_sample:a".into(), "24".into()]);
+            } else {
                 args.extend(["-b:a".into(), format!("{bitrate_kbps}k")]);
             }
-            if legacy_copy_conversion {
+            if legacy_copy_conversion && !lossless {
                 if let Some(layout) = layout {
                     args.extend(["-channel_layout:a".into(), layout.clone()]);
                 }

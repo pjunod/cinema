@@ -36,12 +36,12 @@ selecting `cinema` only. This channel playbook is separate from the physical
 device playbook below. It builds signed archives/AABs, validates them, and
 uploads without changing store listings or submitting production releases.
 
-**Signing runner setup.** Register a native Forgejo runner on the signing Mac
-under the account that owns the distribution signing identity, with labels
+**[Signing runner setup and recovery](ci/MOBILE-SIGNING.md).** Register a native
+Forgejo runner on the signing Mac as the distribution identity owner. Use
 `self-hosted`, `macOS`, `ARM64`, and `mobile-release`. General Apple CI runners
-do not carry this last label. Install Ansible, Xcode/XcodeGen, Java, the Android
-SDK and fastlane there. Keep a durable authenticated plurx clone available:
-the publisher fetches its `origin/main`, never its working files.
+lack the owner's Xcode session. Reserve `mobile-release` for the signing Mac.
+Install Ansible, Xcode/XcodeGen, Java, Android SDK and fastlane. Keep an
+authenticated plurx clone. The publisher fetches its `origin/main`.
 
 Create a private shell environment file at
 `~/.config/plurx/mobile-channels.env` under that account, readable only by its

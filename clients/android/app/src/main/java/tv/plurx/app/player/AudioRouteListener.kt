@@ -7,10 +7,24 @@ import android.content.IntentFilter
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
+import tv.plurx.app.data.AudioOutputRoute
+import tv.plurx.app.data.Caps
+
+internal class MediaOutputObservation {
+    var route: AudioOutputRoute? = null
+        private set
+
+    fun update(current: AudioOutputRoute?): Boolean {
+        if (current == route) return false
+        route = current
+        return true
+    }
+}
 
 /**
  * Notifies [onRouteChange] on the main thread when the audio route may have
@@ -49,9 +63,22 @@ internal class AudioRouteListener(
 
     private var registered = false
 
+    // Selecting an already connected output need not change device inventory.
+    // API 33 exposes the media route. Check it only while the player owns
+    // this listener, including pauses when there are no position callbacks.
+    private val output = MediaOutputObservation()
+    private val checkOutput = object : Runnable {
+        override fun run() {
+            if (!registered) return
+            if (output.update(Caps.audioOutputRoute(appContext))) onRouteChange()
+            if (registered) handler.postDelayed(this, 2_000L)
+        }
+    }
+
     fun register() {
         if (registered) return
         registered = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) handler.post(checkOutput)
         try {
             manager?.registerAudioDeviceCallback(deviceCallback, handler)
         } catch (_: Exception) {
@@ -70,6 +97,7 @@ internal class AudioRouteListener(
     fun unregister() {
         if (!registered) return
         registered = false
+        handler.removeCallbacks(checkOutput)
         try {
             manager?.unregisterAudioDeviceCallback(deviceCallback)
         } catch (_: Exception) {

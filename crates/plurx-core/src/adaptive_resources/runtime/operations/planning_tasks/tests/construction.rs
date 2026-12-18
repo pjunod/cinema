@@ -144,7 +144,7 @@ fn assert_complete_private_payload(bundle: &Bundle) -> (Uuid, [Uuid; 7]) {
 #[tokio::test]
 async fn published_planning_constructor_returns_same_complete_owner_while_original_bundle_is_locked(
 ) {
-    let root = tempfile::tempdir().expect("original constructor fixture");
+    let root = crate::test_tempdir().expect("original constructor fixture");
     let runtime = fixture_runtime(root.path());
     let baseline = runtime.accounting().expect("actual baseline").used;
     let request = fixture_request(
@@ -210,7 +210,7 @@ async fn published_planning_constructor_returns_same_complete_owner_while_origin
 
 #[tokio::test]
 async fn constructor_unwind_retains_same_original_cleanup_without_native_lookup_or_replacement() {
-    let root = tempfile::tempdir().expect("original constructor unwind fixture");
+    let root = crate::test_tempdir().expect("original constructor unwind fixture");
     let runtime = fixture_runtime(root.path());
     let baseline = runtime.accounting().expect("actual baseline").used;
     let request = fixture_request(
@@ -300,7 +300,7 @@ async fn constructor_unwind_retains_same_original_cleanup_without_native_lookup_
 
 #[tokio::test]
 async fn original_constructor_capacity_refusal_keeps_exact_before_reservation_provenance() {
-    let root = tempfile::tempdir().expect("original constructor refusal fixture");
+    let root = crate::test_tempdir().expect("original constructor refusal fixture");
     let runtime = fixture_runtime(root.path());
     let mut capacity = runtime
         .accounting()

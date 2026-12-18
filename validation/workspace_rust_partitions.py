@@ -15,7 +15,12 @@ from validation import rust_units, store_shard
 from validation import workspace_rust_execute as workspace
 
 
-DAEMON_TARGET = "plurxd@src/main.rs"
+# Keep the existing case shards with the library that now owns the server
+# suite. The small entry-point library is covered by the ordinary core lane.
+# Targets are keyed by Cargo's executable stem, which spells the crate name
+# with underscores, so plurxd-http compiles to plurxd_http-<hash>.
+DAEMON_TARGET = "plurxd_http@src/lib.rs"
+DAEMON_ENTRY_TARGET = "plurxd@src/lib.rs"
 DAEMON_PARTITIONS = ("daemon-0", "daemon-1", "daemon-2")
 PARTITIONS = ("core", "store", *DAEMON_PARTITIONS)
 PREREQUISITES = ("fmt-check", "spike-lock-check", "lint", "test-socket-permission-check")
@@ -97,7 +102,7 @@ def run_target(binary: str) -> None:
 
     env = dict(os.environ)
     env.pop(workspace.RUNNER_VARIABLE, None)
-    if name in DAEMON_PARTITIONS and sys.platform == "linux":
+    if target in (DAEMON_TARGET, DAEMON_ENTRY_TARGET) and sys.platform == "linux":
         # The test binary bypasses the daemon's startup resource policy.
         import resource
 
@@ -148,9 +153,8 @@ def run_partition(name: str) -> None:
         targets = workspace.compiled_targets()
         PLAN.write_text(json.dumps({"partition": name, "targets": targets}))
         runner = shlex.join([sys.executable, str(Path(__file__).resolve()), "--target"])
-        command = ["cargo", "test", *workspace.WORKSPACE, "--no-fail-fast"]
         subprocess.run(
-            [*command, "--lib", "--bins", "--tests"],
+            workspace.test_command(),
             cwd=workspace.ROOT,
             env={**env, workspace.RUNNER_VARIABLE: runner},
             check=True,
@@ -160,7 +164,8 @@ def run_partition(name: str) -> None:
         passed = {marker.read_text() for marker in OUTPUT.glob("passed-*")}
         workspace.require(assigned and passed == assigned, "Cargo did not run the complete Rust partition")
         if name == "core":
-            subprocess.run([*command, "--doc"], cwd=workspace.ROOT, env=env, check=True)
+            subprocess.run(["cargo", "test", *workspace.WORKSPACE, "--no-fail-fast", "--doc"],
+                           cwd=workspace.ROOT, env=env, check=True)
             subprocess.run(["make", RESTART_CHECK], cwd=workspace.ROOT, env=env, check=True)
 
     receipt = {**provenance, "partition": name, "inventory": sorted(targets.values()), "passed": sorted(passed)}

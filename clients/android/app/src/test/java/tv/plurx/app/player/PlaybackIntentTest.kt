@@ -157,6 +157,24 @@ class PlaybackIntentTest {
         assertEquals(1L, intent.mediaIntent(selection(QualitySelection.Original)).recipe_revision)
     }
 
+    @Test fun routeReevaluationDoesNotLeakTheIncumbentCandidateOrHeight() {
+        val intent = PlaybackIntent(initialQuality = PlaybackQuality.Auto)
+        val old = "b".repeat(32)
+        intent.requestAutomaticCandidate(old, 720)
+        val body = CreateSessionReq(playback_id = intent.playbackId, caps = caps)
+        val next = intent.bindSessionIntent(body, caps, "route-v1", "route-v1", true,
+            selection(QualitySelection.AutoCandidate(720, old)), null, freshRoute = true)
+        assertEquals(QualitySelection.Auto, next.intent?.selection?.quality)
+        assertNull(next.height)
+        assertEquals(old, intent.automaticCandidateId)
+        assertEquals(720, intent.automaticCandidateHeight)
+        val manual = PlaybackIntent(initialQuality = PlaybackQuality.Original)
+        val original = manual.bindSessionIntent(body.copy(height = 2160), caps, "route-v1", "route-v1",
+            true, selection(QualitySelection.Original), null, freshRoute = true)
+        assertEquals(2160, original.height)
+        assertEquals(QualitySelection.Original, original.intent?.selection?.quality)
+    }
+
     @Test fun onlyEnabledAutoRebindsTheCandidateHeightAndMeasuredDisplay() {
         val intent = PlaybackIntent(initialQuality = PlaybackQuality.Auto)
         val id = "a".repeat(32)

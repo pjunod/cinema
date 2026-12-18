@@ -7,6 +7,12 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+# The harness checks the production serving fence and always exercises Raft,
+# so it turns on plurxd-cluster's replicated fence.
+default = ["cluster"]
+cluster = ["plurxd-cluster/cluster"]
+
 [dependencies]
 anyhow = { workspace = true }
 futures-util = { workspace = true }
@@ -17,6 +23,8 @@ jsonschema = { workspace = true }
 libc = { workspace = true }
 plurx-core = { path = "../plurx-core", features = ["cluster-read-cost-validation", "cluster-validation"] }
 plurx-compat-plex = { path = "../plurx-compat-plex" }
+# The production serving fence the partition proof checks against.
+plurxd-cluster = { path = "../plurxd-cluster" }
 reqwest = { workspace = true }
 rusqlite = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

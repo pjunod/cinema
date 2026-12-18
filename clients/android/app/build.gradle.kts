@@ -277,6 +277,9 @@ dependencies {
     implementation(libs.zxing.core)
     implementation(libs.firebase.messaging)
     implementation(libs.androidx.core.ktx)
+    // The fold's posture and position (ui/WindowFold.kt). Already on the
+    // runtime classpath through Compose; declared because the app reads it.
+    implementation(libs.androidx.window)
     implementation(libs.androidx.profileinstaller)
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
@@ -308,6 +311,14 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)
+    // Compose UI tests on Robolectric: the playback-info screenshot host
+    // (PlaybackInfoScreenshotTest) renders the real panel off-device.
+    testImplementation(platform(libs.androidx.compose.bom))
+    testImplementation(libs.androidx.ui.test.junit4)
+    // The androidTest versions, so ui-test resolves the same test stack.
+    testImplementation(libs.androidx.test.espresso)
+    testImplementation(libs.androidx.test.ext.junit)
+    testImplementation(libs.androidx.test.runner)
     // The reporter's rules are about ordering and backoff, so its tests drive
     // a virtual clock rather than waiting out real seconds.
     testImplementation(libs.kotlin.test.junit)

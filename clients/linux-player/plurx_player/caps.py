@@ -10,7 +10,7 @@ where docs/clients/LINUX-PLAYER-PLAN.md section 3.2 says otherwise:
 * ``display`` carries no ``max_nits``: on the preserved route the player maps
   locally at the compositor's target, so the server never display-targets
   this client, and a guessed peak would be an over-claim.
-* Audio decoders describe mpv. Scoped Cinema also snapshots the active
+* Audio decoders describe mpv. Every renderer snapshots the active
   PipeWire output route when it requests a playback session, and replaces
   the session when a new route changes this document (playback.py
   ``route_reopen_action``).
@@ -18,6 +18,10 @@ where docs/clients/LINUX-PLAYER-PLAN.md section 3.2 says otherwise:
   decodes every listed codec, nothing is offloaded, passthrough is the IEC
   carrier decision, and objects are never claimed because a PipeWire IEC
   carrier says nothing about whether the receiver renders them.
+  ``max_channels`` is the output route's channel count; the evidence's
+  ``decode_max_channels`` is what mpv decodes whatever that route is, so on
+  stereo speakers the server still sends the surround layout and mpv folds
+  it, as it does on a direct play.
   ``hls_audio_sinks`` keeps its unversioned shape, which caps.rs requires.
 * no subtitle overlays in v1; text subtitles load as sidecar tracks.
 """
@@ -26,10 +30,15 @@ PRESENT = ["sdr", "pq", "hlg"]
 AUDIO_CODECS = ["aac", "ac3", "eac3", "alac", "mp3", "opus", "flac", "vorbis", "truehd", "dts"]
 # Rates mpv's decoder and resampler reproduce on any PipeWire sink.
 SAMPLE_RATES_HZ = [32000, 44100, 48000, 88200, 96000, 176400, 192000]
+# mpv can fold 7.1 to stereo. A larger PCM device or an IEC carrier
+# cannot make MP3 or AC-3 carry more than stereo or 5.1 respectively.
+CODEC_CHANNEL_LIMITS = {"mp3": 2, "ac3": 6}
 MUXED_AUDIO_ENTRIES = {"truehd": "mlpa", "dts": "mp4a.A9"}
-# These are source rates, qualified by the matching PipeWire IEC carrier.
-MUXED_AUDIO_CARRIERS = (("truehd", "truehd", 192000), ("dts", "dts", 48000),
-                        ("dts-hd-ma", "dts-hd", 192000))
+# mpv ad_spdif sends these 48 kHz sources over 192 kHz IEC carriers.
+# PipeWire advertises the carrier rate, while the server needs the source rate.
+IEC_RATE_FOR_48K = {"eac3": 192000, "truehd": 192000, "dts-hd": 192000}
+# PipeWire's generic DTS-HD carrier does not establish the MA profile.
+MUXED_AUDIO_CARRIERS = ("truehd", "dts")
 # caps.rs `DeviceCaps::AUDIO_SINK_EVIDENCE_VERSION`.
 AUDIO_SINK_VERSION = 2
 CONTAINERS = ["mkv", "mp4", "webm", "mov", "m4v", "ts", "m4a", "m4b", "mp3", "aac",
@@ -39,7 +48,7 @@ CONTAINERS = ["mkv", "mp4", "webm", "mov", "m4v", "ts", "m4a", "m4b", "mp3", "aa
 def control_capabilities(native_dovi=False):
     """The `capabilities` object of a playback-control exchange.
 
-    crates/plurxd/src/playback_control.rs `DynamicCapabilities`. The server
+    crates/plurxd-playback/src/playback_control.rs `DynamicCapabilities`. The server
     requires it on an exchange's first sequence and refuses the exchange
     without it, so it is sent on every exchange. No dual-player preparation:
     the launcher drives one mpv.
@@ -52,23 +61,19 @@ def control_capabilities(native_dovi=False):
 def device_caps(build, native_dovi=False, split_truehd=False, route=None):
     # Report only encoded formats advertised at the session's start.
     carrier_rates = route.encoded_rates if route else ()
-    encoded_48k = {codec for codec, rate in carrier_rates if rate == 48000}
-    pcm_channels = 8
+    encoded_48k = {codec for codec, rate in carrier_rates
+                   if rate == IEC_RATE_FOR_48K.get(codec, 48000)}
+    pcm_channels = min(16, route.pcm_channels or 2) if route else 2
     transports = ["progressive", "hls", "hls-split-av-v1"]
     muxed_audio = {}
     if split_truehd:
-        pcm_channels = min(16, route.pcm_channels or 2) if route else 2
-        # mpv sends 48 kHz TrueHD in an eight-channel IEC carrier at 192 kHz.
-        encoded_48k.discard("truehd")
-        if ("truehd", 192000) in carrier_rates:
-            encoded_48k.add("truehd")
         muxed_audio = {
             "hls_audio_sample_entries": list(MUXED_AUDIO_ENTRIES.values()),
             "hls_audio_sinks": [
                 {"codec": source, "max_channels": min(8, route.pcm_channels),
                  "passthrough": True, "sample_rates_hz": [48000]}
-                for source, carrier, rate in MUXED_AUDIO_CARRIERS
-                if route and route.pcm_channels and (carrier, rate) in carrier_rates
+                for source in MUXED_AUDIO_CARRIERS
+                if route and route.pcm_channels and source in encoded_48k
             ],
         }
     return {
@@ -83,11 +88,12 @@ def device_caps(build, native_dovi=False, split_truehd=False, route=None):
         ],
         "audio": list(AUDIO_CODECS),
         "audio_sinks": [
-            {"codec": codec, "max_channels": 8 if codec in encoded_48k else pcm_channels,
+            {"codec": codec, "max_channels": min(CODEC_CHANNEL_LIMITS.get(codec, 16),
+                                                  8 if codec in encoded_48k else pcm_channels),
              "passthrough": codec in encoded_48k,
              "sample_rates_hz": [48000] if codec in encoded_48k else list(SAMPLE_RATES_HZ),
              "evidence": {"decode": True, "offload": False, "passthrough": codec in encoded_48k,
-                          "objects": False}}
+                          "objects": False, "decode_max_channels": CODEC_CHANNEL_LIMITS.get(codec, 8)}}
             for codec in AUDIO_CODECS
         ],
         "audio_sink_version": AUDIO_SINK_VERSION,

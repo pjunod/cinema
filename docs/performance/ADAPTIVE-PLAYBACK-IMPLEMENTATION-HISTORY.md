@@ -86,7 +86,7 @@ acknowledging a fabricated bounded success.
 The prearmed source adapter retains the actual file and original native job,
 checks scanner and `s1` identity using shared core code, and exports a nonclone
 counted lease only after the exact acquisition observation. Existing
-[`SourceFence`](../../crates/plurxd/src/fragment_index_cluster.rs) can hold that
+[`SourceFence`](../../crates/plurxd/src/source_fence.rs) can hold that
 lease without reopening the legacy pathname. The finite-output slice adds an
 explicit `PublishMetadata` journal operation for opted-in `identity.json` and
 `encoded-process` outputs; the software-transcode profile requires its marker,

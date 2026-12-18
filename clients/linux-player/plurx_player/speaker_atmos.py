@@ -1,11 +1,22 @@
-"""Select a source-bound speaker render and preserve the original mpv track."""
+"""Select a source-bound speaker render and preserve the original mpv track.
+
+Direct Play pins the source through its byte URL. An HLS session is pinned by
+the server at create: its route answers the render rebased to the session's
+achieved origin, so mpv's timeline zero is the render's first sample. Either
+version stops matching when the source (or the origin) changes; a 404 then
+means ordinary audio, never an mpv audio delay.
+"""
 
 import re
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from .api import ApiError
 from .audio_route import ROG_SPEAKER_SINK as SINK
 from .mpv import MpvError
+
+
+# The HLS discovery blocks each session load; it reads only owner-local state.
+SESSION_DISCOVERY_TIMEOUT = 0.5
 
 
 class SpeakerAtmos:
@@ -16,17 +27,59 @@ class SpeakerAtmos:
 
     def reset(self):
         self.asset = self.pin = self.source_aid = None
+        # The codecs the original mpv track may carry: the source's own object
+        # codecs in Direct Play; the session's delivered codec in HLS.
+        self.codecs, self.auth, self.single_audio = ("truehd", "eac3"), True, False
         self.attempted = self.failed = False
+
+    @staticmethod
+    def _source_is_object(decision, source_audio):
+        for offset, track in enumerate(decision.get("audio") or []):
+            if (isinstance(track, dict) and type(source_audio) is int and source_audio >= 0
+                    and track.get("index") == source_audio and track.get("codec") in ("truehd", "eac3")):
+                return offset
+        return None
+
+    def prepare_session(self, route, decision, source_audio, session):
+        """Bind this HLS session's own render; a replacement must call this again.
+
+        The session presents one muxed soundtrack (mpv track 1) whose codec is
+        the session's delivered audio, not necessarily the source's. The render
+        always comes from the selected source track, which the server proves
+        is the session's own before it answers.
+        """
+        if (route.speaker_atmos_sink != SINK or not isinstance(decision, dict) or not isinstance(session, dict)
+                or decision.get("declared_offset_ms") not in (None, 0)
+                or self._source_is_object(decision, source_audio) is None):
+            return
+        delivered = session.get("delivered_audio")
+        action = delivered.get("action") if isinstance(delivered, dict) else None
+        codec = action.get("codec") if isinstance(action, dict) and action.get("kind") in ("copy", "encode") else None
+        sid = session.get("session_id")
+        if not isinstance(codec, str) or not codec or not isinstance(sid, str) or not sid:
+            return
+        try:
+            if self.mpv.get("audio-device") not in ("auto", f"pipewire/{SINK}"):
+                return
+            path = f"/api/v1/hls/{quote(sid, safe='')}/speaker-atmos/{source_audio}"
+            # The session id is the credential, as for every per-session route.
+            # Every session load (replacements included) waits on this owner-
+            # local lookup, so it is bounded tightly; a miss is ordinary audio.
+            status, response = self.http.request("GET", path, auth=False, timeout=SESSION_DISCOVERY_TIMEOUT)
+        except ApiError:
+            return
+        version = response.get("version") if isinstance(response, dict) else None
+        if status != 200 or not isinstance(version, str) or re.fullmatch(r"[a-f0-9]{64}", version) is None:
+            return
+        self.source_aid, self.codecs, self.auth, self.single_audio = 1, (codec,), False, True
+        self.asset = f"{path}/{version}"
 
     def prepare_direct(self, url, route, decision, source_audio):
         if (route.speaker_atmos_sink != SINK or not isinstance(decision, dict)
                 or decision.get("declared_offset_ms") not in (None, 0)):
             return url
-        for offset, track in enumerate(decision.get("audio") or []):
-            if (isinstance(track, dict) and type(source_audio) is int and source_audio >= 0
-                    and track.get("index") == source_audio and track.get("codec") in ("truehd", "eac3")):
-                break
-        else:
+        offset = self._source_is_object(decision, source_audio)
+        if offset is None:
             return url
         try:
             if self.mpv.get("audio-device") not in ("auto", f"pipewire/{SINK}"):
@@ -66,9 +119,11 @@ class SpeakerAtmos:
                 return
             self.attempted = True
             tracks = self.mpv.get("track-list") or []
-            normal = [track for track in tracks if track.get("type") == "audio" and track.get("selected")
-                      and not track.get("external") and track.get("id") == self.source_aid
-                      and track.get("codec") in ("truehd", "eac3")]
+            internal = [track for track in tracks if track.get("type") == "audio" and not track.get("external")]
+            if self.single_audio and len(internal) != 1:
+                return
+            normal = [track for track in internal if track.get("selected")
+                      and track.get("id") == self.source_aid and track.get("codec") in self.codecs]
             if len(normal) != 1:
                 return
             self.original = normal[0]["id"]
@@ -97,7 +152,7 @@ class SpeakerAtmos:
         if self.external is None or self.mpv.get("aid") != self.external:
             return
         try:
-            status, _ = self.http.request("HEAD", self.asset, timeout=2.0)
+            status, _ = self.http.request("HEAD", self.asset, auth=self.auth, timeout=2.0)
         except ApiError:
             status = 0
         if status != 200:

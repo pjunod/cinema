@@ -30,6 +30,7 @@ pub struct FiniteSuccessorDemand {
 /// it before its own preparation is a clean refund.
 pub struct FiniteSuccessorGrant {
     pub(in crate::adaptive_resources) family: crate::adaptive_resources::FamilyIdentity,
+    pub(super) proposed_containment: Option<crate::adaptive_resources::ContainedProducerBound>,
     pub(in crate::adaptive_resources) reservation: crate::adaptive_resources::ResourceReservation,
     pub(in crate::adaptive_resources) cleanup: crate::adaptive_resources::CleanupAuthority,
 }
@@ -533,6 +534,7 @@ impl NodeResourceRuntime {
                         slot.outcome = Some(match rebound {
                             Ok((reservation, cleanup)) => Ok(FiniteSuccessorGrant {
                                 family,
+                                proposed_containment: contained,
                                 reservation,
                                 cleanup,
                             }),

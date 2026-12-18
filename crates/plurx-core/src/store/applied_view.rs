@@ -59,8 +59,8 @@
 //! only the image generation, the proof and two floors. The settings floor
 //! covers the settings and the generation (only settings triggers write it);
 //! the **files floor** is raised by every replicated statement that may write
-//! `files` — directly, through a trigger ([`FILES_TRIGGER_TABLES`]) or by a
-//! foreign-key cascade from a delete ([`FILES_CASCADE_TABLES`]) — the same
+//! `files` — directly, through a trigger (`FILES_TRIGGER_TABLES`) or by a
+//! foreign-key cascade from a delete (`FILES_CASCADE_TABLES`) — the same
 //! way the settings floor is, at `TimedClient`. The item title it carries is
 //! attribution only and needs no floor.
 
@@ -246,6 +246,7 @@ impl AppliedTable {
         }
     }
 
+    #[cfg(feature = "hiqlite-store")]
     const fn stamped(self) -> bool {
         !matches!(self, Self::Files)
     }
@@ -538,6 +539,7 @@ impl TableFloors {
 /// Tables whose triggers write `settings`, each with the SQL literal the
 /// trigger's `WHEN` requires of the firing statement (`None`: any write
 /// arms). A census over every trigger definition keeps this list true.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) const SETTINGS_TRIGGER_TABLES: &[(&str, Option<&str>)] = &[
     // The compatibility state trigger mirrors legacy subtitle settings.
     ("ai_subtitle_compat_state", None),
@@ -546,10 +548,15 @@ pub(crate) const SETTINGS_TRIGGER_TABLES: &[(&str, Option<&str>)] = &[
     // `subtitle_managed_config_write` (subtitle_managed_schema.sql):
     // `WHEN NEW.operation='subtitle_managed_config'`.
     ("background_job_commands", Some("'subtitle_managed_config'")),
+    (
+        "background_job_subtitle_commands",
+        Some("'subtitle_managed_config'"),
+    ),
 ];
 
 /// Whether a replicated statement may write `settings`: directly, or by
 /// writing a table whose trigger does.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn writes_settings(sql: &str) -> bool {
     use super::replicated::writes_table;
     writes_table(sql, AppliedTable::Settings.table())
@@ -562,6 +569,7 @@ pub(crate) fn writes_settings(sql: &str) -> bool {
 /// trigger's `WHEN` requires of the firing statement (`None`: any write
 /// arms). A table may appear once per trigger discriminator. A census over
 /// every trigger definition keeps this list true (D3b, §4.2).
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) const FILES_TRIGGER_TABLES: &[(&str, Option<&str>)] = &[
     // `dv_title_jobs_publish` (dv_title_jobs.sql):
     // `WHEN NEW.operation='publish_dv_title'`.
@@ -569,16 +577,23 @@ pub(crate) const FILES_TRIGGER_TABLES: &[(&str, Option<&str>)] = &[
     // `dv_title_jobs_bind` (dv_title_jobs.sql):
     // `WHEN NEW.operation='bind_dv_title'`.
     ("background_job_commands", Some("'bind_dv_title'")),
+    (
+        "background_job_dv_title_commands",
+        Some("'publish_dv_title'"),
+    ),
+    ("background_job_dv_title_commands", Some("'bind_dv_title'")),
 ];
 
 /// Tables whose deletes reach `files` through `ON DELETE` actions: `files`
 /// references `items`, and `items` references `libraries` (and itself) with
 /// `ON DELETE CASCADE`. A census over every `REFERENCES … ON DELETE` clause
 /// keeps this list true.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) const FILES_CASCADE_TABLES: &[&str] = &["items", "libraries"];
 
 /// Whether a replicated statement may write `files`: directly, by writing a
 /// table whose trigger does, or by deleting rows a cascade follows into it.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn writes_files(sql: &str) -> bool {
     use super::replicated::{deletes_rows_of, writes_table};
     writes_table(sql, AppliedTable::Files.table())
@@ -592,12 +607,14 @@ pub(crate) fn writes_files(sql: &str) -> bool {
 
 /// Which write floors one replicated write raises: the classification of
 /// its statements, taken before the write.
+#[cfg(any(test, feature = "hiqlite-store"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WrittenTables {
     settings: bool,
     files: bool,
 }
 
+#[cfg(any(test, feature = "hiqlite-store"))]
 impl WrittenTables {
     /// One statement's floors.
     pub(crate) fn of(sql: &str) -> Self {
@@ -631,17 +648,24 @@ impl WrittenTables {
 /// over that store (§4.3, read-your-write). The name is E1b's; the handle
 /// carries every write floor.
 #[derive(Clone)]
-pub struct SettingsWriteFloor(Arc<TableFloors>);
+pub struct SettingsWriteFloor {
+    #[cfg(any(test, feature = "hiqlite-store"))]
+    floors: Arc<TableFloors>,
+}
 
 impl SettingsWriteFloor {
     /// A floor no applied view reads, for a client outside a daemon.
     #[must_use]
     pub fn detached() -> Self {
-        Self(Arc::new(TableFloors::new()))
+        Self {
+            #[cfg(any(test, feature = "hiqlite-store"))]
+            floors: Arc::new(TableFloors::new()),
+        }
     }
 
+    #[cfg(any(test, feature = "hiqlite-store"))]
     pub(crate) fn floors(&self) -> Arc<TableFloors> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.floors)
     }
 
     /// Arm the floor for one write whose statements are `statements`. The
@@ -652,14 +676,16 @@ impl SettingsWriteFloor {
     /// timed out here and committed later) is not covered; its caller was
     /// never told it succeeded, and read-your-write is owed for acknowledged
     /// writes.
+    #[cfg(any(test, feature = "hiqlite-store"))]
     pub(crate) fn arm<'a>(&self, statements: impl IntoIterator<Item = &'a str>) -> WriteFloorGuard {
         self.guard(WrittenTables::any(statements))
     }
 
     /// The guard for a write already classified ([`WrittenTables`]).
+    #[cfg(any(test, feature = "hiqlite-store"))]
     pub(crate) fn guard(&self, written: WrittenTables) -> WriteFloorGuard {
         WriteFloorGuard {
-            floors: (!written.is_empty()).then(|| Arc::clone(&self.0)),
+            floors: (!written.is_empty()).then(|| Arc::clone(&self.floors)),
             written,
         }
     }
@@ -667,12 +693,14 @@ impl SettingsWriteFloor {
 
 /// Raises the floors of the tables a write may have changed when dropped;
 /// see [`SettingsWriteFloor::arm`].
+#[cfg(any(test, feature = "hiqlite-store"))]
 #[must_use = "the floor is raised when the guard drops: hold it across the write"]
 pub(crate) struct WriteFloorGuard {
     floors: Option<Arc<TableFloors>>,
     written: WrittenTables,
 }
 
+#[cfg(any(test, feature = "hiqlite-store"))]
 impl Drop for WriteFloorGuard {
     fn drop(&mut self) {
         if let Some(floors) = &self.floors {
@@ -1121,6 +1149,8 @@ impl AppliedView {
     /// remote-authority process, which hand out no stamps.
     #[must_use]
     pub fn same_image(&self, stamp: &ViewStamp) -> bool {
+        #[cfg(not(feature = "hiqlite-store"))]
+        let _ = stamp;
         match &self.mode {
             Mode::Standalone | Mode::RemoteAuthority => false,
             #[cfg(feature = "hiqlite-store")]
@@ -1154,6 +1184,8 @@ impl AppliedView {
     /// grants no serving or security authority.
     #[must_use]
     pub fn watch(&self, tables: &[&str]) -> TableWatch {
+        #[cfg(not(feature = "hiqlite-store"))]
+        let _ = tables;
         match &self.mode {
             Mode::Standalone | Mode::RemoteAuthority => TableWatch::Interval,
             #[cfg(feature = "hiqlite-store")]
@@ -1180,6 +1212,8 @@ impl AppliedView {
     /// applied here. Always on SQLite, never on a remote-authority process.
     #[must_use]
     pub fn floor_met(&self, fact: FactInstant) -> bool {
+        #[cfg(not(feature = "hiqlite-store"))]
+        let _ = fact;
         match &self.mode {
             Mode::Standalone => true,
             Mode::RemoteAuthority => false,
@@ -1199,6 +1233,8 @@ impl AppliedView {
     /// have to invalidate.
     #[must_use]
     pub fn check(&self, stamp: &ViewStamp) -> StampCheck {
+        #[cfg(not(feature = "hiqlite-store"))]
+        let _ = stamp;
         match &self.mode {
             Mode::Standalone | Mode::RemoteAuthority => StampCheck::Stale,
             #[cfg(feature = "hiqlite-store")]
@@ -1777,7 +1813,7 @@ impl AppliedViewMetrics {
                 )
             })
             .to_vec();
-        let mut observation = AppliedViewObservation {
+        let observation = AppliedViewObservation {
             mode: self.mode,
             proof_present: self.mode == "standalone",
             generation: None,
@@ -1796,6 +1832,7 @@ impl AppliedViewMetrics {
         };
         #[cfg(feature = "hiqlite-store")]
         if let Some(replicated) = &self.replica {
+            let mut observation = observation;
             let mark = replicated.mark.observation();
             observation.proof_present = replicated.metrics.eligible_serving_proof().is_some();
             observation.generation = Some(mark.generation);
@@ -1811,6 +1848,7 @@ impl AppliedViewMetrics {
                         .map(|(_, revision)| (table.label(), *revision))
                 })
                 .collect();
+            return observation;
         }
         observation
     }
@@ -2166,7 +2204,7 @@ mod tests {
             sql_texts("store/dv_title_jobs.rs", include_str!("dv_title_jobs.rs"))
                 .into_iter()
                 .filter(|sql| {
-                    sql.contains("INSERT INTO background_job_commands")
+                    sql.contains("INSERT INTO background_job_dv_title_commands")
                         && (sql.contains("'publish_dv_title'") || sql.contains("'bind_dv_title'"))
                 })
                 .collect();
@@ -2451,6 +2489,30 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
     }
 
+    // These workspace walks belong only to the four SQL censuses. Keep
+    // validation/rust-unit-inputs.toml in sync when the roots change.
+    fn sql_source_roots() -> impl Iterator<Item = (&'static str, std::path::PathBuf)> {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace crates directory");
+        [
+            "plurx-core",
+            "plurxd",
+            "plurxd-app",
+            "plurxd-http",
+            "plurxd-base",
+            "plurxd-cluster",
+            "plurxd-playback",
+            "plurxd-admission",
+            "plurxd-catalog-http",
+            "plurxd-media",
+            "plurxd-media-core",
+            "plurxd-telemetry",
+        ]
+        .into_iter()
+        .map(move |name| (name, crates.join(name).join("src")))
+    }
+
     /// The trigger half of the settings floor: [`SETTINGS_TRIGGER_TABLES`]
     /// names exactly the tables whose triggers write `settings` — directly,
     /// or by writing a listed table the way its trigger fires — and each
@@ -2502,7 +2564,7 @@ mod tests {
             .iter()
             .filter_map(|(_, literal)| literal.map(|literal| literal.trim_matches('\'')))
             .collect();
-        for dir in [root.clone(), root.join("../../plurxd/src")] {
+        for (_, dir) in sql_source_roots() {
             for (path, text) in production_sources(&dir, "") {
                 for literal in sql_texts(&path, &text) {
                     assert!(
@@ -2569,7 +2631,7 @@ mod tests {
             .iter()
             .filter_map(|(_, literal)| literal.map(|literal| literal.trim_matches('\'')))
             .collect();
-        for dir in [root.clone(), root.join("../../plurxd/src")] {
+        for (_, dir) in sql_source_roots() {
             for (path, text) in production_sources(&dir, "") {
                 for literal in sql_texts(&path, &text) {
                     assert!(
@@ -2744,11 +2806,9 @@ mod tests {
     /// store's floored client (D3b), or writes no replicated row.
     #[test]
     fn every_files_writer_is_floored_or_writes_no_replicated_row() {
-        let root = crate_src();
-        let daemon = root.join("../../plurxd/src");
         let mut writers = std::collections::BTreeSet::new();
-        for (crate_name, dir) in [("plurx-core", &root), ("plurxd", &daemon)] {
-            for (path, text) in production_sources(dir, "") {
+        for (crate_name, dir) in sql_source_roots() {
+            for (path, text) in production_sources(&dir, "") {
                 if sql_texts(&path, &text).into_iter().any(writes_files) {
                     writers.insert(format!("{crate_name}/{path}"));
                 }
@@ -2765,8 +2825,8 @@ mod tests {
                     || *path == "plurx-core/cluster/migration.rs"
                     // Test fixtures in `#[cfg(test)]` items the source cut
                     // keeps (it removes only a trailing `mod tests`).
-                    || *path == "plurxd/http/shared_source_assets.rs"
-                    || *path == "plurxd/http/shared_source_playback.rs")
+                    || *path == "plurxd-http/http/shared_source_assets.rs"
+                    || *path == "plurxd-http/http/shared_source_playback.rs")
             })
             .collect();
         assert!(
@@ -2780,15 +2840,13 @@ mod tests {
     /// holding one fails here until its writer is named.
     #[test]
     fn every_settings_writer_is_floored_or_writes_no_replicated_row() {
-        let root = crate_src();
-        let daemon = root.join("../../plurxd/src");
         let mut writers = std::collections::BTreeSet::new();
-        for (crate_name, dir) in [("plurx-core", &root), ("plurxd", &daemon)] {
-            for (path, text) in production_sources(dir, "") {
+        for (crate_name, dir) in sql_source_roots() {
+            for (path, text) in production_sources(&dir, "") {
                 if sql_texts(&path, &text).into_iter().any(|sql| {
                     // The facade now owns this backup anchor. Its exact SQL
                     // appends a committed cut and cannot change settings rows.
-                    let backup_anchor = crate_name == "plurxd"
+                    let backup_anchor = crate_name == "plurxd-cluster"
                         && path == "cluster.rs"
                         && sql == "UPDATE settings SET updated_at = updated_at WHERE 0";
                     writes_settings(sql) && !backup_anchor
@@ -2807,8 +2865,8 @@ mod tests {
                     || *path == "plurx-core/cluster/membership.rs"
                     // rusqlite on a restore image, before any node serves it.
                     || *path == "plurx-core/cluster/migration.rs"
-                    // `UPDATE settings … WHERE 0`: a backup anchor, no row.
-                    || *path == "plurxd/backup.rs")
+                    // Test and fixture builds write an isolated legacy image.
+                    || *path == "plurx-core/testfixtures.rs")
             })
             .collect();
         assert!(
@@ -2819,6 +2877,7 @@ mod tests {
         // The store's raw-client writes are schema installation and
         // provisioning at store construction, before the applied view
         // exists; anything else goes through TimedClient.
+        let root = crate_src();
         for (path, text) in production_sources(&root, "store") {
             // The consistent-read census is a test-only source scanner:
             // the client calls in it are the patterns it searches for.

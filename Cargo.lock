@@ -3780,6 +3780,7 @@ dependencies = [
  "libc",
  "plurx-compat-plex",
  "plurx-core",
+ "plurxd-cluster",
  "reqwest 0.12.28",
  "rusqlite",
  "rustls",
@@ -3987,12 +3988,8 @@ dependencies = [
  "axum-server",
  "base64 0.22.1",
  "bytes",
- "candle-core",
- "candle-nn",
- "candle-transformers",
  "chrono",
  "clap",
- "crc32fast",
  "dolby_vision",
  "flate2",
  "futures-util",
@@ -4012,13 +4009,21 @@ dependencies = [
  "plurx-compat-plex",
  "plurx-core",
  "plurx-desktop-control",
- "plurx-notification-broker",
- "plurx-pgs",
  "plurx-worker-control",
+ "plurxd-admission",
+ "plurxd-app",
+ "plurxd-base",
+ "plurxd-catalog-http",
+ "plurxd-cluster",
+ "plurxd-http",
+ "plurxd-media",
+ "plurxd-media-core",
+ "plurxd-playback",
+ "plurxd-telemetry",
+ "plurxd-version",
  "proc-macro2",
  "qrcode",
  "quick-xml",
- "rayon",
  "rcgen",
  "reqwest 0.12.28",
  "rusqlite",
@@ -4029,9 +4034,7 @@ dependencies = [
  "sha2 0.10.9",
  "syn 2.0.119",
  "tempfile",
- "thiserror 2.0.19",
  "time",
- "tokenizers",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -4049,6 +4052,310 @@ dependencies = [
  "zeroize",
  "zip",
 ]
+
+[[package]]
+name = "plurxd-admission"
+version = "0.11.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "futures-util",
+ "http-body",
+ "plurx-core",
+ "plurxd-base",
+ "plurxd-cluster",
+ "plurxd-telemetry",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "plurxd-app"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bytes",
+ "candle-core",
+ "candle-nn",
+ "candle-transformers",
+ "futures-util",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "plurx-core",
+ "plurx-worker-control",
+ "plurxd-admission",
+ "plurxd-base",
+ "plurxd-cluster",
+ "plurxd-media-core",
+ "plurxd-playback",
+ "plurxd-telemetry",
+ "plurxd-version",
+ "rayon",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokenizers",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "plurxd-base"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "dolby_vision",
+ "hex",
+ "plurx-core",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "syn 2.0.119",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "plurxd-catalog-http"
+version = "0.11.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "plurxd-cluster"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bytes",
+ "clap",
+ "futures-util",
+ "hex",
+ "hiqlite",
+ "hiqlite-wal",
+ "libc",
+ "plurx-core",
+ "plurxd-base",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "plurxd-http"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "axum-server",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "dolby_vision",
+ "flate2",
+ "futures-util",
+ "hex",
+ "hiqlite",
+ "hmac",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "libc",
+ "mdns-sd",
+ "mime_guess",
+ "plurx-compat-jellyfin",
+ "plurx-compat-plex",
+ "plurx-core",
+ "plurx-desktop-control",
+ "plurx-notification-broker",
+ "plurxd-admission",
+ "plurxd-app",
+ "plurxd-base",
+ "plurxd-catalog-http",
+ "plurxd-cluster",
+ "plurxd-media",
+ "plurxd-media-core",
+ "plurxd-playback",
+ "plurxd-telemetry",
+ "plurxd-version",
+ "proc-macro2",
+ "qrcode",
+ "quick-xml",
+ "rcgen",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2 0.10.9",
+ "syn 2.0.119",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "toml 0.8.23",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "wat",
+ "x509-parser 0.18.1",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "plurxd-media"
+version = "0.11.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "hex",
+ "libc",
+ "plurx-core",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml 0.8.23",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "plurxd-media-core"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bytes",
+ "candle-core",
+ "candle-nn",
+ "candle-transformers",
+ "crc32fast",
+ "dolby_vision",
+ "flate2",
+ "futures-util",
+ "hex",
+ "hiqlite",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "plurx-core",
+ "plurx-pgs",
+ "plurxd-admission",
+ "plurxd-base",
+ "plurxd-cluster",
+ "plurxd-media",
+ "plurxd-playback",
+ "plurxd-telemetry",
+ "quick-xml",
+ "rayon",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "syn 2.0.119",
+ "tempfile",
+ "thiserror 2.0.19",
+ "time",
+ "tokenizers",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "plurxd-playback"
+version = "0.11.0"
+dependencies = [
+ "hex",
+ "plurx-core",
+ "plurxd-base",
+ "plurxd-cluster",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "plurxd-telemetry"
+version = "0.11.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures-util",
+ "hex",
+ "plurx-core",
+ "plurxd-base",
+ "plurxd-cluster",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "plurxd-version"
+version = "0.11.0"
 
 [[package]]
 name = "polling"

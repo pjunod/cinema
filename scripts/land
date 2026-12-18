@@ -4,6 +4,7 @@
     scripts/land 1638 --head <full 40-character sha you reviewed>
     scripts/land 1638 --head <sha> --dry-run     # every check, the message, no merge
     scripts/land 1638 --head <sha> --accept-untested 'Paul ordered it: <why>'
+    scripts/land 2136 --head <sha> --qualification-run <ci.yml run>   # effort/ promotion
 
 The landing path for main (AGENTS.md "Landing on main",
 docs/ci/REQUESTED-LANE.md); never the raw merge API, which lands the title alone. It refuses a `WIP:`
@@ -16,8 +17,10 @@ pull request and main, merges with the landing message (the
 description and `Reviewed-on:`), deletes the branch, reads
 the landing commit back and prints its SHA.
 
-It does not ask the head to contain current main (only --source-gate-run,
-an exact-tree proof, does). A green head that merges cleanly lands as it is;
+It does not ask the head to contain current main (only the exact-tree
+proofs do: --source-gate-run, and --qualification-run, which an effort/ or
+integration/*-into-main promotion must name; it is refused without the
+ci.yml effort-qualification-<pr> receipt bound to its head and current main). A green head that merges cleanly lands as it is;
 when main has moved past the head's base it says how far, and that main
 moving needs no re-merge or new lane. AGENTS.md "Landing on main" lists the
 few reasons to merge main: a conflict reported here, a real interaction with

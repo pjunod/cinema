@@ -43,6 +43,9 @@ function newStreamId(){ return PLAYBACK_ID+"-s"+(++STREAM_SEQ); }
 // would have the overlay reporting a dead stream's numbers as live.
 function remuxUrl(context, audioIndex, startSec){
   PLAYER.streamId=newStreamId(); PLAYER.sessionId=null;
+  // A new remux is a new producer: the previous stream's sample does not
+  // describe it, so Playback info waits for this one's first answer.
+  PLAYER.health=null; PLAYER.healthObservedAt=null; delete PLAYER.healthPollFailed;
   const query=playbackFileQueryFromLegacy(CAPS_Q);
   if(audioIndex!=null) query.audio=audioIndex;
   if(PLAYER.aoffset) query.audio_offset_ms=PLAYER.aoffset;
@@ -267,7 +270,8 @@ function playbackControlSnapshot(v,p,mediaObservation=null){
   const hinted=(pendingSource||!p.started)&&p.controlPositionHintSec!=null?p.controlPositionHintSec:null;
   const preview=!attachedSeek&&seeking&&p._seekPreview!=null
     ? Math.max(0,p._seekPreview-((p.bookOffset||0)/1000)) : null;
-  let positionMs=Math.max(0,Math.round((hinted!=null?hinted:
+  const naturalEndMs=p.mediaAttachment?.naturalEndMs;
+  let positionMs=naturalEndMs??Math.max(0,Math.round((hinted!=null?hinted:
     preview!=null?preview:(p.offset||0)+(v.currentTime||0))*1000));
   const duration=Math.max(0,Number(p.durMs||p.knownDur||0));
   if(duration>0) positionMs=Math.min(positionMs,duration);
@@ -276,14 +280,15 @@ function playbackControlSnapshot(v,p,mediaObservation=null){
   // `ended` means the end of the bytes the browser received, not necessarily
   // the title. The legacy early-end handler reopens a truncated stream, so it
   // is active failed demand until it is actually within the completion slack.
-  const terminalEnded=!pendingSource&&!!v.ended && (!(duration>0)
-    || positionMs>=Math.max(0,duration-ENDED_SLACK_SEC*1000));
+  const terminalEnded=naturalEndMs!=null||(!pendingSource&&!!v.ended && (!(duration>0)
+    || positionMs>=Math.max(0,duration-ENDED_SLACK_SEC*1000)));
   const wantsPlayback=p.wantsPlayback??!v.paused;
   const demand=(terminalEnded?"end":!pendingSource&&v.ended?"active":wantsPlayback?"active":"hold");
   let render="rendering";
-  if(pendingSource) render=attachedSeek?"seeking":"starting";
+  if(terminalEnded) render="ended";
+  else if(pendingSource) render=attachedSeek?"seeking":"starting";
   else if(v.error) render="failed";
-  else if(v.ended) render=terminalEnded?"ended":"failed";
+  else if(v.ended) render="failed";
   else if(p.controlRenderOverride) render=p.controlRenderOverride;
   else if(seeking) render="seeking";
   else if(!p.started) render="starting";
@@ -297,9 +302,9 @@ function playbackControlSnapshot(v,p,mediaObservation=null){
     const q=v.getVideoPlaybackQuality&&v.getVideoPlaybackQuality();
     if(!pendingSource&&q&&Number.isFinite(q.droppedVideoFrames)) dropped=Math.max(0,Math.round(q.droppedVideoFrames));
   }catch(e){}
-  const observation={decoder_state:pendingSource?"unknown":v.error?"failed":render==="stalled"?"starved":p.started?"ready":"unknown"};
+  const observation={decoder_state:pendingSource?"unknown":v.error&&!terminalEnded?"failed":render==="stalled"?"starved":p.started?"ready":"unknown"};
   if(dropped!=null) observation.dropped_frames=dropped;
-  if(!pendingSource&&v.error){ observation.error_code="media"; observation.error_detail=`media_code_${v.error.code||0}`; }
+  if(!pendingSource&&v.error&&!terminalEnded){ observation.error_code="media"; observation.error_detail=`media_code_${v.error.code||0}`; }
   // The element-level error is a generic fallback. A recovery callback may
   // know the actual HLS class, so its bounded evidence takes precedence.
   const triggerObservation=playbackControlObservationOverride(p.controlObservationOverride);

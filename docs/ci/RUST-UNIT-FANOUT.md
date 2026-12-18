@@ -155,7 +155,7 @@ unchanged; no projected key is published as a standard crate receipt.
 
 | Trigger | What happens |
 |---|---|
-| Every ready main-bound PR | `main-fast-lane.yml` calls `rust-units.yml` after preflight; `Main promotion gate` requires its result. Drafts run none of it. |
+| Every ready main-bound PR | `main-fast-lane.yml` calls `rust-units.yml` once the structural gate passes; `Main promotion gate` requires its result. Drafts run none of it. |
 | `workflow_dispatch` of `rust-units.yml` on any branch | The same stage against `base` (default `origin/main`). Its receipts count for later PR runs. |
 | Docs-only or client-only PR | The content selector still runs: Rust tests may read those files. It builds nothing when every content key is unchanged. |
 
@@ -179,10 +179,11 @@ The stage is six jobs (names are part of receipt authentication):
    tests per crate and the shard count, `ceil(tests / 700)` capped at 20 (one
    shard for a small change, about 15 for the whole suite; §8 says why shards are
    this small).
-3. **`Rust units shard i`** (matrix from the plan, any idle x64 `general`
-   runner, the same `plurx-ci` image with the general-job cap of 7 GiB +
-   7 GiB swap and 3 CPUs, so a shard on a production voter host is bounded
-   like every general job). Runs `cargo-nextest nextest run --archive-file …
+3. **`Rust units shard i`** (matrix from the plan, each in a fresh one-job
+   CI Fleet Firecracker VM of 3 vCPU and 9 GiB on the non-voter slots the
+   `ci-fleet-plurx-shards-v1` policy lists, the same `plurx-ci` image in a
+   container of 3 CPUs and 7 GiB without swap, which a first step checks).
+   Runs `cargo-nextest nextest run --archive-file …
    --partition slice:i/N --profile ci --test-threads 2` with the plan's
    filtersets. Shard 1 also runs `make vodencode-restart-check`'s two ignored
    real-FFmpeg restart tests serially. The shard reads a fresh nextest JUnit
@@ -206,10 +207,8 @@ The stage is six jobs (names are part of receipt authentication):
    gate also requires success when Rust units were selected; a skipped
    selected stage cannot bypass the verdict.
 
-What `make unit` runs and this stage does not: doctests (nextest cannot run
-them; `make unit` runs them through `cargo test`), and `spike-lock-check` /
-`test-socket-permission-check` (preconditions, not tests; the Rust gate runs
-`spike-lock-check`). Each test runs in its own process under nextest, where
+Not run here: doctests (`make unit` runs them through `cargo test`) and the
+`spike-lock-check` / `test-socket-permission-check` preconditions. Each test runs in its own process under nextest, where
 `make unit` runs a binary's tests as threads of one process. Two harness
 adjustments follow from that, both in files that are key inputs:
 
@@ -259,8 +258,9 @@ in place) is:
    `vendor/**` and anything new at the top level re-key **every** crate;
 2. every workspace member manifest (Cargo unifies features across the whole
    workspace archive build), plus the `harness`: this workflow (which pins the CI image digest and the
-   nextest release), `.config/nextest.toml`, the FFmpeg and native-deps
-   actions, `validation/rust_units.py` and the inputs file itself;
+   nextest release), `compile.yml` (§4a), `.config/nextest.toml`, the FFmpeg,
+   native-deps and Cargo cache actions, the scripts the build runs,
+   `validation/rust_units.py` and the inputs file itself;
 3. the directories of the crate and of every workspace crate in its closure:
    its normal, build and dev dependencies, then their normal and build
    dependencies (a dependency's dev-dependencies are not part of your test
@@ -322,6 +322,13 @@ proves the invalidation rules on real git histories: a dependency's source
 change re-keys its dependents, an unrelated crate or a docs change does not,
 `Cargo.lock` and the harness re-key everything, an exempt fixture named by a
 literal re-keys only its reader.
+
+## 4a. Development checks count
+
+`ci-fleet compile submit --units 'crate …'` builds the named packages and runs
+their selected tests. Add `--units-scope workspace` to use the lane's feature
+selection and publish adoptable receipts when workspace inputs match.
+See [RUST-UNIT-DEV-CHECKS.md](RUST-UNIT-DEV-CHECKS.md).
 
 ## 5. Continuing after a failure
 
@@ -424,11 +431,9 @@ filters, so a remainder of any shape splits evenly and slow modules spread
 (predicted max/mean shard time 1.10 against 1.28 for `hash`). The verdict's
 exactly-once check catches a split that disagrees between shards.
 
-**Not built, and why.** Chunked invocations, one report each, would keep the
-frame path untouched but idle a thread at the end of every chunk: plus 25%
-wall time at 24 tests a chunk on the measured durations. An in-shard deadline
-would add a second way to stop without adding evidence: a shard killed by its
-job limit keeps its passes like any other. Not covered: a run cancelled as a
+**Not built.** Chunked invocations (one report each) idle a thread at each
+chunk's end: plus 25% wall time at 24 tests a chunk. An in-shard deadline adds
+no evidence: a shard killed by its job limit keeps its passes anyway. Not covered: a run cancelled as a
 whole (a new push) never runs its verdict, so it publishes no receipt.
 
 ## 5b. AWS spot fan-out — a large plan as one shard job
@@ -445,13 +450,14 @@ The job:
 1. puts the archive (by digest), the listing and `git archive HEAD` in the
    `plurx-fanout` bucket, and the plan's tests in the DynamoDB queue as batches
    of about 100;
-2. launches spot executor VMs (`validation/fanout/executor.py` in the baked
-   image named by the committed `validation/fanout/executor-image.json`) as one
-   EC2 Fleet across five zones and about 25 instance types, price-capacity
-   optimized, one 4-vCPU slot per 700 tests up to `RUST_UNITS_FANOUT_SLOTS`
-   (default 8). It waits for room under the account's spot vCPU quota
-   (`RUST_UNITS_FANOUT_VCPU`, default 32) rather than failing, and replaces
-   reclaimed VMs while batches wait;
+2. runs `validation/fanout/executor.py` from the image in
+   `validation/fanout/executor-image.json`. EC2 Fleet uses five zones and
+   one VM size per request to avoid rounding up. Allow one 4-vCPU slot per
+   700 tests up to `RUST_UNITS_FANOUT_SLOTS` (default 8), at most twice
+   that target including replacements. Try Spot first. Only quota
+   (`RUST_UNITS_FANOUT_VCPU`, default 32) or capacity shortfalls trigger
+   immediate On-Demand fallback at roughly twice the price. Other Spot
+   errors block fallback for that attempt;
 3. prints one report frame per finished batch in the format of §5a, built
    from the executors' results after checking each against the evidence
    digest its executor computed from nextest's JUnit report. No checkpoint
@@ -488,7 +494,7 @@ reclaimed VMs replaced without a lost batch.
 - `hiqlite-store`: kept by building the whole unit workspace (§1).
   `plurx-cluster-check`, `cluster-integration-tests` and `hiqlite-contract-tests`
   stay in their ci.yml lanes.
-- Memory: two test threads per shard inside the 7 GiB general cap; the
+- Memory: two test threads per shard inside the shard VM's 7 GiB container; the
   `unit-memory-*` labels remain reserved for coverage.
 - Pre-existing failures: the merge-base check diagnoses their origin; it never
   authorizes promotion. Every failing case remains due until a valid positive
@@ -566,10 +572,7 @@ Each shard pays about one to two minutes before its first test (checkout,
 the archive download and extraction, nextest), so fifteen shards spend about
 fifteen more runner-minutes than six on a full run, and read the archive from
 the forge fifteen times. Reading a candidate run's evidence costs one request
-per shard log, so the selector's request budget grew with the cap
-(`FORGE_BUDGET`). `rust_units.py` and the workflow are harness inputs of every
-crate's key, so the pull request that changed the count runs the whole suite
-once at the new size; the execution log records what that run measured.
+per shard log; `FORGE_BUDGET` grew with the cap.
 
 These are execution and reuse proofs, not a measured speedup claim. Concurrent
 main changes require fresh keys for affected crates; receipts remain reusable
@@ -592,10 +595,7 @@ a session asks for it with the `lane` label
 
 ## 10. Proposed: a faster archive and a wider fan-out
 
-[RUST-UNIT-BURST.md](RUST-UNIT-BURST.md) proposes binding the archive to the
-plan by digest, serving it from an object store to cloud shards, building it
-on a large cloud VM, and running about fifty small shards. The VM build is
-§5c.
+[RUST-UNIT-BURST.md](RUST-UNIT-BURST.md); the VM build is §5c.
 
 ## Execution log
 
@@ -607,3 +607,4 @@ on a large cloud VM, and running about fifty small shards. The VM build is
 | 2026-12-02 | claude-fable-5-2 | effort E-1FA51D7D3D | Per-test checkpoints, verdict claims from a killed shard's log, sliced partitions (§5a) | branch `claude/rust-unit-checkpoints` | Design reviewed adversarially before code; nextest behaviour from probe run 11658; a measured kill is pending. |
 | 2026-12-03 | claude-fable-5-2 | effort E-1FA51D7D3D | Per-test checkpoints on the real crates (forge runs 11786, 11810) | PR 2173, head `39bfdeca5` | Fifteen shards of 694 to 696 tests; 10,436 passes and 10,436 distinct checkpoint lines. Two timing-sensitive `plurxd` tests failed on a slowest runner; the same-head rerun ran those two only and adopted the rest. An earlier run (11757) left 12 passed tests without a checkpoint, the §5a "Names" defect, fixed before this one. |
 | 2026-12-03 | claude-fable-5-2 | effort E-1FA51D7D3D | Measured kill of a shard (forge runs 11878, 11909) | throwaway branch, main `82c8ce33f` plus a workflow edit, deleted | Shard 8 of 15 sent itself SIGTERM after 350 of its 696 tests had a checkpoint, about five minutes in, and left no receipt. The verdict accepted the 350 checkpoints. The next run on the same commit planned one shard of 348 tests: the 346 without a pass and two failures from other shards. No test with a checkpoint ran again. Not measured: a VM that disappears without notice, where the log tail may not reach the forge. |
+| 2026-12-09 | claude-opus-5-5 | effort E-5F914D7C8C | Development checks publish receipts the lane adopts (§4a) | branch `claude/lane-reuses-dev-checks` | Proof in RUST-UNIT-DEV-CHECKS.md. |

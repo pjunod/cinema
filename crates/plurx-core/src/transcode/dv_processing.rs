@@ -799,6 +799,28 @@ pub enum DvProcessingMode {
     Fel,
     BaseRpu,
 }
+impl DvProcessingMode {
+    /// The mode a processed (HDR10, SDR or P8.1) run of a source uses. A
+    /// Profile 7 source with an enhancement layer composes it, unless the
+    /// complete-title scan settled that every RPU declares a minimal layer
+    /// (MEL): a MEL adds no picture detail, so its picture is the base layer
+    /// plus the RPU and decoding the layer is wasted work. An unknown or
+    /// inconsistent kind keeps composition, whose own checks refuse what it
+    /// cannot compose.
+    pub fn for_source(
+        facts: &DolbyVisionFacts,
+        title_el_kind: Option<crate::scan::dv_title::TitleElKind>,
+    ) -> Self {
+        if facts.profile == Some(7)
+            && facts.el_present != Some(false)
+            && title_el_kind != Some(crate::scan::dv_title::TitleElKind::Mel)
+        {
+            Self::Fel
+        } else {
+            Self::BaseRpu
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum DvMetadataSubset {
     SyntheticP7IdentityLinearNlqV1,
@@ -1096,6 +1118,39 @@ pub enum DvFallbackReason {
     /// Not a refusal: preflight passed and the settings allow processing.
     /// The producer's first verified window selects it (or names why not).
     AwaitingFirstWindow,
+}
+
+/// The dv_processing helper's exit status for a pairing refusal: the base and
+/// enhancement layers' pictures do not pair one to one (exact PTS and
+/// duration), so it composed nothing (`need_pairing()` in
+/// tools/dv_processing/segment_decode_render.c). The same bits refuse the
+/// same way every time; it is never worth another attempt.
+pub const DV_HELPER_EXIT_EL_PAIRING: i32 = 4;
+
+/// The code an EL pairing refusal carries across the daemon's String seams,
+/// as `<code>: <message>`: a served window's refusal and the F+ title
+/// verdict's recorded reason both use it, so a refusal stays typed from the
+/// helper's exit status to the store and the viewer's status.
+pub const EL_PAIRING_REFUSAL_CODE: &str = "dv_el_pairing_refused";
+
+/// `<code>: <message>` for an EL pairing refusal.
+pub fn el_pairing_refusal(message: &str) -> String {
+    format!("{EL_PAIRING_REFUSAL_CODE}: {message}")
+}
+
+/// The message of an EL pairing refusal, if `reason` is one.
+pub fn el_pairing_refusal_message(reason: &str) -> Option<&str> {
+    reason
+        .strip_prefix(EL_PAIRING_REFUSAL_CODE)?
+        .strip_prefix(": ")
+        .filter(|message| !message.is_empty())
+}
+
+impl DvFallbackReason {
+    /// The fallback a classified refusal code names, if it names one.
+    pub fn from_refusal_code(code: &str) -> Option<Self> {
+        (code == EL_PAIRING_REFUSAL_CODE).then_some(Self::MissingOrMisalignedEl)
+    }
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct DvProcessingPlan {

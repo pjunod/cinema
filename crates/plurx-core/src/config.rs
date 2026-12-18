@@ -461,6 +461,14 @@ impl Default for ClusterConfig {
 }
 
 impl ClusterConfig {
+    /// Explicit cluster settings after defaults and environment overrides.
+    /// Credential storage is shared with the native backend.
+    pub fn requests_cluster(&self) -> bool {
+        let mut transport = self.clone();
+        transport.credential_key_file.clear();
+        transport != Self::default()
+    }
+
     /// Where this node's credential-wrapping key lives.
     pub fn credential_key_path(&self, data_dir: &Path) -> PathBuf {
         if self.credential_key_file.as_os_str().is_empty() {
@@ -472,12 +480,25 @@ impl ClusterConfig {
 }
 
 impl Config {
+    /// Credential ownership is shared by both storage backends. The legacy
+    /// configuration key stays supported so upgrades retain the same master.
+    pub fn credential_key_path(&self) -> PathBuf {
+        self.cluster.credential_key_path(&self.storage.data_dir)
+    }
+
     /// Load configuration.
     ///
     /// Precedence (lowest → highest): built-in defaults, TOML file, `PLURX_*`
     /// env vars. An explicitly given path must exist; the default locations
     /// (`./plurx.toml`, `/etc/plurx/plurx.toml`) are used only if present.
     pub fn load(explicit_path: Option<&Path>) -> Result<Config, ConfigError> {
+        let config = Self::load_base(explicit_path)?;
+        config.validate_cluster_runtime()?;
+        Ok(config)
+    }
+
+    /// Load common settings before the daemon has selected its storage runtime.
+    pub fn load_base(explicit_path: Option<&Path>) -> Result<Config, ConfigError> {
         let mut config = match explicit_path {
             Some(path) => Self::from_file(path)?,
             None => match DEFAULT_CONFIG_PATHS
@@ -513,8 +534,13 @@ impl Config {
                 message: "must be between 0 and 100".to_owned(),
             });
         }
-        let shared_dir_set = !config.cluster.shared_cache_dir.as_os_str().is_empty();
-        let shared_id_set = !config.cluster.shared_cache_id.is_empty();
+        Ok(config)
+    }
+
+    /// Validate the settings used by clustered storage and peer services.
+    pub fn validate_cluster_runtime(&self) -> Result<(), ConfigError> {
+        let shared_dir_set = !self.cluster.shared_cache_dir.as_os_str().is_empty();
+        let shared_id_set = !self.cluster.shared_cache_id.is_empty();
         if shared_dir_set != shared_id_set {
             return Err(ConfigError::Value {
                 key: "cluster.shared_cache_dir".to_owned(),
@@ -523,8 +549,8 @@ impl Config {
             });
         }
         if shared_id_set
-            && (config.cluster.shared_cache_id.len() > 64
-                || !config
+            && (self.cluster.shared_cache_id.len() > 64
+                || !self
                     .cluster
                     .shared_cache_id
                     .bytes()
@@ -536,7 +562,7 @@ impl Config {
                     .to_owned(),
             });
         }
-        if config.cluster.bounded_replica_max_lag_entries > MAX_BOUNDED_REPLICA_MAX_LAG_ENTRIES {
+        if self.cluster.bounded_replica_max_lag_entries > MAX_BOUNDED_REPLICA_MAX_LAG_ENTRIES {
             return Err(ConfigError::Value {
                 key: "cluster.bounded_replica_max_lag_entries".to_owned(),
                 message: format!(
@@ -544,14 +570,14 @@ impl Config {
                 ),
             });
         }
-        if !(1..=16).contains(&config.cluster.read_pool_size) {
+        if !(1..=16).contains(&self.cluster.read_pool_size) {
             return Err(ConfigError::Value {
                 key: "cluster.read_pool_size".to_owned(),
                 message: "must be between 1 and 16".to_owned(),
             });
         }
         if !(MIN_LOGS_UNTIL_SNAPSHOT..=MAX_LOGS_UNTIL_SNAPSHOT)
-            .contains(&config.cluster.logs_until_snapshot)
+            .contains(&self.cluster.logs_until_snapshot)
         {
             return Err(ConfigError::Value {
                 key: "cluster.logs_until_snapshot".to_owned(),
@@ -559,7 +585,7 @@ impl Config {
             });
         }
         if !(MIN_INSTALL_SNAPSHOT_TIMEOUT_SECS..=MAX_INSTALL_SNAPSHOT_TIMEOUT_SECS)
-            .contains(&config.cluster.install_snapshot_timeout_secs)
+            .contains(&self.cluster.install_snapshot_timeout_secs)
         {
             return Err(ConfigError::Value {
                 key: "cluster.install_snapshot_timeout_secs".to_owned(),
@@ -570,7 +596,7 @@ impl Config {
             });
         }
         if !(MIN_SNAPSHOT_CHUNK_TIMEOUT_SECS..=MAX_SNAPSHOT_CHUNK_TIMEOUT_SECS)
-            .contains(&config.cluster.snapshot_chunk_timeout_secs)
+            .contains(&self.cluster.snapshot_chunk_timeout_secs)
         {
             return Err(ConfigError::Value {
                 key: "cluster.snapshot_chunk_timeout_secs".to_owned(),
@@ -581,7 +607,7 @@ impl Config {
             });
         }
         if !(MIN_SNAPSHOT_TRANSFER_TIMEOUT_SECS..=MAX_SNAPSHOT_TRANSFER_TIMEOUT_SECS)
-            .contains(&config.cluster.snapshot_transfer_timeout_secs)
+            .contains(&self.cluster.snapshot_transfer_timeout_secs)
         {
             return Err(ConfigError::Value {
                 key: "cluster.snapshot_transfer_timeout_secs".to_owned(),
@@ -591,15 +617,13 @@ impl Config {
                 ),
             });
         }
-        if config.cluster.snapshot_chunk_timeout_secs
-            > config.cluster.snapshot_transfer_timeout_secs
-        {
+        if self.cluster.snapshot_chunk_timeout_secs > self.cluster.snapshot_transfer_timeout_secs {
             return Err(ConfigError::Value {
                 key: "cluster.snapshot_chunk_timeout_secs".to_owned(),
                 message: "must not exceed cluster.snapshot_transfer_timeout_secs".to_owned(),
             });
         }
-        Ok(config)
+        Ok(())
     }
 
     fn from_file(path: &Path) -> Result<Config, ConfigError> {

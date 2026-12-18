@@ -343,20 +343,25 @@ catalog|analysis@1280x860|dom|div#pxshell.px-shell > aside.px-side|1
 catalog|analysis@1280x860|dom|div#pxshell.px-shell > main#main|1
 catalog|analysis@1280x860|dom|div#pxshell.px-shell > nav.px-tabs[aria-label=*]|1
 catalog|analysis@1280x860|dom|div.act-ctl > a[text]|1
-catalog|analysis@1280x860|dom|div.act-ctl > button[text]|1
+catalog|analysis@1280x860|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 catalog|analysis@1280x860|dom|div.act-ctl > label[text]|3
+catalog|analysis@1280x860|dom|div.act-ctl > span.muted[text]|1
 catalog|analysis@1280x860|dom|div.act-ctl > span|1
 catalog|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 catalog|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 catalog|analysis@1280x860|dom|div.act-lanehead > h2[text]|1
 catalog|analysis@1280x860|dom|div.act-lanehead > small[text]|1
 catalog|analysis@1280x860|dom|div.act-lanehead > span.sp|1
+catalog|analysis@1280x860|dom|div.act-legend > span[text]|1
+catalog|analysis@1280x860|dom|div.act-pad > div.act-legend|1
 catalog|analysis@1280x860|dom|div.act-pad > div|1
 catalog|analysis@1280x860|dom|div.act-phead > div|1
 catalog|analysis@1280x860|dom|div.act-phead > span.act-live[text]|1
 catalog|analysis@1280x860|dom|div.act-phead > span.sp|1
 catalog|analysis@1280x860|dom|div.act-seg > button[aria-pressed=false text]|5
 catalog|analysis@1280x860|dom|div.act-seg > button[aria-pressed=true text]|1
+catalog|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+catalog|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 catalog|analysis@1280x860|dom|div.act-strip > div|4
 catalog|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|4
 catalog|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -431,31 +436,32 @@ catalog|analysis@1280x860|focus|013|button "Now"
 catalog|analysis@1280x860|focus|014|button "Work"
 catalog|analysis@1280x860|focus|015|button "Starts"
 catalog|analysis@1280x860|focus|016|button "Server"
-catalog|analysis@1280x860|focus|017|button "Disks"
-catalog|analysis@1280x860|focus|018|button.idle "All work Idle"
-catalog|analysis@1280x860|focus|019|button.idle "Library Idle · ran 0 s ago"
-catalog|analysis@1280x860|focus|020|button.idle "Analysis Idle Paused"
-catalog|analysis@1280x860|focus|021|button.idle "Dolby Vision Idle"
-catalog|analysis@1280x860|focus|022|button.idle "Preparing for playback Idle"
-catalog|analysis@1280x860|focus|023|button.idle "Subtitles Idle"
-catalog|analysis@1280x860|focus|024|button.idle "Housekeeping Idle"
-catalog|analysis@1280x860|focus|025|a "measure now"
-catalog|analysis@1280x860|focus|026|button "Resume analysis"
-catalog|analysis@1280x860|focus|027|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-catalog|analysis@1280x860|focus|028|select#act-an-readers "1 2 3 4 6 8"
-catalog|analysis@1280x860|focus|029|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-catalog|analysis@1280x860|focus|030|a "All analysis settings →"
-catalog|analysis@1280x860|focus|031|button "Active 0"
-catalog|analysis@1280x860|focus|032|button "Running 0"
-catalog|analysis@1280x860|focus|033|button "Queued 0"
-catalog|analysis@1280x860|focus|034|button "Blocked 0"
-catalog|analysis@1280x860|focus|035|button "Failed 0"
-catalog|analysis@1280x860|focus|036|button "Finished"
-catalog|analysis@1280x860|focus|037|input "Search work by title, file or job ID"
-catalog|analysis@1280x860|focus|038|select "Requested by"
-catalog|analysis@1280x860|focus|039|button.ghost.sm "Expand all"
-catalog|analysis@1280x860|focus|040|button.ghost.sm "Collapse all"
-catalog|analysis@1280x860|focus|041|<wrap>
+catalog|analysis@1280x860|focus|017|button.idle "All work Idle"
+catalog|analysis@1280x860|focus|018|button.idle "Library Idle · ran 0 s ago"
+catalog|analysis@1280x860|focus|019|button.idle "Analysis Idle Paused"
+catalog|analysis@1280x860|focus|020|button.idle "Dolby Vision Idle"
+catalog|analysis@1280x860|focus|021|button.idle "Preparing for playback Idle"
+catalog|analysis@1280x860|focus|022|button.idle "Subtitles Idle"
+catalog|analysis@1280x860|focus|023|button.idle "Housekeeping Idle"
+catalog|analysis@1280x860|focus|024|a "measure now"
+catalog|analysis@1280x860|focus|025|button "Run"
+catalog|analysis@1280x860|focus|026|button "Drain"
+catalog|analysis@1280x860|focus|027|button "Pause"
+catalog|analysis@1280x860|focus|028|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+catalog|analysis@1280x860|focus|029|select#act-an-readers "1 2 3 4 6 8"
+catalog|analysis@1280x860|focus|030|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+catalog|analysis@1280x860|focus|031|a "All analysis settings →"
+catalog|analysis@1280x860|focus|032|button "Active 0"
+catalog|analysis@1280x860|focus|033|button "Running 0"
+catalog|analysis@1280x860|focus|034|button "Queued 0"
+catalog|analysis@1280x860|focus|035|button "Blocked 0"
+catalog|analysis@1280x860|focus|036|button "Failed 0"
+catalog|analysis@1280x860|focus|037|button "Finished"
+catalog|analysis@1280x860|focus|038|input "Search work by title, file or job ID"
+catalog|analysis@1280x860|focus|039|select "Requested by"
+catalog|analysis@1280x860|focus|040|button.ghost.sm "Expand all"
+catalog|analysis@1280x860|focus|041|button.ghost.sm "Collapse all"
+catalog|analysis@1280x860|focus|042|<wrap>
 catalog|analysis@1280x860|req|GET /api/v1/activity/detail|2
 catalog|analysis@1280x860|req|GET /api/v1/analysis/coverage|1
 catalog|analysis@1280x860|req|GET /api/v1/cluster/jobs/overview|2
@@ -466,7 +472,7 @@ catalog|analysis@1280x860|req|GET /api/v1/features|1
 catalog|analysis@1280x860|req|GET /api/v1/me|1
 catalog|analysis@1280x860|req|GET /api/v1/server|1
 catalog|analysis@1280x860|req|GET /api/v1/settings|1
-catalog|analysis@1280x860|req|POST /api/v1/analysis/reconcile|1
+catalog|analysis@1280x860|req|POST /api/v1/analysis/reconcile|2
 catalog|analysis@1280x860|req|POST /api/v1/analysis/reopen|1
 catalog|analysis@390x780|dom|^ > div#app|1
 catalog|analysis@390x780|dom|a > span.px-lbl[text]|6
@@ -518,20 +524,25 @@ catalog|analysis@390x780|dom|div#pxshell.px-shell > aside.px-side|1
 catalog|analysis@390x780|dom|div#pxshell.px-shell > main#main|1
 catalog|analysis@390x780|dom|div#pxshell.px-shell > nav.px-tabs[aria-label=*]|1
 catalog|analysis@390x780|dom|div.act-ctl > a[text]|1
-catalog|analysis@390x780|dom|div.act-ctl > button[text]|1
+catalog|analysis@390x780|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 catalog|analysis@390x780|dom|div.act-ctl > label[text]|3
+catalog|analysis@390x780|dom|div.act-ctl > span.muted[text]|1
 catalog|analysis@390x780|dom|div.act-ctl > span|1
 catalog|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 catalog|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 catalog|analysis@390x780|dom|div.act-lanehead > h2[text]|1
 catalog|analysis@390x780|dom|div.act-lanehead > small[text]|1
 catalog|analysis@390x780|dom|div.act-lanehead > span.sp|1
+catalog|analysis@390x780|dom|div.act-legend > span[text]|1
+catalog|analysis@390x780|dom|div.act-pad > div.act-legend|1
 catalog|analysis@390x780|dom|div.act-pad > div|1
 catalog|analysis@390x780|dom|div.act-phead > div|1
 catalog|analysis@390x780|dom|div.act-phead > span.act-live[text]|1
 catalog|analysis@390x780|dom|div.act-phead > span.sp|1
 catalog|analysis@390x780|dom|div.act-seg > button[aria-pressed=false text]|5
 catalog|analysis@390x780|dom|div.act-seg > button[aria-pressed=true text]|1
+catalog|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+catalog|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 catalog|analysis@390x780|dom|div.act-strip > div|4
 catalog|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|4
 catalog|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -599,38 +610,39 @@ catalog|analysis@390x780|focus|006|button "Now"
 catalog|analysis@390x780|focus|007|button "Work"
 catalog|analysis@390x780|focus|008|button "Starts"
 catalog|analysis@390x780|focus|009|button "Server"
-catalog|analysis@390x780|focus|010|button "Disks"
-catalog|analysis@390x780|focus|011|button.idle "All work Idle"
-catalog|analysis@390x780|focus|012|button.idle "Library Idle · ran 0 s ago"
-catalog|analysis@390x780|focus|013|button.idle "Analysis Idle Paused"
-catalog|analysis@390x780|focus|014|button.idle "Dolby Vision Idle"
-catalog|analysis@390x780|focus|015|button.idle "Preparing for playback Idle"
-catalog|analysis@390x780|focus|016|button.idle "Subtitles Idle"
-catalog|analysis@390x780|focus|017|button.idle "Housekeeping Idle"
-catalog|analysis@390x780|focus|018|a "measure now"
-catalog|analysis@390x780|focus|019|button "Resume analysis"
-catalog|analysis@390x780|focus|020|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-catalog|analysis@390x780|focus|021|select#act-an-readers "1 2 3 4 6 8"
-catalog|analysis@390x780|focus|022|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-catalog|analysis@390x780|focus|023|a "All analysis settings →"
-catalog|analysis@390x780|focus|024|button "Active 0"
-catalog|analysis@390x780|focus|025|button "Running 0"
-catalog|analysis@390x780|focus|026|button "Queued 0"
-catalog|analysis@390x780|focus|027|button "Blocked 0"
-catalog|analysis@390x780|focus|028|button "Failed 0"
-catalog|analysis@390x780|focus|029|button "Finished"
-catalog|analysis@390x780|focus|030|input "Search work by title, file or job ID"
-catalog|analysis@390x780|focus|031|select "Requested by"
-catalog|analysis@390x780|focus|032|button.ghost.sm "Expand all"
-catalog|analysis@390x780|focus|033|button.ghost.sm "Collapse all"
-catalog|analysis@390x780|focus|034|a.px-tab "Home"
-catalog|analysis@390x780|focus|035|a.px-tab "Channels"
-catalog|analysis@390x780|focus|036|a.px-tab "Recordings"
-catalog|analysis@390x780|focus|037|button.px-tab "Libraries"
-catalog|analysis@390x780|focus|038|button.px-tab "Search"
-catalog|analysis@390x780|focus|039|a.px-tab "Shared"
-catalog|analysis@390x780|focus|040|a.px-tab.on "Activity"
-catalog|analysis@390x780|focus|041|<wrap>
+catalog|analysis@390x780|focus|010|button.idle "All work Idle"
+catalog|analysis@390x780|focus|011|button.idle "Library Idle · ran 0 s ago"
+catalog|analysis@390x780|focus|012|button.idle "Analysis Idle Paused"
+catalog|analysis@390x780|focus|013|button.idle "Dolby Vision Idle"
+catalog|analysis@390x780|focus|014|button.idle "Preparing for playback Idle"
+catalog|analysis@390x780|focus|015|button.idle "Subtitles Idle"
+catalog|analysis@390x780|focus|016|button.idle "Housekeeping Idle"
+catalog|analysis@390x780|focus|017|a "measure now"
+catalog|analysis@390x780|focus|018|button "Run"
+catalog|analysis@390x780|focus|019|button "Drain"
+catalog|analysis@390x780|focus|020|button "Pause"
+catalog|analysis@390x780|focus|021|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+catalog|analysis@390x780|focus|022|select#act-an-readers "1 2 3 4 6 8"
+catalog|analysis@390x780|focus|023|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+catalog|analysis@390x780|focus|024|a "All analysis settings →"
+catalog|analysis@390x780|focus|025|button "Active 0"
+catalog|analysis@390x780|focus|026|button "Running 0"
+catalog|analysis@390x780|focus|027|button "Queued 0"
+catalog|analysis@390x780|focus|028|button "Blocked 0"
+catalog|analysis@390x780|focus|029|button "Failed 0"
+catalog|analysis@390x780|focus|030|button "Finished"
+catalog|analysis@390x780|focus|031|input "Search work by title, file or job ID"
+catalog|analysis@390x780|focus|032|select "Requested by"
+catalog|analysis@390x780|focus|033|button.ghost.sm "Expand all"
+catalog|analysis@390x780|focus|034|button.ghost.sm "Collapse all"
+catalog|analysis@390x780|focus|035|a.px-tab "Home"
+catalog|analysis@390x780|focus|036|a.px-tab "Channels"
+catalog|analysis@390x780|focus|037|a.px-tab "Recordings"
+catalog|analysis@390x780|focus|038|button.px-tab "Libraries"
+catalog|analysis@390x780|focus|039|button.px-tab "Search"
+catalog|analysis@390x780|focus|040|a.px-tab "Shared"
+catalog|analysis@390x780|focus|041|a.px-tab.on "Activity"
+catalog|analysis@390x780|focus|042|<wrap>
 catalog|analysis@390x780|req|GET /api/v1/activity/detail|2
 catalog|analysis@390x780|req|GET /api/v1/analysis/coverage|1
 catalog|analysis@390x780|req|GET /api/v1/cluster/jobs/overview|2
@@ -641,7 +653,7 @@ catalog|analysis@390x780|req|GET /api/v1/features|1
 catalog|analysis@390x780|req|GET /api/v1/me|1
 catalog|analysis@390x780|req|GET /api/v1/server|1
 catalog|analysis@390x780|req|GET /api/v1/settings|1
-catalog|analysis@390x780|req|POST /api/v1/analysis/reconcile|1
+catalog|analysis@390x780|req|POST /api/v1/analysis/reconcile|2
 catalog|analysis@390x780|req|POST /api/v1/analysis/reopen|1
 catalog|auth@1280x860|dom|^ > div#app|1
 catalog|auth@1280x860|dom|details.connectqr > img|1
@@ -2616,6 +2628,7 @@ catalog|player@1280x860|dom|div#pindicator.pindicator[role=status aria-live=poli
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#pbar.pbar|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#pindicator.pindicator[role=status aria-live=polite]|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#pinfo.pinfo|1
+catalog|player@1280x860|dom|div#player.player.watch-compact > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#ploading.on.ploading|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#pmenu.pmenu[role=menu]|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -2623,7 +2636,7 @@ catalog|player@1280x860|dom|div#player.player.watch-compact > div#pskip.pskip|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#psurface.psurface[role=status aria-live=polite]|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#ptimeline.ptimeline|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#ptransport.ptransport|1
-catalog|player@1280x860|dom|div#player.player.watch-compact > div#statsov.statsov|1
+catalog|player@1280x860|dom|div#player.player.watch-compact > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > video#video|1
 catalog|player@1280x860|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 catalog|player@1280x860|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -2660,8 +2673,6 @@ catalog|player@1280x860|dom|div#pxnav.px-scroll > nav.px-nav[aria-label=*]|2
 catalog|player@1280x860|dom|div#pxshell.px-shell > aside.px-side|1
 catalog|player@1280x860|dom|div#pxshell.px-shell > main#main|1
 catalog|player@1280x860|dom|div#pxshell.px-shell > nav.px-tabs[aria-label=*]|1
-catalog|player@1280x860|dom|div#statsov.statsov > div#statsbody.statsbody|1
-catalog|player@1280x860|dom|div#statsov.statsov > div.statshd|1
 catalog|player@1280x860|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 catalog|player@1280x860|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 catalog|player@1280x860|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -2700,10 +2711,6 @@ catalog|player@1280x860|dom|div.row > button#apbtn.pbtn[text]|1
 catalog|player@1280x860|dom|div.row > button#pbclose.pbtn[text]|1
 catalog|player@1280x860|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 catalog|player@1280x860|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-catalog|player@1280x860|dom|div.statshd > button.statsx[aria-label=* text]|1
-catalog|player@1280x860|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-catalog|player@1280x860|dom|div.statshd > span#statstitle[text]|1
-catalog|player@1280x860|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 catalog|player@1280x860|dom|div.vbadges > span.audio.vbadge[text]|2
 catalog|player@1280x860|dom|div.vbadges > span.res.vbadge[text]|2
 catalog|player@1280x860|dom|div.watch-picture > div#watch-slot.watch-slot[aria-label=*]|1
@@ -2809,6 +2816,7 @@ catalog|player@390x780|dom|div#pindicator.pindicator[role=status aria-live=polit
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pbar.pbar|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pindicator.pindicator[role=status aria-live=polite]|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pinfo.pinfo|1
+catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ploading.on.ploading|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pmenu.pmenu[role=menu]|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -2816,7 +2824,7 @@ catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ps
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#psurface.psurface[role=status aria-live=polite]|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptimeline.ptimeline|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptransport.ptransport|1
-catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.statsov|1
+catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > video#video|1
 catalog|player@390x780|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 catalog|player@390x780|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -2852,8 +2860,6 @@ catalog|player@390x780|dom|div#pxnav.px-scroll > nav.px-nav[aria-label=*]|2
 catalog|player@390x780|dom|div#pxshell.px-shell > aside.px-side|1
 catalog|player@390x780|dom|div#pxshell.px-shell > main#main|1
 catalog|player@390x780|dom|div#pxshell.px-shell > nav.px-tabs[aria-label=*]|1
-catalog|player@390x780|dom|div#statsov.statsov > div#statsbody.statsbody|1
-catalog|player@390x780|dom|div#statsov.statsov > div.statshd|1
 catalog|player@390x780|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 catalog|player@390x780|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 catalog|player@390x780|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -2892,10 +2898,6 @@ catalog|player@390x780|dom|div.row > button#apbtn.pbtn[text]|1
 catalog|player@390x780|dom|div.row > button#pbclose.pbtn[text]|1
 catalog|player@390x780|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 catalog|player@390x780|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-catalog|player@390x780|dom|div.statshd > button.statsx[aria-label=* text]|1
-catalog|player@390x780|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-catalog|player@390x780|dom|div.statshd > span#statstitle[text]|1
-catalog|player@390x780|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 catalog|player@390x780|dom|div.vbadges > span.audio.vbadge[text]|2
 catalog|player@390x780|dom|div.vbadges > span.res.vbadge[text]|2
 catalog|player@390x780|dom|div.watch-picture > div#watch-slot.watch-slot[aria-label=*]|1
@@ -4053,20 +4055,25 @@ classic|analysis@1280x860|dom|div#activity-root > div.act-tabs[role=tablist aria
 classic|analysis@1280x860|dom|div#activity-root > div|1
 classic|analysis@1280x860|dom|div#app > div.layout-frame|1
 classic|analysis@1280x860|dom|div.act-ctl > a[text]|1
-classic|analysis@1280x860|dom|div.act-ctl > button[text]|1
+classic|analysis@1280x860|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 classic|analysis@1280x860|dom|div.act-ctl > label[text]|3
+classic|analysis@1280x860|dom|div.act-ctl > span.muted[text]|1
 classic|analysis@1280x860|dom|div.act-ctl > span|1
 classic|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 classic|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 classic|analysis@1280x860|dom|div.act-lanehead > h2[text]|1
 classic|analysis@1280x860|dom|div.act-lanehead > small[text]|1
 classic|analysis@1280x860|dom|div.act-lanehead > span.sp|1
+classic|analysis@1280x860|dom|div.act-legend > span[text]|1
+classic|analysis@1280x860|dom|div.act-pad > div.act-legend|1
 classic|analysis@1280x860|dom|div.act-pad > div|1
 classic|analysis@1280x860|dom|div.act-phead > div|1
 classic|analysis@1280x860|dom|div.act-phead > span.act-live[text]|1
 classic|analysis@1280x860|dom|div.act-phead > span.sp|1
 classic|analysis@1280x860|dom|div.act-seg > button[aria-pressed=false text]|5
 classic|analysis@1280x860|dom|div.act-seg > button[aria-pressed=true text]|1
+classic|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+classic|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 classic|analysis@1280x860|dom|div.act-strip > div|4
 classic|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|4
 classic|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -4135,31 +4142,32 @@ classic|analysis@1280x860|focus|013|button "Now"
 classic|analysis@1280x860|focus|014|button "Work"
 classic|analysis@1280x860|focus|015|button "Starts"
 classic|analysis@1280x860|focus|016|button "Server"
-classic|analysis@1280x860|focus|017|button "Disks"
-classic|analysis@1280x860|focus|018|button.idle "All work Idle"
-classic|analysis@1280x860|focus|019|button.idle "Library Idle · ran 0 s ago"
-classic|analysis@1280x860|focus|020|button.idle "Analysis Idle Paused"
-classic|analysis@1280x860|focus|021|button.idle "Dolby Vision Idle"
-classic|analysis@1280x860|focus|022|button.idle "Preparing for playback Idle"
-classic|analysis@1280x860|focus|023|button.idle "Subtitles Idle"
-classic|analysis@1280x860|focus|024|button.idle "Housekeeping Idle"
-classic|analysis@1280x860|focus|025|a "measure now"
-classic|analysis@1280x860|focus|026|button "Resume analysis"
-classic|analysis@1280x860|focus|027|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-classic|analysis@1280x860|focus|028|select#act-an-readers "1 2 3 4 6 8"
-classic|analysis@1280x860|focus|029|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-classic|analysis@1280x860|focus|030|a "All analysis settings →"
-classic|analysis@1280x860|focus|031|button "Active 0"
-classic|analysis@1280x860|focus|032|button "Running 0"
-classic|analysis@1280x860|focus|033|button "Queued 0"
-classic|analysis@1280x860|focus|034|button "Blocked 0"
-classic|analysis@1280x860|focus|035|button "Failed 0"
-classic|analysis@1280x860|focus|036|button "Finished"
-classic|analysis@1280x860|focus|037|input "Search work by title, file or job ID"
-classic|analysis@1280x860|focus|038|select "Requested by"
-classic|analysis@1280x860|focus|039|button.ghost.sm "Expand all"
-classic|analysis@1280x860|focus|040|button.ghost.sm "Collapse all"
-classic|analysis@1280x860|focus|041|<wrap>
+classic|analysis@1280x860|focus|017|button.idle "All work Idle"
+classic|analysis@1280x860|focus|018|button.idle "Library Idle · ran 0 s ago"
+classic|analysis@1280x860|focus|019|button.idle "Analysis Idle Paused"
+classic|analysis@1280x860|focus|020|button.idle "Dolby Vision Idle"
+classic|analysis@1280x860|focus|021|button.idle "Preparing for playback Idle"
+classic|analysis@1280x860|focus|022|button.idle "Subtitles Idle"
+classic|analysis@1280x860|focus|023|button.idle "Housekeeping Idle"
+classic|analysis@1280x860|focus|024|a "measure now"
+classic|analysis@1280x860|focus|025|button "Run"
+classic|analysis@1280x860|focus|026|button "Drain"
+classic|analysis@1280x860|focus|027|button "Pause"
+classic|analysis@1280x860|focus|028|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+classic|analysis@1280x860|focus|029|select#act-an-readers "1 2 3 4 6 8"
+classic|analysis@1280x860|focus|030|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+classic|analysis@1280x860|focus|031|a "All analysis settings →"
+classic|analysis@1280x860|focus|032|button "Active 0"
+classic|analysis@1280x860|focus|033|button "Running 0"
+classic|analysis@1280x860|focus|034|button "Queued 0"
+classic|analysis@1280x860|focus|035|button "Blocked 0"
+classic|analysis@1280x860|focus|036|button "Failed 0"
+classic|analysis@1280x860|focus|037|button "Finished"
+classic|analysis@1280x860|focus|038|input "Search work by title, file or job ID"
+classic|analysis@1280x860|focus|039|select "Requested by"
+classic|analysis@1280x860|focus|040|button.ghost.sm "Expand all"
+classic|analysis@1280x860|focus|041|button.ghost.sm "Collapse all"
+classic|analysis@1280x860|focus|042|<wrap>
 classic|analysis@1280x860|req|GET /api/v1/activity/detail|2
 classic|analysis@1280x860|req|GET /api/v1/analysis/coverage|1
 classic|analysis@1280x860|req|GET /api/v1/cluster/jobs/overview|2
@@ -4170,7 +4178,7 @@ classic|analysis@1280x860|req|GET /api/v1/features|1
 classic|analysis@1280x860|req|GET /api/v1/me|1
 classic|analysis@1280x860|req|GET /api/v1/server|1
 classic|analysis@1280x860|req|GET /api/v1/settings|1
-classic|analysis@1280x860|req|POST /api/v1/analysis/reconcile|1
+classic|analysis@1280x860|req|POST /api/v1/analysis/reconcile|2
 classic|analysis@1280x860|req|POST /api/v1/analysis/reopen|1
 classic|analysis@390x780|dom|^ > div#app|1
 classic|analysis@390x780|dom|button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*] > span.lookword[text]|1
@@ -4204,20 +4212,25 @@ classic|analysis@390x780|dom|div#activity-root > div.act-tabs[role=tablist aria-
 classic|analysis@390x780|dom|div#activity-root > div|1
 classic|analysis@390x780|dom|div#app > div.layout-frame|1
 classic|analysis@390x780|dom|div.act-ctl > a[text]|1
-classic|analysis@390x780|dom|div.act-ctl > button[text]|1
+classic|analysis@390x780|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 classic|analysis@390x780|dom|div.act-ctl > label[text]|3
+classic|analysis@390x780|dom|div.act-ctl > span.muted[text]|1
 classic|analysis@390x780|dom|div.act-ctl > span|1
 classic|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 classic|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 classic|analysis@390x780|dom|div.act-lanehead > h2[text]|1
 classic|analysis@390x780|dom|div.act-lanehead > small[text]|1
 classic|analysis@390x780|dom|div.act-lanehead > span.sp|1
+classic|analysis@390x780|dom|div.act-legend > span[text]|1
+classic|analysis@390x780|dom|div.act-pad > div.act-legend|1
 classic|analysis@390x780|dom|div.act-pad > div|1
 classic|analysis@390x780|dom|div.act-phead > div|1
 classic|analysis@390x780|dom|div.act-phead > span.act-live[text]|1
 classic|analysis@390x780|dom|div.act-phead > span.sp|1
 classic|analysis@390x780|dom|div.act-seg > button[aria-pressed=false text]|5
 classic|analysis@390x780|dom|div.act-seg > button[aria-pressed=true text]|1
+classic|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+classic|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 classic|analysis@390x780|dom|div.act-strip > div|4
 classic|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|4
 classic|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -4285,31 +4298,32 @@ classic|analysis@390x780|focus|012|button "Now"
 classic|analysis@390x780|focus|013|button "Work"
 classic|analysis@390x780|focus|014|button "Starts"
 classic|analysis@390x780|focus|015|button "Server"
-classic|analysis@390x780|focus|016|button "Disks"
-classic|analysis@390x780|focus|017|button.idle "All work Idle"
-classic|analysis@390x780|focus|018|button.idle "Library Idle · ran 0 s ago"
-classic|analysis@390x780|focus|019|button.idle "Analysis Idle Paused"
-classic|analysis@390x780|focus|020|button.idle "Dolby Vision Idle"
-classic|analysis@390x780|focus|021|button.idle "Preparing for playback Idle"
-classic|analysis@390x780|focus|022|button.idle "Subtitles Idle"
-classic|analysis@390x780|focus|023|button.idle "Housekeeping Idle"
-classic|analysis@390x780|focus|024|a "measure now"
-classic|analysis@390x780|focus|025|button "Resume analysis"
-classic|analysis@390x780|focus|026|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-classic|analysis@390x780|focus|027|select#act-an-readers "1 2 3 4 6 8"
-classic|analysis@390x780|focus|028|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-classic|analysis@390x780|focus|029|a "All analysis settings →"
-classic|analysis@390x780|focus|030|button "Active 0"
-classic|analysis@390x780|focus|031|button "Running 0"
-classic|analysis@390x780|focus|032|button "Queued 0"
-classic|analysis@390x780|focus|033|button "Blocked 0"
-classic|analysis@390x780|focus|034|button "Failed 0"
-classic|analysis@390x780|focus|035|button "Finished"
-classic|analysis@390x780|focus|036|input "Search work by title, file or job ID"
-classic|analysis@390x780|focus|037|select "Requested by"
-classic|analysis@390x780|focus|038|button.ghost.sm "Expand all"
-classic|analysis@390x780|focus|039|button.ghost.sm "Collapse all"
-classic|analysis@390x780|focus|040|<wrap>
+classic|analysis@390x780|focus|016|button.idle "All work Idle"
+classic|analysis@390x780|focus|017|button.idle "Library Idle · ran 0 s ago"
+classic|analysis@390x780|focus|018|button.idle "Analysis Idle Paused"
+classic|analysis@390x780|focus|019|button.idle "Dolby Vision Idle"
+classic|analysis@390x780|focus|020|button.idle "Preparing for playback Idle"
+classic|analysis@390x780|focus|021|button.idle "Subtitles Idle"
+classic|analysis@390x780|focus|022|button.idle "Housekeeping Idle"
+classic|analysis@390x780|focus|023|a "measure now"
+classic|analysis@390x780|focus|024|button "Run"
+classic|analysis@390x780|focus|025|button "Drain"
+classic|analysis@390x780|focus|026|button "Pause"
+classic|analysis@390x780|focus|027|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+classic|analysis@390x780|focus|028|select#act-an-readers "1 2 3 4 6 8"
+classic|analysis@390x780|focus|029|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+classic|analysis@390x780|focus|030|a "All analysis settings →"
+classic|analysis@390x780|focus|031|button "Active 0"
+classic|analysis@390x780|focus|032|button "Running 0"
+classic|analysis@390x780|focus|033|button "Queued 0"
+classic|analysis@390x780|focus|034|button "Blocked 0"
+classic|analysis@390x780|focus|035|button "Failed 0"
+classic|analysis@390x780|focus|036|button "Finished"
+classic|analysis@390x780|focus|037|input "Search work by title, file or job ID"
+classic|analysis@390x780|focus|038|select "Requested by"
+classic|analysis@390x780|focus|039|button.ghost.sm "Expand all"
+classic|analysis@390x780|focus|040|button.ghost.sm "Collapse all"
+classic|analysis@390x780|focus|041|<wrap>
 classic|analysis@390x780|req|GET /api/v1/activity/detail|2
 classic|analysis@390x780|req|GET /api/v1/analysis/coverage|1
 classic|analysis@390x780|req|GET /api/v1/cluster/jobs/overview|2
@@ -4320,7 +4334,7 @@ classic|analysis@390x780|req|GET /api/v1/features|1
 classic|analysis@390x780|req|GET /api/v1/me|1
 classic|analysis@390x780|req|GET /api/v1/server|1
 classic|analysis@390x780|req|GET /api/v1/settings|1
-classic|analysis@390x780|req|POST /api/v1/analysis/reconcile|1
+classic|analysis@390x780|req|POST /api/v1/analysis/reconcile|2
 classic|analysis@390x780|req|POST /api/v1/analysis/reopen|1
 classic|auth@1280x860|dom|^ > div#app|1
 classic|auth@1280x860|dom|details.connectqr > img|1
@@ -5969,6 +5983,7 @@ classic|player@1280x860|dom|div#pindicator.pindicator[role=status aria-live=poli
 classic|player@1280x860|dom|div#player.player.watch-compact > div#pbar.pbar|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#pindicator.pindicator[role=status aria-live=polite]|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#pinfo.pinfo|1
+classic|player@1280x860|dom|div#player.player.watch-compact > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#ploading.on.ploading|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#pmenu.pmenu[role=menu]|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -5976,7 +5991,7 @@ classic|player@1280x860|dom|div#player.player.watch-compact > div#pskip.pskip|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#psurface.psurface[role=status aria-live=polite]|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#ptimeline.ptimeline|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#ptransport.ptransport|1
-classic|player@1280x860|dom|div#player.player.watch-compact > div#statsov.statsov|1
+classic|player@1280x860|dom|div#player.player.watch-compact > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 classic|player@1280x860|dom|div#player.player.watch-compact > video#video|1
 classic|player@1280x860|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 classic|player@1280x860|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -6004,8 +6019,6 @@ classic|player@1280x860|dom|div#ptransport.ptransport > button#pbquality.picon[a
 classic|player@1280x860|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 classic|player@1280x860|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 classic|player@1280x860|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-classic|player@1280x860|dom|div#statsov.statsov > div#statsbody.statsbody|1
-classic|player@1280x860|dom|div#statsov.statsov > div.statshd|1
 classic|player@1280x860|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 classic|player@1280x860|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 classic|player@1280x860|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -6033,10 +6046,6 @@ classic|player@1280x860|dom|div.row > button#apbtn.pbtn[text]|1
 classic|player@1280x860|dom|div.row > button#pbclose.pbtn[text]|1
 classic|player@1280x860|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 classic|player@1280x860|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-classic|player@1280x860|dom|div.statshd > button.statsx[aria-label=* text]|1
-classic|player@1280x860|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-classic|player@1280x860|dom|div.statshd > span#statstitle[text]|1
-classic|player@1280x860|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 classic|player@1280x860|dom|div.topctl > button.ghost.mobile-search.sm[aria-expanded=false aria-controls=* aria-label=* text]|1
 classic|player@1280x860|dom|div.topctl > div|2
 classic|player@1280x860|dom|div.vbadges > span.audio.vbadge[text]|2
@@ -6140,6 +6149,7 @@ classic|player@390x780|dom|div#pindicator.pindicator[role=status aria-live=polit
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pbar.pbar|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pindicator.pindicator[role=status aria-live=polite]|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pinfo.pinfo|1
+classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ploading.on.ploading|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pmenu.pmenu[role=menu]|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -6147,7 +6157,7 @@ classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ps
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#psurface.psurface[role=status aria-live=polite]|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptimeline.ptimeline|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptransport.ptransport|1
-classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.statsov|1
+classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > video#video|1
 classic|player@390x780|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 classic|player@390x780|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -6174,8 +6184,6 @@ classic|player@390x780|dom|div#ptransport.ptransport > button#pbquality.picon[ar
 classic|player@390x780|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 classic|player@390x780|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 classic|player@390x780|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-classic|player@390x780|dom|div#statsov.statsov > div#statsbody.statsbody|1
-classic|player@390x780|dom|div#statsov.statsov > div.statshd|1
 classic|player@390x780|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 classic|player@390x780|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 classic|player@390x780|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -6203,10 +6211,6 @@ classic|player@390x780|dom|div.row > button#apbtn.pbtn[text]|1
 classic|player@390x780|dom|div.row > button#pbclose.pbtn[text]|1
 classic|player@390x780|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 classic|player@390x780|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-classic|player@390x780|dom|div.statshd > button.statsx[aria-label=* text]|1
-classic|player@390x780|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-classic|player@390x780|dom|div.statshd > span#statstitle[text]|1
-classic|player@390x780|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 classic|player@390x780|dom|div.topctl > button.ghost.mobile-search.sm[aria-expanded=false aria-controls=* aria-label=* text]|1
 classic|player@390x780|dom|div.topctl > div|2
 classic|player@390x780|dom|div.vbadges > span.audio.vbadge[text]|2
@@ -7342,20 +7346,25 @@ marquee|analysis@1280x860|dom|div#activity-root > div.act-tabs[role=tablist aria
 marquee|analysis@1280x860|dom|div#activity-root > div|1
 marquee|analysis@1280x860|dom|div#app > div.mq-shell|1
 marquee|analysis@1280x860|dom|div.act-ctl > a[text]|1
-marquee|analysis@1280x860|dom|div.act-ctl > button[text]|1
+marquee|analysis@1280x860|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 marquee|analysis@1280x860|dom|div.act-ctl > label[text]|3
+marquee|analysis@1280x860|dom|div.act-ctl > span.muted[text]|1
 marquee|analysis@1280x860|dom|div.act-ctl > span|1
 marquee|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 marquee|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 marquee|analysis@1280x860|dom|div.act-lanehead > h2[text]|1
 marquee|analysis@1280x860|dom|div.act-lanehead > small[text]|1
 marquee|analysis@1280x860|dom|div.act-lanehead > span.sp|1
+marquee|analysis@1280x860|dom|div.act-legend > span[text]|1
+marquee|analysis@1280x860|dom|div.act-pad > div.act-legend|1
 marquee|analysis@1280x860|dom|div.act-pad > div|1
 marquee|analysis@1280x860|dom|div.act-phead > div|1
 marquee|analysis@1280x860|dom|div.act-phead > span.act-live[text]|1
 marquee|analysis@1280x860|dom|div.act-phead > span.sp|1
 marquee|analysis@1280x860|dom|div.act-seg > button[aria-pressed=false text]|5
 marquee|analysis@1280x860|dom|div.act-seg > button[aria-pressed=true text]|1
+marquee|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+marquee|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 marquee|analysis@1280x860|dom|div.act-strip > div|4
 marquee|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|4
 marquee|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -7442,31 +7451,32 @@ marquee|analysis@1280x860|focus|014|button "Now"
 marquee|analysis@1280x860|focus|015|button "Work"
 marquee|analysis@1280x860|focus|016|button "Starts"
 marquee|analysis@1280x860|focus|017|button "Server"
-marquee|analysis@1280x860|focus|018|button "Disks"
-marquee|analysis@1280x860|focus|019|button.idle "All work Idle"
-marquee|analysis@1280x860|focus|020|button.idle "Library Idle · ran 0 s ago"
-marquee|analysis@1280x860|focus|021|button.idle "Analysis Idle Paused"
-marquee|analysis@1280x860|focus|022|button.idle "Dolby Vision Idle"
-marquee|analysis@1280x860|focus|023|button.idle "Preparing for playback Idle"
-marquee|analysis@1280x860|focus|024|button.idle "Subtitles Idle"
-marquee|analysis@1280x860|focus|025|button.idle "Housekeeping Idle"
-marquee|analysis@1280x860|focus|026|a "measure now"
-marquee|analysis@1280x860|focus|027|button "Resume analysis"
-marquee|analysis@1280x860|focus|028|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-marquee|analysis@1280x860|focus|029|select#act-an-readers "1 2 3 4 6 8"
-marquee|analysis@1280x860|focus|030|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-marquee|analysis@1280x860|focus|031|a "All analysis settings →"
-marquee|analysis@1280x860|focus|032|button "Active 0"
-marquee|analysis@1280x860|focus|033|button "Running 0"
-marquee|analysis@1280x860|focus|034|button "Queued 0"
-marquee|analysis@1280x860|focus|035|button "Blocked 0"
-marquee|analysis@1280x860|focus|036|button "Failed 0"
-marquee|analysis@1280x860|focus|037|button "Finished"
-marquee|analysis@1280x860|focus|038|input "Search work by title, file or job ID"
-marquee|analysis@1280x860|focus|039|select "Requested by"
-marquee|analysis@1280x860|focus|040|button.ghost.sm "Expand all"
-marquee|analysis@1280x860|focus|041|button.ghost.sm "Collapse all"
-marquee|analysis@1280x860|focus|042|<wrap>
+marquee|analysis@1280x860|focus|018|button.idle "All work Idle"
+marquee|analysis@1280x860|focus|019|button.idle "Library Idle · ran 0 s ago"
+marquee|analysis@1280x860|focus|020|button.idle "Analysis Idle Paused"
+marquee|analysis@1280x860|focus|021|button.idle "Dolby Vision Idle"
+marquee|analysis@1280x860|focus|022|button.idle "Preparing for playback Idle"
+marquee|analysis@1280x860|focus|023|button.idle "Subtitles Idle"
+marquee|analysis@1280x860|focus|024|button.idle "Housekeeping Idle"
+marquee|analysis@1280x860|focus|025|a "measure now"
+marquee|analysis@1280x860|focus|026|button "Run"
+marquee|analysis@1280x860|focus|027|button "Drain"
+marquee|analysis@1280x860|focus|028|button "Pause"
+marquee|analysis@1280x860|focus|029|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+marquee|analysis@1280x860|focus|030|select#act-an-readers "1 2 3 4 6 8"
+marquee|analysis@1280x860|focus|031|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+marquee|analysis@1280x860|focus|032|a "All analysis settings →"
+marquee|analysis@1280x860|focus|033|button "Active 0"
+marquee|analysis@1280x860|focus|034|button "Running 0"
+marquee|analysis@1280x860|focus|035|button "Queued 0"
+marquee|analysis@1280x860|focus|036|button "Blocked 0"
+marquee|analysis@1280x860|focus|037|button "Failed 0"
+marquee|analysis@1280x860|focus|038|button "Finished"
+marquee|analysis@1280x860|focus|039|input "Search work by title, file or job ID"
+marquee|analysis@1280x860|focus|040|select "Requested by"
+marquee|analysis@1280x860|focus|041|button.ghost.sm "Expand all"
+marquee|analysis@1280x860|focus|042|button.ghost.sm "Collapse all"
+marquee|analysis@1280x860|focus|043|<wrap>
 marquee|analysis@1280x860|req|GET /api/v1/activity/detail|2
 marquee|analysis@1280x860|req|GET /api/v1/analysis/coverage|1
 marquee|analysis@1280x860|req|GET /api/v1/cluster/jobs/overview|2
@@ -7477,7 +7487,7 @@ marquee|analysis@1280x860|req|GET /api/v1/features|1
 marquee|analysis@1280x860|req|GET /api/v1/me|1
 marquee|analysis@1280x860|req|GET /api/v1/server|1
 marquee|analysis@1280x860|req|GET /api/v1/settings|1
-marquee|analysis@1280x860|req|POST /api/v1/analysis/reconcile|1
+marquee|analysis@1280x860|req|POST /api/v1/analysis/reconcile|2
 marquee|analysis@1280x860|req|POST /api/v1/analysis/reopen|1
 marquee|analysis@390x780|dom|^ > div#app|1
 marquee|analysis@390x780|dom|a.mq-bar-item.mq-link > span.mq-label[text]|2
@@ -7531,20 +7541,25 @@ marquee|analysis@390x780|dom|div#activity-root > div.act-tabs[role=tablist aria-
 marquee|analysis@390x780|dom|div#activity-root > div|1
 marquee|analysis@390x780|dom|div#app > div.mq-shell|1
 marquee|analysis@390x780|dom|div.act-ctl > a[text]|1
-marquee|analysis@390x780|dom|div.act-ctl > button[text]|1
+marquee|analysis@390x780|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 marquee|analysis@390x780|dom|div.act-ctl > label[text]|3
+marquee|analysis@390x780|dom|div.act-ctl > span.muted[text]|1
 marquee|analysis@390x780|dom|div.act-ctl > span|1
 marquee|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 marquee|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 marquee|analysis@390x780|dom|div.act-lanehead > h2[text]|1
 marquee|analysis@390x780|dom|div.act-lanehead > small[text]|1
 marquee|analysis@390x780|dom|div.act-lanehead > span.sp|1
+marquee|analysis@390x780|dom|div.act-legend > span[text]|1
+marquee|analysis@390x780|dom|div.act-pad > div.act-legend|1
 marquee|analysis@390x780|dom|div.act-pad > div|1
 marquee|analysis@390x780|dom|div.act-phead > div|1
 marquee|analysis@390x780|dom|div.act-phead > span.act-live[text]|1
 marquee|analysis@390x780|dom|div.act-phead > span.sp|1
 marquee|analysis@390x780|dom|div.act-seg > button[aria-pressed=false text]|5
 marquee|analysis@390x780|dom|div.act-seg > button[aria-pressed=true text]|1
+marquee|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+marquee|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 marquee|analysis@390x780|dom|div.act-strip > div|4
 marquee|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|4
 marquee|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -7621,35 +7636,36 @@ marquee|analysis@390x780|focus|004|button "Now"
 marquee|analysis@390x780|focus|005|button "Work"
 marquee|analysis@390x780|focus|006|button "Starts"
 marquee|analysis@390x780|focus|007|button "Server"
-marquee|analysis@390x780|focus|008|button "Disks"
-marquee|analysis@390x780|focus|009|button.idle "All work Idle"
-marquee|analysis@390x780|focus|010|button.idle "Library Idle · ran 0 s ago"
-marquee|analysis@390x780|focus|011|button.idle "Analysis Idle Paused"
-marquee|analysis@390x780|focus|012|button.idle "Dolby Vision Idle"
-marquee|analysis@390x780|focus|013|button.idle "Preparing for playback Idle"
-marquee|analysis@390x780|focus|014|button.idle "Subtitles Idle"
-marquee|analysis@390x780|focus|015|button.idle "Housekeeping Idle"
-marquee|analysis@390x780|focus|016|a "measure now"
-marquee|analysis@390x780|focus|017|button "Resume analysis"
-marquee|analysis@390x780|focus|018|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-marquee|analysis@390x780|focus|019|select#act-an-readers "1 2 3 4 6 8"
-marquee|analysis@390x780|focus|020|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-marquee|analysis@390x780|focus|021|a "All analysis settings →"
-marquee|analysis@390x780|focus|022|button "Active 0"
-marquee|analysis@390x780|focus|023|button "Running 0"
-marquee|analysis@390x780|focus|024|button "Queued 0"
-marquee|analysis@390x780|focus|025|button "Blocked 0"
-marquee|analysis@390x780|focus|026|button "Failed 0"
-marquee|analysis@390x780|focus|027|button "Finished"
-marquee|analysis@390x780|focus|028|input "Search work by title, file or job ID"
-marquee|analysis@390x780|focus|029|select "Requested by"
-marquee|analysis@390x780|focus|030|button.ghost.sm "Expand all"
-marquee|analysis@390x780|focus|031|button.ghost.sm "Collapse all"
-marquee|analysis@390x780|focus|032|a.mq-link.mq-bar-item "Home"
-marquee|analysis@390x780|focus|033|button.mq-link.mq-bar-item "Libraries"
-marquee|analysis@390x780|focus|034|a.mq-link.mq-bar-item "Live TV"
-marquee|analysis@390x780|focus|035|button.mq-link.mq-bar-item "Search"
-marquee|analysis@390x780|focus|036|<wrap>
+marquee|analysis@390x780|focus|008|button.idle "All work Idle"
+marquee|analysis@390x780|focus|009|button.idle "Library Idle · ran 0 s ago"
+marquee|analysis@390x780|focus|010|button.idle "Analysis Idle Paused"
+marquee|analysis@390x780|focus|011|button.idle "Dolby Vision Idle"
+marquee|analysis@390x780|focus|012|button.idle "Preparing for playback Idle"
+marquee|analysis@390x780|focus|013|button.idle "Subtitles Idle"
+marquee|analysis@390x780|focus|014|button.idle "Housekeeping Idle"
+marquee|analysis@390x780|focus|015|a "measure now"
+marquee|analysis@390x780|focus|016|button "Run"
+marquee|analysis@390x780|focus|017|button "Drain"
+marquee|analysis@390x780|focus|018|button "Pause"
+marquee|analysis@390x780|focus|019|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+marquee|analysis@390x780|focus|020|select#act-an-readers "1 2 3 4 6 8"
+marquee|analysis@390x780|focus|021|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+marquee|analysis@390x780|focus|022|a "All analysis settings →"
+marquee|analysis@390x780|focus|023|button "Active 0"
+marquee|analysis@390x780|focus|024|button "Running 0"
+marquee|analysis@390x780|focus|025|button "Queued 0"
+marquee|analysis@390x780|focus|026|button "Blocked 0"
+marquee|analysis@390x780|focus|027|button "Failed 0"
+marquee|analysis@390x780|focus|028|button "Finished"
+marquee|analysis@390x780|focus|029|input "Search work by title, file or job ID"
+marquee|analysis@390x780|focus|030|select "Requested by"
+marquee|analysis@390x780|focus|031|button.ghost.sm "Expand all"
+marquee|analysis@390x780|focus|032|button.ghost.sm "Collapse all"
+marquee|analysis@390x780|focus|033|a.mq-link.mq-bar-item "Home"
+marquee|analysis@390x780|focus|034|button.mq-link.mq-bar-item "Libraries"
+marquee|analysis@390x780|focus|035|a.mq-link.mq-bar-item "Live TV"
+marquee|analysis@390x780|focus|036|button.mq-link.mq-bar-item "Search"
+marquee|analysis@390x780|focus|037|<wrap>
 marquee|analysis@390x780|req|GET /api/v1/activity/detail|2
 marquee|analysis@390x780|req|GET /api/v1/analysis/coverage|1
 marquee|analysis@390x780|req|GET /api/v1/cluster/jobs/overview|2
@@ -7660,7 +7676,7 @@ marquee|analysis@390x780|req|GET /api/v1/features|1
 marquee|analysis@390x780|req|GET /api/v1/me|1
 marquee|analysis@390x780|req|GET /api/v1/server|1
 marquee|analysis@390x780|req|GET /api/v1/settings|1
-marquee|analysis@390x780|req|POST /api/v1/analysis/reconcile|1
+marquee|analysis@390x780|req|POST /api/v1/analysis/reconcile|2
 marquee|analysis@390x780|req|POST /api/v1/analysis/reopen|1
 marquee|auth@1280x860|dom|^ > div#app|1
 marquee|auth@1280x860|dom|details.connectqr > img|1
@@ -9840,6 +9856,7 @@ marquee|player@1280x860|dom|button.mq-link.mq-tab[type=button] > span.mq-label[t
 marquee|player@1280x860|dom|button.mq-link.mq-tab[type=button] > svg.px-ico[aria-hidden=true]|1
 marquee|player@1280x860|dom|button.mq-link[type=button] > span.mq-label[text]|1
 marquee|player@1280x860|dom|button.mq-link[type=button] > svg.px-ico[aria-hidden=true]|1
+marquee|player@1280x860|dom|button.mq-method.mq-ok[aria-haspopup=dialog aria-label=* type=button text] > span[aria-hidden=true text]|1
 marquee|player@1280x860|dom|dd > div.watch-trks|4
 marquee|player@1280x860|dom|dd > span.ai-caption-item|2
 marquee|player@1280x860|dom|dd > span.mode-chip[text]|2
@@ -9850,7 +9867,7 @@ marquee|player@1280x860|dom|div#app > div.mq-shell|1
 marquee|player@1280x860|dom|div#marquee-libs.mq-libs > div#marquee-libs-label.mq-section[text]|1
 marquee|player@1280x860|dom|div#marquee-libs.mq-libs > nav.mq-nav[aria-labelledby=*]|1
 marquee|player@1280x860|dom|div#modal.modal.open.watch-host[role=region aria-label=*] > div#player.player.watch-compact|1
-marquee|player@1280x860|dom|div#mq-pfacts.mq-pfacts > span.mq-method.mq-ok[text]|1
+marquee|player@1280x860|dom|div#mq-pfacts.mq-pfacts > button.mq-method.mq-ok[aria-haspopup=dialog aria-label=* type=button text]|1
 marquee|player@1280x860|dom|div#mq-pfacts.mq-pfacts > span.vbadges|1
 marquee|player@1280x860|dom|div#pbar.pbar > div#mq-pfacts.mq-pfacts|1
 marquee|player@1280x860|dom|div#pbar.pbar > div#playTitle.ptitle[text]|1
@@ -9860,6 +9877,7 @@ marquee|player@1280x860|dom|div#pindicator.pindicator[role=status aria-live=poli
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#pbar.pbar|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#pindicator.pindicator[role=status aria-live=polite]|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#pinfo.pinfo|1
+marquee|player@1280x860|dom|div#player.player.watch-compact > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#ploading.on.ploading|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#pmenu.pmenu[role=menu]|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -9867,7 +9885,7 @@ marquee|player@1280x860|dom|div#player.player.watch-compact > div#pskip.pskip|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#psurface.psurface[role=status aria-live=polite]|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#ptimeline.ptimeline|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#ptransport.ptransport|1
-marquee|player@1280x860|dom|div#player.player.watch-compact > div#statsov.statsov|1
+marquee|player@1280x860|dom|div#player.player.watch-compact > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > video#video|1
 marquee|player@1280x860|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 marquee|player@1280x860|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -9895,8 +9913,6 @@ marquee|player@1280x860|dom|div#ptransport.ptransport > button#pbquality.picon[a
 marquee|player@1280x860|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 marquee|player@1280x860|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 marquee|player@1280x860|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-marquee|player@1280x860|dom|div#statsov.statsov > div#statsbody.statsbody|1
-marquee|player@1280x860|dom|div#statsov.statsov > div.statshd|1
 marquee|player@1280x860|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 marquee|player@1280x860|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 marquee|player@1280x860|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -9939,10 +9955,6 @@ marquee|player@1280x860|dom|div.row > button#apbtn.pbtn[text]|1
 marquee|player@1280x860|dom|div.row > button#pbclose.pbtn[text]|1
 marquee|player@1280x860|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 marquee|player@1280x860|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-marquee|player@1280x860|dom|div.statshd > button.statsx[aria-label=* text]|1
-marquee|player@1280x860|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-marquee|player@1280x860|dom|div.statshd > span#statstitle[text]|1
-marquee|player@1280x860|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 marquee|player@1280x860|dom|div.vbadges > span.audio.vbadge[text]|2
 marquee|player@1280x860|dom|div.vbadges > span.res.vbadge[text]|2
 marquee|player@1280x860|dom|div.watch-picture > div#watch-slot.watch-slot[aria-label=*]|1
@@ -9986,7 +9998,6 @@ marquee|player@1280x860|dom|span.ai-caption-item > button.ghost.sm[type=button t
 marquee|player@1280x860|dom|span.ai-caption-item > span[role=status]|2
 marquee|player@1280x860|dom|span.ai-caption-item > span|2
 marquee|player@1280x860|dom|span.audio.vbadge[text] > svg.material-icon[aria-hidden=true]|3
-marquee|player@1280x860|dom|span.mq-method.mq-ok[text] > span[aria-hidden=true text]|1
 marquee|player@1280x860|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|3
 marquee|player@1280x860|dom|span.vbadges > span.audio.vbadge[text]|1
 marquee|player@1280x860|dom|span.vbadges > span.res.vbadge[text]|1
@@ -10064,6 +10075,7 @@ marquee|player@390x780|dom|button.mq-link.mq-tab[type=button] > span.mq-label[te
 marquee|player@390x780|dom|button.mq-link.mq-tab[type=button] > svg.px-ico[aria-hidden=true]|1
 marquee|player@390x780|dom|button.mq-link[type=button] > span.mq-label[text]|1
 marquee|player@390x780|dom|button.mq-link[type=button] > svg.px-ico[aria-hidden=true]|1
+marquee|player@390x780|dom|button.mq-method.mq-ok[aria-haspopup=dialog aria-label=* type=button text] > span[aria-hidden=true text]|1
 marquee|player@390x780|dom|dd > div.watch-trks|4
 marquee|player@390x780|dom|dd > span.ai-caption-item|2
 marquee|player@390x780|dom|dd > span.mode-chip[text]|2
@@ -10074,7 +10086,7 @@ marquee|player@390x780|dom|div#app > div.mq-shell|1
 marquee|player@390x780|dom|div#marquee-libs.mq-libs > div#marquee-libs-label.mq-section[text]|1
 marquee|player@390x780|dom|div#marquee-libs.mq-libs > nav.mq-nav[aria-labelledby=*]|1
 marquee|player@390x780|dom|div#modal.modal.open.watch-host[role=region aria-label=*] > div#player.player.watch-compact.watch-inline|1
-marquee|player@390x780|dom|div#mq-pfacts.mq-pfacts > span.mq-method.mq-ok[text]|1
+marquee|player@390x780|dom|div#mq-pfacts.mq-pfacts > button.mq-method.mq-ok[aria-haspopup=dialog aria-label=* type=button text]|1
 marquee|player@390x780|dom|div#mq-pfacts.mq-pfacts > span.vbadges|1
 marquee|player@390x780|dom|div#pbar.pbar > div#mq-pfacts.mq-pfacts|1
 marquee|player@390x780|dom|div#pbar.pbar > div#playTitle.ptitle[text]|1
@@ -10084,6 +10096,7 @@ marquee|player@390x780|dom|div#pindicator.pindicator[role=status aria-live=polit
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pbar.pbar|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pindicator.pindicator[role=status aria-live=polite]|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pinfo.pinfo|1
+marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ploading.on.ploading|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pmenu.pmenu[role=menu]|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -10091,7 +10104,7 @@ marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ps
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#psurface.psurface[role=status aria-live=polite]|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptimeline.ptimeline|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptransport.ptransport|1
-marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.statsov|1
+marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > video#video|1
 marquee|player@390x780|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 marquee|player@390x780|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -10118,8 +10131,6 @@ marquee|player@390x780|dom|div#ptransport.ptransport > button#pbquality.picon[ar
 marquee|player@390x780|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 marquee|player@390x780|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 marquee|player@390x780|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-marquee|player@390x780|dom|div#statsov.statsov > div#statsbody.statsbody|1
-marquee|player@390x780|dom|div#statsov.statsov > div.statshd|1
 marquee|player@390x780|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 marquee|player@390x780|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 marquee|player@390x780|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -10162,10 +10173,6 @@ marquee|player@390x780|dom|div.row > button#apbtn.pbtn[text]|1
 marquee|player@390x780|dom|div.row > button#pbclose.pbtn[text]|1
 marquee|player@390x780|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 marquee|player@390x780|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-marquee|player@390x780|dom|div.statshd > button.statsx[aria-label=* text]|1
-marquee|player@390x780|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-marquee|player@390x780|dom|div.statshd > span#statstitle[text]|1
-marquee|player@390x780|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 marquee|player@390x780|dom|div.vbadges > span.audio.vbadge[text]|2
 marquee|player@390x780|dom|div.vbadges > span.res.vbadge[text]|2
 marquee|player@390x780|dom|div.watch-picture > div#watch-slot.watch-slot[aria-label=*]|1
@@ -10209,7 +10216,6 @@ marquee|player@390x780|dom|span.ai-caption-item > button.ghost.sm[type=button te
 marquee|player@390x780|dom|span.ai-caption-item > span[role=status]|2
 marquee|player@390x780|dom|span.ai-caption-item > span|2
 marquee|player@390x780|dom|span.audio.vbadge[text] > svg.material-icon[aria-hidden=true]|3
-marquee|player@390x780|dom|span.mq-method.mq-ok[text] > span[aria-hidden=true text]|1
 marquee|player@390x780|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|3
 marquee|player@390x780|dom|span.vbadges > span.audio.vbadge[text]|1
 marquee|player@390x780|dom|span.vbadges > span.res.vbadge[text]|1
@@ -11456,20 +11462,25 @@ meridian|analysis@1280x860|dom|div#activity-root > div.act-tabs[role=tablist ari
 meridian|analysis@1280x860|dom|div#activity-root > div|1
 meridian|analysis@1280x860|dom|div#app > div.md-shell|1
 meridian|analysis@1280x860|dom|div.act-ctl > a[text]|1
-meridian|analysis@1280x860|dom|div.act-ctl > button[text]|1
+meridian|analysis@1280x860|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 meridian|analysis@1280x860|dom|div.act-ctl > label[text]|3
+meridian|analysis@1280x860|dom|div.act-ctl > span.muted[text]|1
 meridian|analysis@1280x860|dom|div.act-ctl > span|1
 meridian|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 meridian|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 meridian|analysis@1280x860|dom|div.act-lanehead > h2[text]|1
 meridian|analysis@1280x860|dom|div.act-lanehead > small[text]|1
 meridian|analysis@1280x860|dom|div.act-lanehead > span.sp|1
+meridian|analysis@1280x860|dom|div.act-legend > span[text]|1
+meridian|analysis@1280x860|dom|div.act-pad > div.act-legend|1
 meridian|analysis@1280x860|dom|div.act-pad > div|1
 meridian|analysis@1280x860|dom|div.act-phead > div|1
 meridian|analysis@1280x860|dom|div.act-phead > span.act-live[text]|1
 meridian|analysis@1280x860|dom|div.act-phead > span.sp|1
 meridian|analysis@1280x860|dom|div.act-seg > button[aria-pressed=false text]|5
 meridian|analysis@1280x860|dom|div.act-seg > button[aria-pressed=true text]|1
+meridian|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+meridian|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 meridian|analysis@1280x860|dom|div.act-strip > div|4
 meridian|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|4
 meridian|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -11546,31 +11557,32 @@ meridian|analysis@1280x860|focus|014|button "Now"
 meridian|analysis@1280x860|focus|015|button "Work"
 meridian|analysis@1280x860|focus|016|button "Starts"
 meridian|analysis@1280x860|focus|017|button "Server"
-meridian|analysis@1280x860|focus|018|button "Disks"
-meridian|analysis@1280x860|focus|019|button.idle "All work Idle"
-meridian|analysis@1280x860|focus|020|button.idle "Library Idle · ran 0 s ago"
-meridian|analysis@1280x860|focus|021|button.idle "Analysis Idle Paused"
-meridian|analysis@1280x860|focus|022|button.idle "Dolby Vision Idle"
-meridian|analysis@1280x860|focus|023|button.idle "Preparing for playback Idle"
-meridian|analysis@1280x860|focus|024|button.idle "Subtitles Idle"
-meridian|analysis@1280x860|focus|025|button.idle "Housekeeping Idle"
-meridian|analysis@1280x860|focus|026|a "measure now"
-meridian|analysis@1280x860|focus|027|button "Resume analysis"
-meridian|analysis@1280x860|focus|028|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-meridian|analysis@1280x860|focus|029|select#act-an-readers "1 2 3 4 6 8"
-meridian|analysis@1280x860|focus|030|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-meridian|analysis@1280x860|focus|031|a "All analysis settings →"
-meridian|analysis@1280x860|focus|032|button "Active 0"
-meridian|analysis@1280x860|focus|033|button "Running 0"
-meridian|analysis@1280x860|focus|034|button "Queued 0"
-meridian|analysis@1280x860|focus|035|button "Blocked 0"
-meridian|analysis@1280x860|focus|036|button "Failed 0"
-meridian|analysis@1280x860|focus|037|button "Finished"
-meridian|analysis@1280x860|focus|038|input "Search work by title, file or job ID"
-meridian|analysis@1280x860|focus|039|select "Requested by"
-meridian|analysis@1280x860|focus|040|button.ghost.sm "Expand all"
-meridian|analysis@1280x860|focus|041|button.ghost.sm "Collapse all"
-meridian|analysis@1280x860|focus|042|<wrap>
+meridian|analysis@1280x860|focus|018|button.idle "All work Idle"
+meridian|analysis@1280x860|focus|019|button.idle "Library Idle · ran 0 s ago"
+meridian|analysis@1280x860|focus|020|button.idle "Analysis Idle Paused"
+meridian|analysis@1280x860|focus|021|button.idle "Dolby Vision Idle"
+meridian|analysis@1280x860|focus|022|button.idle "Preparing for playback Idle"
+meridian|analysis@1280x860|focus|023|button.idle "Subtitles Idle"
+meridian|analysis@1280x860|focus|024|button.idle "Housekeeping Idle"
+meridian|analysis@1280x860|focus|025|a "measure now"
+meridian|analysis@1280x860|focus|026|button "Run"
+meridian|analysis@1280x860|focus|027|button "Drain"
+meridian|analysis@1280x860|focus|028|button "Pause"
+meridian|analysis@1280x860|focus|029|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+meridian|analysis@1280x860|focus|030|select#act-an-readers "1 2 3 4 6 8"
+meridian|analysis@1280x860|focus|031|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+meridian|analysis@1280x860|focus|032|a "All analysis settings →"
+meridian|analysis@1280x860|focus|033|button "Active 0"
+meridian|analysis@1280x860|focus|034|button "Running 0"
+meridian|analysis@1280x860|focus|035|button "Queued 0"
+meridian|analysis@1280x860|focus|036|button "Blocked 0"
+meridian|analysis@1280x860|focus|037|button "Failed 0"
+meridian|analysis@1280x860|focus|038|button "Finished"
+meridian|analysis@1280x860|focus|039|input "Search work by title, file or job ID"
+meridian|analysis@1280x860|focus|040|select "Requested by"
+meridian|analysis@1280x860|focus|041|button.ghost.sm "Expand all"
+meridian|analysis@1280x860|focus|042|button.ghost.sm "Collapse all"
+meridian|analysis@1280x860|focus|043|<wrap>
 meridian|analysis@1280x860|req|GET /api/v1/activity/detail|2
 meridian|analysis@1280x860|req|GET /api/v1/analysis/coverage|1
 meridian|analysis@1280x860|req|GET /api/v1/cluster/jobs/overview|2
@@ -11581,7 +11593,7 @@ meridian|analysis@1280x860|req|GET /api/v1/features|1
 meridian|analysis@1280x860|req|GET /api/v1/me|1
 meridian|analysis@1280x860|req|GET /api/v1/server|1
 meridian|analysis@1280x860|req|GET /api/v1/settings|1
-meridian|analysis@1280x860|req|POST /api/v1/analysis/reconcile|1
+meridian|analysis@1280x860|req|POST /api/v1/analysis/reconcile|2
 meridian|analysis@1280x860|req|POST /api/v1/analysis/reopen|1
 meridian|analysis@390x780|dom|^ > div#app|1
 meridian|analysis@390x780|dom|a > span.md-label[text]|3
@@ -11621,20 +11633,25 @@ meridian|analysis@390x780|dom|div#activity-root > div.act-tabs[role=tablist aria
 meridian|analysis@390x780|dom|div#activity-root > div|1
 meridian|analysis@390x780|dom|div#app > div.md-shell|1
 meridian|analysis@390x780|dom|div.act-ctl > a[text]|1
-meridian|analysis@390x780|dom|div.act-ctl > button[text]|1
+meridian|analysis@390x780|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 meridian|analysis@390x780|dom|div.act-ctl > label[text]|3
+meridian|analysis@390x780|dom|div.act-ctl > span.muted[text]|1
 meridian|analysis@390x780|dom|div.act-ctl > span|1
 meridian|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 meridian|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 meridian|analysis@390x780|dom|div.act-lanehead > h2[text]|1
 meridian|analysis@390x780|dom|div.act-lanehead > small[text]|1
 meridian|analysis@390x780|dom|div.act-lanehead > span.sp|1
+meridian|analysis@390x780|dom|div.act-legend > span[text]|1
+meridian|analysis@390x780|dom|div.act-pad > div.act-legend|1
 meridian|analysis@390x780|dom|div.act-pad > div|1
 meridian|analysis@390x780|dom|div.act-phead > div|1
 meridian|analysis@390x780|dom|div.act-phead > span.act-live[text]|1
 meridian|analysis@390x780|dom|div.act-phead > span.sp|1
 meridian|analysis@390x780|dom|div.act-seg > button[aria-pressed=false text]|5
 meridian|analysis@390x780|dom|div.act-seg > button[aria-pressed=true text]|1
+meridian|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+meridian|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 meridian|analysis@390x780|dom|div.act-strip > div|4
 meridian|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|4
 meridian|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -11701,35 +11718,36 @@ meridian|analysis@390x780|focus|004|button "Now"
 meridian|analysis@390x780|focus|005|button "Work"
 meridian|analysis@390x780|focus|006|button "Starts"
 meridian|analysis@390x780|focus|007|button "Server"
-meridian|analysis@390x780|focus|008|button "Disks"
-meridian|analysis@390x780|focus|009|button.idle "All work Idle"
-meridian|analysis@390x780|focus|010|button.idle "Library Idle · ran 0 s ago"
-meridian|analysis@390x780|focus|011|button.idle "Analysis Idle Paused"
-meridian|analysis@390x780|focus|012|button.idle "Dolby Vision Idle"
-meridian|analysis@390x780|focus|013|button.idle "Preparing for playback Idle"
-meridian|analysis@390x780|focus|014|button.idle "Subtitles Idle"
-meridian|analysis@390x780|focus|015|button.idle "Housekeeping Idle"
-meridian|analysis@390x780|focus|016|a "measure now"
-meridian|analysis@390x780|focus|017|button "Resume analysis"
-meridian|analysis@390x780|focus|018|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-meridian|analysis@390x780|focus|019|select#act-an-readers "1 2 3 4 6 8"
-meridian|analysis@390x780|focus|020|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-meridian|analysis@390x780|focus|021|a "All analysis settings →"
-meridian|analysis@390x780|focus|022|button "Active 0"
-meridian|analysis@390x780|focus|023|button "Running 0"
-meridian|analysis@390x780|focus|024|button "Queued 0"
-meridian|analysis@390x780|focus|025|button "Blocked 0"
-meridian|analysis@390x780|focus|026|button "Failed 0"
-meridian|analysis@390x780|focus|027|button "Finished"
-meridian|analysis@390x780|focus|028|input "Search work by title, file or job ID"
-meridian|analysis@390x780|focus|029|select "Requested by"
-meridian|analysis@390x780|focus|030|button.ghost.sm "Expand all"
-meridian|analysis@390x780|focus|031|button.ghost.sm "Collapse all"
-meridian|analysis@390x780|focus|032|a "Home"
-meridian|analysis@390x780|focus|033|button.ghost "Libraries"
-meridian|analysis@390x780|focus|034|button.ghost "Search"
-meridian|analysis@390x780|focus|035|button.ghost "More"
-meridian|analysis@390x780|focus|036|<wrap>
+meridian|analysis@390x780|focus|008|button.idle "All work Idle"
+meridian|analysis@390x780|focus|009|button.idle "Library Idle · ran 0 s ago"
+meridian|analysis@390x780|focus|010|button.idle "Analysis Idle Paused"
+meridian|analysis@390x780|focus|011|button.idle "Dolby Vision Idle"
+meridian|analysis@390x780|focus|012|button.idle "Preparing for playback Idle"
+meridian|analysis@390x780|focus|013|button.idle "Subtitles Idle"
+meridian|analysis@390x780|focus|014|button.idle "Housekeeping Idle"
+meridian|analysis@390x780|focus|015|a "measure now"
+meridian|analysis@390x780|focus|016|button "Run"
+meridian|analysis@390x780|focus|017|button "Drain"
+meridian|analysis@390x780|focus|018|button "Pause"
+meridian|analysis@390x780|focus|019|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+meridian|analysis@390x780|focus|020|select#act-an-readers "1 2 3 4 6 8"
+meridian|analysis@390x780|focus|021|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+meridian|analysis@390x780|focus|022|a "All analysis settings →"
+meridian|analysis@390x780|focus|023|button "Active 0"
+meridian|analysis@390x780|focus|024|button "Running 0"
+meridian|analysis@390x780|focus|025|button "Queued 0"
+meridian|analysis@390x780|focus|026|button "Blocked 0"
+meridian|analysis@390x780|focus|027|button "Failed 0"
+meridian|analysis@390x780|focus|028|button "Finished"
+meridian|analysis@390x780|focus|029|input "Search work by title, file or job ID"
+meridian|analysis@390x780|focus|030|select "Requested by"
+meridian|analysis@390x780|focus|031|button.ghost.sm "Expand all"
+meridian|analysis@390x780|focus|032|button.ghost.sm "Collapse all"
+meridian|analysis@390x780|focus|033|a "Home"
+meridian|analysis@390x780|focus|034|button.ghost "Libraries"
+meridian|analysis@390x780|focus|035|button.ghost "Search"
+meridian|analysis@390x780|focus|036|button.ghost "More"
+meridian|analysis@390x780|focus|037|<wrap>
 meridian|analysis@390x780|req|GET /api/v1/activity/detail|2
 meridian|analysis@390x780|req|GET /api/v1/analysis/coverage|1
 meridian|analysis@390x780|req|GET /api/v1/cluster/jobs/overview|2
@@ -11740,7 +11758,7 @@ meridian|analysis@390x780|req|GET /api/v1/features|1
 meridian|analysis@390x780|req|GET /api/v1/me|1
 meridian|analysis@390x780|req|GET /api/v1/server|1
 meridian|analysis@390x780|req|GET /api/v1/settings|1
-meridian|analysis@390x780|req|POST /api/v1/analysis/reconcile|1
+meridian|analysis@390x780|req|POST /api/v1/analysis/reconcile|2
 meridian|analysis@390x780|req|POST /api/v1/analysis/reopen|1
 meridian|auth@1280x860|dom|^ > div#app|1
 meridian|auth@1280x860|dom|details.connectqr > img|1
@@ -13641,6 +13659,7 @@ meridian|player@1280x860|dom|div#pindicator.pindicator[role=status aria-live=pol
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#pbar.pbar|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#pindicator.pindicator[role=status aria-live=polite]|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#pinfo.pinfo|1
+meridian|player@1280x860|dom|div#player.player.watch-compact > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#ploading.on.ploading|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#pmenu.pmenu[role=menu]|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -13648,7 +13667,7 @@ meridian|player@1280x860|dom|div#player.player.watch-compact > div#pskip.pskip|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#psurface.psurface[role=status aria-live=polite]|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#ptimeline.ptimeline|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#ptransport.ptransport|1
-meridian|player@1280x860|dom|div#player.player.watch-compact > div#statsov.statsov|1
+meridian|player@1280x860|dom|div#player.player.watch-compact > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > video#video|1
 meridian|player@1280x860|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 meridian|player@1280x860|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -13676,8 +13695,6 @@ meridian|player@1280x860|dom|div#ptransport.ptransport > button#pbquality.picon[
 meridian|player@1280x860|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 meridian|player@1280x860|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 meridian|player@1280x860|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-meridian|player@1280x860|dom|div#statsov.statsov > div#statsbody.statsbody|1
-meridian|player@1280x860|dom|div#statsov.statsov > div.statshd|1
 meridian|player@1280x860|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 meridian|player@1280x860|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 meridian|player@1280x860|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -13711,10 +13728,6 @@ meridian|player@1280x860|dom|div.row > button#apbtn.pbtn[text]|1
 meridian|player@1280x860|dom|div.row > button#pbclose.pbtn[text]|1
 meridian|player@1280x860|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 meridian|player@1280x860|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-meridian|player@1280x860|dom|div.statshd > button.statsx[aria-label=* text]|1
-meridian|player@1280x860|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-meridian|player@1280x860|dom|div.statshd > span#statstitle[text]|1
-meridian|player@1280x860|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 meridian|player@1280x860|dom|div.vbadges > span.audio.vbadge[text]|2
 meridian|player@1280x860|dom|div.vbadges > span.res.vbadge[text]|2
 meridian|player@1280x860|dom|div.watch-picture > div#watch-slot.watch-slot[aria-label=*]|1
@@ -13830,6 +13843,7 @@ meridian|player@390x780|dom|div#pindicator.pindicator[role=status aria-live=poli
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pbar.pbar|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pindicator.pindicator[role=status aria-live=polite]|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pinfo.pinfo|1
+meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ploading.on.ploading|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pmenu.pmenu[role=menu]|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -13837,7 +13851,7 @@ meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#p
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#psurface.psurface[role=status aria-live=polite]|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptimeline.ptimeline|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptransport.ptransport|1
-meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.statsov|1
+meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > video#video|1
 meridian|player@390x780|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 meridian|player@390x780|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -13864,8 +13878,6 @@ meridian|player@390x780|dom|div#ptransport.ptransport > button#pbquality.picon[a
 meridian|player@390x780|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 meridian|player@390x780|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 meridian|player@390x780|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-meridian|player@390x780|dom|div#statsov.statsov > div#statsbody.statsbody|1
-meridian|player@390x780|dom|div#statsov.statsov > div.statshd|1
 meridian|player@390x780|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 meridian|player@390x780|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 meridian|player@390x780|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -13899,10 +13911,6 @@ meridian|player@390x780|dom|div.row > button#apbtn.pbtn[text]|1
 meridian|player@390x780|dom|div.row > button#pbclose.pbtn[text]|1
 meridian|player@390x780|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 meridian|player@390x780|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-meridian|player@390x780|dom|div.statshd > button.statsx[aria-label=* text]|1
-meridian|player@390x780|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-meridian|player@390x780|dom|div.statshd > span#statstitle[text]|1
-meridian|player@390x780|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 meridian|player@390x780|dom|div.vbadges > span.audio.vbadge[text]|2
 meridian|player@390x780|dom|div.vbadges > span.res.vbadge[text]|2
 meridian|player@390x780|dom|div.watch-picture > div#watch-slot.watch-slot[aria-label=*]|1
@@ -15021,20 +15029,25 @@ theater|analysis@1280x860|dom|div#activity-root > div.act-tabs[role=tablist aria
 theater|analysis@1280x860|dom|div#activity-root > div|1
 theater|analysis@1280x860|dom|div#app > div.layout-frame|1
 theater|analysis@1280x860|dom|div.act-ctl > a[text]|1
-theater|analysis@1280x860|dom|div.act-ctl > button[text]|1
+theater|analysis@1280x860|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 theater|analysis@1280x860|dom|div.act-ctl > label[text]|3
+theater|analysis@1280x860|dom|div.act-ctl > span.muted[text]|1
 theater|analysis@1280x860|dom|div.act-ctl > span|1
 theater|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 theater|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 theater|analysis@1280x860|dom|div.act-lanehead > h2[text]|1
 theater|analysis@1280x860|dom|div.act-lanehead > small[text]|1
 theater|analysis@1280x860|dom|div.act-lanehead > span.sp|1
+theater|analysis@1280x860|dom|div.act-legend > span[text]|1
+theater|analysis@1280x860|dom|div.act-pad > div.act-legend|1
 theater|analysis@1280x860|dom|div.act-pad > div|1
 theater|analysis@1280x860|dom|div.act-phead > div|1
 theater|analysis@1280x860|dom|div.act-phead > span.act-live[text]|1
 theater|analysis@1280x860|dom|div.act-phead > span.sp|1
 theater|analysis@1280x860|dom|div.act-seg > button[aria-pressed=false text]|5
 theater|analysis@1280x860|dom|div.act-seg > button[aria-pressed=true text]|1
+theater|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+theater|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 theater|analysis@1280x860|dom|div.act-strip > div|4
 theater|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|4
 theater|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -15108,31 +15121,32 @@ theater|analysis@1280x860|focus|013|button "Now"
 theater|analysis@1280x860|focus|014|button "Work"
 theater|analysis@1280x860|focus|015|button "Starts"
 theater|analysis@1280x860|focus|016|button "Server"
-theater|analysis@1280x860|focus|017|button "Disks"
-theater|analysis@1280x860|focus|018|button.idle "All work Idle"
-theater|analysis@1280x860|focus|019|button.idle "Library Idle · ran 0 s ago"
-theater|analysis@1280x860|focus|020|button.idle "Analysis Idle Paused"
-theater|analysis@1280x860|focus|021|button.idle "Dolby Vision Idle"
-theater|analysis@1280x860|focus|022|button.idle "Preparing for playback Idle"
-theater|analysis@1280x860|focus|023|button.idle "Subtitles Idle"
-theater|analysis@1280x860|focus|024|button.idle "Housekeeping Idle"
-theater|analysis@1280x860|focus|025|a "measure now"
-theater|analysis@1280x860|focus|026|button "Resume analysis"
-theater|analysis@1280x860|focus|027|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-theater|analysis@1280x860|focus|028|select#act-an-readers "1 2 3 4 6 8"
-theater|analysis@1280x860|focus|029|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-theater|analysis@1280x860|focus|030|a "All analysis settings →"
-theater|analysis@1280x860|focus|031|button "Active 0"
-theater|analysis@1280x860|focus|032|button "Running 0"
-theater|analysis@1280x860|focus|033|button "Queued 0"
-theater|analysis@1280x860|focus|034|button "Blocked 0"
-theater|analysis@1280x860|focus|035|button "Failed 0"
-theater|analysis@1280x860|focus|036|button "Finished"
-theater|analysis@1280x860|focus|037|input "Search work by title, file or job ID"
-theater|analysis@1280x860|focus|038|select "Requested by"
-theater|analysis@1280x860|focus|039|button.ghost.sm "Expand all"
-theater|analysis@1280x860|focus|040|button.ghost.sm "Collapse all"
-theater|analysis@1280x860|focus|041|<wrap>
+theater|analysis@1280x860|focus|017|button.idle "All work Idle"
+theater|analysis@1280x860|focus|018|button.idle "Library Idle · ran 0 s ago"
+theater|analysis@1280x860|focus|019|button.idle "Analysis Idle Paused"
+theater|analysis@1280x860|focus|020|button.idle "Dolby Vision Idle"
+theater|analysis@1280x860|focus|021|button.idle "Preparing for playback Idle"
+theater|analysis@1280x860|focus|022|button.idle "Subtitles Idle"
+theater|analysis@1280x860|focus|023|button.idle "Housekeeping Idle"
+theater|analysis@1280x860|focus|024|a "measure now"
+theater|analysis@1280x860|focus|025|button "Run"
+theater|analysis@1280x860|focus|026|button "Drain"
+theater|analysis@1280x860|focus|027|button "Pause"
+theater|analysis@1280x860|focus|028|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+theater|analysis@1280x860|focus|029|select#act-an-readers "1 2 3 4 6 8"
+theater|analysis@1280x860|focus|030|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+theater|analysis@1280x860|focus|031|a "All analysis settings →"
+theater|analysis@1280x860|focus|032|button "Active 0"
+theater|analysis@1280x860|focus|033|button "Running 0"
+theater|analysis@1280x860|focus|034|button "Queued 0"
+theater|analysis@1280x860|focus|035|button "Blocked 0"
+theater|analysis@1280x860|focus|036|button "Failed 0"
+theater|analysis@1280x860|focus|037|button "Finished"
+theater|analysis@1280x860|focus|038|input "Search work by title, file or job ID"
+theater|analysis@1280x860|focus|039|select "Requested by"
+theater|analysis@1280x860|focus|040|button.ghost.sm "Expand all"
+theater|analysis@1280x860|focus|041|button.ghost.sm "Collapse all"
+theater|analysis@1280x860|focus|042|<wrap>
 theater|analysis@1280x860|req|GET /api/v1/activity/detail|2
 theater|analysis@1280x860|req|GET /api/v1/analysis/coverage|1
 theater|analysis@1280x860|req|GET /api/v1/cluster/jobs/overview|2
@@ -15143,7 +15157,7 @@ theater|analysis@1280x860|req|GET /api/v1/features|1
 theater|analysis@1280x860|req|GET /api/v1/me|1
 theater|analysis@1280x860|req|GET /api/v1/server|1
 theater|analysis@1280x860|req|GET /api/v1/settings|1
-theater|analysis@1280x860|req|POST /api/v1/analysis/reconcile|1
+theater|analysis@1280x860|req|POST /api/v1/analysis/reconcile|2
 theater|analysis@1280x860|req|POST /api/v1/analysis/reopen|1
 theater|analysis@390x780|dom|^ > div#app|1
 theater|analysis@390x780|dom|button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*] > span.lookword[text]|1
@@ -15173,20 +15187,25 @@ theater|analysis@390x780|dom|div#activity-root > div.act-tabs[role=tablist aria-
 theater|analysis@390x780|dom|div#activity-root > div|1
 theater|analysis@390x780|dom|div#app > div.layout-frame|1
 theater|analysis@390x780|dom|div.act-ctl > a[text]|1
-theater|analysis@390x780|dom|div.act-ctl > button[text]|1
+theater|analysis@390x780|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 theater|analysis@390x780|dom|div.act-ctl > label[text]|3
+theater|analysis@390x780|dom|div.act-ctl > span.muted[text]|1
 theater|analysis@390x780|dom|div.act-ctl > span|1
 theater|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 theater|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 theater|analysis@390x780|dom|div.act-lanehead > h2[text]|1
 theater|analysis@390x780|dom|div.act-lanehead > small[text]|1
 theater|analysis@390x780|dom|div.act-lanehead > span.sp|1
+theater|analysis@390x780|dom|div.act-legend > span[text]|1
+theater|analysis@390x780|dom|div.act-pad > div.act-legend|1
 theater|analysis@390x780|dom|div.act-pad > div|1
 theater|analysis@390x780|dom|div.act-phead > div|1
 theater|analysis@390x780|dom|div.act-phead > span.act-live[text]|1
 theater|analysis@390x780|dom|div.act-phead > span.sp|1
 theater|analysis@390x780|dom|div.act-seg > button[aria-pressed=false text]|5
 theater|analysis@390x780|dom|div.act-seg > button[aria-pressed=true text]|1
+theater|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+theater|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 theater|analysis@390x780|dom|div.act-strip > div|4
 theater|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|4
 theater|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -15253,38 +15272,39 @@ theater|analysis@390x780|focus|006|button "Now"
 theater|analysis@390x780|focus|007|button "Work"
 theater|analysis@390x780|focus|008|button "Starts"
 theater|analysis@390x780|focus|009|button "Server"
-theater|analysis@390x780|focus|010|button "Disks"
-theater|analysis@390x780|focus|011|button.idle "All work Idle"
-theater|analysis@390x780|focus|012|button.idle "Library Idle · ran 0 s ago"
-theater|analysis@390x780|focus|013|button.idle "Analysis Idle Paused"
-theater|analysis@390x780|focus|014|button.idle "Dolby Vision Idle"
-theater|analysis@390x780|focus|015|button.idle "Preparing for playback Idle"
-theater|analysis@390x780|focus|016|button.idle "Subtitles Idle"
-theater|analysis@390x780|focus|017|button.idle "Housekeeping Idle"
-theater|analysis@390x780|focus|018|a "measure now"
-theater|analysis@390x780|focus|019|button "Resume analysis"
-theater|analysis@390x780|focus|020|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-theater|analysis@390x780|focus|021|select#act-an-readers "1 2 3 4 6 8"
-theater|analysis@390x780|focus|022|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-theater|analysis@390x780|focus|023|a "All analysis settings →"
-theater|analysis@390x780|focus|024|button "Active 0"
-theater|analysis@390x780|focus|025|button "Running 0"
-theater|analysis@390x780|focus|026|button "Queued 0"
-theater|analysis@390x780|focus|027|button "Blocked 0"
-theater|analysis@390x780|focus|028|button "Failed 0"
-theater|analysis@390x780|focus|029|button "Finished"
-theater|analysis@390x780|focus|030|input "Search work by title, file or job ID"
-theater|analysis@390x780|focus|031|select "Requested by"
-theater|analysis@390x780|focus|032|button.ghost.sm "Expand all"
-theater|analysis@390x780|focus|033|button.ghost.sm "Collapse all"
-theater|analysis@390x780|focus|034|a "Home"
-theater|analysis@390x780|focus|035|a "Shared libraries"
-theater|analysis@390x780|focus|036|a "Live TV"
-theater|analysis@390x780|focus|037|a "Recordings"
-theater|analysis@390x780|focus|038|a "Library channels"
-theater|analysis@390x780|focus|039|a.on "Activity"
-theater|analysis@390x780|focus|040|a "Settings"
-theater|analysis@390x780|focus|041|<wrap>
+theater|analysis@390x780|focus|010|button.idle "All work Idle"
+theater|analysis@390x780|focus|011|button.idle "Library Idle · ran 0 s ago"
+theater|analysis@390x780|focus|012|button.idle "Analysis Idle Paused"
+theater|analysis@390x780|focus|013|button.idle "Dolby Vision Idle"
+theater|analysis@390x780|focus|014|button.idle "Preparing for playback Idle"
+theater|analysis@390x780|focus|015|button.idle "Subtitles Idle"
+theater|analysis@390x780|focus|016|button.idle "Housekeeping Idle"
+theater|analysis@390x780|focus|017|a "measure now"
+theater|analysis@390x780|focus|018|button "Run"
+theater|analysis@390x780|focus|019|button "Drain"
+theater|analysis@390x780|focus|020|button "Pause"
+theater|analysis@390x780|focus|021|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+theater|analysis@390x780|focus|022|select#act-an-readers "1 2 3 4 6 8"
+theater|analysis@390x780|focus|023|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+theater|analysis@390x780|focus|024|a "All analysis settings →"
+theater|analysis@390x780|focus|025|button "Active 0"
+theater|analysis@390x780|focus|026|button "Running 0"
+theater|analysis@390x780|focus|027|button "Queued 0"
+theater|analysis@390x780|focus|028|button "Blocked 0"
+theater|analysis@390x780|focus|029|button "Failed 0"
+theater|analysis@390x780|focus|030|button "Finished"
+theater|analysis@390x780|focus|031|input "Search work by title, file or job ID"
+theater|analysis@390x780|focus|032|select "Requested by"
+theater|analysis@390x780|focus|033|button.ghost.sm "Expand all"
+theater|analysis@390x780|focus|034|button.ghost.sm "Collapse all"
+theater|analysis@390x780|focus|035|a "Home"
+theater|analysis@390x780|focus|036|a "Shared libraries"
+theater|analysis@390x780|focus|037|a "Live TV"
+theater|analysis@390x780|focus|038|a "Recordings"
+theater|analysis@390x780|focus|039|a "Library channels"
+theater|analysis@390x780|focus|040|a.on "Activity"
+theater|analysis@390x780|focus|041|a "Settings"
+theater|analysis@390x780|focus|042|<wrap>
 theater|analysis@390x780|req|GET /api/v1/activity/detail|2
 theater|analysis@390x780|req|GET /api/v1/analysis/coverage|1
 theater|analysis@390x780|req|GET /api/v1/cluster/jobs/overview|2
@@ -15295,7 +15315,7 @@ theater|analysis@390x780|req|GET /api/v1/features|1
 theater|analysis@390x780|req|GET /api/v1/me|1
 theater|analysis@390x780|req|GET /api/v1/server|1
 theater|analysis@390x780|req|GET /api/v1/settings|1
-theater|analysis@390x780|req|POST /api/v1/analysis/reconcile|1
+theater|analysis@390x780|req|POST /api/v1/analysis/reconcile|2
 theater|analysis@390x780|req|POST /api/v1/analysis/reopen|1
 theater|auth@1280x860|dom|^ > div#app|1
 theater|auth@1280x860|dom|details.connectqr > img|1
@@ -16988,6 +17008,7 @@ theater|player@1280x860|dom|div#pindicator.pindicator[role=status aria-live=poli
 theater|player@1280x860|dom|div#player.player.watch-compact > div#pbar.pbar|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#pindicator.pindicator[role=status aria-live=polite]|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#pinfo.pinfo|1
+theater|player@1280x860|dom|div#player.player.watch-compact > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#ploading.on.ploading|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#pmenu.pmenu[role=menu]|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -16995,7 +17016,7 @@ theater|player@1280x860|dom|div#player.player.watch-compact > div#pskip.pskip|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#psurface.psurface[role=status aria-live=polite]|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#ptimeline.ptimeline|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#ptransport.ptransport|1
-theater|player@1280x860|dom|div#player.player.watch-compact > div#statsov.statsov|1
+theater|player@1280x860|dom|div#player.player.watch-compact > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 theater|player@1280x860|dom|div#player.player.watch-compact > video#video|1
 theater|player@1280x860|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 theater|player@1280x860|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -17023,8 +17044,6 @@ theater|player@1280x860|dom|div#ptransport.ptransport > button#pbquality.picon[a
 theater|player@1280x860|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 theater|player@1280x860|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 theater|player@1280x860|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-theater|player@1280x860|dom|div#statsov.statsov > div#statsbody.statsbody|1
-theater|player@1280x860|dom|div#statsov.statsov > div.statshd|1
 theater|player@1280x860|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 theater|player@1280x860|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 theater|player@1280x860|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -17053,10 +17072,6 @@ theater|player@1280x860|dom|div.row > button#apbtn.pbtn[text]|1
 theater|player@1280x860|dom|div.row > button#pbclose.pbtn[text]|1
 theater|player@1280x860|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 theater|player@1280x860|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-theater|player@1280x860|dom|div.statshd > button.statsx[aria-label=* text]|1
-theater|player@1280x860|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-theater|player@1280x860|dom|div.statshd > span#statstitle[text]|1
-theater|player@1280x860|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 theater|player@1280x860|dom|div.th-ctl > div.th-pop|2
 theater|player@1280x860|dom|div.th-pop > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
 theater|player@1280x860|dom|div.th-pop > button.ghost.profile.sm|1
@@ -17159,6 +17174,7 @@ theater|player@390x780|dom|div#pindicator.pindicator[role=status aria-live=polit
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pbar.pbar|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pindicator.pindicator[role=status aria-live=polite]|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pinfo.pinfo|1
+theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ploading.on.ploading|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pmenu.pmenu[role=menu]|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -17166,7 +17182,7 @@ theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ps
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#psurface.psurface[role=status aria-live=polite]|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptimeline.ptimeline|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptransport.ptransport|1
-theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.statsov|1
+theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > video#video|1
 theater|player@390x780|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 theater|player@390x780|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -17193,8 +17209,6 @@ theater|player@390x780|dom|div#ptransport.ptransport > button#pbquality.picon[ar
 theater|player@390x780|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 theater|player@390x780|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 theater|player@390x780|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-theater|player@390x780|dom|div#statsov.statsov > div#statsbody.statsbody|1
-theater|player@390x780|dom|div#statsov.statsov > div.statshd|1
 theater|player@390x780|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 theater|player@390x780|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 theater|player@390x780|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -17223,10 +17237,6 @@ theater|player@390x780|dom|div.row > button#apbtn.pbtn[text]|1
 theater|player@390x780|dom|div.row > button#pbclose.pbtn[text]|1
 theater|player@390x780|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 theater|player@390x780|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-theater|player@390x780|dom|div.statshd > button.statsx[aria-label=* text]|1
-theater|player@390x780|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-theater|player@390x780|dom|div.statshd > span#statstitle[text]|1
-theater|player@390x780|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 theater|player@390x780|dom|div.th-ctl > div.th-pop|2
 theater|player@390x780|dom|div.th-pop > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
 theater|player@390x780|dom|div.th-pop > button.ghost.profile.sm|1

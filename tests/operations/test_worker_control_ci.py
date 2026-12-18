@@ -48,9 +48,10 @@ class WorkerControlCiTests(unittest.TestCase):
         self.assertIn('git diff --name-only "$PR_BASE_SHA...$PR_HEAD_SHA"', selection)
         for path in (
             "crates/plurx-worker-control/*",
-            "crates/plurxd/src/library_work.rs",
-            "crates/plurxd/src/library_work/env.rs",
+            "crates/plurxd-app/src/library_work.rs",
+            "crates/plurxd-app/src/library_work/env.rs",
             "crates/plurxd/Cargo.toml",
+            "crates/plurxd-app/Cargo.toml",
             "Cargo.toml",
             "Cargo.lock",
             "rust-toolchain.toml",

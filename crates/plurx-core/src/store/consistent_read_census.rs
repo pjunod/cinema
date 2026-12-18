@@ -77,7 +77,9 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Access tokens (personal access tokens, key end dates) check shape and marker: two more.
     // Apply-path indexes check their shape and marker: two more.
     // The terminal history sweep checks its shape and marker: two more.
-    ("hiqlite.rs", 110),
+    // Command family dispatch checks its committed shape and marker: two more.
+    // DVR airing pagination checks the committed ordered index.
+    ("hiqlite.rs", 114),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -593,7 +595,10 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("custody_migration_settled", STARTUP),
     ("access_tokens_schema_version", STARTUP),
     ("analysis_history_sweep_schema_version", STARTUP),
+    ("background_job_dispatch_installed", STARTUP),
     ("apply_indexes_schema_version", STARTUP),
+    ("later_run_index_count", STARTUP),
+    ("has_dvr_recording_airing_index", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
     ("dv_m7_attempt_schema", STARTUP),

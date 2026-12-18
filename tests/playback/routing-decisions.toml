@@ -2,9 +2,9 @@ version = 1
 
 [[decisions]]
 id = "server.capability-profile"
-source = "crates/plurxd/src/http/stream.rs"
+source = "crates/plurxd-http/src/http/stream.rs"
 source_anchor = "fn profile(&self, now_ms: i64) -> playback::DeviceProfile"
-test = "crates/plurxd/src/http/stream/tests.rs"
+test = "crates/plurxd-http/src/http/stream/tests.rs"
 test_anchor = "explicit_dolby_vision_profiles_override_the_legacy_all_profiles_bit"
 
 # A learned client limit changes what is delivered — it turns a direct play
@@ -58,9 +58,9 @@ test_anchor = "a_blanket_dolby_vision_claim_is_not_a_claim_about_dual_layer"
 
 [[decisions]]
 id = "server.dolby-vision-convert-transport"
-source = "crates/plurxd/src/http/stream.rs"
+source = "crates/plurxd-http/src/http/stream.rs"
 source_anchor = "fn render_caps_with_conversion_transport("
-test = "crates/plurxd/src/http/tests.rs"
+test = "crates/plurxd-http/src/http/tests.rs"
 test_anchor = "android_dv_delivery_http_boundaries_bind_conversion_to_hls_and_narrow_progressive"
 
 [[decisions]]
@@ -79,9 +79,9 @@ test_anchor = "manual_quality_matrix_pins_auto_original_and_every_rung"
 
 [[decisions]]
 id = "server.execution-plan"
-source = "crates/plurxd/src/http/stream.rs"
+source = "crates/plurxd-http/src/http/stream.rs"
 source_anchor = "fn delivery_plan("
-test = "crates/plurxd/src/http/stream/tests.rs"
+test = "crates/plurxd-http/src/http/stream/tests.rs"
 test_anchor = "every_verdict_has_one_server_owned_execution_plan"
 
 [[decisions]]
@@ -93,30 +93,30 @@ test_anchor = "sdr_hev1_requires_copy_remux"
 
 [[decisions]]
 id = "server.hevc-delivery-transport"
-source = "crates/plurxd/src/http/stream.rs"
+source = "crates/plurxd-http/src/http/stream.rs"
 source_anchor = "pub(crate) fn hevc_copy_requires_hls("
-test = "crates/plurxd/src/http/stream/tests.rs"
+test = "crates/plurxd-http/src/http/stream/tests.rs"
 test_anchor = "minimal_hvcc_hvc1_only_requires_hls"
 
 [[decisions]]
 id = "server.selected-audio-compatibility"
-source = "crates/plurxd/src/http/stream.rs"
+source = "crates/plurxd-http/src/http/stream.rs"
 source_anchor = "fn set_selected_audio_default("
-test = "crates/plurxd/src/http/stream/tests.rs"
+test = "crates/plurxd-http/src/http/stream/tests.rs"
 test_anchor = "preferred_truehd_audio_is_transcoded_for_android_hdr_remux"
 
 [[decisions]]
 id = "server.apple-high-tier-master"
-source = "crates/plurxd/src/http/hls.rs"
+source = "crates/plurxd-http/src/http/hls.rs"
 source_anchor = "fn should_serve_high_tier_media_playlist("
-test = "crates/plurxd/src/http/hls/tests/chunk_06.rs"
+test = "crates/plurxd-http/src/http/hls/tests/chunk_06.rs"
 test_anchor = "high_tier_hevc_without_native_subtitles_uses_the_media_playlist"
 
 [[decisions]]
 id = "server.apple-high-tier-init"
-source = "crates/plurxd/src/http/hls.rs"
+source = "crates/plurxd-http/src/http/hls.rs"
 source_anchor = "fn normalize_high_tier_hevc_init("
-test = "crates/plurxd/src/http/hls/tests/chunk_06.rs"
+test = "crates/plurxd-http/src/http/hls/tests/chunk_06.rs"
 test_anchor = "high_tier_hdr_init_is_relabelled_for_apple_hls"
 
 [[decisions]]
@@ -142,44 +142,44 @@ test_anchor = "native_hls_text_and_burn_fallback_are_distinct"
 
 [[decisions]]
 id = "server.hdr-subtitle-burn-guard"
-source = "crates/plurxd/src/http/hls.rs"
+source = "crates/plurxd-http/src/http/hls.rs"
 source_anchor = "async fn burn_would_discard_this_session_hdr("
-test = "crates/plurxd/src/http/tests.rs"
+test = "crates/plurxd-http/src/http/tests.rs"
 test_anchor = "hls_create_refuses_hdr_downgrades_and_preserves_an_existing_sdr_plan"
 
 [[decisions]]
 id = "server.subtitle-segment-not-ready"
-source = "crates/plurxd/src/http/hls.rs"
+source = "crates/plurxd-http/src/http/hls.rs"
 source_anchor = "async fn await_window_publication<"
-test = "crates/plurxd/src/http/hls/tests/chunk_02.rs"
+test = "crates/plurxd-http/src/http/hls/tests/chunk_02.rs"
 test_anchor = "a_subtitle_segment_waits_out_a_live_window_and_no_longer"
 
 [[decisions]]
 id = "server.pgs-overlay"
-source = "crates/plurxd/src/http/pgs_overlay.rs"
+source = "crates/plurxd-http/src/http/pgs_overlay.rs"
 source_anchor = "pub async fn manifest("
-test = "crates/plurxd/src/http/tests.rs"
+test = "crates/plurxd-http/src/http/tests.rs"
 test_anchor = "pgs_overlay_contract_is_authenticated_typed_and_immutable"
 
 [[decisions]]
 id = "server.session-kind"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 source_anchor = "pub async fn create_session("
-test = "crates/plurxd/src/transcode/tests/chunk_07.rs"
+test = "crates/plurxd-media-core/src/transcode/tests/chunk_07.rs"
 test_anchor = "manager_reads_prefs_and_runs_session_lifecycle"
 
 [[decisions]]
 id = "server.live-playlist-window"
-source = "crates/plurxd/src/transcode/rolling/segment_index.rs"
+source = "crates/plurxd-media-core/src/transcode/rolling/segment_index.rs"
 source_anchor = "fn served_live_playlist("
-test = "crates/plurxd/src/transcode/tests/chunk_05.rs"
+test = "crates/plurxd-media-core/src/transcode/tests/chunk_05.rs"
 test_anchor = "retention_keeps_a_reload_margin_above_the_observed_fetch_lead"
 
 [[decisions]]
 id = "server.auto-rung"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 source_anchor = "pub async fn auto_height("
-test = "crates/plurxd/src/transcode/tests/chunk_02.rs"
+test = "crates/plurxd-media-core/src/transcode/tests/chunk_02.rs"
 test_anchor = "hardware_auto_preserves_a_four_k_av1_sdr_source"
 
 [[decisions]]
@@ -207,9 +207,9 @@ test_anchor = "legacy_h264_preferences_match_existing_encoder_routes"
 
 [[decisions]]
 id = "server.hdr-encoder-grade"
-source = "crates/plurxd/src/transcode/manager/plan.rs"
+source = "crates/plurxd-media-core/src/transcode/manager/plan.rs"
 source_anchor = "pub(super) async fn encoder_and_grade_for_with_preference("
-test = "crates/plurxd/src/transcode/tests/chunk_01.rs"
+test = "crates/plurxd-media-core/src/transcode/tests/chunk_01.rs"
 test_anchor = "the_hdr10_grade_is_refused_until_every_precondition_is_proved"
 
 [[decisions]]
@@ -221,9 +221,9 @@ test_anchor = "macos_processing_selects_only_proved_sdr_and_hdr10_surfaces"
 
 [[decisions]]
 id = "server.dv-processing-destination"
-source = "crates/plurxd/src/transcode/manager/candidates.rs"
+source = "crates/plurxd-media-core/src/transcode/manager/candidates.rs"
 source_anchor = "pub(super) fn processed_qualification_destination_with_ask("
-test = "crates/plurxd/src/http/hls/tests/chunk_06.rs"
+test = "crates/plurxd-http/src/http/hls/tests/chunk_06.rs"
 test_anchor = "reviewed_catalog_ingress_keeps_p81_scope_through_encode_and_reselection"
 
 [[decisions]]
@@ -235,9 +235,9 @@ test_anchor = "every_preference_combination_preserves_conversion_and_native_cons
 
 [[decisions]]
 id = "server.dv-reconstructed-encoder"
-source = "crates/plurxd/src/dv_runtime.rs"
+source = "crates/plurxd-media-core/src/dv_runtime.rs"
 source_anchor = "pub(crate) fn completed_window_encoder("
-test = "crates/plurxd/src/dv_segment.rs"
+test = "crates/plurxd-media-core/src/dv_segment.rs"
 test_anchor = "reconstructed_intel_preferences_use_only_proved_vaapi_output"
 
 [[decisions]]
@@ -249,9 +249,9 @@ test_anchor = "completed_window_report_binds_publication_without_pixel_checksum_
 
 [[decisions]]
 id = "server.dv-failed-episode"
-source = "crates/plurxd/src/vodencode.rs"
+source = "crates/plurxd-media-core/src/vodencode.rs"
 source_anchor = "pub(crate) fn failed(key: &DvDigest) -> bool"
-test = "crates/plurxd/src/vodencode.rs"
+test = "crates/plurxd-media-core/src/vodencode.rs"
 test_anchor = "failed_later_window_excludes_fresh_create_without_predecessor_fields"
 
 [[decisions]]

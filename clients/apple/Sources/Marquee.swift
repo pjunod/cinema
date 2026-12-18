@@ -108,7 +108,9 @@ struct MarqueePillRow: View {
 /// Direct Play (`ok`) · Direct Stream (`info`) · Transcode (`warn`, with its
 /// reason), read from the label the player already computes.
 struct MarqueePlaybackMethod: Equatable {
-    enum Kind: Equatable { case directPlay, directStream, transcode, offline }
+    /// `pending`: the server has not said yet how it will deliver (a Live TV
+    /// session before its plan); no method is claimed.
+    enum Kind: Equatable { case directPlay, directStream, transcode, offline, pending }
     let kind: Kind
     let reason: String?
 
@@ -130,6 +132,7 @@ struct MarqueePlaybackMethod: Equatable {
         case .directStream: return "Direct Stream"
         case .offline: return "Offline"
         case .transcode: return reason.map { "Transcode · \($0)" } ?? "Transcode"
+        case .pending: return "Waiting for the server"
         }
     }
 
@@ -139,13 +142,14 @@ struct MarqueePlaybackMethod: Equatable {
         case .directStream: return "arrow.triangle.2.circlepath"
         case .offline: return "arrow.down.circle.fill"
         case .transcode: return "exclamationmark.triangle.fill"
+        case .pending: return "clock"
         }
     }
 
     var role: StatusPalette.Role {
         switch kind {
         case .directPlay, .offline: return .ok
-        case .directStream: return .info
+        case .directStream, .pending: return .info
         case .transcode: return .warn
         }
     }
@@ -154,10 +158,24 @@ struct MarqueePlaybackMethod: Equatable {
 struct MarqueePlaybackMethodBadge: View {
     let method: MarqueePlaybackMethod
     var fontSize: CGFloat = MarqueeTVMetrics.secondary
+    /// Opens Playback info (design §3.1: where a layout shows the badge,
+    /// activating it opens the panel). Nil draws the badge as a label: the
+    /// tvOS player header is not in the remote's focus map.
+    var onActivate: (() -> Void)? = nil
 
     var body: some View {
+        if let onActivate {
+            Button(action: onActivate) { badge }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens Playback info")
+        } else {
+            badge
+        }
+    }
+
+    private var badge: some View {
         let tint = StatusPalette.onScrim(method.role)
-        Label(method.label, systemImage: method.symbol)
+        return Label(method.label, systemImage: method.symbol)
             .font(.system(size: fontSize, weight: .semibold))
             .lineLimit(1)
             .fixedSize()

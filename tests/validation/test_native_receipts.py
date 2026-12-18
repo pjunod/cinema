@@ -330,7 +330,8 @@ class NativeCaseReceiptTests(unittest.TestCase):
                     ('clients/apple/project.yml', b'\n  - path: "../../extra/F.swift"\n'),
                     ('clients/apple/project.yml', b'\npackages: {Extra: ../Extra}\n'),
                     ('clients/apple/project.yml', b'\npreBuildScripts: [{script: cat ../../extra/file}]\n'),
-                    ('Makefile', b'\napple-tv-navigation-test:\n\t@echo unreviewed\n')]:
+                    ('Makefile', b'\napple-tv-navigation-test:\n\t@echo unreviewed\n'),
+                    ('scripts/apple-tv-navigation-test', b'\nREQUIRED.append("Unreviewed/testJourney")\n')]:
                 with self.subTest(path=extended_path, extension=extension), self.assertRaisesRegex(
                         ReceiptError, '^Unreviewed native build specification: ' + extended_path.replace('.', '[.]') + '$'):
                     native.case_input_compatibility('original', 'current')
@@ -474,6 +475,33 @@ class NativeCaseReceiptTests(unittest.TestCase):
                 native.case_input_compatibility('old', 'new')
             with patch.object(native, 'git', side_effect=[trees[0], trees[1].replace('100644', '100755')]), \
                     self.assertRaises(ReceiptError):
+                native.case_input_compatibility('old', 'new')
+
+    def test_navigation_cases_accept_only_the_reviewed_make_help_transition(self):
+        before = b'reviewed previous Makefile'
+        after = b'reviewed current Makefile'
+        pair = tuple(hashlib.sha256(data).hexdigest() for data in (before, after))
+        trees = [f'100644 blob {oid}\tMakefile\0' for oid in ('a' * 40, 'b' * 40)]
+
+        def show(command, timeout):
+            revision, path = command[-1].split(':', 1)
+            self.assertEqual(path, 'Makefile')
+            return versions[revision]
+
+        with patch.object(native, 'regular_inputs'), \
+                patch.object(native, 'FAMILY_SPECS', {'tv_navigation': ['Makefile']}), \
+                patch.object(native, 'CASE_MAKEFILE_TRANSITION', pair), \
+                patch.dict(native.BUILD_SPECS, {'Makefile': pair[1]}), \
+                patch.object(native.subprocess, 'check_output', side_effect=show):
+            versions = {'old': before, 'new': after}
+            with patch.object(native, 'git', side_effect=trees):
+                self.assertEqual(native.case_input_compatibility('old', 'new'), set())
+            with patch.object(native, 'git', side_effect=list(reversed(trees))), self.assertRaises(ReceiptError):
+                native.case_input_compatibility('new', 'old')
+            with patch.object(native, 'git', return_value=trees[0]), self.assertRaises(ReceiptError):
+                native.case_input_compatibility('old', 'old')
+            versions['new'] += b'\nunreviewed recipe'
+            with patch.object(native, 'git', side_effect=trees), self.assertRaises(ReceiptError):
                 native.case_input_compatibility('old', 'new')
 
     def test_fixture_transitions_invalidate_only_their_affected_journeys(self):

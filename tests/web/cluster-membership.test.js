@@ -2070,7 +2070,7 @@ test("a refusal says the node answered; only silence says unreachable", () => {
 // identifier to an operator.
 test("every observation code the aggregator can emit has a sentence", () => {
   const source = fs.readFileSync(
-    path.join(__dirname, "../../crates/plurxd/src/http/cluster_operations.rs"),
+    path.join(__dirname, "../../crates/plurxd-http/src/http/cluster_operations.rs"),
     "utf8",
   );
   const arm = source.split("fn observation_error_class(")[1];
@@ -2858,6 +2858,7 @@ test("the web app calls only the cluster endpoints the node API ships", () => {
       "/cluster/jobs/<id>/prioritize",
       "/cluster/jobs/<id>/retry",
       "/cluster/jobs/<id>/run-on",
+      "/cluster/jobs/drain",
       "/cluster/jobs/overview",
       "/cluster/jobs/pause",
       "/cluster/jobs/retry-cause",

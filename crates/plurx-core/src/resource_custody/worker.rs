@@ -96,6 +96,8 @@ fn obligations(command: &Command) -> Vec<Uuid> {
         #[cfg(target_os = "linux")]
         Command::ClosePreviousDirect { claim, .. } => vec![claim.obligation],
         #[cfg(target_os = "linux")]
+        Command::ClosePreviousPlanning { claim, .. } => vec![claim.obligation],
+        #[cfg(target_os = "linux")]
         Command::RecoverRetainedS { proof, .. } => vec![proof.obligation_id()],
         #[cfg(target_os = "linux")]
         Command::RecoverActiveR { proof } => vec![proof.obligation_id()],
@@ -157,6 +159,11 @@ impl CustodyJournal {
         // original rows before restoring any current runtime accounting.
         #[cfg(target_os = "linux")]
         let snapshot = direct_exit::close_previous(&mut storage, &options, snapshot)?;
+        // A fixed planning graph lived entirely in its daemon's process graph.
+        // Close it only when that daemon was a PID namespace init and a later
+        // same-boot init proved the namespace destroyed (planning_exit.rs).
+        #[cfg(target_os = "linux")]
+        let snapshot = planning_exit::close_previous(&mut storage, &options, snapshot)?;
         #[cfg(target_os = "linux")]
         let recovery_candidates = snapshot
             .retained_assets
@@ -284,13 +291,20 @@ impl CustodyJournal {
     #[cfg(target_os = "linux")]
     pub(crate) fn take_recovery_candidates(
         &self,
+        indexed_quarantine: bool,
     ) -> Vec<(
         recovery::RetainedSImportClaim,
         recovery::PositivePreviousOwnerExit,
     )> {
         self.recovery_candidates
             .lock()
-            .map(|mut candidates| std::mem::take(&mut *candidates))
+            .map(|mut candidates| {
+                candidates
+                    .extract_if(.., |(claim, _)| {
+                        claim.is_indexed_quarantine() == indexed_quarantine
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     }
     #[cfg(target_os = "linux")]
@@ -570,7 +584,9 @@ impl CustodyJournal {
                     unreachable!("change constructs only a transition")
                 }
                 #[cfg(target_os = "linux")]
-                Command::RecoverActiveR { .. } | Command::ClosePreviousDirect { .. } => {
+                Command::RecoverActiveR { .. }
+                | Command::ClosePreviousDirect { .. }
+                | Command::ClosePreviousPlanning { .. } => {
                     unreachable!("change constructs only a transition")
                 }
             },
