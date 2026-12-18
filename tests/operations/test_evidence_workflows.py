@@ -283,14 +283,10 @@ class EvidenceWorkflowCase(unittest.TestCase):
             "`pull_request` `labeled` with `fast-lane`",
             "remove the label before",
         )
-        # `swarm/` and AGENTS.md carry none of these today, and they are in
-        # scope precisely so they still carry none tomorrow: the fleet reads
-        # its role prompts, not this repository's docs, and the harness plan
-        # records two separate occasions when a process change reached docs/
-        # and never reached swarm/.
+        # AGENTS.md carries none of these today, and it is in scope precisely
+        # so it still carries none tomorrow.
         candidates = [
             *ROOT.glob("docs/**/*.md"),
-            *ROOT.glob("swarm/*.txt"),
             ROOT / "AGENTS.md",
         ]
         offenders = []

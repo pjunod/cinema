@@ -646,7 +646,6 @@ class CatalogCase(unittest.TestCase):
                 "AGENTS.md",
                 "scripts/paperwork",
                 "scripts/ci-failures",
-                "swarm/builder.txt",
                 "docs/ci/PAPERWORK.md",
                 "tests/operations/doc-size-allowlist.txt",
             ),

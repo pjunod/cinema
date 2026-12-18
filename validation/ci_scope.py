@@ -199,7 +199,6 @@ RUST_EXEMPT_PATHS = (
     "clients/**",
     ".ignore",
     "AGENTS.md",
-    "swarm/*.txt",
     "scripts/paperwork",
     "scripts/pre-push",
     "scripts/outline",

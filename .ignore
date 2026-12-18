@@ -8,7 +8,6 @@
 
 # Local working directories that are not part of the repository.
 /Claude outputs/
-/swarm/*/
 /_stage_stats/
 /_to_delete/
 

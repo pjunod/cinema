@@ -377,7 +377,6 @@
         "crates/plurxd/src/web/library-channels.js",
         "crates/plurxd/src/web/pages/library-channels-page.js",
         "docs/**/*.md",
-        "swarm/*.txt",
         "AGENTS.md",
         "fuzz/**"
       ],
@@ -3852,14 +3851,6 @@
       "inputs": [
         "Cargo.toml",
         "spikes/hiqlite-m0/Cargo.toml"
-      ],
-      "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
-    },
-    {
-      "id_prefix": "operations:test_contracts.OperationsContractCase.test_swarm_runtime_keeps_network_quota_and_role_boundaries_explicit",
-      "inputs": [
-        "swarm/config.json",
-        "swarm/troubleshooter.txt"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
