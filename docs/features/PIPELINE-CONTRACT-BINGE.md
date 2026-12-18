@@ -2,7 +2,8 @@
 
 **Status:** phase 1 (signals) built; phase 2 (plans) being built: replicated plan tables,
 store, the consent rules and `holder` in the watch triggers, the `binge_status`
-client and plan-show poller, and the plan routes built; `binge_sync` and the screens proposed ·
+client and plan-show poller, the plan routes, `binge_sync`, the holder refresh and new-member
+history built; the screens proposed ·
 **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
 **Wire:** builds on the watched outbox of [INTEGRATION.md](../INTEGRATION.md) §5 · Curator's
 contract §4.8 and its ADR 0033 (binge plans)
@@ -96,7 +97,9 @@ nothing. `unwatched` comes only from a manual unmark.
   plan, on a show with an open plan.
   - It carries show ids, season, episode, `at`, `holder_ref` and `finished`.
   - It is sent at `started`, then at most every 24 h while their progress
-    moves, and with `finished: true` at the end.
+    moves, and with `finished: true` at the end (the 24 h refresh, and a
+    catch-up for a `started` sent before their `holder_ref` existed, are
+    built: see "Built (phase 2, sync)").
   - `holder_ref` is an HMAC of the plan id and the user, under a key cinema
     generates and keeps. It is stable per person and plan, and Curator cannot
     reverse it. It is stable per person, plan and setting epoch: it
@@ -113,13 +116,17 @@ nothing. `unwatched` comes only from a manual unmark.
     deleted (built). Like every plan event it carries the show's `kind`,
     `tmdb` and `imdb` besides `plan_id`.
   - **`binge_end`** comes from the requester or a cinema admin.
-- **`binge_sync`**, every 15 minutes per open plan: each member's watched
-  and skipped episodes, their watch-through in progress, their `from`, and
-  their `seq` for the show when the snapshot was built.
+- **`binge_sync`** (built), every 15 minutes per open plan: each member's
+  watched and skipped episodes, their watch-through in progress, their
+  `from`, and their highest `seq` when the snapshot was built.
   - Curator offloads an episode only when a snapshot under 1 hour old and the
     events agree.
   - An entry older than an applied event is ignored.
   - So a lost, late or stale message cannot delete anything.
+- **History for a new member** (built). When a person becomes an active
+  member, what they had already watched of the show from their `from` on is
+  sent as ordinary `watched` events under their new consent, so Curator's
+  window starts where they are, not at `from`.
 
 **Consent.**
 
@@ -250,10 +257,11 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
   rises in the same transaction as any change to "Send watch state to
   Curator", which also deletes every ref; refs computed under an older epoch
   are not written. Old refs are never finished; Curator lets them lapse.
-- **Rolling upgrades.** Each heartbeat advertises `binge_v1`. The poller
-  reads nothing while any node in the roster lacks it on its current
-  heartbeat. A rollback stops it and clears nothing. The connection test's
-  `"binge"` feature waits for `binge_sync` and the same check (PR5).
+- **Rolling upgrades.** Each heartbeat advertises `binge_v2` (`binge_v1`
+  before snapshots; no tagged build advertised it). The poller reads nothing
+  while any node in the roster lacks it on its current heartbeat. A rollback
+  stops it and clears nothing. The connection test's `"binge"` feature
+  uses the same check (see "Capability").
 
 **Built (phase 2, routes).** `crates/plurxd-http/src/http/binge.rs`
 (docs/API.md, "binge"), on binge object set version 3 (SQLite v165):
@@ -300,6 +308,55 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
   has no cinema start: its members join it with *Join*, and its requester
   is only known once the per-show read names them.
 
+**Built (phase 2, sync).** `crates/plurx-core/src/store/binge.rs` and
+`crates/plurxd-app/src/{binge,watched}.rs`, with no schema change (binge
+object set version 3, SQLite v165):
+
+- **Snapshots.** After each poll, while the last poll that read Curator
+  found plans (a poll that failed leaves that as it was), the lease owner
+  queues one `binge_sync` per open plan with an active member, in one
+  statement: each active member with a wire id, in wire id order, with
+  their highest `seq`, their `from`, and the regular episodes of the show
+  (season 0 left out; a show present as several items counts once) they
+  have watched, skipped in this membership and not watched, and are
+  watching through. At most one row per plan exists: a new one is queued
+  once the last is 14 minutes old, whatever became of it, and a plan that
+  left the mirror takes its row. The row has no `user_ref`, so it waits
+  behind no one's lane; `consent` is `member`.
+- **Delivery.** A snapshot is sent as written only while it is still true:
+  its plan is open and everyone it names is still an active member, by the
+  same wire id, with no event newer than its `seq` (that is also its
+  consent check). One that stopped being true is not sent and not failed:
+  it is replaced by a fresh one in one transaction. `200 {"matched":
+  false}` settles it `ok` (nothing is recorded as delivered by a snapshot)
+  and wakes the poller; failures are those of any row.
+- **Holder refresh.** In the same pass, a `holder` (the trigger's body and
+  lane) is queued for an episode someone outside the show's plans is
+  watching through, progress in the last 21 days, when none was ever
+  queued (their `started` came before their `holder_ref`), or when the last
+  is 24 hours old and their progress moved since. A repeat, or a second
+  lease owner, queues nothing.
+- **Holder refs** are merged, not replaced: the set computed for every user
+  and open plan is compared with the stored refs, and only the missing ones
+  are inserted (none, nothing is written), so a set computed before another
+  node created a user never removes that user's ref.
+- **History.** The poller's activation of a `requested` member queues,
+  before the activation in the same transaction, one `watched` (`source:
+  mark`, at the watch's time) per regular episode at or after their `from`
+  they have watched, then a `started` for each they are watching again,
+  each with the next `seq`, `consent = 'member'`. Episodes before `from`
+  are not sent. A member already sent under "Send watch state to Curator"
+  gets them again with newer `seq`; Curator applies the same state.
+- **Unsupported Curator (known limit).** While the last poll says Curator
+  has no plans, nothing new is built and no holder is refreshed, but the
+  mirror is kept, so member and holder rows the triggers write are still
+  sent (the recipient and data the member agreed to). Closing a mirror row
+  no supported read has confirmed for 21 days is for the owner to decide.
+- **Backups (known limit).** A snapshot carries each member's highest
+  counter. After restoring an older backup that is below what Curator
+  applied until the person's next event, so Curator ignores their entry and
+  offloads that need them wait.
+
 ## What cinema reads (`binge_status`)
 
 `binge_status` is a direct call to curator's webhook, not on the outbox. It
@@ -343,11 +400,13 @@ All of it renders from `binge_status`; cinema computes no window.
 
 ## Capability
 
-The connection test's `features` gains `"binge"` once this server sends the
-identity fields, `started` and `unwatched` under the outbox rules above, and
-`holder` and `binge_sync`. Curator offers binge controls for a connection
-only then, as advice, never a gate. Rollout: every cinema node first, then
-curator.
+The connection test's `features` gains `"binge"` (built) while this server
+sends the identity fields, `started` and `unwatched` under the outbox rules
+above, and `holder` and `binge_sync`: every node in the cluster advertises
+`binge_v2` on its current heartbeat (so whichever holds the outbox lease
+builds snapshots) and the Curator webhook is set. Mid-upgrade or unpaired,
+it is left out. Curator offers binge controls for a connection only then,
+as advice, never a gate. Rollout: every cinema node first, then curator.
 
 ## Not in this contract
 
