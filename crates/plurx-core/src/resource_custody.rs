@@ -691,6 +691,8 @@ enum Command {
     ClosePreviousBootEndedS {
         claim: reboot_exit::Claim,
         proof: recovery::PositivePreviousBootEnd,
+    },
+    #[cfg(target_os = "linux")]
     ClosePreviousRollingCopyReaders {
         claim: rolling_copy_reader_exit::Claim,
         proof: recovery::PositivePreviousNamespaceExtinction,

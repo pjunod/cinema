@@ -11,9 +11,9 @@
 //! It only ever disposes: output from an earlier boot is never served, since
 //! the same-boot import that would revalidate it for readers cannot run.
 //!
-//! The configured root must still be the recorded directory before a missing
-//! output directory counts as removed; an unmounted or recreated root leaves
-//! the obligation held. Files are verified first and only then unlinked, so a
+//! The configured root must still be the recorded directory, inside its
+//! parent's filesystem, before a missing output directory counts as removed;
+//! an unmounted, remounted or recreated root leaves the obligation held. Files are verified first and only then unlinked, so a
 //! crash part way leaves a subset that the next startup finishes.
 use super::*;
 use crate::resource_custody::codec_v2 as v2;
@@ -139,6 +139,21 @@ struct Expected {
     files: BTreeMap<String, (u64, u64)>,
 }
 
+/// True when `root` is a filesystem's top directory (or `/`), or its parent
+/// cannot be read: its inode then says nothing about which disk it is.
+fn root_is_mount_point(dir: &OwnedFd, root: &libc::stat) -> bool {
+    let Some(parent_name) = CString::new("..").ok() else {
+        return true;
+    };
+    let Ok(parent) = open_directory_at(dir.as_raw_fd(), &parent_name) else {
+        return true;
+    };
+    let Some(parent) = stat_fd(&parent) else {
+        return true;
+    };
+    parent.st_dev != root.st_dev || parent.st_ino == root.st_ino
+}
+
 #[allow(clippy::unnecessary_cast)]
 fn dispose(expected: &Expected) -> Disposal {
     let Ok(mut dir) = std::fs::File::open("/").map(OwnedFd::from) else {
@@ -164,7 +179,16 @@ fn dispose(expected: &Expected) -> Disposal {
     };
     let child = match open_directory_at(dir.as_raw_fd(), &child_name) {
         Ok(child) => child,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Disposal::Removed,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A mount point's inode is fixed per filesystem type, so another
+            // disk mounted there matches the recorded root inode. Only a root
+            // inside its parent's filesystem proves the output is gone.
+            return if root_is_mount_point(&dir, &root) {
+                Disposal::Held
+            } else {
+                Disposal::Removed
+            };
+        }
         Err(_) => return Disposal::Held,
     };
     let Some(child_stat) = stat_fd(&child) else {

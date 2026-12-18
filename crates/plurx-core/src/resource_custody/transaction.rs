@@ -969,6 +969,7 @@ pub(super) fn fingerprint(command: &Command) -> Result<String, CustodyError> {
         Command::ClosePreviousPlanning { claim, proof } => planning_exit::fingerprint(claim, proof),
         #[cfg(target_os = "linux")]
         Command::ClosePreviousBootEndedS { claim, proof } => reboot_exit::fingerprint(claim, proof),
+        #[cfg(target_os = "linux")]
         Command::ClosePreviousRollingCopyReaders { claim, .. } => {
             scratch::bootstrap::reader_extinction_fingerprint(
                 claim.obligation,
@@ -1123,6 +1124,8 @@ pub(super) fn execute(
             #[cfg(target_os = "linux")]
             Command::ClosePreviousBootEndedS { claim, proof } => {
                 reboot_exit::close(&tx, &storage.witness, owner, operation.id, claim, proof)?
+            }
+            #[cfg(target_os = "linux")]
             Command::ClosePreviousRollingCopyReaders { claim, proof } => {
                 scratch::bootstrap::close_previous_readers(
                     &tx,

@@ -105,6 +105,7 @@ fn obligations(command: &Command) -> Vec<Uuid> {
         Command::ClosePreviousPlanning { claim, .. } => vec![claim.obligation],
         #[cfg(target_os = "linux")]
         Command::ClosePreviousBootEndedS { claim, .. } => vec![claim.obligation],
+        #[cfg(target_os = "linux")]
         Command::ClosePreviousRollingCopyReaders { claim, .. } => vec![claim.obligation],
         #[cfg(target_os = "linux")]
         Command::RecoverRetainedS { proof, .. } => vec![proof.obligation_id()],
@@ -647,7 +648,7 @@ impl CustodyJournal {
                 Command::RecoverActiveR { .. }
                 | Command::ClosePreviousDirect { .. }
                 | Command::ClosePreviousPlanning { .. }
-                | Command::ClosePreviousBootEndedS { .. } => {
+                | Command::ClosePreviousBootEndedS { .. }
                 | Command::ClosePreviousRollingCopyReaders { .. } => {
                     unreachable!("change constructs only a transition")
                 }

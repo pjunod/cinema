@@ -130,6 +130,22 @@ fn boot_ended_disposal_needs_the_recorded_root_before_calling_output_gone() {
     assert!(moved.join("asset").join("init.mp4").exists());
 }
 
+#[test]
+fn boot_ended_disposal_never_calls_output_gone_under_a_mount_point() {
+    // A filesystem's top directory has the same inode on every disk of its
+    // type, so a different disk mounted at the root would match it. `/` is
+    // always such a directory: a missing child there stays held.
+    let root = std::fs::metadata("/").expect("root");
+    let expected = Expected {
+        components: Vec::new(),
+        child_component: format!("plurx-absent-{}", Uuid::new_v4().simple()),
+        root_inode: root.ino(),
+        child_inode: 1,
+        files: BTreeMap::new(),
+    };
+    assert_eq!(dispose(&expected), Disposal::Held);
+}
+
 fn owner(boot: Uuid, node: &str) -> OwnerIdentity {
     OwnerIdentity {
         owner_id: Uuid::new_v4(),
