@@ -4,7 +4,9 @@
 store, the consent rules and `holder` in the watch triggers, the `binge_status`
 client and plan-show poller, the plan routes, `binge_sync`, the holder refresh and new-member
 history built; the screens' server reads (people, local show ids, `me`, the
-`binging` Home key) built, the screens proposed ·
+`binging` Home key) built; the web screens built (the show strip, episode badges, Skip, the
+start and join dialogs, the Binging Home rail and the player's Up next card, on provisional
+copy in `tests/contracts/binge/copy.json`); the native screens proposed ·
 **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
 **Wire:** builds on the watched outbox of [INTEGRATION.md](../INTEGRATION.md) §5 · Curator's
 contract §4.8 and its ADR 0033 (binge plans)
