@@ -444,6 +444,35 @@ struct PlayerOverlayVisibility: Equatable {
 struct PlayerFrame: Equatable {
     var size: CGSize = .zero
     var safeTop: CGFloat = 0
+    /// The chrome is laid out inside the safe area while the panel is placed
+    /// in full-screen coordinates; these turn a panel edge into a chrome inset.
+    var safeBottom: CGFloat = 0
+    var safeTrailing: CGFloat = 0
+}
+
+extension View {
+    /// Reports the space this player is offered, never the size of what it
+    /// draws. Playback info is laid out from this frame, and the chrome it
+    /// insets can be taller than the room left beside the panel; measuring
+    /// the content would feed that overflow back as a larger frame, a larger
+    /// panel and more overflow, so the update never converged (the iPhone
+    /// froze on Info and the watchdog killed it on close). A clear layer
+    /// takes exactly the proposal, whatever the content does.
+    func reportsPlayerFrame(_ action: @escaping (PlayerFrame) -> Void) -> some View {
+        // The clear layer is the base and the player its overlay: a ZStack
+        // would size to its largest child and hand that back to the layer.
+        Color.clear
+            .onGeometryChange(for: PlayerFrame.self) { proxy in
+                PlayerFrame(size: CGSize(width: proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing,
+                                         height: proxy.size.height + proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom),
+                            safeTop: proxy.safeAreaInsets.top,
+                            safeBottom: proxy.safeAreaInsets.bottom,
+                            safeTrailing: proxy.safeAreaInsets.trailing)
+            } action: { action($0) }
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
+            .overlay(alignment: .topLeading) { self }
+    }
 }
 
 enum PlayerNaturalEndAction: Equatable {
@@ -978,26 +1007,7 @@ struct PlayerView: View {
                     failureView
                 } else {
                     if overlayVisibility.controls {
-                        VStack(spacing: 0) {
-                            HStack(alignment: .top) {
-                                #if os(iOS)
-                                closeButton
-                                #else
-                                if marqueeChrome { marqueePlaybackHeader }
-                                #endif
-                                Spacer()
-                            }
-                            Spacer()
-                            playbackControls
-                                #if os(tvOS)
-                                // Playback info is a modal surface on the TV.
-                                // Keep the remote inside its visible Done action
-                                // instead of letting focus escape to dimmed
-                                // transport controls behind the panel.
-                                .disabled(showStats)
-                                #endif
-                        }
-                        .padding(20)
+                        playerChrome
                         #if os(iOS)
                         // The transport stays live beside the panel, clear of it.
                         .padding(playbackInfoChromeInsets)
@@ -1218,11 +1228,7 @@ struct PlayerView: View {
             // The pin belongs to one playback (design §3): the next file starts unpinned.
             stripPinned = false
         }
-        .onGeometryChange(for: PlayerFrame.self) { proxy in
-            PlayerFrame(size: CGSize(width: proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing,
-                                     height: proxy.size.height + proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom),
-                        safeTop: proxy.safeAreaInsets.top)
-        } action: { playerFrame = $0 }
+        .reportsPlayerFrame { playerFrame = $0 }
         .onChange(of: controller.isPlaying) { _, _ in revealControls() }
         #if os(iOS)
         .onChange(of: controller.currentSessionId) { _, _ in enhancementStagesOpen = false }
@@ -1359,6 +1365,87 @@ struct PlayerView: View {
         if surface.isDemoted { return fault.title ?? fault.detail }
         return fault.detail ?? fault.title
     }
+
+    /// The player's chrome. With the phone's bottom sheet open it has only
+    /// the picture strip above the sheet; when the full chrome does not fit
+    /// there, the compact form keeps the transport live (design §3, portrait
+    /// sheet). The choice is SwiftUI's own fit test against the offered strip,
+    /// never a measurement fed back into the layout.
+    @ViewBuilder private var playerChrome: some View {
+        #if os(iOS)
+        if showStats && playbackInfoLayout.surface == .sheet {
+            ViewThatFits(in: .vertical) {
+                fullPlayerChrome
+                compactPlayerChrome
+            }
+        } else {
+            fullPlayerChrome
+        }
+        #else
+        fullPlayerChrome
+        #endif
+    }
+
+    private var fullPlayerChrome: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .top) {
+                #if os(iOS)
+                closeButton
+                #else
+                if marqueeChrome { marqueePlaybackHeader }
+                #endif
+                Spacer()
+            }
+            Spacer()
+            playbackControls
+                #if os(tvOS)
+                // Playback info is a modal surface on the TV.
+                // Keep the remote inside its visible Done action
+                // instead of letting focus escape to dimmed
+                // transport controls behind the panel.
+                .disabled(showStats)
+                #endif
+        }
+        .padding(20)
+    }
+
+    #if os(iOS)
+    /// Close and Info, the core transport and the timeline: what fits the
+    /// picture strip of a wide film. Like all chrome beside an open panel it
+    /// stays while the sheet is open (input contract §7). The title and
+    /// synopsis are the sheet's Overview; the option menus return when the
+    /// sheet closes.
+    private var compactPlayerChrome: some View {
+        VStack(spacing: 4) {
+            HStack(alignment: .center) {
+                closeButton
+                Spacer()
+                statsButton
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                skipBackButton
+                playPauseButton
+                skipForwardButton
+            }
+            .frame(maxWidth: .infinity)
+            Spacer(minLength: 0)
+            if controller.knownDurationMs > 0 {
+                HStack(spacing: 10) {
+                    playbackTimeLabel(Int(isScrubbing ? scrubMs : Double(controller.currentMs)))
+                    touchProgressSlider
+                    playbackTimeLabel(controller.knownDurationMs)
+                }
+                .font(.system(.caption, design: .monospaced))
+            }
+        }
+        .font(.body)
+        .buttonStyle(IOSPlayerControlButtonStyle())
+        .foregroundStyle(.white)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+    }
+    #endif
 
     #if os(iOS)
     private var playerSystemOverlayPreferences: PlayerSystemOverlayPreferences {
@@ -1584,8 +1671,10 @@ struct PlayerView: View {
         guard showStats else { return EdgeInsets() }
         let layout = playbackInfoLayout
         switch layout.surface {
-        case .sheet: return EdgeInsets(top: 0, leading: 0, bottom: layout.panel.height, trailing: 0)
-        default: return EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: layout.panel.width)
+        case .sheet:
+            return EdgeInsets(top: 0, leading: 0, bottom: max(0, layout.panel.height - playerFrame.safeBottom), trailing: 0)
+        default:
+            return EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: max(0, layout.panel.width - playerFrame.safeTrailing))
         }
     }
     #endif
