@@ -2925,3 +2925,49 @@ to = "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs"
 [[moves]]
 from = "crates/plurxd/src/http/shared_start_qualifier/clients/"
 to = "crates/plurxd-http/src/http/shared_start_qualifier/clients/"
+
+# The root layout cleanup (2026-12-18): root folders and files moved, not split.
+
+[[moves]]
+from = "Dockerfile.media-runtime"
+to = "docker/Dockerfile.media-runtime"
+
+[[moves]]
+from = "Dockerfile.pi"
+to = "docker/Dockerfile.pi"
+
+[[moves]]
+from = "Dockerfile.rust-gate"
+to = "docker/Dockerfile.rust-gate"
+
+[[moves]]
+from = "Dockerfile.store-shard"
+to = "docker/Dockerfile.store-shard"
+
+[[moves]]
+from = "Dockerfile.store-shard-runtime"
+to = "docker/Dockerfile.store-shard-runtime"
+
+[[moves]]
+from = "plurx.example.toml"
+to = "deploy/plurx.example.toml"
+
+[[moves]]
+from = "STATUS.md"
+to = "docs/status/STATUS.md"
+
+[[moves]]
+from = "status.d/"
+to = "docs/status/"
+
+[[moves]]
+from = "brand/"
+to = "docs/brand/"
+
+[[moves]]
+from = "spikes/"
+to = "tests/workspaces/"
+
+[[moves]]
+from = "verification/"
+to = "formal/"

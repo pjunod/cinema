@@ -673,6 +673,8 @@ paths = [
   "crates/plurx-core/tests/fixtures/fragment-prune-worst.sql",
   "crates/plurx-core/tests/support/subtitle_jobs.rs",
   "tests/workspaces/hiqlite-m0/{Cargo.toml,Cargo.lock,src/lib.rs,tests/hiqlite_m0.rs}",
+  "tests/workspaces/hiqlite-m0/clippy.toml",
+  "tests/workspaces/README.md",
   "rust-toolchain.toml",
 ]
 checks = ["rust-gate", "rust-gate-ci", "unit-core"]
@@ -2103,6 +2105,7 @@ paths = [
   "scripts/install-linux-source-runtime",
   "scripts/bootstrap-formal-toolchain",
   "scripts/check-formal",
+  "formal/README.md",
   "formal/durable-jobs/**",
   "formal/operation-progress/**",
   "formal/worker-refinement/**",
@@ -2485,6 +2488,7 @@ paths = [
   "crates/plurxd-media-core/src/subtitle_text_translation/mod.rs",
   "crates/plurxd-media-core/src/subtitle_text_translation/text.rs",
   "crates/plurxd-media-core/src/subtitle_text_translation/tokenizer.rs",
+  "tests/workspaces/tokenizer-backends/**",
   "crates/plurxd-media-core/src/subtitle_text_translation/weights.rs",
   "crates/plurxd-media-core/src/subtitle_text_translation/weights-layout.json",
   "scripts/subtitle-text-weight-layout.py",
