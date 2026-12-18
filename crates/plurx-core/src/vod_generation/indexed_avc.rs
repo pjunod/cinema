@@ -25,6 +25,7 @@ pub(crate) struct IndexedAvc {
 }
 
 impl IndexedAvc {
+    /// Built by the Linux finite indexed command and portable pump tests.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn new(
         plan: SegmentPlan,

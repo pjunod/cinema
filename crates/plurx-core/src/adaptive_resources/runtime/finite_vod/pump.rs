@@ -46,8 +46,8 @@ pub struct SoftwareAvcPumpPlan {
 
 enum PumpMode {
     Encoded(EncodedPumpPlan),
-    // The portable pump can execute either plan. Only Linux and the
-    // cross-platform pump tests construct an indexed plan.
+    // The portable pump matches both modes. Only the Linux finite command
+    // (compile_indexed_one_entry) and cross-platform tests build indexed plans.
     #[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))]
     Indexed(IndexedAvc),
 }
