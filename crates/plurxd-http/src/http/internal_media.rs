@@ -685,13 +685,31 @@ pub(crate) async fn subtitle_range(
     }
     let _peer_claim = PeerClaim(peer);
     let request = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    // Serving a peer's range is spare-capacity work: one CPU thread as a
+    // companion, refused while a viewer here waits. A refusal is the same 429
+    // as a busy worker, and the peer extracts its own window instead. The
+    // thread is held until this request's ffmpeg children are reaped.
+    let Some(cpu) = plurxd_admission::request_helpers::admit_companion_helper(
+        &state.transcode.admissions(),
+        state.transcode.software_budget().await,
+        tokio::time::Instant::now() + SUBTITLE_RANGE_CPU_WAIT,
+    )
+    .await
+    else {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    };
+    let keeper: std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =
+        plurxd_admission::request_helpers::HelperPermitKeeper::new(cpu);
     let answer = tokio::time::timeout(
         crate::subtitle_ranges::WORK_BUDGET,
-        crate::subtitle_ranges::execute(
-            state.store.as_ref(),
-            &state.node_id,
-            &state.subs_dir,
-            request,
+        plurx_core::process::bounded::with_original_work_keeper(
+            keeper,
+            crate::subtitle_ranges::execute(
+                state.store.as_ref(),
+                &state.node_id,
+                &state.subs_dir,
+                request,
+            ),
         ),
     )
     .await
@@ -703,6 +721,9 @@ pub(crate) async fn subtitle_range(
     let body = serde_json::to_vec(&answer).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     signed_peer_json(&state, &headers, crate::subtitle_ranges::PATH, body)
 }
+
+/// How long a peer's subtitle range request waits for a CPU thread here.
+const SUBTITLE_RANGE_CPU_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn signed_peer_json(
     state: &AppState,

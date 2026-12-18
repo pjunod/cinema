@@ -500,25 +500,31 @@ pub async fn ensure_vtt_with_store(
     }
     let claim = FlightClaim::of(stored, work.class);
     let stored = stored.clone();
-    ensure_vtt_with(dir, file, index, claim, move |tmp, file, index| async move {
-        let request = stored.foreground_source_request(&file, "subtitle-sidecar");
-        crate::source_custody::with_request(request, async {
-            // A cue-indexed track is read here in a few reads per subtitle,
-            // without waiting on a queued cluster job — the wait that left large
-            // remuxes without subtitles for the length of a source pass. It also
-            // answers on the same rebased timeline as the local demux, where a
-            // cluster-published track is on the source's raw one.
-            if extract_vtt_without_demux(&tmp, &file, index, work).await? {
-                return Ok(());
-            }
-            match cluster_vtt_into(&tmp, &file, index, &stored).await {
-                Ok(true) => Ok(()),
-                Ok(false) => extract_vtt_by_demux(&tmp, &file, index, work).await,
-                Err(reason) => Err(reason),
-            }
-        })
-        .await
-    })
+    ensure_vtt_with(
+        dir,
+        file,
+        index,
+        claim,
+        move |tmp, file, index| async move {
+            let request = stored.foreground_source_request(&file, "subtitle-sidecar");
+            crate::source_custody::with_request(request, async {
+                // A cue-indexed track is read here in a few reads per subtitle,
+                // without waiting on a queued cluster job — the wait that left large
+                // remuxes without subtitles for the length of a source pass. It also
+                // answers on the same rebased timeline as the local demux, where a
+                // cluster-published track is on the source's raw one.
+                if extract_vtt_without_demux(&tmp, &file, index, work).await? {
+                    return Ok(());
+                }
+                match cluster_vtt_into(&tmp, &file, index, &stored).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => extract_vtt_by_demux(&tmp, &file, index, work).await,
+                    Err(reason) => Err(reason),
+                }
+            })
+            .await
+        },
+    )
     .await
 }
 
@@ -1264,7 +1270,8 @@ pub(crate) async fn ensure_burn_file(
 ///
 /// `class` is the caller's: a session start that joins the flight for
 /// [`SIDECAR_JOIN_BUDGET`] passes realtime. A flight already running keeps
-/// the class of the caller that started it.
+/// its starter's ffmpeg class; a realtime joiner raises only its CPU
+/// admission to foreground.
 pub(crate) async fn ensure_burn_source(
     dir: &Path,
     file: &MediaFile,
@@ -2536,20 +2543,26 @@ pub async fn warm_vtt_with_store(
     }
     let claim = FlightClaim::of(stored, SUBTITLE_WARM_UP.class);
     let stored = stored.clone();
-    warm_vtt_with(dir, file, index, claim, move |tmp, file, index| async move {
-        let request = stored.foreground_source_request(&file, "subtitle-warmup");
-        crate::source_custody::with_request(request, async {
-            if extract_vtt_without_demux(&tmp, &file, index, SUBTITLE_WARM_UP).await? {
-                return Ok(());
-            }
-            match cluster_vtt_into(&tmp, &file, index, &stored).await {
-                Ok(true) => Ok(()),
-                Ok(false) => extract_vtt_by_demux(&tmp, &file, index, SUBTITLE_WARM_UP).await,
-                Err(reason) => Err(reason),
-            }
-        })
-        .await
-    })
+    warm_vtt_with(
+        dir,
+        file,
+        index,
+        claim,
+        move |tmp, file, index| async move {
+            let request = stored.foreground_source_request(&file, "subtitle-warmup");
+            crate::source_custody::with_request(request, async {
+                if extract_vtt_without_demux(&tmp, &file, index, SUBTITLE_WARM_UP).await? {
+                    return Ok(());
+                }
+                match cluster_vtt_into(&tmp, &file, index, &stored).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => extract_vtt_by_demux(&tmp, &file, index, SUBTITLE_WARM_UP).await,
+                    Err(reason) => Err(reason),
+                }
+            })
+            .await
+        },
+    )
     .await;
 }
 
@@ -2601,7 +2614,16 @@ where
     Fut: Future<Output = Result<(), String>> + Send + 'static,
 {
     let cached = vtt_path(dir, file, index);
-    ensure_vtt_at(cached, dir, file, index, ExtractionLimits::default(), claim, extract).await
+    ensure_vtt_at(
+        cached,
+        dir,
+        file,
+        index,
+        ExtractionLimits::default(),
+        claim,
+        extract,
+    )
+    .await
 }
 
 /// One extraction per cache key. The extraction itself lives in an owned
@@ -2690,9 +2712,7 @@ tokio::task_local! {
 /// around the step alone, so the child it spawns carries it to its reaper
 /// and the thread comes back only once that child is reaped. A refusal is a
 /// pending answer, never a failure to remember.
-async fn on_flight_thread<T>(
-    step: impl Future<Output = Result<T, String>>,
-) -> Result<T, String> {
+async fn on_flight_thread<T>(step: impl Future<Output = Result<T, String>>) -> Result<T, String> {
     let Ok(threads) = FLIGHT_THREADS.try_with(Clone::clone) else {
         return step.await;
     };
@@ -2708,7 +2728,9 @@ async fn on_flight_thread<T>(
     )
     .await
     else {
-        return Err(sidecar_pending_error("waiting for a CPU thread for this track"));
+        return Err(sidecar_pending_error(
+            "waiting for a CPU thread for this track",
+        ));
     };
     let keeper: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =
         plurxd_admission::request_helpers::HelperPermitKeeper::new(permit);
@@ -2776,17 +2798,39 @@ where
                 limits,
                 extract,
             );
-            let result = match claim {
-                Some(claim) => {
-                    let threads = FlightThreads {
-                        claim,
-                        flight: Arc::clone(&flight_for_task),
-                        wait: limits.admission_wait,
-                    };
-                    FLIGHT_THREADS.scope(threads, publish).await
+            let flight_for_work = Arc::clone(&flight_for_task);
+            let work = async move {
+                match claim {
+                    Some(claim) => {
+                        let threads = FlightThreads {
+                            claim,
+                            flight: flight_for_work,
+                            wait: limits.admission_wait,
+                        };
+                        FLIGHT_THREADS.scope(threads, publish).await
+                    }
+                    None => publish.await,
                 }
-                None => publish.await,
             };
+            // A panic in the extractor or the publish must still settle the
+            // flight: otherwise the key stays registered and every later
+            // caller waits out its join budget until restart. The panic hook
+            // has already reported it; the flight answers pending, unmemoized,
+            // so the next request starts a fresh one.
+            let result =
+                match futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(work))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(_) => {
+                        tracing::warn!(
+                            file_id = file.id,
+                            index,
+                            "subtitle extraction panicked; the next request retries"
+                        );
+                        Err(sidecar_pending_error("the extraction stopped unexpectedly"))
+                    }
+                };
             match &result {
                 Ok(_) => {
                     tracing::info!(
@@ -2894,6 +2938,7 @@ async fn ensure_window_owned<F, Fut>(
     file: &MediaFile,
     index: i64,
     limits: ExtractionLimits,
+    claim: Option<FlightClaim>,
     mut cancel: tokio::sync::oneshot::Receiver<()>,
     extract: F,
 ) -> WindowExtractionOutcome
@@ -2916,7 +2961,8 @@ where
         Ok(None) => return WindowExtractionOutcome::Complete(Ok(cached)),
         Err(why) => return WindowExtractionOutcome::Complete(Err(why)),
     };
-    let (flight, owner) = match enlist(&cached, limits.max_sidecar_bytes, false).await {
+    let foreground = claim.as_ref().is_some_and(|claim| claim.foreground);
+    let (flight, owner) = match enlist(&cached, limits.max_sidecar_bytes, foreground).await {
         Flight::Published => return WindowExtractionOutcome::Complete(Ok(cached)),
         Flight::Remembered(why) => return WindowExtractionOutcome::Complete(Err(why)),
         Flight::Join(flight) => (flight, false),
@@ -2941,7 +2987,7 @@ where
         index,
         "extracting an embedded text subtitle window to the sidecar cache"
     );
-    let outcome = publish_extraction_with_cancel(
+    let publish = publish_extraction_with_cancel(
         &directory,
         &cached,
         &tmp,
@@ -2950,8 +2996,20 @@ where
         limits,
         Some(cancel),
         extract,
-    )
-    .await;
+    );
+    // Each ffmpeg step takes its thread as the whole-track flight's do, and a
+    // supersession cancels a step still waiting for one.
+    let outcome = match claim {
+        Some(claim) => {
+            let threads = FlightThreads {
+                claim,
+                flight: Arc::clone(&flight),
+                wait: limits.admission_wait,
+            };
+            FLIGHT_THREADS.scope(threads, publish).await
+        }
+        None => publish.await,
+    };
     match &outcome {
         WindowExtractionOutcome::Complete(Ok(_)) => {
             tracing::info!(
@@ -2961,6 +3019,16 @@ where
                 "windowed text subtitle sidecar cached"
             );
             forget_failure(&cached).await;
+        }
+        // No CPU thread came free in time: nothing about the span is
+        // remembered, and the next request for it tries again.
+        WindowExtractionOutcome::Complete(Err(why)) if is_sidecar_pending_error(why) => {
+            tracing::info!(
+                file_id = file.id,
+                index,
+                why,
+                "windowed subtitle extraction deferred; the next request retries"
+            );
         }
         WindowExtractionOutcome::Complete(Err(why)) => {
             tracing::warn!(
@@ -3082,15 +3150,18 @@ pub(crate) async fn extract_vtt_window(
     if input_bridge.is_none() {
         crate::ffmpeg::verify_windows_source_path(&source.handle, &input)?;
     }
-    let (status, diagnostics) = crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
-        &mut command,
-        crate::process_control::ChildWork::realtime("subtitle window for the playhead"),
-    )
-    .map_err(|error| format!("spawning subtitle window extraction: {error}"))?
-    .with_source_input(input_bridge)
-    .output_to_bounded_file(tmp, MAX_SIDECAR_BYTES)
-    .await
-    .map_err(|error| format!("reading subtitle window extraction: {error}"))?;
+    let (status, diagnostics) = on_flight_thread(async {
+        crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
+            &mut command,
+            crate::process_control::ChildWork::realtime("subtitle window for the playhead"),
+        )
+        .map_err(|error| format!("spawning subtitle window extraction: {error}"))?
+        .with_source_input(input_bridge)
+        .output_to_bounded_file(tmp, MAX_SIDECAR_BYTES)
+        .await
+        .map_err(|error| format!("reading subtitle window extraction: {error}"))
+    })
+    .await?;
     if !status.success() {
         return Err(format!(
             "subtitle window extraction failed: {}",
@@ -3152,14 +3223,17 @@ async fn extract_sparse_window(
     let mut command = held_sparse_window_command(&sparse.handle, &input, &sparse.input_args, index);
     #[cfg(windows)]
     crate::ffmpeg::verify_windows_source_path(&sparse.handle, &input)?;
-    let (status, diagnostics) = crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
-        &mut command,
-        crate::process_control::ChildWork::realtime("subtitle window for the playhead"),
-    )
-    .map_err(|error| format!("spawning subtitle window conversion: {error}"))?
-    .output_to_bounded_file(tmp, MAX_SIDECAR_BYTES)
-    .await
-    .map_err(|error| format!("reading subtitle window conversion: {error}"))?;
+    let (status, diagnostics) = on_flight_thread(async {
+        crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
+            &mut command,
+            crate::process_control::ChildWork::realtime("subtitle window for the playhead"),
+        )
+        .map_err(|error| format!("spawning subtitle window conversion: {error}"))?
+        .output_to_bounded_file(tmp, MAX_SIDECAR_BYTES)
+        .await
+        .map_err(|error| format!("reading subtitle window conversion: {error}"))
+    })
+    .await?;
     if !status.success() || !diagnostics.trim().is_empty() {
         return Err(format!(
             "subtitle window conversion failed: {}",
@@ -3217,6 +3291,8 @@ pub async fn warm_vtt_window(
 ) -> bool {
     let access = access.clone();
     let dir_owned = dir.to_owned();
+    // A window is wanted for a playhead: a viewer is waiting on it.
+    let claim = FlightClaim::of(&access, crate::process_control::ChildClass::Realtime);
     warm_vtt_window_with(
         session,
         sequence,
@@ -3225,6 +3301,7 @@ pub async fn warm_vtt_window(
         index,
         anchor_seconds,
         window_seconds,
+        claim,
         move |tmp, file, index, anchor_seconds, window_seconds| async move {
             let request = access.foreground_source_request(&file, "subtitle-window");
             crate::source_custody::with_request(
@@ -3259,6 +3336,7 @@ pub async fn warm_vtt_window_with<F, Fut>(
     index: i64,
     anchor_seconds: i64,
     window_seconds: i64,
+    claim: Option<FlightClaim>,
     extract: F,
 ) -> bool
 where
@@ -3320,6 +3398,7 @@ where
             &file_owned,
             index,
             ExtractionLimits::default(),
+            claim,
             cancel_rx,
             move |tmp, file, index| async move {
                 extract(tmp, file, index, anchor_seconds, window).await

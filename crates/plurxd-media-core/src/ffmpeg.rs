@@ -121,7 +121,10 @@ pub struct BoundedDiagnosticChild {
     /// hands the child to a detached reaper, which does not inherit task
     /// locals, so the keeper travels with it: whatever the keeper holds (an
     /// admitted CPU thread) is released only once the child is reaped, and a
-    /// failed reap is reported to it.
+    /// failed reap is reported to it. The release follows the leader's reap
+    /// alone, unlike `bounded::OwnedChild`, which reports `CollectorDropped`
+    /// because it may own a process group: ffmpeg here is one process with no
+    /// group of its own, so the leader's reap is the whole of its work.
     keeper: Option<std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>,
     #[cfg(test)]
     reaped: Option<tokio::sync::oneshot::Sender<()>>,
@@ -380,7 +383,21 @@ impl Drop for BoundedDiagnosticChild {
         let _ = child.start_kill();
         #[cfg(test)]
         let reaped = self.reaped.take();
-        tokio::spawn(async move {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // Off a runtime (shutdown) nothing can wait for the child: it was
+            // signalled above, and the keeper is told its work outlived us.
+            if let Some(keeper) = &keeper {
+                keeper.retain_uncertainty(
+                    plurx_core::process::bounded::OriginalWorkUncertainty::RuntimeUnavailable,
+                );
+            }
+            if let Some(input) = source_input {
+                input.cleanup_pending();
+            }
+            drop(child_job);
+            return;
+        };
+        runtime.spawn(async move {
             let _child_job = child_job;
             let result = child.wait().await;
             if result.is_err() {

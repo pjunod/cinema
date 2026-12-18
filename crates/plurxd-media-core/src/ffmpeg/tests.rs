@@ -1834,23 +1834,46 @@ async fn a_metadata_probe_killed_from_outside_is_an_interruption() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_dropped_child_keeps_its_spawners_keeper_until_it_is_reaped() {
-    struct Holder;
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    // The keeper records, as it is released, whether its child was already
+    // reaped: an unreaped child (even a zombie) still answers signal 0.
+    struct Holder {
+        pid: std::sync::Arc<AtomicI32>,
+        released_after_reap: std::sync::Arc<AtomicBool>,
+    }
     impl plurx_core::process::bounded::OriginalWorkKeeper for Holder {
         fn retain_uncertainty(&self, _: plurx_core::process::bounded::OriginalWorkUncertainty) {}
     }
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            let pid = self.pid.load(Ordering::SeqCst);
+            // SAFETY: signal 0 only probes whether the pid exists.
+            let gone = pid > 0 && unsafe { libc::kill(pid, 0) != 0 };
+            self.released_after_reap.store(gone, Ordering::SeqCst);
+        }
+    }
+    let pid = std::sync::Arc::new(AtomicI32::new(0));
+    let released_after_reap = std::sync::Arc::new(AtomicBool::new(false));
     let keeper: std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =
-        std::sync::Arc::new(Holder);
+        std::sync::Arc::new(Holder {
+            pid: pid.clone(),
+            released_after_reap: released_after_reap.clone(),
+        });
     let held = std::sync::Arc::downgrade(&keeper);
-    let (reaped_tx, reaped_rx) = tokio::sync::oneshot::channel();
     plurx_core::process::bounded::with_original_work_keeper(keeper, async move {
         let mut command = tokio::process::Command::new("/bin/sh");
-        command.args(["-c", "sleep 30"]);
-        let mut owner = BoundedDiagnosticChild::spawn(
+        command.args(["-c", "exec sleep 30"]);
+        let owner = BoundedDiagnosticChild::spawn(
             &mut command,
             crate::process_control::ChildWork::background("test"),
         )
         .expect("child");
-        owner.reaped = Some(reaped_tx);
+        let id = owner
+            .child
+            .as_ref()
+            .and_then(|child| child.id())
+            .expect("pid");
+        pid.store(i32::try_from(id).expect("pid fits"), Ordering::SeqCst);
         // Abandoned mid-run, as a timed-out or cancelled extraction is.
         drop(owner);
     })
@@ -1859,15 +1882,53 @@ async fn a_dropped_child_keeps_its_spawners_keeper_until_it_is_reaped() {
         held.upgrade().is_some(),
         "the keeper (an admitted thread) outlives the caller while the child may run"
     );
-    tokio::time::timeout(Duration::from_secs(10), reaped_rx)
-        .await
-        .expect("reaped promptly")
-        .expect("reaped");
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while held.upgrade().is_some() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("and released once the child is reaped");
+    .expect("released once the child is reaped");
+    assert!(
+        released_after_reap.load(Ordering::SeqCst),
+        "the keeper was released only after its child was reaped"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_child_dropped_off_the_runtime_tells_its_keeper_instead_of_panicking() {
+    use plurx_core::process::bounded::OriginalWorkUncertainty;
+    struct Recorder(std::sync::Mutex<Vec<OriginalWorkUncertainty>>);
+    impl plurx_core::process::bounded::OriginalWorkKeeper for Recorder {
+        fn retain_uncertainty(&self, why: OriginalWorkUncertainty) {
+            self.0.lock().expect("recorder").push(why);
+        }
+    }
+    let recorder = std::sync::Arc::new(Recorder(std::sync::Mutex::new(Vec::new())));
+    let keeper: std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =
+        recorder.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let owner = runtime.block_on(plurx_core::process::bounded::with_original_work_keeper(
+        keeper,
+        async {
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command.args(["-c", "sleep 30"]);
+            BoundedDiagnosticChild::spawn(
+                &mut command,
+                crate::process_control::ChildWork::background("test"),
+            )
+            .expect("child")
+        },
+    ));
+    // Dropped on a thread with no runtime entered, as at shutdown.
+    drop(owner);
+    assert_eq!(
+        *recorder.0.lock().expect("recorder"),
+        vec![OriginalWorkUncertainty::RuntimeUnavailable]
+    );
+    drop(runtime);
 }

@@ -43,11 +43,22 @@ admission. Each ffmpeg step of a flight now takes one software thread:
   `software_used`, and `PoolSnapshot::helper_headroom` reports it. The
   interim rule is in plan section 6.3; ask A-2F71A0F6 records the choice.
 
-Not covered: playhead window extraction (`ensure_window_owned`) runs in the
-caller's own task and is still unadmitted. Its cancellation already reaches
-the child. Native HLS viewers reach the whole track only through the
-companion warm-up, which nothing escalates. The whole-budget maintenance gap
-that thumbnails have applies until S1b.
+Playhead window extraction (`ensure_window_owned`) admits its two ffmpeg
+steps (the cue-indexed conversion and the span demux) the same way, as a
+viewer's foreground helper, inside the caller's task: a supersession cancels
+a step still waiting for its thread, and a refusal answers pending without
+suppressing the span. A panic in a whole-track flight's owner now settles the
+flight as pending instead of leaving its key registered until restart, and a
+child dropped off the runtime reports `RuntimeUnavailable` to its keeper.
+
+A peer's subtitle range request takes one companion thread on the serving
+node for at most one second (`internal_media.rs`), and a refusal is the same
+429 a busy worker gives, so the peer extracts its own window.
+
+Not covered: native HLS viewers reach the whole
+track only through the companion warm-up, which nothing escalates; their
+window extraction is foreground. The whole-budget maintenance gap that
+thumbnails have applies until S1b.
 
 ## 2026-12-17 Request helper admission (chapter thumbnails)
 

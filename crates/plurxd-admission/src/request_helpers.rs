@@ -261,10 +261,16 @@ mod tests {
             admit_escalating_helper(&shared, 1, deadline, || flag.load(Ordering::Acquire)).await
         });
         tokio::time::sleep(Duration::from_secs(2)).await;
-        assert!(!admissions.live_is_waiting(), "a companion registers no demand");
+        assert!(
+            !admissions.live_is_waiting(),
+            "a companion registers no demand"
+        );
         wanted.store(true, Ordering::Release);
         tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(admissions.live_is_waiting(), "a wanted helper waits as a viewer");
+        assert!(
+            admissions.live_is_waiting(),
+            "a wanted helper waits as a viewer"
+        );
         drop(maintenance);
         let permit = helper.await.expect("task").expect("admitted once freed");
         assert_eq!(admissions.software_in_use(), 1);
@@ -281,7 +287,11 @@ mod tests {
         let helper = admit_foreground_helper(&admissions, 2, soon())
             .await
             .expect("the subtitle helper is not held hostage to its own viewer");
-        assert_eq!(admissions.software_in_use(), 3, "the overcommit is on the books");
+        assert_eq!(
+            admissions.software_in_use(),
+            3,
+            "the overcommit is on the books"
+        );
         assert_eq!(admissions.snapshot().helper_headroom, 1);
         assert!(
             admit_foreground_helper(&admissions, 2, soon())
@@ -319,7 +329,10 @@ mod tests {
         let playing = admissions
             .try_admit_software(2, 2, Priority::Live)
             .expect("viewer");
-        assert!(admissions.try_admit_helper_headroom(2, 0).is_none(), "a zero cap");
+        assert!(
+            admissions.try_admit_helper_headroom(2, 0).is_none(),
+            "a zero cap"
+        );
         assert!(admissions.try_admit_helper_headroom(2, 1).is_some());
         drop(playing);
     }

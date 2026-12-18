@@ -297,6 +297,7 @@ impl SubtitleSegmentSource for WindowFixtureSubtitleSource {
             index,
             anchor_seconds,
             window_seconds,
+            None,
             move |tmp, _, _, anchor_seconds, _| async move {
                 runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let now = live.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -1285,6 +1286,7 @@ mod seek_coalescing {
                     0,
                     anchor,
                     WINDOW_SECONDS,
+                    None,
                     move |_tmp, _, _, _, _| async move {
                         runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         started.add_permits(1);
@@ -1414,6 +1416,7 @@ mod seek_coalescing {
                     0,
                     anchor,
                     WINDOW_SECONDS,
+                    None,
                     move |_tmp, _, _, _, _| async move {
                         started.add_permits(1);
                         hold.acquire().await.expect("hold").forget();
@@ -1502,6 +1505,7 @@ mod seek_coalescing {
                     0,
                     anchor,
                     WINDOW_SECONDS,
+                    None,
                     move |_tmp, _, _, _, _| async move {
                         runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         hold.acquire().await.expect("hold").forget();
