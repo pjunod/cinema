@@ -45,8 +45,11 @@ class WritableRootPreflightTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.uid = os.getuid()
-        self.gid = os.getgid()
+        # Container uid 0 can write anything, so a test run as root (CI) owns
+        # its fixtures as an ordinary uid instead of the real one.
+        self.as_root = os.getuid() == 0
+        self.uid = 4242 if self.as_root else os.getuid()
+        self.gid = 4242 if self.as_root else os.getgid()
         self.local = mock.patch.dict(CHECKER_GLOBALS, {"engine_shares_host_ownership": lambda: True})
         self.local.start()
         self.addCleanup(self.local.stop)
@@ -64,6 +67,13 @@ class WritableRootPreflightTests(unittest.TestCase):
     def check(self, service):
         CHECKER["validate_writable_roots"](service)
 
+    def mkdir(self, path: Path, mode: int = 0o700) -> Path:
+        path.mkdir()
+        if self.as_root:
+            os.chown(path, self.uid, self.gid)
+        path.chmod(mode)
+        return path
+
     def test_missing_data_directory_is_refused_with_the_create_command(self):
         missing = self.root / "srv-plurx"
         with self.assertRaises(BudgetError) as raised:
@@ -77,7 +87,7 @@ class WritableRootPreflightTests(unittest.TestCase):
         # Docker used to create a missing source root-owned 0755; model it as a
         # directory owned by someone other than the container uid.
         data = self.root / "data"
-        data.mkdir(mode=0o755)
+        self.mkdir(data, 0o755)
         other = self.uid + 1
         with self.assertRaises(BudgetError) as raised:
             self.check(self.service(data, user=f"{other}:{other}"))
@@ -87,8 +97,7 @@ class WritableRootPreflightTests(unittest.TestCase):
 
     def test_owner_without_write_bits_gets_chmod_not_chown(self):
         data = self.root / "data"
-        data.mkdir()
-        data.chmod(0o555)
+        self.mkdir(data, 0o555)
         self.addCleanup(data.chmod, 0o755)
         with self.assertRaises(BudgetError) as raised:
             self.check(self.service(data, user=f"{self.uid}:{self.gid}"))
@@ -97,13 +106,12 @@ class WritableRootPreflightTests(unittest.TestCase):
 
     def test_writable_data_directory_passes(self):
         data = self.root / "data"
-        data.mkdir(mode=0o700)
+        self.mkdir(data, 0o700)
         self.check(self.service(data, user=f"{self.uid}:{self.gid}"))
 
     def test_group_write_through_pgid_or_numeric_group_add_passes(self):
         data = self.root / "data"
-        data.mkdir()
-        data.chmod(0o770)
+        self.mkdir(data, 0o770)
         other = self.uid + 1
         self.check(self.service(data, user=f"{other}:{self.gid}"))
         self.check(self.service(data, user=f"{other}:{other}", group_add=[str(self.gid)]))
@@ -113,7 +121,7 @@ class WritableRootPreflightTests(unittest.TestCase):
 
     def test_identities_host_modes_cannot_judge_check_existence_only(self):
         data = self.root / "data"
-        data.mkdir(mode=0o700)
+        self.mkdir(data, 0o700)
         other = self.uid + 1
         for service in (
             self.service(data),
@@ -128,7 +136,7 @@ class WritableRootPreflightTests(unittest.TestCase):
 
     def test_posix_acl_leaves_ownership_to_the_kernel(self):
         data = self.root / "data"
-        data.mkdir(mode=0o700)
+        self.mkdir(data, 0o700)
         other = self.uid + 1
         with mock.patch.dict(CHECKER_GLOBALS, {"has_posix_acl": lambda path: True}):
             self.check(self.service(data, user=f"{other}:{other}"))
@@ -183,7 +191,7 @@ class WritableRootPreflightTests(unittest.TestCase):
     def test_cache_scratch_and_nested_roots_follow_their_deepest_bind(self):
         user = f"{self.uid}:{self.gid}"
         data = self.root / "data"
-        data.mkdir(mode=0o700)
+        self.mkdir(data, 0o700)
         cache_missing = self.root / "cache"
         service = {
             "user": user,
@@ -195,7 +203,7 @@ class WritableRootPreflightTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(BudgetError, "PLURX_CACHE_DIR bind source .* does not exist"):
             self.check(service)
-        cache_missing.mkdir(mode=0o700)
+        self.mkdir(cache_missing, 0o700)
         self.check(service)  # node1 is created by plurxd inside the writable data bind
         data.chmod(0o500)
         self.addCleanup(data.chmod, 0o700)
