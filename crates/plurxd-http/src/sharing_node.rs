@@ -250,10 +250,10 @@ mod tests {
     #[test]
     fn only_loopback_listeners_on_the_socks_port_are_considered() {
         let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
-   0: 0100007F:7EFD 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4242 1 0 100 0 0 10 0\n\
-   1: 00000000:7EFD 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4343 1 0 100 0 0 10 0\n\
-   2: 0100007F:7EFD 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 4444 1 0 100 0 0 10 0\n";
-        assert_eq!(SOCKS.port(), 0x7EFD);
+   0: 0100007F:7EBD 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4242 1 0 100 0 0 10 0\n\
+   1: 00000000:7EBD 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4343 1 0 100 0 0 10 0\n\
+   2: 0100007F:7EBD 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 4444 1 0 100 0 0 10 0\n";
+        assert_eq!(SOCKS.port(), 0x7EBD);
         assert_eq!(listening_inodes(table, SOCKS.port()), vec!["4242".to_owned()]);
         assert!(listening_inodes(table, 1).is_empty());
     }
