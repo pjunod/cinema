@@ -7182,7 +7182,8 @@ mod finite_segmenter;
 mod prefix_budget;
 pub use copied_audio::{
     CopiedAudioClock, CopiedAudioCodec, CopiedAudioEvidence, EvidenceError, EvidenceHeader,
-    EvidenceStream, EvidenceUnit, EvidenceWriter, UnitRecord, EVIDENCE_VERSION, MIN_LOCATE_RUN,
+    EvidenceStream, EvidenceUnit, EvidenceWriter, UnitRecord, COPIED_AUDIO_MISMATCH,
+    EVIDENCE_HEADER_BYTES, EVIDENCE_VERSION, MIN_LOCATE_RUN,
 };
 pub use finite_segmenter::FiniteSegmenterLimits;
 
@@ -8064,9 +8065,9 @@ impl Segmenter {
                 self.video_timescale,
                 self.timescale_of(track.track_id),
             );
-            if Some(track.track_id) == copied {
-                copied_audio::shift_observed(track, shift);
-            } else {
+            // Copied audio keeps the muxer's times until its clock places it:
+            // they may lie before film zero, which no `tfdt` can hold.
+            if Some(track.track_id) != copied {
                 track.base_decode_time = track.base_decode_time.saturating_add_signed(shift);
             }
         }

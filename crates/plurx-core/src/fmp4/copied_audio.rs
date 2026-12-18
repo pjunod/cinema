@@ -25,11 +25,17 @@ mod evidence;
 pub use evidence::{
     CopiedAudioCodec, CopiedAudioEvidence, EvidenceError, EvidenceHeader, EvidenceStream,
     EvidenceUnit, EvidenceWriter, UnitRecord, EVIDENCE_VERSION,
+    HEADER_BYTES as EVIDENCE_HEADER_BYTES,
 };
 
 /// Consecutive verified units required before an ordinal is trusted. Silence
 /// can repeat a unit's bytes, so a short run can match at several ordinals.
 pub const MIN_LOCATE_RUN: usize = 16;
+
+/// Begins every error that says a generation's copied audio disagrees with
+/// its evidence: a unit lost, repeated or changed, or none found where one
+/// belongs. Either side may be wrong, so the evidence is prepared again.
+pub const COPIED_AUDIO_MISMATCH: &str = "copied audio disagrees with its source evidence";
 
 /// Records a clock keeps read ahead: at most 72 KiB, whatever the film's
 /// length.
@@ -133,13 +139,14 @@ impl CopiedAudioClock {
     }
 
     /// Find the ordinal of `units[0]`. `second` is the observed film time of
-    /// `units[1]`: with `-use_editlist 0` the muxer stretches a track's first
-    /// sample back to zero, so the first unit's own time is not evidence.
+    /// `units[1]`, before film zero when negative: with `-use_editlist 0` the
+    /// muxer stretches a track's first sample back to zero, so the first
+    /// unit's own time is not evidence.
     ///
     /// Candidates are the ordinals within the observed clock's error of that
     /// time — the source tick rounding on both the observation and the
     /// origin — and every observed unit must match the source at each.
-    pub(crate) fn locate(&self, second: u64, units: &[&[u8]]) -> Result<Located, Fmp4Error> {
+    pub(crate) fn locate(&self, second: i64, units: &[&[u8]]) -> Result<Located, Fmp4Error> {
         if units.len() < 2 {
             return Ok(Located::Undecided);
         }
@@ -148,14 +155,14 @@ impl CopiedAudioClock {
             (i128::from(second) - i128::from(self.origin) - i128::from(error)).max(0),
         )
         .unwrap_or(u64::MAX);
-        let high = second.saturating_add(error);
+        let high = i128::from(second) + i128::from(error);
         let mut found = None;
         let mut ordinal = self
             .evidence
             .first_at_or_after(low)
             .map_err(evidence_error)?
             .max(1);
-        while ordinal < self.units() && self.tick(ordinal)? <= high {
+        while ordinal < self.units() && self.film_start(ordinal)? <= high {
             let first = ordinal - 1;
             ordinal += 1;
             let mut all = true;
@@ -173,7 +180,9 @@ impl CopiedAudioClock {
             }
         }
         match found {
-            None => malformed("copied audio matches no source unit near its observed time"),
+            None => malformed(format!(
+                "{COPIED_AUDIO_MISMATCH}: no source unit matches near its observed time"
+            )),
             Some(first) if units.len() >= MIN_LOCATE_RUN => Ok(Located::First(first)),
             Some(_) => Ok(Located::Undecided),
         }
@@ -206,7 +215,7 @@ impl CopiedAudioClock {
                     })?;
                 if !self.matches(*next, unit)? {
                     return malformed(format!(
-                        "copied audio unit {next} differs from its source: a unit was lost, \
+                        "{COPIED_AUDIO_MISMATCH}: unit {next} differs: a unit was lost, \
                          repeated or changed"
                     ));
                 }
@@ -289,24 +298,6 @@ pub(super) struct CopiedAudio {
 impl CopiedAudio {
     pub(super) fn track_id(&self) -> u32 {
         self.track_id
-    }
-}
-
-/// Shift the muxer's own times of a copied audio track by `shift` ticks.
-/// Times before film zero cannot be written, so the leading units absorb
-/// them in their durations: every later unit keeps its observed time, the
-/// evidence [`CopiedAudioClock::locate`] reads. Restamping replaces both.
-pub(super) fn shift_observed(track: &mut TrackFragment, shift: i64) {
-    let shifted = i128::from(track.base_decode_time) + i128::from(shift);
-    track.base_decode_time = u64::try_from(shifted.max(0)).unwrap_or(u64::MAX);
-    let mut deficit = u64::try_from(-shifted.min(0)).unwrap_or(u64::MAX);
-    for sample in track.runs.iter_mut().flat_map(|run| &mut run.samples) {
-        if deficit == 0 {
-            break;
-        }
-        let taken = deficit.min(u64::from(sample.duration));
-        sample.duration -= taken as u32;
-        deficit -= taken;
     }
 }
 
@@ -535,6 +526,17 @@ impl Segmenter {
                 let Some(second) = second else {
                     return Ok(());
                 };
+                // The muxer's time, moved onto the film without clamping.
+                let delta = self
+                    .media_time
+                    .and_then(|media| media.delta)
+                    .expect("checked above");
+                let shift =
+                    super::scale_signed(delta, self.video_timescale, state.clock.timescale());
+                let second = i64::try_from(second)
+                    .ok()
+                    .and_then(|second| second.checked_add(shift))
+                    .ok_or_else(|| Fmp4Error::Malformed("copied audio time overflows".into()))?;
                 let first = match state.clock.locate(second, &units)? {
                     Located::First(first) => first,
                     Located::Undecided => return Ok(()),

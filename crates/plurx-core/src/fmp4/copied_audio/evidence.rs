@@ -10,11 +10,12 @@
 //! question: it is why a clock needs [`super::MIN_LOCATE_RUN`] units and a
 //! unique match.
 //!
-//! Where every unit lasts the same number of samples the evidence says so
-//! once, and a unit's start is `ordinal * width`, exact even when the
-//! source's container clock is coarser than one unit (TrueHD units last
-//! 0.83 ms on Matroska's millisecond clock). Otherwise a unit starts where
-//! the source clock puts it, relative to unit 0, in samples.
+//! Where units last the same number of samples the evidence says so once
+//! per run of them, and a unit's start is `run start + k * width`, exact
+//! even when the source's container clock is coarser than one unit (TrueHD
+//! units last 0.83 ms on Matroska's millisecond clock). A gap in the source
+//! clock starts a new run. Otherwise a unit starts where the source clock
+//! puts it, relative to unit 0, in samples.
 
 use sha2::{Digest, Sha256};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -23,11 +24,15 @@ use std::sync::Mutex;
 
 /// Bumped whenever the header or record layout changes. A file of another
 /// version is [`EvidenceError::Stale`]: prepared again, never read.
-pub const EVIDENCE_VERSION: u16 = 2;
+pub const EVIDENCE_VERSION: u16 = 3;
 pub const HASH_BYTES: usize = 8;
 pub const HEADER_BYTES: u64 = 96;
 const IDENTITY_BYTES: u64 = 2 + HASH_BYTES as u64;
 const START_BYTES: u64 = 8;
+const RUN_BYTES: u64 = 24;
+/// Runs a file may describe; more means units of varying duration, whose
+/// starts are recorded one by one. 96 KiB kept open per evidence.
+const MAX_RUNS: u64 = 4096;
 const MAGIC: [u8; 8] = *b"PLXCAEV\0";
 
 /// How a copied codec's units carry their sample flags.
@@ -144,16 +149,27 @@ pub struct EvidenceHeader {
     pub units: u64,
     /// The first unit's source presentation time, in source ticks.
     pub first_pts: i64,
-    /// Samples per unit when every unit lasts the same; 0 when each record
+    /// Runs of equal-width units after the records; 0 when each record
     /// carries its unit's start.
-    pub width: u64,
+    pub runs: u64,
     /// Where the last unit ends, in samples after unit 0.
     pub end: u64,
 }
 
 impl EvidenceHeader {
     fn record_bytes(&self) -> u64 {
-        record_bytes(self.width)
+        if self.runs > 0 {
+            IDENTITY_BYTES
+        } else {
+            START_BYTES + IDENTITY_BYTES
+        }
+    }
+
+    fn length(&self) -> Option<u64> {
+        self.units
+            .checked_mul(self.record_bytes())?
+            .checked_add(self.runs.checked_mul(RUN_BYTES)?)?
+            .checked_add(HEADER_BYTES)
     }
 
     fn encode(&self) -> [u8; HEADER_BYTES as usize] {
@@ -167,7 +183,7 @@ impl EvidenceHeader {
         bytes[24..32].copy_from_slice(&self.first_pts.to_le_bytes());
         bytes[32..36].copy_from_slice(&stream.time_base.0.to_le_bytes());
         bytes[36..40].copy_from_slice(&stream.time_base.1.to_le_bytes());
-        bytes[40..48].copy_from_slice(&self.width.to_le_bytes());
+        bytes[40..48].copy_from_slice(&self.runs.to_le_bytes());
         bytes[48..56].copy_from_slice(&self.end.to_le_bytes());
         bytes[56..88].copy_from_slice(&stream.source);
         let check = Sha256::digest(&bytes[..88]);
@@ -198,7 +214,7 @@ impl EvidenceHeader {
             },
             units: long(16),
             first_pts: long(24) as i64,
-            width: long(40),
+            runs: long(40),
             end: long(48),
         };
         if header.stream.rate == 0
@@ -206,7 +222,7 @@ impl EvidenceHeader {
             || header.end == 0
             || header.stream.time_base.0 == 0
             || header.stream.time_base.1 == 0
-            || (header.width > 0 && header.units.checked_mul(header.width) != Some(header.end))
+            || header.runs > header.units.min(MAX_RUNS)
         {
             return Err(EvidenceError::Invalid("its header is impossible".into()));
         }
@@ -215,14 +231,6 @@ impl EvidenceHeader {
 
     pub fn clock_tolerance(&self) -> u64 {
         self.stream.clock_tolerance()
-    }
-}
-
-fn record_bytes(width: u64) -> u64 {
-    if width > 0 {
-        IDENTITY_BYTES
-    } else {
-        START_BYTES + IDENTITY_BYTES
     }
 }
 
@@ -306,8 +314,8 @@ impl EvidenceWriter {
         self.units
     }
 
-    /// Seal the evidence. A fixed unit width is recognised from the starts,
-    /// and then each record keeps only the unit's identity.
+    /// Seal the evidence. Runs of equal-width units are recognised from the
+    /// starts, and then each record keeps only the unit's identity.
     pub fn finish(self) -> io::Result<std::fs::File> {
         let Self {
             out,
@@ -320,11 +328,16 @@ impl EvidenceWriter {
         } = self;
         let mut file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
         let first_pts = first_pts.ok_or_else(|| invalid("copied-audio evidence has no units"))?;
-        let width = fixed_width(&mut file, &stream, units, last.0)?;
-        let end = match width {
-            Some(width) => {
+        let runs = equal_width_runs(&mut file, &stream, units)?;
+        let end = match &runs {
+            Some(runs) => {
+                let last = runs.last().expect("at least one run");
                 compact(&mut file, units)?;
-                units * width
+                file.seek(SeekFrom::Start(HEADER_BYTES + units * IDENTITY_BYTES))?;
+                for run in runs {
+                    file.write_all(&run.encode())?;
+                }
+                last.start + (units - last.first) * last.width
             }
             None if coincident => {
                 return Err(invalid(
@@ -340,7 +353,7 @@ impl EvidenceWriter {
             stream,
             units,
             first_pts,
-            width: width.unwrap_or(0),
+            runs: runs.map_or(0, |runs| runs.len() as u64),
             end,
         };
         file.seek(SeekFrom::Start(0))?;
@@ -357,22 +370,47 @@ fn invalid(message: &str) -> io::Error {
 /// Units per pass over a staged file.
 const CHUNK_UNITS: u64 = 4096;
 
-/// The one width every staged start is within the source clock's rounding
-/// of, if there is one.
-fn fixed_width(
+/// Units each width estimate spans.
+const ESTIMATE_UNITS: u64 = 128;
+
+/// Units from `first` on, while they keep `width`, start at `start + k *
+/// width`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Run {
+    first: u64,
+    start: u64,
+    width: u64,
+}
+
+impl Run {
+    fn encode(&self) -> [u8; RUN_BYTES as usize] {
+        let mut bytes = [0; RUN_BYTES as usize];
+        bytes[..8].copy_from_slice(&self.first.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.start.to_le_bytes());
+        bytes[16..].copy_from_slice(&self.width.to_le_bytes());
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        let long = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("long"));
+        Self {
+            first: long(0),
+            start: long(8),
+            width: long(16),
+        }
+    }
+
+    fn start_of(&self, ordinal: u64) -> u64 {
+        self.start + (ordinal - self.first) * self.width
+    }
+}
+
+/// Call `each` with every staged unit's start, in order.
+fn staged_starts(
     file: &mut std::fs::File,
-    stream: &EvidenceStream,
     units: u64,
-    last_start: u64,
-) -> io::Result<Option<u64>> {
-    if units < 2 {
-        return Ok(None);
-    }
-    let width = (last_start + (units - 1) / 2) / (units - 1);
-    if width == 0 {
-        return Ok(None);
-    }
-    let tolerance = stream.clock_tolerance() + 1;
+    mut each: impl FnMut(u64, u64) -> bool,
+) -> io::Result<()> {
     let record = START_BYTES + IDENTITY_BYTES;
     let mut bytes = Vec::new();
     let mut ordinal = 0;
@@ -383,13 +421,76 @@ fn fixed_width(
         file.read_exact(&mut bytes)?;
         for staged in bytes.chunks_exact(record as usize) {
             let start = u64::from_le_bytes(staged[..8].try_into().expect("start"));
-            if start.abs_diff(ordinal * width) > tolerance {
-                return Ok(None);
+            if !each(ordinal, start) {
+                return Ok(());
             }
             ordinal += 1;
         }
     }
-    Ok(Some(width))
+    Ok(())
+}
+
+/// The runs of equal-width units the staged starts fall into, each start
+/// within the source clock's rounding of its run, if there are few enough.
+///
+/// The width is the median of estimates over [`ESTIMATE_UNITS`] units, so a
+/// gap in the source clock spoils one estimate, not the width. A unit off
+/// its run starts the next run at its own start, never before the unit
+/// ahead of it.
+fn equal_width_runs(
+    file: &mut std::fs::File,
+    stream: &EvidenceStream,
+    units: u64,
+) -> io::Result<Option<Vec<Run>>> {
+    if units < 2 {
+        return Ok(None);
+    }
+    let span = ESTIMATE_UNITS.min(units - 1);
+    let mut marks = Vec::new();
+    staged_starts(file, units, |ordinal, start| {
+        if ordinal % span == 0 || ordinal == units - 1 {
+            marks.push((ordinal, start));
+        }
+        true
+    })?;
+    let mut estimates: Vec<u64> = marks
+        .windows(2)
+        .map(|pair| {
+            let ((a, from), (b, to)) = (pair[0], pair[1]);
+            let count = b - a;
+            (to.saturating_sub(from) + count / 2) / count
+        })
+        .collect();
+    estimates.sort_unstable();
+    let width = estimates[(estimates.len() - 1) / 2];
+    if width == 0 {
+        return Ok(None);
+    }
+    let tolerance = stream.clock_tolerance() + 1;
+    let limit = MAX_RUNS.min((units / 64).max(1));
+    let mut runs: Vec<Run> = Vec::new();
+    let mut fits = true;
+    staged_starts(file, units, |ordinal, start| {
+        let placed = runs.last().map(|run| run.start_of(ordinal));
+        if placed.is_some_and(|placed| placed.abs_diff(start) <= tolerance) {
+            return true;
+        }
+        if runs.len() as u64 == limit {
+            fits = false;
+            return false;
+        }
+        let start = match placed {
+            Some(placed) => start.max(placed - width + 1),
+            None => start,
+        };
+        runs.push(Run {
+            first: ordinal,
+            start,
+            width,
+        });
+        true
+    })?;
+    Ok(fits.then_some(runs))
 }
 
 /// Drop the staged starts in place: each record moves to an earlier offset.
@@ -419,6 +520,8 @@ fn compact(file: &mut std::fs::File, units: u64) -> io::Result<()> {
 pub struct CopiedAudioEvidence {
     file: Mutex<std::fs::File>,
     header: EvidenceHeader,
+    /// At most [`MAX_RUNS`], in unit order.
+    runs: Vec<Run>,
 }
 
 impl CopiedAudioEvidence {
@@ -440,18 +543,38 @@ impl CopiedAudioEvidence {
         if header.stream.source != *source {
             return Err(EvidenceError::Invalid("it describes another source".into()));
         }
-        let length = header
-            .units
-            .checked_mul(header.record_bytes())
-            .and_then(|records| records.checked_add(HEADER_BYTES));
-        if length != Some(file.metadata()?.len()) {
+        if header.length() != Some(file.metadata()?.len()) {
             return Err(EvidenceError::Invalid(
                 "its length differs from its unit count".into(),
             ));
         }
+        let mut bytes = vec![0; (header.runs * RUN_BYTES) as usize];
+        file.seek(SeekFrom::Start(
+            HEADER_BYTES + header.units * IDENTITY_BYTES,
+        ))?;
+        file.read_exact(&mut bytes)?;
+        let runs: Vec<Run> = bytes
+            .chunks_exact(RUN_BYTES as usize)
+            .map(Run::decode)
+            .collect();
+        let ordered = runs
+            .first()
+            .is_none_or(|run| run.first == 0 && run.width > 0)
+            && runs.windows(2).all(|pair| {
+                pair[0].first < pair[1].first
+                    && pair[1].width > 0
+                    && pair[0].start_of(pair[1].first - 1) < pair[1].start
+            })
+            && runs.last().is_none_or(|run| {
+                run.first < header.units && run.start_of(header.units) == header.end
+            });
+        if !ordered {
+            return Err(EvidenceError::Invalid("its runs are impossible".into()));
+        }
         Ok(Self {
             file: Mutex::new(file),
             header,
+            runs,
         })
     }
 
@@ -473,14 +596,14 @@ impl CopiedAudioEvidence {
             file.seek(SeekFrom::Start(HEADER_BYTES + first * record))?;
             file.read_exact(&mut bytes)?;
         }
-        let width = self.header.width;
+        let runs = !self.runs.is_empty();
         units.extend(
             bytes
                 .chunks_exact(record as usize)
                 .zip(first..)
                 .map(|(bytes, ordinal)| {
-                    let (start, identity) = if width > 0 {
-                        (ordinal * width, bytes)
+                    let (start, identity) = if runs {
+                        (self.run_start(ordinal), bytes)
                     } else {
                         let (start, identity) = bytes.split_at(START_BYTES as usize);
                         (
@@ -505,8 +628,8 @@ impl CopiedAudioEvidence {
         if ordinal >= self.header.units {
             return Ok(self.header.end);
         }
-        if self.header.width > 0 {
-            return Ok(ordinal * self.header.width);
+        if !self.runs.is_empty() {
+            return Ok(self.run_start(ordinal));
         }
         let mut unit = Vec::with_capacity(1);
         self.read(ordinal, 1, &mut unit)?;
@@ -515,9 +638,6 @@ impl CopiedAudioEvidence {
 
     /// The first unit starting at or after `start`; `units` when none does.
     pub fn first_at_or_after(&self, start: u64) -> io::Result<u64> {
-        if self.header.width > 0 {
-            return Ok(start.div_ceil(self.header.width).min(self.header.units));
-        }
         let (mut low, mut high) = (0, self.header.units);
         while low < high {
             let middle = low + (high - low) / 2;
@@ -528,5 +648,19 @@ impl CopiedAudioEvidence {
             }
         }
         Ok(low)
+    }
+
+    /// Unit `ordinal`'s start, from the run it falls in.
+    fn run_start(&self, ordinal: u64) -> u64 {
+        let run = self.runs.partition_point(|run| run.first <= ordinal) - 1;
+        self.runs[run].start_of(ordinal)
+    }
+
+    /// The samples every unit lasts, when one width holds the whole stream.
+    pub fn width(&self) -> Option<u64> {
+        match self.runs[..] {
+            [run] => Some(run.width),
+            _ => None,
+        }
     }
 }

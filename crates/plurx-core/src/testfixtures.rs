@@ -291,18 +291,23 @@ pub fn source_with_eac3_audio() -> PathBuf {
 /// The `closed-gop` video with a 48 kHz TrueHD track in Matroska: 40-sample
 /// access units on a millisecond clock, so two units often share one tick.
 pub fn source_with_truehd() -> PathBuf {
+    source_with_truehd_at(48_000)
+}
+
+/// [`source_with_truehd`] at another rate of the 48 kHz family.
+pub fn source_with_truehd_at(rate: u32) -> PathBuf {
     let src = source("closed-gop");
-    let path = fixture_dir().join("truehd.mkv");
-    publish_fixture_if_absent(&path, "truehd.mkv", |temporary| {
+    let name = match rate {
+        48_000 => "truehd.mkv".to_owned(),
+        _ => format!("truehd-{}k.mkv", rate / 1000),
+    };
+    let path = fixture_dir().join(&name);
+    publish_fixture_if_absent(&path, &name, |temporary| {
         run(Command::new(ffmpeg())
             .args(["-y", "-v", "error", "-i"])
             .arg(&src)
-            .args([
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=48000:duration=12",
-            ])
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!("sine=frequency=440:sample_rate={rate}:duration=12"))
             .args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"])
             .args(["-c:a", "truehd", "-strict", "experimental", "-ac", "2"])
             .args(["-shortest", "-f", "matroska"])
@@ -314,20 +319,30 @@ pub fn source_with_truehd() -> PathBuf {
 /// The production remux pipe with copied audio, opened the way a producer
 /// generation opens it (`copy_input_seek_args`, no `-copyts`).
 pub fn copied_audio_pipe(source: &Path, seconds: f64) -> Vec<u8> {
-    run(Command::new(ffmpeg())
+    copied_audio_pipe_with_offset(source, seconds, 0)
+}
+
+/// [`copied_audio_pipe`] with the file's A/V correction: copied audio read
+/// from a second open of the source, delayed by `offset_ms` on the film.
+pub fn copied_audio_pipe_with_offset(source: &Path, seconds: f64, offset_ms: i64) -> Vec<u8> {
+    let mut command = Command::new(ffmpeg());
+    command
         .args(["-hide_banner", "-loglevel", "error"])
         .args(crate::transcode::copy_input_seek_args(seconds))
         .arg("-i")
-        .arg(source)
-        .args([
-            "-map_chapters",
-            "-1",
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0",
-            "-sn",
-        ])
+        .arg(source);
+    let audio = if offset_ms == 0 {
+        "0:a:0"
+    } else {
+        command
+            .args(crate::transcode::copy_input_seek_args(seconds))
+            .args(["-itsoffset", &format!("{:.3}", offset_ms as f64 / 1000.0)])
+            .arg("-i")
+            .arg(source);
+        "1:a:0"
+    };
+    run(command
+        .args(["-map_chapters", "-1", "-map", "0:v:0", "-map", audio, "-sn"])
         .args(["-c:v", "copy", "-tag:v", "hvc1"])
         .args(["-bsf:v", "filter_units=remove_types=32-34"])
         .args(["-c:a", "copy", "-strict", "experimental"])

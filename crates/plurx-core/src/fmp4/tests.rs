@@ -5242,7 +5242,7 @@ fn restarted_generations_publish_the_continuous_copied_audio_units() {
         evidence.header().units > 10_000,
         "12 s of TrueHD is 14400 units"
     );
-    assert_eq!(evidence.header().width, 40, "a TrueHD unit is 1/1200 s");
+    assert_eq!(evidence.width(), Some(40), "a TrueHD unit is 1/1200 s");
     restarts_publish_the_continuous_copied_audio(&source, evidence);
 }
 
@@ -5252,7 +5252,7 @@ fn restarted_generations_publish_the_continuous_copied_audio_units() {
 fn restarted_generations_publish_the_continuous_variable_duration_audio() {
     let source = crate::testfixtures::source_with_variable_opus();
     let evidence = crate::testfixtures::source_audio_evidence(&source, [1; 32]);
-    assert_eq!(evidence.header().width, 0, "the frames differ in duration");
+    assert_eq!(evidence.header().runs, 0, "the frames differ in duration");
     restarts_publish_the_continuous_copied_audio(&source, evidence);
 }
 

@@ -94,7 +94,7 @@ fn located(
         .iter()
         .map(Vec::as_slice)
         .collect();
-    let second = (clock.tick(first as u64 + 1).expect("tick") as i64 + jitter) as u64;
+    let second = clock.film_start(first as u64 + 1).expect("start") as i64 + jitter;
     clock.locate(second, &observed).expect("no mismatch")
 }
 
@@ -133,12 +133,12 @@ fn a_run_the_source_never_had_is_refused() {
         .map(|&n| units[n].as_slice())
         .collect();
     assert!(clock
-        .locate(clock.tick(101).expect("tick"), &observed)
+        .locate(clock.tick(101).expect("tick") as i64, &observed)
         .is_err());
     // Correct bytes far from their time are not evidence either.
     let observed: Vec<&[u8]> = units[100..120].iter().map(Vec::as_slice).collect();
     assert!(clock
-        .locate(clock.tick(150).expect("tick"), &observed)
+        .locate(clock.tick(150).expect("tick") as i64, &observed)
         .is_err());
 }
 
@@ -217,7 +217,7 @@ fn evidence_reads_back_any_range_of_its_records() {
     let units: Vec<Vec<u8>> = (0..10_000u32).map(|n| n.to_be_bytes().to_vec()).collect();
     let evidence = evidence(&units);
     assert_eq!(evidence.header().units, 10_000);
-    assert_eq!(evidence.header().width, 40);
+    assert_eq!(evidence.width(), Some(40));
     assert_eq!(evidence.header().end, 400_000);
     let mut records = Vec::new();
     evidence.read(9_990, 100, &mut records).expect("read");
@@ -269,8 +269,8 @@ fn truncated_unfinished_or_foreign_evidence_is_refused() {
     let length = file.metadata().expect("length").len();
     assert_eq!(
         length,
-        evidence::HEADER_BYTES + 64 * 10,
-        "fixed width is compact"
+        evidence::HEADER_BYTES + 64 * 10 + 24,
+        "one run of equal widths is compact"
     );
     file.set_len(length - 10).expect("truncate");
     assert!(matches!(
@@ -325,7 +325,7 @@ fn variable_units_start_where_the_source_clock_puts_them() {
         "each record carries its start"
     );
     let evidence = open(file);
-    assert_eq!(evidence.header().width, 0);
+    assert_eq!(evidence.header().runs, 0);
     assert_eq!(
         evidence.header().end,
         (pts[299] - pts[0] + pts[299] - pts[298]) as u64
@@ -357,7 +357,7 @@ fn variable_units_start_where_the_source_clock_puts_them() {
 }
 
 #[test]
-fn a_fixed_width_is_recognised_only_when_every_unit_keeps_it() {
+fn equal_width_runs_follow_the_source_clock_through_its_gaps() {
     // AAC on a millisecond clock: 1024-sample units whose times round.
     let units: Vec<Vec<u8>> = (0..500u32).map(|n| n.to_be_bytes().to_vec()).collect();
     let pts: Vec<i64> = (0..500)
@@ -366,31 +366,60 @@ fn a_fixed_width_is_recognised_only_when_every_unit_keeps_it() {
     let fixed = open(
         evidence_file(&units, &pts, stream(CopiedAudioCodec::Other, (1, 1000))).expect("written"),
     );
-    assert_eq!(fixed.header().width, 1024);
+    assert_eq!(fixed.width(), Some(1024));
     assert_eq!(fixed.start(499).expect("start"), 499 * 1024);
     assert_eq!(fixed.first_at_or_after(1025).expect("search"), 2);
-    // One unit 10 ms late is a varying stream, not a rounding.
+    // A 10 ms gap is not a rounding: a second run starts after it.
     let mut late = pts.clone();
     for pts in &mut late[250..] {
         *pts += 10;
     }
-    let varying = open(
+    let gapped = open(
         evidence_file(&units, &late, stream(CopiedAudioCodec::Other, (1, 1000))).expect("written"),
     );
-    assert_eq!(varying.header().width, 0);
-    assert_eq!(varying.start(250).expect("start"), late[250] as u64 * 48);
+    assert_eq!(gapped.header().runs, 2);
+    assert_eq!(gapped.start(249).expect("start"), 249 * 1024);
+    assert_eq!(gapped.start(250).expect("start"), late[250] as u64 * 48);
     assert_eq!(
-        varying
+        gapped.start(251).expect("start"),
+        late[250] as u64 * 48 + 1024
+    );
+    assert_eq!(
+        gapped
             .first_at_or_after(late[250] as u64 * 48 - 1)
             .expect("search"),
         250
     );
-    // Varying units the clock cannot tell apart cannot be placed.
-    let mut coincident = truehd_pts(400);
-    coincident[300..].iter_mut().for_each(|pts| *pts += 7);
+    // TrueHD's units share millisecond times; across a gap they keep their
+    // width on both sides.
+    let mut edited = truehd_pts(4000);
+    edited[3000..].iter_mut().for_each(|pts| *pts += 7);
+    let edited = open(
+        evidence_file(
+            &silence(4000, 32),
+            &edited,
+            stream(CopiedAudioCodec::TrueHd, (1, 1000)),
+        )
+        .expect("a gap is prepared"),
+    );
+    assert_eq!(edited.header().runs, 2);
+    assert_eq!(edited.start(2999).expect("start"), 2999 * 40);
+    assert_eq!(
+        edited.start(3001).expect("start") - edited.start(3000).expect("start"),
+        40
+    );
+    // Units of varying width the clock cannot tell apart cannot be placed.
+    let mut at = 0;
+    let varying: Vec<i64> = (0..400)
+        .map(|n| {
+            let pts = (at * 1000 + 24_000) / 48_000;
+            at += [20, 20, 80, 120][n % 4];
+            pts
+        })
+        .collect();
     let refused = evidence_file(
         &silence(400, 32),
-        &coincident,
+        &varying,
         stream(CopiedAudioCodec::TrueHd, (1, 1000)),
     );
     assert!(refused.is_err());
@@ -404,16 +433,12 @@ fn audio_before_film_zero_is_trimmed_by_one_rule() {
     let clock = CopiedAudioClock::new(evidence(&units), -100);
     assert_eq!(clock.tick(2).expect("tick"), 0);
     assert_eq!(clock.tick(3).expect("tick"), 20);
-    // The muxer's own times, after a shift that ends before film zero: the
-    // leading units absorb it and unit 4, at 20, keeps its observed time.
+    // Five units before the film: unit 1 is observed before film zero.
+    let leading = CopiedAudioClock::new(evidence(&units), -200);
+    for jitter in [-98, 0, 98] {
+        assert_eq!(located(&leading, &units, 0, 16, jitter), Located::First(0));
+    }
     let mut fragment = audio_fragment(&units[..20], 7, 0, 40);
-    super::shift_observed(&mut fragment.tracks[0], -140);
-    let observed: Vec<_> = super::units_of(&fragment, 7)
-        .expect("units")
-        .into_iter()
-        .map(|(time, _)| time)
-        .collect();
-    assert_eq!(observed[..5], [0, 0, 0, 0, 20]);
     let mut next = 0;
     clock
         .restamp(&mut fragment, 7, &mut next)
