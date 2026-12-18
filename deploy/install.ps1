@@ -183,7 +183,7 @@ function Install-Plurx {
   Step "New-Item -ItemType Directory -Force '$InstallDir'" { New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null }
   Step "New-Item -ItemType Directory -Force '$ConfigDir'" { New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null }
   Step "Copy-Item '$source' '$exe'" { Copy-Item -Force -Path $source -Destination $exe }
-  $example = Join-Path $root 'plurx.example.toml'
+  $example = Join-Path $PSScriptRoot 'plurx.example.toml'
   Step "Copy-Item '$example' '$InstallDir'" { Copy-Item -Force -Path $example -Destination (Join-Path $InstallDir 'plurx.example.toml') }
   if (-not (Test-Path $config)) {
     Say "writing $config from plurx.example.toml (service mode keeps data under $env:ProgramData\plurx\data unless the config says otherwise)"

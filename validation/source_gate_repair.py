@@ -541,6 +541,9 @@ def reviewed_inputs(old, current, paths):
         except subprocess.CalledProcessError:
             return None
     trees = [{path: tree(revision, path) for path in paths} for revision in (old, current)]
+    # Only the old side may lack a path; every input must exist in the current tree.
+    receipts.require(all(trees[1].values()), 'Retained command inputs missing: ' + ', '.join(
+        path for path, oid in trees[1].items() if not oid))
     receipts.require(trees[0] == trees[1], 'Retained command inputs changed: ' + ', '.join(paths))
     return trees[1]
 

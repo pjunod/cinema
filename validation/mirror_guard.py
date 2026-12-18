@@ -81,10 +81,15 @@ def git_workflow_path(commit, path, repository="."):
 
 def historical_recipe(content):
     """Project the relocated call and scope lines onto their reviewed spelling."""
-    content = _MOVED_CALL.sub(rb"\1.github/workflows/\2\3", strip(content))
+    content = root_layout_recipe(_MOVED_CALL.sub(rb"\1.github/workflows/\2\3", strip(content)))
+    return content.replace(_MOVED_SELECTOR, _MOVED_SELECTOR.replace(b".forgejo/", b".github/"))
+
+
+def root_layout_recipe(content):
+    """Project only the root layout cleanup's moved paths onto their reviewed spelling."""
     for moved, reviewed in _ROOT_LAYOUT_PATHS:
         content = content.replace(moved, reviewed)
-    return content.replace(_MOVED_SELECTOR, _MOVED_SELECTOR.replace(b".forgejo/", b".github/"))
+    return content
 
 
 def strip(content):

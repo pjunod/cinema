@@ -57,6 +57,7 @@ PROTOCOL_PATHS = {
     'tests/operations/test_codec_hdr_score.py',
     'tests/operations/test_contracts.py',
     'STATUS.md',
+    'docs/status/STATUS.md',
     'docs/features/PROJECT-BACKLOG.md',
     'docs/performance/HDR-REFERENCE-SCORING.md',
     'validation/nonrust_unit_cohort.py',

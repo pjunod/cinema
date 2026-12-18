@@ -265,6 +265,13 @@ WAL_WORKSPACE_SCRATCH = [
 ]
 
 
+def _workflow(commit):
+    """A source commit's ci.yml with the root layout's moved paths in their reviewed spelling."""
+    from validation import mirror_guard
+    raw = retention.git_bytes(commit, '.github/workflows/ci.yml')
+    return None if raw is None else mirror_guard.root_layout_recipe(raw)
+
+
 def retention_enabled_rust_executor(workflow, kind, steps=None):
     """Recognize only the reviewed conditional native executor source shape."""
     expected = RETENTION_RUST_EXECUTORS.get(kind)
@@ -794,7 +801,7 @@ def historical_recipe(record,kind):
         target='cluster-harness-unit-check'
     recipes = make_commands(text.decode(),target)
     if kind == 'topology' and record.get('origin', {}).get('kind') == 'authenticated-ci':
-        workflow = retention.git_bytes(record['source_commit'], '.github/workflows/ci.yml')
+        workflow = _workflow(record['source_commit'])
         receipts.require(workflow is not None and historical_command(workflow.decode(), kind),
                          'Native topology workflow tail requires reviewed executor source')
         # The source Make wrapper follows its unit target with this nonunit
@@ -822,7 +829,7 @@ def display_tokens(command,kind):
 def executor_terminal(record,kind,lines,start):
     if record['origin']['kind']!='authenticated-ci':
         return None
-    workflow=retention.git_bytes(record['source_commit'],'.github/workflows/ci.yml')
+    workflow=_workflow(record['source_commit'])
     receipts.require(workflow is not None,'Historical executor step unavailable')
     job={'store_contract':'cluster_store_legacy','wal':'cluster_wal','topology':'cluster_topology',
          'transport':'cluster_transport_recovery_contracts'}[kind]
@@ -1856,7 +1863,7 @@ def authenticate(api, proof, document, repository, live_logs=None):
                              and inputs['promotion_pr'] == str(document['pr'])
                              and inputs['promotion_head_sha'] == record['source_commit'],
                              'Historical commands did not run on this main-bound effort')
-            workflow = retention.git_bytes(record['source_commit'], '.github/workflows/ci.yml')
+            workflow = _workflow(record['source_commit'])
             receipts.require(workflow is not None, 'Historical workflow unavailable')
             if execution.get('native_discovery') is True:
                 from validation.native_python_discovery import native_event
