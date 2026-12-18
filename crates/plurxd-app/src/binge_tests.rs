@@ -10,7 +10,7 @@ use plurx_core::cluster::coordination::{
 use plurx_core::domain::{ItemKind, LibraryKind, MetadataPatch, NewItem, NewLibrary};
 use plurx_core::store::binge::{
     BingeEpisode, BingeMemberState, BingePlanEvent, BingeStartOutcome, BingeStartRequest,
-    NewBingeInvitation, BINGE_CAPABILITY, START_INTENT_TTL_SECS,
+    NewBingeInvitation, WiredHolderRef, BINGE_CAPABILITY, START_INTENT_TTL_SECS,
 };
 use plurx_core::store::{OutboxEntry, SqliteStore};
 use serde_json::{json, Value};
@@ -596,6 +596,13 @@ async fn holder_refs_are_stable_and_rotate_with_the_watch_sync_setting() {
         2,
         "only the new user's refs are written"
     );
+    let before = before
+        .into_iter()
+        .map(|holder| WiredHolderRef {
+            holder,
+            wire_id: viewer_wire.clone(),
+        })
+        .collect::<Vec<_>>();
     assert!(store
         .merge_holder_refs(&before, 0)
         .await
@@ -1057,7 +1064,7 @@ async fn the_poll_task_queues_snapshots_only_while_curator_has_plans() {
         "a failed poll after a supported one still queues"
     );
     assert_eq!(
-        sync_once(store.as_ref()).await.expect("again"),
+        sync_once(store.as_ref(), true).await.expect("again"),
         SyncOutcome::Queued {
             holders: 0,
             snapshots: 0
@@ -1066,12 +1073,37 @@ async fn the_poll_task_queues_snapshots_only_while_curator_has_plans() {
     );
 }
 
-/// A cluster mid-upgrade queues no snapshot and no holder.
+/// A cluster mid-upgrade queues no snapshot and no holder, and deletes the
+/// pending snapshots an older drain that may take the lease would send
+/// without checking them.
 #[tokio::test]
-async fn no_snapshot_is_queued_mid_upgrade() {
+async fn mid_upgrade_no_snapshot_is_queued_and_pending_ones_go() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("plurx.db");
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&path).expect("store"));
+    store.instance_id().await.expect("issuer");
+    planned_show(store.as_ref()).await;
+    let ada = user(store.as_ref(), "ada", false).await;
+    wire(store.as_ref(), ada).await;
+    store
+        .replace_plan_shows(&[mirror(41, Some(95_396), None)], 10)
+        .await
+        .expect("plan");
+    assert!(store
+        .binge_member_activate(41, ada, FROM, 20)
+        .await
+        .expect("ada"));
+    assert_eq!(
+        sync_once(store.as_ref(), false).await.expect("no plans"),
+        SyncOutcome::NoPlans
+    );
+    assert_eq!(
+        sync_once(store.as_ref(), true).await.expect("ready"),
+        SyncOutcome::Queued {
+            holders: 0,
+            snapshots: 1
+        }
+    );
     let roster = rusqlite::Connection::open(&path).expect("roster connection");
     roster
         .execute_batch(
@@ -1082,7 +1114,12 @@ async fn no_snapshot_is_queued_mid_upgrade() {
         )
         .expect("roster without binge");
     assert_eq!(
-        sync_once(store.as_ref()).await.expect("sync"),
-        SyncOutcome::Upgrading
+        sync_once(store.as_ref(), true).await.expect("sync"),
+        SyncOutcome::Upgrading { cleared: 1 }
+    );
+    assert_eq!(
+        store.watched_outbox_counts().await.expect("counts"),
+        (0, 0, 0),
+        "the pending snapshot went"
     );
 }

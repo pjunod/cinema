@@ -57,7 +57,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use plurx_core::store::binge::{holder_ref, BingeHolderRef, BingeMemberState, BingePlanShow};
+use plurx_core::store::binge::{
+    holder_ref, BingeHolderRef, BingeMemberState, BingePlanShow, WiredHolderRef,
+};
 use plurx_core::store::{keys, JellyfinEntityKind, Store};
 use serde::Deserialize;
 use tokio::time::Instant;
@@ -568,13 +570,19 @@ pub async fn refresh_holder_refs(store: &dyn Store) -> Result<usize, String> {
                 };
                 let holder_ref = holder_ref(&key, plan.plan_id, wire, epoch)
                     .ok_or_else(|| "computing a holder ref".to_owned())?;
-                refs.push(BingeHolderRef {
-                    plan_id: plan.plan_id,
-                    user_id: *user_id,
-                    holder_ref,
+                refs.push(WiredHolderRef {
+                    holder: BingeHolderRef {
+                        plan_id: plan.plan_id,
+                        user_id: *user_id,
+                        holder_ref,
+                    },
+                    wire_id: wire.clone(),
                 });
             }
         }
+    }
+    if refs.is_empty() {
+        return Ok(0);
     }
     let stored = store
         .binge_holder_refs()
@@ -582,7 +590,7 @@ pub async fn refresh_holder_refs(store: &dyn Store) -> Result<usize, String> {
         .map_err(|e| format!("reading holder refs: {e}"))?
         .into_iter()
         .collect::<std::collections::HashSet<_>>();
-    refs.retain(|wanted| !stored.contains(wanted));
+    refs.retain(|wanted| !stored.contains(&wanted.holder));
     if refs.is_empty() {
         return Ok(0);
     }
@@ -597,23 +605,37 @@ pub async fn refresh_holder_refs(store: &dyn Store) -> Result<usize, String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncOutcome {
     /// A node in the cluster does not advertise the binge capability:
-    /// nothing was queued.
-    Upgrading,
+    /// nothing was queued, and `cleared` pending snapshots were deleted (an
+    /// older drain that may take the lease would send them unchecked).
+    Upgrading { cleared: usize },
+    /// The last poll that read Curator did not find plans: nothing queued.
+    NoPlans,
     /// `holders` holder refreshes and `snapshots` `binge_sync` rows queued.
     Queued { holders: usize, snapshots: usize },
 }
 
-/// The lease owner's snapshot pass, run after a poll while the last one
-/// found Curator with plans: refresh and catch up holders, then queue a
-/// `binge_sync` for each plan whose last one is due (the SQL gate makes a
-/// call on every poll, or from two owners at once, queue each once).
-pub async fn sync_once(store: &dyn Store) -> Result<SyncOutcome, String> {
+/// The lease owner's snapshot pass, run after every poll. While a node in
+/// the cluster lacks the binge capability it deletes pending snapshots and
+/// queues nothing. Otherwise, when `curator_has_plans` (the last poll that
+/// read Curator found plans), it refreshes and catches up holders, then
+/// queues a `binge_sync` for each plan whose last one is due (the SQL gate
+/// makes a call on every poll, or from two owners at once, queue each
+/// once). The only place snapshots are built: the drain only drops a stale
+/// one.
+pub async fn sync_once(store: &dyn Store, curator_has_plans: bool) -> Result<SyncOutcome, String> {
     if !store
         .binge_cluster_ready()
         .await
         .map_err(|e| format!("reading the cluster's binge capability: {e}"))?
     {
-        return Ok(SyncOutcome::Upgrading);
+        let cleared = store
+            .binge_sync_clear()
+            .await
+            .map_err(|e| format!("clearing binge snapshots: {e}"))?;
+        return Ok(SyncOutcome::Upgrading { cleared });
+    }
+    if !curator_has_plans {
+        return Ok(SyncOutcome::NoPlans);
     }
     let now = now();
     let holders = store
@@ -646,11 +668,12 @@ pub async fn put_watch_sync(
 
 /// Runs [`poll_once`] on the outbox lease owner: every [`POLL_INTERVAL`] and
 /// on a wake, one at a time, each as its own task under a timeout. The drain
-/// starts it and never waits for it. In the same task and timeout, when the
-/// last poll that read Curator found plans (a failed poll leaves that as it
-/// was, so an unreachable Curator still has a fresh snapshot waiting), it
-/// runs [`sync_once`]; never while Curator is unsupported, unpaired or the
-/// cluster mid-upgrade.
+/// starts it and never waits for it. In the same task and timeout it runs
+/// [`sync_once`], which builds snapshots only when the last poll that read
+/// Curator found plans (a failed poll leaves that as it was, so an
+/// unreachable Curator still has a fresh snapshot waiting), never while
+/// Curator is unsupported or unpaired, and clears them while the cluster is
+/// mid-upgrade.
 pub struct BingePoller {
     interval: Duration,
     timeout: Duration,
@@ -763,14 +786,13 @@ impl BingePoller {
                         tracing::warn!(target: "plurxd::integrate", %error, "binge plan poll");
                     }
                 }
-                if curator.load(Ordering::Relaxed) == CURATOR_SUPPORTED {
-                    match sync_once(store.as_ref()).await {
-                        Ok(outcome) => {
-                            tracing::debug!(target: "plurxd::integrate", ?outcome, "binge snapshots");
-                        }
-                        Err(error) => {
-                            tracing::warn!(target: "plurxd::integrate", %error, "binge snapshots");
-                        }
+                let plans = curator.load(Ordering::Relaxed) == CURATOR_SUPPORTED;
+                match sync_once(store.as_ref(), plans).await {
+                    Ok(outcome) => {
+                        tracing::debug!(target: "plurxd::integrate", ?outcome, "binge snapshots");
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "plurxd::integrate", %error, "binge snapshots");
                     }
                 }
             };

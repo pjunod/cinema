@@ -10,7 +10,8 @@ use plurx_core::domain::{ItemKind, MetadataPatch, NewItem};
 use plurx_core::store::binge::{
     BingeEpisode, BingeHolderRef, BingeJoinOutcome, BingeLeaveOutcome, BingeMember,
     BingeMemberState, BingePlanEvent, BingePlanShow, BingeStartOutcome, BingeStartRequest,
-    InvitationAnswer, NewBingeInvitation, INVITATION_UNPLANNED_TTL_SECS, START_INTENT_TTL_SECS,
+    InvitationAnswer, NewBingeInvitation, WiredHolderRef, INVITATION_UNPLANNED_TTL_SECS,
+    START_INTENT_TTL_SECS,
 };
 use plurx_core::store::{JellyfinEntityKind, JellyfinIdentityStore};
 
@@ -38,6 +39,22 @@ async fn wire<S: JellyfinIdentityStore + ?Sized>(store: &S, user: i64) -> String
         .expect("allocated")
         .wire_id
         .to_string()
+}
+
+/// `refs` with each user's live wire id (allocated if missing), as
+/// `merge_holder_refs` takes them.
+async fn wired<S: JellyfinIdentityStore + ?Sized>(
+    store: &S,
+    refs: &[BingeHolderRef],
+) -> Vec<WiredHolderRef> {
+    let mut out = Vec::new();
+    for holder in refs {
+        out.push(WiredHolderRef {
+            holder: holder.clone(),
+            wire_id: wire(store, holder.user_id).await,
+        });
+    }
+    out
 }
 
 /// A show with the given TMDB id (or none), with one season and one
@@ -185,29 +202,33 @@ async fn the_plan_show_mirror_is_replaced_whole_and_ends_what_left() {
             .expect("b in 42"));
         store
             .merge_holder_refs(
-                &[
-                    BingeHolderRef {
-                        plan_id: 41,
-                        user_id: b,
-                        holder_ref: "h_41b".into(),
-                    },
-                    BingeHolderRef {
-                        plan_id: 42,
-                        user_id: a,
-                        holder_ref: "h_42a".into(),
-                    },
-                    // Not an open plan, and not a user: dropped.
-                    BingeHolderRef {
-                        plan_id: 43,
-                        user_id: a,
-                        holder_ref: "h_43a".into(),
-                    },
-                    BingeHolderRef {
-                        plan_id: 41,
-                        user_id: b + 1_000,
-                        holder_ref: "h_gone".into(),
-                    },
-                ],
+                &wired(
+                    store.as_ref(),
+                    &[
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: b,
+                            holder_ref: "h_41b".into(),
+                        },
+                        BingeHolderRef {
+                            plan_id: 42,
+                            user_id: a,
+                            holder_ref: "h_42a".into(),
+                        },
+                        // Not an open plan, and not a user: dropped.
+                        BingeHolderRef {
+                            plan_id: 43,
+                            user_id: a,
+                            holder_ref: "h_43a".into(),
+                        },
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: b + 1_000,
+                            holder_ref: "h_gone".into(),
+                        },
+                    ],
+                )
+                .await,
                 0,
             )
             .await
@@ -846,18 +867,22 @@ async fn skips_are_set_and_cleared_and_a_deleted_users_binge_rows_go_with_them()
         }
         store
             .merge_holder_refs(
-                &[
-                    BingeHolderRef {
-                        plan_id: 41,
-                        user_id: keeper,
-                        holder_ref: "h_k".into(),
-                    },
-                    BingeHolderRef {
-                        plan_id: 41,
-                        user_id: leaver,
-                        holder_ref: "h_l".into(),
-                    },
-                ],
+                &wired(
+                    store.as_ref(),
+                    &[
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: keeper,
+                            holder_ref: "h_k".into(),
+                        },
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: leaver,
+                            holder_ref: "h_l".into(),
+                        },
+                    ],
+                )
+                .await,
                 0,
             )
             .await
@@ -960,11 +985,15 @@ async fn import_copies_binge_choices_and_reset_clears_every_binge_table() {
             .expect("skip");
         sqlite
             .merge_holder_refs(
-                &[BingeHolderRef {
-                    plan_id: 41,
-                    user_id: user,
-                    holder_ref: "h".into(),
-                }],
+                &wired(
+                    &sqlite,
+                    &[BingeHolderRef {
+                        plan_id: 41,
+                        user_id: user,
+                        holder_ref: "h".into(),
+                    }],
+                )
+                .await,
                 0,
             )
             .await
@@ -1047,11 +1076,15 @@ async fn import_copies_binge_choices_and_reset_clears_every_binge_table() {
         .expect("plan");
     store
         .merge_holder_refs(
-            &[BingeHolderRef {
-                plan_id: 41,
-                user_id: user,
-                holder_ref: "h".into(),
-            }],
+            &wired(
+                &store,
+                &[BingeHolderRef {
+                    plan_id: 41,
+                    user_id: user,
+                    holder_ref: "h".into(),
+                }],
+            )
+            .await,
             0,
         )
         .await
@@ -1168,11 +1201,15 @@ async fn the_consent_table_decides_who_is_named_on_a_plan_show() {
         };
         store
             .merge_holder_refs(
-                &[
-                    holder_ref(active, "h_active"),
-                    holder_ref(asked, "h_asked"),
-                    holder_ref(other, "h_other"),
-                ],
+                &wired(
+                    store.as_ref(),
+                    &[
+                        holder_ref(active, "h_active"),
+                        holder_ref(asked, "h_asked"),
+                        holder_ref(other, "h_other"),
+                    ],
+                )
+                .await,
                 0,
             )
             .await
@@ -1286,18 +1323,22 @@ async fn holder_rows_keep_their_lane_and_go_with_their_user() {
             .expect("plan");
         store
             .merge_holder_refs(
-                &[
-                    BingeHolderRef {
-                        plan_id: 41,
-                        user_id: ash,
-                        holder_ref: "h_ash".into(),
-                    },
-                    BingeHolderRef {
-                        plan_id: 41,
-                        user_id: bo,
-                        holder_ref: "h_bo".into(),
-                    },
-                ],
+                &wired(
+                    store.as_ref(),
+                    &[
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: ash,
+                            holder_ref: "h_ash".into(),
+                        },
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: bo,
+                            holder_ref: "h_bo".into(),
+                        },
+                    ],
+                )
+                .await,
                 0,
             )
             .await
@@ -1426,18 +1467,22 @@ async fn plan_shows_match_by_either_id_never_a_movie_and_any_plan_the_member_is_
         }
         store
             .merge_holder_refs(
-                &[
-                    BingeHolderRef {
-                        plan_id: 41,
-                        user_id: mia,
-                        holder_ref: "h_mia".into(),
-                    },
-                    BingeHolderRef {
-                        plan_id: 41,
-                        user_id: ola,
-                        holder_ref: "h_ola".into(),
-                    },
-                ],
+                &wired(
+                    store.as_ref(),
+                    &[
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: mia,
+                            holder_ref: "h_mia".into(),
+                        },
+                        BingeHolderRef {
+                            plan_id: 41,
+                            user_id: ola,
+                            holder_ref: "h_ola".into(),
+                        },
+                    ],
+                )
+                .await,
                 0,
             )
             .await
@@ -1571,11 +1616,15 @@ async fn deleting_a_user_leaves_the_plans_curator_has_seen_them_in() {
             .expect("invitation"));
         store
             .merge_holder_refs(
-                &[BingeHolderRef {
-                    plan_id: 41,
-                    user_id: held,
-                    holder_ref: "h_held".into(),
-                }],
+                &wired(
+                    store.as_ref(),
+                    &[BingeHolderRef {
+                        plan_id: 41,
+                        user_id: held,
+                        holder_ref: "h_held".into(),
+                    }],
+                )
+                .await,
                 0,
             )
             .await
@@ -1790,7 +1839,7 @@ async fn the_watch_sync_epoch_rotates_holder_refs_and_activation_waits_for_the_j
             async move { store.get_setting(key).await.expect("setting") }
         };
         assert!(store
-            .merge_holder_refs(&refs("h_0"), 0)
+            .merge_holder_refs(&wired(store.as_ref(), &refs("h_0")).await, 0)
             .await
             .expect("epoch 0"));
         assert!(
@@ -1824,14 +1873,14 @@ async fn the_watch_sync_epoch_rotates_holder_refs_and_activation_waits_for_the_j
         );
         assert!(
             !store
-                .merge_holder_refs(&refs("h_old"), 0)
+                .merge_holder_refs(&wired(store.as_ref(), &refs("h_old")).await, 0)
                 .await
                 .expect("stale"),
             "{backend}: refs from before the change are refused"
         );
         assert_eq!(store.binge_holder_ref(41, ada).await.expect("ref"), None);
         assert!(store
-            .merge_holder_refs(&refs("h_1"), 1)
+            .merge_holder_refs(&wired(store.as_ref(), &refs("h_1")).await, 1)
             .await
             .expect("epoch 1"));
         assert!(!store
@@ -2821,7 +2870,8 @@ async fn take(store: &dyn Store, event: &str) -> Vec<(serde_json::Value, OutboxE
 /// statement on both backends: each active member with a wire id, in wire
 /// id order, with their latest `seq` and their state from `from` on. At
 /// most one row per plan younger than 14 minutes; one that stopped being
-/// true is replaced; a plan that left takes its row with it.
+/// true is dropped and the next enqueue replaces it; a clear (mid-upgrade)
+/// deletes the pending ones; a plan that left takes its row with it.
 #[tokio::test]
 async fn a_snapshot_is_one_row_per_plan_rebuilt_when_it_stops_being_true() {
     for_each_backend(|store, backend| async move {
@@ -2899,11 +2949,23 @@ async fn a_snapshot_is_one_row_per_plan_rebuilt_when_it_stops_being_true() {
             !store.binge_sync_current(entry.id).await.expect("current"),
             "{backend}: ada has a newer event"
         );
+        assert!(
+            store.binge_sync_drop(entry.id).await.expect("drop"),
+            "{backend}: the stale row goes"
+        );
+        assert!(!store.binge_sync_drop(entry.id).await.expect("again"));
         assert_eq!(
-            store
-                .binge_sync_rebuild(entry.id, t0 + 841)
-                .await
-                .expect("rebuild"),
+            store.binge_sync_enqueue(t0 + 841).await.expect("rebuild"),
+            1,
+            "{backend}"
+        );
+        assert_eq!(
+            store.binge_sync_clear().await.expect("clear"),
+            1,
+            "{backend}: mid-upgrade, pending snapshots go"
+        );
+        assert_eq!(
+            store.binge_sync_enqueue(t0 + 841).await.expect("rebuild"),
             1,
             "{backend}"
         );
@@ -2981,11 +3043,15 @@ async fn the_holder_reconcile_catches_up_and_refreshes_a_day_old_hold() {
         };
         assert!(store
             .merge_holder_refs(
-                &[
-                    refs(ash, 41, "h_ash"),
-                    refs(cy, 41, "h_cy"),
-                    refs(ash, 99, "h_gone")
-                ],
+                &wired(
+                    store.as_ref(),
+                    &[
+                        refs(ash, 41, "h_ash"),
+                        refs(cy, 41, "h_cy"),
+                        refs(ash, 99, "h_gone")
+                    ]
+                )
+                .await,
                 0
             )
             .await
@@ -3128,6 +3194,75 @@ async fn activation_queues_the_new_members_history() {
             store.watched_outbox_counts().await.expect("counts").0,
             0,
             "{backend}: queued once"
+        );
+    })
+    .await;
+}
+
+/// A holder ref is stored only under the wire id it was computed from
+/// while that is the user's live one: a ref computed for someone else's
+/// wire id, or for a user deleted since (whose local id a new user may
+/// get), never lands, and never overwrites the right one.
+#[tokio::test]
+async fn a_holder_ref_lands_only_on_the_wire_id_it_was_computed_for() {
+    for_each_backend(|store, backend| async move {
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        let ada_wire = wire(store.as_ref(), ada).await;
+        let bo_wire = wire(store.as_ref(), bo).await;
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("mirror");
+        let wired = |holder_ref: &str, wire_id: &str| {
+            vec![WiredHolderRef {
+                holder: BingeHolderRef {
+                    plan_id: 41,
+                    user_id: ada,
+                    holder_ref: holder_ref.into(),
+                },
+                wire_id: wire_id.into(),
+            }]
+        };
+        assert!(store
+            .merge_holder_refs(&wired("h_other", &bo_wire), 0)
+            .await
+            .expect("other wire"));
+        assert_eq!(
+            store.binge_holder_ref(41, ada).await.expect("ref"),
+            None,
+            "{backend}: not ada's wire id"
+        );
+        assert!(store
+            .merge_holder_refs(&wired("h_ada", &ada_wire), 0)
+            .await
+            .expect("ada's wire"));
+        assert!(store
+            .merge_holder_refs(&wired("h_stale", &bo_wire), 0)
+            .await
+            .expect("stale"));
+        assert_eq!(
+            store
+                .binge_holder_ref(41, ada)
+                .await
+                .expect("ref")
+                .as_deref(),
+            Some("h_ada"),
+            "{backend}: a ref for another wire id does not overwrite"
+        );
+        assert!(store.delete_user(ada).await.expect("delete"));
+        assert!(store
+            .merge_holder_refs(&wired("h_ada", &ada_wire), 0)
+            .await
+            .expect("deleted user"));
+        assert_eq!(
+            store.binge_holder_refs().await.expect("refs"),
+            vec![],
+            "{backend}: nothing for a deleted user's wire id"
         );
     })
     .await;

@@ -2872,6 +2872,31 @@ async fn watch_signal_seq_survives_a_rewound_counter() {
     assert!(after[1] > after[0], "{after:?}");
 }
 
+/// `refs` with each user's live wire id (allocated if missing), as
+/// `merge_holder_refs` takes them.
+async fn wired(
+    store: &SqliteStore,
+    refs: &[crate::store::binge::BingeHolderRef],
+) -> Vec<crate::store::binge::WiredHolderRef> {
+    use crate::store::{JellyfinEntityKind, JellyfinIdentityStore};
+    let mut out = Vec::new();
+    for holder in refs {
+        let wire_id = store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[holder.user_id])
+            .await
+            .expect("wire id")
+            .pop()
+            .expect("allocated")
+            .wire_id
+            .to_string();
+        out.push(crate::store::binge::WiredHolderRef {
+            holder: holder.clone(),
+            wire_id,
+        });
+    }
+    out
+}
+
 /// Make `user` an active member of plan 41 on the fixture's show, or a
 /// requested one with a holder ref.
 async fn plan_41(store: &SqliteStore, user: i64, active: bool) {
@@ -2906,11 +2931,15 @@ async fn plan_41(store: &SqliteStore, user: i64, active: bool) {
             .expect("requested");
         store
             .merge_holder_refs(
-                &[BingeHolderRef {
-                    plan_id: 41,
-                    user_id: user,
-                    holder_ref: "h_viewer".into(),
-                }],
+                &wired(
+                    store,
+                    &[BingeHolderRef {
+                        plan_id: 41,
+                        user_id: user,
+                        holder_ref: "h_viewer".into(),
+                    }],
+                )
+                .await,
                 0,
             )
             .await
@@ -3086,11 +3115,15 @@ async fn two_plans_on_one_show_name_the_plan_the_watcher_is_in() {
         .expect("member of 44");
     store
         .merge_holder_refs(
-            &[BingeHolderRef {
-                plan_id: 41,
-                user_id: other,
-                holder_ref: "h_other".into(),
-            }],
+            &wired(
+                store.as_ref(),
+                &[BingeHolderRef {
+                    plan_id: 41,
+                    user_id: other,
+                    holder_ref: "h_other".into(),
+                }],
+            )
+            .await,
             0,
         )
         .await

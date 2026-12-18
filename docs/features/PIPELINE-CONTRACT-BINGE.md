@@ -260,8 +260,10 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
 - **Rolling upgrades.** Each heartbeat advertises `binge_v2` (`binge_v1`
   before snapshots; no tagged build advertised it). The poller reads nothing
   while any node in the roster lacks it on its current heartbeat. A rollback
-  stops it and clears nothing. The connection test's `"binge"` feature
-  uses the same check (see "Capability").
+  stops it and clears nothing, except pending `binge_sync` rows: the lease
+  owner deletes them while the check fails, since an older drain sends a
+  row with no `user_ref` unchecked when the setting is on. The connection
+  test's `"binge"` feature uses the same check (see "Capability").
 
 **Built (phase 2, routes).** `crates/plurxd-http/src/http/binge.rs`
 (docs/API.md, "binge"), on binge object set version 3 (SQLite v165):
@@ -327,7 +329,8 @@ object set version 3, SQLite v165):
   its plan is open and everyone it names is still an active member, by the
   same wire id, with no event newer than its `seq` (that is also its
   consent check). One that stopped being true is not sent and not failed:
-  it is replaced by a fresh one in one transaction. `200 {"matched":
+  the drain deletes it and wakes the poller, whose next pass builds the
+  replacement under its own checks (Curator has plans, cluster ready). `200 {"matched":
   false}` settles it `ok` (nothing is recorded as delivered by a snapshot)
   and wakes the poller; failures are those of any row.
 - **Holder refresh.** In the same pass, a `holder` (the trigger's body and
@@ -339,7 +342,9 @@ object set version 3, SQLite v165):
 - **Holder refs** are merged, not replaced: the set computed for every user
   and open plan is compared with the stored refs, and only the missing ones
   are inserted (none, nothing is written), so a set computed before another
-  node created a user never removes that user's ref.
+  node created a user never removes that user's ref. Each ref carries the
+  wire id it was computed from and lands only while that is the user's live
+  one, so a ref for a deleted user never reaches a new user given its id.
 - **History.** The poller's activation of a `requested` member queues,
   before the activation in the same transaction, one `watched` (`source:
   mark`, at the watch's time) per regular episode at or after their `from`
@@ -347,6 +352,9 @@ object set version 3, SQLite v165):
   each with the next `seq`, `consent = 'member'`. Episodes before `from`
   are not sent. A member already sent under "Send watch state to Curator"
   gets them again with newer `seq`; Curator applies the same state.
+  Known cost: the history shares the member's lane, which drains about
+  one row a second, so a long history delays their live events by that
+  long, and leaving and rejoining sends it again.
 - **Unsupported Curator (known limit).** While the last poll says Curator
   has no plans, nothing new is built and no holder is refreshed, but the
   mirror is kept, so member and holder rows the triggers write are still

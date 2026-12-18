@@ -609,6 +609,17 @@ pub struct BingeHolderRef {
     pub holder_ref: String,
 }
 
+/// A holder ref to store, with the wire id it was computed from. It is
+/// stored only while that is still the person's live wire id, so a ref
+/// computed for a deleted user never lands on a new user given the same
+/// local id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WiredHolderRef {
+    #[serde(flatten)]
+    pub holder: BingeHolderRef,
+    pub wire_id: String,
+}
+
 /// A person starting a plan on a show (`start_id` is made by the caller).
 /// `invitations` are `(invitation id, invitee)`, deduplicated and capped by
 /// the caller; the store drops the starter and missing users.
@@ -873,11 +884,12 @@ pub trait BingeStore: Send + Sync {
     /// a ref never changes, the epoch change deletes them all, and a plan's
     /// or user's refs go where those end, so merges commute and one computed
     /// before a user existed cannot remove that user's ref. Refs for a plan
-    /// that is not open or a user who no longer exists are dropped. `false`
-    /// when the epoch has moved.
+    /// that is not open, or whose wire id is not the user's live one (a
+    /// user deleted since, whose id a new user may have), are dropped.
+    /// `false` when the epoch has moved.
     async fn merge_holder_refs(
         &self,
-        refs: &[BingeHolderRef],
+        refs: &[WiredHolderRef],
         epoch: i64,
     ) -> Result<bool, StoreError>;
     /// Write "Send watch state to Curator" (`monarr.watched_sync`), and when
@@ -983,10 +995,15 @@ pub trait BingeStore: Send + Sync {
     /// open and every person it names is still an active member of it, by
     /// the same wire id, with no event newer than the entry's `seq`.
     async fn binge_sync_current(&self, outbox_id: i64) -> Result<bool, StoreError>;
-    /// Replace the pending snapshot row `outbox_id`, which is no longer
-    /// current, with a fresh one (and run [`Self::binge_sync_enqueue`]'s
-    /// rules), in one transaction. Returns how many were queued.
-    async fn binge_sync_rebuild(&self, outbox_id: i64, now: i64) -> Result<usize, StoreError>;
+    /// Delete the pending snapshot row `outbox_id`, which is no longer
+    /// current. The replacement is the next [`Self::binge_sync_enqueue`]'s,
+    /// made by the poller only while Curator has plans and the cluster is
+    /// ready. `true` when a row was deleted.
+    async fn binge_sync_drop(&self, outbox_id: i64) -> Result<bool, StoreError>;
+    /// Delete every pending snapshot row: while a node in the cluster lacks
+    /// the binge capability, an older drain that may take the lease would
+    /// send one without checking it. Returns how many were deleted.
+    async fn binge_sync_clear(&self) -> Result<usize, StoreError>;
     /// Queue a `holder` (`finished: false`) for each episode someone who is
     /// not an active member of the show's plan is watching (progress in the
     /// last [`HOLD_SECS`]) that has had no `holder` yet (they started before
@@ -1381,7 +1398,10 @@ const HOLDER_REF_INSERT: &str = "INSERT INTO binge_holder_ref(plan_id,user_id,re
      SELECT json_extract(value,'$.plan_id'),json_extract(value,'$.user_id'),\
      json_extract(value,'$.ref') FROM json_each($1) \
      WHERE json_extract(value,'$.plan_id') IN (SELECT plan_id FROM binge_plan_show) \
-     AND json_extract(value,'$.user_id') IN (SELECT id FROM users)";
+     AND json_extract(value,'$.user_id') IN (SELECT id FROM users) \
+     AND EXISTS(SELECT 1 FROM jellyfin_entity_ids j WHERE j.entity_kind='user' \
+     AND j.native_id=json_extract(value,'$.user_id') AND j.wire_id=json_extract(value,'$.wire_id') \
+     AND j.retired=0)";
 
 /// What every plan-end statement leaves alone: the plans now open.
 const GONE: &str = "plan_id NOT IN (SELECT plan_id FROM binge_plan_show)";
@@ -1765,7 +1785,7 @@ impl<T: Backend> BingeStore for T {
 
     async fn merge_holder_refs(
         &self,
-        refs: &[BingeHolderRef],
+        refs: &[WiredHolderRef],
         epoch: i64,
     ) -> Result<bool, StoreError> {
         // The insert checks the epoch the refs were computed under, so a
@@ -2407,15 +2427,28 @@ impl<T: Backend> BingeStore for T {
         Ok(rows.first().map(|row| decode::<i64>(row)).transpose()? == Some(1))
     }
 
-    async fn binge_sync_rebuild(&self, outbox_id: i64, now: i64) -> Result<usize, StoreError> {
-        let mut statements = vec![(
-            "DELETE FROM watched_outbox WHERE id=$1 AND event='binge_sync' AND status='pending'"
-                .into(),
-            vec![outbox_id.into()],
-        )];
-        statements.extend(sync_statements(now));
-        let counts = self.sharing_txn(statements).await?;
-        Ok(counts.get(2).copied().unwrap_or(0))
+    async fn binge_sync_drop(&self, outbox_id: i64) -> Result<bool, StoreError> {
+        let counts = self
+            .sharing_txn(vec![(
+                "DELETE FROM watched_outbox WHERE id=$1 AND user_ref IS NULL \
+                 AND event='binge_sync' AND status='pending'"
+                    .into(),
+                vec![outbox_id.into()],
+            )])
+            .await?;
+        Ok(counts.first().copied().unwrap_or(0) == 1)
+    }
+
+    async fn binge_sync_clear(&self) -> Result<usize, StoreError> {
+        let counts = self
+            .sharing_txn(vec![(
+                "DELETE FROM watched_outbox WHERE user_ref IS NULL AND event='binge_sync' \
+                 AND status='pending'"
+                    .into(),
+                vec![],
+            )])
+            .await?;
+        Ok(counts.first().copied().unwrap_or(0))
     }
 
     async fn binge_holder_reconcile(&self, now: i64) -> Result<usize, StoreError> {

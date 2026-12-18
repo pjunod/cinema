@@ -481,8 +481,9 @@ impl WatchedNotifier {
     /// has since left, must not arrive as if current. That is also the
     /// consent check: an old snapshot never names a member who left, was
     /// deleted, or whose plan ended. One that is no longer true is not sent
-    /// and not failed: it is replaced by a fresh one, claimed on the next
-    /// pass (`None`). Curator answers `{"matched": false}` when it has no
+    /// and not failed: it is deleted and the poller woken, which builds a
+    /// fresh one only while Curator has plans and the cluster is ready
+    /// (`None`). Curator answers `{"matched": false}` when it has no
     /// such plan (it ended, or Curator lost its plans): nothing is recorded
     /// as delivered by a snapshot, so that settles `ok`, and the poller is
     /// woken to catch the mirror up.
@@ -493,11 +494,13 @@ impl WatchedNotifier {
                 false,
             ))),
             Ok(false) => {
-                match self.store.binge_sync_rebuild(entry.id, now()).await {
-                    Ok(_) => self.wake.notify_one(),
+                match self.store.binge_sync_drop(entry.id).await {
+                    // The poller builds the replacement, under its own
+                    // Curator and cluster checks, on the next pass.
+                    Ok(_) => self.binge_wake(),
                     // The claim lapses and the next pass looks again.
                     Err(error) => {
-                        tracing::warn!(target: "plurxd::integrate", %error, "rebuilding a binge snapshot");
+                        tracing::warn!(target: "plurxd::integrate", %error, "dropping a stale binge snapshot");
                     }
                 }
                 None
@@ -1282,12 +1285,23 @@ mod tests {
             .binge_member_activate(41, member, from, 20)
             .await
             .expect("member");
+        let wire_id = store
+            .jellyfin_entity_ids(plurx_core::store::JellyfinEntityKind::User, &[holder])
+            .await
+            .expect("holder's wire id")
+            .pop()
+            .expect("allocated")
+            .wire_id
+            .to_string();
         store
             .merge_holder_refs(
-                &[BingeHolderRef {
-                    plan_id: 41,
-                    user_id: holder,
-                    holder_ref: "h_holder".into(),
+                &[plurx_core::store::binge::WiredHolderRef {
+                    holder: BingeHolderRef {
+                        plan_id: 41,
+                        user_id: holder,
+                        holder_ref: "h_holder".into(),
+                    },
+                    wire_id,
                 }],
                 0,
             )
@@ -1588,11 +1602,14 @@ mod tests {
     }
 
     /// A snapshot that stopped being true (the member has a newer event) is
-    /// not sent: it is replaced by a fresh one, sent on the next pass.
+    /// not sent: the drain deletes it and builds nothing, so a Curator
+    /// without plans gets no fresh one. The poller builds the replacement,
+    /// and only while Curator has plans.
     #[tokio::test]
-    async fn a_stale_snapshot_is_replaced_and_not_sent() {
+    async fn a_stale_snapshot_is_dropped_and_only_the_poller_rebuilds_it() {
         let (store, notifier, member, episode, received) =
             snapshot_case(StatusCode::OK, "{}").await;
+        notifier.binge.set_curator_has_plans(Some(false));
         store
             .set_watched_tree(member, episode, true)
             .await
@@ -1616,8 +1633,29 @@ mod tests {
         );
         assert_eq!(
             store.watched_outbox_counts().await.expect("counts"),
-            (1, 1, 0),
-            "a fresh snapshot waits"
+            (0, 1, 0),
+            "delivery built no fresh snapshot"
+        );
+        let plans = notifier.binge.curator_has_plans() == Some(true);
+        assert_eq!(
+            crate::binge::sync_once(store.as_ref(), plans)
+                .await
+                .expect("unsupported"),
+            crate::binge::SyncOutcome::NoPlans
+        );
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts"),
+            (0, 1, 0),
+            "nor the poller, while Curator has no plans"
+        );
+        assert_eq!(
+            crate::binge::sync_once(store.as_ref(), true)
+                .await
+                .expect("supported"),
+            crate::binge::SyncOutcome::Queued {
+                holders: 0,
+                snapshots: 1
+            }
         );
         notifier.deliver_due().await;
         assert_eq!(
