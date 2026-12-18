@@ -3365,6 +3365,7 @@ async fn staged_successor_action(
         start.delivered_dynamic_range,
     )
     .started_as(&start.playlist_url);
+    let verified_fel_stage = active.as_ref().is_some_and(|stage| stage.verified_fel_upgrade);
     let processed_transition = active
         .filter(|stage| {
             stage.matches_verified_fel_upgrade(&successor)
@@ -3383,6 +3384,14 @@ async fn staged_successor_action(
                 enhancement.as_ref(),
             )
         });
+    if verified_fel_stage && processed_transition.is_none() {
+        // Without the transition the client is right to decline the
+        // successor, so the FEL upgrade is lost: say so where it happens.
+        tracing::warn!(
+            session = %successor.session_id,
+            "verified FEL successor offered without its processed transition"
+        );
+    }
     let prepared = crate::playback_control::PreparedSuccessorAction {
         staged_incarnation_id: staged.staged_incarnation_id,
         deadline_ms: staged.deadline_ms,
