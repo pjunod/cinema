@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -33,6 +34,102 @@ def compose_document(
             }
         }
     }
+
+
+class DataDirectoryPreflightTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.uid = os.getuid()
+        self.gid = os.getgid()
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def service(self, source: Path, *, user: str | None = None, **extra):
+        service = {
+            "environment": {"PLURX_DATA_DIR": "/var/lib/plurx"},
+            "volumes": [{"type": "bind", "source": str(source), "target": "/var/lib/plurx"}],
+            **extra,
+        }
+        if user is not None:
+            service["user"] = user
+        return service
+
+    def test_missing_data_directory_is_refused_with_the_create_command(self):
+        missing = self.root / "srv-plurx"
+        with self.assertRaises(BudgetError) as raised:
+            CHECKER["validate_data_directory"](self.service(missing, user=f"{self.uid}:{self.gid}"))
+        message = str(raised.exception)
+        self.assertIn("does not exist", message)
+        self.assertIn(f"sudo install -d -o {self.uid} -g {self.gid} {missing}", message)
+        self.assertFalse(missing.exists())
+
+    def test_data_directory_not_writable_by_puid_is_refused_with_the_chown(self):
+        # A root-owned 0755 directory is what Docker used to create; model it as
+        # a directory owned by someone other than the container uid.
+        data = self.root / "data"
+        data.mkdir(mode=0o755)
+        other = self.uid + 1
+        with self.assertRaises(BudgetError) as raised:
+            CHECKER["validate_data_directory"](self.service(data, user=f"{other}:{other}"))
+        message = str(raised.exception)
+        self.assertIn(f"owned by {self.uid}:{self.gid} mode 0755", message)
+        self.assertIn(f"sudo chown -R {other}:{other} {data}", message)
+
+    def test_writable_data_directory_passes(self):
+        data = self.root / "data"
+        data.mkdir(mode=0o700)
+        CHECKER["validate_data_directory"](self.service(data, user=f"{self.uid}:{self.gid}"))
+
+    def test_group_write_through_pgid_or_group_add_passes(self):
+        data = self.root / "data"
+        data.mkdir()
+        data.chmod(0o770)
+        other = self.uid + 1
+        CHECKER["validate_data_directory"](self.service(data, user=f"{other}:{self.gid}"))
+        CHECKER["validate_data_directory"](
+            self.service(data, user=f"{other}:{other}", group_add=[str(self.gid)])
+        )
+        data.chmod(0o750)
+        with self.assertRaises(BudgetError):
+            CHECKER["validate_data_directory"](self.service(data, user=f"{other}:{self.gid}"))
+
+    def test_a_file_where_the_data_directory_belongs_is_refused(self):
+        data = self.root / "data"
+        data.write_text("")
+        with self.assertRaises(BudgetError) as raised:
+            CHECKER["validate_data_directory"](self.service(data, user=f"{self.uid}:{self.gid}"))
+        self.assertIn("is not a directory", str(raised.exception))
+
+    def test_unknown_identity_checks_existence_only(self):
+        data = self.root / "data"
+        data.mkdir(mode=0o700)
+        CHECKER["validate_data_directory"](self.service(data))
+        CHECKER["validate_data_directory"](self.service(data, user="plurx"))
+        with self.assertRaises(BudgetError):
+            CHECKER["validate_data_directory"](self.service(self.root / "missing"))
+
+    def test_relocated_data_dir_and_named_volumes_follow_the_resolved_target(self):
+        missing = self.root / "missing"
+        service = self.service(missing, user=f"{self.uid}:{self.gid}")
+        service["environment"]["PLURX_DATA_DIR"] = "/data"
+        CHECKER["validate_data_directory"](service)
+        service["volumes"][0]["target"] = "/data"
+        with self.assertRaises(BudgetError):
+            CHECKER["validate_data_directory"](service)
+        CHECKER["validate_data_directory"](
+            {"user": f"{self.uid}:{self.gid}",
+             "volumes": [{"type": "volume", "source": "plurx-data", "target": "/var/lib/plurx"}]}
+        )
+
+    def test_the_preflight_runs_the_data_check_before_anything_changes(self):
+        document = compose_document(
+            volumes=[{"type": "bind", "source": str(self.root / "missing"), "target": "/var/lib/plurx"}]
+        )
+        document["services"]["plurxd"]["user"] = f"{self.uid}:{self.gid}"
+        with self.assertRaisesRegex(BudgetError, "does not exist"):
+            CHECKER["validate_document"](document)
 
 
 class DockerStartupBudgetTests(unittest.TestCase):

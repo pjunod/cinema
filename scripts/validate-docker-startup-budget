@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,8 @@ CHUNK_ENV = "PLURX_CLUSTER_SNAPSHOT_CHUNK_TIMEOUT_SECS"
 TRANSFER_ENV = "PLURX_CLUSTER_SNAPSHOT_TRANSFER_TIMEOUT_SECS"
 INSTALL_ENV = "PLURX_CLUSTER_INSTALL_SNAPSHOT_TIMEOUT_SECS"
 CONFIG_ENV = "PLURX_CONFIG"
+DATA_DIR_ENV = "PLURX_DATA_DIR"
+DEFAULT_DATA_DIR = "/var/lib/plurx"
 HEALTH_ENV = "PLURX_HEALTH_START_PERIOD"
 COMPOSE_FILE = DEPLOY / "docker-compose.yml"
 TRACKED_DEFAULT = re.compile(
@@ -646,11 +649,91 @@ def validate_sharing_bridge_recipe(document: dict[str, Any], service: dict[str, 
         raise BudgetError("Docker Sharing node config must be an explicit read-only file bind")
 
 
+def service_identity(service: dict[str, Any]) -> tuple[int, int | None, tuple[int, ...]] | None:
+    """Return the numeric uid, gid and supplementary groups plurxd runs as.
+
+    None means the identity is not numeric in Compose (unset, so the image's
+    own USER, or a name only the image's passwd resolves); ownership cannot be
+    judged from the host then, only existence.
+    """
+    user = service.get("user")
+    if user is None or str(user) == "":
+        return None
+    uid_text, _, gid_text = str(user).partition(":")
+    if not uid_text.isdigit() or (gid_text and not gid_text.isdigit()):
+        return None
+    groups = tuple(
+        int(group) for group in service.get("group_add", []) or [] if str(group).isdigit()
+    )
+    return int(uid_text), int(gid_text) if gid_text else None, groups
+
+
+def writable_by(status: os.stat_result, uid: int, gids: tuple[int, ...]) -> bool:
+    if uid == 0:
+        return True
+    mode = status.st_mode
+    if status.st_uid == uid:
+        return mode & 0o300 == 0o300
+    if status.st_gid in gids:
+        return mode & 0o030 == 0o030
+    return mode & 0o003 == 0o003
+
+
+def validate_data_directory(service: dict[str, Any]) -> None:
+    """Refuse a data bind plurxd could not write before Compose mutates anything.
+
+    A missing bind source used to be created by Docker as root:root 0755, so a
+    fresh install crash-looped on plurxd's first mkdir under the data root.
+    """
+    wanted = container_path(
+        service_environment(service).get(DATA_DIR_ENV) or DEFAULT_DATA_DIR, "/"
+    )
+    volume = next(
+        (
+            volume for volume in service.get("volumes", []) or []
+            if isinstance(volume, dict) and "target" in volume
+            and container_path(str(volume["target"]), "/") == wanted
+        ),
+        None,
+    )
+    if volume is None or volume.get("type") != "bind" or not volume.get("source"):
+        return
+    source = Path(str(volume["source"]))
+    identity = service_identity(service)
+    owner = f"{identity[0]}:{identity[1] if identity[1] is not None else identity[0]}" if identity else None
+    create = f"sudo install -d -o {owner.replace(':', ' -g ')} {shlex.quote(str(source))}" if owner else (
+        f"sudo install -d {shlex.quote(str(source))}"
+    )
+    try:
+        status = source.stat()
+    except FileNotFoundError:
+        raise BudgetError(
+            f"data directory {source} (PLURX_DATA, mounted at {wanted}) does not exist; "
+            f"create it owned by the container user first: {create}"
+        ) from None
+    except OSError as error:
+        raise BudgetError(f"cannot inspect data directory {source}: {error}") from error
+    if not stat.S_ISDIR(status.st_mode):
+        raise BudgetError(f"data directory {source} (PLURX_DATA) is not a directory")
+    if identity is None:
+        return
+    uid, gid, groups = identity
+    gids = (*((gid,) if gid is not None else ()), *groups)
+    if not writable_by(status, uid, gids):
+        raise BudgetError(
+            f"data directory {source} (PLURX_DATA) is owned by "
+            f"{status.st_uid}:{status.st_gid} mode {stat.S_IMODE(status.st_mode):04o}, "
+            f"but plurxd runs as {owner} (PUID:PGID) and could not write it; "
+            f"fix it with: sudo chown -R {owner} {shlex.quote(str(source))}"
+        )
+
+
 def validate_document(
     document: dict[str, Any], limits: SourceLimits | None = None
 ) -> Budget:
     limits = limits or load_source_limits()
     service = plurxd_service(document)
+    validate_data_directory(service)
     validate_sharing_bridge_recipe(document, service)
     health_seconds = resolved_health_seconds(service)
     (
