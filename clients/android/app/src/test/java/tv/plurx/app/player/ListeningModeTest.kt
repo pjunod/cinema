@@ -64,6 +64,13 @@ class ListeningModeTest {
 
     // The Razr's cover screen docks its transport, so it never hides: the
     // offer lives in it, not over the picture, propped or not.
+    @Test fun nightOptionsGiveUpWidthDownToTheirTargets() {
+        assertEquals(androidx.compose.ui.unit.Dp(64f), nightOptionSlot(androidx.compose.ui.unit.Dp(430f)))
+        assertEquals(androidx.compose.ui.unit.Dp(56f), nightOptionSlot(androidx.compose.ui.unit.Dp(392f)))
+        assertEquals(androidx.compose.ui.unit.Dp(48f), nightOptionSlot(androidx.compose.ui.unit.Dp(376f)))
+        assertEquals(androidx.compose.ui.unit.Dp(48f), nightOptionSlot(androidx.compose.ui.unit.Dp(300f)))
+    }
+
     @Test fun bedsideFromTheTransportIsRememberedOnlyWhenPropped() {
         val remembered = mutableListOf<Boolean>()
         try {

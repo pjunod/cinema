@@ -4,6 +4,15 @@ import android.graphics.Bitmap
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.unit.dp
+import tv.plurx.app.player.TrackMenuHeading
+import tv.plurx.app.player.TrackMenuSheet
+import tv.plurx.app.ui.components.MediaFact
+import tv.plurx.app.ui.components.MediaFactChip
+import tv.plurx.app.ui.components.MediaFactKind
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -35,12 +44,12 @@ import tv.plurx.app.ui.components.audioStreamLabel
 import tv.plurx.app.ui.components.subtitleStreamLabel
 import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.PlurxTheme
-import tv.plurx.app.ui.theme.Surface
 
 /**
  * Audio and subtitle choices are drawn in the room's own text colour, so they
  * read in every theme, light and dark: the detail page's lists on the page,
- * and the player's track menu rows on its panel. In light mode the lists
+ * the media chips above them, and the player's track menu (its own panel,
+ * headings and selected row). In light mode the lists
  * were near-white on a near-white page.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -66,54 +75,85 @@ class TrackListContrastTest {
         compose.waitForIdle()
     }
 
-    /** WCAG contrast of the strongest ink in [label]'s text against [ground]. */
-    private fun assertReadable(case: Case, label: String, ground: Color) {
-        val node = compose.onNodeWithText(label, substring = true, useUnmergedTree = true).fetchSemanticsNode()
+    /**
+     * WCAG contrast of the strongest ink in [node] against the ground drawn
+     * just outside its top-left corner, read from the same frame.
+     */
+    private fun assertReadable(case: Case, what: String, node: androidx.compose.ui.semantics.SemanticsNode) {
         val root = compose.activity.window.decorView
         val image = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
         root.draw(android.graphics.Canvas(image))
         val box = node.boundsInRoot
-        val back = ground.luminance()
+        val back = Color(image.getPixel((box.left.toInt() - 3).coerceAtLeast(0), (box.top.toInt() - 3).coerceAtLeast(0))).luminance()
         var best = 1f
         for (x in box.left.toInt().coerceAtLeast(0) until box.right.toInt().coerceAtMost(image.width))
             for (y in box.top.toInt().coerceAtLeast(0) until box.bottom.toInt().coerceAtMost(image.height)) {
                 val ink = Color(image.getPixel(x, y)).luminance()
                 best = maxOf(best, (maxOf(ink, back) + 0.05f) / (minOf(ink, back) + 0.05f))
             }
-        assertTrue("$case: \"$label\" has contrast $best against its ground", best >= 4.5f)
+        assertTrue("$case: \"$what\" has contrast $best against its ground", best >= 4.5f)
     }
+
+    private fun assertTextReadable(case: Case, label: String) =
+        assertReadable(case, label, compose.onNodeWithText(label, substring = true, useUnmergedTree = true).fetchSemanticsNode())
 
     @Test
     fun theDetailPagesTrackListsReadInEveryTheme() {
         for (theme in ThemeId.entries) for (dark in listOf(false, true)) {
             val case = Case(theme, dark)
-            var ground = Color.Unspecified
             show(case) {
-                ground = Bg
                 Box(Modifier.fillMaxSize().background(Bg)) {
                     Column { TrackFactsSection(file, enabled = true, tracks = PreplayTracks(), subtitleNotice = null, onTracks = {}) }
                 }
             }
-            compose.onNodeWithText("Audio", substring = true).performClick()
-            compose.onNodeWithText("Subtitles", substring = true).performClick()
+            compose.onNodeWithText("Audio ·", substring = true).performClick()
+            compose.onNodeWithText("Subtitles ·", substring = true).performClick()
             compose.waitForIdle()
-            assertReadable(case, audioStreamLabel(audio), ground)
-            assertReadable(case, subtitleStreamLabel(subtitle), ground)
+            assertTextReadable(case, audioStreamLabel(audio))
+            assertTextReadable(case, subtitleStreamLabel(subtitle))
         }
     }
 
     @Test
-    fun thePlayersTrackMenuRowsReadInEveryTheme() {
+    fun theDetailPagesMediaChipsReadInEveryTheme() {
+        val facts = listOf(
+            MediaFact(MediaFactKind.Resolution, "4K"), MediaFact(MediaFactKind.Video, "HEVC"),
+            MediaFact(MediaFactKind.DynamicRange, "Dolby Vision"), MediaFact(MediaFactKind.DynamicRange, "HDR10"),
+            MediaFact(MediaFactKind.Audio, "TrueHD Atmos"), MediaFact(MediaFactKind.Container, "MKV"),
+        )
         for (theme in ThemeId.entries) for (dark in listOf(false, true)) {
             val case = Case(theme, dark)
-            var ground = Color.Unspecified
             show(case) {
-                ground = Surface
-                Column(Modifier.fillMaxSize().background(Surface)) {
-                    TrackRow("English · E-AC-3 5.1", selected = false, enabled = true) {}
+                Box(Modifier.fillMaxSize().background(Bg)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        facts.forEach { MediaFactChip(it, ground = Bg) }
+                    }
                 }
             }
-            assertReadable(case, "English · E-AC-3 5.1", ground)
+            facts.forEach { fact ->
+                assertReadable(case, fact.label, compose.onNodeWithContentDescription(fact.accessibilityLabel).fetchSemanticsNode())
+            }
+        }
+    }
+
+    @Test
+    fun thePlayersTrackMenuReadsInEveryTheme() {
+        for (theme in ThemeId.entries) for (dark in listOf(false, true)) {
+            val case = Case(theme, dark)
+            show(case) {
+                Box(Modifier.fillMaxSize().background(Color.Black)) {
+                    TrackMenuSheet {
+                        TrackMenuHeading("Audio")
+                        TrackRow("English · E-AC-3 5.1", selected = true, enabled = true) {}
+                        TrackRow("Japanese · AC3 5.1", selected = false, enabled = true) {}
+                    }
+                }
+            }
+            assertTextReadable(case, "Audio")
+            // The selected row is the theme's accent. Terminal's light accent is
+            // faithful Solarized and waived by design (scripts/contrast-allow.txt).
+            if (!(theme == ThemeId.Terminal && !dark)) assertTextReadable(case, "English · E-AC-3 5.1")
+            assertTextReadable(case, "Japanese · AC3 5.1")
         }
     }
 }

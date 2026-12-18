@@ -240,7 +240,9 @@ private fun rememberNightNow(ticking: Boolean): Long {
  * The cover transport's buttons with the foldable's options at either end:
  * Bedside before them, Listen after, each its icon over its word like every
  * docked option ([DockOption]). The row of options beside the title has no
- * room for them at a cover screen's width.
+ * room for them at a cover screen's width. Each option takes what the row
+ * leaves beside the buttons, from [NightOptionWidth] down to a 48 dp target
+ * ([nightOptionSlot]), so neither is ever squeezed out on a narrow cover.
  */
 @Composable
 internal fun ButtonsBetween(options: List<PlayerOption>, buttons: @Composable () -> Unit) {
@@ -250,26 +252,45 @@ internal fun ButtonsBetween(options: List<PlayerOption>, buttons: @Composable ()
     }
     val start = options.firstOrNull { it.label == "Bedside" }
     val end = options.firstOrNull { it.label == "Listen" }
-    androidx.compose.foundation.layout.Row(
-        Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        NightOptionButton(start)
-        androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
-        buttons()
-        androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
-        NightOptionButton(end)
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val slot = nightOptionSlot(maxWidth)
+        androidx.compose.foundation.layout.Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            NightOptionButton(start, slot)
+            androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
+            buttons()
+            androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
+            NightOptionButton(end, slot)
+        }
     }
 }
+
+/** Each option's width in a buttons row [width] wide: what the buttons leave, 48 to 64 dp. */
+internal fun nightOptionSlot(width: androidx.compose.ui.unit.Dp): androidx.compose.ui.unit.Dp =
+    ((width - transportButtonsWidth(1f)) / 2).coerceIn(DockTarget, NightOptionWidth)
 
 /** Wide enough for "Bedside" under its icon at the label's size. */
 internal val NightOptionWidth = 64.dp
 
 @Composable
-private fun NightOptionButton(option: PlayerOption?) {
+private fun NightOptionButton(option: PlayerOption?, width: androidx.compose.ui.unit.Dp) {
     if (option == null) {
-        androidx.compose.foundation.layout.Spacer(Modifier.size(NightOptionWidth, DockTarget))
+        androidx.compose.foundation.layout.Spacer(Modifier.size(width, DockTarget))
         return
     }
-    DockOption(option, Modifier.width(NightOptionWidth))
+    // The cover strip has a fixed height (CoverTransportHeight): past this
+    // scale the word under the icon would be cut off, so it stops growing.
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    androidx.compose.runtime.CompositionLocalProvider(
+        androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(
+            density.density, density.fontScale.coerceAtMost(NightLabelMaxFontScale),
+        ),
+    ) {
+        DockOption(option, Modifier.width(width))
+    }
 }
+
+/** The largest text scale at which a night option's word fits under its icon in the cover strip. */
+internal const val NightLabelMaxFontScale = 1.25f

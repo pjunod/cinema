@@ -463,8 +463,11 @@ on the picture for as long as the phone stood propped.
 
 The cover transport has no room beside the title for more options, so
 Bedside and Listen sit at either end of its buttons row (`ButtonsBetween`),
-each its icon over its word like every docked option (`DockOption`, 64 dp
-wide), only on a device with a hinge; a docked transport (408 dp clamshell
+each its icon over its word like every docked option (`DockOption`), only
+on a device with a hinge. Each takes what the buttons leave, from 64 dp down
+to its 48 dp target (`nightOptionSlot`), so a cover down to 408 dp keeps both
+whole, and its word stops growing at 1.25x text so the fixed strip never cuts
+it off; a docked transport (408 dp clamshell
 dock: at most seven 48 dp options) gets neither, and has both in its
 Settings panel.
 

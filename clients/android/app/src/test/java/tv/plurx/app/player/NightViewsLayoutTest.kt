@@ -243,6 +243,26 @@ class NightViewsLayoutTest {
         }
     }
 
+    @Test
+    @Config(qualifiers = "w462dp-h393dp-land-xxhdpi")
+    fun coverTransportWithHugeText() {
+        check(Case("cover-transport-huge-text", View.CoverTransport, fontScale = 2f))
+    }
+
+    // Narrower covers: the labelled options give up width down to their 48 dp targets.
+    @Test
+    @Config(qualifiers = "w430dp-h388dp-land-xxhdpi")
+    fun coverTransportOnANarrowerCover() {
+        check(Case("cover-transport-430", View.CoverTransport))
+        check(Case("cover-transport-430-large-text", View.CoverTransport, fontScale = 1.5f))
+    }
+
+    @Test
+    @Config(qualifiers = "w408dp-h388dp-land-xxhdpi")
+    fun coverTransportOnTheNarrowestCoverItFits() {
+        check(Case("cover-transport-408", View.CoverTransport))
+    }
+
     // The clamshell's inner screen: Listen chosen with the phone open.
     @Test
     @Config(qualifiers = "w408dp-h997dp-port-xxhdpi")
