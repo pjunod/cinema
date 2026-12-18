@@ -86,8 +86,10 @@ pub async fn admit_companion_helper(
 /// through `plurx_core::process::bounded` while it is the task's keeper
 /// (`with_original_work_keeper`) report cleanup they could not prove; the
 /// permit is then kept charged for the life of the process rather than
-/// handed back while a child may still run. Other spawn paths do not consult
-/// it: they must reap before dropping the permit themselves.
+/// handed back while a child may still run. Children of
+/// `plurx_core::process::spawn_job_reaped` (and so `output_job_owned` and
+/// `status_job_owned`) also carry it to their reap; other spawn paths do not
+/// consult it and must reap before dropping the permit themselves.
 pub struct HelperPermitKeeper {
     permit: Arc<TranscodePermit>,
     cleanup_unknown: AtomicBool,
