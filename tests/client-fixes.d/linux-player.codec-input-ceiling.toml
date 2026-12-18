@@ -1,7 +1,0 @@
-[[fixes]]
-id = "linux-player.codec-input-ceiling"
-commits = ["317f4f70c6690e9dbccc5a24693c45cab77e13a7"]
-source = "clients/linux-player/plurx_player/caps.py"
-source_anchor = "CODEC_CHANNEL_LIMITS.get(codec, 16)"
-test = "clients/linux-player/tests/test_audio_route.py"
-test_anchor = "def test_codec_ceiling_bounds_receiver_and_pcm_claims(self):"
