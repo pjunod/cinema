@@ -864,6 +864,9 @@ impl TranscodeManager {
         // cancellation signal and the probe gives the lane back promptly.
         // Each probe below keeps the lane, with its own permit, until its
         // child is reaped, so a dropped refresh does not free either early.
+        // Should a probe's reap fail (or the runtime be gone), the keeper
+        // keeps the lane and the probe's permit (the whole software budget,
+        // for the software probe) charged until restart: fail closed.
         let background_lane = match policy {
             RateControlProbePolicy::Boot => None,
             RateControlProbePolicy::YieldingBackground => {

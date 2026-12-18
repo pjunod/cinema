@@ -119,7 +119,9 @@ impl ReapedChild {
 
     /// Keep `guard` (a permit, a slot, a lane guard) until the child is
     /// reaped: dropped with the child once it has exited, or by the reaper
-    /// after the reap if the child is dropped before that.
+    /// after the reap if the child is dropped before that. Unlike the
+    /// keeper, a guard has no way to record uncertainty: off a runtime, or
+    /// after the reaper's wait fails, it is released with the child unreaped.
     pub fn hold_until_reaped<T: Send + 'static>(&mut self, guard: T) {
         self.held.push(Box::new(guard));
     }
