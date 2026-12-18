@@ -220,6 +220,11 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # workspace-scope run publishes a rust-units-workspace-<run> receipt (from the verdict, or from
 # the gate when nothing ran) that `verify-workspace` checks. Every archive, shard and merge-base
 # command, filter, image and bound is unchanged.
+# rust_units.py re-reviewed for the workspace receipt's review: verify-workspace authenticates the
+# run itself (its record, publishing job and shard logs), a run that did not adopt cannot carry
+# adopted passes, a ci.yml run counts only when it ran the head's ci.yml, run state files may be
+# up to 64 MiB, and scope/adopt arguments are case-insensitive. No command, filter, image or bound
+# changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '5677e9fd2bb049b4bbd9e6926cb3f853a0132ca51c1a07a7fd85ca7478e33f82',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
@@ -229,7 +234,7 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': 'd9ffb68da9b2a616a4944895dd6f7ada87e53000476af89b8a7c48521f8d3204'}
+ 'validation/rust_units.py': '1562fb3975842436162383a33b19802810d95a85d3a6d35ae3eb81a00d263559'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.

@@ -304,9 +304,9 @@ class ReceiptAuthenticationTests(unittest.TestCase):
         return (f"2026-11-12T10:00:00.0Z Runner 1f (version:v13.2.0) received task 77 of job {job}, "
                 f"triggered by event: {event}\n")
 
-    def adopted(self, forge):
+    def adopted(self, forge, head=None):
         authenticator = ru.Authenticator(forge, current_run=99, config=self.config,
-                                         repository=str(self.repo.root))
+                                         repository=str(self.repo.root), head=head)
         return ru.history(forge, authenticator, "app", self.key)["passed"]
 
     def test_an_authenticated_receipt_is_adopted(self):
@@ -326,10 +326,23 @@ class ReceiptAuthenticationTests(unittest.TestCase):
     def test_receipts_from_a_ci_yml_caller_of_the_stage_are_adopted(self):
         # ci.yml starts only by dispatch, so its stage jobs log that event.
         self.assertIn("ci.yml", ru.RECEIPT_WORKFLOWS)
-        self.assertEqual(self.adopted(self.forge(workflow="ci.yml")), set(self.passes))
+        self.repo.write(ru.CI_PATH, "name: ci\n")
+        self.commit = self.repo.commit("ci")
+        self.key = ru.Keys(ru.Tree(self.commit, self.repo.root), self.config).key("app")
+        self.assertEqual(self.adopted(self.forge(workflow="ci.yml"), head=self.commit), set(self.passes))
         for event in ("workflow_call", "pull_request"):
             with self.subTest(event=event):
-                self.assertEqual(self.adopted(self.forge(workflow="ci.yml", event=event)), set())
+                self.assertEqual(self.adopted(self.forge(workflow="ci.yml", event=event), head=self.commit), set())
+
+    def test_a_ci_yml_run_counts_only_if_it_ran_the_heads_ci_yml(self):
+        # Any branch may dispatch ci.yml, and ci.yml is not a key input.
+        self.repo.write(ru.CI_PATH, "name: ci\n")
+        self.commit = self.repo.commit("ci")
+        self.key = ru.Keys(ru.Tree(self.commit, self.repo.root), self.config).key("app")
+        self.repo.write(ru.CI_PATH, "name: ci\n# fake verdict and shard jobs\n")
+        head = self.repo.commit("another ci.yml")
+        self.assertEqual(self.adopted(self.forge(workflow="ci.yml"), head=head), set())
+        self.assertEqual(self.adopted(self.forge(workflow="ci.yml")), set())
 
     def test_ci_yml_is_not_a_key_input(self):
         harness = ru.Config.load((ROOT / ru.CONFIG).read_text()).harness
@@ -598,7 +611,40 @@ class WorkspaceReceiptTests(unittest.TestCase):
         outcome = {test: "passed" for names in tests.values() for test in names}
         return ru.workspace_receipt(plan, self.RUN, outcome)
 
+    def run_forge(self, receipt, history=None, shard_log=None, publisher=ru.JOB_VERDICT, upload=True,
+                  commit=None, workflow="rust-units.yml"):
+        """The forge's record of run 60, which published `receipt`; other paths go to `history`."""
+        ran = {test: "PASS" for entry in receipt["crates"].values() for test in entry["passed"]}
+        job_id = "verdict" if publisher == ru.JOB_VERDICT else "gate"
+        uploaded = (f"Artifact {ru.ARTIFACT_WORKSPACE.format(run=self.RUN)} has been successfully uploaded!\n"
+                    if upload else "")
+        responses = {
+            f"/actions/runs/{self.RUN}": {"id": self.RUN, "commit_sha": commit or self.commit, "workflow_id": workflow},
+            f"/actions/runs/{self.RUN}/jobs": [
+                {"id": 601, "name": publisher, "status": "success"},
+                {"id": 602, "name": ru.JOB_SHARD.format(index=1) + " (1)", "status": "success"},
+                {"id": 603, "name": ru.JOB_SHARD.format(index=2) + " (2)", "status": "cancelled"}],
+            "/actions/jobs/601/logs": (self.task(job_id) + uploaded).encode(),
+            "/actions/jobs/602/logs": (self.task("shard") + (shard_log if shard_log is not None
+                                                             else evidence_log(ran, 0))).encode(),
+        }
+
+        class Forge:
+            budget = 100
+
+            def bytes(self, path, query=None, limit=0):
+                if path in responses:
+                    value = responses[path]
+                    return value if isinstance(value, bytes) else json.dumps(value).encode()
+                return history.bytes(path, query, limit)
+
+            def get(self, path, query=None):
+                return json.loads(self.bytes(path, query))
+
+        return Forge()
+
     def verify(self, receipt, run=None, **options):
+        options.setdefault("forge", self.run_forge(receipt))
         return ru.verify_workspace(receipt, self.commit, self.RUN if run is None else run,
                                    repository=str(self.repo.root), **options)
 
@@ -611,6 +657,21 @@ class WorkspaceReceiptTests(unittest.TestCase):
         self.assertEqual(receipt["commit"], self.commit)
         self.assertEqual(set(receipt["crates"]), set(self.keys.units))
         self.assertEqual(self.verify(receipt, require_no_adoption=True), dict.fromkeys(self.keys.units, 2))
+        self.refused(receipt, "needs the CI API", forge=None)
+
+    def test_this_runs_own_passes_are_authenticated_against_its_shard_logs(self):
+        receipt = self.receipt()
+        logged = {t: "PASS" for e in receipt["crates"].values() for t in e["passed"] if t != "app aa::first"}
+        self.refused(receipt, "shard logs do not prove 1 of its passes",
+                     forge=self.run_forge(receipt, shard_log=evidence_log(logged, 0)))
+        self.refused(receipt, "does not show this upload", forge=self.run_forge(receipt, upload=False))
+        self.refused(receipt, "does not record run 60", forge=self.run_forge(receipt, commit="f" * 40))
+        self.refused(receipt, "not of the stage's workflows", forge=self.run_forge(receipt, workflow="other.yml"))
+        # A gate-published receipt is of a run that executed nothing: it proves no pass.
+        gate = dict(receipt, publisher=ru.JOB_GATE)
+        self.refused(gate, "shard logs do not prove", forge=self.run_forge(gate, publisher=ru.JOB_GATE))
+        # A ci.yml run's own ci.yml is the head's only if the head has one.
+        self.refused(receipt, "ci.yml is absent", forge=self.run_forge(receipt, workflow="ci.yml"))
 
     def test_a_missing_crate_is_refused(self):
         receipt = self.receipt()
@@ -645,6 +706,7 @@ class WorkspaceReceiptTests(unittest.TestCase):
 
     def adopted_app(self, receipt):
         """app's two passes adopted from run 41's authenticated receipt instead of run here."""
+        receipt["adopt"] = True
         receipt["crates"]["app"]["passed"] = []
         receipt["crates"]["app"]["adopted"] = [{"run": 41, "passed": list(self.passes)}]
         receipt["crates"]["app"]["listing"] = {"count": 2, "sha256": ru.digest_lines(self.passes)}
@@ -653,21 +715,28 @@ class WorkspaceReceiptTests(unittest.TestCase):
     def test_an_adopted_pass_is_refused_when_no_adoption_is_required(self):
         self.refused(self.adopted_app(self.receipt()), "app: 2 passes or its listing were adopted",
                      require_no_adoption=True)
+        # A run that did not adopt cannot carry adopted passes, whatever the caller asks.
+        receipt = self.adopted_app(self.receipt())
+        receipt["adopt"] = False
+        self.refused(receipt, "app: 2 passes or its listing were adopted")
+        del receipt["adopt"]
+        self.refused(receipt, "whether its run adopted")
 
     def test_adopted_passes_are_reauthenticated(self):
         receipt = self.adopted_app(self.receipt())
-        self.assertEqual(self.verify(receipt, forge=self.forge())["app"], 0)
-        self.refused(receipt, "need the CI API")
+        self.assertEqual(self.verify(receipt, forge=self.run_forge(receipt, self.forge()))["app"], 0)
         forged = evidence_log({self.passes[0]: "PASS"}, 0)
-        self.refused(receipt, "run 41 does not prove 1 adopted passes", forge=self.forge(shard_log=forged))
+        self.refused(receipt, "run 41 does not prove 1 adopted passes",
+                     forge=self.run_forge(receipt, self.forge(shard_log=forged)))
         receipt["crates"]["app"]["adopted"][0]["run"] = 42
-        self.refused(receipt, "no receipt of run", forge=self.forge())
+        self.refused(receipt, "no receipt of run", forge=self.run_forge(receipt, self.forge()))
 
     def test_an_adopted_listing_must_be_the_source_receipts(self):
         receipt = self.adopted_app(self.receipt())
         receipt["crates"]["app"]["listing_run"] = 41
         # The fixture receipt's listing is not these two passes.
-        self.refused(receipt, "run 41's receipt does not hold the listing", forge=self.forge())
+        self.refused(receipt, "run 41's receipt does not hold the listing",
+                     forge=self.run_forge(receipt, self.forge()))
         self.refused(receipt, "listing were adopted", require_no_adoption=True)
 
     def test_a_run_that_executed_nothing_writes_its_receipt_from_the_pending_selection(self):
@@ -675,7 +744,8 @@ class WorkspaceReceiptTests(unittest.TestCase):
         pending = {"head": self.commit, "scope": "workspace", "adopt": True, "units": ["app"], "crates": {},
                    "adopted": {"app": {"key": self.key, "runs": [41], "passed": 2, "listing": listed,
                                        "listing_run": 41, "sources": dict.fromkeys(self.passes, 41)}}}
-        receipt = ru.workspace_receipt(pending, self.RUN)
+        receipt = ru.workspace_receipt(pending, self.RUN, publisher=ru.JOB_GATE)
+        self.assertEqual(receipt["publisher"], ru.JOB_GATE)
         self.assertEqual(receipt["crates"]["app"]["adopted"], [{"run": 41, "passed": self.passes}])
         self.assertEqual(receipt["crates"]["app"]["passed"], [])
         with self.assertRaisesRegex(ru.UnitsError, "no plan was made"):

@@ -362,12 +362,21 @@ hold:
 - Each crate's passes from this run and from adoption are disjoint, and
   together they match the crate's listing exactly (count and digest).
 
-Adopted passes and adopted listings are authenticated again through the CI
-API, with the same `Authenticator` that `adopt` uses. That step needs
-`GITHUB_TOKEN`. With `--require-no-adoption`, any adopted pass or listing is
-refused. Runs of `ci.yml` are receipt workflows like `rust-units.yml` and
-`main-fast-lane.yml`, and their stage jobs log `workflow_dispatch`, which is
-the only way `ci.yml` starts.
+The run itself is authenticated through the CI API, so the check needs
+`GITHUB_TOKEN`. The forge must record the run at `SHA` in a receipt workflow,
+and its publishing job (the verdict, or the gate when nothing ran) must log
+this exact upload. Each pass the run claims must appear in a shard job's
+evidence frame.
+
+Adopted passes and adopted listings are authenticated again with the same
+`Authenticator` that `adopt` uses. They are refused under
+`--require-no-adoption`, and also when the receipt says its run did not
+adopt.
+
+`ci.yml` is not a key input, and any branch can dispatch it. A `ci.yml` run's
+evidence therefore counts only when the `ci.yml` it ran is byte-identical to
+the head's, the same rule as a development check's `compile.yml`. Its stage
+jobs log `workflow_dispatch`, the only way `ci.yml` starts.
 
 ## 5. Continuing after a failure
 
