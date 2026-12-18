@@ -14,6 +14,11 @@ pub(super) struct Session {
     /// Cached sessions carry no producer entitlement here.
     #[cfg(target_os = "linux")]
     pub(super) playback_lane: std::sync::Mutex<Option<crate::admission::ProtectedPlaybackLane>>,
+    /// The last HDR10+ outcome this session's writer reported,
+    /// `(carrying, generated)`: kept so the sent-stream description does not
+    /// lose its answer when the writer finishes or restarts on a seek
+    /// ([`crate::hdr10plus_rolling::outcome`] says nothing then).
+    pub(super) hdr10plus_outcome: std::sync::Mutex<Option<(bool, bool)>>,
     pub(super) fallback_analysis_interest: std::sync::Mutex<
         Option<plurx_core::store::background_jobs_resources::PlaybackAnalysisSuspension>,
     >,
@@ -3436,7 +3441,7 @@ pub(super) fn rolling_sent_stream(
                             preserve_dolby_vision,
                             convert_dolby_vision,
                         ),
-                        rolling_sent_hdr10plus(id, file, None),
+                        rolling_sent_hdr10plus(id, s, file, None),
                     )
                 });
         }
@@ -3471,7 +3476,7 @@ pub(super) fn rolling_sent_stream(
                 dynamic_range: Some(Reading::planned(
                     s.grade.delivered_dynamic_range().to_owned(),
                 )),
-                hdr10plus: rolling_sent_hdr10plus(id, file, Some(s.grade)).map(Reading::planned),
+                hdr10plus: rolling_sent_hdr10plus(id, s, file, Some(s.grade)).map(Reading::planned),
                 ..SentVideo::action(Reading::planned(TrackAction::Encode))
             });
         }
@@ -3484,13 +3489,25 @@ pub(super) fn rolling_sent_stream(
 /// re-encode's, `None` for a copy. A copy keeps the title's own metadata; a
 /// generating copy or a re-encode answers once its writer reports the first
 /// fragment ([`crate::hdr10plus_rolling::outcome`]), and nothing before.
+/// The last report is latched on the session, so the answer holds once the
+/// writer has finished or while a restarted one is pending.
 fn rolling_sent_hdr10plus(
     id: &str,
+    s: &Session,
     file: &plurx_core::domain::MediaFile,
     grade: Option<OutputGrade>,
 ) -> Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered> {
     use plurx_core::playback::hdr10plus_rows::{delivered_hdr10plus, Hdr10PlusDelivery as D};
-    let outcome = crate::hdr10plus_rolling::outcome(id);
+    let outcome = {
+        let mut latched = s
+            .hdr10plus_outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(now) = crate::hdr10plus_rolling::outcome(id) {
+            *latched = Some(now);
+        }
+        *latched
+    };
     let delivery = match (grade, outcome) {
         (None, Some((true, true))) => D::CopiedGenerated,
         (None, _) => D::Copied,

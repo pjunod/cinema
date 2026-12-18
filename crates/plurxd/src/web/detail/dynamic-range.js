@@ -51,8 +51,9 @@ const RANGE_LONG={dolby_vision:'Dolby Vision',hdr10plus:'HDR10+',hdr10:'HDR10',h
 // server's `delivered_hdr10plus` sits beside `delivered_dynamic_range` as the
 // Dolby Vision profile does beside "dolby_vision", and says whether the
 // dynamic metadata rides on the HDR10 picture. Anything else is no answer.
-const HDR10PLUS_DELIVERED=['copied','carried','generated','not_carried'];
-function hdr10PlusAttribute(value){ return HDR10PLUS_DELIVERED.includes(value)?value:null; }
+function hdr10PlusAttribute(value){
+  return ['copied','carried','generated','not_carried'].includes(value)?value:null;
+}
 // The grade a label names: "hdr10plus" for an HDR10 delivery that carries it.
 // The grade itself stays "hdr10" everywhere a decision branches on it.
 function hdr10PlusLabelRange(range,attribute){

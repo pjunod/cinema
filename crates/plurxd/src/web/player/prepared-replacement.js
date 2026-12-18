@@ -390,7 +390,7 @@ function beginPreparedReplacement(p,action,sharedContext=null){
     hdr10plus:action.hdr10plus&&typeof action.hdr10plus==='object'?action.hdr10plus:null,
     deliveredDvProfile:action.effective_selection?.dynamic_range==='dolby_vision'
       ?action.delivered_dolby_vision_profile??null:null,
-    deliveredHdr10Plus:hdr10PlusAttribute(action.delivered_hdr10plus),
+    deliveredHdr10Plus:action.delivered_hdr10plus??null,
     sharedContext,
     mediaOriginMs:originMs,offeredOriginMs,vod:false,
     selection:action.effective_selection,

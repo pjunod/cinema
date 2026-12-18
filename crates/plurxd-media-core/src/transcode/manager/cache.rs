@@ -909,6 +909,7 @@ impl TranscodeManager {
             dir,
             response_incarnation: uuid::Uuid::new_v4(),
             frozen_presentation: Some(frozen_presentation),
+            hdr10plus_outcome: std::sync::Mutex::new(None),
             fallback_analysis_interest: std::sync::Mutex::new(None),
             source_request: None,
             rolling_provenance: None,

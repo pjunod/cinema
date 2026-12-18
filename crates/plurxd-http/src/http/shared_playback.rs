@@ -266,6 +266,10 @@ pub(super) fn source_decision_payload(mut decision: stream::DecisionResponse) ->
     // which the receiver writes itself (`project_decoded_decision`). Keeping
     // it off this closed wire also keeps older receivers decoding.
     decision.sent_stream = None;
+    // `delivered_hdr10plus` is a label attribute the receiver's closed
+    // decoder (`EngineDecision`) does not know: on this wire it would refuse
+    // every HDR10+ copy. The receiver keeps today's coarse `hdr10` answer.
+    decision.decision.delivered_hdr10plus = None;
     json!(decision)
 }
 

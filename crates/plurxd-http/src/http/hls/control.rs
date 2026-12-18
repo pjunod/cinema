@@ -3393,6 +3393,7 @@ async fn staged_successor_action(
         effective_selection,
         enhancement,
         delivered_dolby_vision_profile: start.delivered_dolby_vision_profile,
+        delivered_hdr10plus: start.delivered_hdr10plus,
         processed_transition,
     };
     if !crate::playback_control::prepared_payload_is_valid(

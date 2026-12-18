@@ -642,6 +642,8 @@ fn capability_verdict(
         decision.convert_dolby_vision = false;
         decision.delivered_dynamic_range = "sdr";
         decision.delivered_dolby_vision_profile = None;
+        // A transcode answers HDR10+ carriage only once its session knows.
+        decision.delivered_hdr10plus = None;
         decision.reasons.push(
             "the coded profile, frame size or cadence is outside the current decoder claims"
                 .to_owned(),
@@ -1092,6 +1094,7 @@ fn apply_selected_subtitle(
     decision.transcode_audio = true;
     decision.preserve_dolby_vision = false;
     decision.delivered_dynamic_range = "sdr";
+    decision.delivered_hdr10plus = None;
     decision
         .reasons
         .push(format!("selected subtitle codec {codec} requires burn-in"));

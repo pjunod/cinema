@@ -1328,7 +1328,7 @@ function attachSession(v, t, info, wantSec){
   if(info.delivered_dynamic_range) t.deliveredDvProfile=info.delivered_dolby_vision_profile||null;
   // HDR10+ follows the session the same way, and its absence is no answer
   // (a re-encode owned by another node), so it never keeps a predecessor's.
-  if(info.delivered_dynamic_range) t.deliveredHdr10Plus=hdr10PlusAttribute(info.delivered_hdr10plus);
+  if(info.delivered_dynamic_range) t.deliveredHdr10Plus=info.delivered_hdr10plus??null;
   // The enhancement belongs to this session, so a replacement never inherits
   // its predecessor's: absent is "no Dolby Vision enhancement here".
   t.enhancement=playbackEnhancementFromWire(info.enhancement);

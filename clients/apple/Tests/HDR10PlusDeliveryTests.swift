@@ -73,17 +73,24 @@ final class HDR10PlusDeliveryTests: XCTestCase {
 
     func testSentColumnComposesTheMark() throws {
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
-        func range(_ plus: String?) throws -> String? {
+        func range(_ plus: String?) throws -> (source: String?, sent: String?) {
             let extra = plus.map { #","hdr10plus":{"value":"\#($0)","basis":"planned"}"# } ?? ""
             let sent = try decoder.decode(SentStream.self, from: Data(#"""
             {"session":{"kind":"hls","id":"s"},"packaging":{"value":"hls","basis":"planned"},"video":{"dynamic_range":{"value":"hdr10","basis":"planned"}\#(extra)}}
             """#.utf8))
             let source = PlaybackSourceFacts(dynamicRange: "hdr10", hdr10Plus: true)
             let cmp = PlaybackComparison.picture(kind: .transcode, source: source, sent: sent)
-            return cmp?.row("Range")?.sent
+            return (cmp?.row("Range")?.source, cmp?.row("Range")?.sent)
         }
-        XCTAssertEqual(try range("copied"), "HDR10+")
-        XCTAssertEqual(try range("not_carried"), "HDR10")
-        XCTAssertEqual(try range(nil), "HDR10")
+        let copied = try range("copied")
+        XCTAssertEqual(copied.source, "HDR10+")
+        XCTAssertEqual(copied.sent, "HDR10+")
+        let dropped = try range("not_carried")
+        XCTAssertEqual(dropped.source, "HDR10+")
+        XCTAssertEqual(dropped.sent, "HDR10")
+        // No answer: HDR10 against HDR10, exactly as before the field.
+        let absent = try range(nil)
+        XCTAssertEqual(absent.source, "HDR10")
+        XCTAssertEqual(absent.sent, "HDR10")
     }
 }

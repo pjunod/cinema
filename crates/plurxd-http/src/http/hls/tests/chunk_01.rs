@@ -3631,6 +3631,30 @@ fn effective_processing_report_is_omitted_and_cannot_be_restored_from_wire() {
     );
 }
 
+#[test]
+fn delivered_hdr10plus_survives_the_persisted_response_and_older_json_has_no_answer() {
+    use plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered;
+    let mut wire = serde_json::json!({
+        "session_id": "00000000-0000-0000-0000-000000000001",
+        "playlist_url": "/api/v1/hls/test/master.m3u8", "duration_ms": null,
+        "start_seconds": 0.0, "height": 2160, "encoder": "copy", "vod": false,
+        "ladder": [], "prior_kbps": null, "delivered_dynamic_range": "hdr10"
+    });
+    let old: StartResponse = serde_json::from_value(wire.clone()).expect("older response");
+    assert_eq!(old.delivered_hdr10plus, None, "absent is no answer");
+    wire["delivered_hdr10plus"] = serde_json::json!("copied");
+    let replayed: StartResponse = serde_json::from_value(wire).expect("persisted response");
+    assert_eq!(
+        replayed.delivered_hdr10plus,
+        Some(Hdr10PlusDelivered::Copied),
+        "a durable replay answers what the create answered"
+    );
+    assert_eq!(
+        serde_json::to_value(&replayed).expect("serialize")["delivered_hdr10plus"],
+        serde_json::json!("copied")
+    );
+}
+
 async fn assert_writer_in_band_video_init(dir: &std::path::Path) {
     let init_bytes = tokio::fs::read(dir.join("init.mp4"))
         .await

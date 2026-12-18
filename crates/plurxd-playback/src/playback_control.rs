@@ -1936,6 +1936,11 @@ pub enum ControlAction {
         /// The PQ base candidate grade cannot distinguish HDR10 from P81.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivered_dolby_vision_profile: Option<u8>,
+        /// The successor's `delivered_hdr10plus`, from the same StartResponse:
+        /// a label attribute of its HDR10 grade, so a switch does not drop
+        /// HDR10+ from the badge. Absent is no answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivered_hdr10plus: Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered>,
         /// The ordinary named Auto candidate this verified FEL offer upgrades.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         processed_transition: Option<Box<ProcessedCandidateTransition>>,
@@ -1998,6 +2003,7 @@ pub struct PreparedSuccessorAction {
     pub effective_selection: EffectiveSelection,
     pub enhancement: Option<plurx_core::playback::enhancement::PlaybackEnhancement>,
     pub delivered_dolby_vision_profile: Option<u8>,
+    pub delivered_hdr10plus: Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered>,
     pub processed_transition: Option<Box<ProcessedCandidateTransition>>,
 }
 
@@ -2012,6 +2018,7 @@ impl PreparedSuccessorAction {
             effective_selection: Box::new(self.effective_selection),
             enhancement: self.enhancement.map(Box::new),
             delivered_dolby_vision_profile: self.delivered_dolby_vision_profile,
+            delivered_hdr10plus: self.delivered_hdr10plus,
             processed_transition: self.processed_transition,
         }
     }

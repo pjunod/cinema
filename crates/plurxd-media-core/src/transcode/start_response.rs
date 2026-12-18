@@ -101,9 +101,12 @@ pub struct StartResponse {
     ///
     /// Absent means no answer — no HDR10+ involved, or a re-encode owned by
     /// another node, whose carriage this one cannot know — never "not
-    /// carried". Like that row it is local reporting: Shared Start omits it
-    /// and a durable replay recomputes rather than reads it.
-    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    /// carried". Shared Start omits it, as it omits that row, because an
+    /// older receiver round-trips the Start strictly. Unlike the row it is a
+    /// fact of the plan, not a live reading or an authority, so a durable
+    /// replay and a staged successor's `Prepare` action read it back from the
+    /// persisted response, as they read the range beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_hdr10plus: Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered>,
     /// Optional behavior-neutral v1 control capability. It is persisted with
     /// the idempotent create result so a setting change cannot mutate the wire

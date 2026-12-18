@@ -1294,7 +1294,7 @@ function buildPlayer(attempt,decided,prepared){
     sourceVideoRange:decision._sourceVideoRange
       ??(decision.method!=='transcode'&&decision.delivered_dynamic_range||null),
     deliveredDvProfile:decision.delivered_dolby_vision_profile||null,
-    deliveredHdr10Plus:hdr10PlusAttribute(decision.delivered_hdr10plus),
+    deliveredHdr10Plus:decision.delivered_hdr10plus??null,
     playStartedAt:clickedAt, ttffMs:null, stalls:0, sessionId:null, streamId:null, health:null,
     attemptId:null, attemptReason:null, bufferLimits:null,
     ladder, priorKbps, autoHeight:autoStartHeight,

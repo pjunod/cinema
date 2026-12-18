@@ -254,6 +254,37 @@ fn hdr_forces_transcode_on_sdr_profile() {
     assert!(d.reasons.iter().any(|r| r.contains("HDR")));
 }
 
+// HDR10+ is an attribute of an "hdr10" delivery: a copy keeps the title's
+// metadata and says so beside the unchanged grade; a transcode answers only
+// once its session knows; a plain HDR10 title answers nothing.
+#[test]
+fn an_hdr10plus_title_copied_reports_hdr10plus_beside_the_hdr10_grade() {
+    use super::hdr10plus_rows::Hdr10PlusDelivered;
+    let mut plus = file("mkv", "hevc", "aac");
+    plus.bit_depth = Some(10);
+    plus.hdr = Some("hdr10".to_owned());
+    plus.hdr_format = Some("HDR10+".to_owned());
+    let native = profile("directplay-any").expect("profile");
+    let copied = decide(&plus, native, &RenderCaps::proven(true));
+    assert_ne!(copied.method, PlaybackMethod::Transcode);
+    assert_eq!(copied.delivered_dynamic_range, "hdr10", "the control token is unchanged");
+    assert_eq!(copied.delivered_hdr10plus, Some(Hdr10PlusDelivered::Copied));
+    let wire = serde_json::to_value(&copied).expect("decision");
+    assert_eq!(wire["delivered_dynamic_range"], "hdr10");
+    assert_eq!(wire["delivered_hdr10plus"], "copied");
+
+    let transcoded = decide(&plus, default_profile(), &RenderCaps::proven(true));
+    assert_eq!(transcoded.method, PlaybackMethod::Transcode);
+    assert_eq!(transcoded.delivered_hdr10plus, None);
+    assert!(serde_json::to_value(&transcoded).expect("decision")
+        .get("delivered_hdr10plus")
+        .is_none());
+
+    let mut plain = plus.clone();
+    plain.hdr_format = Some("HDR10".to_owned());
+    assert_eq!(decide(&plain, native, &RenderCaps::proven(true)).delivered_hdr10plus, None);
+}
+
 // A browser that reports HEVC (e.g. Safari) turns a would-be transcode into
 // a copy-video remux — the whole point of runtime capability probing.
 #[test]

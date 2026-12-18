@@ -684,6 +684,23 @@ mod tests {
     }
 
     #[test]
+    fn sharing_source_decision_omits_the_hdr10plus_attribute_before_peer_decode() {
+        use super::super::sharing_decision_decode::DecodedDecision;
+        use plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered;
+        for method in [PlaybackMethod::DirectPlay, PlaybackMethod::Remux] {
+            let mut engine = decision(method);
+            engine.prior_kbps = None;
+            engine.decision.delivered_hdr10plus = Some(Hdr10PlusDelivered::Copied);
+            let public = serde_json::to_value(&engine).expect("public decision");
+            assert_eq!(public["delivered_hdr10plus"], json!("copied"));
+            assert!(DecodedDecision::parse(public, i64::MAX).is_err());
+            let peer = super::super::shared_playback::source_decision_payload(engine);
+            assert!(peer.get("delivered_hdr10plus").is_none());
+            DecodedDecision::parse(peer, i64::MAX).expect("closed peer decision");
+        }
+    }
+
+    #[test]
     fn sharing_peer_decision_decoder_retains_complete_engine_and_refuses_shape_drift() {
         use super::super::sharing_decision_decode::DecodedDecision;
         for method in [
