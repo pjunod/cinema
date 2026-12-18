@@ -92,7 +92,7 @@ pub(crate) async fn rehearse_start_window(
             0,
             recipe.tracks(file),
             recipe.video,
-            file.video_codec.as_deref() == Some("hevc"),
+            plurx_core::transcode::copy_inspects_hevc(file),
             memory,
         )?;
         let mux = match hdr10plus {

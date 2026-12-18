@@ -79,6 +79,18 @@ const SOURCE_FAULTS: &[&str] = &[
     "Invalid data found when processing input",
     "Input/output error",
 ];
+/// The faults that end a live copy's range: the source's video read was
+/// damaged or a packet was dropped before the tap or the canonical output.
+/// The two strerror texts of [`SOURCE_FAULTS`] are left out: a live copy
+/// also decodes audio to transcode it, and a decoder prints them for one bad
+/// audio frame of a good source.
+const READ_FAULTS: &[&str] = &[
+    "corrupt input packet",
+    "Packet corrupt",
+    "Error applying bitstream filters",
+    "Error during demuxing",
+    "Error retrieving a packet from demuxer",
+];
 /// A line is searched whenever this many bytes are buffered, and again at its
 /// end, so a message glued onto a long unterminated trace line is still seen.
 const FAULT_CHUNK: usize = 1024;
@@ -91,13 +103,33 @@ const FAULT_KEEP: usize = 64;
 /// from FFmpeg's log: a substring search, so another thread's output glued
 /// onto a line cannot hide a marker, and a hit can only fail a read, never
 /// admit one.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SourceFaults {
     line: Vec<u8>,
     fault: Option<&'static str>,
+    markers: &'static [&'static str],
+}
+
+impl Default for SourceFaults {
+    fn default() -> Self {
+        Self {
+            line: Vec::new(),
+            fault: None,
+            markers: SOURCE_FAULTS,
+        }
+    }
 }
 
 impl SourceFaults {
+    /// The scan of a live copy's range child: only [`READ_FAULTS`], the
+    /// markers of a damaged or dropped video packet.
+    pub fn for_live_copy() -> Self {
+        Self {
+            markers: READ_FAULTS,
+            ..Self::default()
+        }
+    }
+
     /// The first FFmpeg message showing the pass read a damaged source.
     pub fn fault(&self) -> Option<&'static str> {
         self.fault
@@ -105,7 +137,7 @@ impl SourceFaults {
 
     fn search(&mut self) {
         let text = String::from_utf8_lossy(&self.line);
-        self.fault = SOURCE_FAULTS.iter().copied().find(|m| text.contains(m));
+        self.fault = self.markers.iter().copied().find(|m| text.contains(m));
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {

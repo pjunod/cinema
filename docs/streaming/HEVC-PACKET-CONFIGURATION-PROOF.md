@@ -260,8 +260,15 @@ transcode. The range child now writes the same tap as one more output
   emission (`Scan::inspect_packet`) and a range close (`Scan::finish_range`).
   A refusal of the source's configuration ends the copy as
   `hevc_configuration_unsupported`; any other refusal, a malformed or short
-  tap, or a damaged read (`SourceFaults` on stderr, still at `info`) ends it
-  as `copy_hevc_inspection_failed`. stderr and the tap are separate pipes,
+  tap, or a damaged or dropped video packet ends it as
+  `copy_hevc_inspection_failed`. stderr stays at `info` for that alone, and
+  `SourceFaults::for_live_copy` reads only the demuxer and bitstream-filter
+  markers there: the copy decodes audio to transcode it, and a decoder's
+  strerror for one bad audio frame is no fault of the video. Pairing is
+  by order, so a packet the tap's filter dropped and the canonical output
+  kept would shift every later inspection. FFmpeg reports that drop as
+  `Error applying bitstream filters`, which ends the copy, and the count
+  check at the range's end catches it too. stderr and the tap are separate pipes,
   so a damaged read's warning can arrive after the refusal it explains. Neither
   code is stored: playback falls back to the rolling engine, and an Analysis
   fill discards only its attempt. The Avatar refusal needs no invalidation.

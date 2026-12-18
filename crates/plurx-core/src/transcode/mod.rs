@@ -3541,7 +3541,7 @@ fn copy_pipe_args_with_index_measurement_timeline(
     if args.iter().filter(|arg| arg.as_str() == "-i").count() != 1 {
         return Err("index measurement requires a single production input");
     }
-    if is_hevc(source) {
+    if copy_inspects_hevc(source) {
         // This is a global option; change the existing option before the
         // input rather than appending another loglevel between outputs.
         // `corrupt input packet` and its kind are warnings.
@@ -3559,7 +3559,10 @@ fn copy_pipe_args_with_index_measurement_timeline(
     Ok(args)
 }
 
-fn is_hevc(source: &MediaFile) -> bool {
+/// Whether a copy of `source` inspects its HEVC: its range child writes a
+/// source tap and its mux reads one. One predicate for both, so a tap is
+/// never written that nothing reads, or awaited that nothing writes.
+pub fn copy_inspects_hevc(source: &MediaFile) -> bool {
     matches!(source.video_codec.as_deref(), Some("hevc" | "h265"))
 }
 
@@ -3602,7 +3605,7 @@ pub fn copy_pipe_args_with_index_packet_clock_and_source_tap(
         measurement_url,
         clock_url,
     )?;
-    if is_hevc(source) {
+    if copy_inspects_hevc(source) {
         args.extend(hevc_range_source_tap_args(tap_url));
     }
     Ok(args)

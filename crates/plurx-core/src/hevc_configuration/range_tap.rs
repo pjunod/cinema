@@ -161,13 +161,16 @@ mod tests {
             short.finish_range().err().as_deref(),
             Some("the HEVC source tap ended early")
         );
+        // A box that is not an init: the reader refuses it, or the tap ends
+        // with no init read. Either way the range is no evidence.
         let mut garbage = RangeTap::for_copy(false);
-        assert!(
-            garbage
-                .feed(&[0, 0, 0, 9, b'j', b'u', b'n', b'k', 0], 1 << 20, |_| {})
-                .is_err()
-                || garbage.finish_range().is_err()
-        );
+        let junk = [0, 0, 0, 12, b'm', b'o', b'o', b'f', 0, 0, 0, 0];
+        if garbage.feed(&junk, 1 << 20, |_| {}).is_ok() {
+            assert_eq!(
+                garbage.finish_range().err().as_deref(),
+                Some("the HEVC source tap ended early")
+            );
+        }
         let mut large = RangeTap::for_copy(false);
         assert!(large.feed(REPEATED, 64, |_| {}).is_err());
     }

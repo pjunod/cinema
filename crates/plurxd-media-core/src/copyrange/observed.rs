@@ -152,7 +152,8 @@ pub(crate) struct ObservedCopyMux {
     queued_fragments: usize,
     /// The HEVC source tap's reader, until its end of stream.
     tap: Option<RangeTap>,
-    /// FFmpeg's warnings of a damaged read, from the child's stderr.
+    /// FFmpeg's warnings of a damaged or dropped video packet, from the
+    /// child's stderr ([`SourceFaults::for_live_copy`]).
     faults: SourceFaults,
     inspected: VecDeque<PacketInspection>,
     inspection: Option<RangeInspection>,
@@ -221,7 +222,7 @@ impl ObservedCopyMux {
             queued_bytes: 0,
             queued_fragments: 0,
             tap: inspect_hevc.then(|| RangeTap::for_copy(video.promotes_parameter_sets())),
-            faults: SourceFaults::default(),
+            faults: SourceFaults::for_live_copy(),
             inspected: VecDeque::new(),
             inspection: None,
             row_inspections: BTreeMap::new(),
@@ -1735,6 +1736,17 @@ mod hold_tests {
                 .as_deref(),
             Some("copy_hevc_inspection_failed")
         );
+
+        // A decoder's complaint about one audio frame is not a damaged
+        // video read: the transcoded audio of a good source prints it.
+        let mut audio = mux().await;
+        tapped(&mut audio);
+        let decoder = b"[aist#0:1/truehd @ 0x1] Error submitting packet to decoder: \
+Invalid data found when processing input\n"
+            .to_vec();
+        assert!(audio
+            .feed(CopyPipeEvent::Data(CopyPipeKind::Diagnostic, decoder))
+            .is_ok());
 
         let mut garbage = mux().await;
         tapped(&mut garbage);
