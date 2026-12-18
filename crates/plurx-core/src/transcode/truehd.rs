@@ -16,6 +16,16 @@ const TRUEHD_SYNC: [u8; 4] = [0xf8, 0x72, 0x6f, 0xba];
 const SAMPLES_PER_UNIT: u64 = 40;
 const MAX_UNIT_BYTES: usize = 0x0fff * 2;
 
+/// Sample flags for one copied access unit: only a major sync is a sync
+/// sample. The decoder recognizes a major sync by this word alone.
+pub(crate) fn access_unit_sample_flags(unit: &[u8]) -> u32 {
+    if unit.get(4..8) == Some(&TRUEHD_SYNC[..]) {
+        0x0200_0000
+    } else {
+        0x0101_0000
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("TrueHD interval differs from its frozen source")]
 pub struct TrueHdIntervalDigestMismatch;
