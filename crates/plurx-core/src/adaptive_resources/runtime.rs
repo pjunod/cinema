@@ -619,24 +619,20 @@ fn restore_accounting_with_extinct_copies(
         for record in &recovered.obligations {
             let mut resources = record.resources;
             let mut memory_claim = record.memory_claim;
-            if is_extinct_copy(record.obligation_id) {
-                if record.trial_group_id.is_some()
-                    || resources.processes != 1
-                    || resources.hardware_slots != 0
-                    || resources.tuner_slots != 0
-                    || memory_claim != super::MemoryClaim::UnknownProducerPeak
-                    || !matches!(
-                        record.phase,
-                        Phase::AcquisitionPossible | Phase::Sealed | Phase::UnknownHeld
-                    )
-                {
-                    return Err(invalid);
-                }
-                // The original process and its descendants have exited. Keep
-                // the full scratch, memory and handles charged while the old
-                // output remains fenced. This is no cleanup or refund.
-                resources.cpu_ns_per_second = 0;
-                resources.processes = 0;
+            if let Some(charge) = crate::resource_custody::extinct_rolling_copy_capacity(resources)
+                .filter(|_| {
+                    is_extinct_copy(record.obligation_id)
+                        && record.trial_group_id.is_none()
+                        && memory_claim == super::MemoryClaim::UnknownProducerPeak
+                        && matches!(
+                            record.phase,
+                            Phase::AcquisitionPossible | Phase::Sealed | Phase::UnknownHeld
+                        )
+                })
+            {
+                // The old process has exited. Its scratch, memory and handles
+                // stay charged while the original output remains protected.
+                resources = charge;
                 memory_claim = super::MemoryClaim::KnownBounded {
                     active_producer: false,
                 };

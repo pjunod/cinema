@@ -178,16 +178,17 @@ pub(in crate::resource_custody) fn extinct_rolling_copy_admission_path(
     obligation: Uuid,
 ) -> Result<Option<PathBuf>, CustodyError> {
     let row = connection.query_row(
-        "SELECT o.owner_id,o.graph_id,o.manifest_json,o.phase,o.sequence,o.last_operation_id,p.result_json
+        "SELECT o.owner_id,o.graph_id,o.manifest_json,o.phase,o.sequence,o.last_operation_id,p.result_json,o.resources
          FROM obligations o JOIN operations p ON p.operation_id=o.last_operation_id
          WHERE o.obligation_id=?1 AND o.phase IN ('acquisition_possible','sealed','unknown_held')
            AND o.trial_group_id IS NULL AND o.memory_claim='unknown_producer'",
         [obligation.as_bytes()],
         |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?,
             row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, i64>(4)?,
-            row.get::<_, Vec<u8>>(5)?, row.get::<_, String>(6)?)),
+            row.get::<_, Vec<u8>>(5)?, row.get::<_, String>(6)?,
+            row.get::<_, Vec<u8>>(7)?)),
     ).optional()?;
-    let Some((owner, graph, manifest, phase, sequence, operation, result)) = row else {
+    let Some((owner, graph, manifest, phase, sequence, operation, result, resources)) = row else {
         return Ok(None);
     };
     let DiskResult::AssetChangedV3(record) = codec::decode(&result)? else {
@@ -196,6 +197,9 @@ pub(in crate::resource_custody) fn extinct_rolling_copy_admission_path(
     let AssetEventV3::RollingCopyReadersExtinctV1 { .. } = record.change.event else {
         return Ok(None);
     };
+    if extinct_rolling_copy_capacity(codec::vector_from_bytes(&resources)?).is_none() {
+        return Ok(None);
+    }
     let owner = codec::uuid_from_bytes(&owner)?;
     let graph = codec::uuid_from_bytes(&graph)?;
     let operation = codec::uuid_from_bytes(&operation)?;

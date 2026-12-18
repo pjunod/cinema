@@ -47,6 +47,23 @@ use uuid::Uuid;
 pub(crate) use worker::owned_operation_requested_bytes;
 pub use worker::{CustodyJournal, PendingOperation};
 
+// Numeric projection only. A caller must separately hold the validated
+// extinction proof for this exact local rolling-copy graph.
+pub(crate) fn extinct_rolling_copy_capacity(
+    mut resources: ResourceVector,
+) -> Option<ResourceVector> {
+    if resources.cpu_ns_per_second == 0
+        || resources.processes != 1
+        || resources.hardware_slots != 0
+        || resources.tuner_slots != 0
+    {
+        return None;
+    }
+    resources.cpu_ns_per_second = 0;
+    resources.processes = 0;
+    Some(resources)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
