@@ -335,6 +335,7 @@ impl AppState {
             &self.node_id,
             &self.cluster,
             Arc::clone(&self.jobs) as Arc<dyn crate::subtitle_source::JobsPort>,
+            self.transcode.admissions(),
         )
     }
 

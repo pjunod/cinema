@@ -1072,6 +1072,7 @@ fn test_session_with_optional_child(
         recovery: None,
         response_incarnation: uuid::Uuid::new_v4(),
         frozen_presentation: None,
+        hdr10plus_outcome: std::sync::Mutex::new(None),
         fallback_analysis_interest: std::sync::Mutex::new(None),
         source_request: None,
         rolling_provenance: None,

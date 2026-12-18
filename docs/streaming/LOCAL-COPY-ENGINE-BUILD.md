@@ -226,8 +226,11 @@ code (`copy_ride_along.rs`, `fragindex.rs`) hold the detail.
   `CopyNormalizationContract::from_head`, inspected and measured as the
   engine does; over-target rows refused as the kernel refuses them. No
   observer task or backlog; held fragments bounded by `MAX_HELD`.
-- **Clock:** the engine's packet clock on descriptor 7 after the index
-  outputs, never inside the hashed argv, without the global `-copyts`
+- **Clock:** the engine's packet clock on descriptor 9 after all outputs,
+  clear of the sibling pipes and HEVC source tap. The clock traces HEVC
+  before filtering for the live copy digest. The independent packet tap
+  proves the index even if this optional trace fails. The clock stays
+  outside the hashed argv and omits the global `-copyts`
   (it would move the stored subtitle tracks); the source origin comes
   from the pass's probe, else the ride is abandoned.
 - **A ride only adds:** it never displaces held rows, never quarantines a

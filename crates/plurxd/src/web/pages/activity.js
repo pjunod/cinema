@@ -65,7 +65,13 @@ function resetActivityWork(){
 function activityAdmin(){return !!(ME&&ME.is_admin);}
 function activityClustered(d=ACTIVITY_DATA.detail||{}){return d.clustered??(Array.isArray(d.activity_nodes)||d.node_hostnames!=null);}
 function activityNames(){return (ACTIVITY_DATA.detail&&ACTIVITY_DATA.detail.node_hostnames)||(ACTIVITY_DATA.overview&&ACTIVITY_DATA.overview.node_hostnames)||{};}
-function activityNodeName(id){return id?nodeLabel(activityNames(),id):"";}
+// The machine a row names: its roster name, or its id where the roster has
+// none for it. A standalone server has one machine and no roster, so there is
+// nothing to tell apart and the answer is "": callers print nothing, or say
+// "This server" where a sentence needs a place.
+function activityNodeName(id){return id&&activityClustered()?nodeLabel(activityNames(),id):"";}
+// " on lab3" for the end of a sentence, or nothing where no node is named.
+function activityOnNode(id){const name=activityNodeName(id);return name?` on ${name}`:"";}
 function activityLocalNode(){const d=ACTIVITY_DATA.detail||{};return d.local_node_id||d.retained_output_node||"";}
 // How the page names the machine it is describing: a standalone install is one
 // server, never a node of a cluster it is not in.

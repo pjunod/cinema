@@ -469,7 +469,10 @@ async fn head_and_gap_equal_the_whole_title(stop: CancellationToken) -> Result<(
         sha2::Sha256::digest(bytes.as_slice())
     );
     let held = Arc::new(Mutex::new(Vec::new()));
-    let file = media_file(path, fixture_timing.duration_ms);
+    let mut file = media_file(path, fixture_timing.duration_ms);
+    // The same HEVC inspection must survive the catalogue's alternate
+    // codec spelling across independently observed generations.
+    file.video_codec = Some("h265".into());
     let cache = crate::test_tempdir().expect("runtime cache");
     let recipe = CopyRecipe {
         video: CopyVideoOptions::new(false, false),

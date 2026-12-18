@@ -5922,34 +5922,30 @@ fn running_jobs_activity(
     })
 }
 
-/// One capture, in the words an operator needs: which channel, why it is
-/// running, how much longer, how big it has got, and where it is going.
+/// One capture, as the header pill says it to anyone signed in: the channel
+/// and how much longer. The label already carries the title.
+///
+/// Nothing here names the machine or the file. `GET /activity` answers every
+/// household member, and the recording routes already keep a capture's path
+/// and its tuner's node out of what they publish (`PublicDvrRecording`); the
+/// owner is in the recording's diagnostics for those allowed to read them.
+/// The web client builds the same sentence from a recording row
+/// (`dvrRecordingDetail` in `live-tv.js`) while Activity is open, so the two
+/// must stay word for word alike.
 fn dvr_activity_detail(recording: &crate::live_tv::dvr::DvrActivity) -> String {
-    let mut parts = vec![format!(
-        "{} {}",
-        recording.channel_number, recording.channel_name
-    )];
-    if let Some(rule) = &recording.rule_name {
-        parts.push(format!("rule \"{rule}\""));
-    }
-    parts.push(format!("tuner held on {}", recording.owner_node_id));
-    parts.push(format!("{} min left", recording.seconds_left / 60));
-    parts.push(format!(
-        "{:.1} GB",
-        recording.bytes as f64 / 1_000_000_000.0
-    ));
-    if let Some(path) = &recording.path {
-        parts.push(format!("→ {path}"));
-    }
-    parts.join(" · ")
+    let channel = format!("{} {}", recording.channel_number, recording.channel_name);
+    // Rounded like the client's sentence, so the pill does not change its
+    // number when the reader opens Activity.
+    let minutes = (recording.seconds_left.max(0) + 30) / 60;
+    format!("{} · {minutes} min left", channel.trim())
 }
 
 async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
     let mut activities = Vec::new();
 
     // Anything holding a tuner and writing to a disk has to be attributable
-    // from inside the product: what it is, why it chose that work, and a way
-    // to stop it.
+    // from inside the product. The pill says what it is; Activity and
+    // Recordings say why, where and how to stop it, to those allowed to know.
     for recording in state.live_tv.recording_activities() {
         activities.push(Activity {
             kind: "record",

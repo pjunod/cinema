@@ -11,8 +11,8 @@
 //! What it adds to the pass, and nothing else:
 //!
 //! - **One output.** The packet-clock block the copy engine uses
-//!   (`transcode::copy_packet_clock_output_args`) is appended after the index
-//!   outputs, on inherited descriptor 7. It is never inside
+//!   (`transcode::copy_ride_clock_output_args`) is appended after the index
+//!   outputs, on inherited descriptor 9. It is never inside
 //!   `copy_index_pipe_args*`, so no cluster cache key changes, and the pass
 //!   takes no global option: `-copyts` would move every other output of the
 //!   pass, the stored subtitle tracks among them.
@@ -23,7 +23,7 @@
 //!   must present at exactly that time, either as it is or once the start is
 //!   undone, which recovers the source origin. Anything else abandons the
 //!   ride.
-//! - **No second read, parse or conversion.** The lead reader hands over
+//! - **No second source read or fragment conversion.** The lead reader hands over
 //!   each fragment it has parsed, measured and (for a converting identity)
 //!   converted, by move. The ride pairs it with its packets through the
 //!   engine's `associate_fragment_clock`, checks it against the engine's
@@ -37,7 +37,7 @@
 //! in place by the three readers the pass already runs (the lead output, the
 //! header trace on stderr, the clock), each doing a few microseconds of
 //! pairing under one lock. It can only ever add an answer: the clock reader
-//! drains descriptor 7 to the end of the file whatever happens, so FFmpeg
+//! drains descriptor 9 to the end of the file whatever happens, so FFmpeg
 //! never waits on it, and anything the engine would not accept, or more
 //! unpaired media than the engine itself would hold, abandons the ride and
 //! leaves the pass to build its index as before. An abandoned ride is
@@ -72,8 +72,8 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// The inherited descriptor the pass's packet clock is written to. The
-/// source is 3 and the sibling identities' outputs are 4 to 6.
-pub const CLOCK_FD: i32 = 7;
+/// source is 3, up to four siblings use 4 to 7 and the HEVC tap uses at most 8.
+pub const CLOCK_FD: i32 = 9;
 
 const MAX_HELD: usize = 96 * 1024 * 1024;
 const COPY_TARGET_SECONDS: u32 = plurx_core::transcode::ROLLING_PRESENTATION_TARGET_SECS;
@@ -280,7 +280,7 @@ impl CopyRidePlan {
 
     /// The clock output's argv, to follow the pass's index outputs.
     pub fn args(&self, file: &MediaFile) -> Vec<String> {
-        plurx_core::transcode::copy_packet_clock_output_args(
+        plurx_core::transcode::copy_ride_clock_output_args(
             file,
             self.video,
             &format!("pipe:{CLOCK_FD}"),
@@ -429,7 +429,7 @@ pub struct CopyRide {
 }
 
 impl CopyRide {
-    /// Start reading `clock`, the parent's end of the child's descriptor 7.
+    /// Start reading `clock`, the parent's end of the child's descriptor 9.
     /// The reader runs to the end of the file whether or not the ride is
     /// still observing, so the child never blocks on that descriptor.
     pub fn start(
@@ -628,7 +628,7 @@ impl CanonicalObserver {
         held_limit: usize,
     ) -> Self {
         // The engine's own predicate (`copyrange::fill_copy_gap`).
-        let inspect_hevc = file.video_codec.as_deref() == Some("hevc");
+        let inspect_hevc = matches!(file.video_codec.as_deref(), Some("hevc" | "h265"));
         Self {
             file,
             video,

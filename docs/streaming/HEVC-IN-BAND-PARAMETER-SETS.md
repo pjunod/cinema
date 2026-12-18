@@ -226,6 +226,11 @@ Regressions: `crates/plurxd/src/hevc_census.rs::a_redefined_pps_is_measured_reta
 
 ## 6. The live copy trace — Avatar and 3 Body Problem (2026-11-27)
 
+Superseded for the index pass on Unix by
+[the packet proof](HEVC-PACKET-CONFIGURATION-PROOF.md), which reads the
+source's packets instead of this log. The live copy keeps this reader until
+that note's §7 lands.
+
 The pre-filter trace that proves a copy's parameter sets (`hevc_configuration::Trace`)
 refused two shared titles that copy safely. Fixed by #1996.
 

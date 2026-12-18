@@ -1566,6 +1566,7 @@ async fn reattaching_elsewhere_stops_the_window_flight_it_left_behind() {
                 0,
                 anchor,
                 30,
+                None,
                 move |_tmp, _, _, _, _| async move {
                     started.add_permits(1);
                     hold.acquire().await.expect("hold").forget();

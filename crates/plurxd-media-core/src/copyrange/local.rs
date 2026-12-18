@@ -341,7 +341,7 @@ impl LocalCopyRange {
             0,
             recipe.tracks(&file),
             video,
-            file.video_codec.as_deref() == Some("hevc"),
+            matches!(file.video_codec.as_deref(), Some("hevc" | "h265")),
             Arc::clone(&memory),
         )?;
         let args = recipe.args(&file, start_seconds)?;

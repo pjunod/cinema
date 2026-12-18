@@ -2580,6 +2580,7 @@ impl TranscodeManager {
             backing: RollingBacking::Writer { directory: dir.clone() },
             response_incarnation: uuid::Uuid::new_v4(),
             frozen_presentation: Some(frozen_presentation),
+            hdr10plus_outcome: std::sync::Mutex::new(None),
             fallback_analysis_interest: std::sync::Mutex::new(None),
             source_request: self.foreground_source_request(
                 &file,
@@ -4147,6 +4148,7 @@ impl TranscodeManager {
             backing: RollingBacking::Writer { directory: dir.clone() },
             response_incarnation: uuid::Uuid::new_v4(),
             frozen_presentation: Some(frozen_presentation),
+            hdr10plus_outcome: std::sync::Mutex::new(None),
             fallback_analysis_interest: std::sync::Mutex::new(None),
             source_request: self.foreground_source_request(
                 &file,

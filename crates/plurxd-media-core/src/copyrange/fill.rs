@@ -232,7 +232,7 @@ where
         fill.canonical_title_start,
         fill.recipe.tracks(file),
         video,
-        file.video_codec.as_deref() == Some("hevc"),
+        matches!(file.video_codec.as_deref(), Some("hevc" | "h265")),
         memory,
     )
     .map_err(Failed)?;

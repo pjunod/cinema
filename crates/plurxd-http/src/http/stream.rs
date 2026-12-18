@@ -642,6 +642,8 @@ fn capability_verdict(
         decision.convert_dolby_vision = false;
         decision.delivered_dynamic_range = "sdr";
         decision.delivered_dolby_vision_profile = None;
+        // A transcode answers HDR10+ carriage only once its session knows.
+        decision.delivered_hdr10plus = None;
         decision.reasons.push(
             "the coded profile, frame size or cadence is outside the current decoder claims"
                 .to_owned(),
@@ -1092,6 +1094,7 @@ fn apply_selected_subtitle(
     decision.transcode_audio = true;
     decision.preserve_dolby_vision = false;
     decision.delivered_dynamic_range = "sdr";
+    decision.delivered_hdr10plus = None;
     decision
         .reasons
         .push(format!("selected subtitle codec {codec} requires burn-in"));
@@ -2173,6 +2176,15 @@ pub(crate) async fn subtitle_vtt_for_file_revision(
     )
     .await
     .map_err(|why| {
+        // No CPU thread came free in time: the track is fine, ask again.
+        if crate::subtitles::is_sidecar_pending_error(&why) {
+            return ApiError::TypedRetry {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "subtitle_pending",
+                message: why,
+                retry_after_seconds: super::hls::SIDECAR_PENDING_RETRY_AFTER_SECS,
+            };
+        }
         // Keep the endpoint's existing diagnostic while sharing the
         // extraction/cache implementation with text subtitle burns.
         tracing::warn!(file_id = id, index, "subtitle extraction failed: {why}");
@@ -2758,6 +2770,7 @@ async fn serve_stream_mp4(
             (
                 served.delivered_dynamic_range,
                 served.delivered_dolby_vision_profile,
+                served.delivered_hdr10plus,
             ),
             audio_delivery,
             served.transcode_audio,
@@ -4059,13 +4072,18 @@ const PROGRESSIVE_AAC_BITRATE_BPS: u64 = 256_000;
 /// arguments in [`remux`]: the video is always copied, and the audio follows
 /// the typed delivery when there is one, else the AAC fallback or a copy.
 ///
-/// `video_signalling` is the decision's `delivered_dynamic_range` and
-/// `delivered_dolby_vision_profile`: the copy's bitstream filter keeps, strips
-/// or converts Dolby Vision on that decision, so the copy reports them.
+/// `video_signalling` is the decision's `delivered_dynamic_range`,
+/// `delivered_dolby_vision_profile` and `delivered_hdr10plus`: the copy's
+/// bitstream filter keeps, strips or converts Dolby Vision on that decision,
+/// and keeps the title's HDR10+, so the copy reports them.
 fn progressive_sent_stream(
     stream_id: &str,
     media: &MediaFile,
-    video_signalling: (&str, Option<u8>),
+    video_signalling: (
+        &str,
+        Option<u8>,
+        Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered>,
+    ),
     audio_delivery: Option<&plurx_core::playback::audio::AudioDelivery>,
     transcode_audio: bool,
     audio_index: i64,
@@ -4084,7 +4102,10 @@ fn progressive_sent_stream(
         .video_codec
         .as_ref()
         .filter(|codec| !codec.is_empty())
-        .map(|_| SentVideo::planned_copy(video_signalling.0, video_signalling.1));
+        .map(|_| {
+            let (range, profile, hdr10plus) = video_signalling;
+            SentVideo::planned_copy(range, profile, hdr10plus)
+        });
     let language_of = |index: i64| {
         media
             .audio_streams

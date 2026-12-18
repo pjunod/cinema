@@ -1,5 +1,5 @@
 //! The copy-index ride on the real pass: the production probe, the real
-//! ffmpeg child with its packet clock on descriptor 7, and the engine's own
+//! ffmpeg child with its packet clock on descriptor 9, and the engine's own
 //! observer. Each pass is one ffprobe and one ffmpeg child over a generated
 //! fixture title.
 //!
@@ -133,8 +133,13 @@ async fn pass_with(file: &MediaFile, cache: &Path, ride: Option<CopyRidePlan>) -
 #[tokio::test]
 async fn the_pass_builds_the_same_index_with_and_without_the_copy_ride() {
     plurx_core::testfixtures::require_ffmpeg();
-    for (kind, id) in [("clean-cra", 73_001), ("h264", 73_002)] {
-        let file = fixture_file(kind, id);
+    for (kind, id, codec) in [
+        ("clean-cra", 73_001, "hevc"),
+        ("clean-cra", 73_009, "h265"),
+        ("h264", 73_002, "h264"),
+    ] {
+        let mut file = fixture_file(kind, id);
+        file.video_codec = Some(codec.to_owned());
         let cache = crate::test_tempdir().expect("cache");
         let baseline = pass(&file, cache.path(), false).await;
         let IndexOutcome::Built(index) = &baseline.outcome else {
@@ -179,21 +184,30 @@ async fn the_copy_ride_appends_one_output_and_leaves_the_hashed_argv_alone() {
     let input = file.path.to_string_lossy().into_owned();
     let pass = index_pass(&file, VIDEO, Some(&input), expectation, None).expect("a pass");
     let hashed = transcode::copy_index_pipe_args_with_input(&file, &input, VIDEO);
-    assert_eq!(
-        pass.args, hashed,
-        "a pass that does not ride is the hashed argv"
-    );
+    let mut expected = hashed.clone();
+    if pass.source_tap {
+        expected.extend(transcode::hevc_source_tap_args("pipe:4"));
+    }
+    assert_eq!(pass.args, expected);
+    assert!(source_tap_fd(MAX_PASS_OUTPUTS) < crate::copy_ride_along::CLOCK_FD);
 
     let ride = CopyRidePlan::for_pass(&file, VIDEO, Some(clock), stamp(&file)).expect("a ride");
     let riding = pass.copy_ride_args(&file, &ride);
     assert_eq!(
-        riding[..hashed.len()],
-        hashed[..],
+        riding[..expected.len()],
+        expected[..],
         "the hashed argv, whole and first"
     );
-    let appended = &riding[hashed.len()..];
+    let appended = &riding[expected.len()..];
+    assert_eq!(
+        riding
+            .iter()
+            .filter(|arg| arg.contains("trace_headers"))
+            .count(),
+        usize::from(pass.source_tap)
+    );
     assert_eq!(appended, &ride.args(&file)[..]);
-    assert_eq!(appended.last().map(String::as_str), Some("pipe:7"));
+    assert_eq!(appended.last().map(String::as_str), Some("pipe:9"));
     assert!(appended.windows(2).any(|pair| pair == ["-f", "framecrc"]));
     assert!(
         !riding.iter().any(|arg| arg == "-copyts"),
@@ -260,7 +274,7 @@ async fn a_failed_copy_ride_leaves_the_index_built_and_is_not_ridden_again() {
 }
 
 /// A ride whose packets are never heard, for longer than the pass runs: the
-/// clock reader keeps draining descriptor 7, the ride is abandoned at its
+/// clock reader keeps draining descriptor 9, the ride is abandoned at its
 /// bound of unpaired media, and the pass ends when its child does with the
 /// baseline's index.
 #[tokio::test]
