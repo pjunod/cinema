@@ -7,5 +7,5 @@ keeps the server informed until mpv closes. See
 docs/clients/LINUX-PLAYER-PLAN.md section 4.2 and this folder's README.
 """
 
-VERSION = "0.5.15"
+VERSION = "0.5.16"
 DEVICE_NAME = "plurx Player (Linux)"
