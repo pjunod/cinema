@@ -214,8 +214,9 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # rust-units.yml re-reviewed for measured shard VM sizing: only the shard job's container options
 # (4096m, no swap, 2 CPUs, cpuset 0-1), the matching cgroup bounds check and comments change.
 # Test threads (2), the image and every command, filter and partition are unchanged.
+# TV diagnostics upload separately. Rust compile and test steps are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': '73b9a3bbcc2aad573541cf6477c7942d29322f540bf791e114b3f0b4a7307e48',
+ '.github/workflows/main-fast-lane.yml': '5677e9fd2bb049b4bbd9e6926cb3f853a0132ca51c1a07a7fd85ca7478e33f82',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
