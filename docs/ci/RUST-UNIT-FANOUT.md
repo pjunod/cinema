@@ -332,51 +332,7 @@ See [RUST-UNIT-DEV-CHECKS.md](RUST-UNIT-DEV-CHECKS.md).
 
 ## 4b. Workspace scope and the workspace receipt
 
-`rust-units.yml` takes two more inputs. Their defaults (`scope: selected`,
-`adopt: true`) are the stage described above, unchanged.
-
-- `scope: workspace` makes every unit crate due, whole: no merge-base
-  narrowing and no `only` subset. `select` still compares with the
-  merge-base and reports which keys changed, as a diagnostic.
-- `adopt: false` adopts nothing: no receipt is looked up, and every due test
-  must pass in this run.
-
-A workspace-scope run publishes `rust-units-workspace-<run>`, whose
-`receipt.json` records the commit, run, scope and adopt flag. For every unit
-crate at the head it also records the key, the test listing (count and
-SHA-256), the tests that passed in this run, any failures, and the adopted
-passes grouped by the run whose receipt proved them. When a crate was skipped
-outright, the receipt also names the run whose receipt supplied its listing
-(`listing_run`). The verdict writes the receipt. When the run executed
-nothing, because every crate was already proved under its key, the gate
-writes it.
-
-`python3 -m validation.rust_units verify-workspace --receipt FILE --head SHA
---run ID [--require-no-adoption]` accepts the receipt only if all of these
-hold:
-
-- Its commit and run are the ones given.
-- Its crates are exactly the unit crates at `SHA`, with the keys this code
-  computes there.
-- No crate has a failure.
-- Each crate's passes from this run and from adoption are disjoint, and
-  together they match the crate's listing exactly (count and digest).
-
-The run itself is authenticated through the CI API, so the check needs
-`GITHUB_TOKEN`. The forge must record the run at `SHA` in a receipt workflow,
-and its publishing job (the verdict, or the gate when nothing ran) must log
-this exact upload. Each pass the run claims must appear in a shard job's
-evidence frame.
-
-Adopted passes and adopted listings are authenticated again with the same
-`Authenticator` that `adopt` uses. They are refused under
-`--require-no-adoption`, and also when the receipt says its run did not
-adopt.
-
-`ci.yml` is not a key input, and any branch can dispatch it. A `ci.yml` run's
-evidence therefore counts only when the `ci.yml` it ran is byte-identical to
-the head's, the same rule as a development check's `compile.yml`. Its stage
-jobs log `workflow_dispatch`, the only way `ci.yml` starts.
+Workspace scope (`scope: workspace`, `adopt: false`) and the verified `rust-units-workspace-<run>` receipt are described in [RUST-UNIT-WORKSPACE-RECEIPT.md](RUST-UNIT-WORKSPACE-RECEIPT.md).
 
 ## 5. Continuing after a failure
 
@@ -647,12 +603,4 @@ a session asks for it with the `lane` label
 
 ## Execution log
 
-| Date | Model | Session | Milestone | Commit / PR | Outcome / evidence |
-|---|---|---|---|---|---|
-| 2026-11-12 | claude-opus (subagent) | https://claude.ai/code/session_01BCWLA2XZeAA1hHD47D9JB2 | Rust selection, receipts, nextest fan-out, docs | branch `claude/ci-unit-fanout` | Built; measurements in §8. |
-| 2026-12-02 | claude-fable-5-2 | effort E-1FA51D7D3D | Shards of about 700 tests: cap 6 → 20 | branch `claude/rust-unit-smaller-shards` | Prediction in §8 "Shard size"; measured run pending. |
-| 2026-12-02 | claude-fable-5-2 | effort E-1FA51D7D3D | First full run at fifteen shards (forge run 11663) | PR 2169, head `695b0aeee` | 10,425 tests in shards of 654 to 769. Thirteen shards on 3-CPU runners took 11 to 17 minutes of tests (672 to 1,032 s); the two on the slowest general runners took 40 and 50 minutes (2,425 and 2,992 s, 41 and 51 minutes as jobs), against 40 and 55 predicted and a 90-minute limit. No shard was lost. Two tests failed, neither from this change: one timing assertion on a slowest runner that passes at the merge-base, one that also fails there. |
-| 2026-12-02 | claude-fable-5-2 | effort E-1FA51D7D3D | Per-test checkpoints, verdict claims from a killed shard's log, sliced partitions (§5a) | branch `claude/rust-unit-checkpoints` | Design reviewed adversarially before code; nextest behaviour from probe run 11658; a measured kill is pending. |
-| 2026-12-03 | claude-fable-5-2 | effort E-1FA51D7D3D | Per-test checkpoints on the real crates (forge runs 11786, 11810) | PR 2173, head `39bfdeca5` | Fifteen shards of 694 to 696 tests; 10,436 passes and 10,436 distinct checkpoint lines. Two timing-sensitive `plurxd` tests failed on a slowest runner; the same-head rerun ran those two only and adopted the rest. An earlier run (11757) left 12 passed tests without a checkpoint, the §5a "Names" defect, fixed before this one. |
-| 2026-12-03 | claude-fable-5-2 | effort E-1FA51D7D3D | Measured kill of a shard (forge runs 11878, 11909) | throwaway branch, main `82c8ce33f` plus a workflow edit, deleted | Shard 8 of 15 sent itself SIGTERM after 350 of its 696 tests had a checkpoint, about five minutes in, and left no receipt. The verdict accepted the 350 checkpoints. The next run on the same commit planned one shard of 348 tests: the 346 without a pass and two failures from other shards. No test with a checkpoint ran again. Not measured: a VM that disappears without notice, where the log tail may not reach the forge. |
-| 2026-12-09 | claude-opus-5-5 | effort E-5F914D7C8C | Development checks publish receipts the lane adopts (§4a) | branch `claude/lane-reuses-dev-checks` | Proof in RUST-UNIT-DEV-CHECKS.md. |
+In [RUST-UNIT-FANOUT-LOG.md](RUST-UNIT-FANOUT-LOG.md).

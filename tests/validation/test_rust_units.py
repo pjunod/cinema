@@ -1947,7 +1947,8 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertEqual(ru.ARTIFACT_WORKSPACE.format(run=7), "rust-units-workspace-7")
         guide = (ROOT / "docs/ci/RUST-UNIT-FANOUT.md").read_text()
         self.assertIn("## 4b. Workspace scope and the workspace receipt", guide)
-        self.assertIn("verify-workspace", guide)
+        self.assertIn("(RUST-UNIT-WORKSPACE-RECEIPT.md)", guide)
+        self.assertIn("verify-workspace", (ROOT / "docs/ci/RUST-UNIT-WORKSPACE-RECEIPT.md").read_text())
 
     def test_the_main_lane_invokes_units_and_requires_their_result(self):
         lane = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
