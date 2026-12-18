@@ -3225,15 +3225,21 @@ async fn prepared_interval_requires_readable_contiguous_media_from_the_exact_att
             .await
     );
     let first = rendition.plan.entry(20).expect("first entry");
-    let last = rendition.plan.entry(22).expect("third entry");
+    let last = rendition.plan.entry(23).expect("fourth entry");
     let start_ms = (first.start_ticks * 1_000).div_ceil(u64::from(rendition.plan.timescale)) as i64;
     let end_ms = ticks_to_ms(last.end_ticks(), rendition.plan.timescale);
-    let ready =
-        || serve.prepared_interval_is_ready(session_id, &owner, incarnation, start_ms..end_ms);
+    let runway = PreparedVodRunway {
+        serve: &serve,
+        session_id,
+        incarnation,
+        owner,
+    };
+    let ready = || runway.prepare(start_ms..end_ms);
+    let frontier = || async { rendition.readers.lock().await[session_id].preparation_frontier };
 
     {
         let mut manifest = rendition.manifest.lock().await;
-        for index in [20, 22] {
+        for index in [20, 23] {
             rendition
                 .dir
                 .materialize(&mut manifest, index, b"fixture-segment", now_ms())
@@ -3247,6 +3253,41 @@ async fn prepared_interval_requires_readable_contiguous_media_from_the_exact_att
         .await
         .expect("init");
     assert!(!ready().await, "an island beyond a gap supplies no runway");
+    assert_eq!(frontier().await, Some(21), "prime the earliest hole without a GET");
+    let position = Position {
+        produced_through: Some(23),
+        positioned_at: Some(24),
+        seconds_per_segment: rendition.seconds_per_segment,
+        ahead_held: false,
+        permit_wanted: false,
+        working_set: WorkingSet::default(),
+    };
+    {
+        let readers = rendition.readers.lock().await;
+        let manifest = rendition.manifest.lock().await;
+        let demands = playback_demands(&serve.shared.pool, &rendition, &readers, &manifest);
+        assert_eq!(decide(&manifest, &demands, position, &[]), Action::Reposition { to: 21 });
+    }
+    rendition.attach_reader("other-viewer", 3).await;
+    let foreground = serve.shared.pool.register(
+        WaitKey {
+            rendition: rendition.key.clone(),
+            index: 3,
+        },
+        "other-viewer",
+    ).expect("another viewer's GET is admitted");
+    {
+        let readers = rendition.readers.lock().await;
+        let manifest = rendition.manifest.lock().await;
+        let demands = playback_demands(&serve.shared.pool, &rendition, &readers, &manifest);
+        assert_eq!(
+            decide(&manifest, &demands, position, &[]),
+            Action::Reposition { to: 3 },
+            "private preparation defers to another viewer's ordered GET",
+        );
+    }
+    drop(foreground);
+
     {
         let mut manifest = rendition.manifest.lock().await;
         assert!(manifest.materialize(21, 15, now_ms()));
@@ -3258,11 +3299,23 @@ async fn prepared_interval_requires_readable_contiguous_media_from_the_exact_att
     )
     .await
     .expect("write missing payload");
+    assert!(!ready().await);
+    assert_eq!(frontier().await, Some(22), "advance to the next unfilled entry");
+    {
+        let mut manifest = rendition.manifest.lock().await;
+        rendition
+            .dir
+            .materialize(&mut manifest, 22, b"fixture-segment", now_ms())
+            .await
+            .expect("complete runway");
+    }
     assert!(ready().await, "no client demand or reads are necessary");
+    assert_eq!(frontier().await, None, "readiness retires private demand");
     tokio::fs::remove_file(rendition.dir.path().join(INIT_NAME))
         .await
         .expect("remove init");
     assert!(!ready().await, "segments require their initialization object");
+    assert_eq!(frontier().await, None, "materialized media needs no producer demand");
     rendition
         .dir
         .write_init(b"fixture-init")
@@ -3282,7 +3335,23 @@ async fn prepared_interval_requires_readable_contiguous_media_from_the_exact_att
             .mark_prepared_incarnation_for_owner(session_id, &replacement, incarnation, false)
             .await
     );
+    rendition
+        .readers
+        .lock()
+        .await
+        .get_mut(session_id)
+        .expect("replacement preparation reader")
+        .preparation_frontier = Some(24);
     assert!(!ready().await, "readiness cannot follow a replaced owner");
+    assert_eq!(frontier().await, Some(24), "old cleanup cannot clear replacement demand");
+    let replacement_runway = PreparedVodRunway {
+        serve: &serve,
+        session_id,
+        incarnation,
+        owner: replacement,
+    };
+    assert!(replacement_runway.prepare(start_ms..end_ms).await);
+    assert_eq!(frontier().await, None, "settling the current reservation clears demand");
 }
 
 #[tokio::test]

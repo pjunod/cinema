@@ -1651,6 +1651,14 @@ pub struct VodServe {
     ordinary_finalizer: Option<Arc<Mutex<plurx_core::adaptive_resources::runtime::ordinary_finite_collector::OrdinaryFinalizerLifecycle>>>,
 }
 
+/// Private demand for the exact scalar attachment of a reserved successor.
+pub struct PreparedVodRunway<'a> {
+    pub(crate) serve: &'a VodServe,
+    pub(crate) session_id: &'a str,
+    pub(crate) incarnation: &'a str,
+    pub(crate) owner: ResponseOwner,
+}
+
 impl VodServe {
     fn callback_handle(shared: Arc<Shared>) -> Self {
         Self {

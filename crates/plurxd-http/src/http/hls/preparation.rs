@@ -3907,39 +3907,58 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             && single_variant
             && processing.is_some_and(|delivery| delivery.may_wait_for_private_runway)
         {
-            let runway = async {
+            use super::processed_upgrade::{
+                android_fel_minimum_runway, android_fel_offer_interval, SUCCESSOR_MAX_HEAD_START_MS,
+            };
+
+            let runway = tokio::select! {
+                biased;
+                () = active.cancelled.cancelled() => return PreparationStageOutcome::cancelled(
+                    session_id, PreparationStageCancellation::PrimeReadiness),
+                runway = tokio::time::timeout_at(
+                    prime_deadline.into(),
+                    state.transcode.prepared_vod_runway(&preparation),
+                ) => runway.ok().flatten(),
+            };
+            let Some(runway) = runway else {
+                return PreparationStageOutcome::refused(
+                    session_id,
+                    PreparationStageRefusal::AndroidFelRunwayUnavailable,
+                );
+            };
+            let fill = async {
                 loop {
-                    if let Some(viewer_ms) = state
+                    let viewer = state
                         .transcode
                         .session_playhead_estimate_ms(session_id)
-                        .await
-                    {
-                        if viewer_ms
-                            > resume_ms.saturating_add(
-                                super::processed_upgrade::SUCCESSOR_MAX_HEAD_START_MS,
-                            )
-                        {
-                            return false;
-                        }
-                        if let Some(interval) = super::processed_upgrade::android_fel_offer_interval(
-                            viewer_ms, resume_ms,
-                        ) {
-                            if state
-                                .transcode
-                                .prepared_vod_interval_is_ready(&preparation, interval)
-                                .await
-                            {
-                                return true;
-                            }
-                        }
+                        .await;
+                    if viewer.is_some_and(|ms| {
+                        ms > resume_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS)
+                    }) {
+                        return false;
+                    }
+                    let offer = viewer.and_then(|ms| android_fel_offer_interval(ms, resume_ms));
+                    let in_offer_window = offer.is_some();
+                    let interval = offer.unwrap_or_else(|| android_fel_minimum_runway(resume_ms));
+                    if runway.prepare(interval).await && in_offer_window {
+                        return true;
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             };
             let ready = tokio::select! {
                 biased;
-                () = active.cancelled.cancelled() => return PreparationStageOutcome::cancelled(session_id, PreparationStageCancellation::PrimeReadiness),
-                ready = tokio::time::timeout_at(prime_deadline.into(), runway) => ready.unwrap_or(false),
+                () = active.cancelled.cancelled() => None,
+                ready = tokio::time::timeout_at(prime_deadline.into(), fill) => Some(ready.unwrap_or(false)),
+            };
+            // Readiness retires the frontier. On failure or cancellation the
+            // reservation guard shuts down this exact owner. Keep that cleanup
+            // outside the request's bounded wait.
+            let Some(ready) = ready else {
+                return PreparationStageOutcome::cancelled(
+                    session_id,
+                    PreparationStageCancellation::PrimeReadiness,
+                );
             };
             if !ready {
                 return PreparationStageOutcome::refused(

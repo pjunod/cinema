@@ -921,6 +921,12 @@ pub(in crate::http) fn projected_processed_candidate(
 /// overlap bound. Four seconds at staging leaves both room after priming.
 pub(super) const SUCCESSOR_MAX_HEAD_START_MS: i64 = 4_000;
 
+const ANDROID_SWITCH_RUNWAY_MS: i64 = 3_000;
+
+pub(super) fn android_fel_minimum_runway(floor_ms: i64) -> std::ops::Range<i64> {
+    floor_ms..floor_ms.saturating_add(ANDROID_SWITCH_RUNWAY_MS)
+}
+
 /// Delay the offer until the private Android rendition covers acquisition
 /// and a full switch runway. Keep the floor from the exact trial so the
 /// worker fills a fixed interval even before the viewer is close to it.
@@ -928,7 +934,6 @@ pub(super) fn android_fel_offer_interval(
     viewer_ms: i64,
     floor_ms: i64,
 ) -> Option<std::ops::Range<i64>> {
-    const ANDROID_SWITCH_RUNWAY_MS: i64 = 3_000;
     let target = viewer_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS);
     (floor_ms <= target && viewer_ms <= floor_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS))
         .then(|| floor_ms..target.saturating_add(ANDROID_SWITCH_RUNWAY_MS))
