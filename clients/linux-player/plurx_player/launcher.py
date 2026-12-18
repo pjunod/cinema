@@ -20,7 +20,7 @@ from typing import Callable, Optional
 
 from . import DEVICE_NAME, VERSION
 from .api import ApiError, Http, error_text
-from .audio_route import RouteMonitor
+from .audio_route import NO_ROUTE, RouteMonitor
 from .caps import device_caps
 from .handoff import HandoffUrlError, normalize_origin, parse_handoff_url
 from .mpv import Mpv, MpvError, resolve_renderer
@@ -246,10 +246,17 @@ def _redeem_and_play(args, deps, handoff, http, gate):
                                route=route)
 
         routes = deps.audio_routes()
-        routes.start()  # Reads the output once, then follows it.
+        # Reads the output once, then follows it. The claim's passthrough
+        # codecs (audio-spdif) and the speaker path name PipeWire sinks, so
+        # mpv plays on PipeWire whenever PipeWire reports the route. Left to
+        # probe, an encoded stream whose link is late moved to pulse with the
+        # same format and skipped mpv's PCM fallback. With no route read
+        # (PipeWire absent or down) mpv keeps its own driver list.
+        on_pipewire = routes.start() and routes.current != NO_ROUTE
         runtime = tempfile.mkdtemp(prefix=RUNTIME_PREFIX, dir=_runtime_base(deps))
         mpv = Mpv(binary, os.path.join(runtime, SOCKET_NAME),
-                  config_dir=os.path.join(deps.config_dir or default_config_dir(), "mpv"))
+                  config_dir=os.path.join(deps.config_dir or default_config_dir(), "mpv"),
+                  audio_driver="pipewire" if on_pipewire else None)
         mpv.start()
         from .cinema import Preferences
         preferences = Preferences(deps.config_dir or default_config_dir())

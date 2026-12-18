@@ -98,8 +98,14 @@ def resolve_renderer(explicit=None):
 
 
 class Mpv:
-    def __init__(self, binary, socket_path, title="plurx Player", config_dir=None):
+    def __init__(self, binary, socket_path, title="plurx Player", config_dir=None, audio_driver=None):
         self.binary = binary
+        # The audio output driver mpv may use, or None to let mpv probe its
+        # list. The launcher names the sound server its route claim reads, so
+        # a passthrough stream that cannot start takes mpv's PCM fallback on
+        # that server instead of moving the same encoded stream to another
+        # driver behind the claim's back.
+        self.audio_driver = audio_driver
         # plurx Player's own mpv configuration directory instead of the
         # user's ~/.config/mpv: a stray vo= or tone-mapping= there would
         # silently defeat the mapping. Cinema supplies the on-screen controls;
@@ -120,7 +126,8 @@ class Mpv:
     def args(self):
         # Keep the window alive at EOF: the launcher owns next-episode transitions.
         config = [f"--config-dir={self.config_dir}"] if self.config_dir else []
-        return [self.binary, *config, "--idle=yes", "--keep-open=yes", "--force-window=yes", "--no-terminal",
+        audio = [f"--ao={self.audio_driver}"] if self.audio_driver else []
+        return [self.binary, *config, *audio, "--idle=yes", "--keep-open=yes", "--force-window=yes", "--no-terminal",
                 f"--input-ipc-server={self.socket_path}", f"--title={self.title}",
                 *VIDEO_ARGS, *SEEK_ARGS, *SAFETY_ARGS,
                 "--osc=no", f"--script={CINEMA_SCRIPT}"]
