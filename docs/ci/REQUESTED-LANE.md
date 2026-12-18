@@ -30,7 +30,8 @@ head you mean to land, when you ask for it.
    SHA or an unreadable diff counts as touching them). Scope decides this, so
    an unaffected PR never queues on the two-slot heavy pool, and the gate
    requires the proof to pass when scope selected it and to be skipped when
-   scope did not.
+   scope did not. A source-gate landing accepts a proof its origin's lane
+   skipped for that reason on the origin's authenticated identity alone.
 3. **Wait for it:** `ci-fleet lane wait --pr N --head SHA`.
 4. **Land it:** `scripts/land <pr> --head <sha>`, never the raw merge API. The
    script requires a green `Main promotion gate` on that exact head; one green

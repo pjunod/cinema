@@ -218,7 +218,7 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # scope's `worker_control` to require success when selected and skipped otherwise. No Rust
 # compile or test command, filter, image or resource bound changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': '0af37c1b6721a802922695ff2412c855535f92d2eba6fd1a570667bae706fc81',
+ '.github/workflows/main-fast-lane.yml': '0ca8eda8814be345abc1104d9cdcb8592edbea8928a3e031fbfc6e2047cfd08e',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
