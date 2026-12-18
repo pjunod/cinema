@@ -1856,6 +1856,9 @@ mod tests {
             // v164 adds the queued-join table. The shared watch-signal v2
             // rewind steps it back first.
             "CREATE TABLE IF NOT EXISTS binge_join_queued",
+            // v165 adds the start intents. The shared binge v2 rewind steps
+            // it back first.
+            "CREATE TABLE IF NOT EXISTS binge_start_intent",
         ];
 
         assert!(

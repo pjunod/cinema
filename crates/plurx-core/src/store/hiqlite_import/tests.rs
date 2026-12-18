@@ -591,18 +591,21 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // 130 with personal access tokens and API-key end dates (SQLite v152).
     // 131 with the per-(user, show) watch signal counter (SQLite v161).
     // 134 with binge members, invitations and skips (SQLite v162).
-    // 135 with the queued binge joins (SQLite v164).
-    assert_eq!(names.len(), 135, "review every imported durable table");
+    // 135 with the queued binge joins (SQLite v164), 136 with the binge
+    // start intents (SQLite v165).
+    assert_eq!(names.len(), 136, "review every imported durable table");
     assert!(names.contains(&"watched_seq"));
     // The watch-signal object-set marker is installed by the target itself.
     assert!(!names.contains(&"watch_signal_schema"));
-    // People's binge choices are imported; the plan-show mirror, holder refs
+    // People's binge choices are imported, starts included (a withdrawn
+    // start still owes Curator its leave); the plan-show mirror, holder refs
     // and holder sends are rebuilt by the poller, and the marker by the target.
     for imported in [
         "binge_member",
         "binge_join_queued",
         "binge_invitation",
         "binge_skip",
+        "binge_start_intent",
     ] {
         assert!(names.contains(&imported), "{imported}");
     }

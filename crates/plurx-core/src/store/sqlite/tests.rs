@@ -896,8 +896,10 @@ async fn v6_rebuild_preserves_everything() {
     // v162 adds the replicated binge-plan tables (binge phase 2).
     // v163 installs watch-signal object set version 2 (binge consent).
     // v164 records queued plan joins (binge object set version 2).
+    // v165 keeps started plans until Curator names them (binge object set
+    // version 3).
     assert_eq!(
-        version, 164,
+        version, 165,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

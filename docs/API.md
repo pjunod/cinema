@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-10, plurx has 488 routes declared by the ordinary listener's
+As of 2026-12-17, plurx has 499 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 488 routes across the registered routers.
+plurx has 499 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -3289,6 +3289,17 @@ valid URL, the only way forward is to release and start over.
 | DELETE | `/api/v1/items/{id}/reading-state?file_id=` | bearer | Clears it. 204 |
 | POST | `/api/v1/items/{id}/get-it-back` | admin | Ask Curator to download an offloaded movie, episode, season or show again (synchronous `reacquire` webhook). 200 `{matched, state, message}`; 409 `not_offloaded` / `no_external_ids` / `curator_not_configured`; 502 `curator_unreachable` / `curator_too_old` / `curator_refused_key` |
 | GET | `/api/v1/items/{id}/offload-status` | bearer | Curator's current state for an offloaded title, read through and never stored (`reacquire_status` webhook). Same answer and errors as `get-it-back`; `state` also `offloading`, `offloaded`, and an unknown state is relayed as text |
+| GET | `/api/v1/binge` | bearer | The caller's binge plans as Curator reports them (`plans`, `plan_shows`) plus `local` (`starting`, `asked`, `joined`, `leaving`, `invitations`, `invited`, `skips`). Wire ids become local user ids (`null` if unknown), `issuer` is dropped, `requested_by` only for members and admins. Off: 200 `{supported:false, reason}` (`upgrading`, `no_curator`, `unsupported`); 502 `curator_unreachable` |
+| GET | `/api/v1/binge/shows/{id}` | bearer | One show's plan, the same way, with `local` for that show. 404 `show`; 409 `no_external_ids` |
+| POST | `/api/v1/binge/shows/{id}/start` | bearer | Start a plan: body `{from?, invite?: [user ids]}` (deduplicated, self dropped, at most 20; an unknown user is 404). 200 `{started, invitations}`; 409 `plan_exists` / `already_starting` / `not_startable`. Every binge write: 409 `upgrading` / `no_curator` / `unsupported`, 502 `curator_unreachable`, except the consent withdrawals (leave, taking a skip back, decline, withdraw), which answer whatever Curator's state and are refused only 409 `upgrading` |
+| POST | `/api/v1/binge/shows/{id}/join` | bearer | Ask to join (or resume in) the show's open plan with the lowest id; body `{from?}`. 200 `{asked, plan_id}`; 409 `no_open_plan`, or `already_starting` while a start the caller withdrew on the show is still being taken back |
+| POST | `/api/v1/binge/shows/{id}/leave` | bearer | Leave the show's plan, or withdraw a start. 200 `{left}`; 403 `not_a_member` |
+| POST | `/api/v1/binge/shows/{id}/end` | bearer | End the show's plan: its requester, or an admin (sent with `admin: true`). 200 `{ending, plan_id}`; 403 `not_requester`; 409 `no_open_plan` |
+| POST, DELETE | `/api/v1/binge/episodes/{id}/skip` | bearer | *Skip this episode* for an active member (sent once; 200 `{skipped, new}`; 400 for a special; 403 `not_a_member`), or take it back locally (200 `{cleared}`, nothing sent) |
+| GET | `/api/v1/binge/invitations` | bearer | `{received, sent}`: invitations to the caller and the pending ones they sent (invitees shown to their inviter only) |
+| POST | `/api/v1/binge/invitations/{id}/accept` | bearer | Join the invitation's plan; body `{from?}`. 200 `{done, plan_id}`; 404; 409 `no_open_plan` / `not_pending` |
+| POST | `/api/v1/binge/invitations/{id}/decline` | bearer | Turn it down (nothing sent). 200; 404; 409 `not_pending` |
+| DELETE | `/api/v1/binge/invitations/{id}` | bearer | The inviter takes back a pending invitation. 204; 404 |
 | GET | `/api/v1/items/{id}/annotations` | bearer | `{ratings, watchlist, favorite}`. `ratings` holds `{source, value, scale, votes?}` per source with a score (`imdb` /10, `rotten_tomatoes`, `metacritic`, `tmdb` /100), in that order, movies and shows only. It is fetched from TMDB and OMDb on first read and kept 14 days. `watchlist` is false once a listed movie is watched (or every episode of a listed show is) |
 | PUT / DELETE | `/api/v1/items/{id}/watchlist` | bearer | Put a movie or show on, or take it off, the reader's watchlist. 204; 400 for other kinds |
 | PUT / DELETE | `/api/v1/items/{id}/favorite` | bearer | The same for the reader's favorites |

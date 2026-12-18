@@ -43,6 +43,7 @@ pub(crate) mod ai_subtitles;
 pub(crate) mod subtitle_translation;
 // Activity controls (activity redesign)
 pub(crate) mod activity_controls;
+mod binge;
 mod fix_match;
 pub(crate) mod hls;
 mod hls_request_metrics;
@@ -1934,6 +1935,20 @@ pub fn router(state: AppState) -> Router {
             "/offline/packages/{id}/complete",
             post(offline::complete_package),
         )
+        .route("/binge", get(binge::overview))
+        .route("/binge/shows/{id}", get(binge::show_status))
+        .route("/binge/shows/{id}/start", post(binge::start))
+        .route("/binge/shows/{id}/join", post(binge::join))
+        .route("/binge/shows/{id}/leave", post(binge::leave))
+        .route("/binge/shows/{id}/end", post(binge::end))
+        .route(
+            "/binge/episodes/{id}/skip",
+            post(binge::skip).delete(binge::unskip),
+        )
+        .route("/binge/invitations", get(binge::invitations))
+        .route("/binge/invitations/{id}/accept", post(binge::accept))
+        .route("/binge/invitations/{id}/decline", post(binge::decline))
+        .route("/binge/invitations/{id}", delete(binge::withdraw))
         .layer(axum::middleware::from_fn(json_short_deadline));
 
     let json_long = Router::new()

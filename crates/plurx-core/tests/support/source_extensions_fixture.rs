@@ -1455,10 +1455,46 @@ pub(super) fn rewind_watch_signals_to_v160(conn: &rusqlite::Connection) {
     .expect("remove watch signals");
 }
 
+/// Step the v165 binge object set (version 3) back to version 2: the start
+/// intents (which must be empty: they record what Curator was told), their
+/// triggers and index go and the v164 user-delete trigger returns.
+fn rewind_binge_v3_to_v164(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("binge v3 ordinal");
+    if version != 165 {
+        return;
+    }
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM binge_start_intent", [], |r| r.get(0))
+        .expect("start intent inventory");
+    assert_eq!(rows, 0, "started plans cannot be discarded");
+    conn.execute_batch(
+        "DROP TRIGGER binge_user_delete; \
+         DROP TRIGGER binge_user_start_leave; \
+         DROP TRIGGER binge_start_failed; \
+         DROP TRIGGER binge_start_settled; \
+         DROP INDEX binge_start_intent_user; \
+         DROP TABLE binge_start_intent; \
+         CREATE TRIGGER binge_user_delete AFTER DELETE ON users BEGIN \
+         DELETE FROM binge_member WHERE user_id=OLD.id; \
+         DELETE FROM binge_join_queued WHERE user_id=OLD.id; \
+         DELETE FROM binge_invitation WHERE invitee=OLD.id OR inviter=OLD.id; \
+         DELETE FROM binge_skip WHERE user_id=OLD.id; \
+         DELETE FROM binge_holder_ref WHERE user_id=OLD.id; \
+         DELETE FROM binge_holder_sent WHERE user_id=OLD.id; \
+         END; \
+         UPDATE binge_schema SET version=2; \
+         PRAGMA user_version=164;",
+    )
+    .expect("remove binge version 3");
+}
+
 /// Step the v164 binge object set (version 2) back to version 1: the
 /// queued-join table (which must be empty: it records what Curator was told)
 /// goes and the published user-delete trigger returns.
 fn rewind_binge_v2_to_v163(conn: &rusqlite::Connection) {
+    rewind_binge_v3_to_v164(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("binge v2 ordinal");

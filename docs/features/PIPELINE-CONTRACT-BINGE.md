@@ -1,8 +1,8 @@
 # Pipeline contract: Binge plans (cinema side)
 
 **Status:** phase 1 (signals) built; phase 2 (plans) being built: replicated plan tables,
-store, the consent rules and `holder` in the watch triggers, and the `binge_status`
-client and plan-show poller built; `binge_sync` and the screens proposed ·
+store, the consent rules and `holder` in the watch triggers, the `binge_status`
+client and plan-show poller, and the plan routes built; `binge_sync` and the screens proposed ·
 **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
 **Wire:** builds on the watched outbox of [INTEGRATION.md](../INTEGRATION.md) §5 · Curator's
 contract §4.8 and its ADR 0033 (binge plans)
@@ -171,8 +171,8 @@ SQL on SQLite (v162) and Hiqlite, versioned as one object set
   checks that the inviter may see the invitee and the show.
 - `binge_skip`, `binge_holder_ref` (precomputed HMACs) and
   `binge_holder_sent` complete the set. Deleting a user deletes every binge
-  row that names them. An import copies members, invitations and skips; the
-  mirror and holder rows are rebuilt by the poller.
+  row that names them. An import copies members, invitations, skips and
+  start intents; the mirror and holder rows are rebuilt by the poller.
 - Plan events go on the outbox in one transaction with the phase-1 `seq`
   formula and counter catch-up, so they are ordered with the person's watch
   events. The outbox row gains `plan_ref` and `consent` (`setting`, the
@@ -254,6 +254,51 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
   reads nothing while any node in the roster lacks it on its current
   heartbeat. A rollback stops it and clears nothing. The connection test's
   `"binge"` feature waits for `binge_sync` and the same check (PR5).
+
+**Built (phase 2, routes).** `crates/plurxd-http/src/http/binge.rs`
+(docs/API.md, "binge"), on binge object set version 3 (SQLite v165):
+
+- **Start** writes a start intent, the invitations (deduplicated, never the
+  starter, at most 20) and `binge_start` counting exactly the ones made, in
+  one transaction; a show with a mirrored plan answers `plan_exists`.
+  Curator's per-show read names the requester; the poller then turns a
+  delivered start into a `requested` member with its join marker, which the
+  usual read activates, and drops other people's earlier starts on the show
+  (absorbed). A start Curator refused (or ignored, below) expires its
+  invitations. A withdrawn start no drain claimed is dropped; one Curator
+  may have seen, or a deleted starter's, is left by wire id once the plan
+  is known, and until then the person cannot join the show's plan (409
+  `already_starting`). Another person's start still waiting to be sent is
+  not absorbed. Starts no plan named expire after a week, on supported
+  reads only. An import copies them with the outbox, so a withdrawn start
+  keeps its leave.
+- **Join** asks the lowest open plan on the show and never downgrades an
+  `active` member. **Leave** sends `binge_leave` only for a plan Curator
+  may have seen the person in and drops a join no drain claimed. **Skip**
+  sends `skipped` once per membership, for an active member's regular
+  episode; taking it back sends nothing. **End** is for the requester, or an admin, sent with
+  `"admin": true`; an admin's `binge_status` read says so too.
+- **Ignored plan events.** A plan event Curator answers `200 {"matched":
+  false}` fails for good (a leave: see below), so nothing it ignored is
+  recorded as delivered.
+- **Off.** Mid-upgrade, unpaired or unsupported: reads answer 200
+  `{supported: false, reason}`, writes 409 with the reason. Consent
+  withdrawals (leave, taking a skip back, decline, withdraw) are exempt:
+  they wait only for the cluster upgrade, never for Curator; what Curator
+  must learn waits in the outbox.
+- **Consent at delivery.** A watch row queued under a member's consent is
+  sent by name only while the person is still an active member of that
+  plan (otherwise only under "Send watch state to Curator"). A
+  `binge_leave` Curator answers `{"matched": false}` waits while Curator
+  may be without plans (the last poll said so, or none has read it yet),
+  so a downgrade cannot lose it; from a Curator known to have plans it
+  fails for good (the plan is gone).
+- **Privacy.** Wire ids and `issuer` never leave the routes; `requested_by`
+  is shown to the plan's members and admins only, an invitee to its inviter
+  only.
+- **Known limit.** A plan someone started from Curator's side (owner-invited)
+  has no cinema start: its members join it with *Join*, and its requester
+  is only known once the per-show read names them.
 
 ## What cinema reads (`binge_status`)
 

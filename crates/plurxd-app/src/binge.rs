@@ -48,7 +48,7 @@
 //! rotates with it (Fable Q1); the old refs are never finished, they lapse.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -85,7 +85,8 @@ impl ShowIds {
         }
     }
 
-    fn matches(&self, plan: &BingePlanShow) -> bool {
+    /// The plan is for this show (by either id).
+    pub fn matches(&self, plan: &BingePlanShow) -> bool {
         (self.tmdb.is_some() && self.tmdb == plan.tmdb)
             || (self.imdb.is_some() && self.imdb == plan.imdb)
     }
@@ -148,6 +149,7 @@ async fn read(
     issuer: &str,
     show: Option<&ShowIds>,
     user_wire_id: Option<&str>,
+    admin: bool,
 ) -> Result<Option<serde_json::Value>, String> {
     let mut body = serde_json::json!({"event": "binge_status", "issuer": issuer});
     if let Some(show) = show {
@@ -161,6 +163,11 @@ async fn read(
     }
     if let Some(user_id) = user_wire_id {
         body["user_id"] = user_id.into();
+        // A Cinema admin sees members and positions (ask A-1D959D61);
+        // Curator honours it only with a verified identity.
+        if admin {
+            body["admin"] = true.into();
+        }
     }
     let answer = crate::watched::post_answer(&target.0, &target.1, &body.to_string())
         .await
@@ -229,7 +236,7 @@ impl BingeClient {
         asker: Option<i64>,
         show: Option<&ShowIds>,
     ) -> Result<BingeStatus, String> {
-        let identity = self.identity(asker, show).await?;
+        let (identity, admin) = self.identity(asker, show).await?;
         let key = (identity, show.cloned());
         if let Some((at, status)) = self.lock().get(&key) {
             if at.elapsed() < self.floor {
@@ -244,7 +251,7 @@ impl BingeClient {
             .instance_id()
             .await
             .map_err(|e| format!("reading the issuer: {e}"))?;
-        let status = match read(&target, &issuer, show, key.0.as_deref()).await? {
+        let status = match read(&target, &issuer, show, key.0.as_deref(), admin).await? {
             Some(answer) => BingeStatus::Answer(Arc::new(answer)),
             None => BingeStatus::Unsupported,
         };
@@ -257,6 +264,14 @@ impl BingeClient {
         Ok(status)
     }
 
+    /// Drop this node's cached answers for `show` and the reads without a
+    /// show, after a write that changes them (other nodes' entries lapse
+    /// within the floor).
+    pub fn forget(&self, show: &ShowIds) {
+        self.lock()
+            .retain(|(_, cached), _| cached.as_ref().is_some_and(|cached| cached != show));
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
         self.cache
             .lock()
@@ -265,14 +280,14 @@ impl BingeClient {
 
     /// The wire id to send for `asker`, or `None` for an anonymous read: an
     /// admin, or an `active` member of an open plan for `show` (any plan
-    /// without one).
+    /// without one); and whether the person named is an admin.
     async fn identity(
         &self,
         asker: Option<i64>,
         show: Option<&ShowIds>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<(Option<String>, bool), String> {
         let Some(user_id) = asker else {
-            return Ok(None);
+            return Ok((None, false));
         };
         let store = self.store.as_ref();
         let Some(user) = store
@@ -280,7 +295,7 @@ impl BingeClient {
             .await
             .map_err(|e| format!("reading the asker: {e}"))?
         else {
-            return Ok(None);
+            return Ok((None, false));
         };
         let mut named = user.is_admin;
         if !named {
@@ -305,9 +320,12 @@ impl BingeClient {
             }
         }
         if !named {
-            return Ok(None);
+            return Ok((None, false));
         }
-        Ok(wire_ids(store, &[user_id]).await?.remove(&user_id))
+        Ok((
+            wire_ids(store, &[user_id]).await?.remove(&user_id),
+            user.is_admin,
+        ))
     }
 }
 
@@ -346,7 +364,7 @@ pub async fn poll_once(store: &dyn Store) -> Result<PollOutcome, String> {
     let refreshed_at = now();
     // The plans form, anonymous: `plan_shows` names every open plan's show
     // whoever asks.
-    let Some(answer) = read(&target, &issuer, None, None).await? else {
+    let Some(answer) = read(&target, &issuer, None, None, false).await? else {
         return Ok(PollOutcome::Unsupported);
     };
     // One entry that does not parse makes the whole answer unsupported:
@@ -392,6 +410,10 @@ pub async fn poll_once(store: &dyn Store) -> Result<PollOutcome, String> {
         .binge_invitation_expire(now())
         .await
         .map_err(|e| format!("expiring invitations: {e}"))?;
+    store
+        .binge_start_intent_expire(now())
+        .await
+        .map_err(|e| format!("expiring starts: {e}"))?;
     Ok(PollOutcome::Polled { plans: plans.len() })
 }
 
@@ -406,7 +428,7 @@ async fn refresh_plan(
 ) -> Result<(), String> {
     let show = ShowIds::of(plan);
     let read_at = now();
-    if let Some(answer) = read(target, issuer, Some(&show), None).await? {
+    if let Some(answer) = read(target, issuer, Some(&show), None, false).await? {
         let answer = ShowAnswer::deserialize(&answer)
             .map_err(|e| format!("reading the plan's answer: {e}"))?;
         // Only an answer about this plan names its requester; a new plan on
@@ -415,17 +437,21 @@ async fn refresh_plan(
         let requester = answer
             .requested_by
             .and_then(|requester| requester.user_id)
-            .filter(|requester| {
-                same_plan
-                    && !requester.is_empty()
-                    && requester.len() <= 64
-                    && plan.requested_by.as_deref() != Some(requester.as_str())
-            });
+            .filter(|requester| same_plan && !requester.is_empty() && requester.len() <= 64);
         if let Some(requester) = requester {
+            if plan.requested_by.as_deref() != Some(requester.as_str()) {
+                store
+                    .binge_plan_set_requester(plan.plan_id, &requester, read_at)
+                    .await
+                    .map_err(|e| format!("recording the plan's requester: {e}"))?;
+            }
+            // A start of this server's: its sender becomes a member (or,
+            // having withdrawn it, leaves); anyone else's start on the show
+            // was absorbed into this plan.
             store
-                .binge_plan_set_requester(plan.plan_id, &requester, read_at)
+                .binge_start_intents_resolve(plan.plan_id, &requester, read_at)
                 .await
-                .map_err(|e| format!("recording the plan's requester: {e}"))?;
+                .map_err(|e| format!("resolving the plan's starts: {e}"))?;
         }
     }
     let waiting = store
@@ -444,7 +470,7 @@ async fn refresh_plan(
         let Some(wire) = wires.get(&member.user_id) else {
             continue;
         };
-        let Some(answer) = read(target, issuer, Some(&show), Some(wire)).await? else {
+        let Some(answer) = read(target, issuer, Some(&show), Some(wire), false).await? else {
             continue;
         };
         let answer = ShowAnswer::deserialize(&answer)
@@ -574,7 +600,14 @@ pub struct BingePoller {
     timeout: Duration,
     woken: AtomicBool,
     state: Mutex<PollerState>,
+    /// What this node's last finished poll learned of Curator: one of the
+    /// `CURATOR_*` values, shared with the poll task.
+    curator: Arc<AtomicU8>,
 }
+
+const CURATOR_UNKNOWN: u8 = 0;
+const CURATOR_UNSUPPORTED: u8 = 1;
+const CURATOR_SUPPORTED: u8 = 2;
 
 #[derive(Default)]
 struct PollerState {
@@ -593,6 +626,33 @@ impl BingePoller {
             timeout,
             woken: AtomicBool::new(false),
             state: Mutex::new(PollerState::default()),
+            curator: Arc::new(AtomicU8::new(CURATOR_UNKNOWN)),
+        }
+    }
+
+    /// Whether this node's last poll read Curator's plans: `Some(false)`
+    /// when Curator answered without binge plans, `None` before any poll
+    /// read Curator (or when the last one could not: unpaired, mid-upgrade).
+    /// A poll that failed leaves the answer as it was.
+    pub fn curator_has_plans(&self) -> Option<bool> {
+        match self.curator.load(Ordering::Relaxed) {
+            CURATOR_SUPPORTED => Some(true),
+            CURATOR_UNSUPPORTED => Some(false),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_curator_has_plans(&self, plans: Option<bool>) {
+        self.curator
+            .store(Self::curator_value(plans), Ordering::Relaxed);
+    }
+
+    fn curator_value(plans: Option<bool>) -> u8 {
+        match plans {
+            Some(true) => CURATOR_SUPPORTED,
+            Some(false) => CURATOR_UNSUPPORTED,
+            None => CURATOR_UNKNOWN,
         }
     }
 
@@ -630,6 +690,7 @@ impl BingePoller {
         state.last_started = Some(now);
         let store = Arc::clone(store);
         let timeout = self.timeout;
+        let curator = Arc::clone(&self.curator);
         state.running = Some(tokio::spawn(async move {
             // Ended the moment the lease is lost, not on the next drain
             // tick, so an old owner's writes never follow the new owner's.
@@ -643,6 +704,12 @@ impl BingePoller {
             match polled {
                 Ok(Ok(outcome)) => {
                     tracing::debug!(target: "plurxd::integrate", ?outcome, "binge plan poll");
+                    let plans = match outcome {
+                        PollOutcome::Polled { .. } => Some(true),
+                        PollOutcome::Unsupported => Some(false),
+                        PollOutcome::Unconfigured | PollOutcome::Upgrading => None,
+                    };
+                    curator.store(BingePoller::curator_value(plans), Ordering::Relaxed);
                 }
                 Ok(Err(error)) => {
                     tracing::warn!(target: "plurxd::integrate", %error, "binge plan poll");

@@ -1753,7 +1753,7 @@ paths = [
   "crates/plurxd-app/src/{binge,binge_tests}.rs",
   "crates/plurxd-base/src/{progress,trakt}.rs",
   "crates/plurxd-http/src/http/mod.rs",
-  "crates/plurxd-http/src/http/{trakt,watch}.rs",
+  "crates/plurxd-http/src/http/{binge,trakt,watch}.rs",
 ]
 checks = ["rust-gate", "rust-gate-ci", "user-journey"]
 depends_on = ["core.media", "server.api", "library.catalog"]
