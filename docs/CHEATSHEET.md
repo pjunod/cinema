@@ -31,7 +31,7 @@ open http://localhost:32400                  # first launch = setup screen
 #    Settings → Metadata.  Anime needs no key (AniList), and home libraries
 #    use no provider at all — their thumbnails are ffmpeg frame grabs.
 
-# 5. Press play. Open the Stats overlay (ⓘ or press i) to see how it's serving.
+# 5. Press play. Open Playback info (ⓘ or press i) to see how it's serving.
 ```
 
 Installers are driven by `deploy/install <auto|linux|macos|windows|docker|binary>`
@@ -335,9 +335,9 @@ Offline global/per-user quota settings and accounting are in
 
 | Key / control | Action |
 |---|---|
-| `i` | Toggle the stats overlay |
+| `i` | Toggle the Playback info panel |
 | `Esc` | Close the player (or exit fullscreen first) |
-| ⓘ Stats | Same as `i` |
+| ⓘ Playback info | Same as `i` |
 | 🔊 Audio / 💬 Subtitles | Track menus (shown when there's more than one) |
 | Skip Intro / Skip Credits / Skip Preview | Appear when playback enters a marked region |
 | Preferences (◐) → Playback | Auto-skip intro & credits toggle (never previews) |

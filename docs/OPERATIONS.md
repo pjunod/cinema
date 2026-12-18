@@ -11,7 +11,7 @@
   - install and run (Docker, service, bare metal): `## Running it`
   - upgrading a cluster one node at a time: [Rolling upgrades](#rolling-upgrades)
   - settings, ports and listeners: `## Configuration surface`; `## Ports`
-  - what a pill, scan state, storage number or the stats overlay means: `## Reading the activity pill`; `## Reading library scan status`; `## Reading playback (and the stats overlay)`
+  - what a pill, scan state, storage number or Playback info means: `## Reading the activity pill`; `## Reading library scan status`; `## Reading playback (and Playback info)`
   - runbooks: sharing addresses, Curator, channels, Jellyfin, Live TV: `## Sharing Cinema addresses — set up before creating invitations`; `## Pairing another application (Curator) — the runbook`; `## Library channels — the runbook`; `## Jellyfin client compatibility`; `## Live TV (HDHomeRun) — the runbook`
   - logs, health and metrics: `## Logs`; `## Health & metrics`
   - symptom to cause: `## Common problems → cause`
@@ -367,7 +367,8 @@ ssh lab3 'cat /opt/noirr/plurx-agent/.forgejo-registry-token' |
     --username fleet --password-stdin'
 ```
 
-Only a manual Forgejo `ci.yml` dispatch on `main` can reach
+Only a manual Forgejo dispatch on `main` (`publish-qualified-main.yml`, which
+needs a qualification receipt, or `ci.yml`) can reach
 `publish merged image (Forgejo registry)`. A merge starts no runtime sweep
 or image build, as P-01 option (a) requires. The dispatched job waits for
 the full validation fan-out, builds once on an X64 runner, verifies the
@@ -557,8 +558,7 @@ its existing idle-maintenance read check.
 ### Backing up and restoring an activated cluster
 
 Set `backup.destination`, `backup.schedule_utc` (UTC `HH:MM`, default `02:30`),
-and `backup.keep` in Settings → Cluster → Cluster settings → *Portable cluster
-backup*. Use a destination on a separately
+and `backup.keep` in Settings → Cluster → Backup. Use a destination on a separately
 protected mount with at least twice the current state-machine image size free.
 The readiness rows are advisory: an empty destination is what disables the
 schedule, and no missing observation prevents an explicit save or backup.
@@ -643,36 +643,24 @@ that is joined the way this section says never reaches; if it appears, run
 start an old directory beside the restored lineage and never restore over a
 live or existing `hiqlite/` target.
 
-### Upgrading an activated v5, v6, v7, or v8 cluster to v9
+### Upgrading an activated cluster
 
-Replicated schema v6 added ebook reading state. Schema v7 adds nullable
-`author`, `book_work_id`, `book_edition_id`, and `book_metadata_source` item
-columns plus the partial work-id index. Schema v8 adds the monotone
-`job_leases` coordination table. Schema v9 adds the distributed whole-title
-pre-transcode queue and the nullable authoritative manifest digest on cache
-locations; it does not change the peer protocol. Stop
-application traffic and update every voter as one maintenance operation. The
-first v9 daemon that reaches quorum accepts any activation marker from v5 to
-the current v9 and applies every missing step in order. Each step commits its
-table/columns/index and compatibility row in one Raft transaction before the
-daemon starts producers or binds HTTP. A v5 source commits all four additive
-steps through v9; v6, v7, and v8 sources start at their corresponding next
-step. Each voter atomically rewrites its local `activation.json` to v9 only
-after the replicated transactions are visible.
+Replicated schema steps are additive and apply in order. Stop application
+traffic and update every voter as one maintenance operation. The first new
+daemon that reaches quorum accepts any activation marker from v5 to the current
+v82 and commits each missing step (objects and compatibility row in one Raft
+transaction) before it starts producers or binds HTTP. Each voter then rewrites
+its local `activation.json`. A death before a step leaves the preceding schema
+authoritative; a death after the replicated write but before the marker rewrite
+replays only the marker write on the next boot. Do not restart an older binary
+after a step commits: its strict compatibility check refuses the newer schema.
+If a node fails during the window, roll it forward with the new binary.
+`refresh-metadata` and other Store-backed maintenance clients refuse until the
+running daemon has completed migration. `reset-password` refuses before
+connecting to any activated Store. Schemas older than v5 or newer than the
+binary fail closed.
 
-A death before a step leaves the preceding schema authoritative. A death after
-the replicated write but before the local marker rewrite replays only the
-marker write on the next boot. Do not restart a v5, v6, v7, or v8 binary after v9
-commits: its strict compatibility check correctly refuses the newer schema. If
-a node fails during the maintenance window, leave the v9 quorum authoritative
-and roll that node forward with the same v9-or-newer binary. `refresh-metadata`
-and other Store-backed maintenance clients do not own migration and will refuse
-until the running daemon has completed it. `reset-password` is stricter: it
-currently refuses before connecting to any activated Store because a sidecar
-writer cannot invalidate process-local admin recovery proofs. Replicated v4 has
-no supported direct path to v9 and remains refused.
-
-Every Ansible redeploy stops the Plurx Compose stack long enough to copy the
+Every Ansible redeploy (an operator playbook outside this repository) stops the Cinema Compose stack long enough to copy the
 closed SQLite database. The three newest copies stay on each node under
 `<PLURX_DATA>/backups/`, named
 `plurx.db.predeploy-<UTC>-<last-good-sha>.bak`. The SHA in the filename names
@@ -884,42 +872,39 @@ Two refusals come out of that path and they are not variants of one problem:
 ### Reading watch-state replication status
 
 Open **Settings → Cluster** and read the **Replicated database** section. That
-is the only place plurx reports watch-state durability: the System tab used to
-carry a second copy of the same sentence, and two readings of one projection on
-two screens is how an operator ends up comparing a stale copy against a fresh
-one. The same projection is in the admin-only `GET /api/v1/system` response
+is the only place plurx reports watch-state durability. The same projection is in the admin-only `GET /api/v1/system` response
 under `replication`; it contains only backend and Raft progress facts, never
 users, titles, media paths, tokens, or library data.
 
-| Surface | What it means | What to do |
+| Pill | What it means | What to do |
 |---|---|---|
-| `SQLite single-node` | This boot is using unreplicated SQLite. A pause or watched flag is stored only on this server; calling it "synced" would be false because there is no peer. | If this is the recovery boot after an interrupted activation, restart once the cause is fixed so activation can retry. |
-| `Replicated one node` | Hiqlite is authoritative and this node has applied every known entry, but no second voter exists yet. The backend is ready for M3 membership; it is not HA by itself. | Nothing for replication. Add or remove nodes from **Settings → Cluster**. |
-| `Replicated in sync` | This node has applied its latest known entry. On the leader, every reporting peer has matched that point; on a follower, only this node's catch-up is confirmed and the explanation points you to the leader for peer status. | No action. Read the plain-language explanation before treating a follower's local catch-up as a cluster-wide all-clear. |
-| `Replicated DEGRADED` with two voters | Both voters are required for every quorum, so one failure stops writes and membership changes. This is a reconfiguration waypoint, never HA. | Add a third voter from **Settings → Cluster**, which reports the same state as a reconfiguration in progress. Do not stop either voter until three are present and in sync. |
-| `Replicated DEGRADED` | This node has unapplied entries, a leader cannot be confirmed, or a reporting peer is behind or missing. Watch state is durable once quorum-acknowledged, but it may not be visible from every node yet. | Keep the available nodes online and check the last observed in-sync time. If the gap does not fall, inspect the logs before restarting anything. |
+| `Single node` | This boot is using unreplicated SQLite. A pause or watched flag is stored only on this server; calling it "synced" would be false because there is no peer. | If this is the recovery boot after an interrupted activation, restart once the cause is fixed so activation can retry. |
+| `One node` | Hiqlite is authoritative and this node has applied every known entry, but no second voter exists yet. The backend is ready for M3 membership; it is not HA by itself. | Nothing for replication. Add or remove nodes from **Settings → Cluster**. |
+| `In sync` | This node has applied its latest known entry. On the leader, every reporting peer has matched that point; on a follower, only this node's catch-up is confirmed and the explanation points you to the leader for peer status. | No action. Read the plain-language explanation before treating a follower's local catch-up as a cluster-wide all-clear. |
+| `Degraded` with two voters (strip: `Reconfiguring`) | Both voters are required for every quorum, so one failure stops writes and membership changes. This is a reconfiguration waypoint, never HA. | Add a third voter from **Settings → Cluster**, which reports the same state as a reconfiguration in progress. Do not stop either voter until three are present and in sync. |
+| `Degraded` | This node has unapplied entries, a leader cannot be confirmed, or a reporting peer is behind or missing. Watch state is durable once quorum-acknowledged, but it may not be visible from every node yet. | Keep the available nodes online and check the last observed in-sync time. If the gap does not fall, inspect the logs before restarting anything. |
 
 Every count in this table is a count of **voters**. A learner replicates like
 any other member and appears in the roster, but it is not a voter, so it moves
 none of these states: a one-voter install with a learner is still
 `Replicated one node`, and a three-voter cluster with a learner is still three.
 
-**How to read the numbers:** `applied term T, index I` is this node's latest
-applied durable entry. `N changes behind` is the largest gap in the current
+**How to read the numbers:** **Applied on this node** is this node's latest
+applied durable entry. **Behind by** (`N changes`) is the largest gap in the current
 metrics, or a conservative worst-case upper bound when a peer stops reporting.
 That bound stays anchored to the last observed convergence index and grows as
 this node applies new writes. The missing peer may have received entries after
 the last observation, so the inferred number can overstate its lag; it is not
 proof of the peer's exact position.
 
-**Last observed in sync** is process-local observation time, not a fabricated
+**Last converged** is process-local observation time, not a fabricated
 Raft timestamp: a degraded sample preserves the last positive observation
 instead of replacing it with "now." It is absent after a restart until the
 endpoint observes an in-sync sample. The Settings page samples this when you
 open it; the timestamp does not claim that an unseen convergence happened
 between visits.
 
-This section is status, not membership control. The **Maintenance** section on
+This section is status, not membership control. The **Nodes** card on
 the same tab is the membership surface, and the admin-only cluster endpoints
 below are the same operations from a terminal. Their `replication` member is this exact projection
 rather than a second answer for lag.
@@ -932,9 +917,11 @@ endpoints' own gating; a non-admin never sees the tab or its data. The roster is
 read when you open the tab, not on every Settings visit.
 
 The page runs top to bottom: header, **status strip**, an **alert slot** (empty
-when nothing needs action), **Nodes**, **Cluster settings** beside **Replicated
-database**, **Maintenance** beside **Backup**, and the **Cluster log**. Nothing on it is folded, tabbed or remembered in the
-browser, and it grows with the roster rather than scrolling inside a box.
+when nothing needs action), **Nodes**, **Cluster features**, **Cluster
+settings** beside **Replicated database**, **Maintenance** beside **Backup**,
+and the **Cluster log**. Nothing on it is tabbed or remembered in the browser
+(rows and chips expand in place), and it grows with the roster rather than
+scrolling inside a box.
 
 The header reads `<n> nodes · sampled <age>`; the age is the oldest direct
 sample and moves in place without a fetch. **Refresh** re-reads the roster and
@@ -963,7 +950,8 @@ the direct status and repaints in place, keeping everything you chose.
 | `Status unavailable` | The roster or direct status could not be read. |
 
 Precedence when several apply: recovery, maintenance, reconfiguring, degraded,
-healthy, one node. A heartbeat is a recent committed application heartbeat, not a direct socket
+healthy, one node. `Features refusing` (warning) replaces only healthy and one
+node, when an enabled cluster feature refuses every request. A heartbeat is a recent committed application heartbeat, not a direct socket
 probe; only the direct status can say a node is observed.
 
 #### Alerts
@@ -971,11 +959,12 @@ probe; only the direct status can say a node is observed.
 An alert appears only when something needs action, most severe first. Each is
 one sentence and its controls.
 
-- **Recovery required** (bad): reachable against required voters, Force
+- **Recovery required** or, with a reachable majority and no leader,
+  **Leader election required** (bad): reachable against required voters, Force
   election or the preservation actions, and the checklist.
-- **Maintenance active** (warn): the four steps and **Resume service**. The
+- **Maintenance in progress on <host>** (warn): the four steps and **Resume service**. The
   fence survives a restart; resume only from the target node.
-- **Restart preparation active** (warn; good once drained): commands, expiry, **Cancel**.
+- **Preparing this voter for restart** (warn; **Prepared and drained** is good): commands, expiry, **Cancel preparation**.
 - **Voter unreachable** (warn): which host, since when, how many more failures
   are tolerated, and what rolling restart is now blocked by.
 - **Status unavailable** (warn): the direct status failed; **Retry status**.
@@ -1135,7 +1124,7 @@ previous-release join, promotion, or removal coordinator while the lease
 exists, so the exclusion remains effective throughout a rolling upgrade or
 rollback without permanently blocking later recovery.
 
-The workflow in **Maintenance & leadership** is the authoritative checklist.
+The workflow in the **Maintenance in progress** alert is the authoritative checklist.
 The **Rolling restart** cell of the status strip remains the stricter
 direct-peer restart verdict; each node's drawer holds that machine's WAL,
 snapshot, protocol, media, and build evidence:
@@ -1213,7 +1202,7 @@ curl -fsS -X POST \
 
 ### Lost-quorum recovery — restore an original voter
 
-The Recovery workspace makes one distinction before offering an action:
+The **Recovery required** alert makes one distinction before offering an action:
 
 ```text
  voter majority reachable? ── yes ─▶ leader elected? ── no ─▶ Force election
@@ -1233,7 +1222,7 @@ membership records, copy one voter's Raft directory onto another identity, or
 repeatedly press force election: none of those actions can create the missing
 majority.
 
-If the recovery began during planned maintenance, the Recovery workspace keeps
+If the recovery began during planned maintenance, the alert keeps
 that maintenance target and its checklist visible. Restore that original
 fenced voter first. Force election, join, promotion, and removal remain disabled
 until the running target has recovered and maintenance is safely cleared from
@@ -1252,7 +1241,7 @@ in its own 2,000-line process-local ring. Those events do not consume the
 general Settings → System log ring; cluster warnings and errors still reach
 stdout/journald so a startup failure remains visible without the web UI.
 
-**Add a node** — the rail row, expanded — mints one token through the role's
+**+ Add node** (Nodes card) mints one token through the role's
 distinct endpoint: voters use `POST /api/v1/cluster/join-tokens`, while read
 workers use `POST /api/v1/cluster/learner-join-tokens`. It is displayed exactly once,
 with a lifetime you pick between 10 minutes and 1 hour. plurx keeps only its
@@ -2575,8 +2564,7 @@ See [the measurement handoff](cluster/CLOCK-SKEW-MEASUREMENT-IMPLEMENTATION.md)
 for the identified one-hour idle and sixty-second loaded receipt still owed.
 
 Since 2026-10-04 (#793) the observation feeds a clock guard. Settings →
-Cluster → Cluster settings → *Cluster clock guard* → *Enforce the cluster
-clock guard* (the
+Cluster → Cluster settings → *Enforce clock guard* (the
 replicated setting `cluster.clock_guard_enforced`, default off) decides
 whether it refuses anything; each node re-reads the setting every 10
 seconds, and a node whose read fails keeps its current mode. **Off** (the
@@ -2873,7 +2861,7 @@ would reload. `plurx_applied_view_proof{mode}`,
 `plurx_applied_view_image_stable`, `plurx_applied_view_applied_index` and
 `plurx_applied_view_failed_replacements_total` say whether the view could
 answer now, and `plurx_hiqlite_read_pool_wait_seconds` is the wait for a local
-read-pool connection. Settings → Developer → Applied view shows the same facts.
+read-pool connection. Settings → Cluster → Applied view shows the same facts.
 
 Since E1b, request-path settings reads answer from this replica while it
 holds the proof; `reason="floor"` is this node reading back its own settings
@@ -2924,7 +2912,7 @@ If the allowed upstream URL later returns different validated bytes, the
 fenced repair publishes that new content-addressed generation before advancing
 the replicated filename, so the old pair survives any interruption. Voters
 scan for orphan generations every six hours and remove only exact
-Plurx-managed filenames that have been unreferenced for at least 24 hours.
+Cinema-managed filenames that have been unreferenced for at least 24 hours.
 Each candidate is checked consistently against replicated catalogue state
 again while holding the same per-file reservation used by fetch/publication;
 ordinary user files in the artwork directory are never sweep targets.
@@ -2936,7 +2924,7 @@ inherit `cluster.join_url`: the join URL may name a shared load balancer, while
 an artwork request must reach the voter that actually owns the local file.
 
 **Recover a temporary quorum loss by restoring the original voters.** With one
-of three voters available, Plurx deliberately commits no writes or membership
+of three voters available, Cinema deliberately commits no writes or membership
 changes. Bring back any second original voter with its existing data directory,
 node identity, and cluster secrets; Raft elects a leader and service recovers
 without an operator reconfiguration. Do not delete Raft state or mint a
@@ -3014,7 +3002,7 @@ response is incompatible.
 
 #### Daily cluster check
 
-1. Open **Settings → Cluster**, press **Refresh status**, and read the server
+1. Open **Settings → Cluster**, press **Refresh**, and read the server
    verdict before reading individual ready badges.
 2. Confirm the committed voter count and quorum, one leader and term, maximum
    apply lag of zero, and a fresh oldest sample.
@@ -3069,7 +3057,7 @@ This repeats the preflight, blocks new mutable media admissions on only that
 process, and polls until owned sessions and in-flight admissions reach zero.
 Existing playback/control requests continue while they drain. A new admission
 receives retryable HTTP `503`, code `restart_drain_active`, and `Retry-After: 5`.
-Direct-play connections do not own a Plurx session, so drain them at the proxy
+Direct-play connections do not own a Cinema session, so drain them at the proxy
 before using the printed supervisor command.
 
 When the process is drained the CLI prints the exact supported choices, for
@@ -3260,10 +3248,10 @@ curl -fsS -X POST "$PLURX_NODE/api/v1/cluster/leave" \
 ```
 
 This is permanent and refuses a 2→1 change. To reuse the machine, discard the
-old Plurx data directory and join it again with a fresh token. Do not use this
+old Cinema data directory and join it again with a fresh token. Do not use this
 operation for a rolling update or ordinary restart.
 
-As soon as removal enters its durable pending state, Plurx invalidates every
+As soon as removal enters its durable pending state, Cinema invalidates every
 singleton-job lease owned by that node in the same replicated transaction.
 The removed node identity is permanently refused new scheduler leases by
 replicated database triggers, so a still-running or resumed process—including
@@ -3322,7 +3310,7 @@ replicated source path does not prove another node mounts the same media.
 | already failed | Left alone. It holds nothing and expires normally. |
 
 A ready package is failed rather than moved on purpose. The prepared bytes
-lived only on the departing node, and plurx does not promise byte-identical
+lived only on the departing node, and Cinema does not promise byte-identical
 transcodes across machines with different encoders — so re-preparing it behind
 the same download URL could hand a partly-finished download a different set of
 bytes. Failing it is honest: the user's client sees the package is gone and
@@ -3358,7 +3346,7 @@ as rollback.
 
 A removed node's old data directory is intentionally tombstoned: startup sees
 that its Raft id is no longer a voter and refuses. To add that machine again,
-stop it, discard its old plurx data directory, and join from a fresh directory
+stop it, discard its old Cinema data directory, and join from a fresh directory
 with a newly issued token. Never copy the removed directory back into service.
 
 ## Rolling upgrades
@@ -3373,8 +3361,10 @@ sessions before upgrading the last node.
 
 Record strict envelope changes here and bump `PROTOCOL_VERSION`.
 
-- 2026-12-16 · protocol 26 verifies sibling tracks and receiver limits.
-- 2026-12-16 · protocol 25 adds route limits and encoded VOD companions.
+- 2026-12-17 · protocol 28 keeps sub-threshold audio in the last muxed copy segment.
+- 2026-12-16 · protocol 27 ranks measured JOC ahead of a channel bed for placement and replay.
+- 2026-12-16 · protocol 26 verifies programme substitution apart from the paired AAC selection.
+- 2026-12-16 · protocol 25 binds profile-specific audio paths and encoded VOD companion identities.
   Drain companions before either rollback.
 - 2026-12-10: protocol 24 reads claim `decode_max_channels`.
 - 2026-12-09: 23 adds SessionRequest `speaker_atmos_source`.
@@ -3423,7 +3413,7 @@ membership addresses and token-file paths are intentionally file-only:
 | `PLURX_HTTPS_CERT_FILE` | `server.https.cert_file` | empty | Absolute server/container leaf-first certificate-chain PEM path; empty with key empty selects persistent generated identity |
 | `PLURX_HTTPS_KEY_FILE` | `server.https.key_file` | empty | Absolute server/container matching unencrypted private-key PEM path; never returned in API responses |
 | `PLURX_HTTPS_SANS` | `server.https.sans` | localhost and loopback IPs | Comma-separated generated DNS names/IPs; concrete bind IP is also added. Existing generated SAN changes require explicit replacement while stopped |
-| `PLURX_JELLYFIN_PORT` | `server.jellyfin_port` | `8096` | Port on `PLURX_BIND`'s address where Jellyfin clients reach the compatibility facade at the server root, so a host name alone is enough; `0` = off. Best-effort: a taken port is logged and shown in Settings → Developer, and `/jellyfin` on the main port still works |
+| `PLURX_JELLYFIN_PORT` | `server.jellyfin_port` | `8096` | Port on `PLURX_BIND`'s address where Jellyfin clients reach the compatibility facade at the server root, so a host name alone is enough; `0` = off. Best-effort: a taken port is logged and shown in Settings → Integrations → Jellyfin client compatibility → Details, and `/jellyfin` on the main port still works |
 | `PLURX_TRUSTED_PROXIES` | `server.trusted_proxies` | empty | Comma-separated proxy CIDRs whose appended `X-Forwarded-For` hops the login throttle may trust. Keep empty unless those peers overwrite or append the header correctly |
 | `PLURX_SERVER_NAME` | `server.name` | `plurx` | Bootstrap seed for the human-visible server name. The replicated setting is authoritative after first boot; rename it through the admin API |
 | `PLURX_NODE_HOSTNAME` | — | OS hostname | Short physical-machine name shown in Settings → Cluster. Native installs normally leave this unset; containers set it explicitly so a generated container id is not mistaken for the host |
@@ -3454,7 +3444,7 @@ membership addresses and token-file paths are intentionally file-only:
 | `PLURX_FFPROBE` | — | `ffprobe` | ffprobe binary (inspection + chapter markers) |
 | `PLURX_DOVI_TOOL` | — | `dovi_tool` | `dovi_tool` binary for permanent Profile 7 → 8.1 conversion; probed at boot and required only when that feature is enabled |
 | `PLURX_MKVMERGE` | — | `mkvmerge` | MKVToolNix muxer for the verified Profile 8.1 replacement; version 68 or newer is required |
-| `PLURX_HWACCEL` | — | `auto` | Preferred encoder: `auto` · `qsv` · `vaapi` · `nvenc` · `videotoolbox` |
+| `PLURX_HWACCEL` | — | `auto` | Encoder preference: `auto` · `qsv` · `vaapi` · `nvenc` · `videotoolbox` · `software`. A non-empty value overwrites the saved Settings → System → Transcoding → Encoding preference at each boot |
 | `PLURX_VAAPI_DEVICE` | — | first VA-API-driver render node (i915, xe, amdgpu, radeon), else `/dev/dri/renderD128` | VA-API render node; skips NVIDIA nodes |
 | `PLURX_TONEMAP` | — | zscale | The **CPU** tone-map operator: `zscale` · `libplacebo` · `off` (no tone-map — plays HDR washed, but a useful test/escape hatch). Which *pipeline* runs — GPU or CPU — is probed at boot, not configured; this only chooses the operator when the CPU chain is the one running |
 | `PLURX_HWDECODE` | — | on | Set `off` to force software decode (still hardware-encodes) — for a GPU that decodes a stream to garbage, e.g. some Dolby Vision |
@@ -3575,7 +3565,7 @@ is unavailable, or multicast is filtered between the devices. Opening TCP
 
 Every page shows a pill of what the server is doing right now. Empty = idle and
 hidden. `Scanning Movies · 182 / 210 files · 86%` means a scan is in its file
-pass; it flips to `fetching metadata…` for enrichment, then disappears. It's a
+pass; it flips to `Fetching metadata for Movies` for enrichment, then disappears. It's a
 live read of server-side job state, not a client guess — if it's spinning,
 something is actually running; if a scan looks stuck, the pill (and the logs)
 will say where.
@@ -3621,8 +3611,8 @@ In Settings → Libraries, the Status column is the truth about each library:
 
 | Status | Meaning | What to check |
 |---|---|---|
-| `idle` | No scan running; last scan finished | Item count looks right? |
-| `queued` | Accepted work has not started | Read the local library-root error; a free worker cannot scan an unreadable path |
+| `N added, N updated, N unchanged · <age>` | No scan running; last scan finished | Item count looks right? |
+| `Queued · waiting for a worker` | Accepted work has not started | Read the local library-root error (shown after the dash); a free worker cannot scan an unreadable path |
 | `scanning… N / M files` | File pass in progress | — |
 | `fetching metadata…` | Files done, enrichment running | TMDB key set? |
 | `error: …` (red) | The scan failed, with the reason | Almost always a path the **server** can't see |
@@ -3694,7 +3684,7 @@ an admin can call `POST /api/v1/system/search-index/rebuild`. The server rebuild
 the index from authoritative item rows across the cluster; library and watch
 truth are unchanged.
 
-## Reading the Server card (Settings)
+## Reading the System page (Settings)
 
 For the exact FFmpeg identity used in fragment-index cache keys, run
 `plurxd media-runtime-identity` on the same image as the server. Its JSON
@@ -3703,22 +3693,19 @@ current-engine check, and hashes of the packaged runtime manifest when present.
 An unavailable image digest or package manifest is `null`; a version string
 alone does not establish compatible index bytes.
 
-The Server card is the health-at-a-glance panel:
+Settings → System is the health-at-a-glance page:
 
-- **ffmpeg** — the version string if it ran, or a red "not found" if the binary
-  is missing. Red here means scanning and transcoding will both fail; fix
-  `PLURX_FFMPEG` before anything else.
-- **Hardware** — a pill per encoder (NVENC · QuickSync · VA-API · VideoToolbox),
-  green ✓ if startup validation test-encoded through it, grey — if not
-  available. Startup validation actually runs a probe encode, so a green pill
-  means it worked once, not that a driver merely exists.
-- **Transcoder** — the encoder the server will actually pick, and your preference
-  (`PLURX_HWACCEL`). If you set `qsv` but see software selected, the QSV probe was
-  rejected — the log line says why.
-- **Storage** — what each library's storage reads at, and what a cold seek into
-  a file costs there. See below; it is the one number on this card that can
-  change without a restart, so it has a **Re-measure** button.
-- **Right now** — active streams, library count, user count.
+- **Versions** — Cinema's build and the Jellyfin FFmpeg version, or "Not found".
+  Not found means scanning and transcoding will both fail; fix `PLURX_FFMPEG`
+  before anything else.
+- **Transcoding** — *Encoding preference* (`PLURX_HWACCEL` seeds it; a change
+  applies after a restart) and a row per capability: hardware decoding and
+  encoding, tone mapping, scaling, burn-in, deinterlacing. Only encoders that
+  passed startup validation (a real probe encode) are offered; if you set `qsv`
+  but software runs, the QSV probe was rejected — the log line says why.
+- **Resources** — what this node will admit, and the encoder limits below.
+- **Storage** — what each library location reads at, and what a cold seek costs.
+  See below; it changes without a restart, so it has **Measure** / **Measure again**.
 
 ## Reading the storage numbers
 
@@ -3726,12 +3713,12 @@ A remux and a direct play both send the source's own video untouched, so the
 storage has to sustain that file's bitrate for the whole film — and the
 transcode paths have to read it at least that fast to keep an encoder fed.
 When storage cannot, there is nothing in the playback UI that says so: the
-viewer sees a `supply` stall, the Stats overlay shows the encoder under 1×,
+viewer sees a `supply` stall, Playback info → Playback health shows Encode speed under 1×,
 and both readings are true while pointing away from the cause.
 
-The probe answers it directly. It runs a few seconds after boot (so a sleeping
-array never delays startup) and again whenever you press **Re-measure** or
-`POST /api/v1/system/storage`. Per mount — libraries on the same device are
+The probe answers it directly. It never runs at startup (so a sleeping array
+is never woken); it runs when you press **Measure** / **Measure again** on
+Settings → System → Storage or `POST /api/v1/system/storage`. Per mount — libraries on the same device are
 measured once, together — it reports:
 
 - **Read rate**, in Mb/s, the same unit as a file's bitrate. A file whose
@@ -3781,9 +3768,9 @@ close the buffer came to empty. `ok (low 0.2s)` is a near miss.
 It costs real reading: seconds × the read rate × the number of mounts. Run it
 when something is wrong, not on a schedule.
 
-## Reading playback (and the stats overlay)
+## Reading playback (and Playback info)
 
-The overlay's first row is **Build** — which binary is answering, as
+Playback info → Diagnostics → Session → **Build** says which binary is answering, as
 `0.2.0 · v0.2.0-7-g0e80e42`, or `0.2.0 · built 30 Jul 16:35Z` when the image
 was made from a context with no commit in it (deploy with `make docker-up` and it
 can name the commit). It is there because "which build is this?" is the first
@@ -3791,22 +3778,22 @@ question of any debugging session, and the answer used to live behind an admin
 login on the System page — invisible in every screenshot anybody sends. The web
 UI is compiled into the binary, so that one line covers both halves.
 
-Every playback resolves to one of three methods; open the player **Stats**
-overlay (the ⓘ button, or press `i`) to see which:
+Every playback resolves to one of three methods; open the player's **Playback info**
+panel (the Info button, or press `i`) and read Overview → Method:
 
 - **Direct play** — the file is sent untouched. Ideal; zero transcode CPU.
 - **Remux** — container repackaged, `-c:v copy`. Cheap; a little CPU for audio at
   most.
-- **Transcode · QuickSync** (or NVENC/VA-API/VideoToolbox) — the GPU is
+- **Transcode · <encoder> · <rung>** (e.g. `Transcode · nvenc · 1080p`) — the GPU is
   re-encoding, usually because of codec/resolution/HDR the device can't take.
 - **Transcode · software** — it fell back to CPU x264. Expected on a first-gen or
   driver-mismatched GPU, or as the self-heal after a hardware session stalled —
   check the logs for the rejection reason.
 
-The overlay's **Source** vs **Now decoding** lines are the useful comparison:
-Source is what the file is (from the server's probe); Now decoding is what your
-browser is actually rendering. A 3840×2160 source showing 1920×1080 now-decoding
-is a working downscale transcode.
+On Playback info → Picture, **Source frame** vs **Stream frame** / **Player display size**
+is the useful comparison: the first is the file (the server's probe), the others
+what is delivered and what your browser renders. A 3840×2160 source frame with a
+1920×1080 stream frame is a working downscale transcode.
 
 ### Delivery speed
 
@@ -3819,7 +3806,7 @@ need its DHCP lease renewed mid-burst can lose the lease and then fail to get it
 back, because the broadcast `DISCOVER` goes out at the lowest basic rate and is
 the first thing a saturated AP drops.
 
-**Settings → Playback → Streaming → Stream pace** bounds it. The first 30 seconds of any
+**Settings → Playback → Advanced server delivery → Streaming → Stream pace after the first 30 s** bounds it. The first 30 seconds of any
 stream always arrive flat-out, so starting and seeking stay instant; the limit
 applies after that.
 
@@ -3844,7 +3831,7 @@ Delivery speed above governs the progressive remux, which the browser pulls at
 its own pace. An HLS session — a transcode, or the copy-video repackaging
 Safari and Apple TV get — is different: ffmpeg writes segments to disk and the
 player fetches them, so *the server decides how much buffer the viewer is
-allowed to have.* **Settings → Playback → Streaming → Transcode buffering** is that
+allowed to have.* **Settings → Playback → Advanced server delivery → Streaming → Transcode buffering** is that
 decision, in three parts.
 
 | Control | Setting key | Default | What it does |
@@ -3854,14 +3841,13 @@ decision, in three parts.
 | Buffer limit | `playback.hls_ahead_max_secs` | 180 s | How far ahead of the client the session may get before it pauses itself |
 | *(no dropdown)* | `playback.hls_ahead_max_bytes` | 2 GB | The same limit in bytes, per session — 180 s is a few hundred megabytes at a transcode rung and over a gigabyte of 4K copy, so time alone is not a disk bound |
 | *(no dropdown)* | `playback.hls_scratch_max_bytes` | 8 GB | Ceiling across *every* live session. A per-session cap bounds one runaway; it says nothing about four healthy 4K streams between them |
-| Hardware encoders | `transcode.max_hw_sessions` | 2 | Concurrent transcodes on the hardware encoder. An iGPU has one video-processing block, and a third 4K session on it does not run a third as fast — it drags all three under realtime. `0` disables hardware transcoding entirely (useful when the GPU is doing something else). Raise it on a card with more than one encode chip |
-| Software encoder threads | `transcode.software_pool_threads` | cores − 1 | Encoder threads the software CPU pool may hand out at once. Software sessions used to pick their own thread counts and could oversubscribe every core between them; each session now reserves a weight (which is also its explicit x264 `-threads`) and joins only if it fits. The lone session on an otherwise-empty pool always starts, whatever its weight — a budget must never be a ban. Lower it on a box whose CPU has other jobs |
+| Hardware encoder sessions (Settings → System → Resources) | `transcode.max_hw_sessions` | Automatic (2 if unset) | Concurrent transcodes on the hardware encoder. An iGPU has one video-processing block, and a third 4K session on it does not run a third as fast — it drags all three under realtime. Raise it on a card with more than one encode chip |
+| Software transcoding budget (same card) | `transcode.software_pool_threads` | Automatic (cores − 1) | Encoder threads the software CPU pool may hand out at once; each session reserves a weight (also its x264 `-threads`) and joins only if it fits. The lone session on an empty pool always starts. Lower it on a box whose CPU has other jobs |
 
 The two byte ceilings have no dropdown because they are safety limits rather
 than preferences — the right value is a property of the disk, not a taste — but
 they are settable through `PUT /api/v1/settings` when the defaults don't suit
-the hardware. The two encoder-capacity rows gained dropdowns on 2026-09-08,
-under **Encoder capacity** in the same card.
+the hardware. The two encoder-capacity rows live on Settings → System → Resources.
 
 Two things about those two are worth knowing before changing them. The hardware
 row's `0` is honoured by the reader and is *not* a graceful software-only mode:
@@ -3871,9 +3857,8 @@ software — and a 4K HEVC HDR stream, which software cannot keep up with, is
 refused outright with a message reading "all 0 hardware transcode slots are in
 use". To stop using the hardware encoder, set the encoder preference itself.
 And the software row's default is derived per node while the setting is
-replicated, so the page sends it only when an operator actually changes it;
-saving it from a 16-core machine would otherwise give a 4-core node the same
-budget.
+replicated, so leave it on Automatic rather than saving a core count from a
+16-core machine that a 4-core node would then inherit.
 
 **How to read it:** the head start is the single number that decides whether a
 4K stream survives a network hiccup ten seconds in. Until 2026-07-28 the copy
@@ -3895,7 +3880,7 @@ segments survive roughly three minutes behind it rather than one.
 The pause is real: at the buffer limit plurx sends the session's ffmpeg a
 `SIGSTOP`. The default time window holds above 180 seconds and resumes at 150
 seconds; per-session and global byte holds resume at half their limits.
-`Settings → Activity` and the player's stats overlay (press `i`) name the
+The Activity page and the player's Playback info panel (press `i`) name the
 active `time`, `bytes`, or `global` reason and show its release value beside
 how far ahead the session is. A held session is normally healthy — it has built
 everything it is allowed to — but a `global` hold can remain until aggregate
@@ -3985,10 +3970,10 @@ chooses its grade without the burn.
 |---|---:|---|
 | `subtitles.stored_sources` | on | One switch for both halves: the index pass keeps PGS tracks, and both consumers read them. Off makes both consumers ignore what is stored at once, discards the tracks of a pass still running when it finishes, and stops later passes keeping any, so a wrong stored track is taken out of service without a redeploy |
 
-The switch is **Settings → Maintenance → *Keep and read stored PGS tracks***,
-right after the Stored subtitle tracks panel (`subtitle_stored_sources` in the
-settings API); its rows show the self-test result, the filesystem check and the
-counters, and never gate it. The store is swept on each fragment-index tick: a
+The switch is **Settings → Maintenance → Playback cache → *Keep PGS subtitle tracks***
+(`subtitle_stored_sources` in the settings API); its status line shows the store
+size and its checks drawer shows the self-test result, the filesystem and free-space
+checks; those rows never gate it. The store is swept on each fragment-index tick: a
 directory whose file row is gone or whose size/mtime moved is deleted, a
 catalog read that fails stops the sweep without deleting, a size cap evicts
 whole directories least recently used first, and stage directories
@@ -4011,35 +3996,10 @@ derivations that fell back to the source in
 full sweep walk measured it, is in `plurx_subtitle_source_store_bytes` and
 `plurx_subtitle_source_store_directories`.
 
-**Where it shows while it runs.** The work is attributable from inside the
-product, not only from metrics:
-
-- **Content analysis → live progress.** Every fragment-index pass has a
-  progress row: the analysis queue's worker builds every index, on one node
-  as on a cluster (the node-local pass was retired 2026-12-06). A
-  row whose pass is also keeping PGS tracks says *Also keeping N PGS tracks · X
-  written*, with a link that lands on the switch in Settings → Maintenance. The byte count is
-  the stage's size, re-measured at most once a second (the muxer writes a track
-  out in I/O-buffer blocks, so a small track can read 0 B until the pass ends);
-  a pass that is not riding says nothing, and a row from a peer that predates
-  the fields reads as not riding.
-- **Settings → Maintenance → Stored subtitle tracks.** On this node:
-  - whether the next index pass would keep tracks — a red *not keeping tracks*
-    pill with the reason (self-test, filesystem, free space) when the switch is
-    on and the gate is closed, *off* when the switch is off;
-  - what the store occupies (bytes and file count from the last full sweep
-    walk, and how long ago that was), and its cap. Until a sweep has run in
-    this process it says *not measured yet*; with background analysis paused
-    (`vod_index_mins` = 0) it says the sweep does not run;
-  - each ride-along running now, by title (linked to the item), with its track
-    count, bytes written and how long it has run;
-  - since the process started: tracks attempted and their verdicts, bytes
-    written, files indexed without the ride-along after a riding pass failed,
-    and passes that finished after the switch was turned off.
-
-  It says why the pass does this work (it already reads every packet) and
-  links to the switch (`#/settings/developer/enable-subtitle-sources`, which
-  scrolls to it). The same data is `subtitle_store` in `GET /api/v1/settings`.
+**Where it shows while it runs.** Settings → Maintenance shows the store's size
+and file count (or "Size not measured yet") beside the switch, with the checks in
+its drawer. The same data is `subtitle_store` in `GET /api/v1/settings`, and the
+counters above are in `/metrics`.
 
 **What the switch stops.** Off takes effect at once: both consumers stop
 reading the store; a pass already running finishes its index — the index is
@@ -4560,7 +4520,7 @@ way it is wiped at every start. Two consequences worth acting on:
 
 For media on NFS or SMB, the head start is read from the NAS at whatever rate
 the mount can serve, so a starved mount now shows up as an encode speed below
-the configured pace in the stats overlay rather than as an unexplained stutter.
+the configured pace in Playback info (Playback health → Encode speed) rather than as an unexplained stutter.
 Larger read sizes (`rsize=1048576` on NFS, SMB3 multichannel where the NAS
 offers it) help the burst land quickly.
 
@@ -4592,7 +4552,7 @@ both default to `0` (off). With both off, nothing reclaims playback-cache
 entries automatically. Set at least one interval before treating “the next
 sweep” as an operational guarantee.
 
-Look for `cache: swept` in Settings → Logs. `protected > 0` means the sweep
+Look for `cache: swept` in Settings → System → Logs. `protected > 0` means the sweep
 attempted an eviction and was refused by an active reader; it is a per-sweep
 skip count. The Prometheus gauge
 `plurx_cache_protected_entries{reason="active_playback"}` instead reports every
@@ -4714,11 +4674,9 @@ abandoned queue bytes remain reclaimable after restart even when there are no
 cache-location rows. Rename-to-publication holds both the recipe eviction
 guard and final-directory orphan guard until fenced completion.
 
-Settings → Activity keeps Watching above its Status and Jobs tabs. Status
-shows the node matrix and collapsible activity sections. Jobs offers global
-job-type counts, state and owner/destination filters, 20-row pages (selectable 10, 20 or 50), and admin
-cancellation and explicit retry. Select a node or job for its detail dialog;
-job details separate Summary, Stages and History. History distinguishes charged
+Activity (a top-level page, not under Settings) has Now, Work, Starts and
+Nodes tabs. Work lists jobs by group with state and node filters and admin
+Cancel and Retry; open a job for its facts, Stage and History. History distinguishes charged
 failures from yields: a yield returns work to the queue without spending its
 failure budget. Transcode attempts record a bounded reason such as foreground
 demand, an offline download waiting, unavailable storage, or a publication
@@ -4733,19 +4691,16 @@ permissions; an exact recipe already preparing on their delivery node can be
 joined at priority 2 without starting another encoder. Cross-node offline
 transcode delivery is not yet provided by this queue adapter.
 
-**How to read Cluster workers:** Activity shows each known node, its shared
-heavy-background slot, GPU sessions and reserved CPU threads. The totals
-include only fresh capacity reports; unreachable peers and older servers are
-unknown, never idle. Capacity refreshes with Activity; durable assignments
-refresh separately every 15 seconds and show their observation time. Expired
-leases identify a previous owner awaiting recovery, not a running worker.
-The assignment list is bounded to 100 running and 100 cancelling jobs and
-labels itself partial when either page has more results.
+**How to read the Nodes tab:** Activity → Nodes shows each known node, its
+heavy-background slot, GPU sessions and CPU threads. Totals include only fresh
+capacity reports; unreachable peers and older servers are unknown, never idle.
+Expired leases identify a previous owner awaiting recovery, not a running
+worker.
 
-A standalone setup shows **Server work**, labels its worker **This server**,
-and omits cluster totals and the node filter. This follows the server's
-cluster mode, not the number of nodes that answered: a cluster with only one
-reachable node keeps its cluster diagnostics.
+A standalone setup labels the tab **Server** and its worker **This server**, and
+omits cluster totals. This follows the server's cluster mode, not the number of
+nodes that answered: a cluster with only one reachable node keeps its cluster
+diagnostics.
 
 Each node admits **one heavy background pipeline** at a time. Preparation,
 indexing, subtitles, probing, artwork, semantic indexing, verification and
@@ -4776,15 +4731,15 @@ pages and supported payloads are checked before taking the heavy permit;
 capability subprocesses remain admitted. A refused admission preserves the
 candidate cursor so compatible work is retried.
 
-Select a job's Stages section for exact attempt observations. Fragment indexing
+Open a job's Stage and History for exact attempt observations. Fragment indexing
 and media probes carry durable job/fence identity; an expired lease, different
 owner, completed job or stale observation is never displayed as active progress.
 See the [reviewed design and validation record](cluster/CLUSTER-WORK-CAPACITY-IMPLEMENTATION.md)
 for the constraints and fleet measurement procedure.
 
 The analysis and speculative-preparation preferences are ordinary settings:
-Settings → Analysis enables the analysis workers and Settings → Maintenance
-sets the pre-transcoding cadence. Their Developer card graduated on
+Activity → Work → Analysis runs, drains or pauses analysis; Settings → Maintenance →
+Prepare titles ahead of time sets the pre-transcoding cadence. Their Developer card graduated on
 2026-09-28; `GET /api/v1/developer/readiness` still reports the advisory
 `durable_cluster_work` requirements. There is no queue certification or
 fleet receipt to obtain. The first schema conversion
@@ -4822,18 +4777,15 @@ HLS discontinuity before publishing new segments. Direct-play range requests
 remain stateless and continue through any healthy ingress without this worker
 replacement path.
 
-Three operator-visible consequences of enabling it. Sessions created while the
-gate is on serve a playlist with no `EXT-X-PLAYLIST-TYPE`, because a
-replacement generation cannot satisfy EVENT semantics and the shape must not
-change under a player mid-film; this is the same shape the
-`hls.typeless_sliding` experiment serves. A replacement's segment numbers jump
-— each ownership epoch owns a range a million wide, so a first failover begins
-at `seg2000000`. And sessions that were already playing when the gate was
-turned on are **not** covered: they were created serving EVENT, so a takeover
-refuses them and those viewers restart exactly as they would have before. None
-of the three indicates retention pressure or a renumbering bug.
+Two operator-visible consequences. Rolling HLS playlists carry no
+`EXT-X-PLAYLIST-TYPE` on every session (an unconditional sliding playlist;
+`playback.hls_typeless_sliding` is kept only for legacy peers), and a
+replacement's segment numbers jump: each ownership epoch owns a range a million
+wide, so a first failover begins at `seg2000000`. A session whose recorded
+recipe predates the gate cannot be taken over and its viewers restart. None of
+these indicates retention pressure or a renumbering bug.
 
-That third group now says so on the wire rather than making the viewer wait
+That last case now says so on the wire rather than making the viewer wait
 it out. A media request against a session whose owner is gone and whose
 recipe a takeover can never accept — an EVENT session, a VOD handle, or one
 created while this gate was off — answers **410 `media_owner_lost`** carrying
@@ -4920,13 +4872,13 @@ replicated cluster schema to v11, a P5 binary refuses that newer schema. Roll
 forward, or restore the matching pre-P6 database snapshot with the older binary;
 do not attempt a code-only downgrade.
 
-Operational evidence is available in Settings → Activity and Logs:
+Operational evidence is available in Activity and Settings → System → Logs:
 
 | Evidence | Meaning |
 |---|---|
 | `queued speculative transcode` | The singleton scheduler inserted a new immutable generation |
 | `distributed speculative transcode ready` | This node atomically published a complete local generation |
-| `pre-transcode queue job lost its fence` | Renewal failed; the child self-preempts and cannot publish |
+| `cluster job lost its lease and self-fenced` | Renewal failed; the child self-preempts and cannot publish |
 | `producer_candidates` telemetry | Counts enqueued, deduplicated, missing, and rejected candidates |
 | `producer_pass` telemetry | Counts completed, yielded, capacity-delayed, lease-lost, and failed work |
 
@@ -4991,7 +4943,7 @@ its own eligibility threshold; it never grants additional physical capacity.
 **Turning a kind off.** Every node, on every pre-transcode loop tick, cancels
 up to 32 queued rows of each disabled kind without claiming them. Each is
 counted in `plurx_output_preparation_drained_total{kind}` and logged
-(`output preparation disabled; cancelled queued row`) with its job id. A row
+(`cancelled queued output preparation the output-preparation setting no longer admits`) with its job id. A row
 claimed meanwhile goes to `cancelling` and is settled by its executor's
 heartbeat, or by store upkeep at lease expiry. Activity shows them cancelled.
 Copies whose footprint is over `cache.max_gb` go too, as do rows on the old 2×
@@ -5014,12 +4966,10 @@ segment that still has a retained link subtracts its size from `slack`
 immediately. When the check fails, or a scratch write hits ENOSPC, every
 unpublished collection is abandoned and its links released. A collection is
 refused before it reserves anything when session scratch and the namespace
-are on different filesystems; on Windows retention stays off. The Developer
-card shows the live slack, so the 1 GiB reserve can be judged against a real
-node.
+are on different filesystems; on Windows retention stays off.
 
-Settings → Activity lists each retained output on this node with its bytes and
-state, and Stop releases it (refused while a session is reading it). The
+Activity → Nodes → a node's detail lists each kept output with its bytes and
+state, and Release frees it (disabled while a session is reading it). The
 collector deletes released and orphaned directories in 250 ms slices each
 tick, across the whole queue.
 
@@ -5056,8 +5006,8 @@ consume `cache_max_gb`. Give whichever root holds that tree enough local space
 for both budgets; unlike session scratch, this cache must survive a daemon
 restart and must not live on tmpfs.
 
-Settings → Maintenance → **Offline downloads** carries all four of these,
-and so does the authenticated settings API:
+These four fields are on the authenticated settings API (`/api/v1/settings`);
+Settings has no card for them:
 
 | Field | Default | Meaning |
 |---|---:|---|
@@ -5075,12 +5025,12 @@ takes turns across profiles instead of draining one profile's backlog first.
 An administrator can stop one visible preparation or transfer from Settings →
 Activity without disabling offline work for everyone else. Look for
 `offline package ready`, `offline preparation failed`, and
-`offline expiry sweep failed` in Settings → Logs when diagnosing preparation.
+`offline expiry sweep failed` in Settings → System → Logs when diagnosing preparation.
 
 ## Download missing subtitles
 
-In the web app, open **Settings → Integrations → OpenSubtitles → Configure
-OpenSubtitles**. Create an API key through the linked OpenSubtitles consumer
+In the web app, open **Settings → Subtitles**, then **OpenSubtitles account →
+Account**. Create an API key through the linked OpenSubtitles consumer
 page and save it here. An account username and password are optional; the
 provider determines the download allowance. The form never reads saved
 secrets back into the browser. Empty input boxes keep existing credentials;
@@ -5094,8 +5044,8 @@ playback. Downloaded tracks also appear in the existing subtitle pickers on
 Apple and Android after the title is refreshed. Native clients currently use
 the web app for the search/download action.
 
-For unattended acquisition, enable the automatic checkbox and enter one to
-three language codes, such as `en, fr`. The job only accepts file matches
+For unattended acquisition, turn on **Download a match** (same Subtitles card) and enter one to
+three language codes, such as `en, fr`, in the Account form. The job only accepts file matches
 with complete captions; forced-only and machine/AI-translated tracks are
 left for manual choice. A full track in the requested language already
 present in the file or catalog prevents another acquisition. The job visits
@@ -5114,7 +5064,7 @@ and ordinary rescans; replacing the media invalidates its old associations.
 
 ## Generate subtitles offline
 
-Optional local CPU transcription (Settings → Maintenance → Generate subtitles): setup, install, verification, Stop and troubleshooting are in [Generate subtitles offline — operations](server/SUBTITLE-GENERATION-OPERATIONS.md).
+Optional local CPU transcription (admin **Generate subtitles** button on a title's page): setup, install, verification, Stop and troubleshooting are in [Generate subtitles offline — operations](server/SUBTITLE-GENERATION-OPERATIONS.md).
 
 ## Sharing Cinema addresses — set up before creating invitations
 
@@ -5123,7 +5073,7 @@ private forwarding after sharing is enabled. Settings → Sharing shows setup
 progress and required sign-in, permission or port-conflict actions. No router
 configuration is needed. Pairing still requires explicit approval and scope.
 
-**Connect Tailscale account** appears at the top of Sharing. Its saved API-key
+In Sharing's setup checklist, **Invites to other Tailscale accounts** (**Link account** or **Update key**) holds the account API key. Its saved API-key
 status is separate from this host's Tailscale connection, private forwarding
 and Cinema listener status. Connected uses the host's current Tailscale online
 observation, not just configured forwarding; a host helper report without that fact
@@ -5145,19 +5095,19 @@ then follows the sharing switch. Ordinary deploys do not install host components
 
 Sharing lists the local listener, certificate, saved addresses and setup status.
 A listening socket cannot prove another Cinema can connect. Missing addresses
-and failed reads are distinct; the Developer switch stays available.
+and failed reads are distinct; the **Shared libraries** switch stays available.
 
 
 Create invitation reads this Cinema's saved addresses. If absent, choose
-**Advanced addresses** (or **Configure this Cinema’s addresses** on older
-servers), then **Return to invitation**; your
+**Configure this Cinema’s addresses** (**Advanced addresses** when host setup is
+reported), then **Return to invitation**; your
 movie/show library selection is kept. Saving addresses neither creates an
-invitation nor tests connectivity. Choose **Create** explicitly.
+invitation nor tests connectivity. Choose **Create invitation** explicitly.
 
 **Save QR code** saves the invitation PNG; **Share QR code** opens the device
 share sheet where available. On the receiving Cinema,
-choose **Import invitation**, then upload the image or scan it with a phone
-camera. Scanning only fills the draft: choose **Save** to import, then compare
+choose **Accept invitation**, then upload the image or scan it with a phone
+camera. Scanning only fills the draft: choose **Import invitation**, then compare
 the pairing code with the source owner before approval. **Invitation text**
 expands for copying and pasting, and is the fallback for invitations too large
 for one QR code. QR encoding and image decoding run locally. Camera scanning
@@ -5182,8 +5132,8 @@ Other failures require a fresh read before another mutation. See [Sharing admini
 Another application can ask plurx to index exactly the folder it just wrote,
 instead of plurx finding it on the next scheduled sweep. Three steps.
 
-**1. Issue a key.** Settings has no keys screen yet (it lands with the rest
-of this work), so today it is one call with your admin token:
+**1. Issue a key.** In Settings → Integrations → Access tokens choose **Generate token →
+API key** and tick the scopes, or make one call with your admin token:
 
 ```bash
 curl -sX POST http://plurx:32400/api/v1/keys \
@@ -5194,7 +5144,7 @@ curl -sX POST http://plurx:32400/api/v1/keys \
 
 The response carries `key_secret` — `plx_…` — **once**. Copy it now; it is
 not stored in a form anyone can read back, including you. Losing it means
-issuing a new key, which is the correct cost of never storing it.
+giving the key a new secret in Access tokens, or issuing a new key.
 
 **2. Check what it can do.** `scan:trigger` asks for scans; `status:read`
 reads the result of one. A key holds exactly what you gave it: it cannot read
@@ -5235,7 +5185,7 @@ curl -sX POST http://plurx:32400/api/v1/scan \
 the `plurxd::integrate` target, so one `grep t-42-a3f9c1` across both
 applications' logs reconstructs the whole transfer.
 
-**Where to look afterwards.** Settings → the Server card carries
+**Where to look afterwards.** `GET /api/v1/system` (admin) carries
 `scan_requests`: the recent asks, what they were for, and what came of them.
 If it is empty, the other application has never successfully reached plurx —
 check its URL and key before looking at anything else.
@@ -5344,17 +5294,19 @@ and therefore resumes ordinary progress and notification behavior.
 A `/jellyfin` facade lets two named Jellyfin clients use Plurx: **Infuse 8.5.6**
 (tvOS) and **Jellyfin for Android TV 0.19.10**, measured against Jellyfin
 Server 10.11.11. Other Jellyfin clients are untested. The facade is off by
-default; the switch is **Settings → Developer → Allow Jellyfin clients**, and
+default; the switch is **Settings → Integrations → Jellyfin client compatibility → Allow
+Jellyfin clients**, and
 its readiness checks are advice only. Contract and evidence:
 [JELLYFIN-COMPATIBILITY-BUILD.md](clients/JELLYFIN-COMPATIBILITY-BUILD.md) and
 [JELLYFIN-COMPATIBILITY-STATUS.md](clients/JELLYFIN-COMPATIBILITY-STATUS.md).
 
 ### Connecting a client
 
-Add a Jellyfin server with the address `http://<voter>:32400/jellyfin` and sign
-in with a Plurx user's name and password. Use a voter: a learner answers 503
-on `/jellyfin`. The bare root (`http://<voter>:32400`) answers the web app, so
-a client pointed there fails without a useful error. The server reports
+In the client enter just the server's host: Jellyfin clients add port 8096, where a
+facade listener serves the root (`server.jellyfin_port`). Otherwise use
+`http://<voter>:32400/jellyfin` and sign in with a Plurx user's name and
+password. Use a voter: a learner answers 503 on `/jellyfin`. The bare root of
+port 32400 answers the web app, so a client pointed there fails without a useful error. The server reports
 itself as Jellyfin Server 10.11.11 (the tested protocol baseline) under the
 Plurx server name; `GET /jellyfin/System/Info` with a login also names the
 Plurx build in `PackageName`.
@@ -5482,6 +5434,8 @@ probing; `POST .../readiness/refresh` probes.
 | `lineup` | the device's lineup is empty — run a channel scan **on the HDHomeRun** |
 | `session_limit` | `live_tv_max_sessions` exceeds the device's tuner count |
 | `ffmpeg_graph` | this FFmpeg cannot build the configured output |
+| `clock_sync` | advisory, always unmet: verify clocks and the shared recording mount yourself |
+| `drm_boundary` | informational; never blocks. Protected channels are listed and refused |
 
 **Readiness does not gate the enable.** Every check above still
 runs, and the answer is recorded in the log line that accompanies the enable
@@ -5543,12 +5497,6 @@ clone of the admission permit until its bounded input drains, so a timed-out
 caller cannot admit an overlapping parser. Older completions are discarded
 before cache and title publication. HDHomeRun extension pages stop at the
 shared deadline and retain the already useful bulk answer.
-| `drm_boundary` | informational; never blocks. Protected channels are listed and refused |
-
-Before it is enabled, expect exactly the enablement check to fail and every
-other one to pass. That state — "everything is ready except that it is off" —
-is what you want to see before step 4.
-
 ### Recording: enable, observe and diagnose
 
 Settings → Live TV → Recording is the enable surface. Set a recording root
@@ -5728,8 +5676,9 @@ the device's own account — from `/status.json` — of which tuners plurx held 
 that they came back. Anything this device cannot exercise is reported as `NOT
 EXERCISABLE` with a reason rather than counted as a pass.
 
-Pass `--channel <guide number>` to accept a specific channel — that is how the
-ATSC 3.0 finding above was produced. Behind NAT, or from a bridged container,
+For a specific channel (how the ATSC 3.0 finding above was produced), run
+`python3 scripts/live-tv-hardware --self-host --device <ip> --channel <guide number>`
+directly: make forwards only `DEVICE` and `TUNERS`. Behind NAT, or from a bridged container,
 add `--host-address <the address the device sees>`: the device reports a
 translated address in its `TargetIP` and attribution falls back to "idle before
 this run, busy now", which is weaker and says so in the evidence.
@@ -5812,8 +5761,8 @@ capability and decode-fact probes, whole-track subtitle and PGS extraction,
 the pre-transcode producer, fragment indexing, Dolby Vision conversion) and
 runs at `nice` 15, I/O level 7 and `oom_score_adj` 800. The daemon keeps its
 own values, so the scheduler serves it first and the OOM killer takes a
-background child, then a playback child, before it. **Activity → Processes**
-(admins only) lists each running child with those values as the kernel
+background child, then a playback child, before it. **Activity → Nodes → Processes**
+(admins only; the tab is **Server** on a single node) lists each running child with those values as the kernel
 reports them and a **Stop**; the same list is `processes` in
 `/api/v1/activity/detail`.
 
@@ -5873,7 +5822,7 @@ node-local and reset on restart; compare `rate()`s, not raw values.
 | # | Measurement | How to compute it |
 |---|---|---|
 | 1 | First frame p50/95/99 | `histogram_quantile(0.95, sum by (le, method) (rate(plurx_ttff_ms_bucket[1h])))`. `plurx_ttff_ms{method,client}` has buckets to 120 s so a slow start's p99 is a number, not `+Inf`. |
-| 2 | Seek to moving picture | `histogram_quantile(0.95, sum by (le) (rate(plurx_seek_to_picture_ms_bucket[1h])))`, and the share of seeks that reached a picture: `sum(rate(plurx_seek_to_picture_ms_count[1h])) / sum(rate(plurx_seeks_total[1h]))`. **Zero until clients emit `seek_resumed` / `seek_abandoned`** — no first-party client does yet. |
+| 2 | Seek to moving picture | `histogram_quantile(0.95, sum by (le) (rate(plurx_seek_to_picture_ms_bucket[1h])))`, and the share of seeks that reached a picture: `sum(rate(plurx_seek_to_picture_ms_count[1h])) / sum(rate(plurx_seeks_total[1h]))`. Web, Apple and Android clients emit `seek_resumed` / `seek_abandoned`. |
 | 3 | Stalled seconds per playback hour | `3600 * sum(rate(plurx_stalled_seconds_total[1d])) / sum(rate(plurx_watched_seconds_total[1d]))`. |
 | 4 | Failed starts per attempt | `sum(rate(plurx_start_outcomes_total{outcome=~"failed\|refused"}[1d])) / sum(rate(plurx_start_outcomes_total[1d]))`, and `sum by (method, outcome)` for the split. Sum across nodes; read `plurx_start_outcomes_unpaired_total` beside it (below) before trusting a cluster-wide `cancelled`. Live TV has its own: `plurx_live_tv_starts_total{outcome}`. |
 | 5 | Replacement failure rate | `sum(rate(plurx_playback_preparation_staged_total{outcome="refused"}[1d])) / sum(rate(plurx_playback_preparation_decisions_total{outcome="prepare"}[1d]))` — the share of decisions to prepare a replacement that never reached the staging ledger. No new series. `plurx_playback_preparation_cancelled_total{reason}` is a separate question (a staged successor torn down before anyone watched it, mostly because the viewer moved on) and is not in this ratio. |
@@ -5936,8 +5885,7 @@ somebody expecting a value.
 ### Reading the index queue's verdict
 
 `plurx_analysis_queue_health{verdict="…"}` is one series set to `1` and the
-rest to `0`. The same answer is the first line of **Settings → Content
-analysis** and the `health` block of `GET /api/v1/analysis/summary`, and a
+rest to `0`. The same answer is in the `health` block of `GET /api/v1/analysis/summary`, and a
 `dead` or `degraded` node repeats it as a `WARN` once an hour.
 
 | Verdict | What it means | What to do |
@@ -6006,9 +5954,9 @@ once that node holds it. A target membership has removed is never worked for.
 `plurx_analysis_completed_total{node}` counts, per executing node, the
 fragment-index requests it ran that reached their target since the process
 started (it reads the attempt history, so pruning after 30 days can lower it,
-which reads as a counter reset). **Settings → Developer → Indexing while
-serving** shows what this node's indexer may do right now; it is advisory and
-switches nothing.
+which reads as a counter reset). The `indexing_while_serving` item in `GET /api/v1/developer/readiness`
+shows what this node's indexer may do right now; it is advisory and switches
+nothing.
 
 ### Processed Dolby Vision as an upgrade after the first frame
 
@@ -6069,10 +6017,11 @@ is advisory: the upgrade runs either way. The counts are this node's since it st
 
 ### Putting a failed queue back to work
 
-**Unfinished requests after a worker update:** Open **Activity → Content
-analysis → Reconcile analysis…**, then **Preview reconciliation**. The preview
-walks the whole unfinished backlog, independent of the history page and its
-filters. Review the reasons and target nodes, then choose **Apply N repairs**.
+**Unfinished requests after a worker update:** On **Activity → Work →
+Analysis**, choose **Review the N** beside "queued requests were created for
+an older analysis engine". The review walks the whole unfinished backlog,
+independent of any history filter. Check the reasons and target nodes, then
+choose **Re-create these N**.
 Obsolete requests are replaced with current work or joined to an existing
 current request. Completed indexes stay available; attempts remain historical
 records under the usual retention policy.
@@ -6082,7 +6031,7 @@ It means the last attempt yielded for media capacity or paused analysis. It
 does not say a node is playing anything now. A current request may legitimately
 keep waiting; reconciliation only repairs obsolete request identities.
 
-Leave **Move requests whose target cannot report its worker version…** unchecked
+Leave **Also move N requests whose node is offline to …** unchecked
 for an offline node you intend to restore. Enable it when you intend this node
 to take over and the source is accessible here. Old server versions cannot
 report their engine identity, so updating a reachable peer can resolve an
@@ -6100,8 +6049,7 @@ does not reopen terminal failures; use the separate action below for those.
 When the verdict turns green again after an outage, the work that failed during
 it is still terminal. Nothing reopens it on its own: a `failed` row is a durable
 statement that the queue tried and stopped, and the queue is right not to
-re-litigate it. Retrying four figures of rows one at a time through **Settings →
-Content analysis** is not a repair anybody performs, so there is a bulk action:
+re-litigate it. Retrying four figures of rows one at a time one at a time is not a repair anybody performs, so there is a bulk action:
 
 ```
 POST /api/v1/analysis/reopen
@@ -6143,11 +6091,7 @@ so the call stopped early; run it again once the queue has drained.
 A reopen into a paused queue is refused (`409`) rather than silently piling up
 work nothing will claim.
 
-**Settings → Content analysis → Attention** exposes the same thing as *Reopen
-everything failed…*, which previews first and then asks. *Retry this page* beside
-it is the bounded version: it walks only the rows currently painted.
-
-Legacy `truncated` rows need the identity-safe selected-video repair instead
+The generic bulk reopen has no button; call the API. Legacy `truncated` rows need the identity-safe selected-video repair instead
 of the generic bulk reopen:
 
 ```
@@ -6277,15 +6221,15 @@ the loading overlay a few seconds longer, then playback).
 | `plurx_transcode_output_enqueue_dropped_total{reason}` is rising | A started VOD session could not hand its complete-output preparation to the output-enqueue worker: `queue_full` means the worker is behind, `worker_stopped` means it has exited (normally only at shutdown) | Each increment has an INFO `complete output preparation not handed off` in `plurxd::transcode` naming the file and reason. Nothing is lost: the title's next start offers the same deduplicated job again, so a drop delays the complete output rather than refusing anything. A steady `queue_full` rate means queue publication itself is slow; read the worker's `complete output preparation queued` / `not queued` lines for `waited_ms` and `elapsed_ms` |
 | Live TV answers `encoder_capacity` ("the tuner worker's encoder is busy") | The tuners were free but the worker node's video encoder pool refused the transcode this route needs. Distinct from `tuner_capacity`, which lists what holds the tuners | `GET /api/v1/system` → `hw_slots_in_use` / `hw_slots_max` on the worker node; a copy route on the same channel (a client that decodes MPEG-2 or HEVC itself) starts without this |
 | 4K HDR is slow but plays | The tone-map is running on the CPU. `GET /api/v1/system` → `tone_map` names the graph in use and why each candidate was rejected — no GPU device, a driver that refused the filter, output that didn't match the reference, or a graph that wasn't faster than the CPU chain. A candidate marked *not available on this platform* is one this FFmpeg build was compiled without; on a Mac, the Metal graph is used only with Mac video processing on (Settings → Developer) | A rejection naming a missing device is usually a container passthrough (`--device /dev/dri`) or a missing driver package. HLG and Dolby Vision always use the CPU chain by design |
-| "All hardware transcode slots are in use" | The cap (`transcode.max_hw_sessions`, default 2) is doing its job. A start waits up to 5 s for a slot, then runs in software *only if this server has measured that class of stream above realtime there* — never because the output is small, since the decode and the tone-map happen at source resolution whatever size you ask for | `GET /api/v1/system` → `hw_slots_in_use` / `hw_slots_max`. Refused at 0 of 2 is a bug; refused at 2 of 2 is the design. A 4K HDR source is the shape software cannot carry, so it is refused rather than started to stall |
+| "All hardware transcode slots are in use" | The cap (**Settings → System → Resources → Hardware encoder sessions**, `transcode.max_hw_sessions`; Automatic sizes it per node, fallback 2) is doing its job. A start waits up to 5 s for a slot, then runs in software *only if this server has measured that class of stream above realtime there* — never because the output is small, since the decode and the tone-map happen at source resolution whatever size you ask for | `GET /api/v1/system` → `hw_slots_in_use` / `hw_slots_max`. Refused at 0 of 2 is a bug; refused at 2 of 2 is the design. A 4K HDR source is the shape software cannot carry, so it is refused rather than started to stall |
 | A GPU tone-map worked and then stopped | The pipeline downgrades once, per session, to the CPU chain and logs it | Look for `pipeline=` on the session's ffmpeg log line: it names what actually ran, not what the box can do |
 | 4K HDR / Dolby Vision won't play | Heavy HEVC is hardware-decoded (Intel too); if the GPU can't decode it and software can't either, the session now fails fast with a clear log line instead of hanging gray | Read `plurxd::transcode` — the last ffmpeg line names the real cause (decode vs tone-map). DV profile 5 is the hardest case |
 | Playback is software when you set `qsv` | The QSV probe was rejected at startup | Read `plurxd::transcode` logs; usually a driver/`/dev/dri` gap |
 | No posters, just filenames | No TMDB key (movies/TV) | Add a key in Settings → Metadata (anime needs none) |
-| Playing or seeking knocks a Wi-Fi client off the network (loses its IP and can't get another) | An unpaced stream is taking the whole link, starving the client's DHCP renewal of airtime | Lower **Settings → Playback → Delivery speed** to 2×; confirm with a `ping` to the gateway during a seek |
-| 4K starts, then buffers a few seconds in | The session never built a head start — the classic cause was realtime pacing on the copy-video path | Raise **Settings → Playback → Transcode buffering → Head start**; check the stats overlay's Server block for the encode speed |
-| Stutters every 20–40 seconds through a whole film | The encoder cannot keep up: the head start drains at (1 − speed) per second played | Stats overlay (`i`) → Server → encode speed. Below 1× means transcode, not network — pick a lower quality, or check that hardware encoding validated at startup |
-| The transcoder seems to stop partway through | It reached the buffer limit and suspended itself | Expected. `Settings → Activity` marks it held; it resumes when the playhead catches up |
+| Playing or seeking knocks a Wi-Fi client off the network (loses its IP and can't get another) | An unpaced stream is taking the whole link, starving the client's DHCP renewal of airtime | Lower **Settings → Playback → Streaming → Stream pace after the first 30 s** to 2×; confirm with a `ping` to the gateway during a seek |
+| 4K starts, then buffers a few seconds in | The session never built a head start — the classic cause was realtime pacing on the copy-video path | Raise **Settings → Playback → Transcode buffering → Head start**; check **Playback info** (`i`) → Playback health → Encode speed |
+| Stutters every 20–40 seconds through a whole film | The encoder cannot keep up: the head start drains at (1 − speed) per second played | Playback info (`i`) → Playback health → Encode speed. Below 1× means transcode, not network — pick a lower quality, or check that hardware encoding validated at startup |
+| The transcoder seems to stop partway through | It reached the buffer limit and suspended itself | Expected. **Activity** marks it held; it resumes when the playhead catches up |
 | Live TV readiness `owner_network` fails, everything else green | No cluster worker can reach the configured tuner | Test from a server, not your laptop: `curl http://<device>/discover.json`. Usual causes are a different VLAN or Docker network from the device, a sleeping device, a wrong address, or a proxy/redirect (refused on purpose) |
 | Live TV readiness `lineup` fails | The device answered and has no channels | Run the channel scan **on the HDHomeRun** (its own web UI or app); plurx never scans for it |
 | Live TV readiness `session_limit` fails | `live_tv_max_sessions` is above the tuner count the device reports | Lower it; the device's own count is the real ceiling |
@@ -6296,7 +6240,7 @@ the loading overlay a few seconds longer, then playback).
 | `plurx_live_tv_sessions` is `0` on a node people are watching on | Sessions are process-local: only the worker node serving the tuner runs one | Read it on the worker; a relaying node reports `plurx_live_tv_relay_bytes_total` instead |
 | An ATSC 3.0 channel is listed as playable and does not start | The mux is probably protected. On the test antenna two unflagged ATSC 3.0 channels return no bytes after a flat 10 s while reporting 98% signal quality — the same behaviour as the DRM-flagged ones | Not a signal problem, and not fixable here: plurx has no licensed DRM path. Unprotected ATSC 3.0 plays (measured at 9.0 s to first segment on a 51%-quality mux) |
 | A start answers `startup_timeout` saying the tuner sent no data | The device accepted the connection and delivered nothing — the channel has no signal on this device | Reception. Check that mux in the HDHomeRun's own UI; plurx cannot make a tuner lock |
-| A start answers `startup_timeout` naming a byte count | The tuner is feeding but the producer published no segment inside the producer-progress budget | A real producer problem rather than a missing signal. Check `Settings → Logs` on the worker node; the byte count is there so the two cases are distinguishable |
+| A start answers `startup_timeout` naming a byte count | The tuner is feeding but the producer published no segment inside the producer-progress budget | A real producer problem rather than a missing signal. Check **Settings → System → Logs** on the worker node; the byte count is there so the two cases are distinguishable |
 | An ATSC 3.0 channel returns no picture and no error from the device itself | The device accepted the connection and sent zero bytes — two channels on one test antenna do this | Reception, not software. Check signal on that mux in the HDHomeRun's own UI; plurx cannot make a tuner lock |
 
 **Reading the tone-map speed ratio.** The ratio compares elapsed time for the
