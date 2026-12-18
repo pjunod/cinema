@@ -204,6 +204,7 @@ private class Plan(
     override val preserveDolbyVision: Boolean,
     override val deliveredDynamicRange: String?,
     override val deliveredDolbyVisionProfile: Int?,
+    override val deliveredHdr10Plus: String? = null,
     override val enhancement: tv.plurx.app.data.PlaybackEnhancement?,
     /** Both protocol spellings from the route probe that produced the plan. */
     val legacyCaps: Map<String, String>,
@@ -310,6 +311,7 @@ private suspend fun loadPlan(
                 ?: decision.preserve_dolby_vision,
             deliveredDynamicRange = decision.delivered_dynamic_range,
             deliveredDolbyVisionProfile = decision.delivered_dolby_vision_profile,
+            deliveredHdr10Plus = decision.delivered_hdr10plus,
             enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(decision.enhancement),
             legacyCaps = playbackDecision.capabilities.legacyQuery,
             decisionCaps = playbackDecision.capabilities.document,
@@ -1916,7 +1918,7 @@ private fun PlayerContent(
         if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null) && !nightCovers(coverWindow)) {
             Controls(
                 stage = stage,
-                foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, night.propped, stage.docked && stage !is PlayerStage.Cover)),
+                foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, stage.docked && stage !is PlayerStage.Cover), night.propped, vm::setBedsideOnTent),
                 window = stageNode?.let { DpSize(it.width, it.height) } ?: DpSize.Zero,
                 onNextEpisode = tabletopNext?.let { next -> { playNext(next) } },
                 onShowCompanion = if (companionHidden) { { vm.setPlayerCompanion(true) } } else null,
@@ -1954,6 +1956,7 @@ private fun PlayerContent(
                         hdrTypes = displayHdrTypes,
                     ),
                     deliveredDolbyVisionProfile = controller.deliveredDolbyVisionProfile,
+                    deliveredHdr10Plus = controller.deliveredHdr10Plus,
                     effectiveProcessing = controller.effectiveProcessing,
                     activeGeneration = controller.effectiveProcessingGeneration,
                     enhancement = controller.enhancement,
@@ -2040,7 +2043,6 @@ private fun PlayerContent(
                 positionMs = positionMs, durationMs = plan.durationMs, isPlaying = isPlaying,
                 onPlayPause = { controller.playPause() }, onSeekBy = controller::seekBy,
             ),
-            transportShown = controlsVisible && panel == null,
             onRememberBedside = vm::setBedsideOnTent,
         )
 
@@ -2449,7 +2451,7 @@ internal fun Controls(
                     hasFacts = mediaFacts.isNotEmpty() || enhancementStatus != null || marquee && playbackMethod != null,
                     action = pad?.takeIf { !it.on && !switchInRow }?.let(::touchpadSwitch),
                 ) {
-                    mediaFacts.forEach { if (marquee) tv.plurx.app.ui.QualityPill(it, VideoChrome.text) else MediaFactChip(it) }
+                    mediaFacts.forEach { if (marquee) tv.plurx.app.ui.QualityPill(it, VideoChrome.text) else MediaFactChip(it, ground = VideoChrome.background) }
                     if (marquee) playbackMethod?.let { tv.plurx.app.ui.PlaybackMethodBadge(it, playbackReasons, VideoChrome) }
                     enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, onViewJob = onViewJob) }
                 }
@@ -2521,7 +2523,7 @@ internal fun Controls(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    mediaFacts.forEach { fact -> MediaFactChip(fact) }
+                    mediaFacts.forEach { fact -> MediaFactChip(fact, ground = VideoChrome.background) }
                     enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, onViewJob = onViewJob) }
                 }
             }
@@ -2912,6 +2914,7 @@ private fun playerPlaybackInfo(
                 profile = it.video_profile?.takeIf(String::isNotBlank),
                 bitDepth = it.bit_depth?.takeIf { depth -> depth > 0 },
                 range = sourceDynamicRange(it) ?: it.hdr?.takeIf { hdr -> hdr.equals("sdr", ignoreCase = true) }?.let { "sdr" },
+                hdr10plus = it.hdr_format.equals("HDR10+", ignoreCase = true),
                 dolbyVisionProfile = it.dv_profile,
                 bitrateBps = it.bitrate?.takeIf { rate -> rate > 0 },
                 container = it.container,
@@ -2924,6 +2927,7 @@ private fun playerPlaybackInfo(
         sourceAudioTracks = sourceStreams.size,
         playerSize = pictureReadings(player.videoSize).playerSize,
         renderedRange = rendered,
+        deliveredHdr10Plus = controller.deliveredHdr10Plus,
         streamPixelAspect = pictureReadings(player.videoSize).streamPixelAspect,
         // What the player decodes, once it has reported a format. Not the
         // plan's track label: that names the source track, and before the

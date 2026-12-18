@@ -1902,6 +1902,7 @@ verdict for the same hardware.
 | `preserve_dolby_vision` / `convert_dolby_vision` | Keep DV signalling on a copy; rewrite Profile 7 RPUs to 8.1 in transit. The second is only ever true beside the first |
 | `delivered_dynamic_range` | What the plan actually delivers: `dolby_vision` · `hdr10` · `hlg` · `sdr` |
 | `delivered_dolby_vision_profile` | Omitted when the delivery carries no DV at all — which is not the same as unknown |
+| `delivered_hdr10plus` | What the delivery does with HDR10+ (ST 2094-40) dynamic metadata: `copied` · `carried` · `generated` · `not_carried`. An attribute of an `hdr10` delivery, as the profile is of `dolby_vision`: the grade stays `hdr10`, and a label composes HDR10+ from the two. Omitted when no HDR10+ is involved or a transcode's carriage is known only once its session starts — no answer, never `not_carried`. Shared decisions omit it |
 | `source` | Container, codec, profile, dimensions, bit depth, HDR format, DV profile, bitrate, duration |
 | `audio[]`, `subtitles[]` | The selectable tracks |
 | `selection` | Present only when `audio=` or `subtitle=` was sent |
@@ -2365,7 +2366,11 @@ and they are reported by `GET /api/v1/system`.
 The response carries `session_id`, `playlist_url`, `duration_ms`,
 `start_seconds`, `media_origin_ms`, `height`, `encoder`, `vod`, `ladder`,
 `prior_kbps`, `delivered_dynamic_range`, `delivered_dolby_vision_profile`,
-`control`, `plan_notes`, `enhancement`.
+`delivered_hdr10plus`, `control`, `plan_notes`, `enhancement`.
+
+- `delivered_hdr10plus` is the session's answer to the decision field of the
+  same name, derived with the `hdr10plus` Playback info row so the two agree.
+  Shared Start omits it, as it omits that row.
 
 - `media_origin_ms` is the source-timeline timestamp represented by
   player-local zero. A copy session can start on the keyframe *before*
@@ -2798,6 +2803,13 @@ the VOD arm carry the same object; the activity listing does not.
 
 Rules a reader can rely on:
 
+- **HDR10+ is an attribute of `dynamic_range`.** `video.hdr10plus` (`copied` ·
+  `carried` · `generated` · `not_carried`) says whether an `hdr10` picture
+  carries HDR10+ dynamic metadata, in the vocabulary of the decision's
+  `delivered_hdr10plus`. Absent is no answer: no HDR10+ involved, or a
+  re-encode whose writer has not reported yet — the start response's answer
+  then stands.
+
 - **Keyed.** `session` is always present, and `session.id` is always a JSON
   string: a direct-play key is `"42"` while the decision's `file_id` is the
   number `42`. A client discards a description whose `session` (or, within an
@@ -3054,7 +3066,7 @@ No user credentials are forwarded and all discovery responses are uncacheable.
 
 | Method | Path | Auth | What it does |
 |---|---|---|---|
-| GET | `/api/v1/files/{id}/subs/{subtitle}` | bearer | Use a numeric track index with optional `.vtt` for WebVTT. Optional `revision` reads the ready representation named by playback control. Use `stored.vtt?track_id={downloaded_subtitle_id}` for a complete saved track by stable ID. This form returns 404 for a missing ID or a track absent from the current source revision, and 400 if combined with `revision`. |
+| GET | `/api/v1/files/{id}/subs/{subtitle}` | bearer | Use a numeric track index with optional `.vtt` for WebVTT. Optional `revision` reads the ready representation named by playback control. Use `stored.vtt?track_id={downloaded_subtitle_id}` for a complete saved track by stable ID. This form returns 404 for a missing ID or a track absent from the current source revision, and 400 if combined with `revision`. A track that must be extracted first and finds no CPU thread free within a few seconds answers 503 `subtitle_pending` with `Retry-After`; ask again. |
 | GET | `/api/v1/subtitle-provider` | admin bearer | Configured flags, account username, automatic mode and language codes; never the API key or password |
 | PUT | `/api/v1/subtitle-provider` | admin bearer | Update optional `api_key`, `username`, `password`, `automatic` and `languages`; omitted fields are retained, empty secrets clear them |
 | GET | `/api/v1/subtitle-transcription/jobs/{id}` | admin bearer | Safe exact-job stage, attempt, reason and successful result identity; no paths, raw payload or child stderr |
@@ -3191,7 +3203,7 @@ verify automatically after an administrator enables the route.
 | GET | `/api/v1/ai-subtitles/settings` | bearer | The document, its `revision` and each node's `readiness` for it. Before the first save the document is derived from the older text translation, speech translation and managed transcription switches. |
 | PUT | `/api/v1/ai-subtitles/settings` | admin bearer | Replace the document; the body is every field plus `expected_revision`. A stale revision is `409 configuration_conflict`. |
 | GET | `/api/v1/files/{id}/ai-subtitles` | bearer | Describe the existing English track or the available AI route for this file. The optional `target` defaults to `en`. Pass `audio_index` for the soundtrack in the player. |
-| POST | `/api/v1/files/{id}/ai-subtitles` | bearer with `who` checked | Start or join work with a stable `request_id`. The `auto` route can return a completed hash-matched download before using text or audio. Specify `text` or `audio` to choose a route. Audio accepts `audio_index`, a `spoken_language` override, and `quality`. Best uses the background model for item requests. |
+| POST | `/api/v1/files/{id}/ai-subtitles` | bearer with `who` checked | Start or join work with a stable `request_id`. The `auto` route can return a completed hash-matched download before using text or audio. Specify `text` or `audio` to choose a route. Audio accepts `audio_index`, a `spoken_language` override, and `quality`. Best uses the background model for item requests. A text route whose source track must first be extracted and finds no CPU thread free within a few seconds answers 503 `subtitle_pending` with `Retry-After`; ask again. |
 | GET | `/api/v1/ai-subtitles/operations/{id}` | bearer | Read the current account’s exact operation, including progress and stored-track identity. |
 | GET | `/api/v1/ai-subtitles/operations/{id}/cues` | bearer | Read up to 90 seconds of accepted cues and report the contiguous coverage around the requested position. |
 | PUT, DELETE | `/api/v1/ai-subtitles/operations/{id}/viewer` | bearer | Update or release this account's playback demand. PUT takes `position_ms`, `playback_rate`, and optional `playback_id`. DELETE takes optional `playback_id` as a query parameter. |
@@ -3239,6 +3251,10 @@ existing import grant; it does not start work on the Source.
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/captions` | import grant | Cursor page of committed captions for shared playback. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/captions/{asset}/manifest` | import grant | Playback-window coverage and segment descriptors; requires `position_ms`. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/captions/{asset}/segments/{segment}` | import grant | Bounded caption segment; requires the manifest `lease` query value. |
+
+Creating or retrying a translation whose source track must first be
+extracted, and finds no CPU thread free within a few seconds, answers 503
+`subtitle_pending` with `Retry-After`; ask again.
 
 Shared caption reads are grant-bound and revalidate the Source asset authority.
 Expired snapshots require refreshing the caption page and manifest; the reads
@@ -3376,7 +3392,9 @@ non-VOD playlist is 410 `package_corrupt`. Segment names must match
 `segNNNNN.ts` exactly. The subtitle route accepts exactly two names,
 `index.m3u8` and the literal `seg00000.vtt`, and re-extracts a pruned sidecar
 only when the current file row still names the same path, size and mtime the
-package snapshotted — otherwise 410 `source_changed`.
+package snapshotted — otherwise 410 `source_changed`. When no CPU thread is
+free for that re-extraction within a few seconds it answers 503
+`subtitle_pending` with `Retry-After`; ask again.
 
 ### 12.4 How to read a package
 

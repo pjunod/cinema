@@ -1615,12 +1615,22 @@ pub async fn subtitle(
                     &file,
                     selected,
                     &state.subtitle_source_access(),
-                    crate::process_control::ChildWork::background(
-                        "subtitle track for an offline package",
+                    // A device is downloading this package now and waits on
+                    // the answer, so the extraction is foreground work.
+                    crate::process_control::ChildWork::realtime(
+                        "subtitle track an offline download is waiting on",
                     ),
                 )
                 .await
                 .map_err(|message| {
+                    if crate::subtitles::is_sidecar_pending_error(&message) {
+                        return ApiError::TypedRetry {
+                            status: StatusCode::SERVICE_UNAVAILABLE,
+                            code: "subtitle_pending",
+                            message,
+                            retry_after_seconds: super::hls::SIDECAR_PENDING_RETRY_AFTER_SECS,
+                        };
+                    }
                     tracing::warn!(
                         package_id = %package.id,
                         subtitle_index = index,

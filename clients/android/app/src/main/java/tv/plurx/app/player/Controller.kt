@@ -13,6 +13,7 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -795,6 +796,15 @@ class Controller internal constructor(
         private set
 
     /**
+     * `delivered_hdr10plus`: whether the HDR10+ metadata survives this
+     * delivery. Moves with [deliveredRange] exactly as
+     * [deliveredDolbyVisionProfile] does, and is a LABEL input only: every
+     * control decision still reads [deliveredRange].
+     */
+    var deliveredHdr10Plus: String? by mutableStateOf(tv.plurx.app.data.Hdr10PlusDelivery.normalized(plan.deliveredHdr10Plus))
+        private set
+
+    /**
      * Take a session's delivery answer, both halves at once.
      *
      * The two fields are one answer and are assigned together, deliberately.
@@ -814,6 +824,7 @@ class Controller internal constructor(
         val range = hls.delivered_dynamic_range ?: return
         deliveredRange = range
         deliveredDolbyVisionProfile = hls.delivered_dolby_vision_profile
+        deliveredHdr10Plus = tv.plurx.app.data.Hdr10PlusDelivery.normalized(hls.delivered_hdr10plus)
     }
 
     /**
@@ -3581,6 +3592,7 @@ class Controller internal constructor(
                 override val preserveDolbyVision = delivery?.preserve_dolby_vision ?: d.preserve_dolby_vision
                 override val deliveredDynamicRange = d.delivered_dynamic_range
                 override val deliveredDolbyVisionProfile = d.delivered_dolby_vision_profile
+                override val deliveredHdr10Plus = d.delivered_hdr10plus
                 override val audioOutputRoute = result.capabilities.audioOutputRoute
                 override val enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(d.enhancement)
             }
@@ -4050,6 +4062,7 @@ class Controller internal constructor(
         } else null
         deliveredRange = plan.deliveredDynamicRange
         deliveredDolbyVisionProfile = plan.deliveredDolbyVisionProfile
+        deliveredHdr10Plus = tv.plurx.app.data.Hdr10PlusDelivery.normalized(plan.deliveredHdr10Plus)
     }
 
     /**
@@ -6024,6 +6037,7 @@ class Controller internal constructor(
         val activeMediaPath: String?,
         val deliveredRange: String?,
         val deliveredDolbyVisionProfile: Int?,
+        val deliveredHdr10Plus: String?,
         val enhancement: tv.plurx.app.data.PlaybackEnhancement?,
         val hdr10plus: tv.plurx.app.data.Hdr10PlusTexts?,
         val deliveredAudio: tv.plurx.app.data.DeliveredAudio?,
@@ -6668,6 +6682,7 @@ class Controller internal constructor(
             activeMediaPath = activeMediaPath,
             deliveredRange = deliveredRange,
             deliveredDolbyVisionProfile = deliveredDolbyVisionProfile,
+            deliveredHdr10Plus = deliveredHdr10Plus,
             enhancement = enhancement,
             hdr10plus = hdr10plus,
             deliveredAudio = deliveredAudio,
@@ -6741,7 +6756,7 @@ class Controller internal constructor(
         // The badges and the info panel describe the stream on the screen, and
         // both halves of the grade move together or neither does.
         adoptedGrade(
-            DeliveredGrade(deliveredRange, deliveredDolbyVisionProfile),
+            DeliveredGrade(deliveredRange, deliveredDolbyVisionProfile, deliveredHdr10Plus),
             action.effectiveSelection,
         ).let {
             effectiveProcessing = null
@@ -6755,6 +6770,7 @@ class Controller internal constructor(
             deliveredAudio = null
             deliveredRange = it.range
             deliveredDolbyVisionProfile = it.dolbyVisionProfile
+            deliveredHdr10Plus = it.hdr10plus
         }
         // The successor is a different encoder on a different session. The
         // status poll started above refills both within a couple of seconds;
@@ -6919,6 +6935,7 @@ class Controller internal constructor(
         deliveredAudio = predecessor.deliveredAudio
         deliveredRange = predecessor.deliveredRange
         deliveredDolbyVisionProfile = predecessor.deliveredDolbyVisionProfile
+        deliveredHdr10Plus = predecessor.deliveredHdr10Plus
         encoder = predecessor.encoder
         establishedPlayback = predecessor.establishedPlayback
         predecessor.sessionId?.let(::startStatusPolling) ?: clearStatusPolling()
@@ -7317,6 +7334,13 @@ interface PlanLike {
      * see the field's own doc on [tv.plurx.app.data.Decision].
      */
     val deliveredDolbyVisionProfile: Int?
+
+    /**
+     * `decision.delivered_hdr10plus`: whether this delivery carries the
+     * title's HDR10+ metadata. Null means "no answer"; a label input only.
+     * Defaults to null so a plan that predates the field needs no change.
+     */
+    val deliveredHdr10Plus: String? get() = null
 }
 
 /**
@@ -8013,21 +8037,9 @@ internal fun TrackMenu(
             .focusProperties { canFocus = false }
             .clickable(onClick = onDismiss),
     ) {
-        Column(
-            Modifier
-                .align(Alignment.CenterEnd)
-                .fillMaxHeight()
-                .widthIn(max = 380.dp)
-                .fillMaxWidth(0.92f)
-                .background(Color(0xFF141418))
-                .verticalScroll(rememberScrollState())
-                .focusGroup()
-                .focusProperties { onExit = { cancelFocusChange() } }
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
+        TrackMenuSheet(Modifier.align(Alignment.CenterEnd)) {
             if (serverControlledAudio && serverAudio.isNotEmpty()) {
-                Text("Audio", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(bottom = 4.dp))
+                TrackMenuHeading("Audio")
                 serverAudio.forEach { track ->
                     TrackRow(
                         label = serverAudioLabel(track),
@@ -8037,7 +8049,7 @@ internal fun TrackMenu(
                     ) { onServerAudio(track.index) }
                 }
             } else if (audio.isNotEmpty()) {
-                Text("Audio", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(bottom = 4.dp))
+                TrackMenuHeading("Audio")
                 audio.forEach { group ->
                     for (i in 0 until group.length) {
                         val enabled = group.isTrackSupported(i)
@@ -8070,7 +8082,7 @@ internal fun TrackMenu(
             // player's own groups remain the fallback for a source the server
             // told us nothing about.
             run {
-                Text("Subtitles", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 14.dp, bottom = 4.dp))
+                TrackMenuHeading("Subtitles", Modifier.padding(top = 14.dp))
                 val serverOwnsSubtitles = serverSubtitles.isNotEmpty()
                 TrackRow(
                     label = "Off",
@@ -8156,8 +8168,34 @@ internal fun TrackMenu(
     }
 }
 
+/**
+ * The track menu's panel: the room's surface, like the player's other panels
+ * ([PlayerPanelSurface]), so its headings and rows read in light and dark.
+ */
 @Composable
-private fun TrackRow(
+internal fun TrackMenuSheet(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        modifier
+            .fillMaxHeight()
+            .widthIn(max = 380.dp)
+            .fillMaxWidth(0.92f)
+            .background(tv.plurx.app.ui.theme.Surface)
+            .verticalScroll(rememberScrollState())
+            .focusGroup()
+            .focusProperties { onExit = { cancelFocusChange() } }
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        content = content,
+    )
+}
+
+@Composable
+internal fun TrackMenuHeading(text: String, modifier: Modifier = Modifier) {
+    Text(text, color = tv.plurx.app.ui.theme.OnBg, style = MaterialTheme.typography.titleMedium, modifier = modifier.padding(bottom = 4.dp))
+}
+
+@Composable
+internal fun TrackRow(
     label: String,
     selected: Boolean,
     enabled: Boolean,
@@ -8169,7 +8207,7 @@ private fun TrackRow(
         color = when {
             selected -> Accent
             !enabled -> Muted
-            else -> Color(0xFFECECEF)
+            else -> tv.plurx.app.ui.theme.OnBg
         },
         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
         style = MaterialTheme.typography.bodyMedium,

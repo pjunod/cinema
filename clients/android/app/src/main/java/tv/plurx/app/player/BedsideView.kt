@@ -41,7 +41,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -233,24 +232,5 @@ internal fun ChromeTextButton(label: String, onClick: () -> Unit, modifier: Modi
         // Large text wraps to a second line rather than cutting the words off.
         Text(label, color = VideoChrome.text, style = MaterialTheme.typography.labelLarge, maxLines = 2,
             overflow = TextOverflow.Ellipsis, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-    }
-}
-
-/**
- * Offered while the phone stands propped like a tent and the ordinary player
- * shows: the moon and its word, never the icon alone.
- */
-@Composable
-internal fun BedsideOffer(onClick: () -> Unit, modifier: Modifier = Modifier) {
-    Row(
-        modifier.heightIn(min = 48.dp).clip(CircleShape).tvFocusRing(CircleShape).background(VideoChrome.background)
-            .clickable(role = Role.Button, onClick = onClick)
-            .semantics(mergeDescendants = true) { contentDescription = "Bedside view" }
-            .padding(horizontal = 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Icon(Icons.Filled.Bedtime, contentDescription = null, tint = VideoChrome.text, modifier = Modifier.size(20.dp))
-        Text("Bedside", color = VideoChrome.text, style = MaterialTheme.typography.labelLarge, maxLines = 1)
     }
 }
