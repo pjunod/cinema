@@ -539,6 +539,11 @@ COVERAGE_WORKFLOW_BASES = {
     '234a909788dc7657eda142a46091ac4561480b6b34589327d4bc0884c0d40686': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # Only the independent VOD browser job's deadline changes from the
+    # preceding workflow. The continued preflight and Rust recipes are unchanged.
+    '4cc01c8c55ccbc61905d2bbe61b280fd35564b0111a1b3ca0b473b19402b49b8': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
 }
 
 
