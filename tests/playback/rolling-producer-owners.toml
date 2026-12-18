@@ -1,7 +1,8 @@
 # Rolling-producer ownership census, read by
 # tests/validation/test_rolling_producer_ownership_inventory.py.
 #
-# Every [[symbols]], [[module_symbols]] and [[module_structures]] row has a regex
+# Every [[symbols]], [[module_symbols]], [[module_structures]] and
+# [[workspace_structures]] row has a regex
 # `pattern` and an `occurrences` table: one line per file where the pattern
 # matches (repository-relative path = count; zero is never listed; an empty table
 # is a reviewed zero). A change that adds or removes a match edits only that
@@ -5072,6 +5073,51 @@ pattern = "(?<![:.\\w])spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd-media/src/producer_spawn.rs" = 8
 "crates/plurxd-playback/src/playback_control.rs" = 1
 # Promotion union: final count is measured after architectural conflict resolution.
+
+# Raw job spawns, counted across every crate's src/ and tests/ (not only
+# module_roots). A raw `spawn_job_owned`/`spawn_job_custodied` child is a
+# plain Child: a dropped future releases what it holds before the reap. New
+# code uses `spawn_job_reaped` or the bounded primitive; see the reap-gap
+# design (effort E-9D4B6E79FD) for the remaining owners and their status.
+[[workspace_structures]]
+id = "raw-job-spawn"
+pattern = "\\bspawn_job_(?:owned|custodied)\\b"
+must_catch = [
+  "let (child, job) = crate::process::spawn_job_owned(&mut command, work)?;",
+  "use plurx_core::process::spawn_job_owned as sjo;",
+  "use plurx_core::process::{ChildWork, spawn_job_owned as sjo};",
+  "let launch = crate::process_control::spawn_job_owned;",
+  "let (child, job) = spawn_job_custodied(&mut command, work, custody)?;",
+]
+[workspace_structures.occurrences]
+"crates/plurx-core/src/adaptive_resources/physical_graph.rs" = 2
+"crates/plurx-core/src/adaptive_resources/physical_graph/tests.rs" = 1
+"crates/plurx-core/src/adaptive_resources/runtime/finite_vod/control_tests.rs" = 2
+"crates/plurx-core/src/process/bounded.rs" = 2
+"crates/plurx-core/src/process/fixed_planning_engine.rs" = 2
+"crates/plurx-core/src/process/fixed_probe.rs" = 1
+"crates/plurx-core/src/process/mod.rs" = 3
+"crates/plurx-core/src/process/observation.rs" = 1
+"crates/plurx-core/src/process/priority.rs" = 8
+"crates/plurx-core/src/process/reaped.rs" = 1
+"crates/plurxd-app/src/job_manager.rs" = 1
+"crates/plurxd-http/src/http/internal_activity.rs" = 1
+"crates/plurxd-http/src/http/tests.rs" = 1
+"crates/plurxd-media-core/src/chapter_markers.rs" = 1
+"crates/plurxd-media-core/src/dv_disk.rs" = 4
+"crates/plurxd-media-core/src/ffmpeg.rs" = 2
+"crates/plurxd-media-core/src/fragindex.rs" = 1
+"crates/plurxd-media-core/src/live_tv.rs" = 3
+"crates/plurxd-media-core/src/live_tv/caption_probe.rs" = 1
+"crates/plurxd-media-core/src/live_tv/tests.rs" = 2
+"crates/plurxd-media-core/src/media_pool.rs" = 1
+"crates/plurxd-media-core/src/source_input/tests.rs" = 1
+"crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 1
+"crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 4
+"crates/plurxd-media-core/src/transcode/source_preparation.rs" = 1
+"crates/plurxd-media-core/src/vod/tests/source_lifetime.rs" = 4
+"crates/plurxd-media-core/src/vodencode_tests.rs" = 1
+"crates/plurxd-media/src/producer_spawn.rs" = 2
 
 [[module_structures]]
 id = "namespaced-time-constructor"
