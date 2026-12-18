@@ -55,6 +55,12 @@ pub struct CustodyJournal {
             recovery::PositivePreviousOwnerExit,
         )>,
     >,
+    // Read-only evidence. This index cannot authorize scratch deletion or
+    // refund and is rebuilt from the original identities on each open.
+    #[cfg(target_os = "linux")]
+    extinct_copy_output_paths: BTreeMap<Uuid, PathBuf>,
+    #[cfg(target_os = "linux")]
+    extinct_copy_admission_paths: BTreeMap<Uuid, PathBuf>,
     #[cfg(target_os = "linux")]
     recovery_candidates_r: Mutex<
         Vec<(
@@ -97,6 +103,8 @@ fn obligations(command: &Command) -> Vec<Uuid> {
         Command::ClosePreviousDirect { claim, .. } => vec![claim.obligation],
         #[cfg(target_os = "linux")]
         Command::ClosePreviousPlanning { claim, .. } => vec![claim.obligation],
+        #[cfg(target_os = "linux")]
+        Command::ClosePreviousRollingCopyReaders { claim, .. } => vec![claim.obligation],
         #[cfg(target_os = "linux")]
         Command::RecoverRetainedS { proof, .. } => vec![proof.obligation_id()],
         #[cfg(target_os = "linux")]
@@ -165,6 +173,8 @@ impl CustodyJournal {
         #[cfg(target_os = "linux")]
         let snapshot = planning_exit::close_previous(&mut storage, &options, snapshot)?;
         #[cfg(target_os = "linux")]
+        let snapshot = rolling_copy_reader_exit::close_previous(&mut storage, &options, snapshot)?;
+        #[cfg(target_os = "linux")]
         let recovery_candidates = snapshot
             .retained_assets
             .iter()
@@ -194,11 +204,45 @@ impl CustodyJournal {
         #[cfg(target_os = "linux")]
         let mut recovery_candidates_r = Vec::new();
         #[cfg(target_os = "linux")]
+        let (mut extinct_copy_output_paths, mut extinct_namespaces) =
+            (BTreeMap::new(), BTreeMap::new());
+        #[cfg(target_os = "linux")]
+        let mut extinct_copy_admission_paths = BTreeMap::new();
+        #[cfg(target_os = "linux")]
         for record in &snapshot.obligations {
             if !matches!(
                 record.phase,
                 Phase::AcquisitionPossible | Phase::Sealed | Phase::UnknownHeld
             ) {
+                continue;
+            }
+            // The historical PID1 witness can remain useful when the
+            // current container gets a different PID namespace token.
+            if let Some(path) = recovery::rolling_copy_quarantine_path(record, &snapshot) {
+                let extinct = *extinct_namespaces
+                    .entry(record.owner_id)
+                    .or_insert_with(|| {
+                        recovery::prove_previous_namespace_extinction(
+                            &options,
+                            &storage.connection,
+                            &snapshot,
+                            record.owner_id,
+                        )
+                        .is_ok()
+                    });
+                if extinct {
+                    extinct_copy_output_paths.insert(record.obligation_id, path.to_owned());
+                }
+            }
+            if let Some(path) =
+                transaction::scratch::bootstrap::extinct_rolling_copy_admission_path(
+                    &storage.connection,
+                    record.obligation_id,
+                )?
+            {
+                extinct_copy_admission_paths.insert(record.obligation_id, path);
+                // A projected ledger entry cannot also become a native
+                // adopted producer whose exact original vector will refund.
                 continue;
             }
             let previous_holder = snapshot
@@ -283,6 +327,10 @@ impl CustodyJournal {
                 #[cfg(target_os = "linux")]
                 recovery_candidates: Mutex::new(recovery_candidates),
                 #[cfg(target_os = "linux")]
+                extinct_copy_output_paths,
+                #[cfg(target_os = "linux")]
+                extinct_copy_admission_paths,
+                #[cfg(target_os = "linux")]
                 recovery_candidates_r: Mutex::new(recovery_candidates_r),
             },
             snapshot,
@@ -307,6 +355,20 @@ impl CustodyJournal {
             })
             .unwrap_or_default()
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn extinct_copy_output_path(&self, obligation: Uuid) -> Option<&std::path::Path> {
+        self.extinct_copy_output_paths
+            .get(&obligation)
+            .map(PathBuf::as_path)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn extinct_copy_admission_path(&self, obligation: Uuid) -> Option<&std::path::Path> {
+        self.extinct_copy_admission_paths
+            .get(&obligation)
+            .map(PathBuf::as_path)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn take_recovery_candidates_r(
         &self,
@@ -586,7 +648,8 @@ impl CustodyJournal {
                 #[cfg(target_os = "linux")]
                 Command::RecoverActiveR { .. }
                 | Command::ClosePreviousDirect { .. }
-                | Command::ClosePreviousPlanning { .. } => {
+                | Command::ClosePreviousPlanning { .. }
+                | Command::ClosePreviousRollingCopyReaders { .. } => {
                     unreachable!("change constructs only a transition")
                 }
             },

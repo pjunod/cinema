@@ -276,7 +276,7 @@ test artifacts before enabling conversion.
 
 Every *media* mount this stack ships is read-only, which is the right default.
 The one writable bind it does ship is the data volume,
-`${PLURX_DATA:-/srv/plurx}:/var/lib/plurx`, and nothing in the code stops you
+`${PLURX_DATA:-/srv/plurx}` at `/var/lib/plurx`, and nothing in the code stops you
 pointing `dvr.root` inside it — on a single-node install that will record
 today. Do not. That volume holds the database, and it is node-local: captures
 would compete with the database for space, a full disk there takes the server
@@ -468,14 +468,35 @@ The authoritative database, identity, secrets, and compatibility cache layout
 live in one directory, bind-mounted from the host:
 
 ```yaml
-- ${PLURX_DATA:-/srv/plurx}:/var/lib/plurx
+- type: bind
+  source: ${PLURX_DATA:-/srv/plurx}
+  target: /var/lib/plurx
+  bind:
+    create_host_path: false
 ```
 
-Create it before the first run, owned by the uid the container runs as:
+Create it before the first run, owned by the uid the container runs as
+(`PUID`:`PGID` in `.env`):
 
 ```sh
 sudo install -d -o $(id -u) -g $(id -g) /srv/plurx
 ```
+
+Compose refuses to start when the directory is missing instead of letting
+Docker create it. A directory Docker creates is owned by root, the container
+cannot write it, and plurxd would crash-loop on its first `mkdir` (for example
+`creating configured artwork cache directory /var/lib/plurx/artwork:
+Permission denied`). The preflight that `make docker-up` and
+`make docker-image-up` run checks the directory first, and the cache and
+scratch roots too when `PLURX_CACHE_DIR` or `PLURX_TRANSCODE_DIR` is set and
+bind-mounted. Each must exist, be a directory, and be writable by
+`PUID`:`PGID`. If not, the preflight stops before anything is built or
+restarted and prints the command that fixes it. It judges ownership only on a
+local, rootful native-Linux engine, the one place where the host's view of the
+directory is the container's. Under a remote engine, Docker Desktop, rootless
+Docker or userns-remap, the daemon's own refusal of a missing source is the
+check. A directory with a POSIX ACL, or a `group_add` given by name, is checked
+only for existence.
 
 To isolate heavy I/O, retain that state mount and add two host-specific
 override mounts:

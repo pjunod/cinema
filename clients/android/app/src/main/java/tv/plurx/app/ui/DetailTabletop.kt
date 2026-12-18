@@ -193,7 +193,7 @@ internal fun DetailTabletopBelow(
             if (detail.ancestors.isNotEmpty()) AncestorBreadcrumb(detail.ancestors, onOpenItem)
             best?.let { file ->
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    detailMediaFacts(file).forEach { if (marquee) QualityPill(it, OnBg) else MediaFactChip(it) }
+                    detailMediaFacts(file).forEach { if (marquee) QualityPill(it, OnBg) else MediaFactChip(it, ground = Bg) }
                 }
                 if (!marquee && item.isPlayableVideo) Text(englishAvailability(file), color = Muted, style = MaterialTheme.typography.bodySmall)
             }
