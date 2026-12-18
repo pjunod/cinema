@@ -5,7 +5,7 @@
 
 The three input images were references, not edit targets:
 
-- [`theme-noirr.png`](../../docs/img/theme-noirr.png) — palette, spacing, and
+- [`theme-noirr.png`](../../img/theme-noirr.png) — palette, spacing, and
   typography reference
 - [`wordmark-dark.png`](../wordmark-dark.png) — exact wordmark reference
 - [`icon-512.png`](../icon/icon-512.png) — exact app-icon reference

@@ -153,7 +153,7 @@ ANDROID_JVM_PATHS = (
 # the embedded web sources and the tooling that drives or grades the sweep —
 # the `web.experience` point's compiled surface, minus prose.
 WEB_LAYOUT_PATHS = (
-    "brand/tokens.css",
+    "docs/brand/tokens.css",
     "crates/plurxd-http/src/http/web.rs",
     "crates/plurxd/src/web/**",
     "scripts/contrast-*",

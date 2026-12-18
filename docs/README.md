@@ -114,6 +114,7 @@ every new document, so every pull request that added one conflicted here.
 | [ci/](ci/README.md) | The build, the gate, and the agents that use it. |
 | [features/](features/README.md) | Whole capabilities planned end to end, including the project backlog. |
 | [reviews/](reviews/README.md) | Pull-request and effort review records. |
+| [brand/](brand/README.md) | The noirr_ brand guide, design tokens and icon sources the clients build from. |
 | [archive/](archive/README.md) | Finished work, kept for history. |
 
 ## Adding a document

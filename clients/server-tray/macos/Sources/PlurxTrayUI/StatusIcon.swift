@@ -1,4 +1,4 @@
-// The menu-bar mark: the brand's geometric C with its dash (brand/icon-
+// The menu-bar mark: the brand's geometric C with its dash (docs/brand/icon-
 // monochrome.svg), drawn as a template image so macOS tints it for light,
 // dark and highlighted menu bars. State is carried by a shape in the dash
 // position, not by colour: a dash when running, a hollow ring when starting,

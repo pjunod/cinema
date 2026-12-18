@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const page = new URL("scenes.html", import.meta.url);
-const out = fileURLToPath(new URL("../../docs/img/readme/", import.meta.url));
+const out = fileURLToPath(new URL("../../img/readme/", import.meta.url));
 // The lockup is the canonical home of the brand typeface, so borrow it from there.
 const lockup = readFileSync(new URL("../lockup.svg", import.meta.url), "utf8");
 const fontFace = lockup.match(/@font-face\{.*?\}/s)[0];

@@ -188,7 +188,7 @@ INPUTS = {
         'validation/apple_simulator_runtime.py', CASE_TRANSCRIPT,
         *APPLE_EXTERNAL_INPUTS],
     'desktop_macos': COMMON + ['clients/server-tray/macos/**', 'LICENSE', 'VERSION', 'Cargo.toml',
-        'brand/export/icon*'],
+        'docs/brand/export/icon*'],
 }
 
 

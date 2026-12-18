@@ -72,7 +72,7 @@ exempt = [
     "Makefile",
     "NOTICE*",
     "benchmarks/**",
-    "brand/**",
+    "docs/brand/**",
     "clients/**",
     "deny.toml",
     "deploy/**",

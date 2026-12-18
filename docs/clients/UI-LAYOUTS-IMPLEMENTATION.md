@@ -491,7 +491,7 @@ the line. Fix values below pass ALL THREE surfaces (recomputed for v4;
 ¹ Solarized's accent and green sit at near-identical luminance; after
 darkening they land one channel-step apart. Keeping them tellable
 apart is a HUE decision — nobody invents it silently (box 4 note).
-² Kit-exact: `brand/tokens.css` changes in the same commit — brand
+² Kit-exact: `docs/brand/tokens.css` changes in the same commit — brand
 call. ³ Button labels are 14–15 px semibold — under WCAG that is not
 "large text", but a 3:1 large-text waiver is the defensible brand
 position if box 4 keeps the crimson; record it in the allowlist either
