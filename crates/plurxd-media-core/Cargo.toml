@@ -19,6 +19,7 @@ cluster-integration-tests = ["cluster", "plurxd-playback/cluster-integration-tes
 
 [dependencies]
 anyhow = { workspace = true }
+plurx-object-render = { path = "../plurx-object-render" }
 async-trait = { workspace = true }
 axum = { workspace = true }
 bytes = { workspace = true }

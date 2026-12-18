@@ -24,6 +24,8 @@ struct GenerationTerminal {
 pub(super) struct GenerationResources {
     pub(super) _admission: Option<Box<dyn Send>>,
     pub(super) _output: Arc<GenerationOutput>,
+    /// The object render feeding this producer's PCM input, if any.
+    pub(super) _object_render: Option<crate::object_render_stage::ObjectRenderStage>,
 }
 
 /// Private and single-use. Only spawn_generation constructs this concrete body;

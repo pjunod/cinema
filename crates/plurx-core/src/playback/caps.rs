@@ -783,9 +783,7 @@ impl DeviceCaps {
             if !evidence.object_render_layouts.is_empty()
                 && !(codec == super::audio::OBJECT_RENDER_CODEC
                     && evidence.decode
-                    && evidence
-                        .decode_max_channels
-                        .unwrap_or(sink.max_channels)
+                    && evidence.decode_max_channels.unwrap_or(sink.max_channels)
                         >= super::audio::OBJECT_RENDER_CHANNELS)
             {
                 return Err(

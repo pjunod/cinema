@@ -103,7 +103,10 @@ const FLOOR_ROWS: [Row; 3] = [
     (0.0, &[(-1.0, 6), (1.0, 7)]),
     (1.0, &[(-1.0, 0), (0.0, 2), (1.0, 1)]),
 ];
-const TOP_ROWS: [Row; 2] = [(-1.0, &[(-1.0, 10), (1.0, 11)]), (1.0, &[(-1.0, 8), (1.0, 9)])];
+const TOP_ROWS: [Row; 2] = [
+    (-1.0, &[(-1.0, 10), (1.0, 11)]),
+    (1.0, &[(-1.0, 8), (1.0, 9)]),
+];
 
 fn pan_layer(rows: &[Row], p: [f64; 3], scale: f64, g: &mut [f64; OUT]) {
     let mut ys = [0.0; 3];
@@ -148,11 +151,18 @@ fn bed(label: usize) -> [f64; OUT] {
         g[LFE_OUT] = 1.0;
         return g;
     }
-    let Some(speaker) = u8::try_from(label).ok().and_then(oamd::SpeakerLabels::from_u8) else {
+    let Some(speaker) = u8::try_from(label)
+        .ok()
+        .and_then(oamd::SpeakerLabels::from_u8)
+    else {
         return [0.0; OUT];
     };
     let pos = speaker.pos();
-    pan([f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]).max(0.0)])
+    pan([
+        f64::from(pos[0]),
+        f64::from(pos[1]),
+        f64::from(pos[2]).max(0.0),
+    ])
 }
 
 fn db_to_linear(gain: i8) -> f64 {
@@ -293,8 +303,8 @@ impl Mixer {
                 }
                 let x = f64::from(raw) / FULL_SCALE;
                 if o.ramping {
-                    for i in 0..OUT {
-                        acc[i] += x * o.cur[i];
+                    for (sum, &gain) in acc.iter_mut().zip(o.cur.iter()) {
+                        *sum += x * gain;
                     }
                 } else {
                     for &i in &o.nz[..o.nz_len] {
@@ -323,8 +333,14 @@ fn encode_s24le(v: f64, out: &mut Vec<u8>) -> u64 {
 
 /// Builds the gain updates carried by one OAMD payload decoded at `clock`.
 /// Returns the object count in the payload.
-fn updates_from_payload(clock: u64, m: &ObjectAudioMetadataPayload, out: &mut Vec<Update>) -> usize {
-    let Some(el) = &m.object_element else { return 0 };
+fn updates_from_payload(
+    clock: u64,
+    m: &ObjectAudioMetadataPayload,
+    out: &mut Vec<Update>,
+) -> usize {
+    let Some(el) = &m.object_element else {
+        return 0;
+    };
     let beds: Vec<usize> = m
         .program_assignment
         .bed_assignment
@@ -342,7 +358,9 @@ fn updates_from_payload(clock: u64, m: &ObjectAudioMetadataPayload, out: &mut Ve
             .iter()
             .enumerate()
             .map(|(i, blocks)| {
-                let Some(last) = blocks.len().checked_sub(1) else { return [0.0; OUT] };
+                let Some(last) = blocks.len().checked_sub(1) else {
+                    return [0.0; OUT];
+                };
                 let ib = &blocks[b.min(last)];
                 if ib.b_object_not_active {
                     return [0.0; OUT];
@@ -350,7 +368,10 @@ fn updates_from_payload(clock: u64, m: &ObjectAudioMetadataPayload, out: &mut Ve
                 let base = if let Some(&label) = beds.get(i) {
                     bed(label)
                 } else {
-                    match pos.get(i).and_then(|p| p.get(b.min(p.len().saturating_sub(1)))) {
+                    match pos
+                        .get(i)
+                        .and_then(|p| p.get(b.min(p.len().saturating_sub(1))))
+                    {
                         Some(&p) => pan(p),
                         None => return [0.0; OUT],
                     }
@@ -359,7 +380,11 @@ fn updates_from_payload(clock: u64, m: &ObjectAudioMetadataPayload, out: &mut Ve
                 base.map(|v| v * k)
             })
             .collect();
-        out.push(Update { at, ramp: u64::from(bu.ramp_duration), gains });
+        out.push(Update {
+            at,
+            ramp: u64::from(bu.ramp_duration),
+            gains,
+        });
     }
     el.object_data.len()
 }
@@ -423,7 +448,12 @@ impl Renderer {
     /// timeline is `pts` (48 kHz samples). Rendered s24le interleaved frames
     /// for source samples at or after the origin are appended to `out`. Access
     /// units before the first major sync are skipped for up to one second.
-    pub fn push(&mut self, access_unit: &[u8], pts: i64, out: &mut Vec<u8>) -> Result<(), RenderError> {
+    pub fn push(
+        &mut self,
+        access_unit: &[u8],
+        pts: i64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), RenderError> {
         let start = self.pushed_bytes;
         self.pushed_bytes += access_unit.len() as u64;
         self.offsets.push_back((start, pts));
@@ -453,7 +483,9 @@ impl Renderer {
 
         for frame in frames {
             let Some(p) = frame.presentations.iter().next() else {
-                return Err(RenderError::Decode("access unit produced no presentation".into()));
+                return Err(RenderError::Decode(
+                    "access unit produced no presentation".into(),
+                ));
             };
             let d = p.decoded;
             if d.is_duplicate {
@@ -479,7 +511,11 @@ impl Renderer {
             let mut updates = Vec::new();
             let mut objects = 0;
             for m in &d.oamd {
-                objects = objects.max(updates_from_payload(p.position.absolute_sample, m, &mut updates));
+                objects = objects.max(updates_from_payload(
+                    p.position.absolute_sample,
+                    m,
+                    &mut updates,
+                ));
             }
             self.stats.objects = self.stats.objects.max(objects);
             self.process_unit(
@@ -510,17 +546,24 @@ impl Renderer {
 
     /// Timeline checks, origin trimming and mixing for one decoded unit.
     fn process_unit(&mut self, u: Unit<'_>, out: &mut Vec<u8>) -> Result<(), RenderError> {
-        let abs = i64::try_from(u.abs).map_err(|_| RenderError::Decode("sample counter overflow".into()))?;
+        let abs = i64::try_from(u.abs)
+            .map_err(|_| RenderError::Decode("sample counter overflow".into()))?;
         let first = self.anchor.is_none();
         let anchor = *self.anchor.get_or_insert(u.pts - abs);
         let start_time = anchor + abs;
         if (u.pts - start_time).abs() > u.sample_length.max(1) as i64 {
-            return Err(RenderError::Discontinuity { expected: start_time, got: u.pts });
+            return Err(RenderError::Discontinuity {
+                expected: start_time,
+                got: u.pts,
+            });
         }
         if first && start_time > self.origin {
             let gap = start_time - self.origin;
             if gap > MAX_LEADING_SILENCE {
-                return Err(RenderError::Discontinuity { expected: self.origin, got: start_time });
+                return Err(RenderError::Discontinuity {
+                    expected: self.origin,
+                    got: start_time,
+                });
             }
             let gap = gap as usize;
             out.resize(out.len() + gap * OUT * 3, 0);
@@ -544,7 +587,7 @@ fn decode_err(e: StreamError) -> RenderError {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::chunks_exact_to_as_chunks)]
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     const SPEAKERS: [(usize, [f64; 3]); 11] = [
@@ -564,7 +607,9 @@ mod tests {
     fn s24(bytes: &[u8]) -> Vec<i32> {
         bytes
             .chunks_exact(3)
-            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], if c[2] & 0x80 != 0 { 0xFF } else { 0 }]))
+            .map(|c| {
+                i32::from_le_bytes([c[0], c[1], c[2], if c[2] & 0x80 != 0 { 0xFF } else { 0 }])
+            })
             .collect()
     }
 
@@ -646,7 +691,11 @@ mod tests {
     fn fl_update(at: u64, ramp: u64, gain: f64) -> Update {
         let mut g = [0.0; OUT];
         g[0] = gain;
-        Update { at, ramp, gains: vec![g] }
+        Update {
+            at,
+            ramp,
+            gains: vec![g],
+        }
     }
 
     fn mix(updates: Vec<Update>, samples: usize, value: i32) -> Vec<i32> {
@@ -688,7 +737,14 @@ mod tests {
     }
 
     fn unit(pts: i64, abs: u64, pcm: &[[i32; 16]], updates: Vec<Update>) -> Unit<'_> {
-        Unit { pts, abs, sample_length: pcm.len(), channels: 1, pcm, updates }
+        Unit {
+            pts,
+            abs,
+            sample_length: pcm.len(),
+            channels: 1,
+            pcm,
+            updates,
+        }
     }
 
     fn ramp_pcm() -> Vec<[i32; 16]> {
@@ -700,7 +756,8 @@ mod tests {
         let pcm = ramp_pcm();
         let mut r = Renderer::new(100);
         let mut out = Vec::new();
-        r.process_unit(unit(90, 0, &pcm, vec![fl_update(0, 0, 1.0)]), &mut out).unwrap();
+        r.process_unit(unit(90, 0, &pcm, vec![fl_update(0, 0, 1.0)]), &mut out)
+            .unwrap();
         let v = s24(&out);
         assert_eq!(v.len(), 30 * OUT);
         assert_eq!(v[0], 11_000);
@@ -713,7 +770,8 @@ mod tests {
         let pcm = ramp_pcm();
         let mut r = Renderer::new(100);
         let mut out = Vec::new();
-        r.process_unit(unit(110, 0, &pcm, vec![fl_update(0, 0, 1.0)]), &mut out).unwrap();
+        r.process_unit(unit(110, 0, &pcm, vec![fl_update(0, 0, 1.0)]), &mut out)
+            .unwrap();
         let v = s24(&out);
         assert_eq!(v.len(), 50 * OUT);
         assert!(v[..10 * OUT].iter().all(|&x| x == 0));
@@ -727,9 +785,11 @@ mod tests {
         let pcm = ramp_pcm();
         let mut r = Renderer::new(50);
         let mut out = Vec::new();
-        r.process_unit(unit(0, 0, &pcm, vec![fl_update(0, 0, 1.0)]), &mut out).unwrap();
+        r.process_unit(unit(0, 0, &pcm, vec![fl_update(0, 0, 1.0)]), &mut out)
+            .unwrap();
         assert!(out.is_empty());
-        r.process_unit(unit(40, 40, &pcm, vec![]), &mut out).unwrap();
+        r.process_unit(unit(40, 40, &pcm, vec![]), &mut out)
+            .unwrap();
         assert_eq!(s24(&out).len(), 30 * OUT);
         assert_eq!(s24(&out)[0], 11_000);
     }
@@ -738,8 +798,16 @@ mod tests {
     fn long_leading_gap_is_a_discontinuity() {
         let pcm = ramp_pcm();
         let mut r = Renderer::new(0);
-        let err = r.process_unit(unit(96_001, 0, &pcm, vec![]), &mut Vec::new()).unwrap_err();
-        assert_eq!(err, RenderError::Discontinuity { expected: 0, got: 96_001 });
+        let err = r
+            .process_unit(unit(96_001, 0, &pcm, vec![]), &mut Vec::new())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RenderError::Discontinuity {
+                expected: 0,
+                got: 96_001
+            }
+        );
     }
 
     #[test]
@@ -748,9 +816,18 @@ mod tests {
         let mut r = Renderer::new(0);
         let mut out = Vec::new();
         r.process_unit(unit(0, 0, &pcm, vec![]), &mut out).unwrap();
-        r.process_unit(unit(41, 40, &pcm, vec![]), &mut out).unwrap();
-        let err = r.process_unit(unit(500, 80, &pcm, vec![]), &mut out).unwrap_err();
-        assert_eq!(err, RenderError::Discontinuity { expected: 80, got: 500 });
+        r.process_unit(unit(41, 40, &pcm, vec![]), &mut out)
+            .unwrap();
+        let err = r
+            .process_unit(unit(500, 80, &pcm, vec![]), &mut out)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RenderError::Discontinuity {
+                expected: 80,
+                got: 500
+            }
+        );
     }
 
     #[test]
@@ -812,8 +889,10 @@ mod tests {
         }
         assert!(nonzero_frames > 0);
         let n = st.samples_out as f64;
-        let rms: Vec<String> =
-            sq.iter().map(|a| format!("{:.1}", 10.0 * (a / n).max(1e-30).log10())).collect();
+        let rms: Vec<String> = sq
+            .iter()
+            .map(|a| format!("{:.1}", 10.0 * (a / n).max(1e-30).log10()))
+            .collect();
         eprintln!(
             "{} samples ({:.1} s) in {:.2} s = {:.0}x realtime; stats {:?}; RMS dB per channel (FL FR FC LFE BL BR SL SR TFL TFR TBL TBR) {:?}",
             st.samples_out,

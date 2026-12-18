@@ -853,6 +853,7 @@ async fn spawn_generation_with_input(
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
     let output = GenerationOutput::new();
+    let render_producer;
     let (registration, pid) = {
         if !generation_current().await {
             return;
@@ -953,6 +954,42 @@ async fn spawn_generation_with_input(
             }
             return;
         }
+        // The object render (a copy recipe only) starts last, with no
+        // awaited work between it and the producer's spawn.
+        let object_render = match object_render_start(
+            rendition,
+            recipe,
+            start_seconds,
+            source_custody.as_ref(),
+            attested,
+            &shared.runtime_cache,
+        ) {
+            Ok(render) => render,
+            Err(cause) => {
+                drop(empty);
+                drop(original_readers);
+                if let Some(input) = source_custody.take() {
+                    let _ = input.close_and_wait().await;
+                }
+                if !generation_current().await {
+                    return;
+                }
+                fail(
+                    crate::playback_control::ProducerDecisionReason::ProducerLaunchFailed,
+                    cause,
+                );
+                return;
+            }
+        };
+        #[cfg(unix)]
+        let descriptors = match &object_render {
+            Some((pcm, _)) => descriptors.with_object_render_input(pcm),
+            None => descriptors,
+        };
+        let (render_pcm, object_render) = object_render.unzip();
+        render_producer = object_render
+            .as_ref()
+            .map(crate::object_render_stage::ObjectRenderStage::producer_pid);
         output.retain_source(audio_source);
         let writer = VodGenerationOwner {
             shared: Arc::clone(shared),
@@ -982,10 +1019,13 @@ async fn spawn_generation_with_input(
             Some(Box::new(GenerationResources {
                 _admission: permit.map(|permit| Box::new(permit) as Box<dyn Send>),
                 _output: Arc::clone(&output),
+                _object_render: object_render,
             })),
             source_custody.take(),
             move |registration, stdout, stderr| writer.run(registration, stdout, stderr),
         );
+        // The producer holds its own copy of the PCM read end now.
+        drop(render_pcm);
         drop(original_readers);
         match spawned {
             Ok(spawned) => spawned,
@@ -1004,6 +1044,9 @@ async fn spawn_generation_with_input(
     };
     if let Some(work) = resume_work.as_ref() {
         work.producer_registered(&registration);
+    }
+    if let Some(producer) = render_producer {
+        producer.store(pid.unwrap_or(0), std::sync::atomic::Ordering::Release);
     }
     rendition.last_child_pid.store(pid.unwrap_or(0), Relaxed);
     // Child, capacity and ACTUAL writer handle already belong to the slot.
@@ -1320,14 +1363,66 @@ fn attested_source_setup(rendition: &Rendition) -> bool {
     cfg!(unix) && rendition.source.is_some()
 }
 
+/// Start the object render a copy recipe's delivery asks for, reading the
+/// source the way the producer will. `None` for every other recipe.
+fn object_render_start(
+    rendition: &Rendition,
+    recipe: &Recipe,
+    start_seconds: f64,
+    source_custody: Option<&crate::source_input::SourceInput>,
+    attested: bool,
+    runtime_cache: &std::path::Path,
+) -> Result<
+    Option<(
+        std::io::PipeReader,
+        crate::object_render_stage::ObjectRenderStage,
+    )>,
+    String,
+> {
+    use crate::object_render_stage::RenderSource;
+    let Some(delivery) = recipe
+        .audio_delivery
+        .as_ref()
+        .filter(|delivery| delivery.is_object_render())
+        .filter(|_| recipe.encoding.is_none() && !recipe.audio_excluded)
+    else {
+        return Ok(None);
+    };
+    let source = if let Some(input) = source_custody {
+        input.share_with_object_render();
+        RenderSource::Url(input.url())
+    } else {
+        #[cfg(unix)]
+        let held = rendition.source.as_ref().filter(|_| attested);
+        #[cfg(not(unix))]
+        let held: Option<&crate::fragment_index_cluster::SourceFence> = None;
+        match held {
+            #[cfg(unix)]
+            Some(source) => RenderSource::Descriptor(&source.handle),
+            _ => RenderSource::Path(&recipe.file.path),
+        }
+    };
+    crate::object_render_stage::start(
+        source,
+        delivery.delivered_index(recipe.audio_index).unwrap_or(0),
+        start_seconds,
+        recipe.file.audio_offset_ms,
+        runtime_cache,
+    )
+    .map(Some)
+}
+
 /// Point every `-i` at the inherited descriptor.
 ///
-/// Every input in a copy argv is the same source — the video, and the second
-/// open a copied audio track's A/V correction needs — so they all become fd 3.
+/// Every source input in a copy argv is the same source — the video, and the
+/// second open a copied audio track's A/V correction needs — so they all
+/// become fd 3. The object render's PCM pipe is the one other input.
 #[allow(clippy::needless_range_loop)]
 fn replace_inputs_with_attested_descriptor(args: &mut [String]) {
+    let render_input = format!("pipe:{}", plurx_core::transcode::OBJECT_RENDER_INPUT_FD);
     for index in 0..args.len().saturating_sub(1) {
-        if args[index] == "-i" {
+        // The object render's PCM is not the source.
+        if args[index] == "-i" && args[index + 1] != render_input {
             args[index + 1] = "/dev/fd/3".to_owned();
         }
     }

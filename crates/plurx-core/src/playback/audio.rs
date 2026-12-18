@@ -1595,7 +1595,9 @@ fn object_render(
     }
     let sink = profile.audio_sink_claims.get(OBJECT_RENDER_CODEC)?;
     let evidence = sink.evidence?;
-    (evidence.object_render_layouts.contains(OBJECT_RENDER_LAYOUT)
+    (evidence
+        .object_render_layouts
+        .contains(OBJECT_RENDER_LAYOUT)
         && sink
             .decode_channels()
             .is_some_and(|ceiling| ceiling >= OBJECT_RENDER_CHANNELS)
@@ -2353,7 +2355,10 @@ mod tests {
         render_sink(&mut declared, 16, true);
         let render = resolve_audio(Some(&atmos), &declared, route, 0);
         assert!(render.is_object_render(), "{render:?}");
-        assert_eq!(render.presentation_identity(), Some((OBJECT_RENDER_CODEC, 12)));
+        assert_eq!(
+            render.presentation_identity(),
+            Some((OBJECT_RENDER_CODEC, 12))
+        );
         assert!(render.valid_snapshot());
         assert!(!render.is_lossy_encode());
         assert!(!render.carries_objects(std::slice::from_ref(&atmos), Some(0)));
@@ -2396,7 +2401,9 @@ mod tests {
             r#"{"decode":true,"decode_max_channels":16,"object_render_layouts":["7.1.4"]}"#,
         )
         .expect("declared render layout");
-        assert!(evidence.object_render_layouts.contains(OBJECT_RENDER_LAYOUT));
+        assert!(evidence
+            .object_render_layouts
+            .contains(OBJECT_RENDER_LAYOUT));
         assert!(serde_json::from_str::<AudioSinkEvidence>(
             r#"{"decode":true,"object_render_layouts":["7.1"]}"#
         )

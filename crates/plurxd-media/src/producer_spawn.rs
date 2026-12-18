@@ -128,6 +128,19 @@ impl Descriptors {
         self
     }
 
+    /// The object render's PCM pipe, read by the producer as
+    /// `pipe:OBJECT_RENDER_INPUT_FD`. The caller drops its read end once the
+    /// producer is spawned.
+    #[cfg(unix)]
+    pub fn with_object_render_input(mut self, pcm: &std::io::PipeReader) -> Self {
+        use std::os::fd::AsRawFd as _;
+        self.inherited.push((
+            pcm.as_raw_fd(),
+            plurx_core::transcode::OBJECT_RENDER_INPUT_FD,
+        ));
+        self
+    }
+
     #[cfg(target_os = "linux")]
     pub fn with_copy_picture_clock(mut self, clock: &std::fs::File) -> Self {
         use std::os::fd::AsRawFd as _;

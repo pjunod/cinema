@@ -43,6 +43,7 @@ pub mod macos_video;
 pub mod media_pool;
 pub mod media_sessions;
 pub mod meter;
+pub(crate) mod object_render_stage;
 pub mod offline;
 pub mod panics;
 pub mod pgs_overlay;

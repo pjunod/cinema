@@ -720,6 +720,13 @@ impl SourceInput {
         self
     }
 
+    /// The object render's demuxer reads this source beside the producer,
+    /// so, as for a producer with two demuxers, no sequential window grows
+    /// past one transport chunk.
+    pub(crate) fn share_with_object_render(&self) {
+        self.limit_to_transport_chunk();
+    }
+
     fn limit_to_transport_chunk(&self) {
         self.state
             .window_bytes

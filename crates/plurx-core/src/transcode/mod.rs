@@ -2864,8 +2864,6 @@ pub fn object_render_input_args() -> Vec<String> {
     };
     debug_assert_eq!(OBJECT_RENDER_CHANNELS, 12);
     vec![
-        "-thread_queue_size".into(),
-        "64".into(),
         "-f".into(),
         "s24le".into(),
         "-sample_rate".into(),
