@@ -21,7 +21,9 @@
 //! child spawned here is one process (FFmpeg, FFprobe or a probe tool) with no
 //! group of its own, so the leader's reap is the whole of its work. A child
 //! that never dies keeps its keeper for as long as it exists, which is the
-//! fail-closed answer.
+//! fail-closed answer. A keeper whose `requires_group_quiescence` is true is
+//! still released at the leader's reap: owners that need group quiescence use
+//! the bounded primitive.
 
 use std::io;
 use std::sync::Arc;
@@ -117,25 +119,36 @@ impl Drop for ReapedChild {
         };
         let job = self.job.take();
         let keeper = self.keeper.take();
-        if self.reaped {
+        // A child that already exited but was never waited is reaped here, so
+        // it needs no reaper and reports no uncertainty, on a runtime or off.
+        if self.reaped || matches!(child.try_wait(), Ok(Some(_))) {
+            drop(child);
+            drop(job);
+            drop(keeper);
             return;
         }
         let _ = child.start_kill();
         #[cfg(test)]
         let reaper_done = self.reaper_done.take();
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            // Off a runtime (shutdown) nothing can wait for the child: it was
-            // signalled above, and the keeper is told its work outlived us.
+            // Off a runtime nothing can wait for the child: it was signalled
+            // above, and the keeper is told its work outlived us.
             if let Some(keeper) = &keeper {
                 keeper.retain_uncertainty(OriginalWorkUncertainty::RuntimeUnavailable);
             }
+            drop(child);
+            drop(job);
+            drop(keeper);
             return;
         };
+        // On a runtime that is shutting down or no longer driven, this task
+        // may be cancelled before it runs: the child, job and keeper then drop
+        // with the runtime, unreported, as `bounded`'s owned child does.
         runtime.spawn(async move {
             // The job outlives the leader's wait: on Windows its close kills
             // what is left of the tree only after the leader is gone.
-            let failed = child.wait().await.is_err();
-            if failed {
+            if let Err(error) = child.wait().await {
+                tracing::warn!(%error, "reaping an abandoned child failed");
                 if let Some(keeper) = &keeper {
                     keeper.retain_uncertainty(OriginalWorkUncertainty::LeaderReapFailed);
                 }
@@ -278,22 +291,38 @@ mod tests {
 
     #[tokio::test]
     async fn the_output_helpers_reap_a_cancelled_child_before_releasing_its_keeper() {
+        let dir = std::env::temp_dir().join(format!("reaped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
         for status_only in [false, true] {
+            let pid_file = dir.join(format!("pid-{status_only}"));
+            let _ = std::fs::remove_file(&pid_file);
             let (keeper, probe) = keeper();
             let held = Arc::downgrade(&keeper);
+            let script = format!("echo $$ > {}; exec sleep 30", pid_file.display());
             let run = bounded::with_original_work_keeper(keeper, async move {
+                let mut command = tokio::process::Command::new("/bin/sh");
+                command.args(["-c", &script]).kill_on_drop(true);
                 if status_only {
-                    let _ = super::super::status_job_owned(&mut sleeper(), work()).await;
+                    let _ = super::super::status_job_owned(&mut command, work()).await;
                 } else {
-                    let _ = super::super::output_job_owned(&mut sleeper(), work()).await;
+                    let _ = super::super::output_job_owned(&mut command, work()).await;
                 }
             });
             assert!(
-                tokio::time::timeout(Duration::from_millis(100), run)
+                tokio::time::timeout(Duration::from_millis(300), run)
                     .await
                     .is_err(),
                 "the child outlives its caller's budget"
             );
+            // Read before this task yields again: on this current-thread
+            // runtime the reaper cannot have run, so a keeper released at the
+            // drop (the old helpers) sees no pid and fails the check below.
+            let pid: i32 = std::fs::read_to_string(&pid_file)
+                .expect("the child published its pid")
+                .trim()
+                .parse()
+                .expect("pid");
+            probe.pid.store(pid, Ordering::SeqCst);
             tokio::time::timeout(Duration::from_secs(10), async {
                 while held.upgrade().is_some() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -301,7 +330,12 @@ mod tests {
             })
             .await
             .expect("released once the cancelled child is reaped");
+            assert!(
+                probe.released_after_reap.load(Ordering::SeqCst),
+                "status_only={status_only}: the keeper was released before its child was reaped"
+            );
             assert!(probe.uncertainty.lock().expect("probe").is_empty());
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
