@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Remove the Docker sharing host component of an earlier Cinema release.
+
+Cinema in Docker now joins Tailscale as its own device
+(docs/features/SHARING-OWN-NODE.md) and needs nothing on its host. Earlier
+releases installed, as root, a systemd worker per Cinema data directory, a
+host Tailscale Serve rule (tailnet 32443 -> 127.0.0.1:32444), an iptables
+egress guard and a Compose overlay. This removes exactly those, once:
+
+- each registered worker unit, its registration and its installed agent;
+- the host Serve rule, only if that worker recorded it and it still forwards
+  to Cinema's listener;
+- guard rules of the exact shape the worker inserted;
+- the generated overlay from the deployment's .env COMPOSE_FILE, and the file.
+
+Other Serve rules, firewall rules and Compose inputs are left alone. The
+worker's state directory (its installation backups) is kept for inspection.
+Run as root on the Docker host, from the Cinema checkout. Then recreate
+Cinema from its remaining Compose files, as the final message says.
+"""
+from __future__ import annotations
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+
+REGISTRATIONS = Path("/etc/plurx/sharing-host.d")
+STATE = Path("/var/lib/plurx-sharing-host")
+AGENTS = Path("/usr/local/libexec/plurx-sharing-host")
+UNITS = Path("/etc/systemd/system")
+OVERLAY = "docker-compose.sharing-host.json"
+TARGET = "127.0.0.1:32444"
+KEY = re.compile(r"[0-9a-f]{16}")
+
+
+class Refused(Exception):
+    pass
+
+
+def run(argv, check=True):
+    result = subprocess.run(argv, capture_output=True, timeout=30)
+    if check and result.returncode != 0:
+        raise Refused("`" + " ".join(map(shlex.quote, argv)) + "` failed: "
+                      + result.stderr.decode(errors="replace").strip()[:300])
+    return result.stdout
+
+
+def trusted_program(candidates):
+    for name in candidates:
+        path = Path(name)
+        try:
+            metadata = path.stat()
+        except OSError:
+            continue
+        if stat.S_ISREG(metadata.st_mode) and metadata.st_uid == 0 and not metadata.st_mode & 0o022:
+            return str(path)
+    return None
+
+
+def serve_forwards_to_cinema(config):
+    """The worker's rule: raw TCP 32443 to Cinema's listener, nothing more."""
+    tcp = (config or {}).get("TCP") or {}
+    rule = tcp.get("32443")
+    return isinstance(rule, dict) and rule.get("TCPForward") == TARGET
+
+
+def guard_rules(listing):
+    """Delete specs for DOCKER-USER rules of the exact shape the worker inserted."""
+    rules = []
+    for line in listing.splitlines():
+        words = shlex.split(line)
+        if len(words) >= 11 and words[:2] == ["-A", "DOCKER-USER"] and words[2] == "-s" \
+                and re.fullmatch(r"[0-9.]+/32", words[3]) \
+                and words[4:11] == ["-d", "100.64.0.0/10", "!", "-o", "tailscale0", "-j", "REJECT"] \
+                and words[11:] in ([], ["--reject-with", "icmp-port-unreachable"]):
+            rules.append(["DOCKER-USER", *words[2:11]])
+    return rules
+
+
+def without_overlay(environment):
+    """The .env text with the generated overlay dropped from COMPOSE_FILE.
+
+    Returns None when there is nothing to change. Other lines are preserved.
+    """
+    lines, changed = [], False
+    separator = ":"
+    for line in environment.splitlines():
+        if line.startswith("COMPOSE_PATH_SEPARATOR="):
+            separator = line.split("=", 1)[1].strip() or ":"
+    for line in environment.splitlines():
+        if line.startswith("COMPOSE_FILE="):
+            files = line.split("=", 1)[1].split(separator)
+            kept = [name for name in files if Path(name).name != OVERLAY]
+            if kept != files:
+                changed = True
+                line = "COMPOSE_FILE=" + separator.join(kept)
+        lines.append(line)
+    if not changed:
+        return None
+    return "\n".join(lines) + ("\n" if environment.endswith("\n") else "")
+
+
+def read_registration(path):
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o022:
+        raise Refused(str(path) + " is not a root-owned registration")
+    registration = json.loads(path.read_bytes())
+    if registration.get("schema_version") != 1:
+        raise Refused(str(path) + " has an unknown registration version")
+    return registration
+
+
+def remove_one(key, registration, tailscale, iptables, docker, actions):
+    unit = "plurx-sharing-host-" + key + ".service"
+    run(["/usr/bin/systemctl", "disable", "--now", unit], check=False)
+    unit_path = UNITS / unit
+    if unit_path.exists():
+        unit_path.unlink()
+        actions.append("removed the " + unit + " worker")
+    marker = STATE / key / "serve-owned.json"
+    if marker.exists() and tailscale:
+        config = json.loads(run([tailscale, "serve", "status", "--json"]) or b"{}")
+        if serve_forwards_to_cinema(config):
+            run([tailscale, "serve", "--tcp=32443", "off"])
+            actions.append("removed the host Tailscale Serve rule for port 32443")
+        marker.unlink()
+    if iptables:
+        listing = run([iptables, "-w", "5", "-S", "DOCKER-USER"], check=False).decode("ascii", "replace")
+        for rule in guard_rules(listing):
+            run([iptables, "-w", "5", "-D", *rule])
+            actions.append("removed the egress guard rule for " + rule[2])
+    agent = AGENTS / key
+    if agent.exists():
+        shutil.rmtree(agent)
+    deploy = None
+    if docker and registration.get("container"):
+        try:
+            container = json.loads(run([docker, "--host", "unix:///var/run/docker.sock", "inspect", registration["container"]]))[0]
+            deploy = Path(container["Config"]["Labels"]["com.docker.compose.project.working_dir"])
+        except (Refused, ValueError, KeyError, IndexError, TypeError):
+            deploy = None
+    if deploy is not None:
+        env_path = deploy / ".env"
+        if env_path.is_file():
+            updated = without_overlay(env_path.read_text())
+            if updated is not None:
+                metadata = env_path.stat()
+                temporary = env_path.with_name(".env.uninstall-sharing-host")
+                temporary.write_text(updated)
+                os.chown(temporary, metadata.st_uid, metadata.st_gid)
+                os.chmod(temporary, stat.S_IMODE(metadata.st_mode))
+                os.replace(temporary, env_path)
+                actions.append("dropped " + OVERLAY + " from COMPOSE_FILE in " + str(env_path))
+        overlay = deploy / OVERLAY
+        if overlay.exists():
+            overlay.unlink()
+            actions.append("deleted " + str(overlay))
+    data_dir = registration.get("data_dir")
+    leftover = None
+    if data_dir:
+        report = Path(data_dir) / "sharing-host" / "report.json"
+        if report.exists() and report.lstat().st_uid == 0:
+            report.unlink()
+        # The running container still mounts this file until it is recreated.
+        node_config = Path(data_dir) / "sharing-host" / "node.toml"
+        if node_config.exists():
+            leftover = node_config
+    return deploy, leftover
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.parse_args(argv)
+    if sys.platform != "linux":
+        raise Refused("The sharing host component only ever existed on Linux Docker hosts.")
+    if not REGISTRATIONS.is_dir():
+        print("No Cinema sharing host component is installed here. Nothing to remove.")
+        return 0
+    if os.geteuid() != 0:
+        os.execv("/usr/bin/sudo", ["sudo", "--", "/usr/bin/python3", str(Path(__file__).resolve())])
+    tailscale = trusted_program(["/usr/bin/tailscale", "/usr/local/bin/tailscale"])
+    iptables = trusted_program(["/usr/sbin/iptables", "/sbin/iptables"])
+    docker = trusted_program(["/usr/bin/docker", "/usr/local/bin/docker"])
+    actions, deployments, leftovers = [], set(), []
+    for path in sorted(REGISTRATIONS.glob("*.json")):
+        key = path.stem
+        if not KEY.fullmatch(key):
+            continue
+        registration = read_registration(path)
+        deploy, leftover = remove_one(key, registration, tailscale, iptables, docker, actions)
+        if deploy is not None:
+            deployments.add(deploy)
+        if leftover is not None:
+            leftovers.append(leftover)
+        path.unlink()
+        actions.append("removed registration " + str(path))
+    run(["/usr/bin/systemctl", "daemon-reload"], check=False)
+    if not any(REGISTRATIONS.iterdir()):
+        REGISTRATIONS.rmdir()
+    for action in actions:
+        print("- " + action)
+    print("Installation backups are kept in " + str(STATE) + ".")
+    for deploy in sorted(deployments):
+        print("Recreate Cinema without the old sharing bridge: cd " + shlex.quote(str(deploy)) + " && docker compose up -d")
+    for leftover in leftovers:
+        print("After that, delete the old bridge config " + shlex.quote(str(leftover)) + ".")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (Refused, OSError, ValueError) as error:
+        print("The sharing host component was not fully removed: " + str(error), file=sys.stderr)
+        sys.exit(1)
