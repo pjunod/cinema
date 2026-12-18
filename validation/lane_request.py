@@ -4,8 +4,14 @@
 `validation.ci_scope` prints (`key=value`) on stdin and writes them back for
 `$GITHUB_OUTPUT`, adding:
 
-* `preflight`, `worker_control` and `rust_units`: `true` (the workflow ANDs
-  them with `lane_requested`; the Rust unit selector decides per crate);
+* `preflight` and `rust_units`: `true` (the workflow ANDs them with
+  `lane_requested`; the Rust unit selector decides per crate);
+* `worker_control`: whether the PR's `base...head` diff touches an input of the
+  production worker controller proof (validation/worker_control_scope.py;
+  `true` whenever that cannot be known). The proof job runs only when it is
+  `true`, so an unaffected PR never queues on the heavy pool, and the
+  promotion gate then requires that job to have been skipped, not passed;
+  when it is `true` the gate requires the proof to succeed;
 * `lane_requested`: `true` only on a pull request label event of a ready PR
   whose labels include `lane`.
 
@@ -31,7 +37,7 @@ import sys
 
 LABEL = 'lane'
 LABEL_ACTIONS = frozenset({'labeled', 'label_updated'})
-ALWAYS_ON = ('preflight', 'worker_control', 'rust_units')
+ALWAYS_ON = ('preflight', 'rust_units')
 
 
 def label_names(pull: dict) -> list[str]:
@@ -50,12 +56,15 @@ def requested(event: dict) -> bool:
             and LABEL in label_names(pull))
 
 
-def scope(lines: list[str], event: dict) -> list[str]:
+def scope(lines: list[str], event: dict, worker_control_affected=None) -> list[str]:
     values = dict(line.split('=', 1) for line in lines if '=' in line)
     for output in ALWAYS_ON:
         # Rust tests can read files compile scope ignores; the unit selector
         # must see every requested run and no-ops on unchanged content keys.
         values[output] = 'true'
+    if worker_control_affected is None:
+        from validation.worker_control_scope import affected_by_event as worker_control_affected
+    values['worker_control'] = 'true' if worker_control_affected(event) else 'false'
     values['lane_requested'] = 'true' if requested(event) else 'false'
     return [f'{key}={value}' for key, value in values.items()]
 

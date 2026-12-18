@@ -164,6 +164,11 @@ jobs:
   worker_control_proof:
     name: production worker controller proof
     needs: scope
+    # Scope's `worker_control` says whether the PR's base...head diff touches a
+    # proof input (validation/worker_control_scope.py holds the one list, and
+    # every uncertainty selects the proof). An unaffected PR never queues here
+    # on the two-slot heavy pool; the promotion gate then requires this job to
+    # be skipped, and to succeed whenever `worker_control` is true.
     if: >-
       github.server_url != 'https://github.com' && (
       github.event.pull_request.draft == false && needs.scope.outputs.lane_requested == 'true' &&
@@ -217,36 +222,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Select affected worker controller proof inputs
-        id: worker-control-inputs
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          if [ -z "$PR_BASE_SHA" ] || [ -z "$PR_HEAD_SHA" ]; then
-            echo "pull request base/head SHA is missing" >&2
-            exit 1
-          fi
-          changed="$(git diff --name-only "$PR_BASE_SHA...$PR_HEAD_SHA")"
-          affected=false
-          while IFS= read -r path; do
-            case "$path" in
-              crates/plurx-worker-control/*|verification/worker-control/*|\
-              crates/plurxd-app/src/library_work.rs|crates/plurxd-app/src/library_work/env.rs|\
-              crates/plurxd/Cargo.toml|crates/plurxd-app/Cargo.toml|\
-              Cargo.toml|Cargo.lock|rust-toolchain.toml|\
-              scripts/check-worker-control|validation/worker_control_resume.py|\
-              .forgejo/workflows/main-fast-lane.yml)
-                affected=true
-                break
-                ;;
-            esac
-          done <<< "$changed"
-          printf 'affected=%s\n' "$affected" >> "$GITHUB_OUTPUT"
-          echo "Worker controller proof inputs affected: $affected"
       - name: Require the pinned image's proof prerequisites
-        if: steps.worker-control-inputs.outputs.affected == 'true'
         run: |
           set -euo pipefail
           python3 -c 'import platform, sys; assert sys.version_info[:3] == (3, 12, 15) and sys.platform == "linux" and platform.machine() == "x86_64"'
@@ -255,12 +231,10 @@ jobs:
           gcc -dumpfullversion
       - name: Prepare same-PR worker proof resumption
         id: worker-control-resume
-        if: steps.worker-control-inputs.outputs.affected == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -m validation.worker_control_resume
       - name: Cache the pinned worker controller toolchain
-        if: steps.worker-control-inputs.outputs.affected == 'true'
         env:
           PLURX_WORKER_CACHE_BASE: ${{ github.server_url }}/api/packages/noirr/generic/plurx-worker-control-toolchain
           PLURX_WORKER_CACHE_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -277,7 +251,6 @@ jobs:
             --output target/worker-control-tools/archives/kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz
           unset PLURX_WORKER_CACHE_TOKEN
       - name: Run the pinned production worker controller proof
-        if: steps.worker-control-inputs.outputs.affected == 'true'
         run: >-
           python3 scripts/check-worker-control full
           --cache-dir target/worker-control-tools
@@ -285,7 +258,7 @@ jobs:
           --resume-from "${{ steps.worker-control-resume.outputs.resume_dir }}"
           --provision
       - name: Attach worker proof resume provenance
-        if: always() && steps.worker-control-inputs.outputs.affected == 'true'
+        if: always()
         run: |
           set -euo pipefail
           output_dir="$GITHUB_WORKSPACE/target/verification/worker-control-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -294,7 +267,7 @@ jobs:
           test -s "$origin"
           cp -- "$origin" "$output_dir/resume-origin.json"
       - name: Preserve worker controller proof receipts and logs
-        if: always() && steps.worker-control-inputs.outputs.affected == 'true'
+        if: always()
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: worker-control-proof-${{ github.run_id }}-${{ github.run_attempt }}
@@ -876,6 +849,7 @@ jobs:
           STRUCTURE_RESULT: ${{ needs.structure.result }}
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
           WORKER_CONTROL_RESULT: ${{ needs.worker_control_proof.result }}
+          WORKER_CONTROL_REQUIRED: ${{ needs.scope.outputs.worker_control }}
           RUST_RESULT: ${{ needs.rust_compile.result }}
           RUST_UNITS_RESULT: ${{ needs.rust_units.result }}
           RUST_UNITS_REQUIRED: ${{ needs.scope.outputs.rust_units }}
@@ -905,10 +879,21 @@ jobs:
             false) ;;
             *) echo "Missing or invalid Rust unit scope: $RUST_UNITS_REQUIRED"; exit 1 ;;
           esac
-          if [ "$WORKER_CONTROL_RESULT" != success ]; then
-            echo "The required production worker controller proof ended with: $WORKER_CONTROL_RESULT"
-            exit 1
-          fi
+          # Scope selects the proof whenever the diff touches one of its inputs
+          # or cannot be read; only an unselected proof may be skipped.
+          case "$WORKER_CONTROL_REQUIRED" in
+            true)
+              if [ "$WORKER_CONTROL_RESULT" != success ]; then
+                echo "The required production worker controller proof ended with: $WORKER_CONTROL_RESULT"
+                exit 1
+              fi ;;
+            false)
+              if [ "$WORKER_CONTROL_RESULT" != skipped ]; then
+                echo "The unselected production worker controller proof ended with: $WORKER_CONTROL_RESULT"
+                exit 1
+              fi ;;
+            *) echo "Missing or invalid worker controller proof scope: $WORKER_CONTROL_REQUIRED"; exit 1 ;;
+          esac
           for result in \
             "$RUST_RESULT" "$RUST_UNITS_RESULT" "$WEB_RESULT" "$APPLE_RESULT" \
             "$ANDROID_RESULT"; do
