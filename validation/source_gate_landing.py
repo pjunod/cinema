@@ -20,6 +20,7 @@ from validation import python_unit_receipts as r
 from validation import qualification
 from validation import nextest_shard_continuation as nextest
 from validation import workspace_rust_partitions as partitions
+from validation import worker_control_scope
 
 WORKFLOW_SHA256 = '33f5e34f9805e81fa788178110f0c06dc5bfafcac8b6d506a6c6bf490591dfae'
 JOB_NAMES = {
@@ -64,19 +65,16 @@ def expected_paperwork(api, pull, binding, environment, root):
     return record
 
 
-WORKER_REQUIRED_PATHS = (
-    'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/plurxd/Cargo.toml',
-    'crates/plurxd-app/Cargo.toml',
-    'crates/plurxd-app/src/library_work.rs', 'crates/plurxd-app/src/library_work/env.rs',
-    'scripts/check-worker-control', 'validation/worker_control_resume.py',
-    'tests/operations/test_worker_control_runner.py',
+# The proof's own inputs (validation/worker_control_scope.py), its runner
+# test included. The workflow is compared separately, as its projected recipe.
+WORKER_REQUIRED_PATHS = tuple(
+    path for path in worker_control_scope.INPUT_FILES if path != worker_control_scope.WORKFLOW
 )
 
 
 def worker_input_identity(tree):
     governed = set(WORKER_REQUIRED_PATHS)
-    governed.update(path for path in tree.entries if path.startswith(
-        ('crates/plurx-worker-control/', 'verification/worker-control/')))
+    governed.update(path for path in tree.entries if path.startswith(worker_control_scope.INPUT_DIRECTORIES))
     r.require(all(path in tree.entries for path in governed), 'Missing governed worker proof input')
     return {path: tree.entries[path] for path in sorted(governed)}
 
@@ -212,6 +210,12 @@ def worker_proof(api, head, main, proof, root, repository, owner):
     worker_inputs_sha256 = require_unchanged_worker_inputs(head, main, proof['prior'], root)
     previous_jobs = api.pages(f"/actions/runs/{proof['run']}/jobs")
     worker = one_job(previous_jobs, 'production worker controller proof', proof['run'], repository, owner)
+    # The fast lane skips the proof when the PR's diff leaves its inputs alone
+    # (validation/worker_control_scope.py). A skipped proof carries nothing,
+    # and needs to: the identities above are already equal to current main's,
+    # which landed only with the proof whenever those inputs changed.
+    if worker['status'] == 'skipped':
+        return worker_inputs_sha256
     r.require(worker['status'] == 'success', 'Missing applicable production worker controller proof')
     worker_log = api.bytes(f"/actions/jobs/{worker['id']}/logs").decode()
     worker_task = nextest.units.TASK_LINE.search(worker_log[:4096])

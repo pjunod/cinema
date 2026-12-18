@@ -213,8 +213,9 @@ class WorkerControlInventoryTests(unittest.TestCase):
         interpreter = "crates/plurxd-app/src/library_work/env.rs"
         self.assertIn(interpreter, runner.GOVERNED)
         self.assertIn(interpreter, runner.PROOF_INPUTS)
-        workflow = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text(encoding="utf-8")
-        self.assertIn(interpreter, workflow)
+        # The fast lane's scope selects the proof from this one list.
+        from validation import worker_control_scope
+        self.assertTrue(worker_control_scope.is_input(interpreter))
 
     def test_exact_six_names_and_counts_are_required(self) -> None:
         self.assertEqual(runner.parse_inventory(inventory()), list(runner.HARNESSES))
