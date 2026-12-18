@@ -376,7 +376,9 @@ pub(crate) fn read_json(path: &Path) -> Result<serde_json::Value, SetupState> {
     {
         use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid has no pointer arguments or side effects.
-        if metadata.mode() & 0o022 != 0 || ![0, unsafe { libc::geteuid() }].contains(&metadata.uid()) {
+        if metadata.mode() & 0o022 != 0
+            || ![0, unsafe { libc::geteuid() }].contains(&metadata.uid())
+        {
             return Err(SetupState::Unavailable);
         }
     }
@@ -452,15 +454,27 @@ impl Cli {
     }
     async fn run(&self, args: &[&str]) -> Setup<Vec<u8>> {
         let full = self.args(args);
-        command(&self.program, &full.iter().map(String::as_str).collect::<Vec<_>>()).await
+        command(
+            &self.program,
+            &full.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await
     }
     async fn mutate(&self, args: &[&str]) -> Setup<Vec<u8>> {
         let full = self.args(args);
-        command_mutation(&self.program, &full.iter().map(String::as_str).collect::<Vec<_>>()).await
+        command_mutation(
+            &self.program,
+            &full.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await
     }
     async fn json(&self, args: &[&str]) -> Setup<serde_json::Value> {
         let full = self.args(args);
-        command_json(&self.program, &full.iter().map(String::as_str).collect::<Vec<_>>()).await
+        command_json(
+            &self.program,
+            &full.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await
     }
 }
 /// Run the host's Tailscale CLI.
@@ -904,9 +918,7 @@ async fn native_setup_with_program(
                 .map_err(|_| Failure::new(SetupState::Unavailable, MARKER_UNWRITABLE))?;
             cli.mutate(&["serve", "--bg", "--tcp=32443", "tcp://127.0.0.1:32444"])
                 .await?;
-            if serve_rule(&cli.json(&["serve", "status", "--json"]).await?)
-                != ServeRule::Ours
-            {
+            if serve_rule(&cli.json(&["serve", "status", "--json"]).await?) != ServeRule::Ours {
                 return Err(Failure::new(
                     SetupState::Unavailable,
                     format!("Tailscale accepted the private forward for port {PORT}, but its Serve status does not show it."),
@@ -1140,7 +1152,10 @@ async fn join(
         "--hostname={}",
         crate::sharing_node::hostname(&state.server_name, &state.node_id)
     );
-    if node.join_after.is_some_and(|after| std::time::Instant::now() < after) {
+    if node
+        .join_after
+        .is_some_and(|after| std::time::Instant::now() < after)
+    {
         return Err(Failure::new(
             SetupState::Pending,
             "Cinema's own Tailscale node could not join; it tries again shortly.",
@@ -1245,23 +1260,37 @@ async fn remember_device(
         if let Some(previous) = recorded.as_ref().and_then(|v| v["device"].as_str()) {
             tracing::warn!(%previous, %device, "Cinema's own Tailscale node now has a different device ID; was its data directory restored elsewhere?");
         }
-        if write_json(&path, &serde_json::json!({"device": device, "expiry_disabled": false})).is_err() {
+        if write_json(
+            &path,
+            &serde_json::json!({"device": device, "expiry_disabled": false}),
+        )
+        .is_err()
+        {
             return;
         }
     }
     // Tailscale reports an expiry only while one is set, so an expiry an
     // admin turned back on is turned off again (at most hourly).
     let disabled = seen.key_expiry.is_none();
-    if disabled || node.expiry_attempt.is_some_and(|at| at.elapsed() < EXPIRY_RETRY) {
+    if disabled
+        || node
+            .expiry_attempt
+            .is_some_and(|at| at.elapsed() < EXPIRY_RETRY)
+    {
         return;
     }
     node.expiry_attempt = Some(std::time::Instant::now());
     match crate::sharing_network::disable_key_expiry(state, &device).await {
         Ok(()) => {
             tracing::info!("key expiry disabled for Cinema's own Tailscale device");
-            let _ = write_json(&path, &serde_json::json!({"device": device, "expiry_disabled": true}));
+            let _ = write_json(
+                &path,
+                &serde_json::json!({"device": device, "expiry_disabled": true}),
+            );
         }
-        Err(code) => tracing::warn!(%code, "could not disable key expiry for Cinema's own Tailscale device; it must be signed in again when its key expires"),
+        Err(code) => {
+            tracing::warn!(%code, "could not disable key expiry for Cinema's own Tailscale device; it must be signed in again when its key expires")
+        }
     }
 }
 /// Whether an earlier release's host sharing component is still in place.
@@ -1333,7 +1362,12 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
                     Ok(now) => now,
                     Err(_) => enabled,
                 };
-                if enabled && !matches!(state.sharing.network.bind.to_string().as_str(), TARGET | "0.0.0.0:32444") {
+                if enabled
+                    && !matches!(
+                        state.sharing.network.bind.to_string().as_str(),
+                        TARGET | "0.0.0.0:32444"
+                    )
+                {
                     Err(Failure::new(
                         SetupState::NativeSetupRequired,
                         format!(
@@ -1391,7 +1425,10 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
                     .as_ref()
                     .and_then(|a| a.identity().login_name)
                     .unwrap_or_default();
-                if matches!(setup, SetupState::Ready | SetupState::Disabled | SetupState::Pending) {
+                if matches!(
+                    setup,
+                    SetupState::Ready | SetupState::Disabled | SetupState::Pending
+                ) {
                     tracing::info!(?mode, ?setup, %detail, %account, "sharing host setup changed");
                 } else {
                     tracing::warn!(?mode, ?setup, %detail, %account, "sharing host setup needs attention");
@@ -1408,7 +1445,11 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
             observation.key_expiry = seen.key_expiry;
             // Cinema's own node is the only route its sharing sockets have:
             // it is published only after the node is ready and its port checked.
-            let route = if setup == SetupState::Ready { seen.socks } else { None };
+            let route = if setup == SetupState::Ready {
+                seen.socks
+            } else {
+                None
+            };
             state.sharing.observe_host_setup(
                 observation,
                 address.map(|address| IpAddr::V4(address.ipv4)),
@@ -1632,9 +1673,16 @@ esac
         assert!(calls
             .lines()
             .all(|line| matches!(line, "status --json --peers=false" | "serve status --json")));
-        native_setup_with_program(directory.path(), false, &store, &mut None, false, &Cli::host(&program))
-            .await
-            .expect("disabled observation");
+        native_setup_with_program(
+            directory.path(),
+            false,
+            &store,
+            &mut None,
+            false,
+            &Cli::host(&program),
+        )
+        .await
+        .expect("disabled observation");
         assert_eq!(
             std::fs::read_to_string(directory.path().join("calls")).expect("calls"),
             calls
@@ -1878,12 +1926,23 @@ esac
     }
     #[test]
     fn own_node_cli_names_its_socket_before_every_command() {
-        let cli = Cli::own(Path::new("/usr/local/bin/tailscale"), PathBuf::from("/data/sharing-node/tailscaled.sock"));
+        let cli = Cli::own(
+            Path::new("/usr/local/bin/tailscale"),
+            PathBuf::from("/data/sharing-node/tailscaled.sock"),
+        );
         assert_eq!(
             cli.args(&["serve", "status", "--json"]),
-            ["--socket=/data/sharing-node/tailscaled.sock", "serve", "status", "--json"]
+            [
+                "--socket=/data/sharing-node/tailscaled.sock",
+                "serve",
+                "status",
+                "--json"
+            ]
         );
-        assert_eq!(Cli::host(Path::new("/usr/bin/tailscale")).args(&["status"]), ["status"]);
+        assert_eq!(
+            Cli::host(Path::new("/usr/bin/tailscale")).args(&["status"]),
+            ["status"]
+        );
     }
     #[test]
     fn own_node_sign_in_links_and_lock_state_are_read_narrowly() {
@@ -1891,7 +1950,11 @@ esac
             sign_in_link(&json!({"AuthURL":"https://login.tailscale.com/a/abc123"})).as_deref(),
             Some("https://login.tailscale.com/a/abc123")
         );
-        for url in ["https://evil.example/a/x", "https://login.tailscale.com/a/x y", ""] {
+        for url in [
+            "https://evil.example/a/x",
+            "https://login.tailscale.com/a/x y",
+            "",
+        ] {
             assert!(sign_in_link(&json!({"AuthURL":url})).is_none());
         }
         assert!(locked_out(&json!({"Health":["this node is locked out; it will not have connectivity until it is signed"]})).is_some());

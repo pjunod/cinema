@@ -16,7 +16,8 @@ use std::{
 
 /// The node's SOCKS5 listener. Fixed, so a squatter is detectable: the port
 /// is trusted only while this process's own child is what listens on it.
-pub(crate) const SOCKS: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 32445);
+pub(crate) const SOCKS: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 32445);
 /// The node's WireGuard UDP port. Fixed so that an owner whose path is not
 /// direct can publish this one port; nothing requires them to.
 const WIREGUARD_PORT: &str = "41641";
@@ -106,12 +107,14 @@ impl OwnNode {
             return Err("Cinema's own Tailscale node stopped and is restarting.".into());
         }
         let program = daemon_program().ok_or_else(|| {
-            "This Cinema image does not include Tailscale (tailscaled). Update the image.".to_owned()
+            "This Cinema image does not include Tailscale (tailscaled). Update the image."
+                .to_owned()
         })?;
         crate::sharing_host::private_directory(&self.directory)
             .and_then(|()| crate::sharing_host::private_directory(&self.state_directory()))
             .map_err(|_| {
-                "Cinema's own Tailscale node directory is missing or has unsafe permissions.".to_owned()
+                "Cinema's own Tailscale node directory is missing or has unsafe permissions."
+                    .to_owned()
             })?;
         let mut command = tokio::process::Command::new(program);
         command
@@ -129,7 +132,12 @@ impl OwnNode {
             &mut command,
             ChildWork::background("Cinema's own Tailscale node"),
         )
-        .map_err(|error| format!("Cinema's own Tailscale node could not start ({}).", error.kind()))?;
+        .map_err(|error| {
+            format!(
+                "Cinema's own Tailscale node could not start ({}).",
+                error.kind()
+            )
+        })?;
         tracing::info!("Cinema's own Tailscale node started");
         self.child = Some(child);
         self.started = Some(Instant::now());
@@ -173,9 +181,11 @@ fn socks_owned_by(pid: u32) -> bool {
         .filter_map(|entry| std::fs::read_link(entry.path()).ok())
         .filter_map(|target| target.to_str().map(str::to_owned))
         .collect();
-    listening
-        .iter()
-        .all(|inode| owned.iter().any(|target| *target == format!("socket:[{inode}]")))
+    listening.iter().all(|inode| {
+        owned
+            .iter()
+            .any(|target| *target == format!("socket:[{inode}]"))
+    })
 }
 #[cfg(not(target_os = "linux"))]
 fn socks_owned_by(_pid: u32) -> bool {
@@ -236,7 +246,10 @@ mod tests {
     #[test]
     fn hostnames_are_dns_labels_unique_per_node() {
         assert_eq!(
-            hostname("Living Room Cinema!", "0f3c9a2e-7b1d-4c55-9e0a-1234567890ab"),
+            hostname(
+                "Living Room Cinema!",
+                "0f3c9a2e-7b1d-4c55-9e0a-1234567890ab"
+            ),
             "cinema-living-room-cinema-0f3c9a2e"
         );
         assert_eq!(hostname("", "ABC"), "cinema-abc");
@@ -254,7 +267,10 @@ mod tests {
    1: 00000000:7EBD 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4343 1 0 100 0 0 10 0\n\
    2: 0100007F:7EBD 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 4444 1 0 100 0 0 10 0\n";
         assert_eq!(SOCKS.port(), 0x7EBD);
-        assert_eq!(listening_inodes(table, SOCKS.port()), vec!["4242".to_owned()]);
+        assert_eq!(
+            listening_inodes(table, SOCKS.port()),
+            vec!["4242".to_owned()]
+        );
         assert!(listening_inodes(table, 1).is_empty());
     }
 

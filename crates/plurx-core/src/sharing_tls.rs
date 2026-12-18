@@ -748,7 +748,9 @@ mod tests {
     /// CONNECT for `expected`, answer with `reply`, then echo one byte.
     async fn socks_fixture(expected: std::net::SocketAddr, reply: u8) -> std::net::SocketAddr {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("fixture listener");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fixture listener");
         let address = listener.local_addr().expect("fixture address");
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("fixture accept");
@@ -758,12 +760,17 @@ mod tests {
             stream.write_all(&[5, 0]).await.expect("method");
             let mut request = [0u8; 10];
             stream.read_exact(&mut request).await.expect("request");
-            let std::net::IpAddr::V4(ip) = expected.ip() else { panic!("v4 fixture") };
+            let std::net::IpAddr::V4(ip) = expected.ip() else {
+                panic!("v4 fixture")
+            };
             let mut want = vec![5, 1, 0, 1];
             want.extend_from_slice(&ip.octets());
             want.extend_from_slice(&expected.port().to_be_bytes());
             assert_eq!(request.to_vec(), want);
-            stream.write_all(&[5, reply, 0, 1, 127, 0, 0, 1, 0, 0]).await.expect("reply");
+            stream
+                .write_all(&[5, reply, 0, 1, 127, 0, 0, 1, 0, 0])
+                .await
+                .expect("reply");
             if reply == 0 {
                 let mut byte = [0u8; 1];
                 stream.read_exact(&mut byte).await.expect("payload");
@@ -778,24 +785,39 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let target: std::net::SocketAddr = "100.101.102.103:32443".parse().expect("target");
         let proxy = socks_fixture(target, 0).await;
-        let mut stream = connect_tcp(target, &PinnedEgress::OwnNode(proxy)).await.expect("connected");
+        let mut stream = connect_tcp(target, &PinnedEgress::OwnNode(proxy))
+            .await
+            .expect("connected");
         stream.write_all(b"x").await.expect("write");
         let mut echoed = [0u8; 1];
         stream.read_exact(&mut echoed).await.expect("echo");
         assert_eq!(&echoed, b"x");
         let refused = socks_fixture(target, 5).await;
         assert_eq!(
-            connect_tcp(target, &PinnedEgress::OwnNode(refused)).await.expect_err("refused").kind(),
+            connect_tcp(target, &PinnedEgress::OwnNode(refused))
+                .await
+                .expect_err("refused")
+                .kind(),
             ErrorKind::ConnectionRefused
         );
         // A stopped node and a non-loopback proxy both read as no private
         // source: never as a peer that is down, and never a direct socket.
-        let stopped = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("port");
+        let stopped = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("port");
         let stopped_address = stopped.local_addr().expect("address");
         drop(stopped);
-        for proxy in [stopped_address, "192.0.2.1:1080".parse().expect("public proxy")] {
-            let error = connect_tcp(target, &PinnedEgress::OwnNode(proxy)).await.expect_err("closed");
-            assert_eq!(DialFailure::from_connect(&error), DialFailure::NoPrivateSource);
+        for proxy in [
+            stopped_address,
+            "192.0.2.1:1080".parse().expect("public proxy"),
+        ] {
+            let error = connect_tcp(target, &PinnedEgress::OwnNode(proxy))
+                .await
+                .expect_err("closed");
+            assert_eq!(
+                DialFailure::from_connect(&error),
+                DialFailure::NoPrivateSource
+            );
         }
         assert!(bound_tcp_socket(target, &PinnedEgress::OwnNode(proxy)).is_err());
     }

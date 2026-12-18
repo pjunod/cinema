@@ -646,7 +646,10 @@ impl SharingManager {
     }
     /// The own node's control socket, when this Cinema runs one.
     pub(crate) fn own_node_socket(&self) -> Option<PathBuf> {
-        self.own_node_socket.read().expect("own node socket").clone()
+        self.own_node_socket
+            .read()
+            .expect("own node socket")
+            .clone()
     }
     pub(crate) fn observe_native_host(&self, native: bool) {
         self.native_host

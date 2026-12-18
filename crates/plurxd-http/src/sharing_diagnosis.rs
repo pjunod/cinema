@@ -312,10 +312,13 @@ async fn diagnose_with(
     let peers = async {
         let own_node = manager.own_node_socket();
         if manager.native_host() || own_node.is_some() {
-            tokio::time::timeout(Duration::from_secs(4), crate::sharing_host::visible_peers(own_node))
-                .await
-                .ok()
-                .flatten()
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                crate::sharing_host::visible_peers(own_node),
+            )
+            .await
+            .ok()
+            .flatten()
         } else {
             None
         }

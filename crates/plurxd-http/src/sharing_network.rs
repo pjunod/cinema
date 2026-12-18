@@ -136,7 +136,9 @@ fn join_key(reply: &Value) -> Result<Secret> {
         .filter(|key| {
             key.starts_with("tskey-auth-")
                 && key.len() <= 512
-                && !key.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                && !key
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
         })
         .map(Secret::from_cleartext)
         .ok_or("sharing_network_invalid_response")
@@ -164,9 +166,14 @@ pub(crate) async fn delete_device(state: &AppState, device: &str) -> Result<()> 
         return Err("sharing_network_invalid_response");
     }
     let token = token(state).await?;
-    request(&token, reqwest::Method::DELETE, &format!("device/{device}"), None)
-        .await
-        .map(|_| ())
+    request(
+        &token,
+        reqwest::Method::DELETE,
+        &format!("device/{device}"),
+        None,
+    )
+    .await
+    .map(|_| ())
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

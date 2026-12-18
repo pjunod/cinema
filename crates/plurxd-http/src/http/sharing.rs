@@ -1481,8 +1481,10 @@ async fn remove_own_node(
     let _owner = state.sharing.own_node_lock.lock().await;
     // The saved switch, read under the lock the setup loop also holds, and
     // the node observed stopped: turning sharing on cannot race the removal.
-    if !matches!(crate::sharing::enabled(state.store.as_ref()).await, Ok(false))
-        || state.sharing.status().host_setup.state != crate::sharing_host::SetupState::Disabled
+    if !matches!(
+        crate::sharing::enabled(state.store.as_ref()).await,
+        Ok(false)
+    ) || state.sharing.status().host_setup.state != crate::sharing_host::SetupState::Disabled
     {
         return Err(failure(StatusCode::CONFLICT, "sharing_own_node_enabled"));
     }
@@ -1509,7 +1511,10 @@ async fn remove_own_node(
         }
         _ => {}
     }
-    tracing::info!(device_removed, "Cinema's own Tailscale device removed from this node");
+    tracing::info!(
+        device_removed,
+        "Cinema's own Tailscale device removed from this node"
+    );
     Ok(Json(json!({"device_removed":device_removed})))
 }
 #[derive(Deserialize)]
