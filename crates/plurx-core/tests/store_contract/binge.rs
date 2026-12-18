@@ -41,17 +41,24 @@ async fn wire<S: JellyfinIdentityStore + ?Sized>(store: &S, user: i64) -> String
         .to_string()
 }
 
-/// `refs` with each user's live wire id (allocated if missing), as
-/// `merge_holder_refs` takes them.
+/// `refs` with each user's live wire id (allocated if missing; empty for
+/// a user that does not exist), as `merge_holder_refs` takes them.
 async fn wired<S: JellyfinIdentityStore + ?Sized>(
     store: &S,
     refs: &[BingeHolderRef],
 ) -> Vec<WiredHolderRef> {
     let mut out = Vec::new();
     for holder in refs {
+        let wire_id = store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[holder.user_id])
+            .await
+            .expect("user wire id")
+            .pop()
+            .map(|id| id.wire_id.to_string())
+            .unwrap_or_default();
         out.push(WiredHolderRef {
             holder: holder.clone(),
-            wire_id: wire(store, holder.user_id).await,
+            wire_id,
         });
     }
     out
@@ -3028,7 +3035,9 @@ async fn the_holder_reconcile_catches_up_and_refreshes_a_day_old_hold() {
             .binge_member_activate(41, cy, FROM, 20)
             .await
             .expect("cy"));
-        let now = unix_now();
+        // Three days back, so every reconcile below, a day and two later,
+        // is still in the past and the rows it queues are due now.
+        let now = unix_now() - 3 * 86_400;
         for user in [ash, cy] {
             store
                 .put_progress_at(user, episode, 60_000, Some(100_000), Some(now - 100))
