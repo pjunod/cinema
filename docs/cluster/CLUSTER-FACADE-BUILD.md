@@ -437,8 +437,8 @@ should-fix findings, all taken.
   every (file, class) pin, `EXEMPT`, the name lists and `NOT_CLUSTER`.
 - **S3** It fails, not passes, when CI or a named base cannot resolve the
   base, and it is a paperwork rule: the fast lane's `paperwork` job runs it
-  against the pull request's base (`--base "$PR_BASE_SHA"`). A branch
-  behind a `main` whose pins fell since reads as loosened: rebase it.
+  against the merge base, and checks that the merge with `main`'s tip is no
+  looser than the tip. A branch behind a `main` that tightened since passes.
 - **S4** Migrated code asks `role().is_clustered()` instead of
   `state.membership.is_replicated()`, and fixtures replace the manager and
   the facade together (`AppState::replace_membership`).

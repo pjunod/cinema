@@ -49,10 +49,10 @@ you already own into continuous channels.
 
 ## Make the room your own.
 
-Three web layouts, Classic, Catalog, and Theater, in light, dark, or system
-appearance. Themes run from noirr to a proper green-on-black Terminal.
+Five web layouts, Classic, Catalog, Theater, Meridian, and Marquee, in light,
+dark, or system appearance. Themes run from noirr to a proper green-on-black Terminal.
 
-<img src="docs/img/readme/looks.webp" width="100%" alt="The Catalog and Theater layouts and the Terminal theme">
+<img src="docs/img/readme/looks.webp" width="100%" alt="The Catalog, Theater, Meridian, and Marquee layouts and the Terminal theme">
 
 ## And the rest of the house
 

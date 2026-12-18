@@ -1,6 +1,6 @@
 # Streaming path map and start times
 
-**Status:** open · **Owner:** Claude (effort E-1632026A9A) · **Reading:** 2026-12-10
+**Status:** open · **Effort:** E-1632026A9A · **Latest fleet reading:** 2026-12-17
 
 Every path a title can take from Play to a picture, what selects each one, how
 long each takes on the fleet, and which are broken or off their intended path.
@@ -8,12 +8,13 @@ The rule-by-rule inventory of each fork is in
 [PLAYBACK.md](../PLAYBACK.md#routing-inventory--every-fork-has-one-owner-and-one-regression-pin);
 this page is the view across them. The target is a first frame within 3 s.
 
-The numbers are 821 starts from shipped clients between 26 November and
-10 December 2026, read from `GET /api/v1/activity/starts` at main `a793afb9c`.
-Take the reading again with:
+The initial reading covers 821 starts from shipped clients between 26 November
+and 10 December 2026 at main `a793afb9c`. The December 17 reading in §3.4
+adds first-playlist timing. Both use `GET /api/v1/activity/starts`.
+The benchmark reads `PLURX_ADMIN_TOKEN` from its environment.
 
 ```
-PLURX_ADMIN_TOKEN=… scripts/start-matrix --base http://media1:32400 --days 14
+scripts/start-matrix --base http://media1:32400 --days 14
 ```
 
 `--save FILE` keeps a reading and its fleet coverage. `--compare FILE` prints
@@ -67,7 +68,7 @@ A start is four choices in a row. Each row of the tables is one choice and what 
 | Engine | Picked when | What must exist before the first picture |
 |---|---|---|
 | Indexed copy (`vod`) | a fragment index matches this source and this output recipe | nothing; the whole playlist exists, first segment is cut on request |
-| Rolling copy | an explicit live request, a preferred native FEL or browser HDR10 split route, or an index attempt that declined (`vod_index_pending`, `hevc_configuration_unverified`, `vod_index_unavailable`, `vod_source_unsupported`, cadence or geometry unknown) | produced media: 16 s for hls.js, **48 s for every native player** (Apple app, Android app, Safari native) |
+| Rolling copy | an explicit live request, a preferred native FEL or browser HDR10 split route, or an index attempt that declined (`vod_index_pending`, `hevc_configuration_unverified`, `vod_index_unavailable`, `vod_source_unsupported`, cadence or geometry unknown) | produced media: 16 s for hls.js, **48 s for native HLS** (Apple app, Android app, Safari native), or the [mpv reload budget](MPV-LIVE-STARTUP.md) when requested |
 | Indexed encode | transcode verdict, encoded-VOD available | first 2 s segment; a 5 s held-source probe is paid per start |
 | Rolling encode | encoded-VOD declined | 2 segments and 4 s of media; hardware start has 12 s before software takes over |
 | Completed cache | an identical finished encode exists | nothing |
@@ -128,6 +129,35 @@ A start is four choices in a row. Each row of the tables is one choice and what 
 | No report reached the node (`unobserved`) | 134 |
 | Client reported failure | 22 |
 
+### 3.4 First rolling playlist and first frame (17 December)
+
+Activity returned 172 starts over four days with every advertised member
+answering. All three voters reported build `fe6439fad9`, which includes the
+first-playlist instrumentation. The learner's direct build read returned 503.
+Of 64 rolling starts, 58 recorded when the server first had a playlist to serve.
+
+| Startup policy | Publication samples | First playlist p50 / p90 | Median media in first playlist | Median bytes in first playlist |
+|---|---:|---:|---:|---:|
+| Native | 47 | 6.315 s / 26.883 s | 50 s | 62.3 MB |
+| hls.js | 10 | 3.329 s / 4.082 s | 20 s | 77.4 MB |
+| mpv | 1 | 2.066 s / 2.066 s | 33.492 s | 87.7 MB |
+
+| Client | Starts with both timings | First playlist p50 | First frame p50 | Median per-start remainder |
+|---|---:|---:|---:|---:|
+| Apple TV | 6 of 17 | 23.215 s | 24.042 s | 0.827 s |
+| iOS | 7 of 30 | 16.408 s | 17.074 s | 1.216 s |
+| Web (hls.js) | 8 of 10 | 3.329 s | 4.091 s | 0.893 s |
+| Linux (mpv) | 0 of 1 | — | — | — |
+
+Most of the wait in the measured Apple pairs was before playlist availability.
+The paired Apple TV median sum of reported create phases was 0.918 s. The
+remainder subtracts each start's server interval from its reported first-frame
+time, so it includes work before create and after publication, such as client
+and network time. Apple TV and iOS had 34 publication samples without a
+first-frame report, which limits how far the paired results can be generalized.
+The two paired Apple TV HEVC HDR10 starts reached first frame at 40.051 s
+and 50.179 s.
+
 ## 4. Broken or not on the intended path
 
 Ordered by measured cost.
@@ -140,8 +170,8 @@ Ordered by measured cost.
    shorter window), so the window itself should not be shortened; the defect is that first
    plays reach it at all.
 
-   The window is about nine of those 21 seconds. A controlled reading on 2026-12-10 timed
-   cold starts of unindexed 1080p SDR titles (H.264 and HEVC) from the create request to
+   A controlled reading on 2026-12-10 timed cold starts of unindexed 1080p
+   SDR titles (H.264 and HEVC) from the create request to
    the first media playlist with a segment. Each title was started once, so no start could
    reuse another's output:
 
@@ -187,11 +217,14 @@ Ordered by measured cost.
 2. **The index does not exist for most of the library at first play.** 58 of the titles
    started in the window were served only or first by the rolling writer. Plan lanes A1
    (first play produces the index) and C1/C3 (queue coverage) are still open.
-3. **Indexed titles still fall to the rolling writer.** 14 HDR titles alternate
-   (for example `VVVVVRRVVVV`), and 11 titles show an index yet only rolling starts. The
-   start row does not record why the index declined, so these cannot be attributed today.
-   Likely candidates from the code: a different output recipe (`aac`, split audio, DV
-   conversion) than the one indexed, or a recipe change at deploy retiring the index.
+3. **Titles shown as indexed can have used the rolling writer.** The initial
+   reading had 14 HDR titles alternating between indexed and rolling starts.
+   In the December 17 reading, 59 of 64 rolling starts recorded
+   `vod_index_pending`. Activity showed the title as indexed at read time for
+   39 of those 59. The ingress looks up that index badge when reading the
+   history. A title can complete indexing after its start, and a playback
+   request can need a different recipe. The current badge does not distinguish
+   these cases.
 4. **Android direct play takes about 10 s** (20 reports, 18 over 3 s, mostly resumes of
    DV P8). Direct is meant to be the fastest path. Candidates: TV display-mode match
    (up to 2 s), serial detail then decision, Media3 seeking an MKV without a seek index.
@@ -222,7 +255,8 @@ change deployed; older rolling rows read `not recorded`.
 | Still missing | Consequence |
 |---|---|
 | Engine facts for a session another node owns | the row has a route but no engine or rolling reason |
-| No time-to-first-segment on the server | server and client shares of a slow start cannot be separated |
-| The Linux player reports no first frame | 15 of 15 starts unobserved |
-| 16% of starts unobserved, reports land on another node | thin samples for iOS and tvOS |
-| No budget is enforced anywhere on fleet start time | regressions are found by eye |
+| Client milestones before create and after first playlist | the paired remainder includes client and network work without timing each phase |
+| First-frame reports from the Linux player | all 15 Linux starts in the initial reading were unobserved |
+| Reports for every Apple start | 13 of 47 native starts with a recorded publication had a pair in the latest reading |
+| Exact index availability when the start was routed | current badge and historical reason can differ |
+| Enforced fleet start-time budget | the benchmark exposes paths over 3 s for review |

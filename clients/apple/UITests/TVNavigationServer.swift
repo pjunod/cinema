@@ -1,4 +1,4 @@
-#if os(tvOS)
+#if os(tvOS) || os(iOS)
 import Network
 import Foundation
 
@@ -96,7 +96,7 @@ final class TVNavigationServer: @unchecked Sendable {
             if plainPath == "/api/v1/live-tv/sessions/fixture-live/master.m3u8" || (plainPath.hasPrefix("/api/v1/live-tv/sessions/fixture-live/navigation-live") && plainPath.hasSuffix(".ts")) {
                 let filename = plainPath.hasSuffix("master.m3u8") ? "navigation-live.m3u8" : String(plainPath.split(separator: "/").last!)
                 let ext = (filename as NSString).pathExtension
-                let asset = Bundle(for: TVNavigationTests.self).url(forResource: (filename as NSString).deletingPathExtension, withExtension: ext)!
+                let asset = Bundle(for: TVNavigationServer.self).url(forResource: (filename as NSString).deletingPathExtension, withExtension: ext)!
                 let body = try! Data(contentsOf: asset)
                 let mime = ext == "ts" ? "video/mp2t" : "application/vnd.apple.mpegurl"
                 var response = Data("HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
@@ -113,7 +113,7 @@ final class TVNavigationServer: @unchecked Sendable {
     }
 
     private func serveVideo(_ connection: NWConnection, headers: String) {
-        let url = Bundle(for: TVNavigationTests.self).url(forResource: "navigation", withExtension: "mp4")!
+        let url = Bundle(for: TVNavigationServer.self).url(forResource: "navigation", withExtension: "mp4")!
         let video = try! Data(contentsOf: url)
         let rangeLine = headers.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("range:") }
         var start = 0
@@ -214,7 +214,7 @@ final class TVNavigationServer: @unchecked Sendable {
                      "delivery": ["mode": "direct", "url": sharedBase + "/direct"],
                      "source": ["container": "mp4", "hdr": "sdr"], "audio": [], "subtitles": [], "delivered_dynamic_range": "sdr"]
         case sharedBase + "/hls/sessions":
-            let media = Bundle(for: TVNavigationTests.self).url(forResource: "navigation", withExtension: "mp4")!
+            let media = Bundle(for: TVNavigationServer.self).url(forResource: "navigation", withExtension: "mp4")!
             value = ["presentation": "direct", "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
                      "url": sharedBase + "/direct?session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "length": (try! Data(contentsOf: media)).count, "mime": "video/mp4"]
         case "/api/v1/dvr/status":

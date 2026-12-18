@@ -200,6 +200,21 @@ class RendererCapability(unittest.TestCase):
             capable = mpv.native_dovi_capable("/chosen/mpv")
         return capable, run
 
+    def test_pipewire_output_is_read_from_the_driver_list(self):
+        listing = "Available audio outputs:\n  pipewire        PipeWire audio output\n  pulse           PulseAudio audio output\n"
+        with mock.patch.object(mpv.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, stdout=listing)) as run:
+            self.assertTrue(mpv.pipewire_output("/chosen/mpv"))
+        self.assertEqual(run.call_args.args[0], ["/chosen/mpv", "--no-config", "--ao=help"])
+        # mpv 0.34 has no PipeWire output; a failed or missing probe is not one.
+        for result in (subprocess.CompletedProcess([], 0, stdout="Available audio outputs:\n  pulse  PulseAudio\n"),
+                       subprocess.CompletedProcess([], 1, stdout=listing), OSError("missing"),
+                       subprocess.TimeoutExpired("mpv", 3)):
+            with self.subTest(result=result), mock.patch.object(
+                    mpv.subprocess, "run",
+                    **({"side_effect": result} if isinstance(result, Exception) else {"return_value": result})):
+                self.assertFalse(mpv.pipewire_output("/chosen/mpv"))
+
     def test_compiled_capability_marker_enables_native_dolby_vision(self):
         capable, run = self.probe("mpv v0.42.0\nList of enabled features: lua native-dovi-api-1 vulkan\n")
         self.assertTrue(capable)
@@ -351,6 +366,8 @@ class PrivateBuild(unittest.TestCase):
             "plurx-player usr/bin/",
             "plurx-player.desktop usr/share/applications/",
             "plurx_player/scripts/*.lua usr/lib/plurx-player/plurx_player/scripts/",
+            "plurx-setup.desktop usr/share/applications/",
+            "plurx_player/checks/* usr/lib/plurx-player/plurx_player/checks/",
         ])
         verify = read("packaging/verify-in-container.sh")
         self.assertIn('dpkg-query -L plurx-player', verify)

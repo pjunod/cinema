@@ -1,7 +1,0 @@
-[[fixes]]
-id = "linux-player.route-ownership"
-commits = ["fd08851d91a6f630c8289e2030ed738899c23d63"]
-source = "clients/linux-player/plurx_player/playback.py"
-source_anchor = "def route_superseded(self, route_key):"
-test = "clients/linux-player/tests/test_audio_route.py"
-test_anchor = "def test_reversed_route_at_restart_restores_incumbent_without_refusal(self):"

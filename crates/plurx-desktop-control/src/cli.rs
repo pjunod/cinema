@@ -536,7 +536,7 @@ fn recovery_hint() -> Option<String> {
     if journal.installation_id != installation.installation_id || journal.terminal() {
         return None;
     }
-    if !supports_native_recovery(&installation, &journal) {
+    if !transaction::native_recoverable(&installation, &journal) {
         return Some(format!(
             "Transaction {} at {:?} requires manual inspection before the upgrade can continue.",
             journal.transaction_id, journal.phase
@@ -551,21 +551,6 @@ fn recovery_hint() -> Option<String> {
     ))
 }
 
-fn supports_native_recovery(
-    installation: &InstallationV1,
-    journal: &transaction::JournalV1,
-) -> bool {
-    use transaction::Phase;
-    match journal.phase {
-        Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop => true,
-        Phase::Restoring => {
-            journal.operation == Operation::Upgrade
-                && installation.last_transaction_id.as_deref() == Some(&journal.transaction_id)
-        }
-        Phase::Installing => journal.rollback == crate::update::Rollback::BinaryCompatible,
-        _ => false,
-    }
-}
 pub fn emit(result: Result<ControlResultV1>) -> i32 {
     emit_response(result, false)
 }

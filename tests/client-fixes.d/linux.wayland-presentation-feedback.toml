@@ -1,0 +1,7 @@
+[[fixes]]
+id = "linux.wayland-presentation-feedback"
+commits = ["94c7eb407ac2f69a3d00a7c37b49fea337deacc3"]
+source = "clients/linux-player/plurx_player/wayland_presentation.py"
+source_anchor = "outputs.add((output, output_generation[output]))"
+test = "clients/linux-player/tests/test_wayland_presentation.py"
+test_anchor = "def test_output_release_during_feedback_does_not_join_reused_id(self):"

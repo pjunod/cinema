@@ -971,7 +971,6 @@ pub(crate) struct DvrSink {
     /// `[capture_start, capture_end)`. Bytes outside it belong to a different
     /// programme and are simply not written here.
     pub(crate) window: (i64, i64),
-    pub(crate) base: PathBuf,
     /// The fan-out owns only this bounded queue. The writer task is the sole
     /// owner of the file, so a slow filesystem can never stall the tuner read.
     writer: std::sync::Mutex<Option<SinkQueue>>,
@@ -1344,12 +1343,6 @@ pub struct DvrObservationSnapshot {
     pub storage_free_bytes: Option<u64>,
 }
 
-impl DvrSink {
-    fn final_path(&self) -> PathBuf {
-        final_path(&self.base)
-    }
-}
-
 fn reserve_sink_queue_bytes(queued: &AtomicU64, bytes: usize) -> bool {
     reserve_queue_bytes(queued, bytes, DVR_SINK_QUEUE_BYTES)
 }
@@ -1708,12 +1701,9 @@ pub struct DvrActivity {
     pub title: String,
     pub channel_number: String,
     pub channel_name: String,
-    pub owner_node_id: String,
-    pub rule_name: Option<String>,
     pub bytes: u64,
     pub seconds_left: i64,
     pub percent: Option<u8>,
-    pub path: Option<String>,
 }
 
 impl LiveTvManager {
@@ -1842,12 +1832,9 @@ impl LiveTvManager {
                     title: sink.title.clone(),
                     channel_number: transport.channel.guide_number.clone(),
                     channel_name: transport.channel.guide_name.clone(),
-                    owner_node_id: self.node_id.clone(),
-                    rule_name: None,
                     bytes: sink.bytes.load(Ordering::Relaxed),
                     seconds_left: (end - now).max(0),
                     percent: u8::try_from(elapsed.saturating_mul(100) / span).ok(),
-                    path: sink.final_path().to_str().map(str::to_owned),
                 });
             }
         }
@@ -3191,7 +3178,6 @@ impl LiveTvManager {
             title: row.title.clone(),
             attempt,
             window: (row.capture_start, row.capture_end),
-            base: base.clone(),
             writer: std::sync::Mutex::new(None),
             writer_task: OriginalTask::default(),
             bytes: AtomicU64::new(0),
@@ -3449,7 +3435,7 @@ impl LiveTvManager {
             sink.observation
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .begin_finishing(unix_seconds().saturating_mul(1_000));
+                .begin_finishing(super::resource::now_ms());
             found = true;
         }
         found
@@ -3595,7 +3581,7 @@ impl LiveTvManager {
         patch: DvrStatePatch,
         fence_generation: Option<i64>,
     ) -> Result<bool, LiveTvError> {
-        let now_ms = unix_seconds().saturating_mul(1000);
+        let now_ms = super::resource::now_ms();
         let (kind, actionable) = match (&patch, to) {
             (DvrStatePatch::Started { .. }, _) => ("attempt_started", false),
             // A successful reattach resolves an interruption. The earlier
@@ -4540,7 +4526,7 @@ pub async fn dvr_progress_loop(manager: Arc<LiveTvManager>, shutdown: Cancellati
             )) => {}
         }
         let activities = manager.recording_activities();
-        let now_ms = unix_seconds().saturating_mul(1000);
+        let now_ms = super::resource::now_ms();
         for activity in activities {
             if last.get(&activity.recording_id) == Some(&activity.bytes) {
                 continue;

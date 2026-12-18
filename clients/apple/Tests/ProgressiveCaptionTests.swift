@@ -429,11 +429,18 @@ final class ProgressiveCaptionTests: XCTestCase {
         XCTAssertTrue(layer.playerItem === first)
         var animation = try XCTUnwrap(layer.sublayers?.first?.animation(forKey: "caption-visibility"))
         XCTAssertEqual(animation.beginTime - AVCoreAnimationBeginTimeAtZero, 4, accuracy: 0.0001)
+        XCTAssertFalse(animation.isRemovedOnCompletion)
+        XCTAssertEqual(animation.fillMode, .removed)
+        XCTAssertEqual(animation.duration, 3, accuracy: 0.0001)
+        XCTAssertEqual(layer.sublayers?.first?.opacity, 0)
+        let previous = layer
         view.applyCaptionWindow(.init(revision: 2, baseMs: 63000, offsetMs: 250, cues: [cue]), to: second)
+        XCTAssertNil(previous.superlayer)
         layer = try XCTUnwrap(view.layer.sublayers?.compactMap { $0 as? AVSynchronizedLayer }.first)
         XCTAssertTrue(layer.playerItem === second)
         animation = try XCTUnwrap(layer.sublayers?.first?.animation(forKey: "caption-visibility"))
         XCTAssertEqual(animation.beginTime - AVCoreAnimationBeginTimeAtZero, 1.25, accuracy: 0.0001)
+        XCTAssertFalse(animation.isRemovedOnCompletion)
         view.applyCaptionWindow(nil, to: nil)
         XCTAssertTrue(view.layer.sublayers?.compactMap { $0 as? AVSynchronizedLayer }.isEmpty ?? true)
     }
@@ -488,6 +495,19 @@ final class ProgressiveCaptionTests: XCTestCase {
         let original = SubtitleRenditionOption(languageTag: "en", displayName: "English · English")
         let numbered = SubtitleRenditionOption(languageTag: "en", displayName: "English · English (2)")
         let stored = SubtitleRenditionOption(languageTag: "en", displayName: "English · English (3)")
+        let localized = SubtitleRenditionOption(languageTag: "en", displayName: "English",
+                                               authoredTitles: [stored.displayName])
+        let misleading = SubtitleRenditionOption(languageTag: "en", displayName: stored.displayName,
+                                                authoredTitles: [original.displayName])
+        XCTAssertEqual(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [misleading, localized]), 1)
+        XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [localized, stored]))
+        XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [misleading], exact: true))
+        var ambiguous = localized
+        ambiguous.authoredTitles.append(original.displayName)
+        XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [ambiguous]))
+        var german = localized
+        german.languageTag = "de"
+        XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [german]))
         XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [original]))
         XCTAssertEqual(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [stored, original]), 0)
         XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [original, numbered], exact: true))

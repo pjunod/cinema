@@ -62,6 +62,7 @@ internal data class SentStream(
                         height = video.numberValue("height")?.takeIf { it.value > 0 },
                         dynamicRange = video.textValue("dynamic_range"),
                         dolbyVisionProfile = video.numberValue("dolby_vision_profile")?.takeIf { it.value > 0 },
+                        hdr10plus = video.textValue("hdr10plus")?.takeIf { Hdr10PlusDelivery.normalized(it.value) != null },
                         bitrateBps = video.numberValue("bitrate_bps")?.takeIf { it.value > 0 },
                         frameRate = video.frameRate("frame_rate"),
                     )
@@ -127,11 +128,18 @@ internal data class SentVideo(
     val dynamicRange: SentValue<String>? = null,
     /** The Dolby Vision profile the sent bytes carry, when Dolby Vision is kept or converted. */
     val dolbyVisionProfile: SentValue<Long>? = null,
+    /**
+     * Whether the sent bytes carry HDR10+ metadata, beside [dynamicRange] the
+     * way [dolbyVisionProfile] sits beside `"dolby_vision"`: see
+     * [Hdr10PlusDelivery]. A value this client does not know is dropped, so it
+     * reads as not reported.
+     */
+    val hdr10plus: SentValue<String>? = null,
     val bitrateBps: SentValue<Long>? = null,
     val frameRate: SentValue<SentFrameRate>? = null,
 ) {
     val copies: Boolean get() = action?.value == "copy"
-    val values: List<SentValue<*>> get() = listOfNotNull(action, codec, profile, width, height, dynamicRange, dolbyVisionProfile, bitrateBps, frameRate)
+    val values: List<SentValue<*>> get() = listOfNotNull(action, codec, profile, width, height, dynamicRange, dolbyVisionProfile, hdr10plus, bitrateBps, frameRate)
 }
 
 internal data class SentAudio(

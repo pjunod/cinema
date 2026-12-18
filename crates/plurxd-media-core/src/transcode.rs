@@ -144,7 +144,7 @@ pub use planning::unverified_hevc_copy_enabled;
 use planning::*;
 // split: end planning
 
-pub const ADMISSION_POLL: Duration = Duration::from_millis(250);
+pub use plurxd_admission::request_helpers::ADMISSION_POLL;
 const SCRATCH_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 const SCRATCH_SAMPLE_MAX_AGE: Duration = Duration::from_secs(45);
 const CACHE_OFFER_VERDICT_TTL: Duration = Duration::from_secs(30);

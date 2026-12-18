@@ -173,6 +173,17 @@ pub(super) async fn start(
         *cursor = next;
         return Ok(None);
     };
+    // Either scan can go first. Both must leave the shared reader
+    // available when a requested subtitle job is due on this source.
+    if !state
+        .store
+        .scans_behind_subtitles(&[file.id], &state.node_id, super::now_ms())
+        .await?
+        .is_empty()
+    {
+        *cursor = next;
+        return Ok(None);
+    }
     let Some(probe_pipeline) = plurx_core::scan::probe::pipeline_digest().await else {
         return Ok(None);
     };

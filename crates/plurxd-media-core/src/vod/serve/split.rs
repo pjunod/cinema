@@ -472,7 +472,7 @@ pub(super) fn split_copy_presentation(
     }
     let default = requested_audio
         .filter(|index| soundtracks.iter().any(|track| track.source_index == *index))
-        .or_else(|| soundtracks.first().map(|track| track.source_index))
+        .or_else(|| soundtracks.iter().map(|track| track.source_index).min())
         .ok_or_else(|| VodError::ProducerFailed("split copy has no soundtrack".into()))?;
     let family =
         plurx_core::transcode::VodSplitCopyFamily::new(copy, soundtracks, default).map_err(fail)?;

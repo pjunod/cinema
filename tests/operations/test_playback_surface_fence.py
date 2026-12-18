@@ -336,7 +336,11 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
             # "Delivered audio" row (E-7C1CCB6AAD). No fault prose; a stop or a
             # new session clears it.
             "deliveredAudio",
-            "deliveredDolbyVisionProfile", "deliveredRange",
+            # Not a surface: `deliveredHDR10Plus` is the server's
+            # `delivered_hdr10plus` attribute of an HDR10 delivery, read beside
+            # `deliveredRange` to spell the badge HDR10+ (E-F8ACC718B9). No
+            # fault prose; a new decision replaces it.
+            "deliveredDolbyVisionProfile", "deliveredHDR10Plus", "deliveredRange",
             # Not surfaces: the accepted processing report behind the HDR10-E
             # media badge and the playback generation it belongs to (#968).
             # They feed media facts only, carry no fault prose, and recovery
