@@ -1479,7 +1479,11 @@ async fn remove_own_node(
         return Err(failure(StatusCode::NOT_FOUND, "sharing_own_node_absent"));
     }
     let _owner = state.sharing.own_node_lock.lock().await;
-    if state.sharing.status().host_setup.state != crate::sharing_host::SetupState::Disabled {
+    // The saved switch, read under the lock the setup loop also holds, and
+    // the node observed stopped: turning sharing on cannot race the removal.
+    if !matches!(crate::sharing::enabled(state.store.as_ref()).await, Ok(false))
+        || state.sharing.status().host_setup.state != crate::sharing_host::SetupState::Disabled
+    {
         return Err(failure(StatusCode::CONFLICT, "sharing_own_node_enabled"));
     }
     let directory = state.sharing.own_node_directory();

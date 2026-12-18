@@ -1,5 +1,7 @@
 import importlib.machinery
 import importlib.util
+import os
+import tempfile
 from pathlib import Path
 import unittest
 
@@ -41,6 +43,43 @@ class UninstallSharingHost(unittest.TestCase):
             uninstall.without_overlay("COMPOSE_PATH_SEPARATOR=;\nCOMPOSE_FILE=a.yml;docker-compose.sharing-host.json"),
             "COMPOSE_PATH_SEPARATOR=;\nCOMPOSE_FILE=a.yml",
         )
+
+    def test_overlay_removal_keeps_env_mode_and_never_follows_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            deploy = Path(directory)
+            env = deploy / ".env"
+            env.write_text("COMPOSE_FILE=a.yml:docker-compose.sharing-host.json\n")
+            os.chmod(env, 0o600)
+            (deploy / "docker-compose.sharing-host.json").write_text("{}")
+            changed = uninstall.drop_overlay(deploy)
+            self.assertEqual(len(changed), 2)
+            self.assertEqual(env.read_text(), "COMPOSE_FILE=a.yml\n")
+            self.assertEqual(os.stat(env).st_mode & 0o777, 0o600)
+            self.assertEqual(sorted(p.name for p in deploy.iterdir()), [".env"])
+            target = deploy / "elsewhere"
+            target.write_text("COMPOSE_FILE=docker-compose.sharing-host.json\n")
+            env.unlink()
+            env.symlink_to(target)
+            with self.assertRaises(OSError):
+                uninstall.drop_overlay(deploy)
+            self.assertEqual(target.read_text(), "COMPOSE_FILE=docker-compose.sharing-host.json\n")
+
+    def test_bridge_files_are_not_reached_through_a_linked_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory) / "data"
+            outside = Path(directory) / "outside"
+            data.mkdir()
+            outside.mkdir()
+            (outside / "report.json").write_text("{}")
+            (outside / "node.toml").write_text("")
+            (data / "sharing-host").symlink_to(outside)
+            with self.assertRaises(OSError):
+                uninstall.old_bridge_files(data)
+            self.assertTrue((outside / "report.json").exists())
+            (data / "sharing-host").unlink()
+            (data / "sharing-host").mkdir()
+            (data / "sharing-host" / "node.toml").write_text("")
+            self.assertEqual(uninstall.old_bridge_files(data), data / "sharing-host" / "node.toml")
 
 
 if __name__ == "__main__":

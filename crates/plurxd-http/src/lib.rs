@@ -2238,6 +2238,7 @@ pub async fn boot_observing(
     let native_managed = desktop.is_some();
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let native_managed = false;
+    sharing_host::claim_own_node_egress(&state);
     tokio::spawn(sharing_host::run(
         state.clone(),
         background_loops.token(),

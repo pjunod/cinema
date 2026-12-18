@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import shutil
 import stat
@@ -106,6 +107,92 @@ def without_overlay(environment):
     return "\n".join(lines) + ("\n" if environment.endswith("\n") else "")
 
 
+def open_directory(path, parent=None):
+    """A directory fd that is not reached through a final symlink."""
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+
+
+def drop_overlay(deploy):
+    """Rewrite deploy/.env without the overlay and delete the overlay.
+
+    Runs as root inside a directory other users may write, so every name is
+    opened relative to a directory fd and never through a symlink, and the
+    replacement is created exclusively with the original's mode and owner.
+    Returns what changed.
+    """
+    changed = []
+    directory = open_directory(deploy)
+    try:
+        try:
+            source = os.open(".env", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        except FileNotFoundError:
+            source = None
+        if source is not None:
+            with os.fdopen(source, "r") as handle:
+                metadata = os.fstat(handle.fileno())
+                if not stat.S_ISREG(metadata.st_mode):
+                    raise Refused(str(Path(deploy) / ".env") + " is not a regular file")
+                updated = without_overlay(handle.read())
+            if updated is not None:
+                temporary = ".env.uninstall-sharing-host." + secrets.token_hex(8)
+                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+                try:
+                    with os.fdopen(fd, "w") as handle:
+                        handle.write(updated)
+                        handle.flush()
+                        os.fchown(handle.fileno(), metadata.st_uid, metadata.st_gid)
+                        os.fchmod(handle.fileno(), stat.S_IMODE(metadata.st_mode))
+                        os.fsync(handle.fileno())
+                    os.replace(temporary, ".env", src_dir_fd=directory, dst_dir_fd=directory)
+                except BaseException:
+                    try:
+                        os.unlink(temporary, dir_fd=directory)
+                    except FileNotFoundError:
+                        pass
+                    raise
+                changed.append("dropped " + OVERLAY + " from COMPOSE_FILE in " + str(Path(deploy) / ".env"))
+        try:
+            os.unlink(OVERLAY, dir_fd=directory)
+            changed.append("deleted " + str(Path(deploy) / OVERLAY))
+        except FileNotFoundError:
+            pass
+    finally:
+        os.close(directory)
+    return changed
+
+
+def old_bridge_files(data_dir):
+    """Remove the worker's root-owned report; return the leftover node config.
+
+    The container user can write sharing-host/, so nothing there is followed.
+    """
+    try:
+        root = open_directory(data_dir)
+    except FileNotFoundError:
+        return None
+    try:
+        try:
+            host = open_directory("sharing-host", root)
+        except FileNotFoundError:
+            return None
+        try:
+            try:
+                report = os.stat("report.json", dir_fd=host, follow_symlinks=False)
+                if stat.S_ISREG(report.st_mode) and report.st_uid == 0:
+                    os.unlink("report.json", dir_fd=host)
+            except FileNotFoundError:
+                pass
+            try:
+                os.stat("node.toml", dir_fd=host, follow_symlinks=False)
+                return Path(data_dir) / "sharing-host" / "node.toml"
+            except FileNotFoundError:
+                return None
+        finally:
+            os.close(host)
+    finally:
+        os.close(root)
+
+
 def read_registration(path):
     metadata = path.lstat()
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o022:
@@ -146,31 +233,10 @@ def remove_one(key, registration, tailscale, iptables, docker, actions):
         except (Refused, ValueError, KeyError, IndexError, TypeError):
             deploy = None
     if deploy is not None:
-        env_path = deploy / ".env"
-        if env_path.is_file():
-            updated = without_overlay(env_path.read_text())
-            if updated is not None:
-                metadata = env_path.stat()
-                temporary = env_path.with_name(".env.uninstall-sharing-host")
-                temporary.write_text(updated)
-                os.chown(temporary, metadata.st_uid, metadata.st_gid)
-                os.chmod(temporary, stat.S_IMODE(metadata.st_mode))
-                os.replace(temporary, env_path)
-                actions.append("dropped " + OVERLAY + " from COMPOSE_FILE in " + str(env_path))
-        overlay = deploy / OVERLAY
-        if overlay.exists():
-            overlay.unlink()
-            actions.append("deleted " + str(overlay))
+        actions.extend(drop_overlay(deploy))
     data_dir = registration.get("data_dir")
-    leftover = None
-    if data_dir:
-        report = Path(data_dir) / "sharing-host" / "report.json"
-        if report.exists() and report.lstat().st_uid == 0:
-            report.unlink()
-        # The running container still mounts this file until it is recreated.
-        node_config = Path(data_dir) / "sharing-host" / "node.toml"
-        if node_config.exists():
-            leftover = node_config
+    # The running container still mounts the node config until it is recreated.
+    leftover = old_bridge_files(data_dir) if data_dir else None
     return deploy, leftover
 
 

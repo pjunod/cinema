@@ -1060,6 +1060,17 @@ async fn own_node_setup(
     };
     match status["BackendState"].as_str() {
         Some("Running") => {}
+        // A node restarted from saved state reports NoState briefly before
+        // it reconnects as itself: joining then would waste an auth key.
+        Some("NoState")
+            if running == Running::Started
+                || matches!(running, Running::Already { since } if since < NODE_STARTUP) =>
+        {
+            return Err(Failure::new(
+                SetupState::Pending,
+                "Cinema's own Tailscale node is starting.",
+            ))
+        }
         Some("NeedsLogin" | "NoState") => return join(state, node, &cli, &status, seen).await,
         Some("NeedsMachineAuth") => {
             return Err(Failure::new(
@@ -1120,7 +1131,7 @@ fn locked_out(status: &serde_json::Value) -> Option<String> {
 /// administrators.
 async fn join(
     state: &AppState,
-    node: &crate::sharing_node::OwnNode,
+    node: &mut crate::sharing_node::OwnNode,
     cli: &Cli,
     status: &serde_json::Value,
     seen: &mut NodeSeen,
@@ -1129,9 +1140,17 @@ async fn join(
         "--hostname={}",
         crate::sharing_node::hostname(&state.server_name, &state.node_id)
     );
+    if node.join_after.is_some_and(|after| std::time::Instant::now() < after) {
+        return Err(Failure::new(
+            SetupState::Pending,
+            "Cinema's own Tailscale node could not join; it tries again shortly.",
+        ));
+    }
     match crate::sharing_network::mint_join_key(state).await {
         Ok(key) => {
             let path = node.directory().join("join-key");
+            // A key left by an interrupted join is single-use and expired.
+            let _ = std::fs::remove_file(&path);
             write_secret(&path, key.expose()).map_err(|_| {
                 Failure::new(
                     SetupState::Unavailable,
@@ -1147,6 +1166,13 @@ async fn join(
                 ])
                 .await;
             let removed = std::fs::remove_file(&path);
+            if result.is_err() {
+                node.join_after = Some(std::time::Instant::now() + node.join_backoff);
+                node.join_backoff = (node.join_backoff * 2).min(crate::sharing_node::JOIN_RETRY_MAX);
+            } else {
+                node.join_after = None;
+                node.join_backoff = crate::sharing_node::JOIN_RETRY_MIN;
+            }
             result?;
             removed.map_err(|_| {
                 Failure::new(
@@ -1223,10 +1249,9 @@ async fn remember_device(
             return;
         }
     }
-    let disabled = seen.key_expiry.is_none()
-        || recorded.as_ref().is_some_and(|v| {
-            v["device"].as_str() == Some(device.as_str()) && v["expiry_disabled"] == true
-        });
+    // Tailscale reports an expiry only while one is set, so an expiry an
+    // admin turned back on is turned off again (at most hourly).
+    let disabled = seen.key_expiry.is_none();
     if disabled || node.expiry_attempt.is_some_and(|at| at.elapsed() < EXPIRY_RETRY) {
         return;
     }
@@ -1245,11 +1270,22 @@ fn legacy_host_component(state: &AppState) -> bool {
         || state.sharing.network.require_host_egress_guard
         || state.sharing.host_directory().join("report.json").exists()
 }
+fn in_container(state: &AppState) -> bool {
+    state.sharing.network.listener_profile == SharingListenerProfile::DockerBridge
+        || Path::new("/.dockerenv").exists()
+        || Path::new("/run/.containerenv").exists()
+}
+/// Before any sharing dial can happen, mark a container's egress as its own
+/// node's, so nothing leaves through the container network meanwhile.
+pub(crate) fn claim_own_node_egress(state: &AppState) {
+    if in_container(state) {
+        let node = crate::sharing_node::OwnNode::new(state.sharing.own_node_directory());
+        state.sharing.observe_own_node(node.socket());
+    }
+}
 pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_managed: bool) {
     let directory = state.sharing.host_directory();
-    let container = state.sharing.network.listener_profile == SharingListenerProfile::DockerBridge
-        || Path::new("/.dockerenv").exists()
-        || Path::new("/run/.containerenv").exists();
+    let container = in_container(&state);
     #[cfg(target_os = "macos")]
     let native_managed = native_managed
         || (!container
@@ -1291,6 +1327,12 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
                 ))
             } else if let Some(node) = node.as_mut() {
                 let _owner = state.sharing.own_node_lock.lock().await;
+                // The removal route may have run while this waited: act on
+                // the switch as it is now, under the lock.
+                let enabled = match crate::sharing::enabled(state.store.as_ref()).await {
+                    Ok(now) => now,
+                    Err(_) => enabled,
+                };
                 if enabled && !matches!(state.sharing.network.bind.to_string().as_str(), TARGET | "0.0.0.0:32444") {
                     Err(Failure::new(
                         SetupState::NativeSetupRequired,

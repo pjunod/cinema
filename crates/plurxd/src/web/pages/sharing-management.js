@@ -301,7 +301,7 @@ function sharingTailscaleModel(status,busy=false){
   // Cinema in a container joins Tailscale as its own device; these lines
   // only appear for that device.
   const keyed=status?.network_authorization?.configured===true;
-  const expiry=own&&typeof setup?.key_expiry==="string"?sharingCheckHTML("wait","Device key","Expires "+setup.key_expiry+". "+(keyed?"Cinema is turning expiry off with the saved API key.":"This server has no saved API key, so an admin must use the sign-in link again then; sharing through this server stops until they do.")):"";
+  const expiry=own&&typeof setup?.key_expiry==="string"?sharingCheckHTML("wait","Device key","Expires "+setup.key_expiry+". "+(keyed?"Cinema turns expiry off with the saved API key and retries hourly; if this date stays, check that the key can manage devices.":"This server has no saved API key, so an admin must use the sign-in link again then; sharing through this server stops until they do.")):"";
   const legacy=own&&setup?.legacy_host_component===true?sharingCheckHTML("bad","Old host helper","A sharing helper from an earlier Cinema is still set up on the Docker host and is no longer used. On the Docker host, in the Cinema folder, run"," <code>python3 scripts/uninstall-sharing-host</code>"):"";
   const extra=[expiry,legacy].filter(Boolean);
   const manifest=status&&Object.hasOwn(status,"address_manifest")?status.address_manifest:undefined;

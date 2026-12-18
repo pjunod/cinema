@@ -21,6 +21,11 @@ pub(crate) const SOCKS: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Ad
 /// direct can publish this one port; nothing requires them to.
 const WIREGUARD_PORT: &str = "41641";
 const RESTART_MIN: Duration = Duration::from_secs(1);
+/// A failed join waits this long before minting another auth key, doubling
+/// up to [`JOIN_RETRY_MAX`], so a refusing control plane is not sent a fresh
+/// preauthorized key every poll.
+pub(crate) const JOIN_RETRY_MIN: Duration = Duration::from_secs(30);
+pub(crate) const JOIN_RETRY_MAX: Duration = Duration::from_secs(15 * 60);
 const RESTART_MAX: Duration = Duration::from_secs(60);
 
 /// The image installs the daemon beside its CLI; only root-owned or
@@ -39,6 +44,9 @@ pub(crate) struct OwnNode {
     backoff: Duration,
     /// When disabling key expiry was last tried for this device.
     pub(crate) expiry_attempt: Option<Instant>,
+    /// No new auth key is minted before this, after a failed join.
+    pub(crate) join_after: Option<Instant>,
+    pub(crate) join_backoff: Duration,
 }
 
 /// Whether the child had to be started now, or was already running.
@@ -57,6 +65,8 @@ impl OwnNode {
             restart_after: None,
             backoff: RESTART_MIN,
             expiry_attempt: None,
+            join_after: None,
+            join_backoff: JOIN_RETRY_MIN,
         }
     }
     pub(crate) fn directory(&self) -> &Path {
