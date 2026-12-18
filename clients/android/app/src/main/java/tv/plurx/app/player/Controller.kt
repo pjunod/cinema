@@ -973,6 +973,49 @@ class Controller internal constructor(
     private var lifecyclePaused = false
     private var pendingLifecyclePauseCallback = false
 
+    /**
+     * The picture is off on purpose and the sound goes on (ListeningMode.kt).
+     * For the presentation contract that is a hidden page: no frame is owed,
+     * every frame deadline and the decode and quality watchers are paused.
+     * The sound is still owed, so the stall guard, the seek deadline (settled
+     * by the audio clock, as for an audio plan) and the server session go on.
+     */
+    private var listening = false
+    private var backgroundServiceHeld = false
+    private var lastForeground = true
+    private var lastPictureInPicture = false
+
+    /** Playback that is owed to the viewer: seen, or heard with the picture off. */
+    private fun audible(): Boolean = presentationForeground || listening
+
+    /** Picture off, sound on; a stopped activity then keeps playing, like an audiobook. */
+    fun setListening(on: Boolean) {
+        if (plan.isAudioOnly || on == listening) return
+        listening = on
+        // The screen may go dark: the wake lock keeps the network and the decoder running.
+        player.setWakeMode(if (on) C.WAKE_MODE_NETWORK else C.WAKE_MODE_NONE)
+        if (on) PlaybackService.attach(context, mediaSession)
+        else if (!backgroundServiceHeld) PlaybackService.detach(context, mediaSession)
+        setPresentationForeground(lastForeground, lastPictureInPicture)
+    }
+
+    /**
+     * Attach the media service while the activity can still start it: a
+     * foreground service cannot be started once the app is in the background,
+     * and a close that keeps the sound happens exactly then.
+     */
+    fun holdBackgroundService(hold: Boolean) {
+        if (plan.isAudioOnly || hold == backgroundServiceHeld) return
+        backgroundServiceHeld = hold
+        if (hold) PlaybackService.attach(context, mediaSession)
+        else if (!listening) PlaybackService.detach(context, mediaSession)
+    }
+
+    /** A swapped-in player keeps the wake lock a listener needs. */
+    private fun carryListening(next: ExoPlayer) {
+        if (listening) next.setWakeMode(C.WAKE_MODE_NETWORK)
+    }
+
     private fun effectivePlayWhenReady(): Boolean =
         playbackIntent.playbackRequested && !lifecyclePaused
 
@@ -1695,7 +1738,9 @@ class Controller internal constructor(
             // moving, and it never moves a surface on its own.
             surfaceOwner.inert("isPlayingChanged")
             settleAudioPlaybackIntentIfPresented()
-            if (isPlaying && plan.videoCodec == null) {
+            // With the picture off on purpose no frame will come; the sound
+            // playing is the proof, as for an audio plan.
+            if (isPlaying && (plan.videoCodec == null || listening)) {
                 establishedPlayback = true
                 openStallTracker.reset()
             }
@@ -1739,7 +1784,7 @@ class Controller internal constructor(
                 viewerTransport.report(playWhenReady)?.let(surfaceOwner::playbackRequested)
                 // A notification can ask a stopped video activity to play.
                 // Remember that viewer intent, then keep the owner pause in force.
-                if (playWhenReady && !presentationForeground && !plan.isAudioOnly) {
+                if (playWhenReady && !presentationForeground && !plan.isAudioOnly && !listening) {
                     setPresentationForeground(foreground = false)
                     applyEffectivePlayWhenReady()
                 }
@@ -1888,7 +1933,7 @@ class Controller internal constructor(
                 playbackTelemetry.sampleStall(establishedPlayback, observedAtMs)
                 val mediaPositionMs = realPosition()
                 val openStall = openStallTracker.sample(
-                    playbackRequested = player.playWhenReady && presentationForeground &&
+                    playbackRequested = player.playWhenReady && audible() &&
                         playbackIntent.pendingSeek == null,
                     playbackEnded = player.playbackState == Player.STATE_ENDED,
                     establishedPlayback = establishedPlayback,
@@ -1941,6 +1986,18 @@ class Controller internal constructor(
             restartAt(position, reason, observedAtMs)
         }
     }
+
+    /**
+     * The item's length on [realPosition]'s clock, from the player itself:
+     * known only for a whole file or a finished VOD session, where the
+     * player's timeline is the film's. A growing playlist's length is not the
+     * item's, so it is null there, as it is before the player knows.
+     */
+    fun knownDurationMs(): Long? = filmDurationMs(
+        playerDurationMs = player.duration,
+        filmClock = directTransport || sessionIsVod,
+        dynamic = player.isCurrentMediaItemDynamic,
+    )
 
     fun realPosition(): Long {
         return realMediaPositionMs(
@@ -2594,7 +2651,7 @@ class Controller internal constructor(
         surfaceOwner.retire(mediaMutationEpoch)
         player.removeListener(listener)
         disarmVideoPresentation()
-        if (plan.isAudioOnly) PlaybackService.detach(context, mediaSession)
+        if (plan.isAudioOnly || listening || backgroundServiceHeld) PlaybackService.detach(context, mediaSession)
         mediaSession.release()
         preparedVideoSurfaces?.release()
         continuousAttachment?.closeAdmission()
@@ -3195,7 +3252,7 @@ class Controller internal constructor(
         // that invalidated the guard, all leave the id alone.
         if (sessionId != session) return
         if (!stallGuard.isCurrent(observation)) return
-        if (!playbackControlBootstrapFence.isActive() || !presentationForeground) return
+        if (!playbackControlBootstrapFence.isActive() || !audible()) return
         if (!player.playWhenReady || player.playbackState == Player.STATE_ENDED) return
         if (kotlin.math.abs(realPosition() - positionMs) >= 250L) return
         // The incumbent stalled: whatever recovery follows (a hold, a
@@ -3704,6 +3761,7 @@ class Controller internal constructor(
         next.playWhenReady = false
         next.playbackParameters = previous.playbackParameters
         next.volume = previous.volume
+        carryListening(next)
         next.addListener(listener)
         externalListeners.forEach { next.addListener(it) }
         progressiveMediaOrigin = built.progressiveMediaOrigin
@@ -5132,7 +5190,7 @@ class Controller internal constructor(
 
     /** Audio-only playback has no video-frame callback; an advancing active clock is presentation. */
     private fun settleAudioPlaybackIntentIfPresented() {
-        if (plan.videoCodec != null) return
+        if (plan.videoCodec != null && !listening) return
         val sequence = playbackIntent.pendingSeek?.sequence ?: return
         if (playbackTelemetry.presentedAudio(
                 playbackIntent,
@@ -5144,13 +5202,21 @@ class Controller internal constructor(
                 presentationReady = selectionRecipe?.let(recipeOwnership::canPresent) == true &&
                     !textSelectionArmed && !audioSelectionArmed,
             )
-        ) playbackControl.playerChanged()
+        ) {
+            if (plan.videoCodec != null) {
+                disarmVideoPresentation()
+                firstVideoFrameForSeek = null
+            }
+            playbackControl.playerChanged()
+        }
     }
 
     /** STARTED includes visible PiP; stopped video is owner-paused without changing intent. */
     fun setPresentationForeground(foreground: Boolean, inPictureInPicture: Boolean = false) {
+        lastForeground = foreground
+        lastPictureInPicture = inPictureInPicture
         if (!playbackControlBootstrapFence.isActive()) return
-        val visible = foreground || inPictureInPicture
+        val visible = (foreground || inPictureInPicture) && !listening
         val visibilityChanged = presentationForeground != visible
         if (visibilityChanged) stallGuard.invalidateObservation()
         presentationForeground = visible
@@ -5160,6 +5226,7 @@ class Controller internal constructor(
             inPictureInPicture = inPictureInPicture,
             audioOnly = plan.isAudioOnly,
             viewerRequested = playbackIntent.playbackRequested,
+            listening = listening,
         )
         lifecyclePaused = lifecycle.ownerPaused
         if (visibilityChanged) {
@@ -5198,7 +5265,7 @@ class Controller internal constructor(
         val event = targetPresentationDeadline.sample(
             pending = playbackIntent.pendingSeek,
             playbackRequested = player.playWhenReady && player.playbackState != Player.STATE_ENDED,
-            foreground = presentationForeground,
+            foreground = audible(),
             nowMs = now,
             expectedOwner = targetPresentationOwner,
         ) ?: return
@@ -6612,6 +6679,7 @@ class Controller internal constructor(
 
         handOverAudioFocus(previous.asAudioFocusOwner(), successor.asAudioFocusOwner())
         successor.volume = previousVolume
+        carryListening(successor)
         successor.playbackParameters = previousPlaybackParameters
         successor.playWhenReady = previousPlayWhenReady
         preparedOrigin?.let { progressiveMediaOrigin = it }
@@ -6874,6 +6942,7 @@ class Controller internal constructor(
         retiredPlayer = failedSuccessor
         retiredParkedAtMs = monotonicNowMs()
         player = predecessor.player
+        carryListening(predecessor.player)
         confirmSplitAudio(predecessor.player.currentTracks)
         mediaSessionRebindAwaitsFrame = false
         rebindMediaSessionTransport()

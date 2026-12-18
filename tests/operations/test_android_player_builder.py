@@ -59,7 +59,11 @@ class AndroidPlayerBuilderContract(unittest.TestCase):
 
     def test_screen_on_binder_follows_the_owned_player_and_view_lifecycle(self):
         source = (JAVA / "player/PlayerScreen.kt").read_text()
-        self.assertIn("PlayerScreenOn(view = { playerView }, player = { controller.player }, isVideo = !plan.isAudioOnly)", source)
+        self.assertIn(
+            "PlayerScreenOn(view = { playerView }, player = { controller.player }, "
+            "isVideo = !plan.isAudioOnly, listening = { PlaybackCarry.listen != null })",
+            source,
+        )
         self.assertEqual(source.count("controller.addPlayerListener(screenOn)"), 1)
         self.assertEqual(source.count("controller.removePlayerListener(screenOn)"), 1)
         self.assertIn("screenOn.sync(this)", source)
@@ -68,6 +72,8 @@ class AndroidPlayerBuilderContract(unittest.TestCase):
         binder = (JAVA / "player/PlayerScreenOn.kt").read_text()
         for callback in ("onIsPlayingChanged", "onPlaybackStateChanged", "onPlayWhenReadyChanged"):
             self.assertIn("override fun " + callback, binder)
+        # With the picture off (listening) the screen may sleep; otherwise a playing film holds it on.
+        self.assertIn("keepScreenOn = isVideo && !listening() &&", binder)
         self.assertIn("current.isPlaying || (current.playWhenReady && current.playbackState == Player.STATE_BUFFERING)", binder)
 
 
