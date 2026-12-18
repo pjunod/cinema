@@ -227,10 +227,25 @@ async fn a_live_rendition_admits_another_session_on_its_held_evidence() {
         )
         .await
         .expect("the live rendition's evidence admits the session");
-    assert!(Arc::ptr_eq(
-        &rendition_of(&serve, "sess-a").await,
-        &rendition_of(&serve, "sess-b").await
-    ));
+    let rendition = rendition_of(&serve, "sess-a").await;
+    assert!(Arc::ptr_eq(&rendition, &rendition_of(&serve, "sess-b").await));
+    // Evidence a generation disagreed with admits no one.
+    rendition
+        .copied_audio_evidence
+        .get()
+        .expect("held evidence")
+        .mark_disagreed();
+    let refused = serve
+        .try_create(
+            &copied_audio_request("sess-c", 0.0, &delivery),
+            &file,
+            &settings(),
+            copied_audio_attribution(),
+            "sess-c".into(),
+        )
+        .await
+        .expect_err("disagreeing evidence is not reused");
+    assert!(format!("{refused:?}").contains("vod_index_pending"), "{refused:?}");
 }
 
 /// Evidence a generation disagrees with is removed, so the next rendition

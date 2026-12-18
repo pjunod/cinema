@@ -294,10 +294,10 @@ async fn a_panicking_preparation_is_not_left_running() {
     assert!(task.await.is_err());
     let preparations = PREPARATIONS.lock().expect("preparations");
     assert!(!preparations.running.contains(&path));
-    assert!(matches!(
-        preparations.failed.get(&path),
-        Some((Some(_), why)) if why.contains("panicked")
-    ));
+    assert!(preparations
+        .failed
+        .get(&path)
+        .is_some_and(|failed| !failed.permanent && failed.why.contains("panicked")));
 }
 
 /// What the source holds cannot change before its revision does: such a
@@ -309,13 +309,74 @@ fn a_failure_on_the_source_is_kept_for_its_revision() {
         path: path.clone(),
         result: Some(Err(PassFailure::Source("units cannot be placed".into()))),
     });
-    assert!(matches!(
-        PREPARATIONS.lock().expect("preparations").failed.get(&path),
-        Some((None, _))
-    ));
+    assert!(PREPARATIONS
+        .lock()
+        .expect("preparations")
+        .refusal(&path)
+        .is_some());
+    assert!(PREPARATIONS.lock().expect("preparations").failed[&path].permanent);
     let error = writing(
         io::Error::new(io::ErrorKind::InvalidData, "coincident"),
         "sealing",
     );
     assert!(matches!(error, PassFailure::Source(_)));
+}
+
+/// Evidence a generation disagreed with is prepared again once per source
+/// revision; a second disagreement fails that revision for good.
+#[test]
+fn a_second_disagreement_fails_the_source_revision() {
+    let mut preparations = Preparations::default();
+    let path = PathBuf::from("/nonexistent/copied-audio/disagreed");
+    preparations.disagreed(path.clone(), "first");
+    assert!(preparations.refusal(&path).is_none(), "prepared again once");
+    preparations.disagreed(path.clone(), "second");
+    assert!(preparations.failed[&path].permanent);
+    assert!(preparations
+        .refusal(&path)
+        .is_some_and(|why| why.contains("second")));
+}
+
+/// Remembered failures and re-preparations forget the oldest when full.
+#[test]
+fn remembered_paths_are_bounded() {
+    let mut map = HashMap::new();
+    let start = Instant::now();
+    for n in 0..=REMEMBERED {
+        let at = start + Duration::from_millis(n as u64);
+        remember(&mut map, PathBuf::from(format!("/p/{n}")), at, |at| *at);
+    }
+    assert_eq!(map.len(), REMEMBERED);
+    assert!(!map.contains_key(Path::new("/p/0")));
+    assert!(map.contains_key(&PathBuf::from(format!("/p/{REMEMBERED}"))));
+}
+
+/// Only the file a rendition read is removed: a newer preparation
+/// installed at the same path stays.
+#[tokio::test]
+async fn disagreeing_evidence_spares_a_newer_preparation() {
+    testfixtures::require_ffmpeg();
+    let runtime = crate::test_tempdir().expect("runtime");
+    let file = truehd_file();
+    let demand =
+        copied_audio_demand(&recipe(file.clone(), Some(truehd_copy())), true).expect("TrueHD");
+    prepare_evidence(runtime.path(), &file, &demand, STALL_AFTER)
+        .await
+        .expect("prepared");
+    let held = open_evidence(runtime.path(), &demand)
+        .await
+        .expect("open")
+        .expect("prepared evidence");
+    let path = evidence_path(runtime.path(), &demand);
+    let newer = path.with_extension("newer");
+    std::fs::copy(&path, &newer).expect("copy");
+    std::fs::rename(&newer, &path).expect("install a newer preparation");
+    assert!(!remove_if_read(&held, &path).expect("compare"));
+    assert!(path.exists());
+    let current = open_evidence(runtime.path(), &demand)
+        .await
+        .expect("open")
+        .expect("newer evidence");
+    assert!(remove_if_read(&current, &path).expect("remove"));
+    assert!(!path.exists());
 }

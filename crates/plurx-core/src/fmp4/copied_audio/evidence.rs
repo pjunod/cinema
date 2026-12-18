@@ -479,6 +479,8 @@ fn equal_width_runs(
             fits = false;
             return false;
         }
+        // A unit at or before its predecessor's start follows it by one
+        // sample, as the muxer makes non-increasing times increase.
         let start = match placed {
             Some(placed) => start.max(placed - width + 1),
             None => start,
@@ -522,6 +524,8 @@ pub struct CopiedAudioEvidence {
     header: EvidenceHeader,
     /// At most [`MAX_RUNS`], in unit order.
     runs: Vec<Run>,
+    /// A generation's copied audio disagreed with these records.
+    disagreed: std::sync::atomic::AtomicBool,
 }
 
 impl CopiedAudioEvidence {
@@ -575,11 +579,44 @@ impl CopiedAudioEvidence {
             file: Mutex::new(file),
             header,
             runs,
+            disagreed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     pub fn header(&self) -> &EvidenceHeader {
         &self.header
+    }
+
+    /// Record that a generation's copied audio disagreed with this evidence.
+    pub fn mark_disagreed(&self) {
+        self.disagreed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn disagreed(&self) -> bool {
+        self.disagreed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether `path` names the file this evidence was read from, not a
+    /// later preparation installed in its place.
+    pub fn is_file_at(&self, path: &Path) -> io::Result<bool> {
+        let theirs = std::fs::metadata(path)?;
+        let ours = self
+            .file
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .metadata()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Ok(ours.dev() == theirs.dev() && ours.ino() == theirs.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(ours.len() == theirs.len()
+                && ours.created().ok() == theirs.created().ok()
+                && ours.modified().ok() == theirs.modified().ok())
+        }
     }
 
     /// Replace `units` with units `first..first + count`, cut at the last.

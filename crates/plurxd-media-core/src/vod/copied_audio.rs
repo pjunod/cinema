@@ -127,12 +127,73 @@ pub(super) async fn open_evidence(
     .map_err(|error| format!("opening copied-audio evidence: {error}"))?
 }
 
+/// Paths remembered as failed or once re-prepared after a mismatch; the
+/// oldest is forgotten first.
+const REMEMBERED: usize = 4096;
+
+/// A failed preparation, by evidence path: one source revision's stream.
+struct Failed {
+    at: Instant,
+    /// The source cannot be described: not retried for this revision.
+    permanent: bool,
+    why: String,
+}
+
 #[derive(Default)]
 struct Preparations {
     /// By evidence path: one pass per stream and runtime cache.
     running: HashSet<PathBuf>,
-    /// When it failed, unless it can never succeed, and why.
-    failed: HashMap<PathBuf, (Option<Instant>, String)>,
+    failed: HashMap<PathBuf, Failed>,
+    /// Evidence already prepared again once after a generation disagreed.
+    reprepared: HashMap<PathBuf, Instant>,
+}
+
+/// Insert into a remembered map, forgetting its oldest entry when full.
+fn remember<V>(map: &mut HashMap<PathBuf, V>, path: PathBuf, value: V, at: impl Fn(&V) -> Instant) {
+    if map.len() >= REMEMBERED && !map.contains_key(&path) {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, value)| at(value))
+            .map(|(path, _)| path.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(path, value);
+}
+
+impl Preparations {
+    fn fail(&mut self, path: PathBuf, failure: PassFailure) {
+        let (permanent, why) = match failure {
+            PassFailure::Transient(why) => (false, why),
+            PassFailure::Source(why) => (true, why),
+        };
+        let failed = Failed {
+            at: Instant::now(),
+            permanent,
+            why,
+        };
+        remember(&mut self.failed, path, failed, |failed| failed.at);
+    }
+
+    /// A generation disagreed with `path`'s evidence: prepare it again
+    /// once per source revision, then fail that revision for good.
+    fn disagreed(&mut self, path: PathBuf, reason: &str) {
+        if self.reprepared.contains_key(&path) {
+            let why = format!("a generation disagreed with evidence prepared again: {reason}");
+            self.fail(path, PassFailure::Source(why));
+        } else {
+            remember(&mut self.reprepared, path, Instant::now(), |at| *at);
+        }
+    }
+
+    /// Why `path` is not prepared now, if it failed recently or for good.
+    fn refusal(&self, path: &Path) -> Option<&str> {
+        self.failed
+            .get(path)
+            .filter(|failed| failed.permanent || failed.at.elapsed() < RETRY_AFTER)
+            .map(|failed| failed.why.as_str())
+    }
 }
 
 /// Why a pass prepared no evidence.
@@ -189,11 +250,7 @@ impl Drop for Running {
             Some(Err(failure)) => failure,
             None => PassFailure::Transient("the evidence pass panicked".to_owned()),
         };
-        let failed = match failure {
-            PassFailure::Transient(why) => (Some(Instant::now()), why),
-            PassFailure::Source(why) => (None, why),
-        };
-        preparations.failed.insert(self.path.clone(), failed);
+        preparations.fail(self.path.clone(), failure);
     }
 }
 
@@ -213,9 +270,10 @@ impl Shared {
     }
 
     /// The prepared evidence a rendition of `recipe` verifies its copied
-    /// audio with, or `None` when it copies none. A live rendition's open
-    /// evidence serves even once the file is evicted. Missing evidence is
-    /// the `vod_index_pending` refusal, and its preparation is started.
+    /// audio with, or `None` when it copies none: the file, or once it is
+    /// evicted, a live rendition's open evidence no generation disagreed
+    /// with. Missing evidence is the `vod_index_pending` refusal, and its
+    /// preparation is started.
     pub(super) async fn copied_audio_evidence(
         &self,
         recipe: &Recipe,
@@ -224,29 +282,47 @@ impl Shared {
         let Some(demand) = copied_audio_demand(recipe, indexed) else {
             return Ok(None);
         };
-        let held = self
-            .renditions
+        let path = evidence_path(&self.runtime_cache, &demand);
+        let lasting = PREPARATIONS
             .lock()
-            .await
-            .values()
-            .filter(|rendition| rendition.failure().is_none() && !rendition.closed.load(Relaxed))
-            .filter_map(|rendition| rendition.copied_audio_evidence.get())
-            .find(|evidence| evidence.header().stream.source == demand.source)
-            .cloned();
-        if let Some(evidence) = held {
-            return Ok(Some(evidence));
+            .unwrap_or_else(|e| e.into_inner())
+            .failed
+            .get(&path)
+            .filter(|failed| failed.permanent)
+            .map(|failed| format!("copied audio evidence preparation failed: {}", failed.why));
+        if let Some(reason) = lasting {
+            return Err(crate::transcode::vod_refusal_error(
+                "vod_index_pending",
+                reason,
+            ));
         }
         if let Some(evidence) = open_evidence(&self.runtime_cache, &demand).await? {
             return Ok(Some(evidence));
         }
+        // Evicted: a live rendition's open evidence still serves, the same
+        // whichever rendition holds it.
+        let held = self
+            .renditions
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, rendition)| {
+                rendition.failure().is_none() && !rendition.closed.load(Relaxed)
+            })
+            .filter_map(|(key, rendition)| Some((key, rendition.copied_audio_evidence.get()?)))
+            .filter(|(_, evidence)| {
+                evidence.header().stream.source == demand.source && !evidence.disagreed()
+            })
+            .min_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, evidence)| Arc::clone(evidence));
+        if let Some(evidence) = held {
+            return Ok(Some(evidence));
+        }
         let reason = {
             let mut preparations = PREPARATIONS.lock().unwrap_or_else(|e| e.into_inner());
-            let path = evidence_path(&self.runtime_cache, &demand);
-            match preparations.failed.get(&path) {
-                Some((at, why)) if at.is_none_or(|at| at.elapsed() < RETRY_AFTER) => {
-                    format!("copied audio evidence preparation failed: {why}")
-                }
-                _ => {
+            match preparations.refusal(&path) {
+                Some(why) => format!("copied audio evidence preparation failed: {why}"),
+                None => {
                     preparations.failed.remove(&path);
                     if preparations.running.insert(path.clone()) {
                         let runtime_cache = self.runtime_cache.clone();
@@ -279,8 +355,11 @@ impl Shared {
 }
 
 /// After a generation of `rendition` failed because its copied audio
-/// disagrees with the evidence, remove the evidence file, so the next
-/// rendition prepares it again from the source.
+/// disagrees with the evidence it holds, remove that evidence, so the next
+/// rendition prepares it again from the source. A wrong origin or a muxer
+/// defect disagrees with good evidence too: a second disagreement after
+/// that one re-preparation fails the source revision for good instead of
+/// rereading the source on every playback.
 pub(super) async fn discard_disagreeing_evidence(
     shared: &Shared,
     rendition: &Rendition,
@@ -292,19 +371,42 @@ pub(super) async fn discard_disagreeing_evidence(
     let Some(demand) = copied_audio_demand(&rendition.recipe, rendition.index.is_some()) else {
         return;
     };
+    let Some(evidence) = rendition.copied_audio_evidence.get().cloned() else {
+        return;
+    };
+    evidence.mark_disagreed();
     let path = evidence_path(&shared.runtime_cache, &demand);
-    match tokio::fs::remove_file(&path).await {
-        Ok(()) => tracing::warn!(
+    PREPARATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .disagreed(path.clone(), reason);
+    let removed = tokio::task::spawn_blocking(move || remove_if_read(&evidence, &path))
+        .await
+        .map_err(io::Error::other)
+        .and_then(|removed| removed);
+    match removed {
+        Ok(true) => tracing::warn!(
             target: "plurxd::vodserve",
             rendition = %rendition.key,
             "removed copied-audio evidence a generation disagreed with: {reason}"
         ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(false) => {}
         Err(error) => tracing::warn!(
             target: "plurxd::vodserve",
             rendition = %rendition.key,
             "removing copied-audio evidence a generation disagreed with: {error}"
         ),
+    }
+}
+
+/// Remove `path` only if it is the file `evidence` was read from: a newer
+/// preparation installed there stays.
+fn remove_if_read(evidence: &CopiedAudioEvidence, path: &Path) -> io::Result<bool> {
+    match evidence.is_file_at(path) {
+        Ok(true) => std::fs::remove_file(path).map(|()| true),
+        Ok(false) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -404,26 +506,40 @@ async fn write_stage(
     let mut reader = FramehashReader::default();
     let mut writer = None;
     let mut out = Some(out);
+    // What the source holds is refused only once ffmpeg read it all: a
+    // read that also fails may have handed over damaged packets.
+    let mut refused = None;
     while let Some(line) = progressing(stall, "the copied-audio evidence pass", lines.next_line())
         .await?
         .map_err(|error| format!("reading the copied-audio evidence pass: {error}"))?
     {
+        if refused.is_some() {
+            continue;
+        }
         let Some(packet) = reader.line(&line)? else {
             continue;
         };
-        let writer = match &mut writer {
-            Some(writer) => writer,
-            None => writer.insert(
-                EvidenceWriter::new(
-                    out.take().expect("one writer"),
-                    reader.stream(demand).map_err(PassFailure::Source)?,
-                )
-                .map_err(|error| writing(error, "starting"))?,
-            ),
-        };
-        writer
-            .push(packet.pts, packet.duration, packet.record)
-            .map_err(|error| writing(error, "writing"))?;
+        let written = match &mut writer {
+            Some(writer) => Ok(writer),
+            None => reader
+                .stream(demand)
+                .map_err(PassFailure::Source)
+                .and_then(|stream| {
+                    EvidenceWriter::new(out.take().expect("one writer"), stream)
+                        .map_err(|error| writing(error, "starting"))
+                })
+                .map(|started| writer.insert(started)),
+        }
+        .and_then(|writer| {
+            writer
+                .push(packet.pts, packet.duration, packet.record)
+                .map_err(|error| writing(error, "writing"))
+        });
+        match written {
+            Ok(()) => {}
+            Err(failure @ PassFailure::Source(_)) => refused = Some(failure),
+            Err(failure) => return Err(failure),
+        }
     }
     let status = progressing(stall, "the copied-audio evidence pass", child.wait())
         .await?
@@ -434,6 +550,9 @@ async fn write_stage(
     }
     if inspect().await?? != before {
         return Err("the source changed while its audio evidence was prepared".into());
+    }
+    if let Some(refused) = refused {
+        return Err(refused);
     }
     let writer = writer
         .ok_or_else(|| PassFailure::Source("the source audio stream has no packets".into()))?;
@@ -633,7 +752,9 @@ pub(crate) fn generation_seek_entry(
     let Some(target) = plan.entry(at) else {
         return at;
     };
-    let lead = u64::try_from(offset_ms.max(0)).unwrap_or(0) * u64::from(plan.timescale);
+    let lead = u64::try_from(offset_ms.max(0))
+        .unwrap_or(0)
+        .saturating_mul(u64::from(plan.timescale));
     let needed = target.start_ticks.saturating_sub(lead.div_ceil(1000));
     let covering = plan
         .entries
