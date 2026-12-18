@@ -1239,31 +1239,50 @@ WHERE f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json) AND ((",
    WHERE CASE WHEN r.type='object' THEN COALESCE(json_extract(r.value,'$.recipe_version'),0)<4 ELSE 1 END))"#
 );
 
-/// Settled, complete Profile 7 FEL titles under `scanner` whose stored
+/// The most of `node`'s own queued sweep reopens one listing returns, so a
+/// pile of them cannot crowd out titles not yet reopened.
+const OWN_REOPEN_LISTING: u32 = 32;
+
+/// The titles `node`'s `Requalify` turns should take, oldest generation
+/// first within each part, bounded by `limit`:
+///
+/// - first, titles `node`'s stale sweep already reopened: a queued title job
+///   carrying `node`'s pending `fel_requalification` waiter, on the current
+///   demand, that `node` may claim now (no viewer's live head has joined it,
+///   which is served first). The waiter is durable, so this listing is too:
+///   a turn the reader cap refused, or a restart, does not lose the title to
+///   the maintenance walk.
+/// - then settled titles with no title job in flight.
+///
+/// Both are complete Profile 7 FEL titles under `scanner` whose stored
 /// verdict was measured under another FEL identity (reconstruction, recipe
-/// or encoder class), with no title job in flight: what a head measurement
-/// on the existing aggregate can re-qualify (the same conditions its enqueue
-/// admits). Bounded, oldest generation first.
+/// or encoder class): what a head measurement on the existing aggregate can
+/// re-qualify (the same conditions its enqueue admits).
 pub(super) async fn stale_fel_titles<T: QueueSql>(
     store: &T,
     identity: &str,
     scanner: &str,
+    node: &str,
+    now_ms: i64,
     limit: u32,
 ) -> Result<Vec<i64>, StoreError> {
-    if !digest(identity) || !digest(scanner) || limit == 0 || limit > 128 {
+    if !digest(identity)
+        || !digest(scanner)
+        || node.is_empty()
+        || node.len() > 128
+        || node.chars().any(char::is_control)
+        || now_ms < 0
+        || limit == 0
+        || limit > 128
+    {
         return Err(StoreError::Task("invalid FEL staleness query".into()));
     }
     #[derive(Deserialize)]
     struct Title {
         file_id: i64,
     }
-    let rows = store
-        .queue_sql(
-            format!(
-                "SELECT json_object('file_id',f.id) AS result_json
-FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
-WHERE d.terminal=1 AND d.scanner_digest=json_extract($1,'$.scanner')
- AND f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
+    let stale = format!(
+        "f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
  AND json_extract(f.probe_json,'$.plurx_dv_title_v1.complete')=1
  AND NOT {rules_out}
  AND (json_type(f.probe_json,'$.{key}')='object' OR json_type(f.probe_json,'$.plurx_dv_fel_variants_v3')='object')
@@ -1271,15 +1290,48 @@ WHERE d.terminal=1 AND d.scanner_digest=json_extract($1,'$.scanner')
  AND NOT EXISTS(SELECT 1 FROM json_each(CASE WHEN json_type(f.probe_json,'$.plurx_dv_fel_variants_v3')='object'
  THEN json_extract(f.probe_json,'$.plurx_dv_fel_variants_v3') ELSE '{{}}' END) variant
  WHERE json_extract(variant.value,'$.request.backend_identity')=json_extract($1,'$.identity')
- AND json_extract(variant.value,'$.verdict.source_size')=f.size AND json_extract(variant.value,'$.verdict.source_mtime')=f.mtime)
- AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='dv_title_scan'
-  AND job.state IN ('queued','running','cancelling')
-  AND json_extract(job.payload_json,'$.file_id')=f.id)
-ORDER BY d.revision LIMIT json_extract($1,'$.limit')",
-                key = crate::transcode::dv_fel_qualification::PROBE_KEY,
-                rules_out = TITLE_SCAN_RULES_OUT_FEL,
+ AND json_extract(variant.value,'$.verdict.source_size')=f.size AND json_extract(variant.value,'$.verdict.source_mtime')=f.mtime)",
+        key = crate::transcode::dv_fel_qualification::PROBE_KEY,
+        rules_out = TITLE_SCAN_RULES_OUT_FEL,
+    );
+    let rows = store
+        .queue_sql(
+            format!(
+                "SELECT json_object('file_id',id) AS result_json FROM (
+ SELECT * FROM (SELECT f.id,0 AS part,d.revision AS revision
+  FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
+  WHERE d.terminal=0 AND d.scanner_digest=json_extract($1,'$.scanner') AND {stale}
+   AND EXISTS(SELECT 1 FROM background_jobs job JOIN background_job_waiters w ON w.job_id=job.id
+    WHERE job.kind='dv_title_scan' AND job.payload_version=1 AND job.state='queued'
+     AND json_extract(job.payload_json,'$.file_id')=f.id
+     AND json_extract(job.payload_json,'$.probe_revision')=d.revision
+     AND json_extract(job.payload_json,'$.scanner_digest')=d.scanner_digest
+     AND json_extract(job.payload_json,'$.source_size')=f.size
+     AND json_extract(job.payload_json,'$.source_mtime')=f.mtime
+     AND w.consumer_kind='fel_requalification' AND w.state='pending'
+     AND w.target_node_id=json_extract($1,'$.node')
+     AND NOT EXISTS(SELECT 1 FROM background_job_waiters v WHERE v.job_id=job.id
+      AND v.consumer_kind='native_fel_head' AND v.state IN ('pending','awaiting_hydration')
+      AND v.deadline_ms>json_extract($1,'$.now')))
+  ORDER BY d.revision LIMIT json_extract($1,'$.own'))
+ UNION ALL
+ SELECT * FROM (SELECT f.id,1 AS part,d.revision AS revision
+  FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
+  WHERE d.terminal=1 AND d.scanner_digest=json_extract($1,'$.scanner') AND {stale}
+   AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='dv_title_scan'
+    AND job.state IN ('queued','running','cancelling')
+    AND json_extract(job.payload_json,'$.file_id')=f.id)
+  ORDER BY d.revision LIMIT json_extract($1,'$.limit'))
+) ORDER BY part,revision LIMIT json_extract($1,'$.limit')"
             ),
-            encode(&serde_json::json!({"identity": identity, "scanner": scanner, "limit": limit}))?,
+            encode(&serde_json::json!({
+                "identity": identity,
+                "scanner": scanner,
+                "node": node,
+                "now": now_ms,
+                "own": limit.min(OWN_REOPEN_LISTING),
+                "limit": limit,
+            }))?,
             false,
             true,
         )

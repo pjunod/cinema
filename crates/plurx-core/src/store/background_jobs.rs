@@ -3813,12 +3813,16 @@ pub trait BackgroundJobStore: Send + Sync {
         limit: u32,
     ) -> Result<usize, StoreError>;
     async fn dv_fel_verdict_counts(&self, identity: &str) -> Result<(u64, u64), StoreError>;
-    /// Settled, complete FEL titles under `scanner` whose verdict another FEL
-    /// identity measured: what a head measurement can re-qualify.
+    /// The complete FEL titles under `scanner` whose verdict another FEL
+    /// identity measured that `node`'s `Requalify` turns should take: first
+    /// those its sweep already reopened and it may claim now, then settled
+    /// ones with no title job in flight.
     async fn dv_fel_stale_titles(
         &self,
         identity: &str,
         scanner: &str,
+        node: &str,
+        now_ms: i64,
         limit: u32,
     ) -> Result<Vec<i64>, StoreError>;
     /// Retire the FEL state no lookup reads on up to `limit` titles: every
@@ -5412,9 +5416,11 @@ LIMIT 1
         &self,
         identity: &str,
         scanner: &str,
+        node: &str,
+        now_ms: i64,
         limit: u32,
     ) -> Result<Vec<i64>, StoreError> {
-        super::dv_title_jobs::stale_fel_titles(self, identity, scanner, limit).await
+        super::dv_title_jobs::stale_fel_titles(self, identity, scanner, node, now_ms, limit).await
     }
     async fn retire_obsolete_dv_fel(&self, limit: u32) -> Result<u64, StoreError> {
         super::dv_title_jobs::retire_obsolete_fel(self, limit).await

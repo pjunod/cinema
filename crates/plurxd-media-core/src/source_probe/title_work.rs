@@ -310,36 +310,49 @@ impl TitleTask {
             // The request and its claim in one turn. The reopen is this
             // node's maintenance work (a `fel_requalification` waiter, no
             // deadline) and only this node claims it, so a claim refused for
-            // a source reader stays queued for this node's later turns and
-            // its maintenance walk. The measurement only, on the existing
-            // aggregate (a non-prewarm target renders no head and runs no
-            // M7).
+            // a source reader stays queued and the stale pass keeps listing
+            // it for this node's later turns. A turn that finds it already
+            // reopened here claims it without requesting again: a refused
+            // claim retries every backoff, and the request is a replicated
+            // write. The measurement only, on the existing aggregate (a
+            // non-prewarm target renders no head and runs no M7).
             #[cfg(target_os = "linux")]
             TitleDispatch::Requalify(file_id) => {
-                match state
-                    .transcode
-                    .request_native_fel_measurement(
-                        file_id,
-                        &state.node_id,
-                        &tools,
-                        &scanner,
-                        now_ms(),
-                        false,
-                    )
-                    .await
-                {
-                    Ok(true) => {
-                        tracing::info!(target: "plurxd::dv", file_id, "FEL measurement requested for a stale verdict")
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::debug!(target: "plurxd::dv", file_id, %error, "FEL measurement request failed")
-                    }
-                }
-                let open = state
+                let ours_now = |demand: &Option<plurx_core::store::dv_title_jobs::TitleDemand>| {
+                    demand.as_ref().is_some_and(|demand| {
+                        demand.fel_head_target.as_deref() == Some(state.node_id.as_str())
+                    })
+                };
+                let mut open = state
                     .store
                     .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
                     .await?;
+                if !ours_now(&open) {
+                    match state
+                        .transcode
+                        .request_native_fel_measurement(
+                            file_id,
+                            &state.node_id,
+                            &tools,
+                            &scanner,
+                            now_ms(),
+                            false,
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            tracing::info!(target: "plurxd::dv", file_id, "FEL measurement requested for a stale verdict")
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::debug!(target: "plurxd::dv", file_id, %error, "FEL measurement request failed")
+                        }
+                    }
+                    open = state
+                        .store
+                        .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
+                        .await?;
+                }
                 let ours = open.filter(|demand| {
                     demand.fel_head_target.as_deref() == Some(state.node_id.as_str())
                 });
@@ -960,7 +973,9 @@ async fn reopen_stale_m7_titles(state: &ProbeDeps, tools: &ToolSet) {
 /// v4 lookup reads (a store write, no measurement, whatever the FEL setting);
 /// then list the stale titles for this node's `Requalify` turns, which
 /// request and claim one title's measurement at a time on its existing
-/// aggregate: no rescan. With FEL re-encoding off, or no FEL backend, the
+/// aggregate: no rescan. The titles this node's sweep already reopened come
+/// first, read from their durable waiters, so a refused claim or a restart
+/// does not drop them. With FEL re-encoding off, or no FEL backend, the
 /// listing is emptied and this node's queued sweep reopens are ended: only
 /// this node may claim them, and it can no longer measure.
 #[cfg(target_os = "linux")]
@@ -1021,7 +1036,7 @@ async fn stale_fel_listing(
     }
     match state
         .store
-        .dv_fel_stale_titles(&identity, scanner, limit)
+        .dv_fel_stale_titles(&identity, scanner, &state.node_id, now_ms(), limit)
         .await
     {
         Ok(titles) => Some(titles),
