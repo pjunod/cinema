@@ -1375,7 +1375,7 @@ mod tests {
         let first_cto = u64::try_from(index.rows[0].first_cto.expect("indexed cto")).expect("cto");
         let clock = plurx_core::fmp4::CopiedAudioClock::new(
             evidence,
-            first_cto * 48_000 / u64::from(index.timescale),
+            (first_cto * 48_000 / u64::from(index.timescale)) as i64,
         );
         let generation = |start_entry: u32| Generation {
             hdr10plus: None,

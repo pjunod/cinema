@@ -18,10 +18,11 @@ pub(in crate::vodserve) fn truehd_file() -> MediaFile {
 
 /// The fixture whose Opus frames last 20, 60, 10 and 40 ms in turn.
 pub(in crate::vodserve) fn variable_opus_file() -> MediaFile {
-    let mut file = super::super::copy_preparation_fixture::media_file_at(
-        testfixtures::source_with_variable_opus(),
-        12_000,
-    );
+    opus_file(testfixtures::source_with_variable_opus())
+}
+
+fn opus_file(path: PathBuf) -> MediaFile {
+    let mut file = super::super::copy_preparation_fixture::media_file_at(path, 12_000);
     file.audio_streams = vec![plurx_core::domain::AudioStream {
         index: 0,
         codec: "opus".into(),
@@ -30,6 +31,11 @@ pub(in crate::vodserve) fn variable_opus_file() -> MediaFile {
         ..Default::default()
     }];
     file
+}
+
+/// The fixture whose Opus starts 7 ms before its first picture.
+pub(in crate::vodserve) fn leading_opus_file() -> MediaFile {
+    opus_file(testfixtures::source_with_leading_opus())
 }
 
 pub(in crate::vodserve) fn truehd_copy() -> plurx_core::playback::audio::AudioDelivery {

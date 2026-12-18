@@ -15,6 +15,16 @@ async fn copied_variable_opus_restarts_at_every_entry_serve_the_continuous_bytes
     copied_audio_restarts_serve_the_continuous_bytes(variable_opus_file(), copy_of("opus")).await;
 }
 
+/// The same for copied Opus that starts before the first picture of video
+/// with no B-frames: every generation, entry 0's included, drops the units
+/// that end before the film and starts the one spanning film zero at zero,
+/// and keeps the video on the index's clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copied_audio_leading_the_picture_serves_the_continuous_bytes() {
+    use super::copied_audio::tests::{copy_of, leading_opus_file};
+    copied_audio_restarts_serve_the_continuous_bytes(leading_opus_file(), copy_of("opus")).await;
+}
+
 fn copied_audio_request(
     playback: &str,
     start: f64,
@@ -110,11 +120,11 @@ async fn copied_audio_restarts_serve_the_continuous_bytes(
     let targets: Vec<_> = plan
         .entries
         .iter()
-        .filter(|entry| entry.kind == PlanEntryKind::Video && entry.index > 0)
+        .filter(|entry| entry.kind == PlanEntryKind::Video)
         .collect();
-    assert!(!targets.is_empty(), "the fixture has entries to restart at");
+    assert!(targets.len() > 1, "the fixture has entries to restart at");
     for target in targets {
-        // A fresh node-local cache holding only the evidence: nothing the
+        // Entry 0 too: a second generation from the start. A fresh node-local cache holding only the evidence: nothing the
         // continuous generation published can answer for the restart.
         let base = crate::test_tempdir().expect("restart base");
         let root = super::copied_audio::evidence_root(base.path());

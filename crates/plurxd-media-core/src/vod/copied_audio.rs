@@ -400,13 +400,14 @@ impl FramehashReader {
 /// PTS is `video` and whose film presentation time is row 0's decode time
 /// plus its composition offset. The audio keeps its source distance from
 /// that picture, shifted by the file's audio offset. Rounded to the nearest
-/// tick; the clock tolerates the source's millisecond rounding.
+/// tick; the clock tolerates the source's millisecond rounding. Negative
+/// when the audio starts before the picture.
 pub(super) fn copied_audio_origin(
     evidence: &EvidenceHeader,
     video: crate::m7_copy::LandingPacket,
     index: &FragmentIndex,
     audio_offset_ms: i64,
-) -> Result<u64, String> {
+) -> Result<i64, String> {
     let row = index.rows.first().ok_or("the index has no rows")?;
     let cto = row
         .first_cto
@@ -422,10 +423,7 @@ pub(super) fn copied_audio_origin(
         + i128::from(audio_offset_ms) * i128::from(ad) * i128::from(vd) * ts;
     let scaled = numerator * i128::from(evidence.stream.rate);
     let ticks = (2 * scaled + denominator).div_euclid(2 * denominator);
-    u64::try_from(ticks).map_err(|_| {
-        "copied audio starts before the film's first picture; its first units have no film time"
-            .to_owned()
-    })
+    i64::try_from(ticks).map_err(|_| "copied audio sits beyond any film time".to_owned())
 }
 
 /// The clock a generation of `rendition` verifies its copied audio with,

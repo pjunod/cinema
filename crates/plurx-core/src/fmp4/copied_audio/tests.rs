@@ -3,7 +3,8 @@ use crate::fmp4::Sample;
 use sha2::Digest;
 use std::io::{Seek, Write};
 
-const ORIGIN: u64 = 3_984;
+const ORIGIN: i64 = 3_984;
+const PLACED: u64 = ORIGIN as u64;
 const SOURCE: [u8; 32] = [7; 32];
 
 fn stream(codec: CopiedAudioCodec, time_base: (u32, u32)) -> EvidenceStream {
@@ -165,7 +166,7 @@ fn restamping_follows_the_source_ordinal_and_its_major_syncs() {
         .expect("verified");
     assert_eq!(next, 20);
     let track = &fragment.tracks[0];
-    assert_eq!(track.base_decode_time, ORIGIN + 14 * 40);
+    assert_eq!(track.base_decode_time, PLACED + 14 * 40);
     let flags: Vec<_> = track
         .samples()
         .map(|sample| (sample.duration, sample.flags))
@@ -333,7 +334,7 @@ fn variable_units_start_where_the_source_clock_puts_them() {
     for ordinal in [0, 1, 2, 3, 299] {
         assert_eq!(
             clock.tick(ordinal).expect("tick"),
-            ORIGIN + (pts[ordinal as usize] - pts[0]) as u64
+            PLACED + (pts[ordinal as usize] - pts[0]) as u64
         );
     }
     // The sample clock rounds nothing: the error is two ticks each way.
@@ -393,6 +394,41 @@ fn a_fixed_width_is_recognised_only_when_every_unit_keeps_it() {
         stream(CopiedAudioCodec::TrueHd, (1, 1000)),
     );
     assert!(refused.is_err());
+}
+
+#[test]
+fn audio_before_film_zero_is_trimmed_by_one_rule() {
+    let units: Vec<Vec<u8>> = (0..400u32).map(|n| n.to_be_bytes().to_vec()).collect();
+    // Unit 0 starts 100 ticks before the film: units 0 and 1 end by film
+    // zero (at -60 and -20), unit 2 spans it and starts at zero, 20 ticks.
+    let clock = CopiedAudioClock::new(evidence(&units), -100);
+    assert_eq!(clock.tick(2).expect("tick"), 0);
+    assert_eq!(clock.tick(3).expect("tick"), 20);
+    // The muxer's own times, after a shift that ends before film zero: the
+    // leading units absorb it and unit 4, at 20, keeps its observed time.
+    let mut fragment = audio_fragment(&units[..20], 7, 0, 40);
+    super::shift_observed(&mut fragment.tracks[0], -140);
+    let observed: Vec<_> = super::units_of(&fragment, 7)
+        .expect("units")
+        .into_iter()
+        .map(|(time, _)| time)
+        .collect();
+    assert_eq!(observed[..5], [0, 0, 0, 0, 20]);
+    let mut next = 0;
+    clock
+        .restamp(&mut fragment, 7, &mut next)
+        .expect("verified");
+    assert_eq!(next, 20);
+    let track = &fragment.tracks[0];
+    assert_eq!(track.base_decode_time, 0);
+    let kept: Vec<_> = fragment
+        .samples_with_bytes(7)
+        .into_iter()
+        .map(|(sample, bytes)| (sample.duration, bytes.expect("bytes").to_vec()))
+        .collect();
+    assert_eq!(kept.len(), 18, "units 0 and 1 are dropped");
+    assert_eq!(kept[0], (20, units[2].clone()));
+    assert_eq!(kept[1], (40, units[3].clone()));
 }
 
 fn audio_fragment(units: &[Vec<u8>], track_id: u32, tfdt: u64, duration: u32) -> Fragment {

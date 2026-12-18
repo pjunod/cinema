@@ -1564,7 +1564,7 @@ impl<S: Sink> GenerationRun<'_, S> {
     /// One fragment after the landing: keep verifying the candidate index,
     /// including after earlier segments were published, drop it while the
     /// discard to the target entry is unfinished, and otherwise cut it.
-    async fn feed_landed(&mut self, fragment: Fragment) -> Result<(), Outcome> {
+    async fn feed_landed(&mut self, mut fragment: Fragment) -> Result<(), Outcome> {
         let video_bytes = self.video_bytes_of(&fragment);
         let mut film_dts = None;
         if let (Some(bytes), Some(row)) = (video_bytes, self.verify_row) {
@@ -1581,13 +1581,20 @@ impl<S: Sink> GenerationRun<'_, S> {
                      {expected:?}"
                 )));
             }
-            film_dts = self
+            let indexed = self
                 .generation
                 .index
                 .as_ref()
-                .and_then(|index| index.rows.get(row))
-                .map(|row| row.dts);
+                .and_then(|index| index.rows.get(row));
+            film_dts = indexed.map(|row| row.dts);
             self.verify_row = Some(row + 1);
+            if let (Some(segmenter), Some(indexed)) = (self.segmenter.as_ref(), indexed) {
+                if segmenter.copies_audio() {
+                    segmenter
+                        .restore_first_picture(&mut fragment, indexed.duration)
+                        .map_err(|error| landing_failed(format!("copied audio: {error}")))?;
+                }
+            }
         }
         if self.discard_remaining > 0 {
             if video_bytes.is_some() {

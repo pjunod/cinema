@@ -8,7 +8,9 @@
 //! each unit is identified by its ordinal in the prepared source evidence,
 //! verified byte for byte, and placed at `origin + start(ordinal)`, its
 //! start in the evidence (see [`evidence`] for fixed and variable unit
-//! durations). A plan
+//! durations). Audio that starts before the film's first picture has no film
+//! time to start at: by one rule in every generation, units that end by film
+//! zero are dropped and the unit spanning it starts at zero, shortened. A plan
 //! entry owns exactly the units whose canonical start lies in its
 //! `[start, end)`, so segment audio is a function of the plan and the source,
 //! never of the generation that produced it.
@@ -37,7 +39,7 @@ const WINDOW_UNITS: u64 = 4096;
 #[derive(Debug)]
 pub struct CopiedAudioClock {
     evidence: Arc<CopiedAudioEvidence>,
-    origin: u64,
+    origin: i64,
     window: Mutex<Window>,
 }
 
@@ -64,7 +66,8 @@ pub(crate) enum Located {
 impl CopiedAudioClock {
     /// `origin` is the film time of source unit 0, in the source sample
     /// clock: a prepared fact of the rendition, shared by every generation.
-    pub fn new(evidence: Arc<CopiedAudioEvidence>, origin: u64) -> Self {
+    /// Negative when the audio starts before the first picture.
+    pub fn new(evidence: Arc<CopiedAudioEvidence>, origin: i64) -> Self {
         Self {
             evidence,
             origin,
@@ -107,16 +110,26 @@ impl CopiedAudioClock {
             .is_some_and(|unit| unit.record.matches(bytes)))
     }
 
-    /// Where unit `ordinal` starts on the film; past the last unit, where
-    /// the last ends.
-    pub(crate) fn tick(&self, ordinal: u64) -> Result<u64, Fmp4Error> {
+    /// Where unit `ordinal` starts on the film, before film zero when
+    /// negative; past the last unit, where the last ends.
+    fn film_start(&self, ordinal: u64) -> Result<i128, Fmp4Error> {
         let start = match self.unit(ordinal)? {
             Some(unit) => unit.start,
             None => self.evidence.header().end,
         };
-        start
-            .checked_add(self.origin)
-            .ok_or_else(|| Fmp4Error::Malformed("copied audio clock overflows".into()))
+        Ok(i128::from(start) + i128::from(self.origin))
+    }
+
+    /// Where unit `ordinal` is placed: its film start, or zero for the unit
+    /// spanning film zero.
+    pub(crate) fn tick(&self, ordinal: u64) -> Result<u64, Fmp4Error> {
+        u64::try_from(self.film_start(ordinal)?.max(0))
+            .map_err(|_| Fmp4Error::Malformed("copied audio clock overflows".into()))
+    }
+
+    /// Whether unit `ordinal` ends by film zero, so no generation serves it.
+    fn before_film(&self, ordinal: u64) -> Result<bool, Fmp4Error> {
+        Ok(self.film_start(ordinal + 1)? <= 0)
     }
 
     /// Find the ordinal of `units[0]`. `second` is the observed film time of
@@ -131,7 +144,10 @@ impl CopiedAudioClock {
             return Ok(Located::Undecided);
         }
         let error = 2 * self.evidence.header().clock_tolerance() + 2;
-        let low = (second.saturating_sub(self.origin)).saturating_sub(error);
+        let low = u64::try_from(
+            (i128::from(second) - i128::from(self.origin) - i128::from(error)).max(0),
+        )
+        .unwrap_or(u64::MAX);
         let high = second.saturating_add(error);
         let mut found = None;
         let mut ordinal = self
@@ -178,6 +194,7 @@ impl CopiedAudioClock {
             return Ok(());
         };
         let mut first = None;
+        let mut dropped = 0;
         for run in &mut track.runs {
             let mut offset = run.data_offset;
             for sample in &mut run.samples {
@@ -196,6 +213,13 @@ impl CopiedAudioClock {
                 if sample.cto != 0 {
                     return malformed("copied audio carries a composition offset");
                 }
+                if self.before_film(*next)? {
+                    // Ordinals only grow, so these lead the generation.
+                    dropped += 1;
+                    *next += 1;
+                    offset += unit.len();
+                    continue;
+                }
                 let start = self.tick(*next)?;
                 sample.duration = u32::try_from(self.tick(*next + 1)? - start).map_err(|_| {
                     Fmp4Error::Malformed("a copied audio unit outlasts a sample duration".into())
@@ -206,11 +230,33 @@ impl CopiedAudioClock {
                 offset += unit.len();
             }
         }
+        drop_leading_samples(track, dropped);
         if let Some(first) = first {
             track.base_decode_time = self.tick(first)?;
         }
+        tracks.retain(|track| track.sample_count() > 0);
         Ok(())
     }
+}
+
+/// Remove `count` samples from the start of `track`; their bytes stay in
+/// the fragment's payload, unreferenced.
+fn drop_leading_samples(track: &mut TrackFragment, mut count: usize) {
+    for run in &mut track.runs {
+        if count == 0 {
+            break;
+        }
+        let taken = count.min(run.samples.len());
+        let bytes: usize = run
+            .samples
+            .drain(..taken)
+            .map(|sample| sample.size as usize)
+            .sum();
+        run.data_offset += bytes;
+        run.data_offset_at = None;
+        count -= taken;
+    }
+    track.runs.retain(|run| !run.samples.is_empty());
 }
 
 fn evidence_error(error: std::io::Error) -> Fmp4Error {
@@ -238,6 +284,30 @@ pub(super) struct CopiedAudio {
     /// Ordinal of the next unit, once the generation is located. Until then
     /// every pending unit still carries the muxer's own time.
     next: Option<u64>,
+}
+
+impl CopiedAudio {
+    pub(super) fn track_id(&self) -> u32 {
+        self.track_id
+    }
+}
+
+/// Shift the muxer's own times of a copied audio track by `shift` ticks.
+/// Times before film zero cannot be written, so the leading units absorb
+/// them in their durations: every later unit keeps its observed time, the
+/// evidence [`CopiedAudioClock::locate`] reads. Restamping replaces both.
+pub(super) fn shift_observed(track: &mut TrackFragment, shift: i64) {
+    let shifted = i128::from(track.base_decode_time) + i128::from(shift);
+    track.base_decode_time = u64::try_from(shifted.max(0)).unwrap_or(u64::MAX);
+    let mut deficit = u64::try_from(-shifted.min(0)).unwrap_or(u64::MAX);
+    for sample in track.runs.iter_mut().flat_map(|run| &mut run.samples) {
+        if deficit == 0 {
+            break;
+        }
+        let taken = deficit.min(u64::from(sample.duration));
+        sample.duration -= taken as u32;
+        deficit -= taken;
+    }
 }
 
 /// Move the units starting at or after `boundary` out of `fragment`.
@@ -340,6 +410,56 @@ impl Segmenter {
 
     pub fn copies_audio(&self) -> bool {
         self.copied_audio.is_some()
+    }
+
+    /// Undo the muxer's stretch of the generation's first picture.
+    ///
+    /// When audio leads, `-avoid_negative_ts make_zero` delays the video and
+    /// `-use_editlist 0` stretches its first sample back to zero, so that
+    /// fragment's start is not the picture's time; its end is. Before the
+    /// film anchor is learned, a fragment whose video outlasts its index row
+    /// (`indexed_duration`) starts that much later and its first picture is
+    /// that much shorter, as the index measured it.
+    pub fn restore_first_picture(
+        &self,
+        fragment: &mut Fragment,
+        indexed_duration: u64,
+    ) -> Result<(), Fmp4Error> {
+        if self.media_time.is_none_or(|media| media.delta.is_some()) {
+            return Ok(());
+        }
+        let Some(video) = self.init.video().map(|video| video.id) else {
+            return Ok(());
+        };
+        let Some(track) = fragment
+            .tracks
+            .iter_mut()
+            .find(|track| track.track_id == video)
+        else {
+            return Ok(());
+        };
+        let observed: u64 = track
+            .samples()
+            .map(|sample| u64::from(sample.duration))
+            .sum();
+        let Some(stretch) = observed.checked_sub(indexed_duration).filter(|s| *s > 0) else {
+            return Ok(());
+        };
+        let first = track
+            .runs
+            .iter_mut()
+            .flat_map(|run| &mut run.samples)
+            .next()
+            .expect("the track has samples");
+        if u64::from(first.duration) <= stretch {
+            return Err(Fmp4Error::Unsupported(format!(
+                "the first picture outlasts its index row by {stretch} ticks, more than \
+                 its own duration"
+            )));
+        }
+        first.duration -= stretch as u32;
+        track.base_decode_time += stretch;
+        Ok(())
     }
 
     /// A fragment the landing discards ahead of the first planned boundary.

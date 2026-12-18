@@ -377,6 +377,30 @@ pub fn source_with_variable_opus() -> PathBuf {
     path
 }
 
+/// Video with no B-frames (`clean-cra`) and stereo 48 kHz Opus whose codec
+/// delay puts its first packet 7 ms before the first picture: copied audio
+/// that starts before the film does.
+pub fn source_with_leading_opus() -> PathBuf {
+    let src = source("clean-cra");
+    let path = fixture_dir().join("leading-opus.mkv");
+    publish_fixture_if_absent(&path, "leading-opus.mkv", |temporary| {
+        run(Command::new(ffmpeg())
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&src)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=12",
+            ])
+            .args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"])
+            .args(["-c:a", "libopus", "-ac", "2"])
+            .args(["-shortest", "-f", "matroska"])
+            .arg(temporary));
+    });
+    path
+}
+
 /// The source's first audio track as copied-audio evidence for `source_id`:
 /// each packet's source time, size and SHA-256 prefix, in order, written as
 /// production writes it.

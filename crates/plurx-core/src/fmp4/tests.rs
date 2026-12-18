@@ -5291,7 +5291,7 @@ fn restarts_publish_the_continuous_copied_audio(
         .expect("a picture")
         .cto;
     let origin = u64::try_from(first_cto).expect("positive") * rate / u64::from(timescale);
-    let clock = CopiedAudioClock::new(std::sync::Arc::clone(&evidence), origin);
+    let clock = CopiedAudioClock::new(std::sync::Arc::clone(&evidence), origin as i64);
     // The muxer's second unit is the first one it times faithfully.
     let observed = fragments[0].track(audio).expect("audio");
     assert_eq!(

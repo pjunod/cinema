@@ -8057,13 +8057,18 @@ impl Segmenter {
 
     /// Add one generation's shift to every track of one fragment.
     fn shift(&self, fragment: &mut Fragment, delta: i64) {
+        let copied = self.copied_audio.as_ref().map(|audio| audio.track_id());
         for track in &mut fragment.tracks {
             let shift = scale_signed(
                 delta,
                 self.video_timescale,
                 self.timescale_of(track.track_id),
             );
-            track.base_decode_time = track.base_decode_time.saturating_add_signed(shift);
+            if Some(track.track_id) == copied {
+                copied_audio::shift_observed(track, shift);
+            } else {
+                track.base_decode_time = track.base_decode_time.saturating_add_signed(shift);
+            }
         }
     }
 
@@ -8093,7 +8098,13 @@ impl Segmenter {
         fragment: &Fragment,
         delta: i64,
     ) -> Result<(), Fmp4Error> {
-        for track in &fragment.tracks {
+        let copied = self.copied_audio.as_ref().map(|audio| audio.track_id());
+        // Copied audio is placed by its clock, which owns film zero.
+        for track in fragment
+            .tracks
+            .iter()
+            .filter(|track| Some(track.track_id) != copied)
+        {
             let shift = scale_signed(
                 delta,
                 self.video_timescale,
