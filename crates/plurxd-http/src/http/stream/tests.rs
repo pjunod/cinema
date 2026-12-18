@@ -878,6 +878,7 @@ fn planned(method: playback::PlaybackMethod) -> Decision {
         container: "mp4",
         delivered_dynamic_range: "dolby_vision",
         delivered_dolby_vision_profile: Some(8),
+        delivered_hdr10plus: None,
         transcode_grade: plurx_core::transcode::OutputGrade::Sdr,
     }
 }
@@ -2900,6 +2901,7 @@ fn progressive_sent_stream_follows_the_remux_plan() {
         ),
     );
     assert_eq!(stripped, ("hdr10", None));
+    let stripped = (stripped.0, stripped.1, None);
     let copy = progressive_sent_stream("pb-1", &file, stripped, None, false, 1);
     assert!(copy.describes(SentSessionKind::Progressive, "pb-1"));
     let json = serde_json::to_value(&copy).expect("serialize");
@@ -2912,9 +2914,26 @@ fn progressive_sent_stream_follows_the_remux_plan() {
     );
     // Converted from Profile 7 to 8.1: Dolby Vision, Profile 8.
     let converted =
-        progressive_sent_stream("pb-1", &file, ("dolby_vision", Some(8)), None, false, 1)
+        progressive_sent_stream("pb-1", &file, ("dolby_vision", Some(8), None), None, false, 1)
             .video
             .expect("video");
+    // An HDR10+ title copied: HDR10, with its dynamic metadata kept.
+    let hdr10plus = progressive_sent_stream(
+        "pb-1",
+        &file,
+        (
+            "hdr10",
+            None,
+            Some(plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered::Copied),
+        ),
+        None,
+        false,
+        1,
+    );
+    assert_eq!(
+        serde_json::to_value(&hdr10plus).expect("serialize")["video"]["hdr10plus"],
+        serde_json::json!({"value": "copied", "basis": "planned"})
+    );
     assert_eq!(converted.dolby_vision_profile, Some(Reading::planned(8)));
     assert_eq!(
         json["audio"],

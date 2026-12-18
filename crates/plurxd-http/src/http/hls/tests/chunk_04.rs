@@ -431,6 +431,7 @@ fn preparation_row(
         prior_kbps: None,
         delivered_dynamic_range: Some("sdr".to_owned()),
         delivered_dolby_vision_profile: None,
+        delivered_hdr10plus: None,
         control: crate::playback_control::ControlBootstrap::new(
             &staged_session_id,
             staged_incarnation_id,
@@ -591,6 +592,7 @@ async fn activate_superseding_route(
         prior_kbps: None,
         delivered_dynamic_range: Some("sdr".to_owned()),
         delivered_dolby_vision_profile: None,
+        delivered_hdr10plus: None,
         control: crate::playback_control::ControlBootstrap::new(
             &session_id,
             &incarnation_id,
@@ -2982,6 +2984,7 @@ async fn the_ingress_control_gate_answers_a_lost_owner_gone() {
                 prior_kbps: None,
                 delivered_dynamic_range: Some("sdr".to_owned()),
                 delivered_dolby_vision_profile: None,
+                delivered_hdr10plus: None,
                 control: crate::playback_control::ControlBootstrap::new(
                     &session_id,
                     &incarnation_id,

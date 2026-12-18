@@ -77,6 +77,25 @@ pub(crate) fn current(session_id: &str) -> (bool, bool) {
     }
 }
 
+/// What a live rolling session's writer reports about HDR10+, for its
+/// sent-stream description: `Some((carrying, generated))` once the writer has
+/// an outcome. `None` while the first fragment is pending, and once no writer
+/// is registered — one that never carried it and one that has finished look
+/// the same here, so the description says nothing and the start response's
+/// answer stands.
+pub(crate) fn outcome(session_id: &str) -> Option<(bool, bool)> {
+    let sessions = registry().lock().expect("rolling HDR10+ registry");
+    let (report, generated) = sessions.get(session_id)?;
+    if report.has_changed().is_err() {
+        return None;
+    }
+    match *report.borrow() {
+        RollingHdr10PlusState::Pending => None,
+        RollingHdr10PlusState::Carrying => Some((true, *generated)),
+        RollingHdr10PlusState::NotCarried(_) => Some((false, *generated)),
+    }
+}
+
 /// Wait at most until `deadline` for the first fragment's outcome. Anything
 /// but a bound clock reads as not carried, so the start never claims it.
 pub(crate) async fn carried_by(

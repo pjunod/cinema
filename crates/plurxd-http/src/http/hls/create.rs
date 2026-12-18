@@ -3310,7 +3310,45 @@ pub(crate) fn session_hdr10plus_rows(
     generated: Option<bool>,
     display: Option<bool>,
 ) -> Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows> {
-    use plurx_core::playback::hdr10plus_rows::{hdr10plus_rows, Hdr10PlusDelivery};
+    session_hdr10plus(source, kind, grade, carried, generated, display).0
+}
+
+/// A session's `HDR10+ metadata` row and its `delivered_hdr10plus`
+/// attribute, from one [`session_hdr10plus_delivery`], so the row a viewer
+/// reads and the label a client composes can never disagree.
+pub(crate) fn session_hdr10plus(
+    source: Option<&MediaFile>,
+    kind: &crate::transcode::SessionKind,
+    grade: plurx_core::transcode::OutputGrade,
+    carried: Option<bool>,
+    generated: Option<bool>,
+    display: Option<bool>,
+) -> (
+    Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows>,
+    Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered>,
+) {
+    use plurx_core::playback::hdr10plus_rows::{delivered_hdr10plus, hdr10plus_rows};
+    let Some((title_is_hdr10plus, delivery)) =
+        session_hdr10plus_delivery(source, kind, grade, carried, generated)
+    else {
+        return (None, None);
+    };
+    (
+        hdr10plus_rows(title_is_hdr10plus, delivery, display),
+        delivered_hdr10plus(title_is_hdr10plus, delivery),
+    )
+}
+
+/// What a session does with HDR10+, and whether its title carries any:
+/// `None` when the source is gone, or a re-encode's carriage is unknown here.
+pub(crate) fn session_hdr10plus_delivery(
+    source: Option<&MediaFile>,
+    kind: &crate::transcode::SessionKind,
+    grade: plurx_core::transcode::OutputGrade,
+    carried: Option<bool>,
+    generated: Option<bool>,
+) -> Option<(bool, plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivery)> {
+    use plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivery;
     use plurx_core::transcode::OutputGrade;
     let file = source?;
     let delivery = match kind {
@@ -3329,11 +3367,7 @@ pub(crate) fn session_hdr10plus_rows(
             },
         },
     };
-    hdr10plus_rows(
-        file.hdr_format.as_deref() == Some("HDR10+"),
-        delivery,
-        display,
-    )
+    Some((plurx_core::playback::is_hdr10plus(file), delivery))
 }
 
 /// POST /api/v1/files/:id/hls/sessions — create a stream, or recover the one
@@ -7604,7 +7638,7 @@ async fn create_with_purpose_attempt(
         processing_decline.as_deref(),
         title_scan.as_ref(),
     );
-    let hdr10plus = session_hdr10plus_rows(
+    let (hdr10plus, delivered_hdr10plus) = session_hdr10plus(
         source.as_ref(),
         &info.kind,
         info.grade,
@@ -7661,6 +7695,7 @@ async fn create_with_purpose_attempt(
         .and_then(|prior| prior.sustained_kbps),
         delivered_dynamic_range: delivered.map(str::to_owned),
         delivered_dolby_vision_profile: delivered_profile,
+        delivered_hdr10plus,
         control: advertise_control.then(|| {
             crate::playback_control::ControlBootstrap::new(
                 &info.session_id,
@@ -9539,6 +9574,9 @@ impl PreparedSourcePlaybackResponse for PreparedSourcePlayback {
             prior_kbps: None,
             delivered_dynamic_range: delivered_dynamic_range.map(str::to_owned),
             delivered_dolby_vision_profile,
+            // Local reporting, with the `hdr10plus` row above: an older
+            // receiver round-trips the Start and would refuse the field.
+            delivered_hdr10plus: None,
             control: Some(control),
             plan_notes: self.resolved.plan_notes.clone(),
         })

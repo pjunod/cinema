@@ -1219,6 +1219,7 @@ async fn active_durable_route_without_local_worker_maps_to_owner_transition() {
         prior_kbps: None,
         delivered_dynamic_range: Some("sdr".to_owned()),
         delivered_dolby_vision_profile: None,
+        delivered_hdr10plus: None,
         control: crate::playback_control::ControlBootstrap::new(
             &session_id,
             &generation,
@@ -2231,6 +2232,7 @@ async fn a_switch_releases_the_drain_through_the_relay_and_only_when_accepted() 
         prior_kbps: None,
         delivered_dynamic_range: Some("sdr".to_owned()),
         delivered_dolby_vision_profile: None,
+        delivered_hdr10plus: None,
         control: crate::playback_control::ControlBootstrap::new(
             &session_id,
             &generation,
@@ -2516,6 +2518,7 @@ async fn terminal_control_cancellation_and_reaper_preserve_one_durable_reply() {
         prior_kbps: None,
         delivered_dynamic_range: Some("sdr".to_owned()),
         delivered_dolby_vision_profile: None,
+        delivered_hdr10plus: None,
         control: crate::playback_control::ControlBootstrap::new(
             &session_id,
             &generation,
@@ -2812,6 +2815,7 @@ async fn settled_rolling_and_vod_routes_replay_the_durable_terminal_ack() {
             prior_kbps: None,
             delivered_dynamic_range: Some("sdr".to_owned()),
             delivered_dolby_vision_profile: None,
+            delivered_hdr10plus: None,
             control: crate::playback_control::ControlBootstrap::new(
                 &session_id,
                 &generation,

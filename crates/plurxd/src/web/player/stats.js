@@ -141,6 +141,7 @@ function playbackInfoSentStream(raw,binding){
     if(act) video={action:act,codec:take(v.codec,text),profile:take(v.profile,text),
       width:take(v.width,positive),height:take(v.height,positive),
       range:take(v.dynamic_range,x=>Object.prototype.hasOwnProperty.call(PI_RANGE,x)),
+      hdr10plus:take(v.hdr10plus,x=>["copied","carried","generated","not_carried"].includes(x)),
       dvProfile:take(v.dolby_vision_profile,x=>Number.isSafeInteger(x)&&x>0&&x<100),
       bitrate:take(v.bitrate_bps,positive),
       frameRate:take(v.frame_rate,x=>!!x&&positive(x.numerator)&&positive(x.denominator))};
@@ -178,7 +179,11 @@ function playbackInfoComparison(kind,source,sent,language){
     resolution:video&&video.width&&video.height?`${video.width}×${video.height}`:vcopy?src.resolution:null,
     // A copy can still change its signalling (Dolby Vision to its HDR10 base,
     // Profile 7 to 8.1): its planned range and profile are drawn, not the source's.
-    range:video&&video.range?(video.range==="dolby_vision"&&video.dvProfile?`Dolby Vision ${video.dvProfile}`:PI_RANGE[video.range]):vcopy?src.range:null,
+    // An HDR10 picture names HDR10+ when its description says the dynamic
+    // metadata rides on it (`delivered_hdr10plus`); without that answer it
+    // stays the grade.
+    range:video&&video.range?(video.range==="dolby_vision"&&video.dvProfile?`Dolby Vision ${video.dvProfile}`
+      :PI_RANGE[typeof hdr10PlusLabelRange==="function"?hdr10PlusLabelRange(video.range,video.hdr10plus):video.range]):vcopy?src.range:null,
     codec:video&&video.codec?[piName(PI_VIDEO_CODEC,video.codec),piProfile(video.profile)].filter(Boolean).join(" "):vcopy?src.codec:null,
     bitrate:video&&video.bitrate?piBitrate(video.bitrate):vcopy?src.bitrate:null,
     frameRate:video&&video.frameRate?piFrameRate(video.frameRate):vcopy?src.frameRate:null,

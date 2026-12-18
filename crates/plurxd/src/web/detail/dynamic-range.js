@@ -45,8 +45,20 @@ function sourceDolbyVisionProfile(f){
   const m=/profile\s*(\d+)/i.exec((f&&f.hdr_format)||"");
   return m?Number(m[1]):null;
 }
-const RANGE_SHORT={dolby_vision:'DV',hdr10:'HDR10',hlg:'HLG',sdr:'SDR'};
-const RANGE_LONG={dolby_vision:'Dolby Vision',hdr10:'HDR10',hlg:'HLG',sdr:'SDR'};
+const RANGE_SHORT={dolby_vision:'DV',hdr10plus:'HDR10+',hdr10:'HDR10',hlg:'HLG',sdr:'SDR'};
+const RANGE_LONG={dolby_vision:'Dolby Vision',hdr10plus:'HDR10+',hdr10:'HDR10',hlg:'HLG',sdr:'SDR'};
+// HDR10+ is an attribute of an "hdr10" delivery, not a grade of its own: the
+// server's `delivered_hdr10plus` sits beside `delivered_dynamic_range` as the
+// Dolby Vision profile does beside "dolby_vision", and says whether the
+// dynamic metadata rides on the HDR10 picture. Anything else is no answer.
+const HDR10PLUS_DELIVERED=['copied','carried','generated','not_carried'];
+function hdr10PlusAttribute(value){ return HDR10PLUS_DELIVERED.includes(value)?value:null; }
+// The grade a label names: "hdr10plus" for an HDR10 delivery that carries it.
+// The grade itself stays "hdr10" everywhere a decision branches on it.
+function hdr10PlusLabelRange(range,attribute){
+  const known=hdr10PlusAttribute(attribute);
+  return range==='hdr10'&&known&&known!=='not_carried'?'hdr10plus':range;
+}
 // The server's reason string already says *why* ("Dolby Vision metadata
 // removed for this device; compatible HDR base kept") — better than anything
 // this file could invent. Only borrow one that is actually about the picture.
@@ -60,14 +72,22 @@ function dynamicRangeReason(){
 // Arrows describe the delivered grade/profile; CSS never supplies a rendered
 // grade. Ordinary browsers expose no observation of the actual display output.
 // Missing delivery keeps the source-only chip rather than inventing a stream.
-function dynamicRangeBadge(f, delivered, displayHdr, deliveredDvProfile){
+function dynamicRangeBadge(f, delivered, displayHdr, deliveredDvProfile, deliveredHdr10Plus){
   f=f||{};
   const chip=hdrChip(f); if(!chip) return null;
-  const source=sourceDynamicRange(f);
+  let source=sourceDynamicRange(f);
   const lit={cls:chip.cls, text:chip.text, base:chip.text, arrow:null, full:chip.full,
     aria:chip.full||chip.text, panel:RANGE_LONG[source]||chip.text,
     off:false, source, rendered:null};
   if(!delivered) return lit;
+  // With an answer about HDR10+, compare HDR10+ to HDR10+: a copied title is
+  // unchanged, and one whose re-encode dropped the metadata is not. Without
+  // one, both sides stay the coarse grade they always were.
+  const hdr10plus=hdr10PlusAttribute(deliveredHdr10Plus);
+  if(hdr10plus){
+    if(f.hdr_format==='HDR10+'&&source==='hdr10') source='hdr10plus';
+    delivered=hdr10PlusLabelRange(delivered,hdr10plus);
+  }
   const capability=displayHdr?"browser reports HDR capability":"browser has not reported HDR capability";
   const output="display output unverified";
   const grade=RANGE_LONG[delivered]||String(delivered).toUpperCase();
@@ -90,7 +110,8 @@ function dynamicRangeBadge(f, delivered, displayHdr, deliveredDvProfile){
   // A server delivery change can explain a conversion; a CSS answer cannot.
   const note=dynamicRangeReason()||(delivered==='sdr'
     ?`tone-mapped from ${RANGE_LONG[source]||'the source grade'}`
-    :source==='dolby_vision'?"Dolby Vision removed for this browser":null);
+    :source==='dolby_vision'?"Dolby Vision removed for this browser"
+    :source==='hdr10plus'?"HDR10+ dynamic metadata not carried":null);
   const arrow=RANGE_SHORT[delivered]||String(delivered).toUpperCase();
   return {...lit,text:`${chip.text} → ${arrow}`,arrow,
     full:`${chip.full||chip.text} — ${evidence}${note?` (${note})`:""}`,
@@ -392,7 +413,8 @@ function enhancementPills(enhancement){
 function playerRangeBadge(f){
   const stream=typeof statsStreamFormat==="function"?statsStreamFormat(PLAYER):null;
   const delivered=stream?.dynamic_range||PLAYER.deliveredRange;
-  const badge=dynamicRangeBadge(f, delivered, displayIsHdr(), PLAYER.deliveredDvProfile);
+  const badge=dynamicRangeBadge(f, delivered, displayIsHdr(), PLAYER.deliveredDvProfile,
+    PLAYER.deliveredHdr10Plus);
   const generation=PLAYER.controlReporter?.bootstrap?.generation;
   const report=effectiveHdrProcessing(PLAYER.effectiveProcessing,generation,delivered);
   if(!report||report.profile81_reconstructed===true) return badge;

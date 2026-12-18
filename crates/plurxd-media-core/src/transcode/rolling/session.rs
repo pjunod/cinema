@@ -3436,6 +3436,7 @@ pub(super) fn rolling_sent_stream(
                             preserve_dolby_vision,
                             convert_dolby_vision,
                         ),
+                        rolling_sent_hdr10plus(id, file, None),
                     )
                 });
         }
@@ -3470,12 +3471,36 @@ pub(super) fn rolling_sent_stream(
                 dynamic_range: Some(Reading::planned(
                     s.grade.delivered_dynamic_range().to_owned(),
                 )),
+                hdr10plus: rolling_sent_hdr10plus(id, file, Some(s.grade)).map(Reading::planned),
                 ..SentVideo::action(Reading::planned(TrackAction::Encode))
             });
         }
     }
     sent.audio = rolling_sent_audio(s, frozen);
     Some(sent)
+}
+
+/// What a rolling session's sent picture does with HDR10+: `grade` is the
+/// re-encode's, `None` for a copy. A copy keeps the title's own metadata; a
+/// generating copy or a re-encode answers once its writer reports the first
+/// fragment ([`crate::hdr10plus_rolling::outcome`]), and nothing before.
+fn rolling_sent_hdr10plus(
+    id: &str,
+    file: &plurx_core::domain::MediaFile,
+    grade: Option<OutputGrade>,
+) -> Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered> {
+    use plurx_core::playback::hdr10plus_rows::{delivered_hdr10plus, Hdr10PlusDelivery as D};
+    let outcome = crate::hdr10plus_rolling::outcome(id);
+    let delivery = match (grade, outcome) {
+        (None, Some((true, true))) => D::CopiedGenerated,
+        (None, _) => D::Copied,
+        (Some(OutputGrade::Sdr), _) => D::ToneMappedSdr,
+        (Some(_), Some((true, true))) => D::ReEncodedGenerated,
+        (Some(_), Some((true, false))) => D::ReEncodedCarried,
+        (Some(_), Some((false, _))) => D::ReEncodedNotCarried,
+        (Some(_), None) => return None,
+    };
+    delivered_hdr10plus(plurx_core::playback::is_hdr10plus(file), delivery)
 }
 
 fn rolling_sent_audio(

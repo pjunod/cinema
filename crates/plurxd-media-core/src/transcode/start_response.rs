@@ -91,6 +91,20 @@ pub struct StartResponse {
     /// session the decision never promised.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivered_dolby_vision_profile: Option<u8>,
+    /// Whether *this session's* bytes carry HDR10+ dynamic metadata: copied,
+    /// carried into a re-encode, generated from a Dolby Vision title, or not
+    /// carried. The attribute beside `delivered_dynamic_range` that the
+    /// profile above is for `"dolby_vision"`: HDR10+ is an `"hdr10"` delivery
+    /// with dynamic metadata, and a client composes its label from the two.
+    /// It overrides the decision's answer for the same reason the range does,
+    /// and it is derived with the `hdr10plus` row above, so the two agree.
+    ///
+    /// Absent means no answer — no HDR10+ involved, or a re-encode owned by
+    /// another node, whose carriage this one cannot know — never "not
+    /// carried". Like that row it is local reporting: Shared Start omits it
+    /// and a durable replay recomputes rather than reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub delivered_hdr10plus: Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered>,
     /// Optional behavior-neutral v1 control capability. It is persisted with
     /// the idempotent create result so a setting change cannot mutate the wire
     /// contract of an already-open session.

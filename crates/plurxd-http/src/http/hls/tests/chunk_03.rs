@@ -370,6 +370,7 @@ async fn a_local_prepare_declines_and_aborts_an_unsafe_durable_playlist_url() {
         prior_kbps: None,
         delivered_dynamic_range: Some("sdr".to_owned()),
         delivered_dolby_vision_profile: None,
+        delivered_hdr10plus: None,
         control: crate::playback_control::ControlBootstrap::new(
             &staged_session_id,
             &staged_incarnation_id,

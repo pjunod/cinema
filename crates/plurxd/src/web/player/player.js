@@ -40,6 +40,7 @@
  * @property {string|null} deliveredRange  the grade on the wire (decision, then each session's report)
  * @property {string|null} [sourceVideoRange] the server's range for the unchanged source video; null after a transcode decision
  * @property {number|null} deliveredDvProfile
+ * @property {string|null} deliveredHdr10Plus `delivered_hdr10plus`: copied · carried · generated · not_carried, or no answer
  * @property {any} [effectiveProcessing] the accepted current-generation DV processing report behind HDR10-E, or null
  * @property {any} [processingSkip] the current-generation optional-upgrade refusal shown as the FEL/RPU skip reason, or null
  * @property {any} [enhancementStatus] the current-generation pending-upgrade stage behind the one enhancement chip, or null
@@ -287,7 +288,7 @@
  * @property {any} [_statsOpener]
  */
 /** @type {Player} */
-let PLAYER={fileId:null,timer:null,offset:0,hls:null,knownDur:0,durMs:0,markers:[],source:null,started:false,idleTimer:null,autoskip:false,deliveredRange:null,deliveredDvProfile:null,waitTimer:null,bookOffset:0,bookDuration:0,bookParts:null,_seekPreview:null,_seekPending:null,_lastFocusedControl:"pbplay",_opener:null,_openerClick:null};
+let PLAYER={fileId:null,timer:null,offset:0,hls:null,knownDur:0,durMs:0,markers:[],source:null,started:false,idleTimer:null,autoskip:false,deliveredRange:null,deliveredDvProfile:null,deliveredHdr10Plus:null,waitTimer:null,bookOffset:0,bookDuration:0,bookParts:null,_seekPreview:null,_seekPending:null,_lastFocusedControl:"pbplay",_opener:null,_openerClick:null};
 let PENDING_LIBRARY_CHANNEL_PLAYBACK=null;
 let LIBRARY_CHANNEL_RETURN=null;
 let PLAYER_WIRED=false;

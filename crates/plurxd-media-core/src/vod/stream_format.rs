@@ -163,6 +163,14 @@ fn sent_video(rendition: &Rendition) -> Option<plurx_core::playback::sent_stream
                 preserve,
                 video.converts_dolby_vision(),
             ),
+            plurx_core::playback::hdr10plus_rows::delivered_hdr10plus(
+                plurx_core::playback::is_hdr10plus(file),
+                if video.hdr10plus_generated().is_some() {
+                    plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivery::CopiedGenerated
+                } else {
+                    plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivery::Copied
+                },
+            ),
         ));
     };
     // A shared soundtrack has no picture of its own.
@@ -192,12 +200,37 @@ fn sent_video(rendition: &Rendition) -> Option<plurx_core::playback::sent_stream
         dolby_vision_profile: encoding
             .preserves_processed_dv()
             .then(|| Reading::planned(8)),
+        hdr10plus: vod_sent_hdr10plus(&rendition.recipe.file, encoding).map(Reading::planned),
         bitrate_bps: (encoding.options.video_bitrate_kbps > 0)
             .then(|| Reading::planned(u64::from(encoding.options.video_bitrate_kbps) * 1000)),
         frame_rate: SentFrameRate::new(encoding.grid.numerator, encoding.grid.denominator)
             .map(Reading::planned),
         ..SentVideo::action(Reading::planned(TrackAction::Encode))
     })
+}
+
+/// What a VOD re-encode's picture does with HDR10+, from the encoding the
+/// rendition was built with: the same facts the start response's row reads.
+fn vod_sent_hdr10plus(
+    file: &plurx_core::domain::MediaFile,
+    encoding: &crate::vodencode::Encoding,
+) -> Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered> {
+    use plurx_core::playback::hdr10plus_rows::{delivered_hdr10plus, Hdr10PlusDelivery as D};
+    // A processed Profile 8.1 encode is Dolby Vision, not HDR10.
+    if encoding.preserves_processed_dv() {
+        return None;
+    }
+    let delivery = if encoding.delivered_output_grade() == plurx_core::transcode::OutputGrade::Sdr
+    {
+        D::ToneMappedSdr
+    } else if encoding.hdr10plus_generated.is_some() {
+        D::ReEncodedGenerated
+    } else if encoding.hdr10plus.is_some() {
+        D::ReEncodedCarried
+    } else {
+        D::ReEncodedNotCarried
+    };
+    delivered_hdr10plus(plurx_core::playback::is_hdr10plus(file), delivery)
 }
 
 fn sent_audio(rendition: &Rendition) -> Option<plurx_core::playback::sent_stream::SentAudio> {

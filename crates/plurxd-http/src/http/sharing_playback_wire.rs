@@ -167,6 +167,10 @@ pub(crate) fn project_shared_decision(
             *sessions_url = file_url(sessions_url, file, &base, SharingFileResourceKind::Start)?;
         }
     }
+    // The shared decision keeps its closed engine shape (an older receiver
+    // decodes it with `deny_unknown_fields`). HDR10+ still travels in the
+    // samples, as on Shared Start.
+    decision.decision.delivered_hdr10plus = None;
     let mut payload = serde_json::to_value(decision).map_err(|_| SharingResourceUnsupported)?;
     payload["file_id"] = json!(reference.file_id);
     payload["reference"] = json!({"item":reference.item,"file_id":reference.file_id,"revision":reference.revision,"lifecycle_generation":reference.lifecycle_generation});
@@ -468,6 +472,7 @@ mod tests {
                 container: "mp4",
                 delivered_dynamic_range: "dolby_vision",
                 delivered_dolby_vision_profile: Some(8),
+                delivered_hdr10plus: None,
                 transcode_grade: OutputGrade::Sdr,
             },
             play_url: if method == PlaybackMethod::DirectPlay {
