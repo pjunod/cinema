@@ -18,6 +18,11 @@ name: Rust units
 #             classifies failure provenance for diagnostics only.
 #             Every required case still needs a positive same-key pass.
 # gate     -> the one result the caller reads.
+#
+# scope=workspace makes every unit crate due, whole, and the run then publishes
+# rust-units-workspace-<run>: every unit crate's proof at the head, which
+# `rust_units verify-workspace` checks (docs/ci/RUST-UNIT-FANOUT.md §4b).
+# adopt=false adopts no earlier pass: every due test runs in this run.
 on:
   workflow_call:
     inputs:
@@ -25,6 +30,16 @@ on:
         description: Commit the change is measured against; its merge-base with the head is used.
         required: true
         type: string
+      scope:
+        description: "selected: crates whose keys differ from the merge-base; workspace: every unit crate, with a workspace receipt."
+        required: false
+        default: selected
+        type: string
+      adopt:
+        description: Adopt passes earlier runs proved under the same keys; false runs every due test here.
+        required: false
+        default: true
+        type: boolean
   workflow_dispatch:
     inputs:
       base:
@@ -32,6 +47,16 @@ on:
         required: false
         default: origin/main
         type: string
+      scope:
+        description: "selected: crates whose keys differ from the merge-base; workspace: every unit crate, with a workspace receipt."
+        required: false
+        default: selected
+        type: string
+      adopt:
+        description: Adopt passes earlier runs proved under the same keys; false runs every due test here.
+        required: false
+        default: true
+        type: boolean
 
 env:
   CARGO_TERM_COLOR: never
@@ -72,14 +97,17 @@ jobs:
         id: select
         env:
           BASE: ${{ inputs.base }}
-        run: python3 -m validation.rust_units select --base "$BASE"
+          SCOPE: ${{ inputs.scope }}
+        run: python3 -m validation.rust_units select --base "$BASE" --scope "${SCOPE:-selected}"
       - name: Drop tests that already passed under the same keys
         id: adopt
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 -m validation.rust_units adopt
+          ADOPT: ${{ inputs.adopt }}
+        run: python3 -m validation.rust_units adopt --adopt "${ADOPT:-true}"
+      # In workspace scope the gate writes the workspace receipt from it when nothing is built.
       - name: Hand the selection to the archive job
-        if: steps.adopt.outputs.build == 'true'
+        if: steps.adopt.outputs.build == 'true' || inputs.scope == 'workspace'
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-units-select-${{ github.run_id }}
@@ -621,6 +649,15 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 90
+      - name: Publish the workspace receipt
+        if: always() && steps.verdict.outputs.workspace_receipt != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: ${{ steps.verdict.outputs.workspace_receipt }}
+          path: target/rust-units/workspace/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
       - name: Hand the failures to the merge-base check
         if: always() && steps.verdict.outputs.failures == 'true'
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -879,6 +916,35 @@ jobs:
           [ "$VERDICT" = success ] || { echo "the verdict ended with $VERDICT"; exit 1; }
           [ "$COMPLETE" = true ] || { echo "missing or incomplete positive-pass coverage"; exit 1; }
           [ "$FAILURES" = false ] || { echo "every required Rust case needs a positive pass; baseline failures cannot authorize promotion"; exit 1; }
+      # Workspace scope with nothing left to run: every crate's proof was
+      # adopted, so no verdict wrote the workspace receipt; this writes it.
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: inputs.scope == 'workspace' && needs.verdict.result == 'skipped'
+        with:
+          persist-credentials: false
+      - uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        if: inputs.scope == 'workspace' && needs.verdict.result == 'skipped'
+        with:
+          name: rust-units-select-${{ github.run_id }}
+          path: target/rust-units
+      - uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        if: inputs.scope == 'workspace' && needs.verdict.result == 'skipped' && needs.select.outputs.build == 'true'
+        with:
+          name: rust-units-plan-${{ github.run_id }}
+          path: target/rust-units
+      - name: Write the workspace receipt of a run that executed nothing
+        id: workspace
+        if: inputs.scope == 'workspace' && needs.verdict.result == 'skipped'
+        run: python3 -m validation.rust_units workspace-receipt
+      - name: Publish the workspace receipt
+        if: steps.workspace.outputs.workspace_receipt != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: ${{ steps.workspace.outputs.workspace_receipt }}
+          path: target/rust-units/workspace/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
       - name: Restore persistent runner workspace ownership
         if: always()
         run: |

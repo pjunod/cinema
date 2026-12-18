@@ -330,6 +330,45 @@ their selected tests. Add `--units-scope workspace` to use the lane's feature
 selection and publish adoptable receipts when workspace inputs match.
 See [RUST-UNIT-DEV-CHECKS.md](RUST-UNIT-DEV-CHECKS.md).
 
+## 4b. Workspace scope and the workspace receipt
+
+`rust-units.yml` takes two more inputs. Their defaults (`scope: selected`,
+`adopt: true`) are the stage described above, unchanged.
+
+- `scope: workspace` makes every unit crate due, whole: no merge-base
+  narrowing and no `only` subset. `select` still compares with the
+  merge-base and reports which keys changed, as a diagnostic.
+- `adopt: false` adopts nothing: no receipt is looked up, and every due test
+  must pass in this run.
+
+A workspace-scope run publishes `rust-units-workspace-<run>`, whose
+`receipt.json` records the commit, run, scope and adopt flag. For every unit
+crate at the head it also records the key, the test listing (count and
+SHA-256), the tests that passed in this run, any failures, and the adopted
+passes grouped by the run whose receipt proved them. When a crate was skipped
+outright, the receipt also names the run whose receipt supplied its listing
+(`listing_run`). The verdict writes the receipt. When the run executed
+nothing, because every crate was already proved under its key, the gate
+writes it.
+
+`python3 -m validation.rust_units verify-workspace --receipt FILE --head SHA
+--run ID [--require-no-adoption]` accepts the receipt only if all of these
+hold:
+
+- Its commit and run are the ones given.
+- Its crates are exactly the unit crates at `SHA`, with the keys this code
+  computes there.
+- No crate has a failure.
+- Each crate's passes from this run and from adoption are disjoint, and
+  together they match the crate's listing exactly (count and digest).
+
+Adopted passes and adopted listings are authenticated again through the CI
+API, with the same `Authenticator` that `adopt` uses. That step needs
+`GITHUB_TOKEN`. With `--require-no-adoption`, any adopted pass or listing is
+refused. Runs of `ci.yml` are receipt workflows like `rust-units.yml` and
+`main-fast-lane.yml`, and their stage jobs log `workflow_dispatch`, which is
+the only way `ci.yml` starts.
+
 ## 5. Continuing after a failure
 
 Keep the completed run and its artifacts. Start a fresh run on the corrected

@@ -91,6 +91,9 @@ JOB_BASELINE = "Rust units: merge-base check of failures"
 ARTIFACT_RECEIPT = "rust-units-{crate}-{key}"
 ARTIFACT_SHARD = "rust-units-shard-{run}-{index}"
 ARTIFACT_ARCHIVE = "rust-units-archive-{run}"
+# Every unit crate's proof at one commit, from one workspace-scope run (§4b).
+ARTIFACT_WORKSPACE = "rust-units-workspace-{run}"
+SCOPES = ("selected", "workspace")
 # Runs whose jobs may carry receipts, and the job ids (as the runner names them
 # in a log's first line) that may publish or evidence one.
 RECEIPT_WORKFLOWS = ("rust-units.yml", "main-fast-lane.yml", "ci.yml")
@@ -521,7 +524,14 @@ def changed_inputs(head, base, name, limit=5):
     return changed[:limit] + ([f"... {len(changed) - limit} more"] if len(changed) > limit else [])
 
 
-def selection(head_rev, base_rev, repository=".", config=None):
+def selection(head_rev, base_rev, repository=".", config=None, scope="selected"):
+    """Each unit crate's key at head and merge-base, and whether its tests are due.
+
+    In ``workspace`` scope every unit crate is due, whole: a workspace receipt
+    (§4b) proves every test at the head, so nothing is narrowed to the change.
+    The merge-base comparison still runs, as the diagnosis of what changed.
+    """
+    require(scope in SCOPES, f"unknown scope {scope!r}")
     head_tree = Tree(head_rev, repository)
     config = config or Config.load(head_tree.text(str(CONFIG)))
     head = Keys(head_tree, config)
@@ -535,16 +545,23 @@ def selection(head_rev, base_rev, repository=".", config=None):
     for name in head.units:
         key = head.key(name)
         base_key = base.key(name) if base and name in base.crates else None
-        due = key != base_key
-        reason = (changed_inputs(head, base, name) if base and due
-                  else [f"merge-base workspace unreadable: {base_error}"] if due else [])
+        changed = key != base_key
+        reason = (changed_inputs(head, base, name) if base and changed
+                  else [f"merge-base workspace unreadable: {base_error}"] if changed else [])
         # When only declared test-time reads changed, only those tests are due.
         only = None
-        if due and base_key is not None and head.key(name, False) == base.key(name, False):
+        if scope == "selected" and changed and base_key is not None \
+                and head.key(name, False) == base.key(name, False):
             only = head.dynamic_tests(name)
-        crates[name] = {"key": key, "base_key": base_key, "due": due, "only": only, "reason": reason}
-    return {"schema": SCHEMA, "head": head_tree.commit, "base": base_tree.commit,
-            "workspace": head.workspace_key(), "crates": crates}
+        if scope == "workspace" and not changed:
+            reason = ["unchanged since the merge-base; due in workspace scope"]
+        crates[name] = {"key": key, "base_key": base_key, "due": changed or scope == "workspace",
+                        "only": only, "reason": reason}
+    doc = {"schema": SCHEMA, "head": head_tree.commit, "base": base_tree.commit,
+           "workspace": head.workspace_key(), "crates": crates}
+    if scope == "workspace":
+        doc["scope"] = scope
+    return doc
 
 
 # --------------------------------------------------------------------------
@@ -859,8 +876,8 @@ def history(forge, authenticator, crate, key):
                            key=lambda a: a["run_id"], reverse=True)[:MAX_CANDIDATES]
     except (NotAdopted, ValueError, TypeError) as error:
         print(f"{crate}: receipt lookup unavailable ({type(error).__name__}); its tests run")
-        return {"passed": set(), "failed": set(), "listings": [], "runs": []}
-    passed, failed, listings, runs = set(), set(), [], []
+        return {"passed": set(), "failed": set(), "listings": [], "runs": [], "sources": {}, "listed": []}
+    passed, failed, listings, runs, sources, listed = set(), set(), [], [], {}, []
     for artifact in artifacts:
         try:
             outcome = authenticator.authenticate(artifact, crate, key)
@@ -871,8 +888,12 @@ def history(forge, authenticator, crate, key):
         passed |= outcome["passed"]
         failed |= outcome["failed"]
         runs.append(outcome["run"])
+        # Newest run first: each pass is attributed to the latest run proving it.
+        for test in outcome["passed"]:
+            sources.setdefault(test, outcome["run"])
         if outcome["listing"]:
             listings.append(outcome["listing"])
+            listed.append((outcome["run"], outcome["listing"]))
         note = f", {outcome['unproven']} claimed passes not in its logs" if outcome["unproven"] else ""
         source = ("development check (compile) run" if outcome.get("workflow") == COMPILE_WORKFLOW
                   else "run")
@@ -880,14 +901,20 @@ def history(forge, authenticator, crate, key):
               f"at {outcome['commit'][:12]}{note}")
     # A pass recorded anywhere under this key outranks a failure elsewhere:
     # every test only has to pass once on these exact inputs.
-    return {"passed": passed, "failed": failed - passed, "listings": listings, "runs": runs}
+    return {"passed": passed, "failed": failed - passed, "listings": listings, "runs": runs,
+            "sources": sources, "listed": listed}
+
+
+def matching_listing(listing_options, passed):
+    """The listing `passed` covers exactly, or None."""
+    for listing in listing_options:
+        if listing["count"] == len(passed) and listing["sha256"] == digest_lines(sorted(passed)):
+            return listing
+    return None
 
 
 def fully_passed(listing_options, passed):
-    for listing in listing_options:
-        if listing["count"] == len(passed) and listing["sha256"] == digest_lines(sorted(passed)):
-            return True
-    return False
+    return matching_listing(listing_options, passed) is not None
 
 
 # --------------------------------------------------------------------------
@@ -1026,6 +1053,8 @@ def make_plan(selection_doc, pending, listing, config, run, fanout=False):
         crates[crate] = {"key": entry["key"], "only": only,
                          "listing": {"count": len(everything), "sha256": digest_lines(sorted(everything))},
                          "adopted": adopted, "remaining": remaining, "serial": remaining_serial}
+        if "sources" in entry:
+            crates[crate]["adopted_from"] = {test: entry["sources"][test] for test in adopted}
         partitioned += remaining
         serial_all += remaining_serial
     count = shard_count(len(partitioned))
@@ -1034,10 +1063,15 @@ def make_plan(selection_doc, pending, listing, config, run, fanout=False):
     executor = "fanout" if fanout and count > 1 else "shards"
     if executor == "fanout":
         count = 1
-    return {"schema": SCHEMA, "run": run, "head": selection_doc["head"], "base": selection_doc["base"],
+    plan = {"schema": SCHEMA, "run": run, "head": selection_doc["head"], "base": selection_doc["base"],
             "workspace": selection_doc.get("workspace"), "shards": count, "executor": executor, "crates": crates,
             "filters": filter_expressions(partitioned, suites) if partitioned else [],
             "serial_filters": filter_expressions(serial_all, {}) if serial_all else []}
+    if pending.get("scope") == "workspace":
+        # What the workspace receipt needs besides this plan's crates.
+        plan.update(scope="workspace", adopt=pending["adopt"], units=pending["units"],
+                    adopted_crates=pending["adopted"])
+    return plan
 
 
 # --------------------------------------------------------------------------
@@ -1355,11 +1389,17 @@ def summarize(lines):
 def command_select(args):
     base = subprocess.run(["git", "merge-base", args.base, args.head], stdout=subprocess.PIPE,
                           text=True, check=True).stdout.strip()
-    doc = selection(args.head, base)
+    scope = getattr(args, "scope", "selected")
+    doc = selection(args.head, base, scope=scope)
     write_json(args.output, doc)
     due = sorted(name for name, entry in doc["crates"].items() if entry["due"])
-    lines = [f"Rust units: {len(due)} of {len(doc['crates'])} unit crates have different content "
-             f"keys at {doc['head'][:12]} than at merge-base {doc['base'][:12]}."]
+    changed = [name for name in due if doc["crates"][name]["key"] != doc["crates"][name]["base_key"]]
+    if scope == "workspace":
+        lines = [f"Rust units (workspace scope): all {len(due)} unit crates are due at {doc['head'][:12]}; "
+                 f"{len(changed)} have different content keys than at merge-base {doc['base'][:12]}."]
+    else:
+        lines = [f"Rust units: {len(due)} of {len(doc['crates'])} unit crates have different content "
+                 f"keys at {doc['head'][:12]} than at merge-base {doc['base'][:12]}."]
     for name in due:
         lines.append(f"- `{name}` key {doc['crates'][name]['key'][:16]} — " +
                      ", ".join(doc["crates"][name]["reason"]))
@@ -1373,7 +1413,13 @@ def command_adopt(args):
     doc = read_json(args.selection)
     config = Config.load(Tree(doc["head"]).text(str(CONFIG)))
     pending = {"schema": SCHEMA, "head": doc["head"], "base": doc["base"], "crates": {}, "adopted": {}}
-    forge = forge_from_environment() if os.environ.get("GITHUB_TOKEN") else None
+    adopt = getattr(args, "adopt", "true") == "true"
+    workspace_scope = doc.get("scope") == "workspace"
+    if workspace_scope:
+        pending.update(scope="workspace", adopt=adopt, units=sorted(doc["crates"]))
+    if not adopt:
+        print("Adoption is off: every due test runs in this run.")
+    forge = forge_from_environment() if adopt and os.environ.get("GITHUB_TOKEN") else None
     workspace_key = doc.get("workspace") or Keys(Tree(doc["head"]), config).workspace_key()
     authenticator = (Authenticator(forge, int(os.environ.get("GITHUB_RUN_ID", "0")), config,
                                    workspace_key=workspace_key) if forge else None)
@@ -1381,14 +1427,22 @@ def command_adopt(args):
         if not entry["due"]:
             continue
         found = (history(forge, authenticator, crate, entry["key"]) if forge
-                 else {"passed": set(), "failed": set(), "listings": [], "runs": []})
-        if fully_passed(found["listings"], found["passed"]):
+                 else {"passed": set(), "failed": set(), "listings": [], "runs": [], "sources": {}, "listed": []})
+        listing = matching_listing(found["listings"], found["passed"])
+        if listing is not None:
             pending["adopted"][crate] = {"key": entry["key"], "runs": found["runs"],
                                          "passed": len(found["passed"])}
+            if workspace_scope:
+                # The newest run whose receipt holds that listing vouches for it.
+                listing_run = next(run for run, listed in found["listed"] if listed == listing)
+                pending["adopted"][crate].update(listing=listing, listing_run=listing_run,
+                                                 sources=found["sources"])
             print(f"{crate}: every test already passed under key {entry['key'][:16]}; not run")
             continue
         pending["crates"][crate] = {"key": entry["key"], "passed": sorted(found["passed"]),
                                     "only": entry.get("only")}
+        if workspace_scope:
+            pending["crates"][crate]["sources"] = {test: found["sources"][test] for test in found["passed"]}
     write_json(args.output, pending)
     emit("build", "true" if pending["crates"] else "false")
     emit("crates", sorted(pending["crates"]))
@@ -1457,6 +1511,11 @@ def command_verdict(args):
         # has passed piecewise.
         out.append(crate_receipt(plan, crate, claimed, run, JOB_VERDICT, shards))
     write_crate_receipts(args.output, out)
+    if plan.get("scope") == "workspace":
+        # Only what the shards themselves reported: a killed shard's
+        # checkpoints are for later runs, never this run's proof.
+        write_json(STATE / "workspace" / "receipt.json", workspace_receipt(plan, run, outcome))
+        emit("workspace_receipt", ARTIFACT_WORKSPACE.format(run=run))
     failures = {crate: r["failed"] for crate, r in zip(sorted(plan["crates"]), out) if r["failed"]}
     passed = sum(len(r["passed"]) for r in out)
     lines = [f"Rust units verdict: {passed} passed, {sum(map(len, failures.values()))} failed, "
@@ -1477,6 +1536,150 @@ def command_verdict(args):
     for receipt in out:
         emit(f"key_{receipt['crate'].replace('-', '_')}", receipt["key"])
     return 0
+
+
+# --------------------------------------------------------------------------
+# Workspace receipts: every unit crate's proof at one commit (§4b)
+
+
+def workspace_receipt(doc, run, outcome=None):
+    """Every unit crate's key, listing and passes at `doc`'s head, from one run.
+
+    `doc` is the plan, or the pending selection when the run built nothing
+    (every crate already passed under its key). A crate's passes are split
+    into those this run executed and those adopted, each with the run whose
+    authenticated receipt proved it, so a verifier can re-authenticate them.
+    """
+    require(doc.get("scope") == "workspace", "a workspace receipt needs a workspace-scope run")
+    outcome = outcome or {}
+    if "shards" in doc:
+        planned, adopted_crates = doc["crates"], doc["adopted_crates"]
+    else:
+        require(not doc["crates"], "crates were pending but no plan was made")
+        planned, adopted_crates = {}, doc["adopted"]
+    crates = {}
+    for crate in doc["units"]:
+        if crate in adopted_crates:
+            entry = adopted_crates[crate]
+            listing, listing_run, sources = entry["listing"], entry["listing_run"], entry["sources"]
+            passed, failed = [], []
+        else:
+            require(crate in planned, f"{crate} is neither planned nor adopted")
+            entry = planned[crate]
+            # This run's archive listed the crate's tests.
+            listing, listing_run, sources = entry["listing"], None, entry.get("adopted_from", {})
+            ran = [t for t in outcome if crate_of(t.split(" ", 1)[0]) == crate]
+            passed = sorted(t for t in ran if outcome[t] == "passed")
+            failed = sorted(t for t in ran if outcome[t] == "failed")
+        by_run = {}
+        for test, source in sources.items():
+            by_run.setdefault(source, []).append(test)
+        crates[crate] = {"key": entry["key"], "listing": listing, "listing_run": listing_run,
+                         "passed": passed, "failed": failed,
+                         "adopted": [{"run": source, "passed": sorted(tests)}
+                                     for source, tests in sorted(by_run.items())]}
+    return {"schema": SCHEMA, "producer": "validation.rust_units", "kind": "rust-units-workspace",
+            "commit": doc["head"], "run": run, "scope": "workspace", "adopt": doc["adopt"],
+            "crates": crates}
+
+
+def _test_ids(values, what):
+    require(isinstance(values, list) and all(isinstance(v, str) and " " in v for v in values)
+            and len(values) == len(set(values)), f"{what} is malformed")
+    return set(values)
+
+
+def adopted_sources(forge, authenticator, crate, key, runs):
+    """{run: authenticated outcome} for the named earlier runs' receipts of one crate key."""
+    name = receipt_name(crate, key)
+    artifacts = forge.get("/actions/artifacts", {"name": name, "page": 1, "limit": 50})
+    if isinstance(artifacts, dict):
+        artifacts = artifacts.get("artifacts")
+    require(isinstance(artifacts, list), "artifact listing is not a list")
+    found = {}
+    for artifact in artifacts:
+        if isinstance(artifact, dict) and artifact.get("name") == name and type(artifact.get("run_id")) is int \
+                and artifact["run_id"] in runs and artifact["run_id"] not in found:
+            found[artifact["run_id"]] = authenticator.authenticate(artifact, crate, key)
+    missing = sorted(set(runs) - set(found))
+    require(not missing, f"{crate}: no receipt of run(s) {missing} under key {key[:16]}")
+    return found
+
+
+def verify_workspace(receipt, head, run, repository=".", require_no_adoption=False, forge=None):
+    """Check a workspace receipt against the tree at `head`; raise UnitsError if it does not prove it.
+
+    Every unit crate at `head` must be present under the key this code
+    computes, with no unresolved failure, and the union of its passes must be
+    exactly its listing. Adopted passes are re-authenticated against the forge
+    (or refused outright with `require_no_adoption`).
+    """
+    require(isinstance(receipt, dict) and receipt.get("schema") == SCHEMA
+            and receipt.get("producer") == "validation.rust_units"
+            and receipt.get("kind") == "rust-units-workspace" and receipt.get("scope") == "workspace",
+            "not a rust_units workspace receipt")
+    tree = Tree(head, repository)
+    require(receipt.get("commit") == tree.commit, f"the receipt is for {str(receipt.get('commit'))[:12]}, "
+                                                  f"not {tree.commit[:12]}")
+    require(type(receipt.get("run")) is int and receipt["run"] == run, f"the receipt is not run {run}'s")
+    config = Config.load(tree.text(str(CONFIG)))
+    keys = Keys(tree, config)
+    crates = receipt.get("crates")
+    require(isinstance(crates, dict), "the receipt names no crates")
+    require(set(crates) == set(keys.units), "the receipt's crates are not the unit crates at the head: "
+            f"missing {sorted(set(keys.units) - set(crates))}, extra {sorted(set(crates) - set(keys.units))}")
+    to_authenticate = {}
+    for crate in keys.units:
+        entry = crates[crate]
+        require(isinstance(entry, dict) and entry.get("key") == keys.key(crate),
+                f"{crate}: the key differs from the head's")
+        listing = entry.get("listing")
+        require(isinstance(listing, dict) and type(listing.get("count")) is int
+                and HEX64.fullmatch(str(listing.get("sha256"))), f"{crate}: the listing is malformed")
+        passed = _test_ids(entry.get("passed"), f"{crate} passes")
+        failed = _test_ids(entry.get("failed"), f"{crate} failures")
+        require(not failed, f"{crate}: {len(failed)} tests failed, e.g. {sorted(failed)[:3]}")
+        adopted, runs = set(), {}
+        require(isinstance(entry.get("adopted"), list), f"{crate}: adopted passes are malformed")
+        for source in entry["adopted"]:
+            require(isinstance(source, dict) and type(source.get("run")) is int and 0 < source["run"] != run
+                    and source["run"] not in runs, f"{crate}: an adopted source run is malformed")
+            tests = _test_ids(source.get("passed"), f"{crate} passes adopted from run {source['run']}")
+            require(not tests & adopted, f"{crate}: a test is adopted from two runs")
+            runs[source["run"]] = tests
+            adopted |= tests
+        require(not passed & adopted, f"{crate}: a test both ran here and was adopted")
+        union = passed | adopted
+        require(all(crate_of(test.split(" ", 1)[0]) == crate for test in union),
+                f"{crate}: a pass belongs to another crate")
+        require(listing["count"] == len(union) and listing["sha256"] == digest_lines(sorted(union)),
+                f"{crate}: the passes ({len(union)}) are not exactly its listing ({listing['count']})")
+        listing_run = entry.get("listing_run")
+        require(listing_run is None or (type(listing_run) is int and 0 < listing_run != run),
+                f"{crate}: the listing's source run is malformed")
+        if require_no_adoption:
+            require(not adopted and listing_run is None,
+                    f"{crate}: {len(adopted)} passes or its listing were adopted from runs "
+                    f"{sorted(set(runs) | ({listing_run} - {None}))}; every test must pass in this run")
+        elif runs or listing_run is not None:
+            to_authenticate[crate] = (entry["key"], runs, listing, listing_run)
+    if to_authenticate:
+        require(forge is not None, "adopted passes need the CI API (GITHUB_TOKEN) to re-authenticate")
+        authenticator = Authenticator(forge, run, config, repository, workspace_key=keys.workspace_key())
+        for crate, (key, runs, listing, listing_run) in sorted(to_authenticate.items()):
+            try:
+                found = adopted_sources(forge, authenticator, crate, key, set(runs) | ({listing_run} - {None}))
+            except (NotAdopted, KeyError, TypeError, ValueError, zipfile.BadZipFile) as error:
+                raise UnitsError(f"{crate}: adopted passes do not authenticate — "
+                                 f"{type(error).__name__}: {error}") from None
+            for source, tests in sorted(runs.items()):
+                unproven = tests - found[source]["passed"]
+                require(not unproven, f"{crate}: run {source} does not prove {len(unproven)} adopted passes, "
+                                      f"e.g. {sorted(unproven)[:3]}")
+            # A crate this run did not list takes its listing from the receipt it adopted.
+            require(listing_run is None or found[listing_run]["listing"] == listing,
+                    f"{crate}: run {listing_run}'s receipt does not hold the listing the receipt claims")
+    return {crate: len(entry["passed"]) for crate, entry in crates.items()}
 
 
 def base_suites(path):
@@ -1511,6 +1714,30 @@ def merge_base_binary(test, suites):
         if candidate is not None and candidate in suites:
             return candidate
     return None
+
+
+def command_workspace_receipt(args):
+    """The workspace receipt of a run whose verdict did not run: nothing was left to execute."""
+    plan = Path(args.plan)
+    doc = read_json(plan) if plan.exists() else read_json(args.pending)
+    run = int(os.environ.get("GITHUB_RUN_ID", "0"))
+    receipt = workspace_receipt(doc, run)
+    require(not any(entry["passed"] or entry["failed"] for entry in receipt["crates"].values()),
+            "a run that executed tests writes its workspace receipt in the verdict")
+    write_json(args.output, receipt)
+    emit("workspace_receipt", ARTIFACT_WORKSPACE.format(run=run))
+    return 0
+
+
+def command_verify_workspace(args):
+    receipt = read_json(args.receipt)
+    forge = forge_from_environment() if os.environ.get("GITHUB_TOKEN") else None
+    counts = verify_workspace(receipt, args.head, args.run, require_no_adoption=args.require_no_adoption,
+                              forge=forge)
+    adopted = sum(len(s["passed"]) for e in receipt["crates"].values() for s in e["adopted"])
+    print(f"Workspace receipt of run {args.run} proves all {len(counts)} unit crates at "
+          f"{receipt['commit'][:12]}: {sum(counts.values())} passes in the run, {adopted} adopted.")
+    return 0
 
 
 def command_baseline_filter(args):
@@ -1745,9 +1972,13 @@ def main(argv=None):
     p.add_argument("--base", required=True)
     p.add_argument("--head", default="HEAD")
     p.add_argument("--output", default=str(STATE / "selection.json"))
+    p.add_argument("--scope", choices=SCOPES, default="selected",
+                   help="selected: crates whose keys changed; workspace: every unit crate, whole")
     p.set_defaults(func=command_select)
     p = sub.add_parser("adopt", help="drop tests already passed under the same key")
     p.add_argument("--selection", default=str(STATE / "selection.json"))
+    p.add_argument("--adopt", choices=("true", "false"), default="true",
+                   help="false: adopt nothing; every due test must pass in this run")
     p.add_argument("--output", default=str(STATE / "pending.json"))
     p.set_defaults(func=command_adopt)
     p = sub.add_parser("archive-filter", help="nextest archive filterset for the pending crates")
@@ -1778,6 +2009,18 @@ def main(argv=None):
     p.add_argument("--receipts", required=True)
     p.add_argument("--output", default=str(STATE / "receipts"))
     p.set_defaults(func=command_verdict)
+    p = sub.add_parser("workspace-receipt", help="the workspace receipt of a run that executed nothing")
+    p.add_argument("--plan", default=str(STATE / "plan.json"), help="used when present")
+    p.add_argument("--pending", default=str(STATE / "pending.json"))
+    p.add_argument("--output", default=str(STATE / "workspace" / "receipt.json"))
+    p.set_defaults(func=command_workspace_receipt)
+    p = sub.add_parser("verify-workspace", help="check a workspace receipt proves every unit crate at a head")
+    p.add_argument("--receipt", required=True)
+    p.add_argument("--head", required=True)
+    p.add_argument("--run", type=int, required=True)
+    p.add_argument("--require-no-adoption", action="store_true",
+                   help="refuse any pass adopted from another run")
+    p.set_defaults(func=command_verify_workspace)
     p = sub.add_parser("baseline-filter", help="filtersets for the failures, for the merge-base run")
     p.add_argument("--failures", default=str(STATE / "failures.json"))
     p.add_argument("--base-listing", help="the merge-base's `cargo nextest list --message-format json`")
