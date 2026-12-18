@@ -3449,7 +3449,7 @@ impl LiveTvManager {
             sink.observation
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .begin_finishing(unix_seconds().saturating_mul(1_000));
+                .begin_finishing(super::resource::now_ms());
             found = true;
         }
         found
@@ -3595,7 +3595,7 @@ impl LiveTvManager {
         patch: DvrStatePatch,
         fence_generation: Option<i64>,
     ) -> Result<bool, LiveTvError> {
-        let now_ms = unix_seconds().saturating_mul(1000);
+        let now_ms = super::resource::now_ms();
         let (kind, actionable) = match (&patch, to) {
             (DvrStatePatch::Started { .. }, _) => ("attempt_started", false),
             // A successful reattach resolves an interruption. The earlier
@@ -4540,7 +4540,7 @@ pub async fn dvr_progress_loop(manager: Arc<LiveTvManager>, shutdown: Cancellati
             )) => {}
         }
         let activities = manager.recording_activities();
-        let now_ms = unix_seconds().saturating_mul(1000);
+        let now_ms = super::resource::now_ms();
         for activity in activities {
             if last.get(&activity.recording_id) == Some(&activity.bytes) {
                 continue;
