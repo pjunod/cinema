@@ -409,21 +409,13 @@ boundaries, then physically reap if yielding is required; suspension alone does
 not surrender memory, surfaces or permits.
 
 Use fair queued service among comparable foreground starts, with aging and a
-bounded wait inside each request's deadline. A refusal includes retry guidance;
-never create an unbounded hidden queue. Interim, until M3 family accounting
-charges helper children to their presentation: a foreground helper child (a
-text subtitle track a viewer turned on, offline recovery, translation input)
-may take one recorded thread of headroom over the software budget, capped
-node-wide, only when work that will not yield fills the budget: live and
-speculative usage plus companion work. Admission cannot yet tell whose
-presentation that is. Prepared successors are overcommitted past rather than
-pre-empted, which costs less than one recorded thread. Never past yielding
-background work or a trial; otherwise the bounded refusal with retry guidance
-applies. On overload, first stop disposable work
-and new trials, then attempt an eligible peer for the newcomer or an established
-replacement protocol. Only Auto or otherwise explicitly permitted fallbacks may
-change quality. An exact/manual request that cannot be met gets a named refusal
-or the existing explicitly authorized recovery, not a silent cheaper recipe.
+bounded wait inside each request's deadline; a refusal includes retry guidance,
+never an unbounded hidden queue (interim helper headroom: status log,
+2026-12-17). On overload, stop disposable work and new trials first, then try
+an eligible peer for the newcomer or an established replacement protocol. Only
+Auto or explicitly permitted fallbacks may change quality; an exact/manual
+request that cannot be met gets a named refusal or the authorized recovery, not
+a silent cheaper recipe.
 
 A real margin/deadline/pressure failure starts a 60-second node/class cooldown;
 intentional pacing, missing samples, protocol failure or insufficient evidence
