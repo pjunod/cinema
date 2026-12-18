@@ -113,6 +113,9 @@ internal val MediaFact.chipText: String
  *   the open session's answer. Null on a server that doesn't send it — the
  *   dynamic-range chip then stays source-only, exactly as before this feature.
  * @param rendered [tv.plurx.app.player.renderedRange]'s verdict for this device.
+ * @param deliveredHdr10Plus `delivered_hdr10plus`, overridden the same way.
+ *   Decides only whether an `"hdr10"` grade is spelled HDR10 or HDR10+; null
+ *   (or a value this client does not know) leaves the chip as it was.
  */
 internal fun playerMediaFacts(
     file: MediaFileDto?,
@@ -127,9 +130,10 @@ internal fun playerMediaFacts(
     toneMapPeakNits: Long? = null,
     toneMapPeakSource: String? = null,
     toneMapped: Boolean? = null,
+    deliveredHdr10Plus: String? = null,
 ): List<MediaFact> = buildList {
     resolutionFact(file)?.let(::add)
-    dynamicRangeFact(file, delivered, rendered, deliveredDolbyVisionProfile, effectiveProcessing, activeGeneration)?.let(::add)
+    dynamicRangeFact(file, delivered, rendered, deliveredDolbyVisionProfile, effectiveProcessing, activeGeneration, deliveredHdr10Plus)?.let(::add)
     addAll(enhancementFacts(enhancement?.shown(effectiveProcessing, activeGeneration, delivered, rendered, selectedCodecMime)))
     // The session's own word decides: every pipeline that maps HDR to SDR sets
     // it, while only some graphs expose a peak. A server too old to send it
@@ -307,8 +311,10 @@ private fun dynamicRangeFact(
     deliveredDolbyVisionProfile: Int? = null,
     effectiveProcessing: tv.plurx.app.data.EffectiveProcessingReport? = null,
     activeGeneration: String? = null,
+    deliveredHdr10Plus: String? = null,
 ): MediaFact? {
     val value = file?.hdr_format ?: file?.hdr ?: return null
+    val plusAttribute = tv.plurx.app.data.Hdr10PlusDelivery.normalized(deliveredHdr10Plus)
     val source = sourceDynamicRange(file) ?: return null
     val (label, spoken) = if (source == DynamicRange.DOLBY_VISION) {
         val profile = sourceDolbyVisionProfile(file)
@@ -326,7 +332,15 @@ private fun dynamicRangeFact(
             if (source == DynamicRange.HDR10) FactState.Active else FactState.Downgraded,
             if (source == delivered) null else effectiveProcessing.mark)
     }
-    if (onScreen == source) {
+    // HDR10 and HDR10+ share the grade `"hdr10"`, so the grade alone cannot say
+    // a re-encode dropped the metadata. Only when the server answered
+    // `delivered_hdr10plus` does the comparison look closer: an HDR10+ source
+    // is then HDR10+ and the screen is HDR10+ only when the metadata is on the
+    // wire. Without the answer both sides stay plain grades, as before.
+    val sourceGrade = if (plusAttribute != null && source == DynamicRange.HDR10 &&
+        value.equals("HDR10+", ignoreCase = true)) tv.plurx.app.data.Hdr10PlusDelivery.HDR10_PLUS else source
+    val onScreenGrade = tv.plurx.app.data.Hdr10PlusDelivery.grade(onScreen, plusAttribute)
+    if (onScreenGrade == sourceGrade) {
         // Same grade — but possibly not the same profile. A Profile 7 disc
         // remux reaching a device that takes 8 is converted on the fly: every
         // picture byte is copied and only the per-frame metadata is rewritten,
@@ -349,7 +363,7 @@ private fun dynamicRangeFact(
         }
         return MediaFact(MediaFactKind.DynamicRange, label, spoken, FactState.Active)
     }
-    val arrow = dynamicRangeLabel(onScreen)
+    val arrow = dynamicRangeLabel(onScreenGrade)
     return MediaFact(
         kind = MediaFactKind.DynamicRange,
         label = label,
@@ -430,6 +444,9 @@ internal fun sourceDynamicRange(file: MediaFileDto?): String? {
 internal fun dynamicRangeLabel(range: String?): String = when (range) {
     DynamicRange.DOLBY_VISION -> "Dolby Vision"
     DynamicRange.HDR10 -> "HDR10"
+    // Not a wire grade (that is `"hdr10"` plus `delivered_hdr10plus`); the
+    // spelling a caller composes, and what a raw value renders as if one leaks.
+    tv.plurx.app.data.Hdr10PlusDelivery.HDR10_PLUS -> "HDR10+"
     DynamicRange.HLG -> "HLG"
     DynamicRange.SDR -> "SDR"
     else -> range?.replace('_', ' ')?.uppercase().orEmpty().ifBlank { "Unknown" }

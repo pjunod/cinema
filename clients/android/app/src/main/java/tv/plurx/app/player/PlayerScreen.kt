@@ -204,6 +204,7 @@ private class Plan(
     override val preserveDolbyVision: Boolean,
     override val deliveredDynamicRange: String?,
     override val deliveredDolbyVisionProfile: Int?,
+    override val deliveredHdr10Plus: String? = null,
     override val enhancement: tv.plurx.app.data.PlaybackEnhancement?,
     /** Both protocol spellings from the route probe that produced the plan. */
     val legacyCaps: Map<String, String>,
@@ -308,6 +309,7 @@ private suspend fun loadPlan(
                 ?: decision.preserve_dolby_vision,
             deliveredDynamicRange = decision.delivered_dynamic_range,
             deliveredDolbyVisionProfile = decision.delivered_dolby_vision_profile,
+            deliveredHdr10Plus = decision.delivered_hdr10plus,
             enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(decision.enhancement),
             legacyCaps = playbackDecision.capabilities.legacyQuery,
             decisionCaps = playbackDecision.capabilities.document,
@@ -1895,6 +1897,7 @@ private fun PlayerContent(
                         hdrTypes = displayHdrTypes,
                     ),
                     deliveredDolbyVisionProfile = controller.deliveredDolbyVisionProfile,
+                    deliveredHdr10Plus = controller.deliveredHdr10Plus,
                     effectiveProcessing = controller.effectiveProcessing,
                     activeGeneration = controller.effectiveProcessingGeneration,
                     enhancement = controller.enhancement,
@@ -2784,6 +2787,7 @@ private fun playerPlaybackInfo(
                 profile = it.video_profile?.takeIf(String::isNotBlank),
                 bitDepth = it.bit_depth?.takeIf { depth -> depth > 0 },
                 range = sourceDynamicRange(it) ?: it.hdr?.takeIf { hdr -> hdr.equals("sdr", ignoreCase = true) }?.let { "sdr" },
+                hdr10plus = it.hdr_format.equals("HDR10+", ignoreCase = true),
                 dolbyVisionProfile = it.dv_profile,
                 bitrateBps = it.bitrate?.takeIf { rate -> rate > 0 },
                 container = it.container,
@@ -2796,6 +2800,7 @@ private fun playerPlaybackInfo(
         sourceAudioTracks = sourceStreams.size,
         playerSize = pictureReadings(player.videoSize).playerSize,
         renderedRange = rendered,
+        deliveredHdr10Plus = controller.deliveredHdr10Plus,
         streamPixelAspect = pictureReadings(player.videoSize).streamPixelAspect,
         // What the player decodes, once it has reported a format. Not the
         // plan's track label: that names the source track, and before the

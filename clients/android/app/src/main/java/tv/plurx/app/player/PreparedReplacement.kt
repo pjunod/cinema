@@ -957,11 +957,13 @@ internal fun preparedReplacementRequirements(
  *
  * An [EffectiveSelection] carries no profile field, so when the grade moves the
  * only honest profile is "no answer". When the successor names no grade,
- * neither half moves.
+ * neither half moves. The HDR10+ attribute travels with the profile: it is
+ * the predecessor's answer, so a grade that moves clears it too.
  */
 internal data class DeliveredGrade(
     val range: String?,
     val dolbyVisionProfile: Int?,
+    val hdr10plus: String? = null,
 )
 
 internal fun adoptedGrade(
@@ -969,7 +971,7 @@ internal fun adoptedGrade(
     successor: EffectiveSelection?,
 ): DeliveredGrade {
     val range = successor?.dynamicRange ?: return current
-    return DeliveredGrade(range, null)
+    return DeliveredGrade(range, null, null)
 }
 
 /**

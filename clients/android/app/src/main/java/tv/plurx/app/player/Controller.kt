@@ -795,6 +795,15 @@ class Controller internal constructor(
         private set
 
     /**
+     * `delivered_hdr10plus`: whether the HDR10+ metadata survives this
+     * delivery. Moves with [deliveredRange] exactly as
+     * [deliveredDolbyVisionProfile] does, and is a LABEL input only: every
+     * control decision still reads [deliveredRange].
+     */
+    var deliveredHdr10Plus: String? by mutableStateOf(tv.plurx.app.data.Hdr10PlusDelivery.normalized(plan.deliveredHdr10Plus))
+        private set
+
+    /**
      * Take a session's delivery answer, both halves at once.
      *
      * The two fields are one answer and are assigned together, deliberately.
@@ -814,6 +823,7 @@ class Controller internal constructor(
         val range = hls.delivered_dynamic_range ?: return
         deliveredRange = range
         deliveredDolbyVisionProfile = hls.delivered_dolby_vision_profile
+        deliveredHdr10Plus = tv.plurx.app.data.Hdr10PlusDelivery.normalized(hls.delivered_hdr10plus)
     }
 
     /**
@@ -3524,6 +3534,7 @@ class Controller internal constructor(
                 override val preserveDolbyVision = delivery?.preserve_dolby_vision ?: d.preserve_dolby_vision
                 override val deliveredDynamicRange = d.delivered_dynamic_range
                 override val deliveredDolbyVisionProfile = d.delivered_dolby_vision_profile
+                override val deliveredHdr10Plus = d.delivered_hdr10plus
                 override val audioOutputRoute = result.capabilities.audioOutputRoute
                 override val enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(d.enhancement)
             }
@@ -3992,6 +4003,7 @@ class Controller internal constructor(
         } else null
         deliveredRange = plan.deliveredDynamicRange
         deliveredDolbyVisionProfile = plan.deliveredDolbyVisionProfile
+        deliveredHdr10Plus = tv.plurx.app.data.Hdr10PlusDelivery.normalized(plan.deliveredHdr10Plus)
     }
 
     /**
@@ -5957,6 +5969,7 @@ class Controller internal constructor(
         val activeMediaPath: String?,
         val deliveredRange: String?,
         val deliveredDolbyVisionProfile: Int?,
+        val deliveredHdr10Plus: String?,
         val enhancement: tv.plurx.app.data.PlaybackEnhancement?,
         val hdr10plus: tv.plurx.app.data.Hdr10PlusTexts?,
         val deliveredAudio: tv.plurx.app.data.DeliveredAudio?,
@@ -6601,6 +6614,7 @@ class Controller internal constructor(
             activeMediaPath = activeMediaPath,
             deliveredRange = deliveredRange,
             deliveredDolbyVisionProfile = deliveredDolbyVisionProfile,
+            deliveredHdr10Plus = deliveredHdr10Plus,
             enhancement = enhancement,
             hdr10plus = hdr10plus,
             deliveredAudio = deliveredAudio,
@@ -6673,7 +6687,7 @@ class Controller internal constructor(
         // The badges and the info panel describe the stream on the screen, and
         // both halves of the grade move together or neither does.
         adoptedGrade(
-            DeliveredGrade(deliveredRange, deliveredDolbyVisionProfile),
+            DeliveredGrade(deliveredRange, deliveredDolbyVisionProfile, deliveredHdr10Plus),
             action.effectiveSelection,
         ).let {
             effectiveProcessing = null
@@ -6687,6 +6701,7 @@ class Controller internal constructor(
             deliveredAudio = null
             deliveredRange = it.range
             deliveredDolbyVisionProfile = it.dolbyVisionProfile
+            deliveredHdr10Plus = it.hdr10plus
         }
         // The successor is a different encoder on a different session. The
         // status poll started above refills both within a couple of seconds;
@@ -6851,6 +6866,7 @@ class Controller internal constructor(
         deliveredAudio = predecessor.deliveredAudio
         deliveredRange = predecessor.deliveredRange
         deliveredDolbyVisionProfile = predecessor.deliveredDolbyVisionProfile
+        deliveredHdr10Plus = predecessor.deliveredHdr10Plus
         encoder = predecessor.encoder
         establishedPlayback = predecessor.establishedPlayback
         predecessor.sessionId?.let(::startStatusPolling) ?: clearStatusPolling()
@@ -7248,6 +7264,13 @@ interface PlanLike {
      * see the field's own doc on [tv.plurx.app.data.Decision].
      */
     val deliveredDolbyVisionProfile: Int?
+
+    /**
+     * `decision.delivered_hdr10plus`: whether this delivery carries the
+     * title's HDR10+ metadata. Null means "no answer"; a label input only.
+     * Defaults to null so a plan that predates the field needs no change.
+     */
+    val deliveredHdr10Plus: String? get() = null
 }
 
 /**

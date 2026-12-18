@@ -766,6 +766,24 @@ data class Decision(
      * field that answers "is this Dolby Vision".
      */
     val delivered_dolby_vision_profile: Int? = null,
+    /**
+     * Whether the HDR10+ per-picture metadata survives this delivery, beside
+     * [delivered_dynamic_range] the way [delivered_dolby_vision_profile] sits
+     * beside `"dolby_vision"`: `"hdr10"` is the grade, this says whether it is
+     * HDR10 or HDR10+. `"copied"` (the file's HDR10+ passes through unchanged),
+     * `"carried"` (a re-encode kept the file's per-picture metadata),
+     * `"generated"` (the server built HDR10+ from a Dolby Vision source) or
+     * `"not_carried"` (an HDR10+ title delivered without it: static HDR10, or
+     * an SDR tone map).
+     *
+     * **Absent means "no answer"**: an older server, a re-encode whose carriage
+     * this node cannot know, or no HDR10+ involved at all; the badge then reads
+     * exactly as it did before the field. A value this client does not know is
+     * treated as absent, so read it through
+     * [tv.plurx.app.data.Hdr10PlusDelivery]. Never a control input: playback
+     * still branches on [delivered_dynamic_range].
+     */
+    val delivered_hdr10plus: String? = null,
     /** Enhancement carried by this direct delivery; session responses replace it. */
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
     /** Direct play only: the file is sent unchanged (docs/API.md §9.7); read with [SentStream.fromJson]. */
@@ -1171,6 +1189,14 @@ data class HlsStart(
      * "DV → DV P8" over HDR10.
      */
     val delivered_dolby_vision_profile: Int? = null,
+    /**
+     * This session's answer for [Decision.delivered_hdr10plus], overriding the
+     * decision's the moment the session attaches. Read together with
+     * [delivered_dynamic_range], like [delivered_dolby_vision_profile]: a
+     * session that reports a range clears the decision's value when it omits
+     * this one.
+     */
+    val delivered_hdr10plus: String? = null,
     /**
      * Where this session's playback-control exchange lives, and the exact
      * generation and owner epoch it addresses. Absent from an older server,

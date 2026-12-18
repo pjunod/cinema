@@ -58,6 +58,8 @@ internal data class SourcePicture(
     val bitDepth: Long? = null,
     /** `dolby_vision`, `hdr10`, `hlg`, `sdr` or null. */
     val range: String? = null,
+    /** The file itself is HDR10+ (`hdr_format`), which `range` cannot say: both are `hdr10`. */
+    val hdr10plus: Boolean = false,
     val dolbyVisionProfile: Int? = null,
     val bitrateBps: Long? = null,
     val container: String? = null,
@@ -112,6 +114,8 @@ internal data class PlaybackInfoDetails(
     val liveCopiesBothTracks: Boolean = false,
     /** What the player renders (`dolby_vision`, `hdr10`, `hlg`, `sdr`). */
     val renderedRange: String? = null,
+    /** `delivered_hdr10plus`: only spells an `hdr10` [renderedRange] as HDR10 or HDR10+; absent changes nothing. */
+    val deliveredHdr10Plus: String? = null,
     val streamPixelAspect: String? = null,
     /** The selected stream track as the player reports it ("English · Main mix"). */
     val playerAudio: String? = null,
@@ -222,7 +226,8 @@ internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
         "stream_format" -> sent?.video?.let { video -> sentCodecLabel(video.codec?.value, video.profile?.value) } to null
         "device_audio" -> details.deviceAudio to null
         "delivered_audio" -> details.deliveredAudio?.summary to details.deliveredAudio?.reason
-        "dynamic_range" -> details.renderedRange?.let(::dynamicRangeLabel) to details.toneMapNote
+        "dynamic_range" -> tv.plurx.app.data.Hdr10PlusDelivery.grade(details.renderedRange, details.deliveredHdr10Plus)
+            ?.let(::dynamicRangeLabel) to details.toneMapNote
         "enhancement" -> details.enhancementSummary to details.enhancement?.joinToString("\n")
         "dv_metadata" -> details.dvRows.metadata?.value to details.dvRows.metadata?.note
         "display_target" -> details.dvRows.target?.value to details.dvRows.target?.note
@@ -679,9 +684,15 @@ internal fun pictureComparison(details: PlaybackInfoDetails): PictureComparison?
     val sent = details.sentStream
     // Only a range the client was given: an unprobed file is not assumed SDR.
     val sourceRange = source?.range
+    // The file's HDR10+ is only worth spelling once the sent side can answer
+    // whether it survived; without that the source column reads as it always did.
+    val sentPlus = sent?.video?.hdr10plus?.value?.let(tv.plurx.app.data.Hdr10PlusDelivery::normalized)
+    val sourceSpelled = if (sentPlus != null && source?.hdr10plus == true && sourceRange == "hdr10") {
+        tv.plurx.app.data.Hdr10PlusDelivery.HDR10_PLUS
+    } else sourceRange
     val sourceCells = mapOf(
         "Resolution" to source?.let { resolution(it.width, it.height) },
-        "Range" to sourceRange?.let { rangeLabel(it, source?.dolbyVisionProfile) },
+        "Range" to sourceSpelled?.let { rangeLabel(it, source?.dolbyVisionProfile) },
         "Codec" to sourceCodecLabel(source),
         "Bitrate" to source?.bitrateBps?.takeIf { it > 0 }?.let(::formatBitrate),
         "Frame rate" to source?.frameRate?.let(::formatFrameRate),
@@ -715,7 +726,10 @@ internal fun pictureComparison(details: PlaybackInfoDetails): PictureComparison?
     fun sentOrSource(own: String?, sourceValue: String?): String? = own ?: if (copy) sourceValue else null
     val sentCells: Map<String, String?> = if (sent == null) emptyMap() else mapOf(
         "Resolution" to sentOrSource(video?.let { resolution(it.width?.value, it.height?.value) }, sourceCells["Resolution"]),
-        "Range" to sentOrSource(video?.dynamicRange?.value?.let { rangeLabel(it, sentProfile) }, sourceCells["Range"]),
+        "Range" to sentOrSource(
+            video?.dynamicRange?.value?.let { rangeLabel(tv.plurx.app.data.Hdr10PlusDelivery.grade(it, sentPlus) ?: it, sentProfile) },
+            sourceCells["Range"],
+        ),
         "Codec" to sentOrSource(video?.let { sentCodecLabel(it.codec?.value, it.profile?.value) }, sourceCells["Codec"]),
         "Bitrate" to sentOrSource(video?.bitrateBps?.value?.let(::formatBitrate), sourceCells["Bitrate"]),
         "Frame rate" to sentOrSource(video?.frameRate?.value?.perSecond?.let(::formatFrameRate), sourceCells["Frame rate"]),
@@ -730,11 +744,12 @@ internal fun pictureComparison(details: PlaybackInfoDetails): PictureComparison?
     }
     if (lines.isEmpty()) return null
     val columns = if (sent != null) listOf("Source", sentHeading(sent)) else listOf("Source")
-    val sourceShort = shortPicture(source?.height, source?.width, sourceRange, source?.dolbyVisionProfile)
+    val sourceShort = shortPicture(source?.height, source?.width, sourceSpelled, source?.dolbyVisionProfile)
     val sentShort = if (sent == null) null else shortPicture(
         video?.height?.value ?: if (copy) source?.height else null,
         video?.width?.value ?: if (copy) source?.width else null,
-        video?.dynamicRange?.value ?: if (copy) sourceRange else null,
+        video?.dynamicRange?.value?.let { tv.plurx.app.data.Hdr10PlusDelivery.grade(it, sentPlus) }
+            ?: if (copy) tv.plurx.app.data.Hdr10PlusDelivery.grade(sourceRange, sentPlus) else null,
         if (video?.dynamicRange != null) sentProfile else if (copy) source?.dolbyVisionProfile else null,
     )
     val changed = sourceShort != null && sentShort != null && !sameValue(sourceShort, sentShort)
