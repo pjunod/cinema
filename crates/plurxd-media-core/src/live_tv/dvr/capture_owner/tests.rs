@@ -987,7 +987,6 @@ async fn old_raw_sink_cannot_detach_a_new_unattached_original_acquisition() {
     let old = super::super::tests::test_sink_attempt_at(
         &row.id,
         1,
-        dir.path().join("pending-original"),
         Box::new(super::super::tests::MemoryWriter::default()),
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
         Arc::clone(&manager.metrics),
