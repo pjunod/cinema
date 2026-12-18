@@ -3970,7 +3970,10 @@ fn source_native_presentation(
                 !facts.file.audio_streams.is_empty(),
                 facts.aac,
             )),
-            bandwidth: None,
+            bandwidth: plurxd_media::hls_codecs::object_render_bandwidth(
+                &facts.file,
+                facts.audio_delivery.as_ref(),
+            ),
             file_id: facts.file.id,
             start_seconds: 0.0,
             media_origin_seconds: 0.0,

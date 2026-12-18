@@ -140,6 +140,55 @@ Effort E-292F8E56AD. Cells `(MuxedRemux, flac, 7.1, 48000)` and
   channels (impossible) remain unqualified.
 - **Result:** pass.
 
+### Receipt: object render 7.1.4 PCM on the muxed remux, AVPlayer tvOS (2026-12-18)
+
+Effort E-292F8E56AD. Cell `(MuxedRemux, pcm_s24le, 7.1.4, 48000)` in
+`OBJECT_RENDER_CELLS` (plan 3.2, rank 2b).
+
+- **Player and route:** AVPlayer, tvOS 27.3, Apple TV 4K (AppleTV14,1) over HDMI
+  into a Sonos Arc. The route reported 32 output channels. The Apple TV carries
+  all app PCM inside Dolby MAT, so the Arc's input reads Dolby Atmos whatever
+  plays; that indication is not evidence of objects and is not used here.
+- **Server:** plurxd built from `effort/apple-object-render`, FFmpeg 9.1. The
+  session used the tvOS caps v2 document with the new `pcm_s24le` sink
+  (decode, `decode_max_channels` 16, `max_channels` 16 on this route,
+  `object_render_layouts: ["7.1.4"]`). The decision chose the object render on
+  the muxed fMP4 VOD route. The session's first create was refused by the VOD
+  path while the new file's HEVC preparation was queued; that fallback
+  (rolling copy) resolved E-AC-3 5.1, never the render, as designed.
+- **Source:** a 28.5 s excerpt of a commercial TrueHD Atmos title (7.1 bed,
+  12 decoded channels: one LFE bed and 11 dynamic objects), muxed with
+  synthetic HEVC 1080p video. The excerpt is not committed.
+- **Sample entry:** `ipcm` with `chnl` (7.1.4) and `pcmC` (24-bit little
+  endian), 12 channels at 48 kHz.
+- **Render fidelity:** the served PCM, decoded from the delivered segments,
+  equals the independent spike render of the same excerpt within one 24-bit
+  LSB on every channel, at zero lag (cross-correlation 1.0). Per-channel RMS
+  (FL FR FC LFE BL BR SL SR TFL TFR TBL TBR, dBFS): -27.2 -27.7 -21.7 -31.0
+  -42.3 -42.9 -33.4 -33.8 -81.1 -78.3 -69.4 -66.6. Heights are quiet because
+  the scene's high objects carry little signal, not because of the map. The
+  speaker map itself is covered by the panner unit tests (each speaker
+  position renders to its own channel at unit gain).
+- **Device:**
+  - The title played with video (`hvc1` 1920x1080) and audio (LPCM, 12
+    channels, 24-bit, 48 kHz as AVFoundation reports the track) on the HDMI
+    route, with no stalls and no dropped video frames.
+  - Three exact seeks (to 20 s, 6 s and 14 s) completed. Playback resumed
+    within 0.2 s.
+  - A cold first run started late: the first sample reached 2.6 s after 12 s.
+    The master declared the source container rate (4.7 Mb/s) for a variant
+    that carries 13.8 Mb/s of PCM alone. The copy master now adds the
+    render's rate (`object_render_bandwidth`; 18.5 Mb/s for this title), and
+    the rerun with it played from 0 and through the same three seeks with
+    the same results.
+- **Listener:** the near-field A/B on the same route (DEVICE-PROBE, effort
+  scratch) placed a 7.1.4 PCM top-left burst on the Arc's up-firing driver, so
+  height channels survive the MAT link. The Arc has two up-firers and no
+  discrete surrounds, so only height versus bed is audible.
+- **Not covered:** other players, 9.1.6, E-AC-3 JOC sources, rolling HLS and
+  split audio (the render is never planned there), a full-length film.
+- **Result:** pass.
+
 ## 3. Receipt template
 
 One block per (cell, player build, rendition kind):

@@ -1159,7 +1159,14 @@ impl TranscodeManager {
                         )
                         .with_retained_output(retained_output),
                     ),
-                    bandwidth: measured_bandwidth,
+                    // The object render's PCM is several times the TrueHD in
+                    // the source's container rate; declare what is served.
+                    bandwidth: measured_bandwidth.or_else(|| {
+                        plurxd_media::hls_codecs::object_render_bandwidth(
+                            &facts.file,
+                            facts.audio_delivery.as_ref(),
+                        )
+                    }),
                     file_id: facts.file.id,
                     start_seconds: 0.0,
                     media_origin_seconds: 0.0,

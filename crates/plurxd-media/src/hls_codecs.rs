@@ -224,6 +224,30 @@ pub fn audio_sample_type(codec: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// The variant bandwidth of a copy whose audio is the object render. The
+/// render is 12-channel 24-bit PCM, 13.824 Mb/s, several times the TrueHD it
+/// replaces, so the source's container rate (the legacy copy declaration)
+/// would understate the variant and AVPlayer would plan its buffer for a
+/// fraction of the real rate. The probe has no per-track rate to take the
+/// replaced TrueHD off, so the declaration adds the render to the container
+/// rate and errs high. `None` for every other delivery keeps its existing
+/// declaration.
+pub fn object_render_bandwidth(
+    file: &plurx_core::domain::MediaFile,
+    delivery: Option<&plurx_core::playback::audio::AudioDelivery>,
+) -> Option<plurx_core::transcode::OutputBandwidth> {
+    let rendered = delivery
+        .filter(|delivery| delivery.is_object_render())?
+        .bitrate_kbps()?;
+    let bps = u64::try_from(file.bitrate?)
+        .ok()?
+        .saturating_add(u64::from(rendered) * 1_000);
+    Some(plurx_core::transcode::OutputBandwidth {
+        average_bps: bps,
+        peak_bps: bps,
+    })
+}
+
 fn audio_track(
     file: &plurx_core::domain::MediaFile,
     selected: Option<i64>,
@@ -448,4 +472,75 @@ fn avc_hls_codec(probe_json: Option<&str>) -> Option<String> {
     let level = video.get("level")?.as_u64()?;
     let level = u8::try_from(level).ok()?;
     Some(format!("avc1.{profile:02x}00{level:02x}"))
+}
+
+#[cfg(test)]
+mod object_render_tests {
+    use super::*;
+    use plurx_core::playback::audio::AudioDelivery;
+
+    fn file(bitrate: Option<i64>) -> plurx_core::domain::MediaFile {
+        plurx_core::domain::MediaFile {
+            audio_equivalence: Vec::new(),
+            downloaded_subtitles: Vec::new(),
+            id: 1,
+            item_id: 1,
+            path: "/m/film.mkv".into(),
+            size: 1,
+            mtime: 1,
+            duration_ms: Some(1_000),
+            container: Some("matroska".into()),
+            video_codec: Some("hevc".into()),
+            video_codec_tag: None,
+            field_order: None,
+            video_profile: None,
+            width: Some(1920),
+            height: Some(1080),
+            bit_depth: Some(8),
+            hdr: None,
+            hdr_format: None,
+            max_cll: None,
+            max_fall: None,
+            mastering_max_luminance: None,
+            luminance_source: None,
+            bitrate,
+            audio_streams: Vec::new(),
+            subtitle_streams: Vec::new(),
+            scanned_at: 1,
+            audio_offset_ms: 0,
+            probed: true,
+            dolby_vision: Default::default(),
+        }
+    }
+
+    fn delivery(action: serde_json::Value) -> AudioDelivery {
+        serde_json::from_value(serde_json::json!({"action": action, "reason": "test"}))
+            .expect("delivery")
+    }
+
+    #[test]
+    fn the_object_render_adds_its_pcm_rate_to_the_copy_declaration() {
+        let render = delivery(serde_json::json!({
+            "kind": "encode", "codec": "pcm_s24le", "channels": 12, "layout": "7.1.4",
+            "bitrate_kbps": 13824, "sample_rate": 48000
+        }));
+        let bandwidth = object_render_bandwidth(&file(Some(4_719_706)), Some(&render))
+            .expect("render bandwidth");
+        assert_eq!(bandwidth.average_bps, 18_543_706);
+        assert_eq!(bandwidth.peak_bps, 18_543_706);
+        assert_eq!(audio_sample_type(Some("pcm_s24le")), Some("ipcm"));
+
+        // Every other delivery, or an unknown source rate, keeps the legacy
+        // declaration.
+        let flac = delivery(serde_json::json!({
+            "kind": "encode", "codec": "flac", "channels": 8, "layout": "7.1",
+            "bitrate_kbps": 9216, "sample_rate": 48000
+        }));
+        assert_eq!(
+            object_render_bandwidth(&file(Some(4_719_706)), Some(&flac)),
+            None
+        );
+        assert_eq!(object_render_bandwidth(&file(None), Some(&render)), None);
+        assert_eq!(object_render_bandwidth(&file(Some(1)), None), None);
+    }
 }
