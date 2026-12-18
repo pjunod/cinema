@@ -33,9 +33,10 @@ Docker Cinema runs **its own Tailscale node** inside its own container:
    (`<data>/sharing-node/`, mode 0700).
 3. To join, plurxd uses the saved API key to mint a single-use, preauthorized,
    non-ephemeral auth key (`POST /api/v2/tailnet/-/keys`, 10-minute expiry) and
-   runs `tailscale up --auth-key` against its own socket. The key is passed
-   through the child's stdin/env, never argv, and never stored.
-4. The node gets a stable hostname (`cinema-<server name>`), then plurxd disables
+   runs `tailscale up --auth-key=file:<path>` against its own socket. The file is
+   0600 in the node's private directory and is removed as soon as `up` returns.
+   The key never appears in argv and is not otherwise stored.
+4. The node gets a stable per-node hostname (`cinema-<server>-<node>`), then plurxd disables
    key expiry for **its own device ID only**
    (`POST /api/v2/device/{id}/key {"keyExpiryDisabled": true}`), so the node keeps
    working after the user's API key (≤ 90 days) expires.
@@ -43,15 +44,26 @@ Docker Cinema runs **its own Tailscale node** inside its own container:
    own node** (`serve --bg --tcp=32443 tcp://127.0.0.1:32444`). The listener stays
    the default `host_loopback` profile inside the container.
 6. Outbound: plurxd dials peers through the node's loopback SOCKS5 listener
-   (`--socks5-server=127.0.0.1:<port>`), a new `PinnedEgress::OwnNode` variant.
-   Numeric targets only; pinned TLS and source-UUID checks are unchanged.
+   (`--socks5-server=127.0.0.1:<fixed port>`), a new `PinnedEgress::OwnNode`
+   variant. Before trusting the port, plurxd checks that its own child is the
+   process listening on it. Numeric targets only; pinned TLS and source-UUID
+   checks are unchanged. Tailnet name lookups (`sharing_dns.rs`, today UDP to the
+   fixed resolver with a TCP retry) use the node's LocalAPI peer status in this
+   mode, because SOCKS carries no UDP.
 7. Device invites share **Cinema's node**, not the Docker host: the endpoint
    Cinema publishes is its own node's address, which `select_devices` already
    matches against the provider inventory.
 
-With no API key saved, the node can still join interactively: plurxd surfaces
-the `AuthURL` from `tailscale status` in Settings → Sharing as "Sign in to
-Tailscale". The API key then only adds invitations and expiry management.
+With no API key saved, the node can still join interactively: plurxd starts a
+login and surfaces the resulting `AuthURL` (present only once a login has been
+started) in Settings → Sharing as "Sign in to Tailscale". The API key then only
+adds invitations and expiry management.
+
+**Device lifecycle.** Sharing off: the child stops and the device goes offline;
+its state is kept. Sharing removed for this server (or the node is removed from
+the cluster): plurxd deletes the device through the API and wipes
+`<data>/sharing-node/`. Without this, a copied `tailscaled.state` would remain a
+tailnet member indefinitely once expiry is disabled.
 
 ### What this removes
 
@@ -59,7 +71,7 @@ Tailscale". The API key then only adds invitations and expiry management.
 |---|---|
 | Root systemd worker per registration | none |
 | Host `tailscale serve` rule | Serve on Cinema's node, inside the container |
-| Host iptables egress guard + `require_host_egress_guard` | not needed: tailnet egress is a loopback SOCKS connection to Cinema's own node; there is no routed path to leak |
+| Host iptables egress guard + `require_host_egress_guard` | replaced by an in-process rule: sharing dials only `is_tailnet_address` targets, only through the child's SOCKS port, and fails closed when the child is down. The SOCKS listener itself would dial non-tailnet targets, so this rule, not routing, is the guarantee |
 | Private Compose bridge, static IP, `127.0.0.1:32444` publication, generated `docker-compose.sharing-host.json` | none; ordinary Compose service |
 | `request.json` / `report.json` + root-ownership authentication | none; plurxd reads its own child's LocalAPI |
 | Recipients reach the whole Docker host | recipients reach only Cinema's node |
@@ -92,9 +104,21 @@ reconciler for both node and Serve.
 
 **State.** `<data>/sharing-node/tailscaled.state` holds the node private key. It
 travels with data-directory backups like the TLS key. Restoring the same data
-directory on two hosts at once yields two processes with one node key; Tailscale
-disconnects one. Documented; restore guidance says to stop the old one first.
-Each Docker node in a cluster has its own data directory and so its own device.
+directory on two hosts at once yields two processes with one node key, and
+Tailscale disconnects one. plurxd detects this (its device repeatedly replaced
+while running) and reports it in Settings; restore guidance says to stop the
+old one first.
+
+**Cluster.** One device per Docker node. This matches the existing contract: the
+manifest holds up to four endpoints, `select_devices` requires exactly one
+non-external device per endpoint, and `issue_inner` creates one device invite per
+distinct FQDN. One shared node would need one node key in several processes,
+which Tailscale disconnects. The API key is sealed in one node's data
+directory (`sharing-network/authorization.json`). That node mints a single-use
+auth key for each other node and delivers it over the existing authenticated
+cluster channel; a node it cannot reach falls back to its own sign-in link. All
+of the cluster's devices then belong to the key's user and tailnet, which
+`select_devices` requires. Recipients accept one share per serving node.
 
 **Key scopes and expiry.**
 
@@ -117,10 +141,16 @@ Tailnet Lock: a new node needs a signature; Settings reports `locked` with the
 `tailscale lock sign` command, rather than failing silently. Device approval is
 covered by `preauthorized`.
 
-**Throughput.** Userspace netstack costs CPU per byte. Shared playback of a 4K
-remux needs ≈ 80–120 Mbit/s. Acceptance includes a measured stream at that rate
-on m6. If it falls short, the fallback is TUN mode as an opt-in Developer
-setting (advisory, not gating), not a return to the host worker.
+**Throughput and path.** Userspace netstack costs CPU per byte. Shared playback
+of a 4K remux needs ≈ 80–120 Mbit/s. Behind Docker's NAT the node usually still
+gets a direct path, because Docker's masquerade is endpoint-independent. If it
+falls back to a DERP relay, that rate is not achievable. Acceptance therefore
+asserts a direct connection (`tailscale ping` reports direct) as well as the
+measured rate on m6. If the path is not direct, the documented remedy is one
+optional Compose line publishing the node's fixed UDP port (`41641/udp`). That
+is a port mapping, not a host daemon. If throughput falls short on a direct path,
+the fallback is TUN mode as an opt-in Developer setting (advisory, not gating),
+not a return to the host worker.
 
 **Visibility.** A new device named `cinema-<name>` appears in the owner's admin
 console. Settings → Sharing shows its name, address, online state and expiry.
@@ -140,17 +170,23 @@ plurxd runs in a container. A native install never starts its own node.
    parseable so old node configs start, but own-node mode supersedes them;
    Settings → Sharing shows "A legacy host sharing component is installed" with
    the uninstall command.
-3. `scripts/install-sharing-host --uninstall` (one-time, run by the administrator,
+3. A new `scripts/install-sharing-host --uninstall` (not in the script today; one-time, run by the administrator,
    because root installed it): stop and remove the unit, registration and
    installed agent; remove the host Serve rule only if its ownership record and
    target still match; remove the iptables guard; restore the pre-install Compose
    inputs and node config from the retained backup; leave the state directory's
    backups for inspection.
-4. Device invites issued for the old host device stay valid until revoked, but
+4. Peers learn the new endpoint through the published manifest:
+   `merge_endpoint` replaces an entry whose SPKI matches, and Cinema's TLS key (and
+   so its pin) is unchanged. Open item for slice C: a peer that last fetched the
+   manifest through the old host endpoint must be able to refresh it after that
+   endpoint is gone. Until that is solved, cutover order is: node joins and
+   publishes, peers refresh, then the host Serve rule is removed.
+5. Device invites issued for the old host device stay valid until revoked, but
    point at the host, not Cinema's node. Slice C adds a one-time re-issue: for each
    live grant, create a share of Cinema's node and retire the host share through
    the existing cleanup journal. Each recipient accepts the new share once.
-5. After one release, `scripts/plurx-sharing-host` and the install path are
+6. After one release, `scripts/plurx-sharing-host` and the install path are
    deleted; only `--uninstall` remains.
 
 m6 never completed the install (the Compose-input refusal), so it needs only the
@@ -161,17 +197,66 @@ new image.
 | Slice | Content | Focused checks |
 |---|---|---|
 | A | Image binaries, notices, `tailscale_program` path | image build; notice test |
-| B | `sharing_node` supervisor: spawn/reap/backoff, socket/state dir, `HostMode::OwnNode` | unit tests with a fake `tailscaled` |
-| C | Join via minted auth key, expiry disable, AuthURL fallback, Tailnet Lock state | `sharing_network` request tests against a fake API |
-| D | `PinnedEgress::OwnNode` SOCKS5 connect in `sharing_tls` | dial tests against a local SOCKS fixture |
+| B | `sharing_node` supervisor: spawn/reap/backoff, socket/state dir, `HostMode::OwnNode`; a `--socket` argument on every CLI call (`command()` has none today) | unit tests with a fake `tailscaled` |
+| C | Join via minted auth key, expiry disable, AuthURL fallback, Tailnet Lock state, device delete on removal, cluster key hand-off, host-share re-issue | `sharing_network` request tests against a fake API |
+| D | `PinnedEgress::OwnNode` SOCKS5 connect in `sharing_tls`; LocalAPI name resolution in place of `sharing_dns` UDP | dial and resolution tests against local fixtures |
 | E | Settings → Sharing states; legacy-component notice | sharing-management web checks |
 | F | `--uninstall`, docs (this file, SHARING-HOST-SETUP, deploy/README) | installer unit tests |
 
 Acceptance on m6: fresh image, saved key only, sharing on → node joins, Serve on
-the node, invitation created and imported by the M4 Air, 4K shared playback at
-the measured rate; sharing off → node offline, Serve removed.
+the node, direct path to the M4 Air, invitation created and imported by the
+M4 Air, 4K shared playback at the measured rate; sharing off → node offline, Serve
+removed. Also: a container restart keeps the same device; with the API key expired
+the node stays up; killing the child makes sharing dials fail closed (no
+fallback route).
 
-## 8. Already fixed
+## 8. Fable review (2026-12-18)
+
+Requested by the owner. Fable (Anthropic's top-level model, fresh context) read
+this doc, both host scripts and the sharing code. It reviewed Tailscale facts
+from its own knowledge, without checking live docs.
+
+**Recommendation.** Embedded child `tailscaled`, as designed. The sidecar is "the
+same objection in a smaller form": a second daemon the owner deploys, it brings
+back the Compose precondition, and its lifecycle cannot follow the saved switch.
+libtailscale adds cgo/Go to every Rust build for little gain. TUN breaks the
+nonroot, `cap_drop: ALL` contract. Nothing better keeps plurxd the only service.
+
+**Architecture fit.** It fits. Pinned TLS and UUID checks are untouched, the saved
+switch drives the child, Serve reuses `native_setup_with_program`, and recipients
+reach only Cinema's node, which is narrower authority than today. It is a design
+update rather than a drop-in because of the DNS path and the CLI `--socket` gap;
+both are now in slices B and D.
+
+**Owner choices.** Disable key expiry: yes, on condition that removal deletes the
+device and wipes its state (now the device lifecycle above). Untagged, user-owned:
+yes, because tags need policy edits the design forbids. The cost: the node carries
+the owner's full user identity, as the host device did. Tagged devices can also
+be shared, so untagged is a policy choice, not a sharing requirement.
+
+**Cluster.** One device per Docker node fits the endpoint and invite model. It
+flagged API-key availability on other nodes and per-node hostnames; both are
+addressed above.
+
+**Corrections adopted:**
+- auth-key delivery by file, not stdin/env;
+- the `AuthURL` appears only after a login starts;
+- the egress claim reworded (the SOCKS listener is not a tailnet-only route);
+- DNS resolution for own-node mode;
+- direct-path acceptance;
+- a fixed SOCKS port with an ownership check;
+- duplicate-state detection;
+- `--uninstall` marked as new work;
+- the restart, expired-key and fail-closed acceptance cases.
+
+**Where views differ.**
+
+| Topic | Fable | Author |
+|---|---|---|
+| Direct path behind Docker NAT | Likely to fall back to DERP; asked whether a published UDP port is allowed. | Docker's masquerade is usually endpoint-independent, so direct paths are the common case. Acceptance asserts it rather than assuming, and the published `41641/udp` line is an optional, documented remedy, not a default. |
+| How peers learn the new endpoint | `merge_endpoint` replaces only on a matching FQDN or SPKI, so peers may be stuck on the old host endpoint. | The SPKI does match, because Cinema's TLS key is unchanged, so a refreshed manifest replaces the entry. The real gap is a peer refreshing after the old endpoint is gone; that is recorded as an open item, with cutover order as the interim rule. |
+
+## 9. Already fixed
 
 `install-sharing-host` now names each missing Compose input (and the label it
 came from) and refuses before creating its backup or request directory.
