@@ -8019,7 +8019,7 @@ internal fun TrackMenu(
                 .fillMaxHeight()
                 .widthIn(max = 380.dp)
                 .fillMaxWidth(0.92f)
-                .background(Color(0xFF141418))
+                .background(tv.plurx.app.ui.theme.Surface)
                 .verticalScroll(rememberScrollState())
                 .focusGroup()
                 .focusProperties { onExit = { cancelFocusChange() } }
@@ -8157,7 +8157,7 @@ internal fun TrackMenu(
 }
 
 @Composable
-private fun TrackRow(
+internal fun TrackRow(
     label: String,
     selected: Boolean,
     enabled: Boolean,
@@ -8169,7 +8169,7 @@ private fun TrackRow(
         color = when {
             selected -> Accent
             !enabled -> Muted
-            else -> Color(0xFFECECEF)
+            else -> tv.plurx.app.ui.theme.OnBg
         },
         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
         style = MaterialTheme.typography.bodyMedium,
