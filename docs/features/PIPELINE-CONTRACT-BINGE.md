@@ -3,7 +3,8 @@
 **Status:** phase 1 (signals) built; phase 2 (plans) being built: replicated plan tables,
 store, the consent rules and `holder` in the watch triggers, the `binge_status`
 client and plan-show poller, the plan routes, `binge_sync`, the holder refresh and new-member
-history built; the screens proposed ·
+history built; the screens' server reads (people, local show ids, `me`, the
+`binging` Home key) built, the screens proposed ·
 **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
 **Wire:** builds on the watched outbox of [INTEGRATION.md](../INTEGRATION.md) §5 · Curator's
 contract §4.8 and its ADR 0033 (binge plans)
@@ -174,8 +175,10 @@ SQL on SQLite (v162) and Hiqlite, versioned as one object set
   item, so the plan check and the join event use the same show. An unbound
   accept changes nothing. An accept records a `requested` member and queues
   the `binge_join` in the same transaction.
-  An invitation still unbound after 7 days expires. The invite route also
-  checks that the inviter may see the invitee and the show.
+  An invitation still unbound after 7 days expires. Cinema has no per-user
+  visibility (every signed-in person sees every show and every other user),
+  so the invite route checks only that the invitee exists, and
+  `GET /binge/people` lists exactly that set.
 - `binge_skip`, `binge_holder_ref` (precomputed HMACs) and
   `binge_holder_sent` complete the set. Deleting a user deletes every binge
   row that names them. An import copies members, invitations, skips and
@@ -306,6 +309,15 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
 - **Privacy.** Wire ids and `issuer` never leave the routes; `requested_by`
   is shown to the plan's members and admins only, an invitee to its inviter
   only.
+- **For the screens (phase 3 server prep).** `GET /binge/people` lists who
+  the caller may invite: every other user, `{id, username}` by username,
+  off like the other reads. The overview gives each `plans` entry `show`,
+  the local show item matched by the entry's TMDB/IMDb ids or else its
+  `plan_shows` entry's (`null` when this server has no such show), and both
+  reads give `me`, the caller's user id, so a client finds its own
+  `members` row. Home's built-in keys gain `binging`, the rail of the
+  caller's plans and invitations, which a client draws only when there is
+  one.
 - **Known limit.** A plan someone started from Curator's side (owner-invited)
   has no cinema start: its members join it with *Join*, and its requester
   is only known once the per-show read names them.

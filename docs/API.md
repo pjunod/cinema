@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-17, plurx has 499 routes declared by the ordinary listener's
+As of 2026-12-18, plurx has 500 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 499 routes across the registered routers.
+plurx has 500 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -3289,8 +3289,9 @@ valid URL, the only way forward is to release and start over.
 | DELETE | `/api/v1/items/{id}/reading-state?file_id=` | bearer | Clears it. 204 |
 | POST | `/api/v1/items/{id}/get-it-back` | admin | Ask Curator to download an offloaded movie, episode, season or show again (synchronous `reacquire` webhook). 200 `{matched, state, message}`; 409 `not_offloaded` / `no_external_ids` / `curator_not_configured`; 502 `curator_unreachable` / `curator_too_old` / `curator_refused_key` |
 | GET | `/api/v1/items/{id}/offload-status` | bearer | Curator's current state for an offloaded title, read through and never stored (`reacquire_status` webhook). Same answer and errors as `get-it-back`; `state` also `offloading`, `offloaded`, and an unknown state is relayed as text |
-| GET | `/api/v1/binge` | bearer | The caller's binge plans as Curator reports them (`plans`, `plan_shows`) plus `local` (`starting`, `asked`, `joined`, `leaving`, `invitations`, `invited`, `skips`). Wire ids become local user ids (`null` if unknown), `issuer` is dropped, `requested_by` only for members and admins. Off: 200 `{supported:false, reason}` (`upgrading`, `no_curator`, `unsupported`); 502 `curator_unreachable` |
-| GET | `/api/v1/binge/shows/{id}` | bearer | One show's plan, the same way, with `local` for that show. 404 `show`; 409 `no_external_ids` |
+| GET | `/api/v1/binge` | bearer | The caller's binge plans as Curator reports them (`plans`, `plan_shows`), each `plans` entry with `show` (the local show item id matched by TMDB/IMDb id, or `null`), plus `me` (the caller's user id) and `local` (`starting`, `asked`, `joined`, `leaving`, `invitations`, `invited`, `skips`). Wire ids become local user ids (`null` if unknown), `issuer` is dropped, `requested_by` only for members and admins. Off: 200 `{supported:false, reason}` (`upgrading`, `no_curator`, `unsupported`); 502 `curator_unreachable` |
+| GET | `/api/v1/binge/shows/{id}` | bearer | One show's plan, the same way, with `show`, `me` and `local` for that show. 404 `show`; 409 `no_external_ids` |
+| GET | `/api/v1/binge/people` | bearer | Who the caller may invite: `{supported, people:[{id, username}]}`, every other user by username (the set `start` accepts; no wire ids). Off: 200 `{supported:false, reason}` |
 | POST | `/api/v1/binge/shows/{id}/start` | bearer | Start a plan: body `{from?, invite?: [user ids]}` (deduplicated, self dropped, at most 20; an unknown user is 404). 200 `{started, invitations}`; 409 `plan_exists` / `already_starting` / `not_startable`. Every binge write: 409 `upgrading` / `no_curator` / `unsupported`, 502 `curator_unreachable`, except the consent withdrawals (leave, taking a skip back, decline, withdraw), which answer whatever Curator's state and are refused only 409 `upgrading` |
 | POST | `/api/v1/binge/shows/{id}/join` | bearer | Ask to join (or resume in) the show's open plan with the lowest id; body `{from?}`. 200 `{asked, plan_id}`; 409 `no_open_plan`, or `already_starting` while a start the caller withdrew on the show is still being taken back |
 | POST | `/api/v1/binge/shows/{id}/leave` | bearer | Leave the show's plan, or withdraw a start. 200 `{left}`; 403 `not_a_member` |
