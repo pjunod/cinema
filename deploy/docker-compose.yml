@@ -180,9 +180,17 @@ services:
         bind:
           create_host_path: false
       # The database and everything else that must survive a rebuild. Create
-      # it first, owned by the same uid the container runs as:
+      # it first, owned by PUID:PGID (the uid the container runs as):
       #   sudo install -d -o $(id -u) -g $(id -g) /srv/plurx
-      - ${PLURX_DATA:-/srv/plurx}:/var/lib/plurx
+      # Long syntax so a missing directory is refused. The short form would let
+      # Docker create it as root, which the container cannot write, and plurxd
+      # would crash-loop on its first mkdir. The startup preflight that
+      # `make docker-up` runs names the fix before anything starts.
+      - type: bind
+        source: ${PLURX_DATA:-/srv/plurx}
+        target: /var/lib/plurx
+        bind:
+          create_host_path: false
       # Media mounts go in docker-compose.override.yml (see example file).
 
   # Keep only multicast discovery on the host network. The actual server stays
