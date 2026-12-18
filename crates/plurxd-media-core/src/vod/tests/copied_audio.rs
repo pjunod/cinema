@@ -203,3 +203,88 @@ async fn a_resurrected_copied_audio_rendition_waits_for_its_evidence() {
         assert!(bytes == *expected, "resurrected entry {entry} differs");
     }
 }
+
+/// A second session of a live rendition is admitted on the evidence that
+/// rendition holds, even once the file was evicted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_rendition_admits_another_session_on_its_held_evidence() {
+    use super::copied_audio::tests::{truehd_copy, truehd_file};
+    testfixtures::require_ffmpeg();
+    let file = truehd_file();
+    let delivery = truehd_copy();
+    let (store, _) = store_with_index(&file).await;
+    let base = crate::test_tempdir().expect("base");
+    let serve = local_serve(base.path().to_path_buf(), store);
+    let evidence = create_once_prepared(&serve, base.path(), &file, &delivery, "sess-a").await;
+    std::fs::remove_file(&evidence).expect("evict the evidence");
+    serve
+        .try_create(
+            &copied_audio_request("sess-b", 0.0, &delivery),
+            &file,
+            &settings(),
+            copied_audio_attribution(),
+            "sess-b".into(),
+        )
+        .await
+        .expect("the live rendition's evidence admits the session");
+    assert!(Arc::ptr_eq(
+        &rendition_of(&serve, "sess-a").await,
+        &rendition_of(&serve, "sess-b").await
+    ));
+}
+
+/// Evidence a generation disagrees with is removed, so the next rendition
+/// prepares it again instead of failing on it forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evidence_a_generation_disagrees_with_is_prepared_again() {
+    use super::copied_audio::tests::{truehd_copy, truehd_file};
+    testfixtures::require_ffmpeg();
+    let file = truehd_file();
+    let delivery = truehd_copy();
+    let (store, _) = store_with_index(&file).await;
+    let prepared = crate::test_tempdir().expect("prepared base");
+    let first = local_serve(prepared.path().to_path_buf(), Arc::clone(&store));
+    let evidence = create_once_prepared(&first, prepared.path(), &file, &delivery, "sess-a").await;
+
+    // The same evidence with unit 0's hash changed; its header still holds.
+    let base = crate::test_tempdir().expect("base");
+    let root = super::copied_audio::evidence_root(base.path());
+    std::fs::create_dir_all(&root).expect("evidence root");
+    let damaged = root.join(evidence.file_name().expect("name"));
+    let mut bytes = std::fs::read(&evidence).expect("evidence bytes");
+    bytes[plurx_core::fmp4::EVIDENCE_HEADER_BYTES as usize + 2] ^= 0xff;
+    std::fs::write(&damaged, bytes).expect("damaged evidence");
+    let serve = local_serve(base.path().to_path_buf(), store);
+    serve
+        .try_create(
+            &copied_audio_request("sess-b", 0.0, &delivery),
+            &file,
+            &settings(),
+            copied_audio_attribution(),
+            "sess-b".into(),
+        )
+        .await
+        .expect("the damage is inside the records");
+    let name = segment_name(0);
+    let failed = Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(Instant::now() < failed, "the generation fails");
+        match serve.segment("sess-b", &name).await {
+            Some(VodPublication {
+                result: Err(VodError::Pending { .. }),
+                ..
+            }) => tokio::time::sleep(Duration::from_millis(100)).await,
+            Some(VodPublication { result: Err(_), .. }) => break,
+            other => panic!("damaged evidence served: {}", describe(other)),
+        }
+    }
+    wait_until(
+        "the disagreeing evidence is removed",
+        Duration::from_secs(10),
+        || {
+            let damaged = damaged.clone();
+            async move { !damaged.exists() }
+        },
+    )
+    .await;
+}

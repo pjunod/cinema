@@ -117,9 +117,17 @@ fn a_copied_audio_generation_seeks_one_video_entry_early() {
             audio_bits_per_second: 128_000,
         },
     );
-    assert_eq!(generation_seek_entry(&plan, 0, true), 0);
-    assert_eq!(generation_seek_entry(&plan, 3, false), 3);
-    assert_eq!(generation_seek_entry(&plan, 3, true), 2);
+    assert_eq!(generation_seek_entry(&plan, 0, Some(0)), 0);
+    assert_eq!(generation_seek_entry(&plan, 3, None), 3);
+    assert_eq!(generation_seek_entry(&plan, 3, Some(0)), 2);
+    // Audio read 2.5 s later than its film time: the seek reaches back a
+    // whole entry before the source time of the target's first unit.
+    let start = |entry: u32| plan.entry(entry).expect("entry").start_ticks;
+    let needed = start(6) - 5 * u64::from(plan.timescale) / 2;
+    let seek = generation_seek_entry(&plan, 6, Some(2_500));
+    assert!(start(seek + 1) <= needed, "seek {seek} for entry 6");
+    // Audio read earlier than its film time needs no more than the entry.
+    assert_eq!(generation_seek_entry(&plan, 6, Some(-2_500)), 5);
 }
 
 #[test]
@@ -176,7 +184,7 @@ async fn prepared_evidence_round_trips_and_unusable_evidence_is_prepared_again()
     let opus = variable_opus_file();
     let demand =
         copied_audio_demand(&recipe(opus.clone(), Some(copy_of("opus"))), true).expect("Opus");
-    prepare_evidence(runtime.path(), &opus, &demand)
+    prepare_evidence(runtime.path(), &opus, &demand, STALL_AFTER)
         .await
         .expect("prepared");
     let evidence = open_evidence(runtime.path(), &demand)
@@ -185,21 +193,23 @@ async fn prepared_evidence_round_trips_and_unusable_evidence_is_prepared_again()
         .expect("prepared evidence");
     let reference = testfixtures::source_audio_evidence(&opus.path, demand.source);
     assert_eq!(evidence.header(), reference.header());
-    assert_eq!(evidence.header().width, 0);
+    assert_eq!(evidence.header().runs, 0);
     let units = evidence.header().units;
     let (mut ours, mut theirs) = (Vec::new(), Vec::new());
     evidence.read(0, units, &mut ours).expect("read");
     reference.read(0, units, &mut theirs).expect("read");
     assert_eq!(ours, theirs);
 
-    let file = truehd_file();
+    // An older catalogue row without the rate: the pass reads it.
+    let mut file = truehd_file();
+    file.audio_streams[0].sample_rate = None;
     let demand =
         copied_audio_demand(&recipe(file.clone(), Some(truehd_copy())), true).expect("TrueHD");
     assert!(open_evidence(runtime.path(), &demand)
         .await
         .expect("absent")
         .is_none());
-    prepare_evidence(runtime.path(), &file, &demand)
+    prepare_evidence(runtime.path(), &file, &demand, STALL_AFTER)
         .await
         .expect("prepared");
     let evidence = open_evidence(runtime.path(), &demand)
@@ -209,7 +219,7 @@ async fn prepared_evidence_round_trips_and_unusable_evidence_is_prepared_again()
     let reference = testfixtures::source_audio_evidence(&file.path, demand.source);
     assert_eq!(evidence.header(), reference.header());
     assert_eq!(evidence.header().units, 14_400);
-    assert_eq!(evidence.header().width, 40);
+    assert_eq!(evidence.width(), Some(40));
     let (mut ours, mut theirs) = (Vec::new(), Vec::new());
     evidence.read(0, 14_400, &mut ours).expect("read");
     reference.read(0, 14_400, &mut theirs).expect("read");
@@ -234,4 +244,78 @@ async fn prepared_evidence_round_trips_and_unusable_evidence_is_prepared_again()
         .expect("truncated")
         .is_none());
     assert!(!path.exists(), "truncated evidence is removed");
+}
+
+/// A source read that stalls ends the pass instead of holding its permit.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stalled_evidence_pass_is_abandoned() {
+    testfixtures::require_ffmpeg();
+    let runtime = crate::test_tempdir().expect("runtime");
+    // A FIFO nobody writes: ffmpeg's open of it never returns.
+    let fifo = runtime.path().join("stalled.mkv");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success());
+    let mut file = super::super::copy_preparation_fixture::media_file_at(fifo, 12_000);
+    file.audio_streams = truehd_file().audio_streams;
+    let demand =
+        copied_audio_demand(&recipe(file.clone(), Some(truehd_copy())), true).expect("TrueHD");
+    let started = Instant::now();
+    let failure = prepare_evidence(runtime.path(), &file, &demand, Duration::from_secs(1))
+        .await
+        .expect_err("nothing was read");
+    assert!(
+        matches!(&failure, PassFailure::Transient(why) if why.contains("no progress")),
+        "{failure:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// A preparation ends however its task does: a panic leaves its path
+/// failed for a retry, not running forever.
+#[tokio::test]
+async fn a_panicking_preparation_is_not_left_running() {
+    let path = PathBuf::from("/nonexistent/copied-audio/panicked");
+    PREPARATIONS
+        .lock()
+        .expect("preparations")
+        .running
+        .insert(path.clone());
+    let task = tokio::spawn({
+        let path = path.clone();
+        async move {
+            let _running = Running { path, result: None };
+            panic!("the pass panicked");
+        }
+    });
+    assert!(task.await.is_err());
+    let preparations = PREPARATIONS.lock().expect("preparations");
+    assert!(!preparations.running.contains(&path));
+    assert!(matches!(
+        preparations.failed.get(&path),
+        Some((Some(_), why)) if why.contains("panicked")
+    ));
+}
+
+/// What the source holds cannot change before its revision does: such a
+/// failure is kept, never retried on a timer.
+#[test]
+fn a_failure_on_the_source_is_kept_for_its_revision() {
+    let path = PathBuf::from("/nonexistent/copied-audio/unplaceable");
+    drop(Running {
+        path: path.clone(),
+        result: Some(Err(PassFailure::Source("units cannot be placed".into()))),
+    });
+    assert!(matches!(
+        PREPARATIONS.lock().expect("preparations").failed.get(&path),
+        Some((None, _))
+    ));
+    let error = writing(
+        io::Error::new(io::ErrorKind::InvalidData, "coincident"),
+        "sealing",
+    );
+    assert!(matches!(error, PassFailure::Source(_)));
 }

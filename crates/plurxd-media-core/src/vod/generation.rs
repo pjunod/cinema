@@ -268,10 +268,10 @@ async fn spawn_generation_with_input(
         );
         return;
     };
-    let copies_audio =
+    let copied_audio_offset =
         super::copied_audio::copied_audio_demand(&rendition.recipe, rendition.index.is_some())
-            .is_some();
-    let seek = super::copied_audio::generation_seek_entry(&rendition.plan, at, copies_audio);
+            .map(|_| rendition.recipe.file.audio_offset_ms);
+    let seek = super::copied_audio::generation_seek_entry(&rendition.plan, at, copied_audio_offset);
     let start_seconds = rendition.plan.entry(seek).unwrap_or(entry).start_ticks as f64
         / f64::from(rendition.timescale);
     let recipe = &rendition.recipe;
@@ -1727,6 +1727,9 @@ async fn run_generation(
     };
     let completion = DeferredCompletionSink::new(&sink);
     let outcome = vodgen::run(src, generation, &completion, &rendition.key).await;
+    if let Outcome::Failed(Failure::Stream(reason)) = &outcome {
+        super::copied_audio::discard_disagreeing_evidence(&shared, &rendition, reason).await;
+    }
     let completed = completion.completed.load(Acquire);
     let all_fresh = completion.all_fresh();
     (Some(outcome), completed.then_some((sink, all_fresh)))
