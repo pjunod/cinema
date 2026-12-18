@@ -1898,6 +1898,7 @@ verdict for the same hardware.
 | `preserve_dolby_vision` / `convert_dolby_vision` | Keep DV signalling on a copy; rewrite Profile 7 RPUs to 8.1 in transit. The second is only ever true beside the first |
 | `delivered_dynamic_range` | What the plan actually delivers: `dolby_vision` · `hdr10` · `hlg` · `sdr` |
 | `delivered_dolby_vision_profile` | Omitted when the delivery carries no DV at all — which is not the same as unknown |
+| `delivered_hdr10plus` | What the delivery does with HDR10+ (ST 2094-40) dynamic metadata: `copied` · `carried` · `generated` · `not_carried`. An attribute of an `hdr10` delivery, as the profile is of `dolby_vision`: the grade stays `hdr10`, and a label composes HDR10+ from the two. Omitted when no HDR10+ is involved or a transcode's carriage is known only once its session starts — no answer, never `not_carried`. Shared decisions omit it |
 | `source` | Container, codec, profile, dimensions, bit depth, HDR format, DV profile, bitrate, duration |
 | `audio[]`, `subtitles[]` | The selectable tracks |
 | `selection` | Present only when `audio=` or `subtitle=` was sent |
@@ -2361,7 +2362,11 @@ and they are reported by `GET /api/v1/system`.
 The response carries `session_id`, `playlist_url`, `duration_ms`,
 `start_seconds`, `media_origin_ms`, `height`, `encoder`, `vod`, `ladder`,
 `prior_kbps`, `delivered_dynamic_range`, `delivered_dolby_vision_profile`,
-`control`, `plan_notes`, `enhancement`.
+`delivered_hdr10plus`, `control`, `plan_notes`, `enhancement`.
+
+- `delivered_hdr10plus` is the session's answer to the decision field of the
+  same name, derived with the `hdr10plus` Playback info row so the two agree.
+  Shared Start omits it, as it omits that row.
 
 - `media_origin_ms` is the source-timeline timestamp represented by
   player-local zero. A copy session can start on the keyframe *before*
@@ -2793,6 +2798,13 @@ the VOD arm carry the same object; the activity listing does not.
 ```
 
 Rules a reader can rely on:
+
+- **HDR10+ is an attribute of `dynamic_range`.** `video.hdr10plus` (`copied` ·
+  `carried` · `generated` · `not_carried`) says whether an `hdr10` picture
+  carries HDR10+ dynamic metadata, in the vocabulary of the decision's
+  `delivered_hdr10plus`. Absent is no answer: no HDR10+ involved, or a
+  re-encode whose writer has not reported yet — the start response's answer
+  then stands.
 
 - **Keyed.** `session` is always present, and `session.id` is always a JSON
   string: a direct-play key is `"42"` while the decision's `file_id` is the
