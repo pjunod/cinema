@@ -203,6 +203,7 @@ Books library.
 - **EPUB downloads** (iPhone, iPad, Android phone/tablet): a recoverable intent,
   size/mtime-verified original, atomic app-private publish. They read with the
   server stopped, block HTTP(S) loads and queue the locator for reconnect. The
+  physical airplane-mode/reconnect check is still an unclaimed release check.
 - **Audiobook offline packages are not shipped:** native clients hide the
   download action for audiobooks.
 - **Facts and covers:** standalone EPUBs give bounded title, author, identifier
@@ -471,7 +472,7 @@ library.
 - **Output follows the source.** The default ceiling is Original: copy where
   possible, otherwise the least conversion needed. An administrator may cap
   output at 480, 720, 1080 or 2160, and choose the deinterlace cadence
-  (Developer). Encoded output is H.264/AAC. AAC conversion keeps at most 5.1,
+  (Settings → Live TV). Encoded output is H.264/AAC. AAC conversion keeps at most 5.1,
   bounded by the source layout and by the client's real channel count, so a
   stereo broadcast stays stereo and 7.1.4 folds to 5.1; a layout the probe
   never saw is decided by the first decoded frame. AC-3 in live fMP4 is carried
@@ -695,12 +696,13 @@ and [PLAYBACK.md](PLAYBACK.md).
   qualification or the device refuses, playback is left untouched and the
   reason is shown. FEL quality measurements are per node and encoder and are
   reused on later plays. Platform coverage differs (web Chrome/Safari, Apple,
-  Android, Linux player) and the Developer → Processed DV upgrade card
-  reports per-platform qualification counts; it is advisory and the upgrade
-  runs either way.
+  Android, Linux player); per-platform qualification is counted in the
+  `plurx_playback_preparation_seams_qualified_total` metric and never gates
+  the upgrade.
 - **F+ refit.** A per-title `dv_refit` job fits mapping curves for Profile 7
   FEL titles so the converted copy carries the enhancement. It is off unless a
-  per-platform Developer switch (web, Apple, Android, Linux) or a waiting FEL
+  per-platform switch in Settings → Playback → Dolby Vision and HDR ("Serve F+
+  curves to …" for web, Apple, Android, Linux; each off by default) or a waiting FEL
   disk conversion asks for it; it shows as "Dolby Vision F+ curve fit" in
   Activity, resumes after a preemption, and a failed or cancelled title is not
   refit again until its file changes or you retry.
@@ -712,8 +714,8 @@ and [PLAYBACK.md](PLAYBACK.md).
   pre-transcodes, library scans, subtitle generation, chapter thumbnails). New
   work queues behind viewers: playback always wins, chapter thumbnails and
   analysis briefly yield while the server is fully busy, and analysis can be
-  paused (Run, Drain, Pause in Activity → Work → Analysis; a fresh install
-  with a library starts paused). Maintenance shows when each timed job last ran
+  paused (Run, Drain, Pause in Activity → Work → Analysis; an upgraded install
+  that had analysis off starts paused once). Maintenance shows when each timed job last ran
   and what it did, with Run now.
 - **Admission.** Settings → System → Resources shows the verdict and the
   ceilings this node admits against (CPU, GPU/encoder sessions, memory,
@@ -791,7 +793,7 @@ Apple notes are in [apple-builds/](apple-builds/README.md).
 
 | Client | Screens | What it adds beyond the web app |
 |---|---|---|
-| **Web** (served by `plurxd`) | Any modern browser; five layouts including Marquee | Admin UI for everything; Dolby Vision to a compatible Chrome/Safari session through the server's processed upgrade (§4c); in-browser EPUB/PDF reader. Installable as a web app. |
+| **Web** (served by `plurxd`) | Any modern browser; five layouts including Marquee | Admin UI for everything; Dolby Vision to a compatible Chrome/Safari session through the server's processed upgrade (§4c); in-browser EPUB reader (PDF opens in another app). Installable as a web app. |
 | **iPhone / iPad** | One SwiftUI/AVPlayer app | Native direct play and HLS; one-tap offline downloads (separate per server and user); EPUB/PDF reading and offline books; DVR and Live TV; shared libraries; reminders as local notifications. |
 | **Apple TV (tvOS)** | Same source tree, TV navigation | The above except downloads (hidden on tvOS); series continuation shared with iPhone/iPad; Live TV guide and DVR. |
 | **Android** | One APK: phones, tablets, foldables, Android TV / Google TV (Shield, Sony, Android-based Fire TV, Chromecast with Google TV) | Media3 direct play of MKV/TS/HEVC/AV1/DTS/TrueHD where the device decodes it; the player reports the active audio route (an AVR gets lossless TrueHD) and switches stream when the output changes; offline downloads on phones/tablets; foldable tabletop player and split series page; shared libraries; Live TV and DVR. |
@@ -902,8 +904,7 @@ sharing and no search across servers. Revoking an invitation stops new
 delivery; bytes a viewer already received cannot be recalled. The feature is
 implemented on web, Apple and Android, but the full two-home matrix
 (Tailscale across accounts, physical Apple/Android handoff, sustained
-playback) is not fully qualified, and sharing is still listed under
-Settings → Developer with advisory readiness. Tailscale itself must be
+playback) is not fully qualified; Settings → Sharing shows advisory readiness. Tailscale itself must be
 installed and signed in on each server; Cinema does not change tailnet policy.
 Cluster members share one sharing identity and library grants, but the saved
 Tailscale API key and host forwarding are per node: create external invitations
@@ -1136,11 +1137,13 @@ Deliberate:
 
 - **Does not organize or mutate media by default.** Scans, metadata and playback
   are read-only. Explicit, admin-controlled exceptions: per-library Dolby Vision
-  Profile 7 to 8.1 conversion (verified sibling, original kept by default), DVR
-  recording to its configured root, and opt-in writable home-library media.
+  Profile 7 to 8.1 conversion (verified sibling, original kept by default), and DVR
+  recording to its configured root.
 - **Does not need the cloud or phone home.** No hosted accounts, no plex.tv, no
   telemetry; it runs on a LAN offline. Metadata providers, Trakt and Curator are
   optional.
+- **Does not edit photos** — no rotation, cropping, favorites or face/object
+  detection.
 - **Does not send push notifications yet.** The notification broker is unverified.
 - **Does not aggregate streaming services or bypass DRM.** Live TV uses your
   HDHomeRun tuner; DRM-flagged channels are listed and refused.

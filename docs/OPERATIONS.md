@@ -6063,10 +6063,9 @@ committed ones with complete ±2 s frame samples, zero dropped frames,
 independently observed audio continuity and no reopen (a reopen the change
 actually took within the window, as each client observed it). `processed` is
 read from the durable recipe of the session the report names: `true` for a
-switch to a processed successor. **Settings → Developer → Processed DV upgrade**
-reads the `processed="true"` counts per platform against Paul's bar of twenty; until a platform has
-them its row reads `unqualified`. The rows are advisory: the upgrade runs
-either way. The counts are this node's since it started.
+switch to a processed successor. A platform counts as qualified once it has
+twenty `processed="true"` samples; no settings card shows this today, and it
+is advisory: the upgrade runs either way. The counts are this node's since it started.
 
 ### Putting a failed queue back to work
 

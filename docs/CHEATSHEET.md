@@ -254,8 +254,8 @@ Runbook, with the owner-move procedure: [OPERATIONS.md](OPERATIONS.md).
 
 | Thing | Where |
 |---|---|
-| Web app + API | `http://<host>:32400` (optional HTTPS on `32443`, Settings → Developer; HTTP then redirects to it) |
-| Jellyfin-client facade | `http://<host>:8096` (off until the Developer switch is on) |
+| Web app + API | `http://<host>:32400` (optional HTTPS on `32443`, Settings → System; HTTP then redirects to it) |
+| Jellyfin-client facade | `http://<host>:8096` (off until Settings → Integrations → *Allow Jellyfin clients* is on) |
 | GDM discovery | UDP `32414` (movable host-side via `PLURX_GDM_PORT`) |
 | Live TV device (outbound, from the owner node) | TCP `80` (`discover.json`, and `lineup.json` unless the device advertises it on 5004) and TCP `5004` (stream) on the configured tuner |
 | Live TV guide (outbound, owner node, only with a guide source set) | `https` to `api.hdhomerun.com`, or to the XMLTV URL you configured. None at all while the source is `off`, which is the default |
@@ -326,7 +326,7 @@ the credential it takes, and what comes back.
 | `POST /api/v1/live-tv/channels/{channel}/sessions` | Start a live session; returns one opaque capability (bearer) |
 | `/api/v1/live-tv/sessions/{capability}/...` | Playlist, segments, status, keepalive, release — **capability only, no account bearer** |
 | Plex-compat façade | `/identity`, `/library/...`, `/:/timeline`, GDM — for Kodi-family Plex clients |
-| `/jellyfin/...` | Jellyfin-compatible façade for Infuse and Jellyfin Android TV (Developer switch) |
+| `/jellyfin/...` | Jellyfin-compatible façade for Infuse and Jellyfin Android TV (*Allow Jellyfin clients*) |
 
 Offline global/per-user quota settings and accounting are in
 [OPERATIONS.md](OPERATIONS.md#offline-package-storage-and-quotas).

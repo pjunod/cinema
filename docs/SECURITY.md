@@ -455,7 +455,7 @@ and by `only_an_admin_manages_keys`, which asserts a key cannot mint another.
 ## Jellyfin compatibility — mapped artwork and one-title media links
 
 Two parts of the `/jellyfin` surface answer without a login, both approved by
-the operator on 2026-10-03 and both off whenever the Developer switch is off:
+the operator on 2026-10-03 and both off whenever *Allow Jellyfin clients* (Settings → Integrations) is off:
 
 - **Mapped artwork.** Posters and backdrops of mapped movie/TV items are served
   to anyone who has the artwork URL. The item's random wire ID limits
@@ -585,7 +585,7 @@ user; management and diagnostics require admin.
 | `/delegation/info` | none | consent metadata for a registered application; no secret |
 | `/delegation/exchange` · `/introspect` · `/revoke` | application client secret | a confidential backend, never a browser |
 | `/api/remote/v1/*` | native bearer or pairing proof | the optional companion rendezvous (below) |
-| `/jellyfin/*` (also port 8096) | Jellyfin compatibility login | only while the Developer switch is on |
+| `/jellyfin/*` (also port 8096) | Jellyfin compatibility login | only while *Allow Jellyfin clients* is on |
 | `/scan` · `/scan/requests/{id}` · `/playback/devices` | scoped key (`playback/devices` also any user) | the only routes that accept an API key |
 | Plex façade (`/library/*`, `/:/timeline`, …) | signed-in user | media bytes, metadata, and watch-state writes — requires a valid `X-Plex-Token` (a native login token) since 2026-07-23 |
 

@@ -82,10 +82,9 @@ traceable across both applications.
 
 - ✅ **Coming-soon rail (master plan §11.2):** `GET /api/v1/coming-soon` proxies Curator's calendar server-side with a Curator API key from DB settings, cached 15 minutes, rendered as a home rail. Read-only, one endpoint, no Curator changes. The proxying *is* the feature: that key can edit Curator's library, so it never reaches a browser.
 
-**Still to come from the master plan §11.1:** Cinema pushing watch state back
-to Curator (monarr). Deliberately not started — the plan lists three open questions
-(per-profile policy shape, multi-user semantics, and whether "watched" should
-ever gate deletion automatically) that are decisions, not implementation.
+- ✅ **Watch-state push (master plan §11.1):** Cinema can send watch state to
+  Curator (monarr); opt-in, off by default ("Send watch state to monarr" in
+  Settings → Playback). See [INTEGRATION.md](INTEGRATION.md) §5.
 
 **Live file watching was not built**, and is off the critical path. What shipped instead — scheduled scans plus targeted scans — covers both
 "something changed and said so" and "something changed and didn't". A watcher

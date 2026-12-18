@@ -18,7 +18,7 @@ relay but hold no vote and may not open a tuner.
 
 ```
         ┌──────────────────────── clients ─────────────────────────┐
-        │  web app (served by       iOS · tvOS · macOS · Android ·  │
+        │  web app (served by       iOS · tvOS · Android phone ·  │
         │  the node itself)         Android TV · Linux player       │
         │  (native /api/v1)         (native /api/v1)                │
         │  Kodi-family Plex clients ──▶ Plex-compat façade + GDM    │
@@ -80,7 +80,7 @@ low layer cannot reach up into HTTP or the daemon:
 | `plurx-cluster-check` | A separate-process clustering failure harness |
 
 The hiqlite and openraft forks live in `vendor/`, outside the workspace, as do
-the clients: `clients/apple` (iOS, tvOS, macOS), `clients/android` (phone and
+the clients: `clients/apple` (iOS, tvOS), `clients/android` (phone and
 TV), `clients/linux-player` (mpv-based), `clients/desktop-remote` (CEC) and
 `clients/server-tray/macos`. Tizen, webOS and Roku apps are planned in
 [CLIENTS.md](CLIENTS.md), not built.
