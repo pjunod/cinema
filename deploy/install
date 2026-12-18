@@ -1173,11 +1173,24 @@ macos_install() {
 }
 
 macos_uninstall() {
-  # A native runtime has different ownership and paths from the legacy prefix
-  # install. Refuse before touching either tree until native removal is explicit.
-  [ ! -e "$HOME/Library/Application Support/plurx/installation.json" ] \
-    && [ ! -L "$HOME/Library/Application Support/plurx/installation.json" ] \
-    || die 'native macOS installation detected; legacy uninstall cannot safely remove its app/runtime; no files changed'
+  # A native install owns its app, runtime and launchd job through its own
+  # control tool, which stops the server cleanly and keeps the library.
+  local record control
+  record="$HOME/Library/Application Support/plurx/installation.json"
+  control="$HOME/Library/Application Support/plurx/runtime/control/plurx-control"
+  if [ -e "$record" ] || [ -L "$record" ]; then
+    macos_refuse_root
+    [ -x "$control" ] && [ ! -L "$control" ] \
+      || die "native macOS installation detected but $control is missing; no files changed"
+    if [ "$dry_run" = 1 ]; then
+      say "would run: $control uninstall --confirm-interruption"
+      return 0
+    fi
+    "$control" uninstall --confirm-interruption \
+      || die 'native uninstall stopped; rerun make uninstall once the reported problem is fixed'
+    say "removed the native Plurx server; kept ~/Library/Application Support/plurx and ~/Library/Logs/plurxd.log"
+    return 0
+  fi
   local dir plist uid installed
   plist=$HOME/Library/LaunchAgents/$macos_agent_label.plist
   installed=$({ sed -n 's|.*<string>\(.*\)/plurxd</string>.*|\1|p' "$plist" 2>/dev/null || true; } | head -1 | sed -e 's/&amp;/\&/g' -e 's/&lt;/</g' -e 's/&gt;/>/g')

@@ -680,8 +680,10 @@ on macOS. `--dry-run` prints the plan. `--binary <path>` supplies an exact-sourc
 prebuilt daemon; desktop companions still require their host build tools.
 Custom `--prefix` is available on the explicit server-only path. Package-managed
 Linux removal uses apt/dnf; the legacy uninstall refuses a native record before
-changing files. The macOS legacy uninstall likewise refuses native runtime
-removal rather than deleting an unrelated prefix binary.
+changing files. On macOS, `make uninstall` hands a native install to its own
+`plurx-control uninstall --confirm-interruption`, which stops the server through
+the clean-stop journal and removes the launchd job, app and runtime while keeping
+the library, config and log.
 
 Permanent Dolby Vision Profile 7 → 8.1 conversion additionally needs
 `dovi_tool` and `mkvmerge` 68 or newer. The Docker image includes pinned builds;

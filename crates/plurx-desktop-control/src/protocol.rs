@@ -147,6 +147,11 @@ pub enum ControlResultV1 {
         lines: Vec<String>,
         truncated: bool,
     },
+    /// Only `plurx-control uninstall` returns this; the tray never asks.
+    Uninstalled {
+        removed: Vec<String>,
+        kept: Vec<String>,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

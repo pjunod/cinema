@@ -33,6 +33,8 @@ pub mod supervisor;
 #[cfg(unix)]
 pub mod transaction;
 #[cfg(unix)]
+pub mod uninstall;
+#[cfg(unix)]
 pub mod update;
 
 pub fn unsupported_entry() -> i32 {

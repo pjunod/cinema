@@ -464,6 +464,25 @@ exit 113
         self.assertEqual(daemon.read_text(), "unrelated-prefix-daemon")
         self.assertEqual(self.calls(), "")
 
+    def test_native_macos_uninstall_hands_off_to_the_installed_control_tool(self):
+        support = self.root / "home/Library/Application Support/plurx"
+        record = support / "installation.json"
+        record.parent.mkdir(parents=True)
+        record.write_text("{}")
+        control = support / "runtime/control/plurx-control"
+        control.parent.mkdir(parents=True)
+        control.write_text('#!/bin/sh\necho "plurx-control $*" >> "$SOURCE_TEST_LOG"\n')
+        control.chmod(0o755)
+        prefix = self.root / "other-prefix"
+        daemon = prefix / "bin/plurxd"
+        daemon.parent.mkdir(parents=True)
+        daemon.write_text("unrelated-prefix-daemon")
+        result = self.install("--uninstall", "--prefix", str(prefix))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls().strip(), "plurx-control uninstall --confirm-interruption")
+        self.assertIn("kept ~/Library/Application Support/plurx", result.stdout)
+        self.assertEqual(daemon.read_text(), "unrelated-prefix-daemon")
+
     def test_native_linux_uninstall_refuses_before_service_or_prefix_mutation(self):
         destination = self.root / "linux-root"
         record = destination / "etc/plurx/installation.json"

@@ -226,7 +226,7 @@ or a plain folder elsewhere on the internal disk does not need it.
 | Restart | **Restart** in the tray (confirmed, drained shutdown) |
 | Stop | **Stop** in the tray; **Start server automatically** controls future logins separately |
 | Upgrade | `git pull && make install-macos` |
-| Uninstall a legacy server-only install | `make uninstall` (native runtime removal is a separate operation) |
+| Uninstall | `make uninstall`: stops the server cleanly and removes the launchd job, `~/Applications/Plurx Server.app` and the runtime; keeps the library in `~/Library/Application Support/plurx`, its config and the log |
 
 **Upgrading** prepares the complete new runtime first, then uses the native
 controller to drain and replace a managed service. It preserves stopped/running
