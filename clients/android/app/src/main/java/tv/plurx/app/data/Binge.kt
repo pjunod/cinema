@@ -314,9 +314,13 @@ internal fun bingeDate(iso: String?): String {
 internal fun bingeSeconds(value: JsonElement?): Long? {
     val primitive = value as? JsonPrimitive ?: return null
     if (!primitive.isString) return primitive.doubleOrNull?.takeIf { it.isFinite() }?.toLong()
-    val text = primitive.content.takeIf { it.isNotEmpty() } ?: return null
+    val text = primitive.content.trim().takeIf { it.isNotEmpty() } ?: return null
+    // What the web's Date.parse reads: a full timestamp with an offset or Z,
+    // a timestamp with none, and a bare date. The last two are read as UTC
+    // (Curator writes UTC; the device's zone must not move a pause time).
     return runCatching { java.time.OffsetDateTime.parse(text).toEpochSecond() }.getOrNull()
-        ?: runCatching { java.time.Instant.parse(text).epochSecond }.getOrNull()
+        ?: runCatching { java.time.LocalDateTime.parse(text).toEpochSecond(java.time.ZoneOffset.UTC) }.getOrNull()
+        ?: runCatching { java.time.LocalDate.parse(text).atStartOfDay().toEpochSecond(java.time.ZoneOffset.UTC) }.getOrNull()
 }
 
 /** A plan is open while Curator has not ended or declined it. */
@@ -715,32 +719,42 @@ internal fun bingeSkipAction(status: BingeStatus?, viewer: BingeViewer, itemId: 
 /** One card of the Binging rail. */
 sealed interface BingeRailCard {
     val show: Long
+    /** The card's key, as the web's `data-binge-key`: `inv-{id}` or `plan-{plan_id}`. */
+    val id: String
     /** An invitation someone sent: opens the accept card. */
-    data class Invitation(override val show: Long, val invitation: BingeInvitation) : BingeRailCard
+    data class Invitation(override val show: Long, val invitation: BingeInvitation) : BingeRailCard {
+        override val id: String get() = "inv-${invitation.id}"
+    }
     /** An owner-started plan that invited this person: Join, with no invitation id. */
-    data class PlanInvite(override val show: Long, val plan: BingeStatus) : BingeRailCard
+    data class PlanInvite(override val show: Long, val plan: BingeStatus) : BingeRailCard {
+        override val id: String get() = bingePlanCardId(plan, show)
+    }
     /** A plan this person is in: opens the show. */
-    data class Plan(override val show: Long, val plan: BingeStatus) : BingeRailCard
+    data class Plan(override val show: Long, val plan: BingeStatus) : BingeRailCard {
+        override val id: String get() = bingePlanCardId(plan, show)
+    }
 }
 
+private fun bingePlanCardId(plan: BingeStatus, show: Long): String = "plan-${plan.plan_id ?: "show-$show"}"
+
 /**
- * The rail's cards in order: invitations first, then plans. A plan whose
- * show is not in this library has no card, and one show gets one card.
+ * The rail's cards in order, as the web draws them: every invitation, then
+ * every plan. A plan whose show is not in this library has no card. One show
+ * can have two cards (an invitation to it and a plan on it); [BingeRailCard.id]
+ * tells them apart.
  */
 internal fun bingeRailCards(overview: BingeOverview?): List<BingeRailCard> {
     if (overview == null || !overview.supported) return emptyList()
-    val seen = HashSet<Long>()
     return buildList {
         overview.local.invitations.forEach { invitation ->
             val show = invitation.show ?: return@forEach
-            if (seen.add(show)) add(BingeRailCard.Invitation(show, invitation))
+            add(BingeRailCard.Invitation(show, invitation))
         }
         overview.plans.forEach { plan ->
             val show = plan.show ?: return@forEach
-            if (!seen.add(show)) return@forEach
             add(if (plan.invited) BingeRailCard.PlanInvite(show, plan) else BingeRailCard.Plan(show, plan))
         }
-    }
+    }.distinctBy { it.id }
 }
 
 /** The lines under a rail card's title. */

@@ -19,10 +19,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -57,6 +59,8 @@ import tv.plurx.app.ui.UpNextTarget
 import tv.plurx.app.ui.components.RequestInitialFocus
 import tv.plurx.app.ui.components.TvButton
 import tv.plurx.app.ui.components.TvTextButton
+import tv.plurx.app.ui.components.inFlight
+import tv.plurx.app.ui.bingeFocusLost
 import tv.plurx.app.ui.currentFormFactor
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Muted
@@ -78,7 +82,12 @@ import tv.plurx.app.ui.theme.Muted
 // the episode are re-read every 30 s, and "Almost ready" turns into "Ready"
 // (starting the countdown) when the file lands. The countdown runs only while
 // the app is resumed. The card is a Dialog: its own window takes the D-pad,
-// so the player's key adapter is never involved, and Back closes it.
+// so the player's key adapter is never involved, and Back closes it (except
+// while Skip's write is in flight: closing then would cancel it).
+//
+// In picture-in-picture the card stays composed but draws nothing, so an
+// episode that ends there (or a Skip in flight when PiP starts) keeps its
+// state and the card is up when the viewer comes back.
 
 /** The card's title line: "S1 E8 · Title". */
 internal fun upNextTitle(target: UpNextTarget): String {
@@ -97,6 +106,19 @@ internal fun upNextFacts(target: UpNextTarget): UpNextFacts = UpNextFacts(
 )
 
 /**
+ * A poll re-read the card's episode while Skip may have moved the card on:
+ * the refreshed episode replaces the card's only if the card still shows the
+ * episode the poll read ([readFor]); otherwise the poll would undo the Skip.
+ */
+internal fun upNextAfterRefresh(current: UpNextTarget, readFor: Long, refreshed: UpNextTarget): UpNextTarget =
+    if (current.episode.id == readFor && refreshed.episode.id == readFor) refreshed else current
+
+/** The card's buttons, in drawn order, for keeping focus on one that is still there. */
+internal fun upNextKeys(state: UpNextState, skippable: Boolean): List<String> =
+    if (state == UpNextState.Ready) listOf("up-next-play", "up-next-cancel")
+    else listOfNotNull("up-next-skip".takeIf { skippable }, "up-next-close")
+
+/**
  * The card for [initial]. [onPlay] plays an episode; [onClose] takes the
  * card down (the player then gives focus back to its transport).
  */
@@ -108,6 +130,8 @@ internal fun UpNextCard(
     autoplay: Boolean,
     onPlay: (PlaybackTarget) -> Unit,
     onClose: () -> Unit,
+    /** False in picture-in-picture: the card keeps its state but draws nothing. */
+    visible: Boolean = true,
 ) {
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -118,9 +142,12 @@ internal fun UpNextCard(
     var countdown by remember { mutableStateOf<Int?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var focusedKey by remember { mutableStateOf<String?>(null) }
     val view = bingeUpNextState(status, upNextFacts(target), vm.bingeViewer, people)
     val play by rememberUpdatedState(onPlay)
     val primary = remember { FocusRequester() }
+    val skippable = view.state != UpNextState.Ready && view.canSkip && view.state != UpNextState.Group
+    val keys = upNextKeys(view.state, skippable)
 
     // The plan now, then the plan and the episode every 30 s.
     LaunchedEffect(target.episode.id) {
@@ -128,11 +155,18 @@ internal fun UpNextCard(
             var first = true
             while (true) {
                 try {
-                    if (!first) target = vm.upNextRefresh(target)
+                    if (!first) {
+                        val readFor = target.episode.id
+                        val refreshed = vm.upNextRefresh(target)
+                        target = upNextAfterRefresh(target, readFor, refreshed)
+                    }
                     target.showId?.let { show ->
+                        // Drawn the moment it lands (an overtaken read is
+                        // null); the names come after, so a newer read drawn
+                        // while they load is never overwritten by this one.
                         vm.bingeShow(show)?.let { read ->
-                            if (read.waiting == "group") people = vm.bingePeople()
                             status = read
+                            if (read.waiting == "group") people = vm.bingePeople()
                         }
                     }
                 } catch (e: CancellationException) {
@@ -185,16 +219,32 @@ internal fun UpNextCard(
         }
     }
 
-    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    // A read changed the buttons and took away the one with focus (Almost
+    // ready turning Ready): focus goes to the primary one. A poll that draws
+    // the same buttons never moves focus.
+    val before = focusedKey
+    LaunchedEffect(keys) {
+        if (!visible || !bingeFocusLost(before, keys)) return@LaunchedEffect
+        withFrameNanos { }
+        runCatching { primary.requestFocus() }
+    }
+
+    if (!visible) return
+    fun close() { if (!busy) onClose() }
+    Dialog(
+        onDismissRequest = ::close,
+        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = !busy, dismissOnClickOutside = !busy),
+    ) {
         RemoteRestricted()
         Surface(
             shape = MaterialTheme.shapes.large,
             modifier = Modifier.fillMaxWidth(if (tv) .45f else .92f).widthIn(max = 560.dp).testTag("up-next-card"),
         ) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                // Focus goes into the card when it opens, and again when its
-                // state changes the buttons under the viewer's focus.
-                RequestInitialFocus(primary, token = view.state to target.episode.id)
+                // Focus goes into the card when it opens and when it moves on
+                // to another episode; a state change refocuses only if it
+                // took the focused button away (above).
+                RequestInitialFocus(primary, token = target.episode.id)
                 Text(BingeCopy.text("upnext.kicker"), color = Accent, style = MaterialTheme.typography.labelLarge)
                 Text(
                     upNextTitle(target),
@@ -221,22 +271,24 @@ internal fun UpNextCard(
                     Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 }
                 FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    fun Modifier.tracked(key: String) = onFocusChanged { if (it.isFocused) focusedKey = key }.testTag(key)
                     if (view.state == UpNextState.Ready) {
                         TvButton(
                             onClick = { target.playback?.let(play) },
-                            modifier = Modifier.focusRequester(primary).testTag("up-next-play"),
+                            modifier = Modifier.focusRequester(primary).tracked("up-next-play"),
                         ) { Text(BingeCopy.text("upnext.play")) }
-                        TvTextButton(onClick = onClose, modifier = Modifier.testTag("up-next-cancel")) { Text(BingeCopy.text("upnext.cancel")) }
+                        TvTextButton(onClick = ::close, modifier = Modifier.tracked("up-next-cancel")) { Text(BingeCopy.text("upnext.cancel")) }
                     } else {
-                        val skippable = view.canSkip && view.state != UpNextState.Group
+                        // While Skip is in flight its button and Close read as
+                        // disabled but keep their focus (see inFlight).
                         if (skippable) {
-                            TvButton(onClick = ::skip, enabled = !busy, modifier = Modifier.focusRequester(primary).testTag("up-next-skip")) {
+                            TvButton(onClick = ::skip, modifier = Modifier.focusRequester(primary).inFlight(busy).tracked("up-next-skip")) {
                                 Text(BingeCopy.text("act.skip"))
                             }
                         }
                         TvTextButton(
-                            onClick = onClose,
-                            modifier = (if (skippable) Modifier else Modifier.focusRequester(primary)).testTag("up-next-close"),
+                            onClick = ::close,
+                            modifier = (if (skippable) Modifier else Modifier.focusRequester(primary)).inFlight(busy).tracked("up-next-close"),
                         ) { Text(BingeCopy.text("act.close")) }
                     }
                 }

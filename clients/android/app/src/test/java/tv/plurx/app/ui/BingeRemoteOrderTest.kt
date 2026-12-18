@@ -77,7 +77,7 @@ class BingeRemoteOrderTest {
         assertTrue(bingeRemoteKeys(null, viewer).isEmpty())
     }
 
-    @Test fun theRailsCardsAreKeyedAsMediaRowNamesThem() {
+    @Test fun theRailsCardsAreKeyedAsMediaCardRowNamesThem() {
         val overview = Net.json.decodeFromString(
             tv.plurx.app.data.BingeOverview.serializer(),
             checkNotNull(javaClass.classLoader?.getResource("binge/overview.json")).readText(),
@@ -85,8 +85,9 @@ class BingeRemoteOrderTest {
         val cards = tv.plurx.app.data.bingeRailCards(overview)
         val shows = cards.associate { it.show to tv.plurx.app.data.Item(id = it.show, kind = "show", title = "Show ${it.show}") }
         val home = BingeHome(overview, cards, shows, emptyList())
-        // Invitations first, as drawn; MediaRow keys its cards "row:<remoteKey>:item:<id>".
-        assertEquals(listOf("row:binging:item:102", "row:binging:item:100", "row:binging:item:101"), bingeRailRemoteKeys(home))
+        // Invitations first, as drawn; MediaCardRow keys its cards
+        // "row:<remoteKey>:item:<card id>", so a show with two cards has two keys.
+        assertEquals(listOf("row:binging:item:inv-inv-3", "row:binging:item:plan-41", "row:binging:item:plan-42"), bingeRailRemoteKeys(home))
         assertEquals(emptyList<String>(), bingeRailRemoteKeys(null))
     }
 }

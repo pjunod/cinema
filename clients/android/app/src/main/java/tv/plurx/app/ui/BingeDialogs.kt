@@ -22,7 +22,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import tv.plurx.app.data.BINGE_MAX_INVITES
 import tv.plurx.app.data.BingeCopy
@@ -57,6 +57,7 @@ import tv.plurx.app.ui.components.RequestInitialFocus
 import tv.plurx.app.ui.components.TvButton
 import tv.plurx.app.ui.components.TvOutlinedButton
 import tv.plurx.app.ui.components.TvTextButton
+import tv.plurx.app.ui.components.inFlight
 import tv.plurx.app.ui.components.tvFocusRing
 import tv.plurx.app.ui.theme.Muted
 
@@ -70,14 +71,30 @@ import tv.plurx.app.ui.theme.Muted
 // close. A refusal never leaves a dead dialog: an inline one is said inside
 // it (a polite live region), the primary button comes back as "Try again"
 // with focus on it; a "toast" one closes the dialog and the host says it.
+//
+// A dialog's write runs in its host's scope, never the dialog's own, and the
+// dialog cannot be dismissed (Back, outside, its secondary button) while the
+// write is in flight: closing it can neither cancel a write the server may
+// already have taken nor lose its outcome, and the host re-reads after it.
 
 /** How a dialog ended, for its host: what to say where the person is, and whether to re-read. */
 internal data class BingeDialogResult(val notice: String? = null, val reread: Boolean = true)
 
+/**
+ * A dialog closed without a write landing (Back, Cancel, Stay). Nothing to
+ * say; but when an inline refusal in it asked for a re-read (the plan moved
+ * under the person), the host must still re-read, as the web's
+ * `bingeDialogRefused` does.
+ */
+internal fun bingeDismissed(refusedReread: Boolean): BingeDialogResult? = if (refusedReread) BingeDialogResult(reread = true) else null
+
 @Composable
-private fun BingeDialogFrame(title: String, tag: String, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+private fun BingeDialogFrame(title: String, tag: String, busy: Boolean, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     val tv = currentFormFactor() == FormFactor.Television
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = !busy, dismissOnClickOutside = !busy),
+    ) {
         RemoteRestricted()
         Surface(
             shape = MaterialTheme.shapes.large,
@@ -118,23 +135,26 @@ private fun BingeConsent() {
     Text(BingeCopy.text("consent"), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("binge-consent"))
 }
 
-/** A primary and a secondary button, the way every binge dialog ends. */
+/**
+ * A primary and a secondary button, the way every binge dialog ends. While
+ * [busy] both read as disabled and do nothing, but stay focusable, so the
+ * focus on the pressed button survives the write.
+ */
 @Composable
 private fun BingeDialogActions(
     primary: String,
-    primaryEnabled: Boolean,
+    busy: Boolean,
     primaryFocus: FocusRequester,
     onPrimary: () -> Unit,
     secondary: String,
     onSecondary: () -> Unit,
-    secondaryEnabled: Boolean = true,
 ) {
     @OptIn(ExperimentalLayoutApi::class)
     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        TvButton(onClick = onPrimary, enabled = primaryEnabled, modifier = Modifier.focusRequester(primaryFocus).testTag("binge-primary")) {
+        TvButton(onClick = { if (!busy) onPrimary() }, modifier = Modifier.focusRequester(primaryFocus).inFlight(busy).testTag("binge-primary")) {
             Text(primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        TvTextButton(onClick = onSecondary, enabled = secondaryEnabled, modifier = Modifier.testTag("binge-secondary")) {
+        TvTextButton(onClick = { if (!busy) onSecondary() }, modifier = Modifier.inFlight(busy).testTag("binge-secondary")) {
             Text(secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
@@ -215,18 +235,19 @@ private fun BingeStartAt(vm: AppViewModel, showId: Long, initial: BingeFrom?, fo
 @Composable
 internal fun BingeStartDialog(
     vm: AppViewModel,
+    scope: CoroutineScope,
     showId: Long,
     showTitle: String,
     status: BingeStatus,
     onClose: (BingeDialogResult?) -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
     var from by remember { mutableStateOf<BingeFrom?>(null) }
     var people by remember { mutableStateOf<List<BingePerson>?>(null) }
     var invite by remember { mutableStateOf(emptySet<Long>()) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var retry by remember { mutableStateOf(false) }
+    var refusedReread by remember { mutableStateOf(false) }
     val first = remember { FocusRequester() }
     val primaryFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { people = vm.bingePeople() }
@@ -250,13 +271,14 @@ internal fun BingeStartDialog(
                 if (plan.mode == BingeErrorMode.Toast) { onClose(BingeDialogResult(plan.text, plan.reread)); return@launch }
                 error = plan.text
                 retry = plan.retry
+                refusedReread = refusedReread || plan.reread
                 busy = false
                 runCatching { primaryFocus.requestFocus() }
             }
         }
     }
 
-    BingeDialogFrame(showTitle, "binge-start-dialog", onDismiss = { onClose(null) }) {
+    BingeDialogFrame(showTitle, "binge-start-dialog", busy, onDismiss = { onClose(bingeDismissed(refusedReread)) }) {
         RequestInitialFocus(first)
         Text(BingeCopy.text("act.members"), style = MaterialTheme.typography.titleSmall)
         Text(BingeCopy.text("member.you"), style = MaterialTheme.typography.bodyLarge)
@@ -308,11 +330,11 @@ internal fun BingeStartDialog(
                 approver != null -> BingeCopy.text("act.ask", "approver" to approver)
                 else -> BingeCopy.text("act.start_submit")
             },
-            primaryEnabled = !busy,
+            busy = busy,
             primaryFocus = primaryFocus,
             onPrimary = ::submit,
             secondary = BingeCopy.text("act.cancel"),
-            onSecondary = { onClose(null) },
+            onSecondary = { onClose(bingeDismissed(refusedReread)) },
         )
     }
 }
@@ -338,17 +360,18 @@ internal sealed interface BingeJoinMode {
 @Composable
 internal fun BingeJoinCard(
     vm: AppViewModel,
+    scope: CoroutineScope,
     showId: Long,
     showTitle: String,
     mode: BingeJoinMode,
     initial: BingeFrom? = null,
     onClose: (BingeDialogResult?) -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
     var from by remember { mutableStateOf(initial) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var retry by remember { mutableStateOf(false) }
+    var refusedReread by remember { mutableStateOf(false) }
     var justWatching by remember { mutableStateOf(false) }
     val first = remember { FocusRequester() }
     val primaryFocus = remember { FocusRequester() }
@@ -359,6 +382,7 @@ internal fun BingeJoinCard(
         if (plan.mode == BingeErrorMode.Toast) { onClose(BingeDialogResult(plan.text, plan.reread)); return }
         error = plan.text
         retry = plan.retry
+        refusedReread = refusedReread || plan.reread
         busy = false
         runCatching { primaryFocus.requestFocus() }
     }
@@ -399,13 +423,13 @@ internal fun BingeJoinCard(
         }
     }
 
-    BingeDialogFrame(showTitle, "binge-join-card", onDismiss = { onClose(null) }) {
+    BingeDialogFrame(showTitle, "binge-join-card", busy, onDismiss = { onClose(bingeDismissed(refusedReread)) }) {
         if (justWatching) {
             RequestInitialFocus(okFocus)
             Text(BingeCopy.text("just_watch_title"), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
             Text(BingeCopy.text("just_watch_body"), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TvButton(onClick = { onClose(BingeDialogResult(reread = false)) }, modifier = Modifier.focusRequester(okFocus).testTag("binge-ok")) {
+                TvButton(onClick = { onClose(BingeDialogResult(reread = refusedReread)) }, modifier = Modifier.focusRequester(okFocus).testTag("binge-ok")) {
                     Text(BingeCopy.text("act.ok"))
                 }
             }
@@ -427,7 +451,7 @@ internal fun BingeJoinCard(
                 mode == BingeJoinMode.Ask -> BingeCopy.text("act.ask_join")
                 else -> BingeCopy.text("act.join")
             },
-            primaryEnabled = !busy,
+            busy = busy,
             primaryFocus = primaryFocus,
             onPrimary = ::submit,
             secondary = when (mode) {
@@ -439,10 +463,9 @@ internal fun BingeJoinCard(
                 when (mode) {
                     BingeJoinMode.Ask -> justWatching = true
                     is BingeJoinMode.Accept -> decline(mode.invitation)
-                    BingeJoinMode.Plan -> onClose(null)
+                    BingeJoinMode.Plan -> onClose(bingeDismissed(refusedReread))
                 }
             },
-            secondaryEnabled = !busy,
         )
     }
 }
@@ -453,25 +476,31 @@ internal enum class BingeConfirmKind { Leave, End }
 
 /** Leave or End, focus on the safe choice (*Stay*, *Keep*). */
 @Composable
-internal fun BingeConfirmDialog(vm: AppViewModel, showId: Long, kind: BingeConfirmKind, onClose: (BingeDialogResult?) -> Unit) {
-    val scope = rememberCoroutineScope()
+internal fun BingeConfirmDialog(
+    vm: AppViewModel,
+    scope: CoroutineScope,
+    showId: Long,
+    kind: BingeConfirmKind,
+    onClose: (BingeDialogResult?) -> Unit,
+) {
     val leave = kind == BingeConfirmKind.Leave
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var refusedReread by remember { mutableStateOf(false) }
     val safe = remember { FocusRequester() }
-    BingeDialogFrame(BingeCopy.text(if (leave) "act.leave" else "act.end"), "binge-confirm-dialog", onDismiss = { onClose(null) }) {
+    BingeDialogFrame(BingeCopy.text(if (leave) "act.leave" else "act.end"), "binge-confirm-dialog", busy, onDismiss = { onClose(bingeDismissed(refusedReread)) }) {
         RequestInitialFocus(safe)
         Text(BingeCopy.text(if (leave) "act.leave_confirm" else "act.end_confirm"))
         BingeErrorLine(error)
         @OptIn(ExperimentalLayoutApi::class)
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            TvButton(onClick = { onClose(null) }, modifier = Modifier.focusRequester(safe).testTag("binge-safe")) {
+            TvButton(onClick = { if (!busy) onClose(bingeDismissed(refusedReread)) }, modifier = Modifier.focusRequester(safe).inFlight(busy).testTag("binge-safe")) {
                 Text(BingeCopy.text(if (leave) "act.stay" else "act.keep"))
             }
             TvOutlinedButton(
-                enabled = !busy,
-                modifier = Modifier.testTag("binge-confirm"),
+                modifier = Modifier.inFlight(busy).testTag("binge-confirm"),
                 onClick = {
+                    if (busy) return@TvOutlinedButton
                     busy = true
                     error = null
                     scope.launch {
@@ -484,6 +513,7 @@ internal fun BingeConfirmDialog(vm: AppViewModel, showId: Long, kind: BingeConfi
                             val plan = bingeErrorPlan(e, if (leave) BingeOp.Leave else BingeOp.End)
                             if (plan.mode == BingeErrorMode.Toast) { onClose(BingeDialogResult(plan.text, plan.reread)); return@launch }
                             error = plan.text
+                            refusedReread = refusedReread || plan.reread
                             busy = false
                             runCatching { safe.requestFocus() }
                         }

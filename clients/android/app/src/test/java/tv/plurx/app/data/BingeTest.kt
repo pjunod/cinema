@@ -294,6 +294,35 @@ class BingeTest {
         assertEquals(listOf("Binging · keeping 3 episodes ready", "Next S1 E7"), bingeRailLines(cards[1], "Show", overview.me, people))
         assertEquals(listOf("You're invited to binge Pluribus"), bingeRailLines(cards[2], "Pluribus", overview.me, people))
         assertTrue(bingeRailCards(BingeOverview(supported = false)).isEmpty())
+        assertEquals(listOf("inv-inv-3", "plan-41", "plan-42"), cards.map { it.id })
+    }
+
+    @Test
+    fun aShowWithAnInvitationAndAPlanGetsBothCardsKeyedApartAsOnTheWeb() {
+        // The web draws every invitation, then every plan (data-binge-key
+        // inv-… and plan-…); the rail once kept only the first card per show.
+        val overview = BingeOverview(
+            plans = listOf(BingeStatus(plan_id = 41, show = 100), BingeStatus(plan_id = 42, show = 100, invited = true)),
+            local = BingeLocal(invitations = listOf(BingeInvitation(id = "9", show = 100, inviter = 3))),
+        )
+        val cards = bingeRailCards(overview)
+        assertEquals(listOf("inv-9", "plan-41", "plan-42"), cards.map { it.id })
+        assertEquals(listOf(100L, 100L, 100L), cards.map { it.show })
+        assertTrue(cards[0] is BingeRailCard.Invitation)
+        assertTrue(cards[1] is BingeRailCard.Plan)
+        assertTrue(cards[2] is BingeRailCard.PlanInvite)
+    }
+
+    @Test
+    fun aTimeReadsEveryFormTheWebsDateParseReads() {
+        assertEquals(1765772800L, bingeSeconds(JsonPrimitive(1765772800)))
+        assertEquals(1765772800L, bingeSeconds(JsonPrimitive("2025-12-15T04:26:40Z")))
+        assertEquals(1765772800L, bingeSeconds(JsonPrimitive("2025-12-15T05:26:40+01:00")))
+        // No offset, and a bare date: read as UTC, whatever the device's zone.
+        assertEquals(1765772800L, bingeSeconds(JsonPrimitive("2025-12-15T04:26:40")))
+        assertEquals(1765756800L, bingeSeconds(JsonPrimitive("2025-12-15")))
+        assertNull(bingeSeconds(JsonPrimitive("soon")))
+        assertNull(bingeSeconds(JsonPrimitive("")))
     }
 
     @Test

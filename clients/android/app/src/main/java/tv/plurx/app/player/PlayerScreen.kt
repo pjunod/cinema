@@ -1371,15 +1371,16 @@ private fun PlayerContent(
                         // card names what comes next, whatever the autoplay
                         // setting (which only decides whether its countdown
                         // runs). In picture-in-picture there is no room for a
-                        // card, so autoplay plays a playable next episode as
-                        // it always did.
+                        // card: autoplay plays a playable next episode as it
+                        // always did; otherwise the card is kept and shows
+                        // when the viewer comes back to full screen.
                         findingNext = true
                         scope.launch {
                             val next = catchingUnlessCancelled { vm.upNext(itemId) }.getOrNull()
                             findingNext = false
                             when {
                                 next == null -> Unit
-                                isInPip -> if (autoplayNext) next.playback?.let(playNext)
+                                isInPip && autoplayNext && next.playback != null -> playNext(next.playback)
                                 else -> upNext = next
                             }
                         }
@@ -1713,11 +1714,12 @@ private fun PlayerContent(
             ) { Text(activeMarker.displayLabel, fontWeight = FontWeight.SemiBold) }
         }
 
-        upNext?.takeIf { !isInPip }?.let { target ->
+        upNext?.let { target ->
             UpNextCard(
                 vm = vm,
                 initial = target,
                 autoplay = autoplayNext,
+                visible = !isInPip,
                 onPlay = { next -> upNext = null; playNext(next) },
                 onClose = {
                     // Back to what the viewer was on before the episode ended.

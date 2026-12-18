@@ -67,10 +67,11 @@ import tv.plurx.app.data.bingeStatusLine
 import tv.plurx.app.data.bingeStripActions
 import tv.plurx.app.remote.RemoteOutcome
 import tv.plurx.app.remote.remoteAction
-import tv.plurx.app.ui.components.MediaRow
+import tv.plurx.app.ui.components.MediaCardRow
 import tv.plurx.app.ui.components.TvButton
 import tv.plurx.app.ui.components.TvOutlinedButton
 import tv.plurx.app.ui.components.TvTextButton
+import tv.plurx.app.ui.components.inFlight
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.Outline
@@ -128,12 +129,28 @@ internal class BingeShowState(val context: BingePageContext, initial: BingeStatu
         return true
     }
 
-    suspend fun reread(vm: AppViewModel) {
-        val read = vm.bingeShow(context.showId) ?: return
-        if (read.local.invitations.isNotEmpty() || read.local.invited.isNotEmpty()) people = vm.bingePeople()
-        status = read
+    suspend fun reread(vm: AppViewModel) = reread(read = { vm.bingeShow(context.showId) }, names = vm::bingePeople)
+
+    /**
+     * Draw [read]'s answer the moment it lands, then fetch the names it
+     * needs. The read is ordered (a null answer was overtaken by a newer
+     * read); the names are not, so nothing may suspend between landing and
+     * drawing, or a newer read drawn meanwhile would be overwritten by this
+     * older one.
+     */
+    internal suspend fun reread(read: suspend () -> BingeStatus?, names: suspend () -> List<BingePerson>) {
+        val answer = read() ?: return
+        status = answer
+        if (answer.local.invitations.isNotEmpty() || answer.local.invited.isNotEmpty()) people = names()
     }
 }
+
+/**
+ * The control that held focus is no longer drawn (a read changed the role
+ * under it), so focus must be put somewhere; false while it is still there,
+ * so a poll that redraws the same controls never moves focus.
+ */
+internal fun bingeFocusLost(focused: String?, drawn: List<String>): Boolean = focused != null && focused !in drawn
 
 /**
  * The page's binge read, polled while it is on screen; null for a page that
@@ -204,7 +221,7 @@ internal fun BingeSection(vm: AppViewModel, state: BingeShowState, primaryFocus:
     // `before` is read while composing, before the removal clears it.
     val before = focusedKey
     LaunchedEffect(keys) {
-        if (before == null || before in keys || dialog != null) return@LaunchedEffect
+        if (!bingeFocusLost(before, keys) || dialog != null) return@LaunchedEffect
         withFrameNanos { }
         val target = keys.firstOrNull()?.let(::requester) ?: primaryFocus
         if (target != null) runCatching { target.requestFocus() }
@@ -238,6 +255,7 @@ internal fun BingeSection(vm: AppViewModel, state: BingeShowState, primaryFocus:
         }
     }
     fun open(key: String, next: StripDialog) {
+        if (state.busy) return
         state.notice = null
         opener = key
         dialog = next
@@ -259,13 +277,17 @@ internal fun BingeSection(vm: AppViewModel, state: BingeShowState, primaryFocus:
 
     @Composable
     fun StripButton(key: String, label: String, primary: Boolean = false, onClick: () -> Unit) {
+        // Busy keeps the button focusable (see inFlight): the D-pad focus on
+        // it survives the write, and a click does nothing until it lands.
+        val click = { if (!state.busy) onClick() }
         val modifier = Modifier
             .focusRequester(requester(key))
             .onFocusChanged { if (it.isFocused) focusedKey = key }
             .remoteAction(key, label, enabled = !state.busy) { onClick(); RemoteOutcome.Applied }
+            .inFlight(state.busy)
             .testTag(key)
-        if (primary) TvButton(onClick = onClick, enabled = !state.busy, modifier = modifier) { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-        else TvOutlinedButton(onClick = onClick, enabled = !state.busy, modifier = modifier) { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+        if (primary) TvButton(onClick = click, modifier = modifier) { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+        else TvOutlinedButton(onClick = click, modifier = modifier) { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
     }
 
     Column(
@@ -288,7 +310,7 @@ internal fun BingeSection(vm: AppViewModel, state: BingeShowState, primaryFocus:
                 BingeRole.NoPlan -> if (status.state == "ended" || status.state == "declined") planLines()
                 BingeRole.Starting -> {
                     pending(BingeCopy.text("local.starting"))
-                    status.local.starting.firstOrNull { !it.leaving && !it.accepted }?.from?.let {
+                    status.local.starting.firstOrNull { !it.leaving }?.from?.let {
                         Text(BingeCopy.text("local.from", "s" to it.season, "e" to it.episode), color = Muted, style = MaterialTheme.typography.bodySmall)
                     }
                 }
@@ -371,9 +393,11 @@ internal fun BingeSection(vm: AppViewModel, state: BingeShowState, primaryFocus:
 
     when (val open = dialog) {
         null -> Unit
-        StripDialog.Start -> BingeStartDialog(vm, showId, state.context.showTitle, status, ::closed)
-        is StripDialog.Join -> BingeJoinCard(vm, showId, state.context.showTitle, open.mode, open.initial, ::closed)
-        is StripDialog.Confirm -> BingeConfirmDialog(vm, showId, open.kind, ::closed)
+        // The dialogs write in this scope, not their own: closing one never
+        // cancels a write, and its outcome always comes back here.
+        StripDialog.Start -> BingeStartDialog(vm, scope, showId, state.context.showTitle, status, ::closed)
+        is StripDialog.Join -> BingeJoinCard(vm, scope, showId, state.context.showTitle, open.mode, open.initial, ::closed)
+        is StripDialog.Confirm -> BingeConfirmDialog(vm, scope, showId, open.kind, ::closed)
     }
 }
 
@@ -421,8 +445,7 @@ internal fun BingeSkipButton(vm: AppViewModel, state: BingeShowState) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         TvTextButton(
             onClick = ::act,
-            enabled = !state.busy,
-            modifier = Modifier.remoteAction(key, label, enabled = !state.busy) { act(); RemoteOutcome.Applied }.testTag("binge:skip"),
+            modifier = Modifier.remoteAction(key, label, enabled = !state.busy) { act(); RemoteOutcome.Applied }.inFlight(state.busy).testTag("binge:skip"),
         ) { Text(if (skipped) "↷ ${BingeCopy.text("ep.skipped")} · $label" else label) }
         state.notice?.let {
             Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite })
@@ -432,15 +455,16 @@ internal fun BingeSkipButton(vm: AppViewModel, state: BingeShowState) {
 
 // ---- Home: the Binging rail (frame 4) -----------------------------------------------
 
-/** The rail's companion-remote keys, as MediaRow names its cards. */
+/** The rail's companion-remote keys, as MediaCardRow names its cards: one per card, in drawn order. */
 internal fun bingeRailRemoteKeys(home: BingeHome?): List<String> =
-    home?.cards?.map { "row:binging:item:${it.show}" }.orEmpty()
+    home?.cards?.filter { it.show in home.shows }?.map { "row:binging:item:${it.id}" }.orEmpty()
 
 /**
- * One card per plan (the show's poster, its state line, the viewer's next
- * episode) after the invitations ("{inviter} invited you"). A plan card opens
- * the show; an invitation opens the join card, and focus comes back to the
- * rail when it closes.
+ * One card per invitation ("{inviter} invited you"), then one per plan (the
+ * show's poster, its state line, the viewer's next episode), as the web
+ * draws them: a show can have both. A plan card opens the show; an
+ * invitation opens the join card, and focus comes back to that card when
+ * it closes.
  */
 @Composable
 internal fun BingeHomeRail(
@@ -459,29 +483,40 @@ internal fun BingeHomeRail(
     // invitation must not open a second accept.
     var settling by remember { mutableStateOf(false) }
     var restore by remember { mutableIntStateOf(0) }
+    // The card that opened the join card, by its id, to give focus back to.
+    var opener by remember { mutableStateOf<String?>(null) }
+    val requesters = remember { HashMap<String, FocusRequester>() }
+    fun requester(id: String) = requesters.getOrPut(id) { FocusRequester() }
     LaunchedEffect(restore) {
         if (restore == 0) return@LaunchedEffect
         withFrameNanos { }
-        val target = rowFocusRequester?.takeIf { vm.home.value.binging != null } ?: nextRowFocusRequester ?: previousRowFocusRequester
+        // The opener when it is still on the rail (the row has no focus
+        // restorer outside Marquee, so the row's requester would land on its
+        // first card); else the rail, else a neighbouring row.
+        val cards = vm.home.value.binging?.cards.orEmpty()
+        val own = opener?.takeIf { id -> cards.any { it.id == id } }?.let(::requester)
+        if (own != null && runCatching { own.requestFocus() }.isSuccess) return@LaunchedEffect
+        val target = rowFocusRequester?.takeIf { cards.isNotEmpty() } ?: nextRowFocusRequester ?: previousRowFocusRequester
         if (target != null) runCatching { target.requestFocus() }
     }
-    val items = home.cards.mapNotNull { home.shows[it.show] }
+    val cards = home.cards.filter { it.show in home.shows }
     val me = home.overview.me ?: vm.bingeViewer.id
-    MediaRow(
+    MediaCardRow(
         title = BingeCopy.text("rail.title"),
-        items = items,
+        cards = cards,
+        item = { home.shows.getValue(it.show) },
+        key = { it.id },
         posterWidth = posterWidth,
         remoteKey = "binging",
         rowFocusRequester = rowFocusRequester,
         previousRowFocusRequester = previousRowFocusRequester,
         nextRowFocusRequester = nextRowFocusRequester,
-        captions = { item ->
-            home.cards.firstOrNull { it.show == item.id }?.let { bingeRailLines(it, item.title, me, home.people) }.orEmpty()
-        },
-        onOpen = { item ->
-            when (val card = home.cards.firstOrNull { it.show == item.id }) {
-                is BingeRailCard.Plan, null -> onOpenItem(item.id)
-                else -> if (!settling) joining = card
+        captions = { card -> bingeRailLines(card, home.shows.getValue(card.show).title, me, home.people) },
+        cardModifier = { card -> Modifier.focusRequester(requester(card.id)) },
+        onOpen = { card ->
+            when (card) {
+                is BingeRailCard.Plan -> onOpenItem(card.show)
+                else -> if (!settling && joining == null) { opener = card.id; joining = card }
             }
         },
     )
@@ -492,7 +527,7 @@ internal fun BingeHomeRail(
             is BingeRailCard.Invitation -> BingeJoinMode.Accept(card.invitation, home.people)
             else -> BingeJoinMode.Plan
         }
-        BingeJoinCard(vm, card.show, show.title, mode, null) { result ->
+        BingeJoinCard(vm, scope, card.show, show.title, mode, null) { result ->
             joining = null
             if (result?.notice != null) android.widget.Toast.makeText(context, result.notice, android.widget.Toast.LENGTH_SHORT).show()
             if (result?.reread == true) {
