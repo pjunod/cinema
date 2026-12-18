@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 import json
 import ipaddress
 import os
+import platform
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
@@ -29,6 +30,10 @@ INSTALL_ENV = "PLURX_CLUSTER_INSTALL_SNAPSHOT_TIMEOUT_SECS"
 CONFIG_ENV = "PLURX_CONFIG"
 DATA_DIR_ENV = "PLURX_DATA_DIR"
 DEFAULT_DATA_DIR = "/var/lib/plurx"
+# Writable roots plurxd creates its first directories under. The data root has
+# a default; the cache and scratch roots are checked only when configured.
+WRITABLE_ROOT_ENVS = (DATA_DIR_ENV, "PLURX_CACHE_DIR", "PLURX_TRANSCODE_DIR")
+POSIX_ACL_XATTR = "system.posix_acl_access"
 HEALTH_ENV = "PLURX_HEALTH_START_PERIOD"
 COMPOSE_FILE = DEPLOY / "docker-compose.yml"
 TRACKED_DEFAULT = re.compile(
@@ -652,9 +657,9 @@ def validate_sharing_bridge_recipe(document: dict[str, Any], service: dict[str, 
 def service_identity(service: dict[str, Any]) -> tuple[int, int | None, tuple[int, ...]] | None:
     """Return the numeric uid, gid and supplementary groups plurxd runs as.
 
-    None means the identity is not numeric in Compose (unset, so the image's
-    own USER, or a name only the image's passwd resolves); ownership cannot be
-    judged from the host then, only existence.
+    None means host ownership cannot judge it: the user is unset (the image's
+    own USER) or a name, or a group_add entry is a name, which only the image's
+    group database resolves.
     """
     user = service.get("user")
     if user is None or str(user) == "":
@@ -662,10 +667,44 @@ def service_identity(service: dict[str, Any]) -> tuple[int, int | None, tuple[in
     uid_text, _, gid_text = str(user).partition(":")
     if not uid_text.isdigit() or (gid_text and not gid_text.isdigit()):
         return None
-    groups = tuple(
-        int(group) for group in service.get("group_add", []) or [] if str(group).isdigit()
-    )
-    return int(uid_text), int(gid_text) if gid_text else None, groups
+    added = [str(group) for group in service.get("group_add", []) or []]
+    if not all(group.isdigit() for group in added):
+        return None
+    return int(uid_text), int(gid_text) if gid_text else None, tuple(map(int, added))
+
+
+def engine_shares_host_ownership() -> bool:
+    """True only when this machine's stat() is what the container sees.
+
+    That is a local, rootful, native-Linux engine. A remote engine (DOCKER_HOST,
+    a context) keeps the bind source on another machine; Docker Desktop maps
+    ownership through its VM; rootless and userns-remap shift every uid. There
+    the daemon's own refusal of a missing source (create_host_path: false) is
+    the check, and host modes say nothing.
+    """
+    if platform.system() != "Linux":
+        return False
+    endpoint = "" if os.environ.get("DOCKER_CONTEXT") else os.environ.get("DOCKER_HOST", "")
+    try:
+        if not endpoint:
+            endpoint = subprocess.run(
+                ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+                capture_output=True, text=True, timeout=20, check=True,
+            ).stdout.strip()
+        if not endpoint.startswith("unix://"):
+            return False
+        info = json.loads(subprocess.run(
+            ["docker", "info", "--format", "{{json .}}"],
+            capture_output=True, text=True, timeout=20, check=True,
+        ).stdout)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return False
+    if not isinstance(info, dict):
+        return False
+    if "docker desktop" in str(info.get("OperatingSystem", "")).lower():
+        return False
+    options = info.get("SecurityOptions") or []
+    return not any("name=rootless" in str(option) or "name=userns" in str(option) for option in options)
 
 
 def writable_by(status: os.stat_result, uid: int, gids: tuple[int, ...]) -> bool:
@@ -679,53 +718,105 @@ def writable_by(status: os.stat_result, uid: int, gids: tuple[int, ...]) -> bool
     return mode & 0o003 == 0o003
 
 
-def validate_data_directory(service: dict[str, Any]) -> None:
-    """Refuse a data bind plurxd could not write before Compose mutates anything.
-
-    A missing bind source used to be created by Docker as root:root 0755, so a
-    fresh install crash-looped on plurxd's first mkdir under the data root.
-    """
-    wanted = container_path(
-        service_environment(service).get(DATA_DIR_ENV) or DEFAULT_DATA_DIR, "/"
-    )
-    volume = next(
-        (
-            volume for volume in service.get("volumes", []) or []
-            if isinstance(volume, dict) and "target" in volume
-            and container_path(str(volume["target"]), "/") == wanted
-        ),
-        None,
-    )
-    if volume is None or volume.get("type") != "bind" or not volume.get("source"):
-        return
-    source = Path(str(volume["source"]))
-    identity = service_identity(service)
-    owner = f"{identity[0]}:{identity[1] if identity[1] is not None else identity[0]}" if identity else None
-    create = f"sudo install -d -o {owner.replace(':', ' -g ')} {shlex.quote(str(source))}" if owner else (
-        f"sudo install -d {shlex.quote(str(source))}"
-    )
+def has_posix_acl(path: Path) -> bool:
     try:
-        status = source.stat()
+        return POSIX_ACL_XATTR in os.listxattr(path)
+    except (AttributeError, OSError):
+        return False
+
+
+def writable_bind(service: dict[str, Any], wanted: PurePosixPath) -> tuple[Path, Path] | None:
+    """Return (bind source, host path of wanted) for the deepest bind covering it."""
+    deepest: tuple[int, dict[str, Any], PurePosixPath] | None = None
+    for volume in service.get("volumes", []) or []:
+        if not isinstance(volume, dict) or "target" not in volume:
+            continue
+        target = container_path(str(volume["target"]), "/")
+        try:
+            relative = wanted.relative_to(target)
+        except ValueError:
+            continue
+        if deepest is None or len(target.parts) > deepest[0]:
+            deepest = (len(target.parts), volume, relative)
+    if deepest is None:
+        return None
+    _, volume, relative = deepest
+    if volume.get("type") != "bind" or not volume.get("source") or volume.get("read_only") is True:
+        return None
+    source = Path(str(volume["source"]))
+    return source, source.joinpath(*relative.parts) if relative.parts else source
+
+
+def warn(message: str) -> None:
+    print(f"docker startup preflight: {message}", file=sys.stderr)
+
+
+def check_writable_root(name: str, wanted: PurePosixPath, source: Path, host: Path,
+                        identity: tuple[int, int | None, tuple[int, ...]] | None) -> None:
+    uid, gid, groups = identity if identity else (None, None, ())
+    owner = f"{uid}:{gid if gid is not None else uid}" if identity else None
+    quoted = shlex.quote(str(source))
+    # plurxd creates a configured root below its bind itself; what must exist
+    # and be writable is then the nearest directory it will create it in.
+    path = host
+    while path != source and not os.path.lexists(path):
+        path = path.parent
+    try:
+        status = path.stat()
     except FileNotFoundError:
-        raise BudgetError(
-            f"data directory {source} (PLURX_DATA, mounted at {wanted}) does not exist; "
-            f"create it owned by the container user first: {create}"
-        ) from None
-    except OSError as error:
-        raise BudgetError(f"cannot inspect data directory {source}: {error}") from error
-    if not stat.S_ISDIR(status.st_mode):
-        raise BudgetError(f"data directory {source} (PLURX_DATA) is not a directory")
-    if identity is None:
-        return
-    uid, gid, groups = identity
-    gids = (*((gid,) if gid is not None else ()), *groups)
-    if not writable_by(status, uid, gids):
-        raise BudgetError(
-            f"data directory {source} (PLURX_DATA) is owned by "
-            f"{status.st_uid}:{status.st_gid} mode {stat.S_IMODE(status.st_mode):04o}, "
-            f"but plurxd runs as {owner} (PUID:PGID) and could not write it; "
-            f"fix it with: sudo chown -R {owner} {shlex.quote(str(source))}"
+        if os.path.lexists(path):
+            raise BudgetError(f"{name} bind source {source} is a symlink to nothing; point it at a directory") from None
+        how = (
+            f"sudo install -d -o {uid} -g {gid if gid is not None else uid} {quoted}" if identity
+            else "create it owned by the uid the container runs as (PUID:PGID)"
         )
+        raise BudgetError(
+            f"{name} bind source {source} (mounted at {wanted}) does not exist; "
+            f"Compose will not create it. {how}"
+        ) from None
+    except PermissionError as error:
+        warn(f"cannot inspect {name} bind source {source} ({error}); ownership not checked")
+        return
+    except OSError as error:
+        raise BudgetError(f"cannot inspect {name} bind source {source}: {error}") from error
+    if not stat.S_ISDIR(status.st_mode):
+        raise BudgetError(f"{name} bind source {path} is not a directory")
+    if identity is None or has_posix_acl(path):
+        return
+    if writable_by(status, uid, (*((gid,) if gid is not None else ()), *groups)):
+        return
+    fix = (
+        f"sudo chmod u+rwx {shlex.quote(str(path))}" if status.st_uid == uid
+        else f"sudo chown -R {owner} {shlex.quote(str(path))}"
+    )
+    raise BudgetError(
+        f"{name} directory {path} is owned by {status.st_uid}:{status.st_gid} mode "
+        f"{stat.S_IMODE(status.st_mode):04o}, but plurxd runs as {owner} (PUID:PGID) "
+        f"and could not write it; fix it with: {fix}"
+    )
+
+
+def validate_writable_roots(service: dict[str, Any]) -> None:
+    """Refuse a writable root plurxd could not use before Compose mutates anything.
+
+    A missing short-syntax bind source used to be created by Docker as
+    root:root 0755, so a fresh install crash-looped on plurxd's first mkdir.
+    Only a local rootful native-Linux engine can be judged from here.
+    """
+    environment = service_environment(service)
+    roots = []
+    for name in WRITABLE_ROOT_ENVS:
+        value = environment.get(name) or (DEFAULT_DATA_DIR if name == DATA_DIR_ENV else "")
+        if value:
+            wanted = container_path(value, "/")
+            bind = writable_bind(service, wanted)
+            if bind is not None:
+                roots.append((name, wanted, *bind))
+    if not roots or not engine_shares_host_ownership():
+        return
+    identity = service_identity(service)
+    for name, wanted, source, host in roots:
+        check_writable_root(name, wanted, source, host, identity)
 
 
 def validate_document(
@@ -733,7 +824,7 @@ def validate_document(
 ) -> Budget:
     limits = limits or load_source_limits()
     service = plurxd_service(document)
-    validate_data_directory(service)
+    validate_writable_roots(service)
     validate_sharing_bridge_recipe(document, service)
     health_seconds = resolved_health_seconds(service)
     (

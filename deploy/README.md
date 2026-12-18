@@ -513,9 +513,16 @@ Docker create it. A directory Docker creates is owned by root, the container
 cannot write it, and plurxd would crash-loop on its first `mkdir` (for example
 `creating configured artwork cache directory /var/lib/plurx/artwork:
 Permission denied`). The preflight that `make docker-up` and
-`make docker-image-up` run checks the directory first: it must exist, be a
-directory, and be writable by `PUID`:`PGID`. If not, it stops before anything
-is built or restarted and prints the command that fixes it.
+`make docker-image-up` run checks the directory first, and the cache and
+scratch roots too when `PLURX_CACHE_DIR` or `PLURX_TRANSCODE_DIR` is set and
+bind-mounted. Each must exist, be a directory, and be writable by
+`PUID`:`PGID`. If not, the preflight stops before anything is built or
+restarted and prints the command that fixes it. It judges ownership only on a
+local, rootful native-Linux engine, the one place where the host's view of the
+directory is the container's. Under a remote engine, Docker Desktop, rootless
+Docker or userns-remap, the daemon's own refusal of a missing source is the
+check. A directory with a POSIX ACL, or a `group_add` given by name, is checked
+only for existence.
 
 To isolate heavy I/O, retain that state mount and add two host-specific
 override mounts:
