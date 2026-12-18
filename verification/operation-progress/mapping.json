@@ -251,7 +251,7 @@
         "anchor": "| Self::Hdr10plusGeneration => false,",
         "scope": "item",
         "item": "impl JobKind > fn permits_artifact_execution",
-        "item_sha256": "847da4e63bcf8a902fceac59c817c360ad880ad90febf9baea9f3abc4aaef550"
+        "item_sha256": "07dc0d8cf8d1885aab52ea3019cfe73610356112b6fac600dc4e41fbb45b99d4"
       },
       {
         "table": "31 authority implementation",
