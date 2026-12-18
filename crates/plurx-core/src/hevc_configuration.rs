@@ -1443,6 +1443,94 @@ mod tests {
         }
     }
 
+    /// The record and a keyframe, every unit carrying the whole NAL header
+    /// FFmpeg prints, with the given layer on the keyframe's first slice.
+    fn trace_with_headers(slice_layer: i64) -> Vec<String> {
+        let mut lines = [record(), keyframe(-6)].concat();
+        let headers: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains("nal_unit_type"))
+            .map(|(at, _)| at)
+            .collect();
+        let first_slice = find(&lines, "Slice Segment Header", 0) + 2;
+        for at in headers.into_iter().rev() {
+            let layer = if at == first_slice { slice_layer } else { 0 };
+            lines.splice(
+                at + 1..at + 1,
+                [
+                    line(&cbs(7, "nuh_layer_id", "000000", layer)),
+                    line(&cbs(13, "nuh_temporal_id_plus1", "001", 1)),
+                ],
+            );
+        }
+        lines
+    }
+
+    /// Glues `unit`'s header onto a subtitle tag value and its genuine type
+    /// onto the next tag, as the Gran Turismo remux printed them.
+    fn glue_header_and_type(lines: &mut [String], unit: &str, nth: usize) {
+        let header = find(lines, unit, nth);
+        glue(lines, header, "      DURATION        : 02:12:44.631000000");
+        glue(lines, header + 2, "      NUMBER_OF_FRAMES: 1657");
+    }
+
+    /// The recovered type rebuilds a parameter set and a slice as well as a
+    /// delimiter: an unchanged SPS repeat and a slice read as the clean trace.
+    #[test]
+    fn a_recovered_type_rebuilds_a_parameter_set_and_a_slice() {
+        let clean = trace_with_headers(0);
+        let expected = range(&mut Trace::default(), &clean).expect("clean trace");
+        for (unit, nth) in [
+            ("Video Parameter Set", 1),
+            ("Sequence Parameter Set", 1),
+            ("Slice Segment Header", 0),
+            ("Slice Segment Header", 1),
+        ] {
+            let mut lines = clean.clone();
+            glue_header_and_type(&mut lines, unit, nth);
+            assert_eq!(
+                range(&mut Trace::default(), &lines),
+                Ok(expected.clone()),
+                "{unit} {nth}"
+            );
+        }
+    }
+
+    /// After a recovered type the remaining NAL header must follow exactly:
+    /// a different field at bit 7 fails the inspection, never the source.
+    #[test]
+    fn a_recovered_type_needs_the_layer_field_next() {
+        let mut lines = trace_with_headers(0);
+        glue_header_and_type(&mut lines, "Sequence Parameter Set", 1);
+        let layer = find(&lines, "nuh_layer_id", 4);
+        lines[layer] = line(&cbs(7, "nuh_reserved_zero_6bits", "000000", 0));
+        let mut trace = Trace::default();
+        trace.feed(lines.concat().as_bytes());
+        assert_eq!(
+            trace.refusal(),
+            Some("incomplete inferred trace NAL header")
+        );
+        assert!(!trace.refused_configuration());
+    }
+
+    /// A multilayer slice is still refused as a configuration when its
+    /// header and type were glued and recovered.
+    #[test]
+    fn a_recovered_slice_still_refuses_a_second_layer() {
+        let clean = trace_with_headers(1);
+        assert_eq!(
+            range(&mut Trace::default(), &clean),
+            Err(MULTILAYER_CONFIGURATION.to_owned()),
+        );
+        let mut lines = clean;
+        glue_header_and_type(&mut lines, "Slice Segment Header", 0);
+        assert_eq!(
+            range(&mut Trace::default(), &lines),
+            Err(MULTILAYER_CONFIGURATION.to_owned()),
+        );
+    }
+
     /// A `Packet:` line glued onto a foreign message still opens its packet.
     #[test]
     fn a_packet_line_glued_onto_another_message_still_opens_its_packet() {
