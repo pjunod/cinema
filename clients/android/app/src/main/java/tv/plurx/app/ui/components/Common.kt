@@ -242,6 +242,7 @@ internal fun PosterCard(
                 itemResolutionFact(height)?.let { fact ->
                     MediaFactChip(
                         fact,
+                        ground = tv.plurx.app.ui.theme.Bg,
                         Modifier.testTag("poster-resolution-metadata").padding(start = 6.dp),
                     )
                 }

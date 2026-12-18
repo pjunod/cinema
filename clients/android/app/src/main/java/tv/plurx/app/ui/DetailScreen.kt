@@ -378,7 +378,7 @@ internal fun DetailContent(
                             Text(metaLine(item, best?.duration_ms ?: durationMs), color = Muted, style = MaterialTheme.typography.bodySmall)
                             best?.let { file ->
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    detailMediaFacts(file).forEach { MediaFactChip(it) }
+                                    detailMediaFacts(file).forEach { MediaFactChip(it, ground = Bg) }
                                 }
                                 if (item.isPlayableVideo) Text(englishAvailability(file), color = Muted, style = MaterialTheme.typography.bodySmall)
                             }

@@ -19,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -70,14 +71,18 @@ internal data class MediaFact(
     val activeLabel: String? = null,
 )
 
-/** Compact media facts using Google's Material icons rather than emoji. */
+/**
+ * Compact media facts using Google's Material icons rather than emoji.
+ * [ground] is what the chip sits on: the brand colours are pale for video and
+ * dark rooms, and take their deep variants on a light page.
+ */
 @Composable
-internal fun MediaFactChip(fact: MediaFact, modifier: Modifier = Modifier) {
+internal fun MediaFactChip(fact: MediaFact, ground: Color, modifier: Modifier = Modifier) {
     // A downgraded chip keeps its border and dims its content — the same "off"
     // treatment as the web player's `.vbadge.off`, so the row reads at a glance
     // as "these are lit, that one isn't".
     val alpha = if (fact.state == FactState.Downgraded) 0.45f else 1f
-    val color = fact.brandColor.copy(alpha = alpha)
+    val color = fact.brandColor(lightGround = ground.luminance() > 0.5f).copy(alpha = alpha)
     Row(
         modifier = modifier
             .background(color.copy(alpha = 0.12f), CircleShape)
@@ -249,19 +254,19 @@ private val MediaFact.icon: ImageVector?
         MediaFactKind.Enhancement, MediaFactKind.ToneMapping -> null
     }
 
-private val MediaFact.brandColor: Color
-    get() = when (kind) {
-        MediaFactKind.Resolution -> Color(0xFF66A8FF)
-        MediaFactKind.Video -> Color(0xFFABB6CA)
+/** Each kind's colour; on a light ground the same hue deep enough to read (4.5:1). */
+private fun MediaFact.brandColor(lightGround: Boolean): Color = when (kind) {
+        MediaFactKind.Resolution -> if (lightGround) Color(0xFF1A55AB) else Color(0xFF66A8FF)
+        MediaFactKind.Video -> if (lightGround) Color(0xFF4F5869) else Color(0xFFABB6CA)
         MediaFactKind.DynamicRange -> if (label.startsWith("Dolby Vision")) {
-            Color(0xFFE7B94D)
+            if (lightGround) Color(0xFF7A5300) else Color(0xFFE7B94D)
         } else {
-            Color(0xFF62CBBE)
+            if (lightGround) Color(0xFF0A625A) else Color(0xFF62CBBE)
         }
-        MediaFactKind.Container -> Color(0xFFABB6CA)
-        MediaFactKind.Audio -> Color(0xFFA9B5FF)
+        MediaFactKind.Container -> if (lightGround) Color(0xFF4F5869) else Color(0xFFABB6CA)
+        MediaFactKind.Audio -> if (lightGround) Color(0xFF3B47B8) else Color(0xFFA9B5FF)
         // The single active accent: every enhancement pill is the same teal.
-        MediaFactKind.Enhancement, MediaFactKind.ToneMapping -> Color(0xFF62CBBE)
+        MediaFactKind.Enhancement, MediaFactKind.ToneMapping -> if (lightGround) Color(0xFF0A625A) else Color(0xFF62CBBE)
     }
 
 private fun resolutionFact(file: MediaFileDto?): MediaFact? {
