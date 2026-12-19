@@ -14756,6 +14756,14 @@ async fn replicated_dvr_airing_page_migration_keeps_populated_cursor() {
     assert_eq!(titles(&page), titles(&expected));
 }
 
+/// Indexes the current Store adds on subtitle tables outside any extension
+/// shape (standalone v163 and v164).
+#[cfg(feature = "hiqlite-contract-tests")]
+const SUBTITLE_SCHEDULING_INDEXES: [&str; 2] = [
+    "live_subtitle_translation_operations",
+    "background_jobs_subtitle_operation",
+];
+
 /// Plan removal of an exact, empty replicated fixture extension before an
 /// older migration reconstructs its dependencies.
 /// A historical queue fixture cannot retain half of the independent managed
@@ -14925,9 +14933,13 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
             )
             .await
             .expect("translation fixture shape");
+        // The subtitle scheduling indexes (standalone v163 and v164) sit on
+        // the extension's tables but are not part of it. They hold no data and
+        // are dropped in the same transaction below.
         objects
             .iter_mut()
             .map(|row| (row.get::<String>("name"), row.get::<String>("sql")))
+            .filter(|(name, _)| !SUBTITLE_SCHEDULING_INDEXES.contains(&name.as_str()))
             .collect::<Vec<_>>()
     };
     assert_eq!(
@@ -14972,6 +14984,12 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         )
         .map(|sql| (sql, hiqlite::params!()))
         .collect();
+    statements.splice(
+        0..0,
+        SUBTITLE_SCHEDULING_INDEXES
+            .iter()
+            .map(|name| (format!("DROP INDEX IF EXISTS {name}"), hiqlite::params!())),
+    );
     statements.insert(
         0,
         (

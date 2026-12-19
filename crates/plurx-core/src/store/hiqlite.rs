@@ -6018,25 +6018,17 @@ impl HiqliteAuthStore {
         if self.subtitle_translation_index_count().await? == wanted {
             return Ok(());
         }
-        for sql in super::subtitle_translation_indexes::INDEXES {
-            validate_sql(sql)?;
-        }
-        let names = [
-            "live_subtitle_translation_operations",
-            "background_jobs_subtitle_operation",
-        ];
-        admit_schema_migration(admission)?;
         // A half-installed pair, or an index of the same name with other text,
         // is replaced in the same transaction.
-        let statements = names
-            .iter()
-            .map(|name| (format!("DROP INDEX IF EXISTS {name}"), params!()))
-            .chain(
-                super::subtitle_translation_indexes::INDEXES
-                    .iter()
-                    .map(|sql| ((*sql).to_owned(), params!())),
-            )
-            .collect::<Vec<_>>();
+        let statements = [
+            "DROP INDEX IF EXISTS live_subtitle_translation_operations",
+            "DROP INDEX IF EXISTS background_jobs_subtitle_operation",
+        ]
+        .into_iter()
+        .chain(super::subtitle_translation_indexes::INDEXES)
+        .map(|sql| validate_sql(sql).map(|()| (sql, params!())))
+        .collect::<Result<Vec<_>, _>>()?;
+        admit_schema_migration(admission)?;
         let installed = self.schema_migration_transaction(statements).await;
         if self.subtitle_translation_index_count().await? == wanted {
             return Ok(());
