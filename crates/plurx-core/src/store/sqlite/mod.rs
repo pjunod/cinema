@@ -184,8 +184,20 @@ const DVR_AIRING_INDEX_VERSION: i64 = 161;
 /// The private native v161 carried the identity table before published main
 /// took v161 for the DVR airing page index.
 pub(crate) const PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION: i64 = DVR_AIRING_INDEX_VERSION;
-const NATIVE_AUTHORITY_VERSION: i64 = 162;
+/// The ordinal that added the native identity table: every later schema
+/// carries it.
+pub(crate) const NATIVE_AUTHORITY_VERSION: i64 = 162;
 const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
+const SUBTITLE_LIVE_OPERATIONS_INDEX_VERSION: i64 = 163;
+const SUBTITLE_JOB_OPERATION_INDEX_VERSION: i64 = 164;
+const _: () = assert!(migration_is(
+    SUBTITLE_LIVE_OPERATIONS_INDEX_VERSION,
+    super::subtitle_translation_indexes::LIVE_OPERATIONS_INDEX
+));
+const _: () = assert!(migration_is(
+    SUBTITLE_JOB_OPERATION_INDEX_VERSION,
+    super::subtitle_translation_indexes::JOB_OPERATION_INDEX
+));
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
     super::source_leases::JOB_RESOURCES_MIGRATION
@@ -1506,6 +1518,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     crate::dvr::DVR_RECORDING_AIRING_INDEX,
     // v162: database identity and generation bound by the native storage manifest.
     NATIVE_AUTHORITY_SCHEMA,
+    // v163: finish slots drive from live subtitle operations, not demand history.
+    super::subtitle_translation_indexes::LIVE_OPERATIONS_INDEX,
+    // v164: subtitle job cancellation seeks the operation's own jobs.
+    super::subtitle_translation_indexes::JOB_OPERATION_INDEX,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

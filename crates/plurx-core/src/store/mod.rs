@@ -337,6 +337,7 @@ pub(crate) mod storage_domain_pending_api;
 mod subtitle_managed_schema;
 pub mod subtitle_text_translation;
 mod subtitle_text_translation_schema;
+mod subtitle_translation_indexes;
 mod subtitle_translation_schema;
 mod subtitle_translation_tracks;
 pub mod watched_drain;
@@ -1506,10 +1507,11 @@ pub use fragment_index_cluster::{
 pub use publication::{PublicationFence, PublicationStore};
 pub use sqlite::{prometheus_sqlite_health, SqliteStore, SQLITE_SCHEMA_VERSION};
 pub(crate) use sqlite::{
-    PRE_PROMOTION_NATIVE_AUTHORITY_VERSION, PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION,
-    PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION, PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION,
-    PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION, PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION,
-    PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION, PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
+    NATIVE_AUTHORITY_VERSION, PRE_PROMOTION_NATIVE_AUTHORITY_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION, PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION, PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION, PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
 };
 
 use async_trait::async_trait;
