@@ -19,7 +19,7 @@ use dolby_vision::rpu::{dovi_rpu::DoviRpu, vdr_dm_data::VdrDmData};
 use plurx_core::{
     fmp4::{self, FragmentReader, Unit},
     fs_secure::{open_directory_nofollow_blocking, open_read_nofollow_blocking},
-    hevc_configuration::Trace,
+    hevc_configuration::Scan,
     process::{
         bounded,
         source_lifetime::{self, ArgumentProfile},
@@ -359,6 +359,9 @@ pub(in crate::source_probe) async fn prepare_authored(
         .map(|packet| packet.evidence.bl_vcl_sha256)
         .collect();
     let raster = planes.layout.raster;
+    // The encode's configuration, read from its bytes now: the digest in
+    // the journal may predate this reader's domain.
+    let encoded_configuration = clip_configuration(&candidate.bytes)?;
     let encoded = candidate.bytes;
     let stop = cancel.clone();
     let (recovered, authored, packets) = blocking({
@@ -411,6 +414,7 @@ pub(in crate::source_probe) async fn prepare_authored(
 
     let authored_sha256 = hash(&authored);
     let authored_extent = authored.len() as u64;
+    let authored_configuration = clip_configuration(&authored)?;
     let authored_dir = tempfile::tempdir_in(scratch.path()).map_err(execution)?;
     let authored_path = authored_dir.path().join("authored.mp4");
     let source = owned_file(authored_path.clone(), authored).await?;
@@ -444,7 +448,7 @@ pub(in crate::source_probe) async fn prepare_authored(
             "independent authored packet census",
         ));
     }
-    let (trace_configuration, trace_closure) = trace_clip(
+    let trace_closure = trace_clip(
         context,
         &ffmpeg,
         &source.handle,
@@ -453,7 +457,7 @@ pub(in crate::source_probe) async fn prepare_authored(
         scratch,
     )
     .await?;
-    if trace_configuration != candidate.trace_configuration || trace_closure != closure {
+    if authored_configuration != encoded_configuration || trace_closure != closure {
         return Err(PrepareError::Authority(
             "authored active codec configuration",
         ));
@@ -651,7 +655,8 @@ impl EncoderRun<'_, '_> {
             Ok((bytes, packets, hash(&receipt), held))
         })
         .await?;
-        let (trace_configuration, trace_closure) = trace_clip(
+        let trace_configuration = clip_configuration(&bytes)?;
+        let trace_closure = trace_clip(
             self.context,
             self.ffmpeg,
             &encoded_file,
@@ -1249,7 +1254,8 @@ async fn baseline(
         Ok((bytes, packets, file))
     })
     .await?;
-    let (trace_configuration, trace_closure) = trace_clip(
+    let trace_configuration = clip_configuration(&bytes)?;
+    let trace_closure = trace_clip(
         context,
         ffmpeg,
         &file,
@@ -1434,6 +1440,52 @@ enum TraceRole {
     AuthoredCandidate,
 }
 
+/// The clip's decoder configuration digest, from its own bytes: its `hvcC`
+/// and every sample, read by `hevc_configuration::Scan` as the index pass
+/// and the live copy read theirs. One VPS, SPS and PPS, every repetition
+/// byte-identical, every slice on them, and one slice per frame. Dolby
+/// Vision's RPU units are not configuration and are skipped.
+fn clip_configuration(bytes: &[u8]) -> Result<String> {
+    let mut reader = FragmentReader::new();
+    reader.push(bytes);
+    let mut scan = Scan::for_copy(false);
+    let mut track = None;
+    while let Some(unit) = reader.next_unit().map_err(execution)? {
+        match unit {
+            Unit::Init(init) => {
+                track = Some(
+                    init.video()
+                        .ok_or(PrepareError::Authority("single video track"))?
+                        .id,
+                );
+                let record = fmp4::hevc_configuration_record(&init)
+                    .map_err(execution)?
+                    .ok_or(PrepareError::Authority("clip decoder configuration record"))?;
+                scan.configuration_record(record);
+            }
+            Unit::Fragment(fragment) => {
+                let track = track.ok_or(PrepareError::Authority("clip init"))?;
+                for (_, sample) in fragment.samples_with_bytes(track) {
+                    scan.packet(sample.ok_or(PrepareError::Authority("clip sample bytes"))?);
+                }
+            }
+            Unit::Trailer => {}
+        }
+    }
+    if reader.buffered() != 0 {
+        return Err(PrepareError::Authority("whole clip"));
+    }
+    let exact = scan.finish_range().map_err(PrepareError::Execution)?;
+    if exact.packets != u64::from(FRAMES) || exact.slices != u64::from(FRAMES) {
+        return Err(PrepareError::Authority("complete coded HEVC configuration"));
+    }
+    Ok(exact.configuration_sha256)
+}
+
+/// The clip's FFmpeg read, for what only FFmpeg reports: the loaded-library
+/// closure, and the coded SPS/PPS fields of a candidate
+/// (`validate_hevc_trace`). It writes one output, so no other muxer prints
+/// into the log read here. The configuration itself is [`clip_configuration`].
 async fn trace_clip(
     context: &TitleContext<'_>,
     ffmpeg: &EncodedExecutable,
@@ -1441,7 +1493,7 @@ async fn trace_clip(
     path: &Path,
     role: TraceRole,
     scratch: &TempDir,
-) -> Result<(String, Hash)> {
+) -> Result<Hash> {
     let dir = tempfile::tempdir_in(scratch.path()).map_err(execution)?;
     let mut command = tokio::process::Command::new(&ffmpeg.path);
     command.args([
@@ -1475,27 +1527,13 @@ async fn trace_clip(
     )
     .await?;
     let closure = loaded_closure(context.tools, &output.stderr).await?;
-    let mut trace = match role {
-        TraceRole::AuthoredCandidate => Trace::for_m7_authored_clip(),
-        TraceRole::Control | TraceRole::EncodedCandidate => Trace::default(),
-    };
-    trace.feed(&output.stderr);
-    if trace.source_fault().is_some() {
-        return Err(PrepareError::Authority("coded HEVC trace read error"));
-    }
-    let exact = trace
-        .finish_range(|_| {})
-        .map_err(PrepareError::Execution)?;
-    if exact.packets != u64::from(FRAMES) || exact.slices != u64::from(FRAMES) {
-        return Err(PrepareError::Authority("complete coded HEVC trace"));
-    }
     if matches!(
         role,
         TraceRole::EncodedCandidate | TraceRole::AuthoredCandidate
     ) {
         validate_hevc_trace(&output.stderr)?;
     }
-    Ok((exact.configuration_sha256, closure))
+    Ok(closure)
 }
 
 fn validate_x265_log(stderr: &[u8]) -> Result<()> {

@@ -7,9 +7,10 @@
 //!
 //! The index pass proves it with [`Scan`], from the source's own packets
 //! (`docs/streaming/HEVC-PACKET-CONFIGURATION-PROOF.md`), and the live copy's
-//! range children inspect theirs with [`RangeTap`]. [`Trace`], the reader of
-//! FFmpeg's `trace_headers` log, remains only for the Windows index pass and
-//! the M7 authored-clip check until they read packets too.
+//! range children inspect theirs with [`RangeTap`], and the M7 clip check
+//! scans its clip's own bytes. [`Trace`], the reader of FFmpeg's
+//! `trace_headers` log, remains only for the Windows index pass, until its
+//! child can write a tap too.
 use serde::{Deserialize, Serialize};
 
 mod range_tap;
