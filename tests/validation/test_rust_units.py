@@ -6,6 +6,7 @@ objects, the same way CI does; nothing here mocks a key or a boolean.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -445,9 +446,10 @@ class ReceiptAuthenticationTests(unittest.TestCase):
                 {"crates": {"app": {"key": self.key, "passed": sorted(adopted)}}}, current]), \
                 mock.patch.object(ru.Config, "load", return_value=self.config), \
                 mock.patch.object(ru, "write_json"), mock.patch.object(ru, "summarize"), \
+                mock.patch.object(ru, "archive_identity", return_value={"bytes": 1, "sha256": "0" * 64}), \
                 mock.patch.object(ru, "emit") as emitted:
             self.assertEqual(ru.command_plan(SimpleNamespace(selection="selection", pending="pending",
-                              listing="listing", output="plan")), 0)
+                              listing="listing", archive="archive", output="plan")), 0)
         produced = dict(call.args for call in emitted.call_args_list)
         self.assertEqual(produced["shards"], [])
         self.assertEqual(produced["tests"], "0")
@@ -693,6 +695,25 @@ class DevelopmentCheckPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ru.UnitsError, "selects no test"):
             ru.devcheck_plan("a" * 40, ["app"], self.keys, self.listing, self.config, run=9, matching=set())
 
+    def test_the_check_plan_states_its_archive_so_the_shard_accepts_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "archive.tar.zst"
+            archive.write_bytes(b"the check's archive")
+            written = {}
+            with mock.patch.object(ru.Config, "load", return_value=self.config), \
+                    mock.patch.object(ru, "Tree", return_value=SimpleNamespace(commit="a" * 40)), \
+                    mock.patch.object(ru, "Keys", return_value=self.keys), \
+                    mock.patch.object(ru, "devcheck_crates", return_value=["app"]), \
+                    mock.patch.object(ru, "read_json", return_value=self.listing), \
+                    mock.patch.object(ru, "write_json", side_effect=lambda path, plan: written.update(plan)), \
+                    mock.patch.object(ru, "summarize"):
+                ru.command_devcheck_plan(SimpleNamespace(crates="app", listing="l", matching=None,
+                                                         archive=archive, output="plan"))
+            self.assertEqual(ru.require_archive(written, archive), written["archive"]["sha256"])
+            archive.write_bytes(b"another build's archive")
+            with self.assertRaises(ru.UnitsError):
+                ru.require_archive(written, archive)
+
 
 class CompileWorkflowContractTests(unittest.TestCase):
     """compile.yml's development check runs the lane shard's harness and nothing the request supplies."""
@@ -703,6 +724,7 @@ class CompileWorkflowContractTests(unittest.TestCase):
         cls.lane = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
         cls.config = ru.Config.load((ROOT / ru.CONFIG).read_text())
         cls.keys = ru.Keys(ru.Tree("HEAD", ROOT), cls.config)
+
 
     def test_the_compile_workflow_and_what_its_job_runs_before_the_tests_are_key_inputs(self):
         for path in (ru.COMPILE_PATH, ".github/actions/cargo-cache/action.yml", "scripts/ci-cargo-jobs",
@@ -758,8 +780,12 @@ class CompileWorkflowContractTests(unittest.TestCase):
                     'RUST_MIN_STACK: "8388608"', "PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe",
                     "python3 -m validation.rust_units shard --archive target/rust-units/archive.tar.zst "
                     "--index 1 --threads 2",
-                    "--workspace-remap . --profile ci --run-ignored all --message-format json"):
+                    "--workspace-remap . --profile ci --run-ignored all --message-format json",
+                    # The shard refuses a plan that does not state its archive.
+                    "--listing target/rust-units/listing.json --archive target/rust-units/archive.tar.zst"):
             self.assertIn(pin, self.compile)
+        self.assertIn("plan --listing target/rust-units/listing.json \\\n"
+                      "            --archive target/rust-units/archive.tar.zst", self.lane)
 
     def test_a_check_never_runs_the_requested_command(self):
         command = self.compile.split("      - name: Run the command\n", 1)[1].split("      - ", 1)[0]
@@ -1893,10 +1919,53 @@ class TestDiskTests(unittest.TestCase):
             self.assertTrue(alias.is_symlink())
             self.assertEqual(alias.parent.parent, Path(directory).resolve())
 
+    def test_the_plan_states_its_archive_and_a_shard_refuses_any_other(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "archive.tar.zst"
+            archive.write_bytes(b"the archive the listing was read from")
+            identity = ru.archive_identity(archive)
+            self.assertEqual(identity, {"bytes": 37, "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()})
+            written = {}
+            with mock.patch.object(ru, "read_json", return_value={}), \
+                    mock.patch.object(ru.Config, "load"), \
+                    mock.patch.object(ru, "make_plan", return_value={"crates": {}, "shards": 1, "executor": "shards"}), \
+                    mock.patch.object(ru, "write_json", side_effect=lambda path, plan: written.update(plan)), \
+                    mock.patch.object(ru, "summarize"), mock.patch.object(ru, "emit"):
+                ru.command_plan(SimpleNamespace(selection="s", pending="p", listing="l", archive=archive,
+                                                output="plan"))
+            self.assertEqual(written["archive"], identity)
+            self.assertEqual(ru.require_archive({"archive": identity}, archive), identity["sha256"])
+
+            same_size = archive.read_bytes().replace(b"the", b"THE", 1)
+            for stated, contents, message in (
+                    (identity, archive.read_bytes()[:-1], "the archive is 36 bytes; the plan states 37"),
+                    (identity, same_size, "the archive's SHA-256 is"),
+                    (None, archive.read_bytes(), "does not state its archive"),
+                    ({"bytes": 37}, archive.read_bytes(), "does not state its archive"),
+                    ({"bytes": "37", "sha256": identity["sha256"]}, archive.read_bytes(), "does not state"),
+                    ({"bytes": True, "sha256": identity["sha256"]}, archive.read_bytes(), "does not state"),
+                    ({"bytes": 37, "sha256": identity["sha256"].upper()}, archive.read_bytes(), "does not state")):
+                archive.write_bytes(contents)
+                plan = {"shards": 1, "filters": ["all()"], "serial_filters": []}
+                if stated is not None:
+                    plan["archive"] = stated
+                path = Path(directory) / "plan.json"
+                path.write_text(json.dumps(plan))
+                with self.subTest(message=message, stated=stated), \
+                        mock.patch.object(ru, "run_shard_tests") as tests, \
+                        mock.patch.object(ru, "use_checkout_test_tmp") as scratch:
+                    with self.assertRaisesRegex(ru.UnitsError, message):
+                        ru.run_shard(path, archive, 1, 2)
+                    tests.assert_not_called()
+                    scratch.assert_not_called()
+
     def test_the_shard_checks_the_disk_before_it_runs_a_test(self):
         with tempfile.TemporaryDirectory() as directory:
             plan = Path(directory) / "plan.json"
-            plan.write_text(json.dumps({"shards": 1, "filters": ["all()"], "serial_filters": []}))
+            archive = Path(directory) / "archive.tar.zst"
+            archive.write_bytes(b"archive")
+            plan.write_text(json.dumps({"shards": 1, "filters": ["all()"], "serial_filters": [],
+                                        "archive": ru.archive_identity(archive)}))
             state = Path(directory) / "checkout"
             with mock.patch.object(ru, "STATE", state), \
                     mock.patch.dict(os.environ), \
@@ -1904,7 +1973,7 @@ class TestDiskTests(unittest.TestCase):
                                       side_effect=ru.UnitsError("full")) as check, \
                     mock.patch.object(ru, "run_nextest") as nextest:
                 with self.assertRaises(ru.UnitsError):
-                    ru.run_shard(plan, "archive.tar.zst", 1, 2)
+                    ru.run_shard(plan, archive, 1, 2)
             tempfile.tempdir = None
             check.assert_called_once()
             test_tmp = check.call_args.args[0]
@@ -1915,7 +1984,10 @@ class TestDiskTests(unittest.TestCase):
     def test_the_shard_runs_its_tests_under_an_empty_checkout_temp_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             plan = Path(directory) / "plan.json"
-            plan.write_text(json.dumps({"shards": 1, "filters": ["all()"], "serial_filters": []}))
+            archive = Path(directory) / "archive.tar.zst"
+            archive.write_bytes(b"archive")
+            plan.write_text(json.dumps({"shards": 1, "filters": ["all()"], "serial_filters": [],
+                                        "archive": ru.archive_identity(archive)}))
             state = Path(directory) / "checkout"
             state.mkdir()
             sibling = Path(directory) / "other-owner"
@@ -1937,7 +2009,7 @@ class TestDiskTests(unittest.TestCase):
                     mock.patch.dict(os.environ), \
                     mock.patch.object(ru, "require_test_disk", side_effect=disk):
                 with self.assertRaises(ru.UnitsError):
-                    ru.run_shard(plan, "archive.tar.zst", 1, 2)
+                    ru.run_shard(plan, archive, 1, 2)
             tempfile.tempdir = None
             test_tmp = Path(seen["tmpdir"])
             scratch = Path(seen["scratch"])

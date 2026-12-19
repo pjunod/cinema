@@ -27,6 +27,7 @@ publish receipts under the same names, so ``adopt`` reuses those passes too.
 from __future__ import annotations
 
 import argparse
+import hashlib
 from dataclasses import dataclass, field
 import io
 import json
@@ -152,6 +153,34 @@ def read_json(path, limit=MAX_RECEIPT_BYTES):
 
 
 digest_lines = evidence.digest_lines
+
+
+def archive_identity(path):
+    """The archive's size and SHA-256, as the plan records them and a shard checks them."""
+    digest, size = hashlib.sha256(), 0
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+            size += len(block)
+    return {"bytes": size, "sha256": digest.hexdigest()}
+
+
+def require_archive(plan, archive):
+    """Refuse an archive that is not the one the plan was made from.
+
+    The plan is the archive job's statement of what it built. A shard runs nothing from bytes
+    that statement does not name: a cut-off download, or an archive from another build.
+    """
+    stated = plan.get("archive")
+    require(isinstance(stated, dict) and set(stated) == {"bytes", "sha256"}
+            and type(stated["bytes"]) is int and isinstance(stated["sha256"], str)
+            and HEX64.fullmatch(stated["sha256"]),
+            "the plan does not state its archive's size and SHA-256")
+    size = Path(archive).stat().st_size
+    require(size == stated["bytes"], f"the archive is {size} bytes; the plan states {stated['bytes']}")
+    found = archive_identity(archive)["sha256"]
+    require(found == stated["sha256"], f"the archive's SHA-256 is {found}; the plan states {stated['sha256']}")
+    return found
 
 
 # --------------------------------------------------------------------------
@@ -1179,6 +1208,7 @@ def run_shard(plan_path, archive, index, threads):
     plan = read_json(plan_path)
     count = plan["shards"]
     require(1 <= index <= count, f"shard {index} is outside 1..{count}")
+    require_archive(plan, archive)
     test_tmp = use_checkout_test_tmp()
     try:
         return run_shard_tests(plan, archive, index, count, threads, test_tmp)
@@ -1397,6 +1427,7 @@ def command_plan(args):
     listing = read_json(args.listing, limit=256 * 1024 * 1024)
     plan = make_plan(selection_doc, pending, listing, config, int(os.environ.get("GITHUB_RUN_ID", "0")),
                      fanout=getattr(args, "fanout", False))
+    plan["archive"] = archive_identity(args.archive)
     write_json(args.output, plan)
     total = sum(len(c["remaining"]) + len(c["serial"]) for c in plan["crates"].values())
     adopted = sum(len(c["adopted"]) for c in plan["crates"].values())
@@ -1677,6 +1708,7 @@ def command_devcheck_plan(args):
     matching = filter_matches(read_json(args.matching, limit=256 * 1024 * 1024)) if args.matching else None
     plan = devcheck_plan(tree.commit, crates, keys, listing, config,
                          int(os.environ.get("GITHUB_RUN_ID", "0")), matching)
+    plan["archive"] = archive_identity(args.archive)
     write_json(args.output, plan)
     summarize([f"Rust units development check at {tree.commit[:12]}: "
                f"{sum(len(c['remaining']) + len(c['serial']) for c in plan['crates'].values())} tests."] +
@@ -1756,6 +1788,7 @@ def main(argv=None):
     p.add_argument("--selection", default=str(STATE / "selection.json"))
     p.add_argument("--pending", default=str(STATE / "pending.json"))
     p.add_argument("--listing", required=True)
+    p.add_argument("--archive", required=True, help="the archive the listing was read from")
     p.add_argument("--output", default=str(STATE / "plan.json"))
     p.add_argument("--fanout", action="store_true",
                    help="run a plan of two or more shards as one job on AWS spot VMs (validation/fanout/ci.py)")
@@ -1789,6 +1822,7 @@ def main(argv=None):
     p = sub.add_parser("devcheck-plan", help="a one-shard plan of a development check's tests")
     p.add_argument("--crates", required=True)
     p.add_argument("--listing", required=True)
+    p.add_argument("--archive", required=True, help="the archive the listing was read from")
     p.add_argument("--matching", help="the same listing filtered by the check's filterset")
     p.add_argument("--output", default=str(STATE / "plan.json"))
     p.set_defaults(func=command_devcheck_plan)

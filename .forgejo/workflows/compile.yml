@@ -283,7 +283,8 @@ jobs:
             matching=(--matching target/rust-units/matching.json)
           fi
           python3 -m validation.rust_units devcheck-plan --crates "$UNITS" \
-            --listing target/rust-units/listing.json "${matching[@]}"
+            --listing target/rust-units/listing.json --archive target/rust-units/archive.tar.zst \
+            "${matching[@]}"
       # Exits nonzero only when the tests could not run; failures go into the receipts.
       - name: Run the named tests
         id: units-run

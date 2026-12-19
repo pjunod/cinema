@@ -220,16 +220,24 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # input-selection step and its steps' `affected` conditions go, and the promotion gate takes
 # scope's `worker_control` to require success when selected and skipped otherwise. No Rust
 # compile or test command, filter, image or resource bound changes.
+# rust_units.py and rust-units.yml re-reviewed for the archive statement
+# (docs/ci/RUST-UNIT-BURST.md section 1): `plan` takes the archive it listed and
+# writes its size and SHA-256 into plan.json, and a shard (and the fan-out job)
+# refuses an archive the plan does not state before it runs anything. The
+# workflow only passes `--archive` to the plan step (compile.yml's development
+# check does the same for `devcheck-plan`). No select, build, shard,
+# verdict or report command, image or bound changes, and the plan's other
+# fields are as before (`archive` is accepted beside `executor` below).
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '0ca8eda8814be345abc1104d9cdcb8592edbea8928a3e031fbfc6e2047cfd08e',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '704cca056d9f26bcd789e47c78315ce3ddf47ec9ef2f95d240b47ed062fdfb9f',
+ '.github/workflows/rust-units.yml': 'cf86b694f766c2185f13e7ab9aea8635a099ad7a1e4d4ac37a81d5f2647a2c78',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': '14f4c5627e81edf969c7433c1dc6a46d5f1329cba0dfd04a3c93824f6f2ef93a'}
+ 'validation/rust_units.py': 'c0a8e618ba9706c5a2a33b62dc42245ee8b8123fd7306ae4257f096365846617'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
@@ -691,7 +699,7 @@ def authenticate_observed(api, record, repository, prior, run_id, selected, *, c
     plan = artifact(api, plan_meta, 'plan.json')
     plan_fields = {'schema', 'run', 'head', 'base', 'shards', 'crates',
                    'filters', 'serial_filters'}
-    r.require(set(plan) in (plan_fields, plan_fields | {'executor'}),
+    r.require(set(plan) - {'executor', 'archive'} == plan_fields,
               'Unknown original nextest plan fields')
     # This continuation authenticates the runner's local execution. A fan-out
     # controller's log does not authenticate the separate executor runtime.

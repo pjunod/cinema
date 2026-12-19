@@ -7,7 +7,7 @@ that guide's. Other work has since built parts of this differently:
 
 | Section | State on 2026-12-18 |
 |---|---|
-| 1 Archive digest in the plan | **Not built, still proposed.** The fan-out job hashes the archive itself (§5b); the plan carries no archive digest and `rust_units shard` checks none. |
+| 1 Archive digest in the plan | **Built** (2026-12-18). `rust_units plan --archive` writes the archive's size and SHA-256 into `plan.json` as `archive`; `rust_units shard` and the fan-out job (`require_archive`) check the size, then the digest, and run or upload nothing on a mismatch or a plan without the statement. The shard still takes the plan from the archive artifact: the separate plan artifact matters only once the bytes come from a second place. |
 | 2 Archive served from an object store | **Superseded.** Home shards read the forge artifact; the fan-out job copies the archive to its bucket at most once per run, and not at all when the bucket already holds that digest (§5b). A mirror for ordinary cloud shards is not planned. |
 | 3 Archive built on a large cloud VM | **Built** as an optional route: [RUST-UNIT-ARCHIVE-VM.md](RUST-UNIT-ARCHIVE-VM.md), with the measurements that replace this section's estimates and the peak-memory line. That page records the route as not yet run end to end on 2026-12-06. |
 | 4 Wider fan-out | **Superseded.** Step 2's work queue is the fan-out of §5b; step 1 (fifty forge shards) is not planned. |

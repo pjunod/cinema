@@ -3,8 +3,11 @@
 import json
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -85,6 +88,21 @@ class ReceiptTest(unittest.TestCase):
         _, problems = ru.collect(plan, [ci.receipt(plan, {A: "PASS", B: "PASS"})])
         self.assertEqual(len(problems), 1)
         self.assertIn("did not run", problems[0])
+
+    def test_an_archive_the_plan_does_not_state_is_never_uploaded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "archive.tar.zst"
+            archive.write_bytes(b"built")
+            plan = {"run": 7, "archive": ru.archive_identity(archive)}
+            archive.write_bytes(b"other")
+            client = mock.Mock()
+            run = ci.Run(SimpleNamespace(archive=str(archive), listing="unread", results=directory),
+                         fanout=SimpleNamespace(client=client))
+            with self.assertRaisesRegex(ru.UnitsError, "the archive's SHA-256 is"):
+                run.upload(plan)
+            with self.assertRaisesRegex(ru.UnitsError, "does not state its archive"):
+                run.upload({"run": 7})
+            self.assertEqual(client.mock_calls, [])
 
     def test_slots_follow_the_test_count_up_to_the_cap(self):
         self.assertEqual(ci.wanted_slots(100, 8), 1)

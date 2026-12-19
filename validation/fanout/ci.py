@@ -32,7 +32,6 @@ when the on-demand quota is full too does the run wait for room.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -56,14 +55,6 @@ STATUS = re.compile(r"^\s+(PASS|FAIL|SIGSEGV|SIGABRT|SIGKILL|TIMEOUT|LEAK|SKIP|A
 
 def log(message):
     print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
-
-
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def planned(plan):
@@ -198,7 +189,7 @@ class Run:
 
     def upload(self, plan):
         archive = Path(self.args.archive)
-        digest = sha256_file(archive)
+        digest = rust_units.require_archive(plan, archive)
         archive_key = f"archive/{digest}.tar.zst"
         if self.client.s3_head(driver.BUCKET, archive_key) is None:
             started = time.monotonic()
