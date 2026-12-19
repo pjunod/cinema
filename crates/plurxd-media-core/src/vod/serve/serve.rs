@@ -444,6 +444,30 @@ impl VodServe {
                 .audio_index
                 .or_else(|| rendition.recipe.file.audio_streams.first().map(|s| s.index))?;
             Some(plurx_core::playback::audio::AudioDelivery::encoded_companion(stream, selected)?)
+        } else if let (
+            Some(crate::transcode::VodCopyLayout::SplitV1 { soundtracks, .. }),
+            Some(child),
+        ) = (&vod_copy_layout, selected_soundtrack.as_ref())
+        {
+            // The provisional recipe still carries the AAC decision. The
+            // issued child might instead have verified and copied source packets.
+            if let Some(track) = soundtracks
+                .iter()
+                .find(|track| track.rendition_id == child.key && track.source_copy)
+            {
+                use plurx_core::playback::audio::{direct_play_audio, AudioDelivery};
+                let source = audio_recipe
+                    .file
+                    .audio_streams
+                    .iter()
+                    .find(|stream| stream.index == track.source_index)?;
+                Some(AudioDelivery {
+                    reason: "verified source packets copied into the split soundtrack".into(),
+                    ..direct_play_audio(Some(source))
+                })
+            } else {
+                audio_recipe.audio_delivery.clone()
+            }
         } else {
             audio_recipe.audio_delivery.clone()
         };

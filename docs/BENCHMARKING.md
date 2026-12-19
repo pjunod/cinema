@@ -1,9 +1,9 @@
 # Benchmarking — measure Cinema against Plex without grading different tests
 
-Companion to [PLAYBACK.md](PLAYBACK.md) (how plurx chooses a delivery path) and
+Companion to [PLAYBACK.md](PLAYBACK.md) (how Cinema chooses a delivery path) and
 [PLAYBACK-TESTING.md](PLAYBACK-TESTING.md) (whether those paths play) — this is
 the controlled A/B performance suite. It runs the same media, controller,
-operation, output rung, and trial order against Cinema/plurx and Plex, then
+operation, output rung, and trial order against Cinema and Plex, then
 writes raw JSONL plus p50/p95/p99, failure rates, and Cinema-to-Plex ratios.
 Before timing begins, it opens each unique transcode contract once and uses
 FFprobe plus server/HLS metadata to prove both products delivered the requested
@@ -19,7 +19,9 @@ accident.
 
 [`benchmarks/cinema-plex.example.toml`](../benchmarks/cinema-plex.example.toml)
 is both the corpus manifest and the scenario contract. Its committed coverage is
-checked by `make benchmark-check`.
+checked by `make benchmark-check`; `make benchmark-plan` expands the selected
+config without contacting a server, and `make benchmark-run` runs it
+(`BENCHMARK_CONFIG` selects a copy; the default is the example).
 
 | Case | Source → output | Clocks |
 |---|---|---|
@@ -66,7 +68,7 @@ ffprobe -v error -show_format -show_streams -of json /path/to/benchmark-4k.mkv
 ```
 
 Record each digest, duration, dimensions, container, codecs, and overall bitrate
-in the copied config. Then bind that identity to a plurx `file_id` and a Plex
+in the copied config. Then bind that identity to a Cinema `file_id` and a Plex
 `rating_key` / media index / part index. The harness queries both catalogs before
 the first trial and rejects codec, container, dimensions, duration (±2 seconds),
 or bitrate (±15% by default) that contradicts the manifest.
@@ -86,7 +88,7 @@ path are equivalent and recorded outside the result.
 
 Before a publishable run:
 
-1. **Pin versions.** Build Cinema/plurx from the commit you mean to measure and
+1. **Pin versions.** Build Cinema from the commit you mean to measure and
    record the Plex version. Plex often does not expose a commit; leave
    `server_commit` null rather than inventing one.
 2. **Match the transcode contract.** Both products must produce H.264/AAC at the
@@ -126,7 +128,7 @@ mkdir -p target
 cp benchmarks/cinema-plex.example.toml target/cinema-plex.toml
 $EDITOR target/cinema-plex.toml              # addresses, media facts, ids, hashes
 
-export CINEMA_BENCH_TOKEN='…'                # plurx API key or login token
+export CINEMA_BENCH_TOKEN='…'                # Cinema API key or login token
 export PLEX_BENCH_TOKEN='…'                  # Plex server token
 
 scripts/cinema-plex-bench validate \
@@ -284,6 +286,12 @@ failed samples or choose a friendlier seed after looking at the result.
 
 ## Non-goals — what v1 does not establish
 
+- **Not the only measurement tool.** Other harnesses answer different questions
+  and are not part of this A/B: `scripts/bench` plays Cinema's own fixture
+  matrix against one server (`scripts/bench fixtures`, then `run --token`),
+  `scripts/perf-report` collects hardware-specific evidence from a live server
+  (see [docs/performance/](performance/)), and the cluster harnesses under
+  `benchmarks/*.schema.json` define their own evidence formats.
 - **No visual-quality verdict.** Matching requested bitrate and codecs does not
   prove matching VMAF, grain retention, HDR handling, or audio quality. Use the
   existing rate-control/VMAF harness for that separate question.

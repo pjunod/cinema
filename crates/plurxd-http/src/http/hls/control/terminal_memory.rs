@@ -280,6 +280,7 @@ fn start_response(v: &StartResponse) -> Option<usize> {
         prior_kbps: _,
         delivered_dynamic_range: _,
         delivered_dolby_vision_profile: _,
+        delivered_hdr10plus: _,
         control: _,
         plan_notes: _,
         hdr10plus: _,

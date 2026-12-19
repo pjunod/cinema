@@ -5,7 +5,7 @@ Companion to [PLAYBACK.md](PLAYBACK.md) (how a file becomes a stream) and
 you exercise those paths automatically and read the result.
 
 The playback lab generates a deterministic media corpus, boots a new isolated
-plurx server, scans the corpus through the real library API, and drives the
+Cinema server, scans the corpus through the real library API, and drives the
 shipped web player in a real browser. It does not touch your normal database or
 media. One run produces a human summary, a detailed JSON report, and JUnit XML.
 
@@ -31,7 +31,7 @@ session health, browser capabilities, and server warnings together.
 Node 22+ and `ffmpeg`/`ffprobe` are lab prerequisites; they are not new plurxd
 runtime dependencies. Chrome and Edge need no separate driver. Safari uses the
 `safaridriver` included with macOS. Firefox needs `geckodriver` on `PATH` (or
-passed with `--geckodriver`); it adds no package to plurx or the harness.
+passed with `--geckodriver`); it adds no package to Cinema or the harness.
 
 ```bash
 make playback-doctor       # check codecs, filters, browser, and the debug server

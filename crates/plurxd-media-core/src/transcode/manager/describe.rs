@@ -309,8 +309,19 @@ impl TranscodeManager {
     /// The tests set the key, so the suite asserts policy rather than the
     /// build machine's core count.
     pub async fn software_budget(&self) -> usize {
-        self.num_setting(keys::SW_POOL_THREADS, crate::admission::software_budget())
-            .await
+        Self::software_budget_of(&*self.store).await
+    }
+
+    /// [`Self::software_budget`] read from `store`, for an owner that runs
+    /// without the manager: a subtitle extraction flight admits its helper
+    /// thread against this same budget.
+    pub(crate) async fn software_budget_of(store: &dyn plurx_core::store::Store) -> usize {
+        match store.get_setting(keys::SW_POOL_THREADS).await {
+            Ok(value) => {
+                Self::parse_num_setting(value.as_deref(), crate::admission::software_budget())
+            }
+            Err(_) => crate::admission::software_budget(),
+        }
     }
 
     /// [`Self::software_budget`] from the create's plan (D3b), which carries
