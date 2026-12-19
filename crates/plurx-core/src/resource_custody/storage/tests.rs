@@ -133,7 +133,7 @@ fn macos_custody_survives_a_remount_that_renumbers_the_volume() {
             ErrorKind::IdentityMismatch
         );
         assert_eq!(
-            retired.err().expect("device moved").kind,
+            retired.expect_err("device moved").kind,
             ErrorKind::IdentityMismatch
         );
     }
