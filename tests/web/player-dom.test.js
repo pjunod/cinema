@@ -233,7 +233,8 @@ test("quality controls describe presented frames and announce only completed qua
   const surface={surface:{kind:"none"}};
   const update=new Function("PLAYER","document","performance","playQuality","playbackOwnsAttachedMedia","PLAYBACK_SURFACE",
     [bodyScript.match(/const STANDARD_QUALITY_FRAMES=\[.*?\];/s)[0],bodyScript.match(/const QUALITY_CROP_TOLERANCE=.*?;/)[0],
-      shipped("qualityCapLabel"),shipped("statsStreamFormat"),shipped("playbackQualityResolution"),shipped("updatePlaybackQualityChrome"),
+      shipped("qualityCapLabel"),shipped("statsStreamFormat"),shipped("playbackQualityResolution"),shipped("playbackQualitySentHdr10Plus"),
+      shipped("updatePlaybackQualityChrome"),
       "return updatePlaybackQualityChrome;"].join("\n"))(
       p,{getElementById:id=>id==="video"?video:nodes[id]}, {now:()=>now},()=>mode,()=>owns,surface);
   const present=()=>{p.presentationAdvancedAt=(p.presentationAdvancedAt||0)+1;
@@ -315,6 +316,53 @@ test("quality controls describe presented frames and announce only completed qua
   v.videoWidth=3840;v.videoHeight=1608;present();
   assert.equal(nodes.pqualitynotice.textContent,"Quality changed: 3840×2160 → 3840×1608",
     "a raster change inside one tier is still announced");
+});
+
+test("the quality control names HDR10+ from the grade and the attribute bound to its own evidence",()=>{
+  const nodes=Object.fromEntries(["pbqualitymode","pbqualitycurrent","pqualitynotice","pbquality"]
+    .map(id=>[id,{textContent:"",hidden:true,setAttribute(name,value){this[name]=value;}}]));
+  const v={videoWidth:3840,videoHeight:2160,seeking:false};
+  let now=0;
+  const p={mediaAttachment:{id:1,qualityRange:"hdr10",qualityHdr10Plus:"copied"},deliveredRange:"hdr10",
+    deliveredHdr10Plus:"copied",qualityCandidateId:"original"};
+  const update=new Function("PLAYER","document","performance","playQuality","playbackOwnsAttachedMedia","PLAYBACK_SURFACE",
+    [bodyScript.match(/const STANDARD_QUALITY_FRAMES=\[.*?\];/s)[0],bodyScript.match(/const QUALITY_CROP_TOLERANCE=.*?;/)[0],
+      shipped("qualityCapLabel"),shipped("statsStreamFormat"),shipped("playbackQualityResolution"),
+      shipped("hdr10PlusAttribute"),shipped("hdr10PlusLabelRange"),shipped("playbackInfoPlayingRendition"),shipped("playbackQualitySentHdr10Plus"),
+      shipped("updatePlaybackQualityChrome"),"return updatePlaybackQualityChrome;"].join("\n"))(
+      p,{getElementById:id=>id==="video"?v:nodes[id]},{now:()=>now},()=>"auto",()=>true,{surface:{kind:"none"}});
+  const present=()=>{p.presentationAdvancedAt=(p.presentationAdvancedAt||0)+1;
+    p.transportPresentation={attachment:p.mediaAttachment,element:v};update(v,p);};
+  present();
+  assert.equal(nodes.pbquality["aria-label"],"Playback quality: Auto · 4K (3840×2160) · HDR10+",
+    "a copied HDR10+ stream is not called HDR10");
+  p.mediaAttachment={id:2,qualityRange:"hdr10",qualityHdr10Plus:"not_carried"};present();
+  assert.match(nodes.pbquality.title,/· HDR10$/,"a re-encode that dropped the metadata is HDR10");
+  assert.equal(nodes.pqualitynotice.hidden,true,"the attribute alone is not a quality change");
+  p.mediaAttachment={id:3,qualityRange:"hdr10"};present();
+  assert.match(nodes.pbquality.title,/· HDR10$/,"no answer is never promoted from the decision's hint");
+  p.sessionId="s1";
+  p.health={id:"s1",stream_format:{dynamic_range:"hdr10"},
+    sent_stream:{session:{kind:"hls",id:"s1"},video:{hdr10plus:{value:"carried",basis:"planned"}}}};
+  present();
+  assert.match(nodes.pbquality.title,/· HDR10\+$/,"the session's own sent stream answers beside its stream report");
+  p.health.sent_stream.video.hdr10plus.basis="unknown";present();
+  assert.match(nodes.pbquality.title,/· HDR10$/,"an unsampled, unplanned reading is no answer");
+  p.health.sent_stream.video.hdr10plus.basis="sampled";p.health.sent_stream.rendition="b".repeat(64);
+  p.hls={currentLevel:0,levels:[{url:`/api/v1/hls/s1/video/${"a".repeat(64)}/index.m3u8`}]};present();
+  assert.match(nodes.pbquality.title,/· HDR10$/,"another rendition's description cannot name the playing one");
+  p.health.sent_stream.rendition="a".repeat(64);present();
+  assert.match(nodes.pbquality.title,/· HDR10\+$/,"the playing rendition's own description answers");
+  delete p.hls;delete p.health.sent_stream.rendition;
+  p.health.sent_stream.session.id="retired";present();
+  assert.match(nodes.pbquality.title,/· HDR10$/,"another session's description cannot supply the attribute");
+  p.mediaAttachment.qualityHdr10Plus="copied";present();
+  assert.match(nodes.pbquality.title,/· HDR10$/,
+    "a stream report's grade takes its attribute from the same report, never the attachment");
+  p.health={id:"s1",stream_format:{dynamic_range:"sdr"},
+    sent_stream:{session:{kind:"hls",id:"s1"},video:{hdr10plus:{value:"copied",basis:"planned"}}}};
+  present();
+  assert.match(nodes.pbquality.title,/· SDR$/,"HDR10+ is only ever an attribute of an HDR10 picture");
 });
 
 test("quality tiers name crops and height-scaled wide encodes, and nothing else",()=>{
