@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.listening-does-not-float"
+commits = ["9e685ee9305658fd4643862fd4b8f7cb85f68ce1"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/ListeningMode.kt"
+source_anchor = "internal fun pictureCanFloat("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackNightLifecycleTest.kt"
+test_anchor = "fun listeningLeavesNoPictureToFloat()"

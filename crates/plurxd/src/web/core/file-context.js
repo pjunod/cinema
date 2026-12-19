@@ -104,6 +104,13 @@ function sharedPlaybackFileSuffix(suffix){
 }
 function playbackFileQuery(suffix,query){
   if(!query||typeof query!=="object"||Array.isArray(query)) playbackFileReject();
+  if(/^subtitles\/[0-9]+\/timing$/.test(suffix)&&query.sync_audio_index!==undefined){
+    const {track_id, sync_audio_index, original_dialogue}=query;
+    if(Object.keys(query).length!==3||typeof track_id!=="string"||!/^provider:[1-9][0-9]{0,18}$/.test(track_id)
+      ||!Number.isSafeInteger(sync_audio_index)||sync_audio_index<0||sync_audio_index>999999
+      ||original_dialogue!==true)playbackFileReject();
+    return `track_id=${encodeURIComponent(track_id)}&sync_audio_index=${sync_audio_index}&original_dialogue=true`;
+  }
   if(suffix==="subs/stored.vtt"){
     const id=query.track_id;
     if(Object.keys(query).length!==1||typeof id!=="string"||! /^(?:[a-f0-9]{64}|provider:[0-9]{1,19})$/.test(id))playbackFileReject();

@@ -6717,23 +6717,18 @@ impl TranscodeManager {
         ready
     }
 
-    /// Probe local VOD bytes after prime and before publishing the reservation.
-    pub async fn prepared_vod_interval_is_ready(
-        &self,
-        preparation: &plurx_core::domain::MediaSessionPreparation,
-        interval_ms: std::ops::Range<i64>,
-    ) -> bool {
-        let Some(facts) = self.vod.hls_facts(&preparation.session_id).await else {
-            return false;
-        };
-        self.vod
-            .prepared_interval_is_ready(
-                &preparation.session_id,
-                &facts.response_owner,
-                &preparation.incarnation_id,
-                interval_ms,
-            )
-            .await
+    /// Bind private runway demand to the attachment captured after prime.
+    pub async fn prepared_vod_runway<'a>(
+        &'a self,
+        preparation: &'a plurx_core::domain::MediaSessionPreparation,
+    ) -> Option<crate::vodserve::PreparedVodRunway<'a>> {
+        let facts = self.vod.hls_facts(&preparation.session_id).await?;
+        Some(crate::vodserve::PreparedVodRunway {
+            serve: &self.vod,
+            session_id: &preparation.session_id,
+            incarnation: &preparation.incarnation_id,
+            owner: facts.response_owner,
+        })
     }
 
     /// No public metadata can mint this proof: the exact private output must

@@ -1,307 +1,221 @@
-# Features — everything plurx does, exhaustively
+# Features — everything Cinema does, exhaustively
 
 Companion to [ARCHITECTURE.md](ARCHITECTURE.md) (how it's built) and
-[OPERATIONS.md](OPERATIONS.md) (how to run it) — this is the complete inventory
-of behaviour. **If a capability isn't listed here, plurx does not do it.** The
-last section lists what it deliberately does *not* do, so an absence is never
-ambiguous.
-
-Everything below is implemented and shipping as of Phase 2 (movies, TV, anime,
-playback, Plex-compat), plus the home video, photos, and books slices, with the Phase 3
-cluster spike complete. Anything still
-on the roadmap is called out inline as *planned* with its phase, or lives in the
-[not-yet](#12-what-plurx-does-not-do) section — it is never listed as if it
-works. Scope and phase gates live in [REQUIREMENTS.md](REQUIREMENTS.md) and
-[ROADMAP.md](ROADMAP.md).
+[OPERATIONS.md](OPERATIONS.md) (how to run it). This is the complete inventory
+of Cinema's behaviour: **if a capability isn't listed here, Cinema does not do
+it.** The last section lists what it deliberately does *not* do. Everything
+below ships on main; anything unbuilt is marked *planned* or lives in
+[not-yet](#12-what-cinema-does-not-do). Scope and phase gates live in
+[REQUIREMENTS.md](REQUIREMENTS.md) and [ROADMAP.md](ROADMAP.md).
 
 ---
 
-For visual examples, see the [screenshot tour](features/SCREENSHOT-TOUR.md):
-native phones and tablets, Live TV guides, DVR, and browser library layouts.
+See the [screenshot tour](features/SCREENSHOT-TOUR.md) for visuals.
 
 ## Browsing and recording usability
 
-The five web layouts share playback-first movie, episode and series pages.
-Series pages offer the current continuation episode; Home includes readable
-continuation cards, browsing shortcuts and recent saved recordings. Search
-puts exact title matches first and groups remaining results by media kind.
-Library browsing exposes title, library and watch filters with a clear reset.
+The web layouts share playback-first movie, episode and series pages. Series
+pages offer the current continuation episode; Home has continuation cards,
+shortcuts and recent saved recordings. Search puts exact title matches first
+and groups the rest by media kind. Library browsing has title, library and
+watch filters with a reset. Activity shows viewer sessions beside recording
+activity and separates running from queued work.
+Developer settings explain enablement prerequisites as advice without
+disabling the controls.
 
-Activity places viewer sessions alongside recording activity, keeps idle
-background work compact and separates running jobs from queued work. Analysis
-cause groups explicitly describe the current page. Developer settings explain
-enablement prerequisites as advice without disabling the enable controls.
-
-Apple clients share series continuation across iPhone, iPad and Apple TV.
-Home links to recording activity from the existing shared observation. Touch
-recording filters use a native menu; television filters scroll within a focus
-section and recording cards use a visible focus treatment. The
-[mobile usability record](clients/MOBILE-UI-USABILITY-AUDIT.md) describes
-this slice and its remaining device-coverage limits.
+Apple clients share series continuation across iPhone, iPad and Apple TV. See
+the [mobile usability record](clients/MOBILE-UI-USABILITY-AUDIT.md).
 
 ## 1. Libraries & scanning — "find my media and keep up with it"
 
-**What it does:** turns folders of files into browsable movies, shows, anime,
-books, and home media.
+**What it does:** turns folders of files into browsable libraries and keeps
+them correct as the disk changes.
 
-- Five library kinds: **Movies**, **TV Shows**, **Anime** (a shows library
-  flagged for anime rules), **Books** (§1b), and **Home videos & photos** (§1a). One library
-  spans multiple root paths (comma-separated).
-- **Identification** from filename and folder structure: Plex/Jellyfin layouts
-  and scene naming for movies and `S01E02` episodes; anime **absolute
-  numbering** (episode 137, no season) routed by anime detection rather than
-  forced into TVDB season shapes. An episode whose filename carries nothing —
-  a hash-named `.mkv` inside `Show.S01E06.480p.x265-GROUP/` — takes its marker
-  from the folder holding it, since that is where such releases put it. The
-  crammed DVD-era form is read too (`paper.moons.102` → S01E02): standalone
-  three-digit token, seasons 1–9, with resolution and codec numbers excluded —
-  and never for anime, where `- 102` is absolute episode 102.
-- **Extras are left out, by name.** A `Season NN` directory has no episode to
-  inherit, and a file that declares itself an extra — the `-trailer` /
-  `-featurette` / `-sample` suffix convention, or *sample* / *trailer* /
-  *proof* / *screens* where an episode title can't be — is skipped rather than
-  attached to the episode as a second version, where a 30-second clip tying on
-  resolution can be served ahead of the real file. Every skip says which of
-  these rules fired.
-- **Inspection** with `ffprobe` as ground truth: container, video codec/profile,
-  width/height, bit depth, HDR type (HDR10 / HDR10+ / HLG / Dolby Vision +
-  profile/level), overall bitrate, every audio track (codec, channels,
-  language, title, default), every subtitle track (codec, language, forced,
-  default, hearing-impaired/SDH), and chapters.
-- **Incremental rescan:** unchanged files are skipped by size + mtime, so a
-  rescan of a large library is cheap. Vanished files are reconciled (the item
-  reflects what's actually on disk), and removing a path from a library
-  removes the items under it.
-- **Repairable inspection.** A file whose probe failed — bad permissions, an
-  unmounted share, a half-copied download — is retried on every scan, because
-  the fixes for all three leave size and mtime untouched and it would otherwise
-  sit in the library forever with no codec and no duration. The item page says
-  so in as many words and gives admins a **⟳ Reanalyze** button
-  (`POST /api/v1/items/:id/reanalyze`); ffprobe's own reason for refusing is
-  carried into the scan report and the log, since *Permission denied* and
-  *Invalid data* need opposite fixes.
-- **Multiple versions per item:** two files of the same movie (a 2160p remux and
-  a 1080p encode) attach to one item, ordered best-first (height, then bitrate).
-- **Stable scan identity:** when bytes change at an already known canonical
-  path, the file keeps its existing item association while probe facts refresh.
-  New files under a direct `Show/Season N/file` layout or a direct
-  `Title (YYYY)/file` movie layout consult the catalogue ownership already
-  evidenced by that exact directory before mutable display-title matching.
-  If historical duplicates own one show directory, the incoming season owner
-  wins, then the oldest item; the scan remains playable and reports the
-  candidate and selected IDs once per directory. Flat layouts, release folders,
-  anime libraries and renamed directories retain title/year fallback and its
-  limits.
-- **Bounded duplicate-show repair:** an admin-only preview/status/apply API can
-  consolidate one reviewed exact-directory owner set without changing file
-  IDs or discarding versions. It reports watch conflicts and unsupported
-  references, expires node-local plans after 15 minutes, and applies the exact
-  fingerprinted preimage atomically under the library scan lease. This is a
-  direct maintenance capability with advisory prerequisites, not a gated or
-  automatic catalogue merge; no production repair runs during deployment.
-- **Live scan status** per library: `scanning… N / M files`, then `fetching
-  metadata…`, then `idle` — with the file count and any errors surfaced loudly,
-  not swallowed. The scan result publishes *before* enrichment so counts and
-  problems appear immediately.
-- **Refresh art:** re-fetch all metadata and artwork for a library, including
-  backfilling season posters onto shows scanned before a poster existed — or for
-  **one item**, from a **⟳ Refresh artwork** button on its page
-  (`POST /api/v1/items/:id/refresh-artwork`, admin). Forced either way: an item
-  that already has a poster is fetched again, since "the poster is wrong" is the
-  reason someone presses it.
-- **Self-healing artwork.** A poster download that fails leaves nothing on disk
-  for a rescan to notice, and the enrichment queue keys on *has a provider
-  answered*, not on *is there a picture* — so one rate limit used to mean a blank
-  card forever. Every attempt is now recorded with its reason, and a sweep
-  re-fetches anything matched but pictureless, on a per-item daily backoff so a
-  film TMDB genuinely has no art for costs one request a day. TMDB calls
-  themselves retry a 429 or a 5xx (honouring `Retry-After`); a 404 stays a fast
-  permanent no.
-- **Durable cluster work.** Pre-transcode and fragment-index preparation share
-  fenced ownership, retries, cancellation and verified publication. Matching
-  fragment demands share one build with separate deliveries. Exact local
-  offline recipes can join running preparation without another encoder.
-  Activity exposes job history and explicit retry in a collapsible panel with
-  running, queued and failed counts. Pages show 20 jobs by default (10 or 50
-  optional), with First, Previous and Next controls; folds and the selected
-  page survive live refreshes. Job details expand directly beneath their row.
-  Pending library scans say “Queued · waiting for a worker” in Settings and the
-  activity indicator; remote execution uses the replicated job state. Developer enable
-  controls show advisory requirements. Library scan/refresh requests and results are
-  durable; repeated scheduled ticks share one pending request while waiting for
-  a worker. Manual and targeted requests keep separate identities. Ready
-  learners can execute immutable preparation. One heavy worker
-  per node, two readers per named storage domain, and shared provider pacing
-  protect playback and shared resources. Nodes reuse content/model-verified
-  semantic vectors and distribute pure leaf probes while each scan retains
-  one catalogue coordinator. Admitted cache verification repairs a corrupt
-  holder by verified copy or one typed rebuild; failed plans stop and remain
-  visible in Activity. The
-  [operations guide](OPERATIONS.md#distributed-speculative-production) explains
-  migration, capacity and observations.
-- **Scheduled jobs**, off by default except the artwork retry. Per library: a
-  **scan** interval and a **refresh art** interval (Settings → Libraries →
-  the library's **Configure** drawer).
-  Server-wide, under Settings → Maintenance: **retry unreadable files**,
-  **retry missing artwork** (every 30 minutes unless turned off), and
-  **clean transcode cache**. Intervals are
-  minutes with a floor of 15 · a refresh beats a scan when both fall due · runs are stamped on
-  completion, on the library row, so neither a slow scan nor a nightly reboot can
-  put the schedule into a spin. **Scan at startup** covers what an interval
-  can't: files that landed while the server was switched off.
-- *Planned (fast-follow):* live inotify watching (today: on-demand, scheduled,
-  and create/update rescan); manual fix-match UI.
+- Six library kinds: **Movies**, **TV Shows**, **Anime** (shows with anime
+  rules), **Books & audiobooks** (§1b), **Home videos & photos** (§1a) and
+  **Recordings** (what the DVR wrote; [Live TV](#4a-live-tv--the-antenna-on-every-screen)).
+  Home, Books and Recordings never consult a metadata provider. A library spans
+  several comma-separated root paths, as the **server process** sees them
+  (container paths under Docker).
+- **Identification** from filename and folders: Plex/Jellyfin layouts, scene
+  naming, `S01E02`; anime **absolute numbering** (episode 137, no season). A
+  hash-named episode file takes its marker from its release folder; the DVD-era
+  `paper.moons.102` → S01E02 form is read (never for anime).
+- **Extras are skipped by name** (`-trailer`, `-featurette`, `-sample`,
+  *sample/trailer/proof/screens*, and anything in a `Season NN` directory with no
+  episode to inherit), so a clip can't become a second version of the real
+  file. Each skip names its rule.
+- **Inspection** with `ffprobe`: container, video codec/profile, size, bit
+  depth, HDR type (HDR10 / HDR10+ / HLG / Dolby Vision profile/level; unreadable
+  Dolby Vision extension levels are reported as unknown), bitrate, every audio
+  and subtitle track (language, default, forced, SDH) and chapters.
+- **Incremental rescan** skips unchanged files (size + mtime), reconciles vanished
+  ones and removes items under a removed path.
+- **A missing or swapped mount does not empty a library.** Vanished-file cleanup
+  runs only after a clean walk, against a recorded identity of the root paths,
+  and within a prune limit; otherwise nothing is removed and the report says so.
+  After deliberately replacing storage an admin resets the identity
+  (`POST /api/v1/libraries/:id/root-identity/reset`).
+- **Add File.** Settings → Libraries → **Add File** (admin; not Recordings)
+  indexes one file by absolute server path under a library root, without a
+  walk and without Curator, and links to the item or says why it was refused
+  (`POST /api/v1/libraries/:id/files`).
+- **Fix Match.** An admin presses **Fix Match** on a movie or series page,
+  searches TMDB (`Title (year)` or `tmdb:12345`), picks a result and applies it.
+  It covers every version of a movie, or the series and its episodes; metadata
+  and artwork refresh under the scan lease, and a page that changed since
+  loading refuses the stale choice. Movies in Movies libraries and shows in
+  non-anime TV libraries only; needs a TMDB key
+  (`GET`/`POST /api/v1/items/:id/fix-match`).
+- **Repairable inspection.** A file whose probe failed is retried every scan,
+  since the fixes leave size and mtime untouched. The item page says so and
+  admins get **Reanalyze** (`POST /api/v1/items/:id/reanalyze`); ffprobe's
+  reason is kept in the report.
+- **Multiple versions per item** attach to one movie, best first.
+- **Stable scan identity:** changed bytes at a known path keep their item. New
+  files under a direct `Show/Season N/` or `Title (YYYY)/` layout use that
+  directory's existing catalogue owner before title matching (season owner,
+  then oldest). Flat layouts, release folders, anime and renamed directories
+  fall back to title/year.
+- **Bounded duplicate-show repair:** an admin preview/status/apply API merges one
+  reviewed exact-directory owner set without changing file IDs or dropping
+  versions; plans expire after 15 minutes. Never automatic.
+- **Live scan status** per library: `scanning… N / M files`, `fetching
+  metadata…`, `idle`, with errors surfaced. Results publish before enrichment.
+  A scan waiting for a worker reads "Queued · waiting for a worker"; scan
+  requests are durable, scheduled ticks share one pending request, and manual
+  and targeted requests stay separate (Activity: "targeted scan").
+- **Curator seams.** Curator can request a targeted scan of exactly the paths it
+  imported or removed; an upgrade or extra copy joins the existing item as a
+  version. When Curator deletes files to free disk, the item, metadata and
+  watch history stay, greyed with an **Offloaded** badge, and **Get it back**
+  asks Curator to fetch it again. See [INTEGRATION.md](INTEGRATION.md).
+- **Refresh art:** re-fetch metadata and artwork for a library (backfilling
+  season posters), or for one item from **⟳ Refresh artwork**
+  (`POST /api/v1/items/:id/refresh-artwork`, admin). Always forced, since "the
+  poster is wrong" is why it is pressed. Not offered for provider-less kinds.
+- **Self-healing artwork.** Poster attempts are recorded with their reason; a
+  sweep re-fetches matched-but-pictureless items on a daily per-item backoff.
+  TMDB 429/5xx are retried (honouring `Retry-After`); a 404 is final.
+- **Shared background capacity.** Scans are fenced, so a restart or lost worker
+  neither drops nor duplicates one. Each node runs one heavy worker, each
+  storage domain two readers, and provider calls share one pace; cluster nodes
+  share per-file probes under one coordinator. See the
+  [operations guide](OPERATIONS.md#distributed-speculative-production).
+- **Scheduled jobs.** Per library (Settings → Libraries → **Configure**): a scan
+  and a refresh-art interval. New libraries scan every six hours; existing ones
+  keep their schedule. Server-wide (Settings → Maintenance): **retry
+  unreadable files** (off), **retry missing artwork** (30 minutes), **clean
+  transcode cache** and **scan at startup** (about 30 s after boot). Each shows
+  its last run and the timed jobs have **Run now**. Intervals have a 15-minute
+  floor; a refresh beats a scan; runs are stamped on completion.
+- **Storage measurement is on request.** Settings → System → Storage measures
+  each library mount's read rate and seek time from a real library file, flags
+  cache-warm results, and uses a temporary test file where no file is big
+  enough. It never runs at startup; an admin presses **Measure**
+  (`POST /api/v1/system/storage`).
+- *Planned:* live inotify watching (today: on-demand, scheduled, startup,
+  Curator-triggered and Add File); TVDB agent; movie collections.
 
-**How to read it:** a library stuck at `scanning… 0 / 0 files` with an error
-means the path isn't visible to the **server process** (the usual cause is a
-Docker mount that doesn't match the path you typed). `idle` with a low item
-count after a scan that reported many files means enrichment matched little —
-check the TMDB key. A scheduled scan that never seems to fire: the clock starts
-when the last run *finished*, and `last …` next to the schedule says when that
-was; a library still scanning simply skips its turn and takes the next one.
+**How to read it:** `scanning… 0 / 0 files` with an error means the server
+process can't see the path (usually a Docker mount mismatch). `idle` with few
+items after a large scan means enrichment matched little: check the TMDB key or
+use Fix Match. "Vanished-file cleanup skipped" means Cinema distrusted the mount.
+Schedules are timed from when the last run *finished*.
 
 ---
 
 ## 1a. Home video & photos — "the shoebox, browsable"
 
-**What it does:** turns a folder tree of camera files — phone clips, camcorder
-dumps, scanned photos — into a library you can browse, play, and curate. There
-is no metadata provider for home video, so everything here comes from the disk.
+**What it does:** turns a tree of camera files into a library you can browse,
+play and curate. No provider exists for home video; everything comes from disk.
 
-- **Folders are the organization.** The directory tree is mirrored as folder
-  items: `2019/Beach Trip/clip.mp4` becomes **2019** ▸ **Beach Trip** ▸ the
-  clip. Loose files at a root stand alone; multiple roots merge by folder name
-  at the top level. Deleting a subtree prunes the whole empty chain above it.
-- **Titles are the filename, verbatim.** "Christmas 2019.mp4" stays *Christmas
-  2019* — the movie parser's year/codec stripping is deliberately not used
-  here. The one exception: a leading `2019-06-14 - ` (or `20190614_`) moves
-  into the capture date and off the title. Camera names (`IMG_4021`) are left
-  alone; the edit UI is the fix, not a guess.
-- **Photos** (jpg, jpeg, png, gif, webp, heic, heif) are first-class items —
-  scanned, dated, thumbnailed, and viewable in a full-screen lightbox with
-  ←/→, Esc, and swipe. They are invisible in movie/TV libraries, exactly as
-  before, and `poster.jpg`/`folder.jpg`/`*-thumb.jpg` are treated as artwork
-  rather than pictures to browse.
-- **Capture date drives everything.** `recorded_at` is filled from the first
-  source that has it: NFO `<premiered>`/`<aired>` → the container's
-  `creation_time` (EXIF `DateTimeOriginal` for photos) → a date on the filename
-  → the file's mtime. "Date recorded" is the default sort for home libraries.
-- **Artwork is local only.** Art beside the file wins (`<stem>-thumb.jpg`,
-  `poster.jpg` in a folder); otherwise ffmpeg grabs a frame 20% in. Folders
-  inherit their first child's poster. Everything lands in the artwork cache —
-  never beside your media.
-- **Editing** (admin, home libraries only): title, date recorded, description,
-  and tags, straight to the database. Tags are searchable. Folders are
-  retitlable — the DB title changes, the directory on disk never does.
-- **Playback is the ordinary pipeline:** a home video direct-plays, remuxes, or
-  transcodes exactly like a movie, with resume, the ◆ Quality menu, and
-  continue-watching.
-- Photos are excluded from *Recently added* on purpose: a 2,000-photo import
-  would otherwise bury the home screen. Its videos and folders still surface it.
+- **Folders are the organization:** `2019/Beach Trip/clip.mp4` becomes **2019**
+  ▸ **Beach Trip** ▸ clip. Roots merge by top-level folder name; deleting a
+  subtree prunes the empty chain above it.
+- **Titles are the filename, verbatim**, except a leading `2019-06-14 - ` or
+  `20190614_`, which becomes the capture date. Fix `IMG_4021` with Edit.
+- **Photos** (jpg, jpeg, png, gif, webp, heic, heif) are dated, thumbnailed and
+  viewed in a lightbox. Originals are served
+  untouched and never enter playback; `poster.jpg`/`folder.jpg`/`*-thumb.jpg`
+  are artwork, not photos. Photos are left out of *Recently added* so an import
+  can't bury Home.
+- **Capture date** (`recorded_at`, the default sort) comes from the first of: NFO
+  `<premiered>`/`<aired>`, container `creation_time` (EXIF `DateTimeOriginal`),
+  a date in the filename, file mtime.
+- **Artwork is local only:** art beside the file wins, else ffmpeg grabs a frame
+  20% in; folders inherit their first child's poster. It all lands in the
+  artwork cache, never beside your media.
+- **Editing** (admin, home libraries only): title, date recorded, description and
+  tags, stored in the database; folders are retitlable (never renamed on disk).
+  Tags are searchable and can build Home rows.
+- **Playback is the ordinary pipeline** (direct play, remux, transcode; resume
+  and continue-watching).
 
-**Seed-once semantics — why editing an `.nfo` "does nothing":**
+**Seed-once `.nfo` semantics:**
 
-| Situation | What plurx does |
+| Situation | What Cinema does |
 |---|---|
-| Clip scanned, sidecar present | Reads `<basename>.nfo` once, applies title/plot/date/tags, marks the item seeded |
-| Sidecar added *after* the clip was scanned | Seeds on the next rescan (the check is on the item, not the file's size+mtime) |
-| Sidecar edited after seeding | **Nothing.** The DB owns the metadata now — edit in the UI |
-| Sidecar is junk (a bare URL, malformed XML) | One scan problem naming the file; item keeps its filename metadata and is marked seeded, so it complains once, not forever |
-| Metadata edited in the UI | DB only. plurx never writes an `.nfo`, ever |
-| Database rebuilt from scratch | Re-seeds from the sidecars; post-seed edits are gone (that's what backups are for) |
+| Sidecar present at first scan, or added later | Reads `<basename>.nfo` once (title/plot/date/tags), marks the item seeded |
+| Sidecar edited after seeding | **Nothing.** The DB owns the metadata; edit in the UI |
+| Sidecar is junk | One scan problem naming the file; item marked seeded so it complains once |
+| Metadata edited in the UI | DB only. Cinema never writes an `.nfo` |
+| Database rebuilt | Re-seeds from sidecars; post-seed edits are lost (use backups) |
 
-**How to read it:** a home library that scanned files but shows blank cards
-means the local-artwork pass failed — check that ffmpeg is present in Settings
-→ System. A clip whose date looks wrong is usually mtime (priority 4): the file
-was copied, which resets it. Fix it with ✎ Edit; nothing will overwrite it.
+**How to read it:** blank home cards mean the artwork pass failed: check ffmpeg
+in Settings → System. A wrong date is usually mtime; fix it with ✎ Edit.
 
 ---
 
 ## 1b. Books — "read it or listen to it"
 
-**What it does:** treats ebooks and audiobooks as two first-class media types
-inside one Books library while keeping their actions and metadata honest.
+**What it does:** treats ebooks and audiobooks as two media types inside one
+Books library.
 
-- **Ebooks** are detected by extension: EPUB, PDF, MOBI, AZW/AZW3, FB2, CBZ,
-  and CBR. They remain `book` items, are never sent through `ffprobe`, and open
-  or download through an authenticated, range-capable original-file endpoint.
-- **Audiobooks** are detected as `audiobook` items for M4B, M4A, MP3, AAC,
-  FLAC, OGG, Opus, WAV, and WMA. They use the existing probe and playback
-  decision infrastructure, so supported sources direct-play and incompatible
-  sources use the same remux/transcode fallback as other playable media.
-- **Multipart grouping** understands numbered tracks/discs under a title
-  directory. All parts become one audiobook item, ordered by path, with a
-  cumulative duration and one item-level progress timeline.
-- **Useful audio facts** appear on detail screens: total and per-part duration,
-  container, bitrate, audio codec/channels/language, and embedded chapters when
-  the container exposes them to `ffprobe`.
-- **Resume and progress are global to the book.** Resume selects the physical
-  part containing the saved position; progress adds that part's cumulative
-  offset; natural completion moves to the next available part. Start over
-  always returns to the first available part.
-- **Web, iOS/tvOS, and Android/Google TV** distinguish Ebook from Audiobook in
-  library cards and details. The web player also provides one cross-part
-  scrubber; native scrubbers seek within the current physical part and advance
-  automatically at its end.
-- **Ebook reading state is durable and profile-scoped.** Cinema stores a
-  versioned publication locator against the exact file revision, replicates it
-  through Hiqlite, rejects stale offline rewinds, and exposes authenticated
-  get/save/clear routes to web and native clients. Replacing an edition cannot
-  resume into the wrong text.
-- **EPUB publication serving is bounded and capability-scoped.** Cinema parses
-  EPUB 2 NCX and EPUB 3 navigation into one normalized manifest, then serves
-  only declared resources through a short-lived, revision-bound capability and
-  a bounded streaming decompressor rather than buffering whole child files.
-  Archive traversal, encryption, decompression bombs, scripts, and remote
-  publication network loads fail closed.
-- **Web EPUB reading is built in.** An available EPUB exposes **Read** or
-  **Resume reading** on non-TV web surfaces. The reader provides authored TOC
-  navigation, paginated/scrolled layouts, type/theme controls, bounded local
-  search, explicit finish/unfinish, revision-bound resume, and **Open in…** /
-  **Download original** fallbacks. Publication scripts and remote requests
-  stay inert inside the sandboxed frame.
-- **Native online EPUB reading is built in.** iPhone, iPad, and Android
-  phone/tablet details expose the same **Read**, **Resume reading**, and **Read
-  again** states, then host the proven web publication core in an isolated
-  WebView. The account bearer stays in memory, native navigation is restricted
-  to the Cinema origin and publication capability, closing flushes the newest
-  locator, and a profile or server change dismisses the book. tvOS and
-  Google TV deliberately expose no reader action.
-- **Native online PDF reading is built in on iPhone and iPad.** PDFKit renders
-  authenticated originals from an app-private temporary directory, page
-  changes save revision-bound locators, and local search never leaves the
-  device. The loader rejects an edition whose byte count changed, PDFs above
-  1 GiB, password-protected documents, and files that prohibit accessibility
-  extraction. The temporary copy is removed on close. Web, Android, offline,
-  and television PDF actions remain **Open in…** or unavailable as the support
-  registry states.
-- **Cinema-managed EPUB downloads are built in on iPhone, iPad, and Android
-  phone/tablet.** Each app
-  records a recoverable intent before transfer, downloads the authenticated
-  original, reopens the publication to prove its exact size/mtime revision,
-  materializes only the server-bounded declared resources, and atomically
-  publishes the app-private result. Downloads opens with plurxd stopped; its
-  token-free private-scheme or synthetic-origin reader blocks all HTTP(S)
-  publication loads and queues the newest dated locator for reconnect. The
-  automated storage, reader, and sync contracts are green; the physical
-  airplane-mode/reconnect matrix remains an unclaimed release check.
-- **Audiobook offline packages are not shipped yet.** Native clients hide the
-  existing video-only download action for audiobooks; playback currently needs
-  access to the server even when the source would otherwise direct-play.
-- **Book facts and covers are durable.** Standalone EPUBs contribute bounded
-  package title, author, identifier, and embedded cover data without expanding
-  the archive; covers land only in Cinema's artwork cache. A paired Curator
-  handoff has higher precedence and supplies exact work/edition keys. Only a
-  shared explicit work key relates text and audio editions—title plus author
-  is never enough. **Open in…** remains available, and DRM-protected books are
-  not decrypted.
+- **Ebooks:** EPUB, PDF, MOBI, AZW/AZW3, FB2, CBZ, CBR. They are `book` items,
+  never probed, and open or download through an authenticated, range-capable
+  original-file endpoint.
+- **Audiobooks:** M4B, M4A, MP3, AAC, FLAC, OGG, Opus, WAV, WMA, as `audiobook`
+  items on the ordinary probe and playback decision (direct play, else
+  remux/transcode). Numbered tracks/discs under one title directory become one
+  item with ordered parts, a cumulative duration, embedded chapters when present
+  and one progress timeline. Resume picks the part holding the saved position,
+  completion advances to the next part, Start over returns to the first.
+- **Web, iOS/tvOS and Android/Google TV** label Ebook vs Audiobook. The web
+  player has one cross-part scrubber; native scrubbers seek within a part.
+- **Reading state is durable and profile-scoped:** a versioned locator bound to
+  the exact file revision, replicated, rejecting stale offline rewinds, with
+  get/save/clear routes. Replacing an edition can't resume into the wrong text.
+- **EPUB serving is bounded:** EPUB 2/3 navigation becomes one manifest; only
+  declared resources are served, via a short-lived revision-bound capability
+  and streaming decompressor. Traversal, encryption, decompression bombs,
+  scripts and remote loads fail closed.
+- **Web EPUB reader:** **Read** / **Resume reading** on non-TV web: TOC,
+  paginated or scrolled layout, type/theme controls, local search, finish /
+  unfinish, **Open in…** and **Download original** fallbacks, in a sandboxed frame.
+- **Native EPUB reading** on iPhone, iPad and Android phone/tablet hosts the web
+  reader in an isolated WebView (token in memory, navigation limited to the
+  Cinema origin, closing flushes the locator). tvOS and Google TV have no reader.
+- **Native PDF reading** on iPhone and iPad uses PDFKit on a private temporary
+  copy with revision-bound locators and on-device search; it rejects changed,
+  over-1 GiB, password-protected and extraction-prohibiting files. Elsewhere
+  PDFs are **Open in…** or unavailable.
+- **EPUB downloads** (iPhone, iPad, Android phone/tablet): a recoverable intent,
+  size/mtime-verified original, atomic app-private publish. They read with the
+  server stopped, block HTTP(S) loads and queue the locator for reconnect. The
+  physical airplane-mode/reconnect check is still an unclaimed release check.
+- **Audiobook offline packages are not shipped:** native clients hide the
+  download action for audiobooks.
+- **Facts and covers:** standalone EPUBs give bounded title, author, identifier
+  and embedded cover, without expanding the archive; covers go only to the
+  artwork cache. A paired Curator handoff outranks them and supplies work and
+  edition keys; only a shared explicit work key relates text and audio editions.
+  DRM is not decrypted. Scan, Add File and scheduling apply; Refresh art and
+  Fix Match do not.
 
-**How to read it:** a numbered set of audio tracks inside one title directory
-is one audiobook, not several editions. Chapter rows only appear when chapters
-are embedded in a file; loose parts still appear as ordered Parts even without
-authored chapter markers. Source and simulator tests cover direct-play routing,
-resume selection, global progress, Start over, and missing-part advancement;
-the physical Apple/Android device matrix remains a release acceptance step.
+**How to read it:** numbered audio tracks in one title directory are one
+audiobook; chapter rows appear only when chapters are embedded, otherwise parts
+list in order.
 
 ---
 
@@ -309,885 +223,941 @@ the physical Apple/Android device matrix remains a release acceptance step.
 
 **What it does:** matches items to real metadata and caches everything.
 
-- **TMDB** agent for movies and TV (title + year matching; movie/show/episode),
-  optional API key. Without a key, the library still scans and plays — it just
-  shows filenames and no posters.
-- **AniList** agent for anime, **no key required**: absolute-numbering ordering,
-  title variants, artwork.
-- **Books use bounded local package facts or an explicit Curator handoff:** no
-  fuzzy provider lookup or guessed relation. Artwork is cached under Cinema's
-  data directory; media library paths remain read-only. Audiobook technical
-  metadata and chapters still come from the stored scan-time probe.
-- **Artwork cached locally** (posters, backdrops, season posters); provider JSON
-  cached too. Once enriched, a library works **offline forever** — no provider
-  is contacted to browse or play.
-- Graceful art fallback: an item with no poster renders initials on a tinted
-  card, and a season with no poster shows its season number — never a blank
-  rectangle.
-- *Planned (fast-follow):* TVDB agent (TMDB already covers TV), movie
-  collections.
+- **TMDB** for movies and TV (title + year; movie/show/episode), optional key in
+  Settings → Metadata. Without one, libraries still scan and play with filenames
+  and no posters; Settings → Libraries says so, and a refresh after adding the
+  key backfills. Wrong matches are fixed with **Fix Match** (§1).
+- **AniList** for anime, **no key needed**: absolute-numbering order, title
+  variants, artwork. Anime isn't eligible for Fix Match.
+- **Review-site scores** on movie and series pages: IMDb, Rotten Tomatoes and
+  Metacritic via an optional **OMDb** key (by IMDb id, never title search), plus
+  TMDB's user score. Fetched on first view, kept two weeks; a refused or
+  exhausted key leaves stored scores alone.
+- **Books** use local package facts or a Curator handoff, never fuzzy lookup.
+  **Home video and Recordings never ask a
+  provider**: home comes from disk and `.nfo` seeds, a recording keeps what the
+  guide said when scheduled.
+- **Artwork cached locally** (posters, backdrops, season posters) with provider
+  JSON. Once enriched, a library works **offline forever**: browsing and
+  playing contact no provider (only scores for an unfetched title do). Cinema
+  never writes into media folders.
+- Art fallback: initials on a tinted card, or the season number; never a blank
+  rectangle. Missing posters are re-fetched automatically (§1).
+- *Planned:* TVDB agent (TMDB covers TV), movie collections.
 
 ---
 
 ## 3. Browsing & discovery — "what do I watch"
 
-**What it does:** the web app's home and library views.
+**What it does:** the web app's home, library, search and item pages. Native
+apps use the same server data ([section 14](#5a-native-clients-at-a-glance--which-app-on-which-screen)).
 
-- **Home hubs:** Continue watching, Next up (the next unwatched episode of a show
-  in progress), and Recently added, plus a best-first grid per library.
-- **Library view** with server-reported totals and client-side **sort** (added,
-  title, year, rating) and **filter** (unwatched, HDR, 4K) on the loaded page.
-- **Item detail:** hero backdrop, poster, breadcrumb trail (Home / Show / Season,
-  every level clickable), title, spec chips (year, runtime, kind, resolution,
-  HDR), overview, and a labeled spec block per version (Video / Audio /
-  Subtitles / File). Book details instead label Ebook versus Audiobook, show
-  audio parts and chapters where applicable, and expose the correct Open or
-  Play action.
-- **Audio and subtitle tracks are on the page, not behind a play button.** The
-  web spec block lists every audio track (language, codec, channels, title) and
-  every subtitle track (language, format, and *forced* / *SDH* markers), marks
-  the one the server would select as **plays by default**, and adds one sentence
-  when the preferred language is available but not chosen, is missing, or cannot
-  be ruled out because a track has no language tag. A file with no subtitle
-  tracks says **None**. An audiobook part, which has neither video nor
-  subtitles, is not asked about them.
-- **Pre-play audio and subtitle pickers (web).** Below the facts, each version
-  offers an Audio and a Subtitles dropdown — every track plus **Off**, with
-  *Default* as the untouched option. The choice travels with the `/decision`
-  request, so the delivery method, the reasons and the marked tracks all
-  describe what is about to play, and it is applied on the first session open:
-  no start-then-restart to satisfy a choice made before playback began. Picking
-  a subtitle the server must burn into the picture says so, in the server's own
-  verdict, *before* Play is pressed; on HDR the established guard still refuses
-  the burn rather than replacing HDR with SDR. The choice belongs to that one
-  playback: it does not write Settings → Playback defaults and does not follow
-  you to the next item.
-- **Download missing subtitles.** Movie and episode detail pages offer
-  **Find subtitles**, including files with no embedded tracks. Search
-  OpenSubtitles by language, compare the release and file-match indicator,
-  then download and select a track for the next playback. Configure the
-  provider under **Settings → Integrations → OpenSubtitles**. Acquired
-  captions remain in the catalog across rescans and cache eviction and appear
-  in the existing web, Apple and Android subtitle lists. Optional automatic
-  acquisition is off initially; it accepts only complete, untranslated file
-  matches for missing configured languages. Each source revision can hold
-  eight downloaded tracks of at most 256 KiB each. Provider quotas still
-  apply. See [operation and setup](OPERATIONS.md#download-missing-subtitles).
-- **Generate missing subtitles offline.** Administrators configure Managed
-  generation in **Settings → Maintenance**, install a catalog model on named
-  workers and let the durable job verify it automatically. The service package
-  supplies the CPU recognizer. In the web player, generate from a local title or during playback
-  with an exact audio/spoken-language choice; Activity shows the accepted job
-  and owns Stop. Web completion adds the matching machine-generated track without
-  reloading playback or changing Off; select Use explicitly. Models persist
-  across restarts and must verify for the current boot. Advanced command/path
-  setup remains available. Input and resource use are bounded; recognition
-  accuracy and each client/platform's acceptance are recorded in the
-  [qualification ledger](features/SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md).
-  See [offline transcription](OPERATIONS.md#generate-subtitles-offline).
-- **Track facts are ready before playback.** Every file in the native item-detail
-  response carries its complete audio/subtitle lists plus `playback_defaults`:
-  the exact audio and subtitle indices the shared server policy would select,
-  the configured preferred language for each, and whether that language was
-  selected · is available but not selected · is missing · is unknown because
-  a stream lacks a language tag · or the file has no tracks of that kind.
-  Clients can therefore say "no English subtitles" only when the stored facts
-  prove it, without reading admin settings, probing media, or opening a
-  playback session. The web client renders it (above); Apple and Android land
-  in the client-specific follow-ups.
-- **Search** across the library (SQLite FTS5), debounced from the header on every
-  page.
-- **Progress + watched indicators** on posters: a glowing progress bar for
-  partially-watched items, a ✓ badge for watched ones.
-- *Planned (Phase 6):* public ratings (Rotten Tomatoes / IMDb / Metacritic) on
-  the item page; multi-server switching in one dashboard.
+- **Home hubs:** Continue watching, Next up, Recently added, Watchlist and
+  Favorites, plus a best-first row per library. **Customize Home** reorders or
+  hides rows and adds rows built from custom tags.
+- **Library view:** the whole library loads in pages and shows as **Rows** or a
+  **Grid** (remembered per browser). **Sort:** Title, Recently added, Date
+  recorded, Year, Resolution. **Show:** Everything, Unwatched, In progress,
+  Watched; **Files:** On disk, Offloaded or Everything. Filters cover the
+  whole listing, not just the first page.
+- **Custom tags** on movies and shows: filter by them in any library, search
+  `tag:name`, review TMDB keyword suggestions, build Home rows. Admins can
+  set a household default and delegate tag management. Tags never leave the
+  server through Jellyfin, Plex or shared libraries.
+- **Item detail:** backdrop, poster, clickable breadcrumb (Home / Show /
+  Season), spec chips, overview, and labeled Video, Dolby Vision (profile, base
+  layer, every metadata level, including ones Cinema cannot read) and File facts
+  per version. Books label Ebook versus Audiobook and show parts and chapters.
+- **Picture row:** per version, what this device will get and what a Dolby
+  Vision or HDR enhancement would add; **Prepare** queues the title scan ahead
+  of play. Opening the page never starts work. See
+  [section 15](#4c-dolby-vision-enhancement-and-background-work--better-pictures-prepared-ahead-of-the-movie).
+- **Tracks are on the page, not behind Play.** Every audio track (language,
+  codec, channels) and subtitle track (language, format, *forced*/*SDH*) is
+  listed, with **plays by default** marked and one sentence when the preferred
+  language is available but not chosen, missing, or unknown (untagged track).
+  Native clients get the same facts as `playback_defaults`.
+- **Pre-play pickers (web).** Audio and Subtitles dropdowns (every track,
+  **Off**, *Default*) travel with `/decision`, so method, reasons and marked
+  tracks describe what will play, with no start-then-restart. A subtitle that
+  needs a burn says so before Play; on HDR a burn that would force SDR is
+  refused. The pick applies to that one playback only.
+- **Find subtitles.** Search OpenSubtitles by language, compare release and
+  file match, download, select (**Settings → Integrations → OpenSubtitles**).
+  Tracks survive rescans and appear on web, Apple and Android; automatic
+  acquisition is off by default and takes only complete file matches; each
+  source revision holds eight tracks of at most 256 KiB; provider quotas
+  apply. On the web a downloaded track can be matched to the title's saved
+  dialogue, retimed and restored. [Setup](OPERATIONS.md#download-missing-subtitles).
+- **AI subtitles.** Administrators set up managed generation in **Settings →
+  Maintenance** (catalog model on named workers; CPU recognizer included).
+  Generate from a title page or during playback with an exact spoken-language
+  choice; first captions appear within seconds on large files. It is a durable
+  job: Activity shows it and owns Stop, it can finish after you leave, and
+  the result is an ordinary saved track marked **AI** that you select
+  explicitly. English translation of text subtitles uses the same path.
+  Accuracy and per-platform acceptance:
+  [qualification ledger](features/SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md);
+  [setup](OPERATIONS.md#generate-subtitles-offline).
+- **Search** (SQLite FTS5), debounced from the header; offloaded titles are
+  included and flagged.
+- **Progress + watched indicators** on posters: a progress bar, a ✓ badge.
+- *Planned:* public ratings (Rotten Tomatoes / IMDb / Metacritic) on the item
+  page; multi-server switching in one dashboard.
 
 ---
 
 ## 4. Playback — "press play and it just plays"
 
-**What it does:** decides how each file must be delivered to the current device,
-and delivers it. Full decision logic is [ARCHITECTURE.md](ARCHITECTURE.md) §3.
+**What it does:** decides how each file is delivered to the current device and
+delivers it. Decision logic: [ARCHITECTURE.md](ARCHITECTURE.md) §3; every fork
+and its test: [PLAYBACK.md](PLAYBACK.md).
 
-- **Collapsible episode browser:** web TV playback starts with Episodes closed.
-  Open it by mouse or keyboard to select a season, browse cards or rows, and
-  play another episode. Folding it preserves the selection and playback;
-  starting a new watch session closes it again.
 - **Three methods, chosen automatically** and reported at `/decision`:
-  - **Direct play** — HTTP range serving of the untouched file; zero transcode
-    CPU. The goal state.
-  - **Remux** — MKV → fragmented-MP4 with `-c:v copy`; audio re-encoded only when
-    the target can't take it. Fixes "right codecs, wrong container." (HEVC copy
-    is tagged `hvc1` so Safari accepts it; `delay_moov` lets AC-3/E-AC-3 copy
-    through the fragmented muxer.)
-  - **Transcode** — hardware-first (NVENC / QSV / VA-API / VideoToolbox) with a
-    software x264 fallback, delivered as **HLS**.
-- **Runtime capability probing — direct-play whenever the browser can.** The web
-  player detects what *this* browser actually decodes (`canPlayType` /
-  `MediaSource.isTypeSupported` — HEVC, AV1, VP9, AC-3/E-AC-3, Opus, FLAC) and
-  sends it with the decision request, so a file only transcodes when this
-  browser genuinely can't play it. Safari keeps HEVC (direct for HEVC MP4, a
-  copy-remux for HEVC MKV); every browser keeps its own audio codecs instead of
-  a needless AAC re-encode. Native/`?profile=` clients still use the named
-  profiles — the caps are an override, fully back-compatible.
-- **HDR → SDR tone-mapping** on transcode so 4K HDR looks right on an SDR screen
-  (zscale default, libplacebo opt-in). HDR direct-plays *only* on an HDR display
-  (probed via `matchMedia('(dynamic-range: high)')`); on an SDR screen it
-  tone-maps rather than showing washed-out grey. A decodable 4K stream
-  direct-plays on a smaller screen (the browser downscales) — resolution isn't
-  capped to the display.
-- **Manual quality override:** the player's **◆ Quality** menu — *Auto*
-  (the automatic ladder), *Original* (never transcode video: direct/remux, with
-  the error-path rescuing an undecodable pick), or a forced *1080p / 720p / 480p*
-  transcode. Persists per browser; switches preserve the current position,
-  using a prepared replacement when available.
-- **Current playback quality:** the Quality control shows Auto, Original or
-  Manual together with the resolution of the presented picture. Cropped
-  frames show their exact dimensions. A brief notice inside the fullscreen
-  player announces completed video-quality changes; initial playback,
-  ordinary seeks and failed prepared switches stay quiet.
-- **Resume everywhere:** client-seek for direct play, server fast-seek for remux,
-  offset-based session for transcode. Multipart audiobooks map every physical
-  part onto one item-level resume/progress timeline and continue at part ends.
-- **Multi-track audio:** pick any audio track from the player; a non-default pick
-  forces a remux so the chosen track is the one delivered. Anime dual-audio
-  defaults to original audio + subtitles.
-- **Language defaults (global):** Settings → Playback defaults sets a preferred
-  audio language, subtitle language, and a subtitle mode — *Auto* (subs appear
-  only when the audio isn't the preferred language), *Always*, or *Off*.
-  English/English/Auto out of the box. The same rule flags default tracks at
-  `/decision` and picks the transcode burn-in, so every path agrees; 2- and
-  3-letter language tags match each other (`de` = `ger` = `deu`). A track only
-  becomes the *default* if it can be delivered as one: text always, PGS while
-  the overlay is enabled, a forced bitmap track only when the picture is
-  already SDR. A candidate that fails is skipped and the rule keeps looking.
-  Without that filter a `default`-flagged PGS track on an HDR remux was chosen
-  for the viewer and then refused as an SDR burn nobody had asked for.
-- **Selection-aware preflight:** `/decision` accepts a request-local audio index
-  and subtitle index (`-1` means Off). The selected audio codec participates in
-  direct/remux/transcode compatibility, and the response echoes the effective
-  indices plus whether the selected subtitle needs burn-in. A decodable default
-  track can no longer hide the cost of an incompatible alternative. The returned
-  delivery plan carries the choice too — the remux URL names the track and the
-  session plans repeat it — so following the plan plays the track the viewer
-  picked; selecting a track the raw file cannot present alone is reported as a
-  remux instead of a direct play that would quietly deliver a different
-  language. Omitting both selections keeps the existing policy-default decision;
-  neither form writes Playback defaults or starts a stream.
-- **Audio-sync correction (per file):** the player's **⇄ Sync** menu nudges
-  audio ±50/±250 ms and persists the offset to the file (`PUT
-  /files/{id}/audio-offset`), so a badly-muxed release stays fixed for
-  everyone. ffmpeg applies it with a second `-itsoffset` input on both remux
-  and transcode; a nonzero offset forces at least a remux for direct-play
-  sources. The menu also shows the container's own declared audio/video
-  start-time delta as a diagnostic (declared offsets are already honored and
-  never double-applied).
-- **Subtitles:** text tracks are extracted to WebVTT on the fly. SRT/SubRip and
-  WebVTT become a selectable native track; ASS/SSA and `mov_text` are served
-  only as a sidecar, never as a native rendition, because converting them to
-  WebVTT while slicing segments would discard the positioning and typography
-  the release was authored with — picking one in a session burns it instead.
-  Bitmap subtitles are pictures. PGS-capable Apple and Android clients receive
-  `pgs-v1` bitmap overlays while the video session and delivered HDR/Dolby Vision
-  range stay unchanged. Clients without that capability, and other bitmap
-  formats such as VobSub, retain supported burn/refusal policy; selecting a
-  burn may reopen the stream, and an unsupported HDR burn is explicitly
-  refused. The menu identifies overlay and burn routes before selection.
-- **Copy-video segments are cut where a player loses nothing:** on an HEVC or
-  H.264 copy session, plurx does the segmenting itself and places a boundary
-  only in front of a keyframe with no leading picture to discard — every
-  ordinary boundary on an open-GOP disc remux costs exactly one frame
-  ([STUTTER-4K.md](streaming/STUTTER-4K.md) §5.6). Where no such keyframe appears
-  within 48 MB or 15 s the cut is taken anyway and counted; the decoded
-  frames are bit-identical either way, and a stream the reader cannot follow
-  falls back to ffmpeg's own muxer automatically.
-- **A stalled hardware session self-repairs:** if no HLS segment lands within 8 s,
-  the session is killed and respawned on software x264 (the concurrent-QSV-stall
-  fix). The user sees the loading overlay a little longer, not a gray screen.
-- **Missing-file guard:** if a file isn't on disk (unmounted share), `/decision`
-  returns a clear error and the UI refuses to open a player that can never load —
-  it shows why instead.
-- **AirPlay** from Safari/iOS (native HLS path so an Apple TV can fetch segments
-  itself).
-- **One-tap offline viewing on iPhone, iPad, and Android phones/tablets.** Tap
-  Download on a movie or episode and the app owns the rest: the server prepares
-  a portable SDR H.264/AAC HLS package at the selected 720p or 1080p quality,
-  the platform background downloader transfers it into private app storage,
-  and Downloads plays only those local bytes with no server connection. The
-  user never chooses, opens, or manages a media file. A durable queue survives
-  server restarts, app termination, and network changes; Wi-Fi-only is the
-  default; progress recorded offline syncs after reconnect. Text subtitles can
-  travel as WebVTT; bitmap or styled subtitles that cannot survive the portable
-  package fall back to Off instead of silently changing the video. Downloads
-  remain separated by server and user profile. tvOS and Android/Google TV do
-  not expose the action in this release.
+  **Direct play** (HTTP range, no transcode CPU), **Remux / Direct Stream**
+  (video copied; container, and audio only if needed, changed; segmented HLS or
+  progressive fMP4) and **Transcode** (hardware-first NVENC / QSV / VA-API /
+  VideoToolbox, software x264 fallback, HLS), taken only when the video will not
+  decode or a quality, tone-map or burn-in choice requires it.
+- **Capability probing.** Each client reports what it decodes and what its
+  current display and audio output accept, so a file transcodes only when
+  that device cannot play it. The web player keeps a learned limit for a load
+  it cannot sustain; Auto then transcodes it, **Original** ignores it, and the
+  Quality menu offers *Forget this measurement*. **Settings → Playback → HDR
+  display peak** tells the server your panel's sustained nits for
+  display-targeted HDR10 (per browser; Apple has an equivalent).
+- **HDR → SDR tone mapping** on transcode: a GPU graph qualified for the node's
+  encoder (CUDA, VA-API/QSV, libplacebo/Vulkan, OpenCL, Metal) or the CPU chain
+  (`zscale`, libplacebo opt-in), which keeps the source's peak. **Settings →
+  System** shows the graph in use and why others were rejected; Playback info
+  shows a tone-mapping indicator. HDR direct-plays only on an HDR display; a
+  decodable 4K stream direct-plays on a smaller screen.
+- **Dolby Vision as far as the device can take it.** Single-layer profiles the
+  client lists are copied with their RPU. Profile 7 plays natively only where
+  listed; otherwise it is converted to Profile 8.1 in the copy pipe, or falls
+  back to the HDR10 base (or convert the file once on disk:
+  [permanent conversion](OPERATIONS.md#permanent-dolby-vision-profile-7--81-conversion)).
+  Profile 5 is transcoded with Dolby reshaping applied. Newer metadata
+  (CM4+, extended levels) is carried through, not refused. Optional FEL, F+
+  and processed-HDR10 upgrades start after the first frame and never block
+  play ([section 15](#4c-dolby-vision-enhancement-and-background-work--better-pictures-prepared-ahead-of-the-movie);
+  routes: [DV-SELECTION-PATHS.md](streaming/DV-SELECTION-PATHS.md)).
+- **HDR10+:** HDR10+ titles are recognised and keep per-scene metadata through
+  re-encodes. A Dolby Vision title delivered as HDR10 to a display with no known
+  peak carries per-shot HDR10+ generated from its own pictures.
+- **Quality menu:** *Auto*, *Original* (never transcode video) or a rung this
+  device can decode, up to 4K, labeled when it converts HDR to SDR. With
+  **Settings → Playback → Quality switching** (default on) the replacement
+  stream is prepared while the old one plays and swapped at a matching
+  position; a failed check leaves playback untouched.
+- **Audio keeps the best the output can take.** The server copies the selected
+  original (TrueHD, DTS-family, E-AC-3 incl. Atmos) when the client's current
+  output accepts it, and encodes otherwise. Blu-ray TrueHD plays its built-in
+  AC-3 copy where TrueHD is unsupported, and a title carrying the same
+  soundtrack in two formats gets the one your device plays untouched.
+  Browsers never take TrueHD or DTS (they are encoded); passthrough is a
+  native-client capability. Android, Apple, Linux and web report output changes
+  (for example a soundbar over HDMI) and the stream is replaced keeping
+  position and tracks.
+- **Split HLS.** Compatible clients request video and audio as separate
+  renditions, named like "English · E-AC-3 5.1", with muxed fallback, so a
+  language change switches in place
+  ([contract](streaming/SPLIT-HLS-RENDITION-CONTRACT.md)).
+- **Tracks and languages.** Any audio track can be chosen; the plan delivers
+  exactly it. **Settings → Playback defaults** sets audio language, subtitle
+  language and a mode (*Auto*, *Always*, *Off*; English/English/Auto by
+  default); `de`, `ger` and `deu` match. A subtitle becomes the default only if
+  deliverable as one. `/decision` accepts request-local audio and subtitle
+  indices (`-1` is Off) and writes no defaults.
+- **Audio sync (per file):** the **Sync** menu nudges ±50/±250 ms and saves the
+  offset for everyone (`PUT /files/{id}/audio-offset`).
+- **Subtitles.** SRT and WebVTT are native tracks; ASS/SSA and `mov_text` are
+  sidecar only (a session burns them, to keep their styling). Bitmap tracks:
+  with **PGS overlay** on (admin, off by default) Apple and Android draw PGS
+  over untouched video, so HDR and Dolby Vision stay; VobSub and DVB images
+  burn, and a burn that would discard HDR is refused with a reason.
+  Undecodable tracks are not offered.
+- **Resume** works for every method; multipart audiobooks use one item-level
+  timeline. **Autoplay next episode** (per browser, default on) prefetches the
+  successor's metadata in the last 30 s and stops at an offloaded episode.
+  Web TV has a collapsible **Episodes** browser.
+- **Copy segments** are cut at keyframes with no leading picture to lose
+  ([STUTTER-4K.md](streaming/STUTTER-4K.md) §5.6). A stalled hardware encode is
+  respawned in software; a stream that cannot start ends with a named cause.
+  A file missing on disk is reported, not opened.
+- **AirPlay** from Safari/iOS; **shared-library** playback names the host's
+  refusal and offers Convert where it would play.
+- **Offline on iPhone, iPad and Android.** Download prepares a portable SDR
+  H.264/AAC HLS package (720p or 1080p) the app stores privately and plays with
+  no server; a durable Wi-Fi-only queue syncs progress later. Bitmap or styled
+  subtitles fall back to Off. Not on tvOS or Google TV.
 
-**How to read it:** open the player **Stats** overlay (the ⓘ button, or press
-`i`). *Method: Direct play* is ideal. *Remux* is cheap. *Transcode · QuickSync*
-means the GPU is working; *Transcode · software* means it fell back to CPU —
-check Settings → Logs for why the hardware path was rejected. Source vs Now-
-decoding shows what the file is versus what your browser is actually rendering.
+**How to read it:** open **Playback info** (ⓘ or `i`). *Direct play* is ideal,
+*Remux* cheap; *Transcode · QuickSync* means the GPU works, *software* means CPU
+fallback (check Settings → Logs and System). Details: [PLAYBACK.md](PLAYBACK.md).
 
 ---
 
 ## 4a. Live TV — "the antenna, on every screen"
 
-**What it does:** plays live over-the-air television from one HDHomeRun tuner
-on the same screens that play the library — the web app, iOS, tvOS, and
-Android. Live viewing and recording have separate advisory enable switches.
-The DVR schedules exact guide airings or manual channel/time windows, writes
-on the configured tuner owner, and links finalized media into the ordinary
-recordings library.
+**What it does:** plays live over-the-air television from an HDHomeRun tuner
+on the same screens that play the library: the web app, iPhone, iPad, Apple TV
+and Android (phones, tablets, foldables and Google TV). The Linux player and
+the desktop remote do not carry Live TV. Live viewing and recording have
+separate enable switches in Settings → Live TV, both off until an
+administrator turns them on; readiness checks sit beside each switch as advice
+and never block it. The DVR records exact guide airings or manual
+channel/time windows, and finished captures appear in an ordinary Recordings
+library.
+
+### Watching
 
 - **The page says what is on.** A channel row carries the station logo, the
-  number and callsign, the programme on now with a bar running to its end,
-  and what is next. Two views of the same page share every piece of state
-  behind one switch: a dense **list** beside the player for surfing, and the
-  classic half-hour **grid** with a red now line for planning. Switching views
-  never stops the stream and never refetches — it is a re-render of the browse
-  region. A protected channel is dimmed rather than hidden, with a
-  `Hide protected` filter for a lineup that is mostly DRM.
-- **The iPhone Guide shows the time grid.** In portrait and landscape, stations
-  occupy separate rows with logos and pinned channel labels, while programme
-  widths follow their durations. The old single-channel schedule preference
-  no longer changes Guide into a dropdown list; the current Live TV player and
-  programme/DVR actions stay in place.
-- **Station artwork comes from the guide.** Every client — the web list, grid
-  and current-programme details; the Apple and Android list rows, grid
-  headers, programme details, picture badge and fullscreen identity — draws
-  HDHomeRun's full-color station image on a neutral tile, matched by channel
-  id. Which address is used is one rule in the shared guide contract
-  (`station_logo` in `tests/playback/live-tv-guide-cases.json`), so the three
-  clients cannot disagree: only an `https://` address of printable ASCII with
-  a plain host and no embedded credentials, at most 512 characters. Channel
-  numbers and names stay visible beside it; missing or failed artwork leaves a
-  callsign fallback, and loading a logo never delays tuning. The web omits the
-  page referrer; the native clients fetch artwork on a dedicated connection
-  that never carries the account's token or cookies and never follows a
+  number and callsign, the programme on now with a bar running to its end, and
+  what is next. A dense **list** beside the player is for surfing; the
+  half-hour **grid** with a red now line is for planning. Both views share
+  state, so switching never stops the stream or refetches. A protected channel
+  is dimmed rather than hidden, with a `Hide protected` filter. The iPhone
+  Guide is the same time grid (stations in rows, pinned channel labels,
+  programme widths by duration); Android draws each programme as its own tile,
+  lighter while airing, with the watched channel marked.
+- **Station artwork comes from the guide.** Every client draws HDHomeRun's
+  station image on a neutral tile, matched by channel id. One rule in the
+  shared guide contract (`station_logo` in
+  `tests/playback/live-tv-guide-cases.json`) decides which address is used:
+  `https://`, printable ASCII, plain host, no embedded credentials, at most
+  512 characters. A missing or failed logo leaves a callsign fallback and never
+  delays tuning. The web omits the referrer; native clients fetch artwork on a
+  separate connection with no account token or cookies that never follows a
   redirect off HTTPS.
-- **Source format and live reception stay distinct.** Every channel row and
-  guide row uses compact badges for the facts the tuner advertises — `HD` or
-  `SD`, video codec and audio codec — and leaves a badge out when the device
-  does not know. While a channel plays, the detail surface separately names
-  that source, plurx's delivered H.264/AAC resolution and encoder, and the
-  tuner's live strength, quality and symbol-quality percentages. Signal is a
-  best-effort diagnostic: firmware without `/status.json`, or a response that
-  cannot be tied to the playing virtual channel, hides the meters rather than
-  showing a false zero or interrupting playback.
-- **The programme data is a feed, not a dependency.** It comes from the
-  HDHomeRun's own guide service by default, or from an XMLTV document an
-  administrator configures. Future programmes can be recorded once, matched
-  by a series rule, or given a reminder. Every failure
-  mode is *rendered* — off, empty, stale or erroring all leave a working page
-  and a tunable channel, because the channel list and session start never
-  consult guide state and never wait on a guide fetch.
+- **Source format and reception stay distinct.** Rows carry compact badges for
+  what the tuner advertises (`HD`/`SD`, video codec, audio codec such as
+  `AC3 5.1`) and omit a badge the device does not report. While a channel
+  plays, **Playback info** (web, Apple, Android) has a Live TV page that names
+  the source, what Cinema sends (codec, resolution, encoder or copy, audio) and
+  the tuner's signal strength, quality and symbol quality. Signal is
+  best-effort: firmware without `/status.json`, or a response that cannot be
+  tied to the playing channel, hides the meters instead of showing a false
+  zero. Readings a session cannot supply are listed once under data
+  availability. The live-edge figure is distance to the newest media, not
+  broadcast delay.
+- **The guide is a feed, not a dependency.** It comes from the HDHomeRun's own
+  guide service or from an XMLTV document an administrator configures
+  (`live_tv.guide_source`: `off` (default), `hdhomerun`, `xmltv`), looking
+  4 to 336 hours ahead (default 24). It survives a restart. Off, empty, stale
+  or erroring all leave a working page and a tunable channel, because the
+  channel list and session start never wait on a guide fetch. Guide source,
+  XMLTV URL and look-ahead stay editable while Live TV is enabled.
 - **The player follows you.** Leaving the Live TV page with a channel playing
-  moves the picture into a dock rather than tearing it down; the lease, the
-  keepalive and the watchdogs continue exactly as on the page. Fullscreen is a
-  surface rather than a bare video element — channel and programme in the
-  corner, a strip of neighbouring channels along the bottom, a progress bar,
-  all auto-hiding after four seconds. Native picture-in-picture hands the same
-  element to the browser, and the "stop when the page hides" rule is narrowed
-  to *hidden and not in picture-in-picture*, because a PiP window is playing
-  and its tuner is in use.
-- **Recording state follows evidence.** Exact `(channel_id, airing_start)`
-  badges appear in guide cells, selected-programme details and player metadata.
-  A persistent summary opens capture Activity. `Starting`, `Recording`,
+  docks the picture instead of tearing it down; the lease, keepalive and
+  watchdogs continue. Fullscreen shows channel and programme in the corner, a
+  strip of neighbouring channels, and a progress bar, auto-hiding after four
+  seconds. Picture-in-picture works on web, Apple and Android; a PiP window
+  counts as playing, so its tuner is kept. On Android, fullscreen hides the tab
+  bar and system bars, tablets lead the toolbar with Leave and Stop, any
+  remote press brings controls back on Google TV, and foldables use the hinge
+  (picture above the fold in tabletop and half-folded poses).
+- **Direct play first, on both tracks.** The session probes every audio stream
+  of the programme and copies the one the active player can decode; on an
+  ATSC 3.0 channel with an AC-3 5.1 simulcast beside AC-4, the AC-3 is copied
+  and the AC-4 decoder never starts. Failing a copy, a robust decode beats a
+  fragile one and a fuller layout a thinner one, within the programme's primary
+  language. Android TV claims its hardware MPEG-2 decoder, so ATSC 1.0 is
+  copied there; Apple and browsers cannot decode MPEG-2 in HLS, so their
+  picture is encoded while audio stays AC-3 where they claim it. Video that the
+  client can play is copied (HEVC keeps its timestamps), and clients that
+  negotiate split fMP4 get it for Live TV with a muxed fallback before
+  publication. See
+  [direct play and surround](streaming/LIVE-TV-DIRECT-PLAY-AND-SURROUND.md).
+- **Output follows the source.** The default ceiling is Original: copy where
+  possible, otherwise the least conversion needed. An administrator may cap
+  output at 480, 720, 1080 or 2160, and choose the deinterlace cadence
+  (Settings → Live TV). Encoded output is H.264/AAC. AAC conversion keeps at most 5.1,
+  bounded by the source layout and by the client's real channel count, so a
+  stereo broadcast stays stereo and 7.1.4 folds to 5.1; a layout the probe
+  never saw is decided by the first decoded frame. AC-3 in live fMP4 is carried
+  in MPEG-TS when the player claims that pair and converted to AAC only when it
+  does not. AC-4 7.1.4 and other named layouts are accepted; a real format
+  change names what changed. See
+  [the ATSC audio investigation](streaming/ATSC3-AUDIO-STARTUP-RCA-AND-FIX.md)
+  for the capture evidence and the separate AC-4 random-access limitation.
+- **Protected channels are visible and unplayable.** Cinema has no licensed DRM
+  path, so a channel the device flags as DRM is listed with its name and
+  marked unsupported. Only a channel in the known-playable state gets a working
+  "Watch live"; an unrecognised support state reads as not playable.
+- **Every client tells you which way it failed.** `live_tv_disabled`,
+  `channel_not_found`, `tuner_capacity`, `drm_unsupported`,
+  `codec_unsupported`, `device_unavailable`, `owner_unavailable`,
+  `startup_timeout`, `stream_failed`, `settings_conflict`, `capability_expired`
+  are different problems with different fixes. A failure a client does not
+  recognise is treated as unknown, not refused: it might mean a tuner opened,
+  so the client holds its place for 90 s rather than holding two tuners for one
+  viewer. A shared start that the host declines shows the server's reason in
+  the same words everywhere.
+- **Progress is measured in frames.** A live window's position can move
+  backwards during healthy playback, so clients judge "still playing" by
+  decoded frames advancing. A frozen picture expires; a shuffling live edge
+  does not.
+
+### Recording and reminders
+
+- **Record from any guide cell.** Web, Apple and Android offer **Record**,
+  **Record series** and **Remind me** beside Watch, plus manual timers for a
+  channel and time window. Padding defaults to 1 minute before and 2 after
+  (`dvr.pad_start_s`, `dvr.pad_end_s`, each up to an hour). The guide reaches
+  14 days ahead for scheduling. Cinema records the unprotected stream as
+  delivered, as a `.ts` file with a sidecar of guide metadata, under the
+  configured recording root (`dvr.root`). The root must be writable by the
+  node that holds the tuner and readable by every serving node.
+- **Series rules.** A rule matches by guide series id or by exact title, up to
+  200 rules, ordered by an administrator for conflict resolution; each person
+  edits their own rules. An airing is identified by `(channel_id,
+  airing_start)` for its whole life, so a rule never resurrects an airing you
+  skipped; **Restore** brings a skipped airing back while it can still be
+  captured. A moved or renamed manual airing is flagged rather than silently
+  withdrawn.
+- **Tuners are shared sensibly.** One channel costs one tuner however many
+  programmes come off it: back-to-back or padded-overlapping airings share the
+  connection and produce separate files, and a recording and a viewer on the
+  same channel share it too. `dvr.tuner_reserve` (default 1) keeps that many
+  tuner slots for viewers. A recording that cannot get a tuner shows as a
+  conflict, and a viewer refused a tuner is told which recordings hold it.
+  Recording stops starting below a free-disk floor (`dvr.free_floor_gb`,
+  default 50 GB). Each attempt writes its own file part, so a fenced old
+  writer and its replacement never touch the same file; a gap is recorded and
+  the result is `Partial`, never silently `Done`.
+- **Reminders** (up to 200 per person, default lead 5 minutes) reach an
+  overlay on every open client, a local notification on a phone, and an
+  optional webhook (`dvr.webhook_url`) that also announces recording start and
+  finish. The reminder loop needs neither a tuner nor the recording switch.
+  A phone mirrors armed reminders into its own scheduler only while the app
+  is open; there is no push to a closed phone.
+- **State follows evidence.** Exact `(channel_id, airing_start)` badges appear
+  in guide cells, programme details and the player. `Starting`, `Recording`,
   `Reconnecting`, `Finishing`, `Stop requested` and `Status unavailable` come
-  from bounded owner observations and durable rows, never from a frontend
-  clock. Written bytes and elapsed capture window stay named separately.
-- **Recordings is a permanent destination.** Upcoming, Saved and Needs
-  attention sit beside Series rules, manual timers, skipped-airing restore and
-  reminders on web, iOS, tvOS and Android. Details show durable lifecycle
-  history. Saved media offers Play only after both item and file links exist;
-  deleting it and stopping an active capture are separate named confirmations.
+  from bounded owner observations and durable rows, never a frontend clock.
+  Written bytes and elapsed capture window are named separately; neither is
+  playable duration. Changing channels or leaving Live TV never stops a
+  recording.
+- **Recordings is a permanent destination** on web, iPhone, iPad, Apple TV and
+  Android. Upcoming, Saved and Needs attention sit beside series rules, manual
+  timers, skipped airings and reminders. Details show a durable lifecycle
+  history (kept 30 days) and Activity shows capture health. Needs attention is
+  per person and **Mark reviewed** clears it until something newer happens.
+  Saved media offers Play only after the library scan has linked both item and
+  file (until then: "Recorded · preparing playback"). Stopping a capture keeps
+  what was written; deleting finalized media is a separate confirmation. A
+  recording is an airing, not an episode: it is not filed into Shows and gets
+  no provider metadata or artwork.
+
+### Tuners and the cluster
 
 - **One device, named by hand.** An administrator types the tuner's private
   IPv4 into Settings → Live TV. There is no broadcast discovery: a server
-  inside a Docker or VLAN network namespace cannot promise it will hear a
-  multicast reply, and a "Find my tuner" button that silently finds nothing is
-  worse than a field you fill in. The address must be private or link-local —
-  a public address or loopback is refused — and the hostname the device
-  advertises in its own `discover.json` is ignored in favour of the address
-  that was configured, so a device that renames itself cannot redirect the
-  server somewhere else.
-- **One node owns the tuner.** A tuner is a physical singleton: four cluster
-  nodes cannot each advertise leases on it. One node is configured as the
-  owner and is the only one that ever opens the device; any other node serves
-  the same live stream by relaying from the owner over the authenticated
-  cluster API. To a viewer, "which node am I talking to" is not a question
-  that has an answer.
-- **A channel becomes bounded HLS.** The owner opens the tuner **once** per
-  session, feeds it to one FFmpeg process, and publishes a rolling six-segment
-  live playlist. Six segments is the whole window: the scratch a live session
-  can occupy is bounded by construction rather than by a reaper racing an
-  encoder, and the segments behind the window are deleted as it moves.
-- **Direct play first, on both tracks.** The owner probes every audio stream
-  of the programme and picks the one the active player can copy — on an
-  ATSC 3.0 channel that carries an AC-3 5.1 simulcast beside its AC-4 track,
-  the AC-3 is copied and the AC-4 decoder is never started. Failing a copy, a
-  robust decode beats a fragile one and a fuller layout beats a thinner one,
-  always within the programme's primary language. Android TV claims its
-  hardware MPEG-2 decoder and interlaced input, so ATSC 1.0 is copied there;
-  Apple and browsers cannot decode MPEG-2 in HLS, so their picture is encoded
-  while their audio stays AC-3 where they claim it. See
-  [direct play and surround](streaming/LIVE-TV-DIRECT-PLAY-AND-SURROUND.md).
-- **Live audio must fit the encoder and muxer.** AAC conversion keeps at most
-  six channels (5.1), bounded further by the source layout when the probe saw
-  it and by the client's claim — which is the sink's real channel count, not a
-  fixed stereo. The encode negotiates its layout under that ceiling
-  (`aformat=channel_layouts=`) rather than pinning `-ac`, so a stereo broadcast
-  stays stereo, 7.1.4 folds to 5.1, and a layout the probe never saw is
-  decided by the first decoded frame. Audio copy requires a positive observed
-  sample rate and channel count and gets a 2 MiB / 2 s FFmpeg probe;
-  conversion retains the 512 KiB / 1 s probe. AC-3 in live fMP4 is carried in
-  MPEG-TS instead when the player claims that pair, and converted to AAC only
-  when it does not, because late audio can otherwise leave unreadable
-  initialization metadata; compatible video stays copied either way.
-  See [the ATSC audio investigation](streaming/ATSC3-AUDIO-STARTUP-RCA-AND-FIX.md)
-  for the capture evidence and the separate AC-4 random-access limitation.
+  in a container or VLAN cannot promise to hear a multicast reply. The address
+  must be private or link-local (public and loopback are refused), and the
+  hostname the device advertises is ignored in favour of the configured
+  address. The session limit is 1 to 4 and should not exceed the device's
+  tuner count.
+- **The tuner is a cluster resource.** Any node can serve a viewer: a durable,
+  replicated admission claims the channel's tuner, places the work on a
+  capable node, and other nodes relay over the authenticated cluster API.
+  There is no configured owner node and nothing to drain or fence when
+  configuration changes (the old `live_tv_owner_node_id` setting is accepted
+  and ignored). Activity names relayed sessions' viewer device and node, and
+  Cluster › Features shows Live TV state per node. Losing the node doing the
+  work ends the session in flight with a named refusal; the viewer starts
+  again and is never silently handed another tuner.
+- **A channel becomes bounded HLS.** One tuner connection, one FFmpeg process
+  and a rolling six-segment playlist (about 4 s segments), so scratch is
+  bounded by construction.
 - **The session is a capability, not an account.** Starting a channel returns
-  one opaque capability. The playlist and its segments are fetched with that
-  capability alone and carry no account bearer, so a URL in a player's network
-  log is worth one live session and cannot read a library, write progress, or
-  touch an account. Capabilities are bound to the node that issued them and to
-  the settings generation they were issued under.
-- **Nobody's tuner is left open.** A session with no reader for 45 s expires; a
-  producer that stops making progress for 30 s is torn down; a session that
-  cannot start within 15 s fails with a named reason rather than hanging. When
-  a session ends — cleanly, on a closed tab, or by expiry — the FFmpeg process,
-  the tuner socket, the scratch, and the registry entry all go with it, and the
-  cleanup is confirmed rather than assumed.
-- **Every client tells you which way it failed.** `live_tv_disabled`,
-  `channel_not_found`, `tuner_capacity`, `drm_unsupported`, `codec_unsupported`,
-  `device_unavailable`, `owner_unavailable`, `startup_timeout`, `stream_failed`,
-  `settings_conflict`, `capability_expired` — each is a different problem with a
-  different fix, which a single "couldn't play that" would hide. Anything a
-  client does *not* recognise is treated as an unknown outcome, not as a
-  refusal: an unrecognised failure might mean a tuner did open, so the client
-  holds its place for 90 s rather than immediately trying again and holding two
-  physical tuners for one viewer.
-- **Protected channels are visible and unplayable.** plurx has no licensed DRM
-  path, so a channel the device flags as DRM is listed with its name and marked
-  unsupported instead of being hidden. Only a channel in the one known-playable
-  state gets a working "Watch live"; anything else — including a support state a
-  newer server invents — reads as not playable rather than as an enabled button
-  that will fail.
-- **Progress is measured in frames, not in seconds.** A live window's position
-  can legitimately move backwards during healthy playback, so the clients judge
-  "is this actually still playing" by decoded frames advancing. A frozen
-  picture expires; a live edge that shuffles does not.
+  one opaque capability. The playlist and segments need that alone and carry no
+  account bearer, so a URL in a network log is worth one live session and
+  cannot read a library or write progress. Capabilities are bound to the node
+  that issued them and the settings generation.
+- **Nobody's tuner is left open.** A session no one reads for 45 s expires; a
+  producer making no progress for 30 s is torn down; a start that cannot
+  complete within 15 s fails with a named reason. On any end the FFmpeg
+  process, tuner socket, scratch and registry entry go, and cleanup is
+  confirmed rather than assumed.
 
-**What it needs:** one HDHomeRun on the same network as the owner node, a
+**What it needs:** an HDHomeRun on the same network as the serving nodes, a
 completed channel scan on the device itself, and an FFmpeg that can decode what
 the broadcaster sends. Reception is not decoding: ATSC 3.0 commonly carries
-HEVC and AC-4, and a device that receives them does not prove the installed
-FFmpeg handles them. The default is H.264/AAC at 720p, which every first-party
-client plays.
+HEVC Main 10 and AC-4, and receiving them does not prove the installed FFmpeg
+handles them. For recording, a writable root with free space.
 
-**What a real tuner does, measured.** On an HDHomeRun FLEX 4K (firmware
-`20260326`, four tuners) over a real antenna: 55 channels, 52 of them playable;
-**6.4 s** from asking for a channel to a segment a player can fetch, against the
-15 s budget the runtime enforces, almost all of it inside the start request;
-**4.0 s** segments; a 1080i MPEG-2 broadcast with AC-3 5.1 arriving as H.264
-720p with AAC stereo. Two concurrent sessions filled the configured limit, the
-third was turned away with `tuner_capacity`, the device itself confirmed exactly
-two of its tuners were held and then free again, and a tuner another household
-client was already using was left alone throughout. A DRM-flagged channel was
-refused with `drm_unsupported`.
-
-**ATSC 3.0: the fatal bug is fixed, the latency is not settled.** Chasing an
-ATSC 3.0 channel on that device turned up three real defects, all now repaired.
-Every ATSC 3.0 channel carries HEVC **Main 10**, and the live filter chain
-pinned no pixel format, so libx264 — which is handed `-profile:v high` — was
-given 10-bit frames and refused outright ("high profile doesn't support a bit
-depth of 10"), killing FFmpeg before it published anything. That affected any
-10-bit live source, not just ATSC 3.0. It stayed hidden because a flat 15 s
-startup budget expired first, giving one message to both a channel that is
-quietly working and one that sent nothing at all. And `-probesize` was 8 MiB of
-*tuner stream*, which on a 2.8 Mbps mux is about 23 s of waiting on its own.
-
-With all three repaired, **ATSC 3.0 plays**: a HEVC Main 10 1080 channel with
-AC-3 5.1 arrives as H.264 720p with AAC stereo, playable **9.0 s** after asking
-against the same 15 s budget, on a mux reading only 51% signal quality — and the
-tuner comes back with no scratch left behind.
-
-What plurx still cannot open on that antenna is **protected** ATSC 3.0. Three
-channels are flagged DRM and refused by name. Two more are not flagged and
-behave exactly like the flagged ones: the device accepts the connection and
-returns nothing after a flat ten seconds, while reporting 98% signal quality —
-so that is the device declining to hand over protected content, not a weak
-signal, and not something plurx can fix. See
+**Measured on hardware.** On an HDHomeRun FLEX 4K (firmware `20260326`, four
+tuners) over a real antenna: 55 channels, 52 playable; **6.4 s** from asking for
+an ATSC 1.0 channel to a fetchable segment, against the 15 s budget; 1080i
+MPEG-2 with AC-3 5.1 arriving as H.264 720p with AAC stereo (under the
+then-default 720p ceiling). Two sessions filled the configured limit, the third
+was refused with `tuner_capacity`, and a tuner another household client held
+was left alone. A DRM-flagged channel was refused with `drm_unsupported`. An
+ATSC 3.0 HEVC Main 10 1080 channel with AC-3 5.1 played in **9.0 s** after
+three defects were fixed (10-bit frames refused by libx264, a flat startup
+budget hiding the real error, an 8 MiB probe costing about 23 s). Protected
+ATSC 3.0 cannot be opened: three channels are flagged DRM and refused by name;
+two more are unflagged yet the device returns nothing for ten seconds while
+reporting 98% quality, which is the device declining protected content. See
 [HDHOMERUN-LIVE-TV-STATUS.md](features/HDHOMERUN-LIVE-TV-STATUS.md).
 
-**What else is limited, honestly.** Losing the owner node ends the live session
-in flight;
-reconfiguration stays possible while Live TV is disabled, and re-enabling wants
-either a confirmed drain of the old owner or an explicit physical-fencing
-attestation, because elapsed time cannot prove somebody else's FFmpeg let go of
-a tuner. An external HDHomeRun app can also win a tuner in the gap after plurx
-checks capacity; a `503` then is normal and says so.
+**Limits, honestly.** Playing a recording while it is still being captured is
+not supported. Protected ATSC 3.0 cannot be viewed or recorded. An external
+HDHomeRun app can win a tuner in the gap after Cinema checks capacity; a `503`
+then is normal and says so. Reminders do not reach a closed phone. Station
+and programme artwork come only from the guide's own station logos.
 
 ---
 
 ## 4b. Library channels — "turn a subject into a schedule"
 
-**What it does:** every signed-in account can define a personal subject from
-local search rules, optional metadata filters and explicit titles, and plurx publishes that selection as a
-deterministic, continuous schedule. Administrators can additionally publish a
-shared channel for all accounts. Viewers browse now/next cards or a vertical
-guide, tune into the programme already in progress, and keep following across
-programme boundaries. The underlying titles remain ordinary finite library
-media: no duplicate files, recording process, or live-tuner lease exists.
+**What it does:** every signed-in account can define a personal channel from
+local search rules, metadata filters and explicit titles, and Cinema publishes
+that selection as a deterministic, continuous schedule. Administrators can
+also publish a shared channel for everyone. Viewers browse now/next cards or a
+vertical guide, tune into the programme already in progress, and keep
+following across programme boundaries. The titles stay ordinary library media:
+no duplicate files, no recording and no tuner. The feature is off until an
+administrator enables it (Settings → Live TV → Library channels); the Library
+channels navigation entry appears only when it is on, on web, Apple and
+Android.
 
-- **Subjects match locally in the background.** Words, phrases, exclusions and
-  format/topic/genre/year selectors use catalogue metadata and reusable labels.
-  Shipped presets distinguish stand-up from broad comedy. No inference service
-  is required. The classifier records evidence and preserves administrator
-  corrections; optional TMDB keywords enrich its metadata. Save and enable
-  immediately while an existing schedule keeps playing. Live TV settings can
-  pause new rule evaluations without stopping playback.
+- **Subjects match locally, in the background.** Words, phrases, exclusions and
+  format/topic/genre/year selectors use catalogue metadata and reusable
+  labels, with presets (stand-up is distinct from broad comedy). No inference
+  service is needed. The classifier records evidence and keeps administrator
+  corrections; optional TMDB keywords enrich metadata. Saving and enabling is
+  immediate and a playing schedule keeps playing.
 - **Semantic search is optional.** Settings → Metadata offers an embedded CPU
-  model, disabled by default. Once downloaded, it keeps queries and catalogue
-  text local. Web search displays its suggestions separately from ordinary
-  text matches. Suggestions never alter channel admission rules.
+  model, off by default; once downloaded, queries and catalogue text stay
+  local. Web search shows its suggestions separately from text matches, and
+  suggestions never change channel admission rules.
 - **A recipe is inspectable before it is saved.** The web editor separates
-  content, playback, and channel details; its preview names exclusions and
-  shows the first matching titles. Drafts survive an accidental reload and are
-  scoped to the current server and user.
+  content, playback and channel details, previews exclusions and the first
+  matching titles, and keeps drafts across an accidental reload (scoped to the
+  server and user).
 - **Publication never edits the schedule under a viewer.** A build produces an
-  immutable generation. An updated recipe becomes active at the next rotation
-  by default, or at the next programme when explicitly requested. Seeded
-  ordering makes the same generation reproducible across nodes.
+  immutable generation, activated at the next rotation by default or at the
+  next programme on request. Seeded ordering makes a generation reproducible
+  across nodes. The guide covers up to 24 hours.
 - **Following is not a long video.** Tuning resolves the occurrence at server
-  time and starts the ordinary finite-HLS service at that offset. At the exact
-  programme boundary the client resolves again and opens the next finite
-  session. Following suppresses resume, progress, watched-state, markers, and
-  seeking; **Watch from start** deliberately leaves the channel and opens the
-  title as ordinary playback.
-- **Ownership and visibility are explicit.** Every account authors and manages
-  its own personal channels. Administrators may also make channels shared and
-  use the explicit management listing; normal browsing never exposes another
-  account's personal channel. Favourites are private per-user presentation
-  state and never alter the shared schedule.
+  time and starts ordinary finite HLS at that offset; at the programme
+  boundary the client resolves again and opens the next session. Following
+  suppresses resume, progress, watched state, markers and seeking. **Watch from
+  start** leaves the channel and opens the title as normal playback. The
+  channels page has its own player at the top (Smaller shrinks it rather than
+  stopping playback), and switching channels quickly keeps the latest one.
+- **Ownership is explicit.** Everyone manages their own personal channels;
+  administrators can also share channels and see the management listing. Normal
+  browsing never exposes another account's personal channel. Favourites are
+  private per-user state and do not alter the schedule.
 - **Enablement is a choice, not a readiness gate.** Settings → Live TV shows
-  whether storage, eligible probed video, and client compatibility look ready.
-  Those facts are advice beside an explicit switch. Disabling stops new
-  resolves and following sessions, but leaves definitions and the editor
-  available for repair.
+  whether storage, probed video and client compatibility look ready, as advice
+  beside the switch. Disabling stops new resolves and following sessions but
+  leaves definitions and the editor available for repair.
 
-The initial web surface includes presets, exact filters, explicit title search,
-preview, edit/delete, favourites, guide, tune, watch-from-start, apply-after-
-programme, and next-rotation reshuffle. Apple and Android clients consume the
-same definition, guide, resolve, and session contracts; their platform-specific
-presentation is tracked in
+**Limits:** 50 personal channels per account and 200 per server; each channel
+takes up to 32 libraries and 1,000 explicit titles, with an eligible pool of
+10,000 titles and a name of 80 characters. A file longer than 24 hours is not
+scheduled.
+
+The web surface includes presets, exact filters, explicit title search,
+preview, edit/delete with multi-select, favourites, guide, tune,
+watch-from-start, apply-after-programme and next-rotation reshuffle. Apple and
+Android consume the same definition, guide, resolve and session contracts;
+their presentation is tracked in
 [LIBRARY-CHANNELS-STATUS.md](features/LIBRARY-CHANNELS-STATUS.md).
+
+## 4c. Dolby Vision enhancement and background work — "better pictures, prepared ahead of the movie"
+
+**What it does:** some titles can play better than their raw file allows,
+and the work to find that out runs in the background rather than at Play. This
+section is what an owner sees and can change; how a stream is built is in §4
+and [PLAYBACK.md](PLAYBACK.md).
+
+- **Title scans.** Each Dolby Vision title is scanned once for its layers:
+  single-layer, Profile 7 with a minimal enhancement layer (MEL) or a full
+  enhancement layer (FEL), and every extension level it carries (including
+  ones Cinema cannot read yet, reported as unknown, which are preserved
+  rather than refused). Results are remembered across restarts and across
+  nodes with the same GPU and driver, and are re-run when the scanner or the
+  file changes.
+- **Picture row and Prepare.** The item window tells you, for the device in
+  your hand, what plays now and what a Dolby Vision or HDR enhancement would
+  add. If a scan is needed, Prepare queues it ahead of play. During playback a
+  single chip shows a pending enhancement's stage, and View job opens the job
+  behind it. Admins can move a queued title scan or F+ refit to the front from
+  that job view.
+- **Upgrade after first frame.** A FEL title starts on the ordinary stream and,
+  once the first frame is up, is upgraded in place to the processed picture
+  (HDR10-E or Dolby Vision) when the node qualified it; if the trial, the
+  qualification or the device refuses, playback is left untouched and the
+  reason is shown. FEL quality measurements are per node and encoder and are
+  reused on later plays. Platform coverage differs (web Chrome/Safari, Apple,
+  Android, Linux player); per-platform qualification is counted in the
+  `plurx_playback_preparation_seams_qualified_total` metric and never gates
+  the upgrade.
+- **F+ refit.** A per-title `dv_refit` job fits mapping curves for Profile 7
+  FEL titles so the converted copy carries the enhancement. It is off unless a
+  per-platform switch in Settings → Playback → Dolby Vision and HDR ("Serve F+
+  curves to …" for web, Apple, Android, Linux; each off by default) or a waiting FEL
+  disk conversion asks for it; it shows as "Dolby Vision F+ curve fit" in
+  Activity, resumes after a preemption, and a failed or cancelled title is not
+  refit again until its file changes or you retry.
+- **Permanent conversion** (Profile 7 to 8.1 on disk) is the admin-only
+  library action described in §12; it waits for a current fit or recorded
+  refusal before dropping an enhancement layer.
+- **Job view and priority.** Activity → Work lists running, queued and failed
+  jobs with history and retry (title scans, refits, fragment indexes,
+  pre-transcodes, library scans, subtitle generation, chapter thumbnails). New
+  work queues behind viewers: playback always wins, chapter thumbnails and
+  analysis briefly yield while the server is fully busy, and analysis can be
+  paused (Run, Drain, Pause in Activity → Work → Analysis; an upgraded install
+  that had analysis off starts paused once). Maintenance shows when each timed job last ran
+  and what it did, with Run now.
+- **Admission.** Settings → System → Resources shows the verdict and the
+  ceilings this node admits against (CPU, GPU/encoder sessions, memory,
+  storage reads and others); where a ceiling is unknown the card names which
+  playback paths it blocks. One heavy worker per node and two readers per
+  storage domain keep background work from starving playback.
+
+**Limits.** Processed upgrades and refits need a supported GPU path and, for
+Linux FEL, the Cinema Jellyfin runtime; macOS and Windows differ and some
+combinations decline with a stated reason. Profile 5 is never converted;
+MEL titles are not measured for FEL. The upgrade is opportunistic: a node that
+is busy, a slow cluster database or a device that will not align the
+successor simply stays on the ordinary stream. Physical qualification for some
+platforms is still pending in their status docs. Detail:
+[OPERATIONS.md](OPERATIONS.md#processed-dolby-vision-as-an-upgrade-after-the-first-frame),
+[PLAYBACK.md](PLAYBACK.md#dynamic-range--source-delivered-rendered),
+[ENHANCEMENT-VISIBILITY-PLAN.md](features/ENHANCEMENT-VISIBILITY-PLAN.md),
+[JOB-SERVICE.md](features/JOB-SERVICE.md).
 
 ---
 
 ## 5. The player — "a real playback experience, not a gray box"
 
-**What it does:** a borderless, projection-style player in the web app.
+**What it does:** a borderless, true-black player in the web app; Apple,
+Android and Linux players follow the same decisions.
 
-- **Borderless / true-black** playback surface; the title, option buttons, and
-  cursor auto-hide during playback and reappear on mouse movement.
-- **Staged loading overlay** before the first frame: *Reading media → Starting
-  the transcoder → Preparing the stream / Buffering* — so a slow start looks like
-  progress, not a hang.
-- **Media badges that tell the truth about HDR and Dolby Vision.** The
-  dynamic-range chip in the play overlay always names what the *file* carries
-  ("DV P7", "HDR10", "HLG") and dims with an arrow to what you are *actually
-  getting* — `DV P7 → HDR10` when the server stripped Dolby Vision for this
-  browser, `HDR10 → SDR` on a transcode or on an SDR monitor (re-checked live,
-  so dragging the window between screens changes the badge). The stats
-  overlay's Output section spells the same thing out in a sentence, with the
-  server's reason. Detail pages still describe the file, not a session.
-- **Rich stats overlay:** Playback (method, encoder, position/duration), Source
-  (codec, bit depth, HDR, resolution, bitrate, container, audio track), Now
-  decoding (the browser's actual resolution, dropped frames, buffer), Network
-  (HLS bandwidth + stream rate) when transcoding, and **Server** — the
-  encoder's speed as a multiple of real time, how many seconds it has produced
-  beyond your playhead, how long the stream took to start, and how many times
-  it has stalled. It stays open until you close it, alongside the Quality,
-  Audio, Subtitles and Sync menus — which slide clear of it rather than over
-  it — so you can watch what a quality change does to the numbers. On a touch
-  screen the two still take turns, there being room for one.
-- **Skip Intro / Skip Credits / Skip Preview** buttons appear when playback
-  enters a marked region. Markers come from real **chapters** (MakeMKV, anime
-  OP/ED, hand-authored titles), read from the scan-time probe rather than by
-  re-probing the file every time you press Play — and a chapter has to sit
-  where its title claims, so a scene called "Closing Time" halfway through an
-  episode does not become a Skip Credits button. When no chapter title names
-  the credits, the window is inferred: from the file's final chapter boundary
-  when that lands in a plausible tail, and from the runtime alone when it does
-  not — about 2.5% of it, so a 22-minute episode gets roughly the last 30
-  seconds and a two-hour film three minutes, which is where it caps. The
-  inference errs late on purpose: a button that opens a little way into the
-  credits costs you a few seconds, one that opens early interrupts the show.
-  Skipping a tail region that runs to the end finishes the item.
-- **A trailing preview is not the credits** (since 2026-08-31). A chapter
-  called "Next Episode Preview" used to produce a Skip Credits button over
-  next week's footage. The two regions want opposite treatment — the credits
-  are the same every week and the preview is new each time — so they are now
-  separate kinds with their own buttons. A title naming both is credits, because
-  such a chapter starts there. Where the file labels the preview but nothing
-  labels the credits, the inferred credits window stops where the preview
-  begins rather than running over it, and is not invented at all when that
-  leaves no room — no boundary means no evidence, and a guess there would sit
-  over the last seconds of story. A chapter is trusted as a preview only if it
-  is in the last 30% of the runtime *and* it is the last thing in the file: the
-  words alone are not enough, because "Until Next Time" is an ordinary sign-off
-  on a final story chapter and reading it as a teaser would take the real Skip
-  Credits button with it. For the same reason the "next …" phrasings match only
-  when they lead the title, the way a teaser announces itself. "Trailer" is
-  deliberately not one of the words at all: on a disc rip that is usually the
-  bonus reel, not a region inside the episode.
-- **Auto-skip** intro & credits — an opt-in, per-user, persisted toggle in the
-  preferences menu (default off). **Never previews:** a preview is new footage
-  and skipping it is a decision the viewer makes, not one made for them.
-- **Method-aware seek:** direct play seeks natively; remux and transcode restart
-  the server stream at the new offset.
+- **Chrome:** title, buttons and cursor auto-hide; a staged loading overlay
+  (*Reading media → Starting the transcoder → Buffering*); navigation per the
+  [input contract](clients/PLAYER-INPUT-CONTRACT.md). The title bar shows quality
+  pills and, in Marquee, the **Direct Play / Direct Stream / Transcode** badge,
+  which opens Playback info.
+- **Badges that tell the truth.** The range chip names what the *file* carries
+  ("DV P7", "HDR10") and dims with an arrow to what you are *getting* (`DV P7 →
+  HDR10`, `HDR10 → SDR`), re-checked live as the window moves between screens.
+  FEL/RPU/DYN pills show only while a current report proves them; MEL is named.
+- **Enhancement chip.** A pending Dolby Vision or HDR upgrade shows *First frame
+  → Qualifying → Preparing → Active*, with **View job**; a declined one says
+  **Enhancement · declined** with the reason while the original picture keeps
+  playing.
+- **Playback info** (ⓘ or `i`) compares source with what is sent, in pages:
+  Overview (method, what changed and why), Picture (range, Dolby Vision levels,
+  HDR10+, tone mapping), Audio and subtitles (track, delivered audio, output
+  capacity), Playback health (buffer, dropped frames, interruptions, start time,
+  rates, and the **Server** group), Live TV, Diagnostics. It docks beside a wide
+  player or pins as a one-line strip; unavailable readings are listed under Data
+  availability. Apple and Android have equivalent panels.
+- **Menus** (Quality, Audio, Subtitles, Sync) open beside the panel; the settings
+  menu holds *Auto-skip intro and credits*, *Autoplay next episode* and *Keep a
+  reusable copy of this playback*.
+- **Skip Intro / Credits / Preview** appear in marked regions. Markers come from
+  real **chapters**, read from the scan-time probe, and a chapter must sit where
+  its title claims. With no credits chapter the window is inferred from the last
+  chapter boundary or about 2.5% of the runtime (max three minutes), erring
+  late. A trailing "Next Episode Preview" is its own kind, trusted only in the
+  last 30% as the last chapter; skipping a tail region finishes the item.
+- **Auto-skip** (opt-in, per user, default off) skips intros and credits, never
+  previews.
+- **Seek** is native for direct play; remux and transcode restart the server
+  stream at the offset. On foldable Android the player uses the hinge, and
+  folding does not restart playback.
 
-**How to read it:** a "Skip Credits · Estimated" button exists
-because no chapter in that file was *titled* as the end credits — where it
-starts is inferred, and the timeline knows it. That holds even when the start
-came from a real final chapter boundary and is exact to the frame: the boundary
-is real, what it contains was never confirmed. Buttons drawn from a chapter that
-names itself are exact in both senses.
+**How to read it:** *Skip Credits · Estimated* means no chapter was titled as
+credits, so the start is inferred even when it lands on a real boundary. In the
+**Server** group, encode speed below 1× means the transcode cannot keep up (a
+heavy file, not the network); above 1× with stalls points at the link; "Server
+ahead · held" is normal.
 
-**How to read the Server block:** encode speed below 1× means the server
-cannot produce the stream as fast as you are watching it, and a stall is only
-a matter of time — that is a transcode problem (a heavier file than this
-hardware can do at this quality), not a network one. Speed comfortably above
-1× with stalls anyway points at the link instead. "Server ahead · held" is not
-a fault: the transcoder has built the whole buffer it is allowed and paused
-itself until you catch up.
+---
+
+## 5a. Native clients at a glance — "which app on which screen"
+
+**What it does:** summarises what ships. The full matrix, per-platform notes and
+the shared track-selection contract are in [CLIENTS.md](CLIENTS.md); per-build
+Apple notes are in [apple-builds/](apple-builds/README.md).
+
+| Client | Screens | What it adds beyond the web app |
+|---|---|---|
+| **Web** (served by `plurxd`) | Any modern browser; five layouts including Marquee | Admin UI for everything; Dolby Vision to a compatible Chrome/Safari session through the server's processed upgrade (§4c); in-browser EPUB reader (PDF opens in another app). Installable as a web app. |
+| **iPhone / iPad** | One SwiftUI/AVPlayer app | Native direct play and HLS; one-tap offline downloads (separate per server and user); EPUB/PDF reading and offline books; DVR and Live TV; shared libraries; reminders as local notifications. |
+| **Apple TV (tvOS)** | Same source tree, TV navigation | The above except downloads (hidden on tvOS); series continuation shared with iPhone/iPad; Live TV guide and DVR. |
+| **Android** | One APK: phones, tablets, foldables, Android TV / Google TV (Shield, Sony, Android-based Fire TV, Chromecast with Google TV) | Media3 direct play of MKV/TS/HEVC/AV1/DTS/TrueHD where the device decodes it; the player reports the active audio route (an AVR gets lossless TrueHD) and switches stream when the output changes; offline downloads on phones/tablets; foldable tabletop player and split series page; shared libraries; Live TV and DVR. |
+| **Cinema Player for Linux** (mpv launcher, `.deb`) | Linux desktops | Plays Dolby Vision (Profile 7 FEL composed in the player), TrueHD and other titles browsers cannot, via a one-time handoff from the web UI; Cinema-style controls, next episode, quality choices. Needs the matching Cinema Jellyfin media runtime for FEL/TrueHD. Packaging and physical validation are still being completed. |
+| **Raspberry Pi 5** | HDMI TV | Not a separate player app: `make pi-setup` installs the Cinema server and/or an HDMI-launched Chromium on a Pi with V4L2 hardware decode. Bounded physical acceptance only (no sustained real-time claim). |
+| **Plex clients** (Kodi family, `python-plexapi`, Home Assistant) | Various | Through the Plex-compat façade (§8). |
+| **Jellyfin clients** (Infuse 8.5.6, Jellyfin for Android TV 0.19.10) | Apple TV, Android TV | Through the experimental Jellyfin façade (§8): browsing, search, direct play, HLS, subtitles, progress. Only those two clients are qualified. |
+
+All first-party clients tell the server what the device can decode (and, where
+the platform reports it, what the current display and audio output accept), and
+the server decides direct play, remux or transcode. They share the same
+playback-info panel, theme/layout choices and track-status vocabulary.
+Optional desktop CEC support (`clients/desktop-remote`, a Chromium extension)
+forwards TV-remote input to a bound web tab; it is a source-level review
+install, not a store release.
+
+**Limits.** No macOS or Windows playback app (use the web app; the Mac server
+app and tray control the server, not playback). No Roku, Samsung Tizen or LG
+webOS app (planned in CLIENTS.md, not built). tvOS and Android TV have no
+offline downloads. Audiobook offline packages are not shipped. Several Apple
+and Android items are "built, physical acceptance pending" in their status
+docs.
 
 ---
 
 ## 6. Users & accounts — "more than one person, safely"
 
-**What it does:** local multi-user accounts.
+**What it does:** local multi-user accounts and one place to see every credential.
 
-- **First-run setup** creates the admin account. Local accounts with **Argon2id**
-  password hashing; opaque bearer tokens (SHA-256 lookup) per device login.
-- **Admin vs standard** users; admin-only Settings (libraries, users, keys,
-  logs). User management (add/remove, admin flag) and password handling are
-  admin-gated.
-- Per-user client preferences (theme, appearance, auto-skip) persist in the
-  browser, not the server — one account looks different per device by design.
-- *Planned (Phase 6):* OIDC sign-in (Google/Apple); per-user library permissions;
-  parental controls.
+- **First-run setup** creates the admin. **Argon2id** password hashes; opaque
+  bearer tokens (SHA-256 lookup) per device login. No cloud account.
+- **Admin vs standard.** Admins get all of Settings; a standard user sees only
+  their own Subtitles settings and device preferences. Adding users, resetting a
+  password (signs that account out everywhere) and per-user grants such as
+  household-tag management are admin-only.
+- **Sign-ins expire when unused** (Settings → Users → Sign-ins): 90 days by
+  default, 1 day to 10 years, or never. A device in regular use stays signed in.
+- **Access tokens** (Settings → Integrations → Access tokens) list and manage
+  everything that can call the API, with rename, end date, disable, replace
+  secret and revoke:
+  **personal access tokens** (`plt_…`, act as the account, for scripts and the
+  `plurxd` CLI; making or extending one asks for your password);
+  **API keys** (`plx_…`, another application's scoped credential, §11);
+  **app connections** (applications that sign people in with their Cinema
+  account); **node join tokens** (single use); and every account's **sign-ins**.
+  Only hashes are stored and a secret is shown once.
+- Layout, theme and poster size persist in the browser, not the server, so one
+  account can look different per device. Subtitle and playback choices that
+  belong to a person are per user on the server.
+- **Not built:** OIDC sign-in, parental controls, per-user library permissions.
+
+---
+
+## 6a. Sharing between Cinemas — "let another household watch my movies and shows"
+
+**What it does:** one Cinema (the *source*) lets another, independent Cinema (the
+*receiver*) browse and stream selected libraries. The receiver's own accounts
+watch them in the apps they already use; nobody needs a login on the source, and
+the two servers never merge accounts, databases, administration or clusters
+(either side may itself be a cluster). Settings → Sharing holds the on/off
+switch, the connection status and the invitations. Receivers browse the result
+under Shared libraries.
+
+- **Private transport, no router changes.** The two servers talk over
+  Tailscale to a dedicated pinned-TLS listener (published port 32443, internal
+  listener 32444). Nothing is exposed on the public internet, there is no
+  Funnel and no Cinema-hosted relay. Phones and TVs need no Tailscale: they
+  reach their own Cinema as usual. Managed native installs (Mac app, systemd)
+  configure the Tailscale forward when sharing is switched on; Linux Docker
+  uses a separately installed host helper and an explicit bridge profile
+  ([host setup](features/SHARING-HOST-SETUP.md)). Settings → Sharing shows a
+  checklist naming the exact failing step (not signed in, port conflict, share
+  not yet accepted, source offline, certificate mismatch). Setup problems never
+  reverse the saved on/off choice.
+- **Invitations.** The source picks movie and show libraries and creates an
+  expiring invitation that includes the Tailscale device share where the two
+  servers are on different Tailscale accounts. It travels as a QR code (save or
+  share the PNG, scan or upload it on the receiver) or as text for oversized
+  ones. Importing is explicit, and the owner of the source confirms a pairing
+  code before the receiver is trusted. Every share has Rename and Delete;
+  revoked recipients are hidden by default.
+- **Viewers are assigned on the receiver.** The receiver's administrator
+  chooses which local users see a shared library (none by default). The source
+  trusts the receiver to enforce that; it does not see the receiver's users.
+  Each viewer's progress and watched marks stay on the receiver, so the
+  source's household history is untouched. A receiver can give an import a
+  household-friendly name; it survives re-pairing.
+- **Looks like your own library.** Home-style sections, the usual library bar
+  (Sort, Show, search), poster cards with resolution and watched marks, the
+  usual title page with one Play or Resume, and one Continue Watching row
+  labelled by share. Web, iPhone/iPad/Apple TV and Android all browse and play
+  shared libraries.
+- **Playback happens on the source.** The source prepares direct play, remux or
+  transcode (including subtitles and HDR/Dolby Vision decisions); the receiver
+  relays the stream. HDR10 and HEVC copies are kept intact where the source can
+  copy them, unsupported EAC3 audio becomes AAC, and a busy source is waited for
+  rather than reported as failure. When the source declines a title, every
+  client shows the source's own reason. Upload speed and the Tailscale path
+  (direct or relayed) cap quality; Cinema does not promise a bitrate.
+- **Activity and logs.** The source's Activity shows shared streams (including
+  ones forwarded between its own cluster nodes); a sharing log
+  (`/api/v1/system/logs?scope=sharing`) records setup, checks and cleanup
+  failures.
+
+**Limits.** Movies and shows only. Browse and stream only: no downloads or
+offline copies of shared titles, no editing the source's library, no onward
+sharing and no search across servers. Revoking an invitation stops new
+delivery; bytes a viewer already received cannot be recalled. The feature is
+implemented on web, Apple and Android, but the full two-home matrix
+(Tailscale across accounts, physical Apple/Android handoff, sustained
+playback) is not fully qualified; Settings → Sharing shows advisory readiness. Tailscale itself must be
+installed and signed in on each server; Cinema does not change tailnet policy.
+Cluster members share one sharing identity and library grants, but the saved
+Tailscale API key and host forwarding are per node: create external invitations
+from the node where the key was saved. Detail:
+[OPERATIONS.md](OPERATIONS.md#sharing-cinema-addresses--set-up-before-creating-invitations),
+[API.md](API.md#24-sharing-administration--local-owners-manage-private-peer-authority),
+[SHARED-LIBRARIES-DESIGN.md](features/SHARED-LIBRARIES-DESIGN.md).
 
 ---
 
 ## 7. Theming — "midnight by default, your call otherwise"
 
-**What it does:** a CSS-variable theme engine in the web app.
+**What it does:** the web app separates **layout** (structure) from **theme**
+(paint); every theme works on every layout. Both, plus appearance and poster
+size, live in the header's look menu and persist per browser.
 
-- **Light/dark that follows the system** by default, falling back to dark when the
-  OS expresses no preference — with a manual override that wins.
-- **Three named themes** with a selector, each with a light and dark variant:
-  **Classic** (the original look); **Terminal** (a real unix box — a `:~$ `
-  prompt with a blinking block cursor, man-page section headers, getty-style
-  login labels, `$ ls` empty states, syslog-tagged toasts, CRT scanlines; green
-  phosphor in the dark, Solarized in the light); and **noirr** (the brand theme,
-  built from `brand/` — exact midnight/matinee tokens, the `noirr_` wordmark with
-  the cursor as status light (blinks while the server works), kit favicon, glow
-  at midnight / red ink + shadows at matinee, film/paper grain on backdrops and
-  the login room only).
-- **JetBrains Mono + Inter ship embedded** as data-URL `@font-face` (latin
-  subsets, ~260 KB total) so the brand type renders on every client with no CDN —
-  Terminal and noirr use them; Classic keeps system fonts.
-- No flash of the wrong theme on load (the theme resolves in a `<head>` script
-  before first paint).
-- *Still its own change:* the full product rename — see [ROADMAP.md](ROADMAP.md).
+- **Five layouts** for desktop, phone and TV browsers: **Classic**; **Catalog**
+  (left sidebar of libraries, hub-row Home); **Theater** (larger posters,
+  cinematic Home and item page); **Meridian** (collapsible source navigation);
+  **Marquee** (sidebar, icon rail, bottom bar or TV top tabs by width; calmer
+  item page with quality pills; the Direct Play / Direct Stream / Transcode
+  badge opens Playback info). Switching keeps the current page and playback.
+- **Sixteen themes**: Classic, **Terminal** (green phosphor, `:~$` prompt;
+  Solarized by day), **noirr** (the brand theme), Meridian, Amber, Giallo,
+  Silver, Paper, Tide and Marquee, plus midnight-only Void, VHS, Panoptic,
+  Redline, Burnt Pumpkin and Copper.
+- **Appearance** follows the system (dark if the OS has no preference); a
+  manual choice wins. JetBrains Mono and Inter ship embedded, with no CDN.
+- No flash of the wrong theme or layout; an unknown stored one falls back to
+  Classic. The Android and Apple apps have their own Appearance setting
+  ([CLIENTS.md](CLIENTS.md), §5a).
 
 ---
 
 ## 8. Plex compatibility & operations
 
 **Plex-compat (Tier 1):** a Plex Media Server API façade + GDM discovery so
-Kodi-family Plex clients (Composite, PKC), `python-plexapi`, and Home Assistant
-browse and play directly against plurx — validated end-to-end with
-`python-plexapi`. plex.tv is never contacted. Detail: [CLIENTS.md](CLIENTS.md),
-[ARCHITECTURE.md](ARCHITECTURE.md) §5.
+Kodi-family Plex clients (Composite, PKC), `python-plexapi` and Home Assistant
+browse and play directly. plex.tv is never contacted. Detail:
+[CLIENTS.md](CLIENTS.md), [ARCHITECTURE.md](ARCHITECTURE.md) §5.
 
-**Jellyfin-compat (experimental, off by default):** a `/jellyfin` façade so
-Infuse 8.5.6 and Jellyfin for Android TV 0.19.10 connect to plurx as if it
-were Jellyfin Server 10.11.11: sign-in, movie/TV browsing and search, artwork,
-direct play, native VOD over HLS, audio choice, embedded or sidecar subtitles
-(VTT/SRT) chosen from each client's subtitle profile, skip markers, watch
-progress and watched marks. Every play runs on the native media owners. The
-switch is Settings → Developer → *Allow Jellyfin clients*; physical client
-qualification is still open. Detail: [OPERATIONS.md](OPERATIONS.md#jellyfin-client-compatibility),
-[PLAYBACK.md](PLAYBACK.md#jellyfin-clients--the-same-media-owners-another-protocol),
-[JELLYFIN-COMPATIBILITY-STATUS.md](clients/JELLYFIN-COMPATIBILITY-STATUS.md).
+**Jellyfin-compatible API (experimental, off by default):** a separate façade
+so Jellyfin clients can connect, enabled in Settings → Integrations. It is not
+the "Cinema Jellyfin runtime", the bundled FFmpeg media runtime Cinema
+transcodes with, and there is no Emby API. See
+[OPERATIONS.md](OPERATIONS.md#jellyfin-client-compatibility). Clustering: §8a.
 
-**Web settings:** Live TV owns the Live TV enable (its first card), tuner
-configuration, owner recovery, deinterlace cadence, guide configuration,
-recording, library-channel playback and subject matching. Playback owns
-player defaults, chapter thumbnails, quality switching, the second player in
-this browser, the PGS subtitle overlay, and advanced server delivery,
-including Live HLS recovery, protocol compatibility, verified decode
-artifacts and automatic decode recovery. Analysis owns the durable index
-queue and subtitle backfill. Metadata owns search and classification
-settings. Maintenance owns Windows conversion and runtime readiness
-alongside Dolby Vision disk conversion, and stored PGS tracks. Cluster owns
-automatic transport-recovery guidance and, below the health board, a
-*Cluster settings* section: media placement and session takeover, local
-catalogue reads, the clock guard, portable backup and shared subtitle
-tracks. These moved out of Developer on 2026-10-10.
+**Settings** is a rail of sections, each its own address (`#/settings/<section>`):
+Content (**Libraries**, **Metadata**, **Live TV**); Playback (**Playback**,
+**Subtitles**, **Analysis**); Server (**Maintenance**, **Users**, **System**,
+**Cluster**); Outside (**Integrations**, **Sharing**, **Remotes & devices**);
+**Developer**.
 
-On a standalone server, Cluster shows only “Clustering is not enabled.”
-It does not load or poll cluster membership, operations, or logs, and
-does not draw the Cluster settings section (remote placement and takeover,
-replica reads, clock enforcement, cluster backup, and peer subtitles). Local analysis, storage budgets,
-stored subtitles, Live TV, and sharing between separate Cinemas remain
-available. Presentation follows explicit configuration or persisted network membership,
-not the number of peers currently reachable, and leaves saved settings unchanged.
+- **Maintenance** is a plain list that saves as you change it: scheduled jobs
+  (retry unreadable files and missing artwork, clean the transcode cache, scan at
+  startup, prepare titles ahead of time) show when each last ran and what it
+  did, with **Run now**; plus the playback-cache budget, stored PGS tracks,
+  playback-measurement retention and Dolby Vision disk conversion.
+- **System:** versions and FFmpeg runtimes, transcoder and hardware
+  acceleration, one **Resources** card (what this node admits against and
+  why), playback performance, the live **log viewer**, and **HTTPS**.
+- **Cluster** appears only when clustering is configured; a standalone server
+  says "Clustering is not enabled".
+- **Developer** holds only features not yet fully active or tested (today Mac
+  video processing, Mac HEVC output, unverified HEVC copy), each stating what it
+  waits on; its readiness checks are advisory and never block a switch
+  ([lifecycle](features/SETTINGS-NAVIGATION-AND-DEVELOPER-STATUS.md#developer-lifecycle--every-card-graduates)).
 
-Developer holds only features that are not yet fully active or fully
-tested, and every card there says what it is waiting on before it leaves:
-to its proper settings section when a permanent on/off makes sense,
-otherwise by losing its toggle once the feature is simply on. The current
-cards and what each waits on are audited in
-[SETTINGS-NAVIGATION-AND-DEVELOPER-STATUS.md](features/SETTINGS-NAVIGATION-AND-DEVELOPER-STATUS.md#developer-lifecycle--every-card-graduates).
-Always-on startup recovery, HEVC admission, source verification and the playback
-surface contract need no rollout cards or enable switches. Each server card
-saves only its own settings; the browser override saves locally. Readiness is
-expandable and advisory: missing or failed evidence never disables a toggle,
-rejects its Save, or replaces the saved choice.
+**Operations:** `/healthz`, `/readyz`, Prometheus `/metrics`; structured logs;
+a global **activity pill** that opens Activity (§10). Config via `plurx.toml` or
+`PLURX_*`. Detail: [OPERATIONS.md](OPERATIONS.md).
 
-**Operations:** `/healthz` (liveness), `/readyz` (storage reachable), Prometheus
-`/metrics` (uptime, streams, library/user counts, and bounded offline
-queue/transfer metrics); structured
-`tracing` logs with an in-app **live log viewer** (filter by level); a **global
-activity pill** on every page showing what the server is doing right now (scan,
-metadata, streams). Config via `plurx.toml` or `PLURX_*` env. Deploy templates
-for Docker/Compose, bare-metal systemd, and Unraid in [`deploy/`](../deploy).
-Detail: [OPERATIONS.md](OPERATIONS.md).
+**Installing** ([deploy/README.md](../deploy/README.md); releases publish
+`SHA256SUMS`, [RELEASING.md](RELEASING.md#github-release-downloads)):
 
-**High availability (Phase 3 spike complete, Phase 4 building):** the store
-backend (hiqlite, raft-replicated SQLite) and the transcode-failover mechanic
-(session restart-at-boundary, any node serves segment N) are **decided and
-validated**, not yet wired into a running cluster. Today plurx runs as a single
-node; the cluster is the next phase. Detail: [ARCHITECTURE.md](ARCHITECTURE.md)
-§2, [PHASE3-SPIKE.md](cluster/PHASE3-SPIKE.md).
-
----
+- **macOS (Apple Silicon):** a signed, notarized `.dmg`; double-click **Install
+  Cinema** for the server and menu bar app as a login agent. The `.tar.gz`
+  archive is the CLI installer and in-app update payload. No Intel Macs.
+- **Windows x64:** a `.zip`; `plurxd.exe run`, or `service install` for an
+  automatic Windows service.
+- **Linux:** `.deb` (Debian 12+, Ubuntu 24.04+) and `.rpm` (Fedora, RHEL 9+) for
+  amd64 and arm64, an optional tray/GUI package, or Docker Compose
+  (`make install-docker`); systemd and Unraid templates.
+- **Raspberry Pi 5:** `make pi-setup` installs the server and an HDMI player
+  launcher (`pi-status`, `pi-upgrade`, `pi-uninstall`).
 
 ### Optional native HTTPS
 
-An additional public HTTPS listener is off by default. Settings → Developer
-controls the addressed node's restart-only choice, using persistent generated
-self-signed identity or supplied server-side chain/key files. Saved, desired
-and actually active configuration stay distinct. Admins can download only the
-loaded public certificate chain and inspect its fingerprint; no private key
-is returned. Active HTTPS temporarily redirects HTTP app/API requests to the
-same host and reachable HTTPS port, preserving path, query, method and body.
-Health, discovery, internal RPC and Plex/Jellyfin compatibility retain HTTP.
-Client trust and physical playback qualification remain open
-in [the HTTPS ledger](server/HTTPS-BUILD.md); the permanent switch moves to
-System after acceptance. [Operations](OPERATIONS.md#optional-https-and-persistent-identity)
-explains precedence, permissions and explicit identity replacement.
+An extra HTTPS listener, off by default (Settings → System, one switch). Per
+node and restart-only: a generated persistent self-signed identity or supplied
+chain and key files. Admins download only the public chain. While active, HTTP app/API requests redirect (307) to HTTPS;
+health, metrics, discovery, cluster RPC and Plex/Jellyfin compatibility stay on
+HTTP. Client trust and playback qualification remain open
+([ledger](server/HTTPS-BUILD.md)). See
+[Operations](OPERATIONS.md#optional-https-and-persistent-identity).
+
+## 8a. Clustering — "run three, lose one, keep watching"
+
+**What it does:** the same `plurxd` binary can run as a cluster of three or more
+nodes with no external database. Writes are replicated (Raft, embedded
+Hiqlite); every node serves reads, streams and transcodes; a standalone server
+uses plain SQLite and shows only "Clustering is not enabled" under Settings →
+Cluster. The cluster is supported, but it is the least-trodden path and
+individual features are qualified on a small fleet.
+
+- **Cluster tab.** Settings → Cluster (admin only) shows state (Not clustered,
+  One node, Reconfiguring, Healthy, Degraded, Maintenance, Recovery required),
+  leader, reachability, replication lag, the build each node runs, and a
+  rolling-restart verdict (Safe, Blocked) with the next candidate. **Add node**
+  mints a join token (shown once); nodes can be promoted from learner to voter,
+  fenced for maintenance, prepared for restart, removed or asked to leave, and
+  a refused action shows its blocker. Features that are on, refused or not
+  applicable are listed per node, with a banner when an enabled feature refuses
+  every request.
+- **Voters and learners.** Voters hold the quorum (three tolerate one failure;
+  two voters are not redundancy). Learners replicate and relay but cannot vote
+  or open a tuner.
+- **Work placement.** A viewer's stream can be placed on another node and taken
+  over if its node fails; Activity's Watching rows show the viewer's node, how
+  the work was placed (local, remote, takeover) and which node is doing it. Each
+  library scan, pre-transcode and index build is a durable replicated job that
+  any ready node can run, and verified results are reused across nodes
+  (§4c).
+- **One owner per tuner.** Live TV and DVR tuners belong to one node; others
+  reach them through it (§4a).
+- **Safe operations.** Portable cluster backup and restore (`plurxd cluster
+  backup`), a clock-skew guard (off by default), replica reads for catalogue
+  pages, shared subtitle tracks, voter pre-vote so a stalled node does not
+  depose a healthy leader, and graceful leader hand-off on shutdown.
+- **Sharing.** A cluster is one identity to its sharing peers (§6a).
+
+**Limits.** Media must be reachable by every node that is allowed to process
+it; hardware, mounts and GPU qualification are per node. Some state is
+deliberately node-local (the sharing Tailscale key, listener certificates, host
+helpers). Cluster protocol upgrades follow the documented voters-before-learners
+order and some activation steps are one-way; read the upgrade section of
+[OPERATIONS.md](OPERATIONS.md#the-cluster-tab) before updating. Recovery after
+losing a majority is manual and refuses to bypass quorum. Detail:
+[ARCHITECTURE.md](ARCHITECTURE.md) §1, [cluster/README.md](cluster/README.md).
 
 ## 9. Trakt — "your history, everywhere"
 
 **What it does:** an optional, admin-linked [Trakt.tv](https://trakt.tv)
-integration: live scrobbling plus two-way watched-history and resume-point
-sync. Off until keys are entered; plurx works fully without it.
+integration: scrobbling and two-way watched-history and resume sync. Off until
+keys are entered (Settings → Integrations).
 
-- **Bring your own API app.** The admin creates an app at
-  trakt.tv/oauth/applications (redirect URI `urn:ietf:wg:oauth:2.0:oob`) and
-  pastes its client id + secret into Settings → Integrations → Trakt — same pattern as the
-  TMDB key, no shared/central credentials.
-- **Device-code linking:** Connect shows an 8-character code to enter at
-  trakt.tv/activate; the server polls in the background and the card flips to
-  connected by itself. Tokens refresh automatically; a dead refresh token
-  unlinks cleanly and says so.
-- **Live scrobbling:** play → `scrobble/start`, crossing plurx's 95% watched
-  threshold → `scrobble/stop` (Trakt records the play), abandoning a session →
-  `scrobble/pause` after ~2½ quiet minutes. Your profile shows "watching now."
-- **Two-way sync**, hourly and on demand (Sync now, or any manual
-  watched/unwatched mark): watches from other Trakt apps mark items watched
-  here with their original timestamps; local watches push to Trakt history;
-  in-progress positions land both ways, so pausing in another Trakt-connected
-  app resumes here. Movies match by TMDB id, episodes by show TMDB id +
-  season/episode — items without ids are skipped, never guessed.
-- **Conservative conflict rules:** a local un-watch that's newer than the
-  remote watch wins (and removes on Trakt); Trakt-side history *deletions*
-  don't propagate (a matching failure can never erase local history); a
-  `last_activities` gate skips the heavy pulls when nothing changed.
-- **First link = full import:** your entire Trakt history lands immediately,
-  then plurx-only watches push back.
-- **2026 Trakt limits, respected by design:** history (100k) and scrobbling
-  are the safe surface; collection/"offline library" sync (100-item cap for
-  third-party apps) is deliberately not implemented.
+- **Bring your own API app** (redirect URI `urn:ietf:wg:oauth:2.0:oob`); the
+  encrypted client id and secret are yours, nothing is shared or central.
+- **Device-code linking** at trakt.tv/activate; tokens refresh automatically and
+  a dead one unlinks cleanly.
+- **Scrobbling:** play starts it, the 95% watched threshold records the play,
+  abandoning pauses it after about 2½ minutes.
+- **Two-way sync**, hourly and on demand: remote watches arrive with original
+  timestamps, local ones push, positions land both ways. Movies match by TMDB id,
+  episodes by show id + season/episode; items without ids are skipped, not guessed.
+- **Conservative conflicts:** a newer local un-watch wins; Trakt-side deletions
+  never propagate. First link imports your whole history.
+- Collection sync is deliberately absent.
 
 ---
 
 ## 10. Activity — "what is the server doing right now"
 
-**What it does:** the header's activity pill now lands on `#/activity`, a live
-page (3-second refresh) instead of dumping you into Settings.
+**What it does:** the activity pill opens `#/activity`, a live page (3 s refresh)
+in four tabs. Rows open in place and stay open through refreshes. Admins can act
+on any row from here, whichever node runs it.
 
-- **Now playing:** every transcode session with who's watching, what, the
-  encoder and target height, and when it started; admins get a **Stop** button
-  (`DELETE /activity/sessions/{id}`). Direct play and remux flow straight
-  through without a server session and say so. On a cluster the row also names
-  the node serving it — the machine's short hostname over its node id, for an
-  admin; a household member sees the id alone.
-- **Library:** per-library scan/enrich state with the same live counters as
-  Settings.
-- **Offline downloads:** every package currently waiting/preparing, plus ready
-  packages whose lease is actively sending to a device. These rows stay out of
-  Now Playing because a download is server work, not a viewer.
-- **Trakt:** link state, last sync, and the last sync summary or error.
+- **Now:** summary strip, then every stream: who, what, delivery method,
+  encoder, output height, and meters (position, server ahead, client runway,
+  rate). On a cluster each stream shows its path (viewer's node, local / remote
+  placement / takeover, serving node). Admins get **Stop**. Offline downloads
+  and active recordings are listed too.
+- **Work:** one queue for scans, analysis, Dolby Vision scans, playback
+  preparation, subtitles and housekeeping. Filter by kind, state, node or
+  requester; **Run / Drain / Pause** per group (playback and recording never
+  pause); move to front, cancel, retry or run on a chosen node; failures by cause
+  with **Retry all**. Analysis lives here; the old Analysis page and Jobs tab
+  redirect to it.
+- **Starts:** one row per playback start: title, who, client and route, outcome,
+  where the time went, engine, cold start or resume, and why a start was not
+  served from the index. Nodes that did not answer are named.
+- **Nodes** (**Server** when standalone): per-node resource fullness and
+  counts; open a row to see processes and stop it taking new work. Unanswered
+  nodes show as unknown, never idle.
+
+Guide: [OPERATIONS.md](OPERATIONS.md#reading-the-activity-pill).
 
 ---
 
-## 11. Integrations — "something else fills the library; plurx notices at once"
+## 11. Integrations — "something else fills the library; Cinema notices at once"
 
-**What it does:** lets another application on the same box — Curator, today —
-tell plurx that a file has landed, instead of plurx finding out on its next
-sweep. Nothing here is required: plurx with no integration configured behaves
-exactly as it did before, on scheduled and manual scans alone.
+**What it does:** lets another application on the same box, Curator today, tell
+Cinema a file has landed instead of waiting for the next sweep. Nothing is
+required. Full contract: [INTEGRATION.md](INTEGRATION.md).
 
-- **Scoped API keys** (Settings → an admin creates one). A key is what another
-  application holds *instead of* a login token, and the distinction is the
-  point: a token IS a user, so an admin token handed to a neighbouring app
-  also hands over every secret in `GET /api/v1/settings`. A key carries a
-  scope list — `scan:trigger`, `status:read` — and cannot widen itself. Stored
-  as a SHA-256 hash; the secret (`plx_…`) is shown **once**, at creation, and
-  is unrecoverable afterwards. Revoking one is a single delete and takes
-  effect on the next request.
-- **`POST /api/v1/scan`** — "index exactly this path", scope `scan:trigger`.
-  The caller sends an absolute path (a file or a folder) and plurx works out
-  which library owns it, so the caller never has to know plurx's library ids;
-  a library nested inside another resolves to the more specific one. Answers
-  **200** with the scan report and the items it placed when it can run now,
-  **202** with a `request_id` when that library is mid-scan — queued, never
-  dropped, because importing a season fires one request per episode and losing
-  most of them would leave it half-indexed. `GET /api/v1/scan/requests/{id}`
-  (scope `status:read`) reports how a queued one finished.
-- **A targeted scan never prunes.** A full scan reconciles: files it did not
-  see are gone. A targeted scan looked at one folder, so applying that rule
-  would delete the rest of the library. It adds and updates only.
-- **Ids from the caller are used, not guessed at.** A request may carry
-  `tmdb` / `imdb` (and `series` for an episode, since an episode's own id is
-  not what identifies its series). plurx stamps them on the item and
-  enrichment then fetches **by id**, skipping the title search entirely — the
-  search is the step that puts the 2015 remake's poster on the 1995 film, and
-  a wrong id does not stay local: Trakt sync matches on TMDB id too. An IMDb
-  id with no TMDB id is resolved with one lookup rather than a search. Items
-  with no ids at all are matched by title exactly as before.
-- **`correlation_id` is echoed and logged** on every request, so one grep
-  reconstructs a single transfer across every application it passed through.
-  Integration logging is on its own target (`plurxd::integrate`).
-- **Counted, so a silent stop is visible.** `plurx_scan_total{trigger}` on
-  `/metrics` splits scans into manual, scheduled, startup and targeted, and
-  `plurx_notify_received_total` counts every inbound request — including the
-  ones plurx rejects, because a rejected request still proves the caller
-  reached it. Every trigger is listed even at zero: a counter that appears
-  only once it fires cannot say "this has never happened", which is the most
-  useful thing `trigger="targeted"` has to tell you. The same figures, plus
-  who called last and when, are on `GET /api/v1/system` under `integration`.
-- Pairing runbook and the two curl lines: [OPERATIONS.md](OPERATIONS.md) and
-  [CHEATSHEET.md](CHEATSHEET.md); the credential model in
+- **Scoped API keys** (Settings → Integrations → Access tokens, §6). A token IS
+  a user; a key is a separate credential with only the scopes ticked
+  (`scan:trigger`, `status:read`, `playback:read`) and can never widen itself.
+  Secret `plx_…` shown once; keys can be renamed, re-scoped, disabled, dated,
+  replaced or revoked, effective on the next request. See
   [SECURITY.md](SECURITY.md).
+- **`POST /api/v1/scan`:** "index exactly this path". Cinema resolves the owning
+  library; **200** with the report, or **202** with a `request_id` if that
+  library is mid-scan (queued, never dropped); `GET /api/v1/scan/requests/{id}`
+  reads it back.
+- **A targeted scan never prunes.** Explicit exceptions: `removed_paths` and
+  `offloaded_paths`. Offload drops file records but keeps the item, metadata and
+  watch history; **Get it back** asks Curator to fetch it again. Cinema never
+  deletes files itself.
+- **Caller ids are used, not guessed:** `tmdb` / `imdb` are stamped on the item
+  and enrichment fetches by id. A Curator upgrade joins the item as another version.
+- **`correlation_id`** is echoed and logged (`plurxd::integrate`);
+  `plurx_scan_total{trigger}` and `plurx_notify_received_total` make a silent
+  stop visible.
+- **Curator card** (Settings → Integrations): a **Coming soon** rail of what
+  Curator expects in four weeks, called and cached by `plurxd` (the key never
+  reaches a browser; absent when unpaired or down); **watch state to Curator**,
+  off by default, naming what was watched **and by which user**, queued with
+  retries and never deleting anything; **Test connection**; and optional
+  household sign-in connections (one-use consent codes, never your token).
 
-- **Coming soon rail** — the one thing plurx asks Curator for. Settings →
-  Curator takes a URL and a Curator API key; the home screen then carries a
-  **Coming soon** rail of what Curator expects in the next four weeks
-  ("Expected Friday", "Expected Aug 1"). plurxd makes the call and caches it
-  for 15 minutes, so the key never reaches a browser — it can edit Curator's
-  whole library, which is exactly why it stays on the server. Unpaired, the
-  rail is absent rather than empty; a Curator that is down leaves it absent
-  too, because the home screen must not depend on another application being
-  up. Cards prefer artwork already in the local library; titles that have not
-  arrived yet use Curator's provider poster path, which plurxd downloads into
-  its own cache before returning the rail. Clients never call TMDB, TVmaze, or
-  Open Library themselves.
-
-- **Watch state → Curator**, *off by default*. When enabled (Settings →
-  Curator), finishing something — the 95% crossing or an explicit mark —
-  queues a note to Curator saying what was watched, by id, **and which plurx
-  user watched it**. Curator uses it to prefer upgrades for shows somebody is
-  actually following. The per-user part is why this is opt-in and says so on
-  the settings page: viewing history is personal, and this copies it into an
-  application with no other reason to hold it. Queued in a table with
-  5s/30s/2m retries, so a Curator that was restarting still hears; an item
-  with no TMDB/IMDb id is not sent at all, because Curator matches on ids and
-  a title would only make it guess. **Nothing is ever deleted as a result** —
-  there is no delete path on either side.
-
-- **The pairing says whether it works.** Settings → Curator has a **Test
-  connection** button that asks Curator directly and reports what came back:
-  connected with Curator's version, "cannot reach", or "rejected the API key"
-  — three different problems with three different fixes, which a single
-  "failed" would hide. Saving also tests, because saving without checking is
-  how a typo survives a week. The watch-notification queue is shown beside
-  it (sent / waiting / failed): a reachable Curator with a hundred waiting
-  notifications is a different problem from an unreachable one, and both look
-  identical without it.
-
-**How to read it:** a 422 naming plurx's library roots means the path exists
-for the caller but not for plurx — two containers with different mounts, which
-is the likeliest cause by a wide margin; compare the roots in the response
-with the path the caller sent. A 403 means the key lacks the scope, not that
-it is invalid. Items that arrive but stay titled after their filenames mean
-enrichment has no TMDB key, not that the scan failed.
+**How to read it:** a 422 naming library roots means the caller's path is not
+Cinema's (different mounts); a 403 means the key lacks the scope.
 
 ---
 
-## 12. What plurx does NOT do
+## 12. What Cinema does NOT do
 
-Listed so the inventory above is unambiguous — these are deliberate, with reasons:
+Deliberate:
 
-- **Does not organize or mutate media by default.** Scans, metadata, and
-  playback are read-only; plurx never renames, moves, organizes, or deletes a
-  title as ordinary library maintenance. The one explicit exception is the
-  admin-only, per-library Dolby Vision Profile 7 → 8.1 conversion in Settings
-  → Libraries. It is off by default, builds and verifies a sibling replacement
-  before changing the source path, and keeps the Profile 7 original by default.
-  DVR recording writes to its explicitly configured recording root (§4a);
-  deleting a saved recording is a separate confirmed action.
-- **Does not phone home or need the cloud.** No accounts hosted elsewhere, no
-  plex.tv contact, no telemetry. It runs on a LAN with no internet.
-- **Does not push anything to other applications.** The integration in §11 is
-  inbound, plus one read: other apps tell plurx to index, and plurx *asks*
-  Curator for its calendar if you paired one. plurx never tells another
-  application to do something. Pushing watch state back to Curator is on the
-  roadmap and is not built.
-- **Does not aggregate streaming services or bypass DRM.** Live TV and DVR
-  use the configured HDHomeRun tuner (§4a); library channels schedule existing
-  local media (§4b). There are no streaming-service discovery feeds.
-  DRM-flagged channels are listed and refused because there is no licensed
-  DRM path. Captions (608/708) remain bounded by end-to-end fixture coverage.
-- **Does not do a general music library** (v1 scope). The data model won't
-  preclude it; it is not bolted on speculatively. Audiobooks *are* supported in
-  Books libraries (§1b), and photos in Home libraries (§1a).
-- **Does not expose home libraries through the Plex façade.** Plex has no
-  honest section type for a folder tree of camera files, and a half-mapped
-  section breaks Kodi clients harder than an absent one.
-- **Does not expose Books libraries through the Plex façade.** Their ebook and
-  multipart-audio semantics do not have an honest Tier-1 Plex mapping.
-- **Does not write, export, or re-read `.nfo` sidecars.** One read, at first
-  ingest, and never again (§1a).
-- **Does not edit photos** — no rotation, cropping, favorites, or face/object
-  detection. Browsers honor EXIF orientation on their own.
-- **Does not allow metadata edits outside home libraries** — a provider agent
-  owns those fields and would overwrite them on the next refresh. Manual
-  fix-match is a separate, planned feature.
-- **Does not fingerprint or ML-guess intros.** Skip markers come from chapters
-  (plus one honest credits inference, from the final chapter boundary or the
-  runtime). A wrong "Skip Intro" that jumps into a scene is worse than none.
-- **Does not transcode by default or pre-bake renditions.** Transcode is on
-  demand, only when a device forces it. There is no "optimize library."
-- **Does not run a cluster yet.** HA is decided and spiked (§8) but Phase 4;
-  today it's a single node.
-- **Does not ship native TV apps yet.** Web app first (Tizen/webOS/tvOS/Android
-  TV/Roku are Phase 5); Kodi-family Plex clients work today via the compat
-  façade.
-- **Does not emulate plex.tv** for Infuse/official Plex apps (Tier 2, deferred).
+- **Does not organize or mutate media by default.** Scans, metadata and playback
+  are read-only. Explicit, admin-controlled exceptions: per-library Dolby Vision
+  Profile 7 to 8.1 conversion (verified sibling, original kept by default), and DVR
+  recording to its configured root.
+- **Does not need the cloud or phone home.** No hosted accounts, no plex.tv, no
+  telemetry; it runs on a LAN offline. Metadata providers, Trakt and Curator are
+  optional.
+- **Does not edit photos** — no rotation, cropping, favorites or face/object
+  detection.
+- **Does not send push notifications yet.** The notification broker is unverified.
+- **Does not aggregate streaming services or bypass DRM.** Live TV uses your
+  HDHomeRun tuner; DRM-flagged channels are listed and refused.
+- **Does not do a general music library.** Audiobooks live in Books, photos in Home.
+- **Does not expose Home or Books libraries through the Plex façade,** and does
+  not emulate plex.tv, so Infuse and official Plex apps are unsupported there.
+- **Does not write `.nfo` sidecars** (one read at first ingest).
+- **Does not freely edit provider metadata.** Movie and TV fields belong to the
+  provider; admins use **Fix Match** to pick the right TMDB entry. Home items
+  are editable.
+- **Does not ML-guess intros.** Skip markers come from chapters plus one credits
+  inference.
+- **Does not transcode unless a device forces it,** apart from the opt-in
+  *Prepare titles ahead of time* (Maintenance), which yields to viewers.
+- **Does not support OIDC, parental controls or per-user library permissions.**
+- **Does not ship Roku, Tizen or webOS apps.** Native clients are in §5a;
+  clustering is §8a.

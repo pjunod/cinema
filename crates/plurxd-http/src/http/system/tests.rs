@@ -2306,3 +2306,32 @@ fn the_header_pill_counts_running_background_jobs_only() {
     let one = running_jobs_activity(&[count("probe", "running", 1)]).expect("one");
     assert_eq!(one.label, "1 background job running");
 }
+
+/// The pill is read by every signed-in household member, in a header with
+/// room for a few words. The capture's file and its tuner's node are operator
+/// facts the recording routes already withhold, so the sentence must never
+/// regain them, whatever the record comes to carry.
+#[test]
+fn recording_pill_names_the_channel_and_time_left_and_nothing_private() {
+    let capture = |seconds_left: i64| -> crate::live_tv::dvr::DvrActivity {
+        serde_json::from_value(serde_json::json!({
+            "recording_id": "rec-1", "title": "Harbour Tonight",
+            "channel_number": "2.1", "channel_name": "Harbour One",
+            "bytes": 1_430_000_000_u64, "seconds_left": seconds_left, "percent": 40,
+        }))
+        .expect("capture")
+    };
+    assert_eq!(
+        super::dvr_activity_detail(&capture(87 * 60 + 12)),
+        "2.1 Harbour One · 87 min left"
+    );
+    // Rounded as the web client rounds its own copy of the sentence.
+    assert_eq!(
+        super::dvr_activity_detail(&capture(89)),
+        "2.1 Harbour One · 1 min left"
+    );
+    assert_eq!(
+        super::dvr_activity_detail(&capture(-5)),
+        "2.1 Harbour One · 0 min left"
+    );
+}

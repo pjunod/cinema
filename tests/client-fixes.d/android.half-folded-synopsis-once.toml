@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.half-folded-synopsis-once"
+commits = ["966a567c0fb56308b5aac09876ff3e46e5f85506"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/DetailScreen.kt"
+source_anchor = "if (tabletop != null && synopsisClipped)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/DetailTabletopLayoutTest.kt"
+test_anchor = "fun clamshellPropped()"
