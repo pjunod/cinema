@@ -218,12 +218,62 @@ pub(crate) fn validate_planning_namespace_exit(
     Ok(scope)
 }
 
+/// Audit of one retained S obligation (encoded or indexed output) whose owner
+/// ran on an earlier kernel boot of the same node. The reboot ended every
+/// process that could hold it; the closing daemon removed the identity-checked
+/// output before this record committed. Output from an earlier boot is only
+/// ever disposed, never served; this never authorizes a current-runtime close.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RetainedBootEnded {
+    pub version: u32,
+    pub kind: RetainedBootEndedKind,
+    pub owner_id: Id,
+    pub graph_id: Id,
+    pub member_id: Id,
+    pub operation_id: Id,
+    pub closing_owner_id: Id,
+    pub prior_operation_id: Id,
+    pub prior_sequence: i64,
+    pub prior_phase: crate::resource_custody::Phase,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RetainedBootEndedKind {
+    RetainedSBootEndedV1,
+}
+
+pub(crate) fn validate_retained_boot_ended(
+    manifest: &Manifest,
+    record: &RetainedBootEnded,
+) -> Result<(), CustodyError> {
+    validate_manifest(manifest)?;
+    let [MemberPlan::ScratchAssetsV3 { slot, .. }] = manifest.members.as_slice() else {
+        return Err(codec::invalid());
+    };
+    if record.version != 1
+        || record.owner_id != manifest.owner_id
+        || record.graph_id != manifest.graph_id
+        || record.member_id != slot.member_id
+        || record.closing_owner_id == record.owner_id
+        || record.prior_sequence <= 0
+        || !matches!(
+            record.prior_phase,
+            crate::resource_custody::Phase::Sealed | crate::resource_custody::Phase::UnknownHeld
+        )
+    {
+        return Err(codec::invalid());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SettlementDocument {
     Physical(Settlement),
     NeverArmed(NeverArmed),
     DirectDaemonExit(DirectDaemonExit),
     PlanningNamespaceExit(PlanningNamespaceExit),
+    RetainedBootEnded(RetainedBootEnded),
 }
 pub(crate) fn decode_settlement(json: &str) -> Result<SettlementDocument, CustodyError> {
     #[derive(Deserialize)]
@@ -245,6 +295,13 @@ pub(crate) fn decode_settlement(json: &str) -> Result<SettlementDocument, Custod
                 return Err(codec::invalid());
             }
             Ok(SettlementDocument::PlanningNamespaceExit(value))
+        }
+        Some("retained_s_boot_ended_v1") => {
+            let value: RetainedBootEnded = codec::decode(json)?;
+            if value.version != 1 {
+                return Err(codec::invalid());
+            }
+            Ok(SettlementDocument::RetainedBootEnded(value))
         }
         Some("prepared_never_armed") => {
             let value: NeverArmed = codec::decode(json)?;
