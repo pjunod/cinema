@@ -349,6 +349,7 @@ pub(crate) mod storage_domain_pending_api;
 mod subtitle_managed_schema;
 pub mod subtitle_text_translation;
 mod subtitle_text_translation_schema;
+mod subtitle_translation_indexes;
 mod subtitle_translation_schema;
 mod subtitle_translation_tracks;
 pub mod watched_drain;

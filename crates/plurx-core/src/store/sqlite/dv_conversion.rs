@@ -1848,18 +1848,22 @@ mod tests {
             "CREATE INDEX dvr_recordings_airing_page",
             // v162 adds the empty native identity table.
             "CREATE TABLE storage_identity",
-            // v163–v165: the Plex accounts and the Plex import/session
+            // v163 and v164 add only subtitle scheduling indexes; the
+            // fixture rewind drops both before the native identity table.
+            "CREATE INDEX live_subtitle_translation_operations",
+            "CREATE INDEX background_jobs_subtitle_operation",
+            // v165–v167: the Plex accounts and the Plex import/session
             // adjuncts. The shared rewind drops them while they are empty.
             "CREATE TABLE plex_accounts",
             "CREATE TABLE sharing_plex_imports",
             "CREATE TABLE sharing_plex_sessions",
-            // v166: Plex server epochs, also dropped while empty.
+            // v168: Plex server epochs, also dropped while empty.
             "CREATE TABLE plex_server_epochs",
-            // v167: the Plex session player key, dropped with its table.
+            // v169: the Plex session player key, dropped with its table.
             "ADD COLUMN player_key",
-            // v168: the Plex session predecessor, dropped with its table.
+            // v170: the Plex session predecessor, dropped with its table.
             "ADD COLUMN predecessor",
-            // v169: the Plex session's playing account, dropped with its table.
+            // v171: the Plex session's playing account, dropped with its table.
             "ADD COLUMN playing_account_uuid",
         ];
 

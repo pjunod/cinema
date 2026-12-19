@@ -1295,23 +1295,24 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
-/// Rewind the Plex source connector tables (v163 accounts, v164 imports, v165
-/// sessions, v166 server epochs, v167 the session player key, v168 the
-/// session predecessor and v169 its playing account, which go with their
-/// table). The fixture drops them only while empty, before rewinding native
-/// identity (v162), DVR paging (v161) and dispatch (v160).
-pub(super) fn rewind_empty_plex_to_v162(conn: &rusqlite::Connection) {
+/// Rewind the Plex source connector tables (v165 accounts, v166 imports, v167
+/// sessions, v168 server epochs, v169 the session player key, v170 the
+/// session predecessor and v171 its playing account, which go with their
+/// table). The fixture drops them only while empty, before rewinding the
+/// subtitle scheduling indexes (v164, v163), native identity (v162), DVR
+/// paging (v161) and dispatch (v160).
+pub(super) fn rewind_empty_plex_to_v164(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("Plex ordinal");
-    if !(163..=169).contains(&version) {
+    if !(165..=171).contains(&version) {
         return;
     }
     let tables = [
-        (166, "plex_server_epochs"),
-        (165, "sharing_plex_sessions"),
-        (164, "sharing_plex_imports"),
-        (163, "plex_accounts"),
+        (168, "plex_server_epochs"),
+        (167, "sharing_plex_sessions"),
+        (166, "sharing_plex_imports"),
+        (165, "plex_accounts"),
     ];
     within_fixture_savepoint(conn, || {
         for (introduced, table) in tables {
@@ -1325,7 +1326,7 @@ pub(super) fn rewind_empty_plex_to_v162(conn: &rusqlite::Connection) {
             conn.execute_batch(&format!("DROP TABLE {table};"))
                 .expect("drop Plex table");
         }
-        conn.pragma_update(None, "user_version", 162)
+        conn.pragma_update(None, "user_version", 164)
             .expect("Plex rewind ordinal");
     });
 }
@@ -1929,8 +1930,28 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Remove the v163 and v164 subtitle scheduling indexes. Indexes hold no
+/// data, so the rewind discards nothing.
+fn rewind_subtitle_indexes_to_v162(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("subtitle index ordinal");
+    let plan = match version {
+        164 => {
+            "DROP INDEX background_jobs_subtitle_operation;
+                DROP INDEX live_subtitle_translation_operations;
+                PRAGMA user_version=162;"
+        }
+        163 => "DROP INDEX live_subtitle_translation_operations; PRAGMA user_version=162;",
+        _ => return,
+    };
+    conn.execute_batch(plan)
+        .expect("rewind the subtitle scheduling indexes");
+}
+
 /// Remove the empty native identity extension from a historical Store fixture.
 pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) {
+    within_fixture_savepoint(conn, || rewind_subtitle_indexes_to_v162(conn));
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("native identity ordinal");
@@ -1953,8 +1974,9 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: Plex (v163–v169),
-    // native identity (v162), DVR paging (v161) and dispatch (v160), the Activity
+    // Rewind appended extensions in reverse order: Plex (v165–v171), the
+    // subtitle scheduling indexes (v164, v163), native identity (v162), DVR
+    // paging (v161) and dispatch (v160), the Activity
     // later-run indexes (v159), then terminal history sweep version 2 (v158),
     // then provisional subtitle source proofs (v157), then F+ retention by key
     // (v156), then the terminal history sweep (v155), then the apply-path
@@ -1965,7 +1987,7 @@ fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
     // The v152 ordinal with the per-job view exists only inside this
     // transaction, so a refused later step leaves the fixture unchanged.
     within_fixture_savepoint(conn, || {
-        rewind_empty_plex_to_v162(conn);
+        rewind_empty_plex_to_v164(conn);
         rewind_empty_native_identity_to_v161(conn);
         rewind_dispatch_to_v159(conn);
         rewind_later_run_indexes_to_v158(conn);

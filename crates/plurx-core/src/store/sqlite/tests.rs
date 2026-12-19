@@ -894,13 +894,14 @@ async fn v6_rebuild_preserves_everything() {
     // v160 expands command-family dispatch.
     // v161 seeks the cursor in newest-airing DVR recording pages.
     // v162 records native storage identity and generation.
-    // v163 links a Plex account per
-    // user (Plex source connector); v164 and v165 record Plex imports and
-    // Plex playback sessions; v166 keeps each Plex server's catalogue epoch;
-    // v167-v169 add the Plex session's player key, predecessor and playing
-    // account.
+    // v163 indexes live subtitle operations for the finish slots.
+    // v164 indexes subtitle jobs by operation for cancellation.
+    // v165 links a Plex account per user (Plex source connector); v166 and
+    // v167 record Plex imports and Plex playback sessions; v168 keeps each
+    // Plex server's catalogue epoch; v169-v171 add the Plex session's player
+    // key, predecessor and playing account.
     assert_eq!(
-        version, 169,
+        version, 171,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

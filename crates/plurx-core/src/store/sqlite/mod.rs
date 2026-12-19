@@ -77,23 +77,45 @@ pub(crate) const OFFLINE_AUDIO_RECIPE_COLUMN: &str =
     "ALTER TABLE offline_packages ADD COLUMN audio_recipe TEXT;";
 pub(crate) const OFFLINE_AUDIO_RECIPE_SCHEMA: i64 = 92;
 pub(crate) const OFFLINE_STORED_SUBTITLE_SCHEMA: i64 = 149;
-/// The Plex session player key (v167); an older source has none, which the
+/// The Plex tables' own migrations: a source older than one has no such
+/// table, which the Hiqlite import skips.
+pub(crate) const PLEX_ACCOUNTS_TABLE_SCHEMA: i64 = 165;
+const _: () = assert!(migration_is(
+    PLEX_ACCOUNTS_TABLE_SCHEMA,
+    super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
+));
+pub(crate) const SHARING_PLEX_IMPORTS_TABLE_SCHEMA: i64 = 166;
+const _: () = assert!(migration_is(
+    SHARING_PLEX_IMPORTS_TABLE_SCHEMA,
+    super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
+));
+pub(crate) const SHARING_PLEX_SESSIONS_TABLE_SCHEMA: i64 = 167;
+const _: () = assert!(migration_is(
+    SHARING_PLEX_SESSIONS_TABLE_SCHEMA,
+    super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
+));
+pub(crate) const PLEX_SERVER_EPOCHS_TABLE_SCHEMA: i64 = 168;
+const _: () = assert!(migration_is(
+    PLEX_SERVER_EPOCHS_TABLE_SCHEMA,
+    super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
+));
+/// The Plex session player key (v169); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 167;
+pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 169;
 const _: () = assert!(migration_is(
     PLEX_PLAYER_KEY_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
 ));
-/// The Plex session predecessor (v168); an older source has none, which the
+/// The Plex session predecessor (v170); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 168;
+pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 170;
 const _: () = assert!(migration_is(
     PLEX_PREDECESSOR_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
 ));
-/// The Plex session's playing account uuid (v169); an older source has
+/// The Plex session's playing account uuid (v171); an older source has
 /// none, which the Hiqlite import projects as NULL.
-pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 169;
+pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 171;
 const _: () = assert!(migration_is(
     PLEX_ACCOUNT_UUID_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
@@ -206,8 +228,20 @@ const DVR_AIRING_INDEX_VERSION: i64 = 161;
 /// The private native v161 carried the identity table before published main
 /// took v161 for the DVR airing page index.
 pub(crate) const PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION: i64 = DVR_AIRING_INDEX_VERSION;
+/// The ordinal that added the native identity table: every later schema
+/// carries it.
 pub(crate) const NATIVE_AUTHORITY_VERSION: i64 = 162;
 const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
+const SUBTITLE_LIVE_OPERATIONS_INDEX_VERSION: i64 = 163;
+const SUBTITLE_JOB_OPERATION_INDEX_VERSION: i64 = 164;
+const _: () = assert!(migration_is(
+    SUBTITLE_LIVE_OPERATIONS_INDEX_VERSION,
+    super::subtitle_translation_indexes::LIVE_OPERATIONS_INDEX
+));
+const _: () = assert!(migration_is(
+    SUBTITLE_JOB_OPERATION_INDEX_VERSION,
+    super::subtitle_translation_indexes::JOB_OPERATION_INDEX
+));
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
     super::source_leases::JOB_RESOURCES_MIGRATION
@@ -1528,19 +1562,23 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     crate::dvr::DVR_RECORDING_AIRING_INDEX,
     // v162: database identity and generation bound by the native storage manifest.
     NATIVE_AUTHORITY_SCHEMA,
-    // v163: linked Plex accounts (Plex source connector).
+    // v163: finish slots drive from live subtitle operations, not demand history.
+    super::subtitle_translation_indexes::LIVE_OPERATIONS_INDEX,
+    // v164: subtitle job cancellation seeks the operation's own jobs.
+    super::subtitle_translation_indexes::JOB_OPERATION_INDEX,
+    // v165: linked Plex accounts (Plex source connector).
     super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
-    // v164: Plex imports beside their sharing_imports rows.
+    // v166: Plex imports beside their sharing_imports rows.
     super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
-    // v165: Plex playback sessions.
+    // v167: Plex playback sessions.
     super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
-    // v166: each Plex server's durable catalogue epoch.
+    // v168: each Plex server's durable catalogue epoch.
     super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
-    // v167: the viewer's player on each Plex session row.
+    // v169: the viewer's player on each Plex session row.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
-    // v168: the predecessor a make-before-break Plex successor names.
+    // v170: the predecessor a make-before-break Plex successor names.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
-    // v169: the Plex account a session plays as, under a user's own link.
+    // v171: the Plex account a session plays as, under a user's own link.
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
 ];
 

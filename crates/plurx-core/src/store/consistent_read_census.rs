@@ -79,7 +79,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // The terminal history sweep checks its shape and marker: two more.
     // Command family dispatch checks its committed shape and marker: two more.
     // DVR airing pagination checks the committed ordered index.
-    ("hiqlite.rs", 114),
+    // Subtitle scheduling indexes check both committed index statements.
+    ("hiqlite.rs", 115),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -601,6 +602,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("apply_indexes_schema_version", STARTUP),
     ("later_run_index_count", STARTUP),
     ("has_dvr_recording_airing_index", STARTUP),
+    ("subtitle_translation_index_count", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
     ("dv_m7_attempt_schema", STARTUP),
