@@ -19,6 +19,7 @@ These are wall-clock spans observed by the helper. They attribute time to
 stages of one process; they do not measure bus traffic or encoder internals.
 """
 
+import re
 import statistics
 
 import handoff_metrics
@@ -41,6 +42,8 @@ PACE_STAGES = {
 class StageError(ValueError):
     pass
 
+INTEGER = re.compile(r"-?[0-9]+")
+
 
 def parse(text):
     """Frame rows (in emission order) and the gpu row, refusing malformed input."""
@@ -49,10 +52,11 @@ def parse(text):
         if not line:
             continue
         fields = line.split("\t")
-        try:
-            values = [int(field) for field in fields[1:]]
-        except ValueError:
-            raise StageError(f"line {number}: non-integer field") from None
+        if not all(INTEGER.fullmatch(field) for field in fields[1:]):
+            raise StageError(f"line {number}: non-integer field")
+        values = [int(field) for field in fields[1:]]
+        if gpu is not None:
+            raise StageError(f"line {number}: row after the gpu row")
         if fields[0] == "frame":
             if len(values) != 2 + len(SPANS):
                 raise StageError(f"line {number}: frame row needs {2 + len(SPANS)} fields")
@@ -77,6 +81,8 @@ def parse(text):
 
 def attribute(text, warmup_frames=1):
     """Per-span median, p95 and total over the steady frames, and the pacing stage."""
+    if warmup_frames < 0:
+        raise StageError("warmup frames must not be negative")
     frames, gpu = parse(text)
     steady = frames[warmup_frames:]
     if not steady:

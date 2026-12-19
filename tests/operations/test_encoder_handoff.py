@@ -431,13 +431,23 @@ class StageAttributionTests(unittest.TestCase):
                           ("frame\t0\t0\t1\t1\n", "frame row needs"),
                           ("frame\t0\t0\t1\t-1\t1\t1\t1\n", "negative span"),
                           ("frame\t0\t0\tx\t1\t1\t1\t1\n", "non-integer"),
+                          ("frame\t0\t0\t+1\t1\t1\t1\t1\n", "non-integer"),
+                          ("frame\t0\t0\t1_0\t1\t1\t1\t1\n", "non-integer"),
                           ("stage\t0\n", "unknown row"),
                           (_stage_rows([(0,) * 5], gpu=(0,) * 8) + "gpu\t" + "\t".join("0" * 8) + "\n",
-                           "second gpu row")):
+                           "row after the gpu row"),
+                          (_stage_rows([(0,) * 5], gpu=(0,) * 8) + "frame\t1\t0\t0\t0\t0\t0\t0\n",
+                           "row after the gpu row")):
             with self.subTest(why=why), self.assertRaisesRegex(stages.StageError, why):
                 stages.attribute(text, warmup_frames=0)
         with self.assertRaisesRegex(stages.StageError, "no frames after warmup"):
             stages.attribute(_stage_rows([(0,) * 5]))
+        with self.assertRaisesRegex(stages.StageError, "must not be negative"):
+            stages.attribute(_stage_rows([(0,) * 5] * 2), warmup_frames=-1)
+
+    def test_negative_pts_accepted(self):
+        text = "frame\t0\t-3003\t0\t0\t0\t0\t0\nframe\t1\t0\t1\t1\t1\t1\t1\n"
+        self.assertEqual(stages.attribute(text)["steady_frames"], 1)
 
 
 if __name__ == "__main__":

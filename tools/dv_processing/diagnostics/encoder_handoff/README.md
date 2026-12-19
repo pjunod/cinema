@@ -60,7 +60,7 @@ Use one matched encoder pair at a time, either streaming NVENC against CUDA with
 
 ## Stage attribution on a node
 
-Every window the helper runs writes `frame_stages.tsv` next to `stages.tsv` in its private evidence directory. Like `stages.tsv`, it is diagnostic only and nothing reads it back to decide anything. Each `frame` row gives five wall-clock spans in microseconds:
+Every window the helper runs writes its own `frame_stages.tsv` in its private evidence directory, with frames numbered from 0 in that window; in a multi-window run the first window's file sits next to `stages.tsv`. Like `stages.tsv`, it is diagnostic only and nothing reads it back to decide anything. Each `frame` row gives five wall-clock spans in microseconds:
 
 | Span | Thread | Meaning |
 |---|---|---|
@@ -70,7 +70,7 @@ Every window the helper runs writes `frame_stages.tsv` next to `stages.tsv` in i
 | `gpu_wait` | writer | Waiting for this frame's download to complete |
 | `write` | writer | The blocking NUT write into the encoder's pipe. This is the encoder's consumption rate |
 
-A closing `gpu` row gives composition's four GPU pass totals and how many timer queries the GPU answered. The two threads overlap, so the slower one sets the pace. `handoff_stages.attribute()` excludes the first frame and reports each span's median, p95 and total. A render thread whose median handoff is at least 10% of its cycle is paced by the writer. The pacing stage is then the larger of `gpu_wait` and `write`; otherwise it is the larger of `between` and `submit`. These are spans inside one process. They do not measure bus traffic or encoder internals, and a large `write` says the encoder side (repack, upload, encode) is slower without saying which part.
+A closing `gpu` row gives composition's four GPU pass totals over that window and how many timer queries the GPU answered. The two threads overlap, so the slower one sets the pace. `handoff_stages.attribute()` excludes the first frame and reports each span's median, p95 and total. A render thread whose median handoff is at least 10% of its cycle is paced by the writer. The pacing stage is then the larger of `gpu_wait` and `write`; otherwise it is the larger of `between` and `submit`. These are spans inside one process. They do not measure bus traffic or encoder internals, and a large `write` says the encoder side (repack, upload, encode) is slower without saying which part.
 
 ## Historical host-stage runs
 
@@ -88,7 +88,7 @@ Each candidate needs a proof on the node before any prototype work.
 
 ## What the lab runs established
 
-On lab3 (Intel iGPU, VA-API, pinned Jellyfin encoder, synthetic 4K FEL window), the `fel-streaming-vaapi` baseline ran three or more repeats with one and two streams, on December 13 and again on December 19 with `frame_stages.tsv`. In all 18 streams of December 19 the producer was paced by the encoder pipe. The helper needed about 12–20 ms per frame and then waited 33–250 ms on the NUT write. Fed from a file, the encoder side cost about 10 ms per frame to read, 6 ms to repack, 31 ms to `hwupload` (CPU) and 65 ms to encode (waiting on the hardware at `-async_depth 1`). So the stages a device-resident handoff removes are a large share of the frame time but not most of it. The receipts are in the Hades comparison handoff, `section-5.6/hardware-20261213` and `section-5.6/hardware-20261219`. These are bounds from a shared, loaded host, not a gain claim.
+On lab3 (Intel iGPU, VA-API, pinned Jellyfin encoder, synthetic 4K FEL window), the `fel-streaming-vaapi` baseline ran three or more repeats with one and two streams, on December 13 and again on December 19 (UTC receipt dates) with `frame_stages.tsv`. In all 18 streams of the December 19 runs the producer was paced by the encoder pipe. The helper needed about 12–20 ms per frame and then waited 33–250 ms on the NUT write. Fed from a file, the encoder side cost about 10 ms per frame to read, 6 ms to repack, 31 ms to `hwupload` (CPU) and 65 ms to encode (waiting on the hardware at `-async_depth 1`). So the stages a device-resident handoff removes are a large share of the frame time but not most of it. The receipts are in the Hades comparison handoff, `section-5.6/hardware-20261213` and `section-5.6/hardware-20261219`. These are bounds from a shared, loaded host, not a gain claim.
 
 ## Evidence still needed
 

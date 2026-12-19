@@ -61,7 +61,7 @@ static int64_t stage_started_us;
 // The writer thread writes the frame rows and the main thread the closing gpu
 // row after joining it. Nothing reads them back to decide anything.
 static FILE *frame_stage_output;
-static int64_t frame_stage_mark_us, frame_render_started_us;
+static int64_t frame_stage_mark_us, frame_render_started_us, frame_stage_carried_us;
 
 // The daemon reads these optional diagnostics even if the window is refused.
 // Flush each mark while its stage is still observable.
@@ -382,6 +382,26 @@ static void write_frame_stages(int frame, int64_t pts, int64_t between_us, int64
           (long long)gpu_wait_us, (long long)write_us);
   fflush(frame_stage_output);
 }
+// End a window's frame_stages.tsv with composition's GPU pass times over that
+// window (v_luma, v_chroma, luma, chroma, each as total ns and answered
+// queries), then close it. The writer must be idle.
+static void finish_frame_stages(void) {
+  if (!frame_stage_output)
+    return;
+  if (!base_only && context.gpu) {
+    fel_compose_timing_drain(context.gpu);
+    fprintf(frame_stage_output, "gpu");
+    for (int k = 0; k < 4; k++) {
+      fprintf(frame_stage_output, "\t%llu\t%u",
+              (unsigned long long)fel_compose_gpu.timing_ns[k], fel_compose_gpu.timing_samples[k]);
+      fel_compose_gpu.timing_ns[k] = 0;
+      fel_compose_gpu.timing_samples[k] = 0;
+    }
+    fprintf(frame_stage_output, "\n");
+  }
+  fclose(frame_stage_output);
+  frame_stage_output = NULL;
+}
 static void *writer_main(void *unused) {
   (void)unused;
   pthread_mutex_lock(&writer_lock);
@@ -431,7 +451,8 @@ static void write_rgb(const uint8_t *rgb, size_t bytes, void *unused) {
   writer.frame = emitted;
   writer.between_us = frame_render_started_us - frame_stage_mark_us;
   writer.submit_us = handing - frame_render_started_us;
-  writer.handoff_us = handed - handing;
+  writer.handoff_us = handed - handing + frame_stage_carried_us;
+  frame_stage_carried_us = 0;
   frame_stage_mark_us = handed;
   writer.data = rgb;
   writer.buf = EXPORT_YUV10 ? dv_yuv10_context.frame_buf : NULL;
@@ -441,8 +462,14 @@ static void write_rgb(const uint8_t *rgb, size_t bytes, void *unused) {
   writer.pending = true;
   pthread_cond_broadcast(&writer_cond);
   pthread_mutex_unlock(&writer_lock);
-  if (!EXPORT_YUV10)
+  if (!EXPORT_YUV10) {
+    // This export waits for its own write; that wait is encoder pipe
+    // backpressure, counted in the next frame's handoff, not its decode.
     writer_wait_idle();
+    int64_t written = av_gettime_relative();
+    frame_stage_carried_us = written - handed;
+    frame_stage_mark_us = written;
+  }
 }
 static void writer_start(void) {
   dv_threads_live = true;
@@ -739,6 +766,8 @@ static bool run_advance(int64_t boundary) {
   need(fflush(stdout) == 0, "observations flush");
   need(fclose(timing_output) == 0, "close completed outputs");
   timing_output = NULL;
+  bool frame_stages = frame_stage_output != NULL;
+  finish_frame_stages();
   need(av_write_trailer(nut_output) >= 0, "NUT trailer");
   need(avio_closep(&nut_output->pb) >= 0, "NUT output close");
   avformat_free_context(nut_output);
@@ -773,6 +802,13 @@ static bool run_advance(int64_t boundary) {
   need(fputs(dv_gpu_runtime_line, stdout) >= 0, "window GPU runtime line");
   print_coded_inputs();
   open_nut(run_nuts[run_current]);
+  // Each window has its own frame rows; the first frame's decode span starts
+  // here, after the window turnover.
+  if (frame_stages)
+    frame_stage_output = fopen("frame_stages.tsv", "wx");
+  fel_compose_gpu.timing = frame_stage_output != NULL;
+  frame_stage_carried_us = 0;
+  frame_stage_mark_us = av_gettime_relative();
   return true;
 }
 static void render_pairs(void) {
@@ -1484,16 +1520,7 @@ int main(int argc, char **argv) {
   if (base_only) {
     base_gpu_close();
   } else {
-    if (frame_stage_output && context.gpu) {
-      // Composition's GPU pass times over the window: v_luma, v_chroma, luma,
-      // chroma, each as total ns and answered queries.
-      fel_compose_timing_drain(context.gpu);
-      fprintf(frame_stage_output, "gpu");
-      for (int k = 0; k < 4; k++)
-        fprintf(frame_stage_output, "\t%llu\t%u", (unsigned long long)fel_compose_gpu.timing_ns[k],
-                fel_compose_gpu.timing_samples[k]);
-      fprintf(frame_stage_output, "\n");
-    }
+    finish_frame_stages();
     gpu_close();
   }
   for (int k = 0; k < (base_only ? 1 : 2); k++) {
