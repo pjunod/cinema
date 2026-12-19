@@ -1428,9 +1428,16 @@ async fn decode_window(
     // The manager watches its own token. A lost heavy turn cancels only
     // this child, which must yield after the process and input have drained.
     interrupted(cancel)?;
-    let decoded = decoded.map_err(|_| failure("decode_failed"))?;
+    // The settled code stays `decode_failed`; the prefix (the child's own
+    // error, such as the wall limit, or its exit status) reaches only the
+    // node log, which is the one record of why the window was refused.
+    let decoded = decoded
+        .map_err(|error| StoreError::Task(format!("range decode: {error}: decode_failed")))?;
     if !decoded.status.success() {
-        return Err(failure("decode_failed"));
+        return Err(StoreError::Task(format!(
+            "range decode {}: decode_failed",
+            decoded.status
+        )));
     }
     let clock = observe_source_clock(
         &decoded.stderr,
@@ -2668,14 +2675,21 @@ mod tests {
         );
         assert!(!parent.is_cancelled());
 
-        // A failed decoder without preemption must still fail the range.
+        // A failed decoder without preemption must still fail the range, with
+        // its exit status kept for the node log ahead of the stable code.
         let failure = decode_window(&source, window, &root, "/usr/bin/false", &parent)
             .await
             .err()
             .expect("decoder reported an error");
         assert!(
-            matches!(&failure, StoreError::Task(code) if code == "decode_failed"),
+            matches!(&failure, StoreError::Task(message)
+                if message.starts_with("range decode exit status: 1")
+                    && message.ends_with(": decode_failed")),
             "{failure:?}"
+        );
+        assert_eq!(
+            crate::subtitle_translation::manager::safe_reason(&failure.to_string()),
+            "decode_failed"
         );
     }
 
