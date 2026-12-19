@@ -415,6 +415,13 @@ overrides (`compatible_hdr_base`, `force`) leave their own note instead of a
 mismatch. `plan_notes` is omitted entirely when the client and the server
 agreed, which is what it should be on every create once the fleet has moved.
 
+`POST /decision` accepts the same `overrides.compatible_hdr_base` as a viewer's
+per-title choice: the HDR10 base instead of Dolby Vision, for example to see a
+hybrid's own HDR10+. The decision then answers `delivered_dynamic_range: hdr10`
+for the copy or direct play it would otherwise have kept as Dolby Vision. A
+direct-play client reads the file without its Dolby Vision metadata, and a
+remux client sends the override again on create ([API.md](API.md) §7).
+
 `GET /api/v1/system` (admin) carries the fleet view under `plan_derivation`:
 
 | Counter | Reads as |

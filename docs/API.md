@@ -1836,6 +1836,17 @@ An unrecognized `present` value deserializes to `Unknown` and matches nothing
 rather than failing the whole document. Empty `containers` defaults to
 `mp4,webm,mov`; empty `audio` to `aac,mp3`.
 
+The body may also carry `"overrides": {"compatible_hdr_base": true}`, the same
+named override HLS create accepts ([PLAYBACK.md](PLAYBACK.md)). It is a
+per-title choice to play the HDR10-compatible base instead of Dolby Vision; for
+example, a hybrid's authored HDR10+ (`source.hdr10plus_authored`). It only
+lowers the plan. A copy or direct play that would keep Dolby Vision answers
+`preserve_dolby_vision: false`, `delivered_dynamic_range: "hdr10"` (or `"hlg"`)
+and the base's `delivered_hdr10plus`, and the server still picks the method. A
+plan that was not Dolby Vision, or a transcode, is unchanged apart from a
+`reasons` note. `caps` stays the device's own report. The shared-title decision
+ignores the override.
+
 `progressive_hevc_sample_entries` is an additive, bounded progressive
 packaging constraint. Missing or `null` preserves legacy behavior; `[]`
 explicitly admits no progressive HEVC sample entry. A present list contains at
