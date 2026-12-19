@@ -199,6 +199,7 @@ impl RenditionDir {
         cache_grant: crate::playback_cache::FiniteCacheReservation,
         compatibility: Option<crate::vodencode::FiniteSoftwareCompatibility>,
         trial: Option<crate::vodserve::finite_software::FiniteTrialRun>,
+        indexed_binding: Option<String>,
     ) -> Self {
         let output = owner.output();
         let producer = std::sync::Arc::new(
@@ -207,6 +208,7 @@ impl RenditionDir {
                 cache_grant,
                 compatibility,
                 trial,
+                indexed_binding,
             ),
         );
         Self {

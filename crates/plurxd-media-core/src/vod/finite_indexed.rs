@@ -33,6 +33,42 @@ pub(super) struct Candidate<'a> {
     pub(super) admission: &'a crate::vodencode::FiniteAdmissionRequest,
 }
 
+/// Sources the indexed producer failed on this boot, by key and the
+/// recipe/source binding core compiled. A failure after an effect, or a
+/// running indexed producer's own failure, records its pair here; requested
+/// retirement (dormant purge, cache pressure, an operator stop) never does.
+/// Routing then builds the legacy copy for that pair, which served the title
+/// before indexed routing existed. A changed source, init contract or
+/// executable compiles a different binding and qualifies again. The set is
+/// per boot: a restart forgets it, and the first request after it may fail
+/// once more before the legacy copy takes over.
+#[derive(Default)]
+pub(super) struct IndexedFailures(std::sync::Mutex<std::collections::HashSet<(String, String)>>);
+
+impl IndexedFailures {
+    pub(super) fn record(&self, key: &str, binding: &str) {
+        let mut failed = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if failed.insert((key.to_owned(), binding.to_owned())) {
+            tracing::warn!(
+                target: "plurxd::vodserve",
+                rendition = %key,
+                %binding,
+                "indexed AVC producer failed: this source builds the legacy copy until restart"
+            );
+        }
+    }
+
+    pub(super) fn contains(&self, key: &str, binding: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&(key.to_owned(), binding.to_owned()))
+    }
+}
+
 /// The node facts a route compiles against: observed by the caller, never by
 /// the rule itself, so the rule stays a pure function of its inputs plus the
 /// two directory observations it makes.
@@ -50,6 +86,7 @@ pub(super) struct NodeFacts<'a> {
     pub(super) used: ResourceVector,
     pub(super) executable: SoftwareAvcExecutable,
     pub(super) engine: FiniteEngineSnapshot,
+    pub(super) failures: &'a IndexedFailures,
 }
 
 /// The runtime projections a compile needs. Production asks the node's
@@ -220,6 +257,10 @@ async fn compile(
         input,
     )
     .map_err(|error| format!("compiling the indexed AVC command: {error}"))?;
+    let recipe_source_binding = hex::encode(binding);
+    if facts.failures.contains(key, &recipe_source_binding) {
+        return Err("the indexed producer already failed on this source this boot".into());
+    }
     let projected_metadata = finite_metadata::projected_requested_heap_bytes(
         recipe,
         Some(eligible.index),
@@ -265,7 +306,7 @@ async fn compile(
         rebound: None,
         rendition_id: key.to_owned(),
         generation_epoch: SoftwareVodRequest::INITIAL_GENERATION_EPOCH,
-        recipe_source_binding: hex::encode(binding),
+        recipe_source_binding,
         command,
         producer,
         sources: vec![FiniteSourceRequest {
@@ -402,6 +443,7 @@ pub(super) async fn build(
         used: accounting.used,
         executable,
         engine,
+        failures: &shared.indexed_failures,
     };
     let indexed = match route(&candidate, facts, &**runtime).await {
         Route::Indexed(indexed) => indexed,
@@ -441,7 +483,10 @@ pub(super) async fn build(
     {
         Ok(rendition) => Outcome::Built(rendition),
         Err(failure) if failure.before_effect => Outcome::Legacy(failure.message),
-        Err(failure) => Outcome::Failed(failure.message),
+        Err(failure) => {
+            shared.indexed_failures.record(key, &hex::encode(binding));
+            Outcome::Failed(failure.message)
+        }
     }
 }
 

@@ -22,7 +22,8 @@ The answer is one of three:
   sees no difference beyond the producer.
 - **Failed** — the indexed build was refused after an effect (a reservation,
   an installed owner). The request fails as any finite build does; nothing is
-  left half-owned for the legacy path to trip over.
+  left half-owned for the legacy path to trip over. The failure is recorded
+  for the source (see below), so the next request builds the legacy copy.
 
 ## The eligibility rule
 
@@ -51,6 +52,8 @@ request routes indexed only when all of these hold:
 - core compiles the one-entry command: `compile_indexed_one_entry` checks the
   index, plan, contract and executable again and refuses a package-bound
   (`linux_binding`) executable;
+- no indexed failure is recorded this boot for this key and the binding core
+  just compiled;
 - the complete compiled demand, metadata included, fits the admission
   capacity and occupancy sampled at the compile epoch
   (`ResourceCapacity::admits_occupied`, the capacity half of the ledger's
@@ -113,6 +116,43 @@ that directory is asked to retire, through the same dormant purge as any
 finite rendition. An indexed directory without that owner is left to core
 custody; the legacy unlink path never sees it.
 
+## A failed indexed build is not retried
+
+The only trace an indexed attempt leaves on disk is `<key>.ix1`, and closing
+removes it. Without another record, a source the indexed producer cannot
+handle would route indexed again on every request and fail each time, though
+the legacy copy served it before indexed routing existed.
+
+`IndexedFailures` (on the VOD shared state) is that record: a per-boot set of
+(key, recipe/source binding) pairs. Two events write it, both terminal
+failures of an indexed owner: a build refused after an effect
+(`Outcome::Failed`), and a running indexed producer's own failure (the
+finite producer's `fail`, which carries the binding only when it is
+indexed). Requested retirement (dormant purge, cache pressure, an operator
+stop) never writes it. The rule checks the set right after
+`compile_indexed_one_entry`, which is still effect-free, so the pair builds
+the legacy copy. A changed source, init contract or executable compiles a
+different binding and qualifies again, with no invalidation code. There is
+no flag, timer, retry count or expiry.
+
+The set is per boot: after a restart the first request for a bad source may
+fail once more. Keeping it across restarts would be a store change, left for
+when that shows up in practice.
+
+## Known limits
+
+- `finite_closing` is keyed by the bare key. While a same-boot `<key>.ix1`
+  closes, a request for that key is refused, the legacy copy included, until
+  the close finishes. The close is bounded, and after a restart the `.ix1`
+  rule routes the key to legacy at once. Keying closing state by output
+  identity (key and output kind) is its own change: about twenty sites read
+  that map, and pressure eviction treats a closing key as ownership.
+- A same-boot `<key>.ix1` with no finite owner and no closing entry is listed
+  by cache pressure but never evicted. That state means an owner vanished
+  without closing, a custody defect to fix where it happens. The key routes
+  legacy, so the title stays playable, and reboot disposal reclaims the
+  bytes.
+
 ## Rollback
 
 A release that routes indexed copies writes `<key>.ix1` under custody. Only
@@ -127,7 +167,9 @@ fixed planner answers: an eligible request routes indexed with
 `recipe_source_binding == hex(binding)`; a pre-created `base/<key>`, a
 retained `base/<key>.ix1`, a two-entry plan, a malformed contract and a demand
 beyond the sampled capacity each keep the legacy copy, and none creates
-`base/<key>` or `base/<key>.ix1`. It also pins the storage reservation to one
+`base/<key>` or `base/<key>.ix1`. A recorded failure for the compiled
+(key, binding) keeps the legacy copy, while a failure recorded for another
+binding of the same key does not. It also pins the storage reservation to one
 media file plus small fixed objects.
 
 The Linux cluster integration cases in `vod/tests/finite_software.rs` use the
@@ -137,6 +179,11 @@ Through `build_rendition_with_storage`, an eligible copy refused before any
 effect (by the zero operator cache budget in the tail on a node with a native
 root, by the root probe on the fixture's root-less runtime) and a request with
 a retained `<key>.ix1` each get a legacy copy in the same call.
+
+No test builds an indexed rendition end to end: that needs a delegated
+contained producer root, which test hosts lack, just as for the encoded
+finite producer. `Built` is covered by the rule's tests and the tail's
+refusal by the stale-epoch case.
 
 `cache_budget.rs` tests map `<64 hex>.ix1` to its key and show pressure never
 unlinks an indexed directory without its finite owner.

@@ -191,8 +191,15 @@ impl FiniteBuildSlot<'_> {
         cache_grant: crate::playback_cache::FiniteCacheReservation,
         compatibility: Option<crate::vodencode::FiniteSoftwareCompatibility>,
         trial: Option<super::finite_software::FiniteTrialRun>,
+        indexed_binding: Option<String>,
     ) -> RenditionDir {
-        let mut dir = RenditionDir::from_finite_producer(owner, cache_grant, compatibility, trial);
+        let mut dir = RenditionDir::from_finite_producer(
+            owner,
+            cache_grant,
+            compatibility,
+            trial,
+            indexed_binding,
+        );
         let output = dir.finite_output().expect("fresh finite output");
         let producer = dir
             .finite_producer()

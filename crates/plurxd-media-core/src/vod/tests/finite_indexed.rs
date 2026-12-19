@@ -4,7 +4,7 @@
 //! are shared with the Linux integration cases in `tests/finite_software.rs`,
 //! which drive the same requests through the real build tail.
 
-use super::{route, Candidate, NodeFacts, NodePlanner, Route};
+use super::{route, Candidate, IndexedFailures, NodeFacts, NodePlanner, Route};
 use super::{Recipe, SegmentPlan};
 use plurx_core::adaptive_resources::runtime::finite_vod::{
     FiniteEngineSnapshot, FiniteNativePlan, SoftwareAvcCommand, SoftwareAvcExecutable,
@@ -151,6 +151,10 @@ fn facts(base: &Path) -> NodeFacts<'_> {
     fixed_facts(base, base, 1, capacity, used)
 }
 
+/// No indexed failure recorded: the facts every fixture starts from.
+static NO_FAILURES: std::sync::LazyLock<IndexedFailures> =
+    std::sync::LazyLock::new(IndexedFailures::default);
+
 /// Node facts with a fixed executable and loader snapshot, so a request
 /// compiles without capturing the host's FFmpeg.
 pub(in crate::vodserve) fn fixed_facts<'a>(
@@ -181,6 +185,7 @@ pub(in crate::vodserve) fn fixed_facts<'a>(
             None,
         )
         .expect("fixture engine fence"),
+        failures: &NO_FAILURES,
     }
 }
 
@@ -251,6 +256,53 @@ async fn eligible_one_entry_copy_routes_indexed_with_its_command_binding() {
     };
     assert_eq!(again.binding, indexed.binding);
     // Routing observes; it never creates either output directory.
+    assert!(!base.join(KEY).exists());
+    assert!(!base.join(format!("{KEY}.ix1")).exists());
+}
+
+/// A source the indexed producer failed on this boot builds the legacy copy,
+/// which served it before indexed routing; a failure recorded for another
+/// binding of the same key (a changed source or contract) does not.
+#[tokio::test]
+async fn a_recorded_indexed_failure_routes_that_source_legacy_and_creates_nothing() {
+    let root = tempfile::tempdir().expect("fixture root");
+    let base = root.path();
+    let binding = match route_fixture(base, &[1], &sealed_contract()).await {
+        Route::Indexed(indexed) => hex::encode(indexed.binding),
+        Route::Legacy(reason) => panic!("eligible copy kept the legacy copy: {reason}"),
+    };
+    let file = source_file(base);
+    let index = index_for(&file, &[1]);
+    let plan = plan_for(&index, &[1]);
+    let recipe = recipe_for(file, &sealed_contract());
+    let candidate = Candidate {
+        key: KEY,
+        recipe: &recipe,
+        index: Some(&index),
+        plan: &plan,
+        private: false,
+        ephemeral: false,
+        admission: &ADMISSION,
+    };
+
+    let other = IndexedFailures::default();
+    other.record(KEY, &"00".repeat(32));
+    let mut facts_other = facts(base);
+    facts_other.failures = &other;
+    assert!(
+        matches!(
+            route(&candidate, facts_other, &FixedPlanner).await,
+            Route::Indexed(_)
+        ),
+        "a failure of another binding must not refuse this source"
+    );
+
+    let failed = IndexedFailures::default();
+    failed.record(KEY, &binding);
+    let mut facts_failed = facts(base);
+    facts_failed.failures = &failed;
+    let reason = legacy_reason(route(&candidate, facts_failed, &FixedPlanner).await);
+    assert!(reason.contains("already failed on this source"), "{reason}");
     assert!(!base.join(KEY).exists());
     assert!(!base.join(format!("{KEY}.ix1")).exists());
 }

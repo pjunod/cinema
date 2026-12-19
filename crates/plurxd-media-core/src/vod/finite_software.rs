@@ -152,6 +152,10 @@ pub(crate) struct FiniteSoftwareProducer {
     // entry separately and transfers the exact original task handle here.
     driver_activated: AtomicBool,
     trial: Option<FiniteTrialRun>,
+    /// The recipe/source binding of an indexed producer, `None` for the
+    /// encoded one. A failure of this producer records it so routing builds
+    /// the legacy copy for that source (`finite_indexed::IndexedFailures`).
+    indexed_binding: Option<String>,
     installed_driver: Mutex<OriginalDriver>,
     collector_slot: std::sync::Mutex<
         Option<plurx_core::adaptive_resources::runtime::ordinary_finite_collector::OrdinarySlot>,
@@ -209,6 +213,7 @@ impl FiniteSoftwareProducer {
         cache_grant: crate::playback_cache::FiniteCacheReservation,
         compatibility: Option<crate::vodencode::FiniteSoftwareCompatibility>,
         trial: Option<FiniteTrialRun>,
+        indexed_binding: Option<String>,
     ) -> Self {
         Self {
             control: owner.control(),
@@ -225,6 +230,7 @@ impl FiniteSoftwareProducer {
             driver_change: Notify::new(),
             driver_activated: AtomicBool::new(false),
             trial,
+            indexed_binding,
             installed_driver: Mutex::new(OriginalDriver::NeverInstalled),
             collector_slot: std::sync::Mutex::new(None),
             #[cfg(all(test, feature = "cluster-integration-tests"))]
@@ -1529,6 +1535,7 @@ async fn build_tail(
     } = compiled;
     let successor_generation = handover.is_some();
     let encoded = request.encoded_process_marker;
+    let indexed_binding = (!encoded).then(|| request.recipe_source_binding.clone());
     // Reserve before the cleanup-map lock: global pressure calls back into
     // owners. No R/output IO exists while this borrowed await is pending.
     let reserved_cache = if handover
@@ -1819,7 +1826,13 @@ async fn build_tail(
     let application_lease = application_owner_bytes
         .map(|bytes| owner.take_application_lease(bytes))
         .transpose();
-    let dir = build_slot.install(owner, cache_grant, compatibility, trial_run);
+    let dir = build_slot.install(
+        owner,
+        cache_grant,
+        compatibility,
+        trial_run,
+        indexed_binding,
+    );
     let output = dir
         .finite_output()
         .expect("installed original finite output");
@@ -2520,6 +2533,9 @@ fn fail(
     cause: String,
 ) {
     producer.stage.store(FAILED, Release);
+    if let Some(binding) = producer.indexed_binding.as_deref() {
+        shared.indexed_failures.record(&rendition.key, binding);
+    }
     note_resource_phase(
         rendition,
         plurx_core::resource_observation::WorkPhase::Retiring,
