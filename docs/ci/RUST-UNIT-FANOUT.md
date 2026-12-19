@@ -596,7 +596,7 @@ a session asks for it with the `lane` label
 
 ## 10. Proposed: a faster archive and a wider fan-out
 
-[RUST-UNIT-BURST.md](RUST-UNIT-BURST.md); the VM build is §5c.
+[RUST-UNIT-BURST.md](RUST-UNIT-BURST.md); the VM build is §5c. After a loss: its §7.
 
 ## Execution log
 
