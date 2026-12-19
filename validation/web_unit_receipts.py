@@ -65,7 +65,9 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # private mktemp directory.
 # Playback info also runs android-test's Kotlin compiler out of process (one
 # GRADLE_OPTS line); no web command changes.
-MAKEFILE_SHA256 = 'f351dc4f876092aced271ed663b01ea1f19f65e48fd34be789db3de0be6bd563'
+# The HDR10+ delivered attribute adds tests/web/hdr10plus-delivered.test.js to
+# web-unit-check.
+MAKEFILE_SHA256 = 'abb355c684c69ba20b2279c59b36796ad501e60fca82877a1d59fd67f1dedbb4'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

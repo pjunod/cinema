@@ -200,6 +200,21 @@ class RendererCapability(unittest.TestCase):
             capable = mpv.native_dovi_capable("/chosen/mpv")
         return capable, run
 
+    def test_pipewire_output_is_read_from_the_driver_list(self):
+        listing = "Available audio outputs:\n  pipewire        PipeWire audio output\n  pulse           PulseAudio audio output\n"
+        with mock.patch.object(mpv.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, stdout=listing)) as run:
+            self.assertTrue(mpv.pipewire_output("/chosen/mpv"))
+        self.assertEqual(run.call_args.args[0], ["/chosen/mpv", "--no-config", "--ao=help"])
+        # mpv 0.34 has no PipeWire output; a failed or missing probe is not one.
+        for result in (subprocess.CompletedProcess([], 0, stdout="Available audio outputs:\n  pulse  PulseAudio\n"),
+                       subprocess.CompletedProcess([], 1, stdout=listing), OSError("missing"),
+                       subprocess.TimeoutExpired("mpv", 3)):
+            with self.subTest(result=result), mock.patch.object(
+                    mpv.subprocess, "run",
+                    **({"side_effect": result} if isinstance(result, Exception) else {"return_value": result})):
+                self.assertFalse(mpv.pipewire_output("/chosen/mpv"))
+
     def test_compiled_capability_marker_enables_native_dolby_vision(self):
         capable, run = self.probe("mpv v0.42.0\nList of enabled features: lua native-dovi-api-1 vulkan\n")
         self.assertTrue(capable)
@@ -336,7 +351,10 @@ class PrivateBuild(unittest.TestCase):
     def test_package_ships_only_the_frontend_and_depends_on_system_mpv(self):
         control = read("debian/control")
         depends = re.search(r"^Depends: (.*)$", control, re.M).group(1).split(", ")
-        self.assertIn("mpv", depends)
+        # The launcher drives mpv through user-data/ properties, which mpv
+        # 0.36 introduced; an older system mpv (Debian 12 ships 0.35.1)
+        # refuses the first set_property and every play exits 5.
+        self.assertIn("mpv (>= 0.36)", depends)
         recommends = re.search(r"^Recommends: (.*)$", control, re.M).group(1).split(", ")
         self.assertIn("plurx-cinema-jellyfin-runtime", recommends)
         self.assertNotIn("Built-Using:", control)

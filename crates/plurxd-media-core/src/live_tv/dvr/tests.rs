@@ -324,29 +324,12 @@ fn test_sink(
     delivered: Arc<AtomicU64>,
     metrics: Arc<LiveTvMetrics>,
 ) -> Arc<DvrSink> {
-    test_sink_at(
-        id,
-        PathBuf::from(format!("/unused/{id}")),
-        writer,
-        delivered,
-        metrics,
-    )
-}
-
-fn test_sink_at(
-    id: &str,
-    base: PathBuf,
-    writer: Box<dyn SinkWriter>,
-    delivered: Arc<AtomicU64>,
-    metrics: Arc<LiveTvMetrics>,
-) -> Arc<DvrSink> {
-    test_sink_attempt_at(id, 1, base, writer, delivered, metrics)
+    test_sink_attempt_at(id, 1, writer, delivered, metrics)
 }
 
 pub(super) fn test_sink_attempt_at(
     id: &str,
     attempt: i64,
-    base: PathBuf,
     writer: Box<dyn SinkWriter>,
     delivered: Arc<AtomicU64>,
     metrics: Arc<LiveTvMetrics>,
@@ -360,7 +343,6 @@ pub(super) fn test_sink_attempt_at(
         title: id.to_owned(),
         attempt,
         window: (now - 60, now + 60),
-        base,
         writer: std::sync::Mutex::new(None),
         writer_task: OriginalTask::default(),
         bytes: AtomicU64::new(0),
@@ -468,7 +450,6 @@ async fn capture_service_tracks_original_write_slack_and_masks_retiring_queue() 
     let sink = test_sink_attempt_at(
         "service",
         2,
-        PathBuf::from("/unused/service"),
         Box::new(writer),
         Arc::new(AtomicU64::new(0)),
         Arc::new(LiveTvMetrics::default()),
@@ -697,7 +678,6 @@ async fn recovery_preserves_one_durable_sink_failure_without_worker_lost() {
     let failing = test_sink_attempt_at(
         &row.id,
         1,
-        PathBuf::from(format!("/unused/{}", row.id)),
         Box::new(FailingWriter),
         Arc::clone(&delivered),
         Arc::clone(&metrics),
@@ -1963,9 +1943,8 @@ async fn stop_waits_for_the_writer_and_never_concatenates_an_unsettled_attempt()
         .await
         .expect("attempt fixture");
     let (writer, reader) = tokio::io::duplex(1);
-    let sink = test_sink_at(
+    let sink = test_sink(
         "settling",
-        base.clone(),
         Box::new(writer),
         Arc::new(AtomicU64::new(0)),
         Arc::new(LiveTvMetrics::default()),
@@ -2011,7 +1990,6 @@ async fn finalization_fences_a_later_retry_and_joins_every_attempt_before_assemb
     let first = test_sink_attempt_at(
         "retried",
         1,
-        base.clone(),
         Box::new(MemoryWriter::default()),
         Arc::clone(&delivered),
         Arc::clone(&metrics),
@@ -2027,7 +2005,6 @@ async fn finalization_fences_a_later_retry_and_joins_every_attempt_before_assemb
     let second = test_sink_attempt_at(
         "retried",
         2,
-        base.clone(),
         Box::new(blocked_writer),
         Arc::clone(&delivered),
         metrics,

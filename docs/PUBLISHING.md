@@ -8,7 +8,7 @@ yours*. Building them for yourself is already covered where they live:
 those stop, at the archive, and ends at a review queue.
 
 > **The one fact that decides everything below: App Review cannot reach your
-> server.** A reviewer sits on Apple's or Google's network and opens plurx to a
+> server.** A reviewer sits on Apple's or Google's network and opens Cinema to a
 > connect screen asking for a host they can't route to. Almost every rejection
 > risk in this document is a restatement of that sentence. Solve it first
 > (§1); the build mechanics are the easy part.
@@ -41,7 +41,7 @@ Forgejo runner on the signing Mac as the distribution identity owner. Use
 `self-hosted`, `macOS`, `ARM64`, and `mobile-release`. General Apple CI runners
 lack the owner's Xcode session. Reserve `mobile-release` for the signing Mac.
 Install Ansible, Xcode/XcodeGen, Java, Android SDK and fastlane. Keep an
-authenticated plurx clone. The publisher fetches its `origin/main`.
+authenticated Cinema clone. The publisher fetches its `origin/main`.
 
 Create a private shell environment file at
 `~/.config/plurx/mobile-channels.env` under that account, readable only by its
@@ -253,8 +253,8 @@ fails the play.
 ## When the controller cannot run the play
 
 Everything above assumes Ansible works on the macOS controller. When it does
-not, `scripts/ship-physical` puts a plurx build on the attached hardware
-without it. It is deliberately narrower than the playbook: plurx only — no
+not, `scripts/ship-physical` puts a Cinema build on the attached hardware
+without it. It is deliberately narrower than the playbook: Cinema only — no
 Curator, no Runner — no controller inventory, and no App Store Connect upload.
 TestFlight remains an Ansible-only path.
 
@@ -312,7 +312,7 @@ Three ways out, in increasing order of effort:
 
 **Internal TestFlight only.** Testers you add by Apple ID under your own
 account (up to 100) get builds with **no review at all**. They have their own
-plurx server or access to yours, so the problem evaporates. If the audience is
+Cinema server or access to yours, so the problem evaporates. If the audience is
 you, family, and a handful of friends, stop reading at §2 — this is the whole
 answer, and it costs one $99/yr membership.
 
@@ -337,7 +337,7 @@ show a stranger — the Blender open movies (*Big Buck Bunny*, *Sintel*, *Tears
 of Steel*, *Cosmos Laundromat*) are the standard choice, CC-BY, and they're
 real H.264/HEVC files with proper metadata so the library actually looks like a
 library. Add a couple of large MKVs if you want the reviewer to see the
-transcode path work. Do **not** point a reviewer at your own library: plurx is
+transcode path work. Do **not** point a reviewer at your own library: Cinema is
 a player for media you already have, which is fine, but a reviewer browsing a
 wall of scene releases is an invitation to a
 [5.2](https://developer.apple.com/app-store/review/guidelines/#intellectual-property)
@@ -346,7 +346,7 @@ intellectual-property rejection that no appeal will fix.
 **How to read a rejection here:** "we were unable to sign in" or "the app
 displayed no content" is a 2.1, not a judgement on the app. The usual fix is
 the same binary resubmitted with working credentials and a sentence in the
-review notes explaining that plurx is a client for a server the user hosts.
+review notes explaining that Cinema is a client for a server the user hosts.
 A 4.2 (minimum functionality) or 5.2 rejection is a different animal and means
 the listing or the demo content needs rethinking — Infuse, VLC, and Swiftfin
 all ship on the App Store, so the *category* is not the problem.
@@ -444,7 +444,7 @@ the demo server (§1) starts mattering.
 Everything in §2 stays true; a public submission adds paperwork. Each of these
 blocks the "Submit for Review" button:
 
-**Privacy nutrition label** (App Store Connect → App Privacy). plurx collects
+**Privacy nutrition label** (App Store Connect → App Privacy). Cinema collects
 nothing — no analytics, no crash reporting, no third-party SDKs — so this is
 "Data Not Collected" all the way down. Answer it honestly and it takes two
 minutes; the label is separate from, and must agree with, the privacy manifest
@@ -456,7 +456,7 @@ valid privacy policy. A **support URL** is required too; a GitHub issues page
 counts.
 
 **Age rating** — answer the questionnaire for the app's *own* content, not for
-what a user might load into their server. plurx ships no content.
+what a user might load into their server. Cinema ships no content.
 
 **Screenshots.** Apple's required set changes; check what App Store Connect
 asks for at upload time. As of now that's one 6.9" iPhone set (1290×2796 or
@@ -501,7 +501,7 @@ target had nowhere to get an icon from.
 alternative — it covers unqualified hostnames, `.local` names, RFC1918
 addresses, link-local, and IPv6 ULA. What it does not cover is Tailscale's
 `100.64/10` CGNAT range or a plain-HTTP server behind a custom domain, both
-normal plurx deployments. And the two keys are mutually exclusive in practice:
+normal Cinema deployments. And the two keys are mutually exclusive in practice:
 on iOS 10+ the presence of `NSAllowsLocalNetworking` makes
 `NSAllowsArbitraryLoads` be ignored entirely. So the broad exception stays, and
 the justification goes in the review notes (§3). Reviewers accept this for

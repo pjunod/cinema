@@ -87,7 +87,7 @@ internal val stageInsets: WindowInsets
     @Composable get() = WindowInsets.systemBars.union(WindowInsets.displayCutout)
 
 @Composable
-private fun Modifier.edgePadding(sides: WindowInsetsSides): Modifier = windowInsetsPadding(stageInsets.only(sides))
+internal fun Modifier.edgePadding(sides: WindowInsetsSides): Modifier = windowInsetsPadding(stageInsets.only(sides))
 
 /** What is playing: the same words and chips wherever a docked stage writes them. */
 @Composable
@@ -99,6 +99,8 @@ internal fun DockHeading(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
     hasFacts: Boolean,
+    /** A switch for the whole dock, at the end of the title's line. */
+    action: PlayerOption? = null,
     facts: @Composable () -> Unit,
 ) {
     val chrome = VideoChrome
@@ -108,6 +110,7 @@ internal fun DockHeading(
             DockClose(onClose, Modifier.offset(x = (-12).dp))
             DockTitle(title, MaterialTheme.typography.titleLarge, Modifier.weight(1f).offset(x = (-8).dp))
             if (wide && hasFacts) DockChips(Modifier.padding(start = 16.dp).widthIn(max = 400.dp), Alignment.End, facts)
+            action?.let { DockOption(it, Modifier.padding(start = 8.dp).widthIn(min = 72.dp)) }
         }
         // Everything under the title yields before the controls do.
         Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -170,29 +173,33 @@ internal fun DockOptions(options: List<PlayerOption>, modifier: Modifier = Modif
     val chrome = VideoChrome
     // No gaps: seven options at a small clamshell's width leave none to spare.
     Row(modifier.widthIn(max = 560.dp).fillMaxWidth()) {
-        options.forEach { option ->
-            Column(
-                option.modifier
-                    .weight(1f)
-                    .heightIn(min = DockTarget)
-                    .tvFocusRing(MaterialTheme.shapes.medium)
-                    .clickable(role = Role.Button, onClick = option.onClick)
-                    .padding(vertical = 4.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
-            ) {
-                Icon(option.icon, contentDescription = option.description, tint = chrome.text)
-                Text(
-                    option.label,
-                    color = chrome.muted,
-                    style = MaterialTheme.typography.labelMedium,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.testTag("player-option-label").clearAndSetSemantics {},
-                )
-            }
-        }
+        options.forEach { option -> DockOption(option, Modifier.weight(1f)) }
+    }
+}
+
+@Composable
+internal fun DockOption(option: PlayerOption, modifier: Modifier = Modifier) {
+    val chrome = VideoChrome
+    Column(
+        option.modifier
+            .then(modifier)
+            .heightIn(min = DockTarget)
+            .tvFocusRing(MaterialTheme.shapes.medium)
+            .clickable(role = Role.Button, onClick = option.onClick)
+            .padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+    ) {
+        Icon(option.icon, contentDescription = option.description, tint = chrome.text)
+        Text(
+            option.label,
+            color = chrome.muted,
+            style = MaterialTheme.typography.labelMedium,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.testTag("player-option-label").clearAndSetSemantics {},
+        )
     }
 }
 
@@ -208,6 +215,11 @@ internal fun DockedTransport(
     timeline: @Composable (touchHeight: Dp) -> Unit,
     buttons: @Composable (scale: Float) -> Unit,
     notice: @Composable () -> Unit,
+    /** Half folded on a table, the touchpad in place of the timeline and buttons (PlayerTouchpad.kt). */
+    pad: (@Composable (Modifier) -> Unit)? = null,
+    thinTimeline: @Composable (Modifier) -> Unit = {},
+    /** Over the picture while a seek is pending, half folded on a table. */
+    preview: (@Composable (Modifier) -> Unit)? = null,
 ) {
     if (stage is PlayerStage.Cover) {
         ShortTransport(title, onClose, options, timeline, buttons, notice, stage.dockModifier())
@@ -215,6 +227,11 @@ internal fun DockedTransport(
     }
     val width = if (stage is PlayerStage.Companion) stage.splitStart else window.width
     val margin = dockMargin(width)
+    if (stage is PlayerStage.Tabletop) preview?.let { it(Modifier.fillMaxWidth().height(stage.pictureBottom)) }
+    if (stage is PlayerStage.Tabletop && pad != null) {
+        TouchpadDock(stage, margin, width >= WideDock, heading, thinTimeline, pad, options)
+        return
+    }
     Box(Modifier.fillMaxSize()) {
         if (stage is PlayerStage.Tabletop && stage.headingAboveHinge) {
             heading(
