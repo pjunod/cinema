@@ -202,6 +202,25 @@ async fn shutdown(pair: Pair) {
     raft.shutdown().await.expect("drain the embedded voter");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subtitle_scan_hint_without_requests_is_empty_on_both_stores() {
+    let root = tempfile::tempdir().expect("fixture directory");
+    let pair = pair(root.path()).await;
+    for store in [
+        &pair.sqlite as &dyn BackgroundJobStore,
+        &pair.replica as &dyn BackgroundJobStore,
+    ] {
+        // Outside the maintenance turn, the replica must actually prepare
+        // the query against the installed source and translation views.
+        let deferred = store
+            .scans_behind_subtitles(&[1, 2], "node-a", 40_000)
+            .await
+            .expect("read scan contention");
+        assert!(deferred.is_empty());
+    }
+    shutdown(pair).await;
+}
+
 async fn scenario(root: &Path) {
     let pair = pair(root).await;
     let fragment = JobKind::FragmentIndexBuild;

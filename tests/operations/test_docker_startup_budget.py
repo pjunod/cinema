@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -14,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/validate-docker-startup-budget"
 CHECKER = runpy.run_path(str(SCRIPT))
 BudgetError = CHECKER["BudgetError"]
+# run_path returns a copy; patch what the functions actually resolve.
+CHECKER_GLOBALS = CHECKER["validate_writable_roots"].__globals__
 
 
 def compose_document(
@@ -33,6 +36,193 @@ def compose_document(
             }
         }
     }
+
+
+class WritableRootPreflightTests(unittest.TestCase):
+    def setUp(self):
+        # Cleanups run last-in first-out, so a test's own chmod restore runs
+        # before the temporary tree is removed.
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        # Container uid 0 can write anything, so a test run as root (CI) owns
+        # its fixtures as an ordinary uid instead of the real one.
+        self.as_root = os.getuid() == 0
+        self.uid = 4242 if self.as_root else os.getuid()
+        self.gid = 4242 if self.as_root else os.getgid()
+        self.local = mock.patch.dict(CHECKER_GLOBALS, {"engine_shares_host_ownership": lambda: True})
+        self.local.start()
+        self.addCleanup(self.local.stop)
+
+    def service(self, source: Path, *, user: str | None = None, target: str = "/var/lib/plurx", **extra):
+        service = {
+            "environment": {},
+            "volumes": [{"type": "bind", "source": str(source), "target": target}],
+            **extra,
+        }
+        if user is not None:
+            service["user"] = user
+        return service
+
+    def check(self, service):
+        CHECKER["validate_writable_roots"](service)
+
+    def mkdir(self, path: Path, mode: int = 0o700) -> Path:
+        path.mkdir()
+        if self.as_root:
+            os.chown(path, self.uid, self.gid)
+        path.chmod(mode)
+        return path
+
+    def test_missing_data_directory_is_refused_with_the_create_command(self):
+        missing = self.root / "srv-plurx"
+        with self.assertRaises(BudgetError) as raised:
+            self.check(self.service(missing, user=f"{self.uid}:{self.gid}"))
+        message = str(raised.exception)
+        self.assertIn("does not exist", message)
+        self.assertIn(f"sudo install -d -o {self.uid} -g {self.gid} {missing}", message)
+        self.assertFalse(missing.exists())
+
+    def test_data_directory_not_writable_by_puid_is_refused_with_the_chown(self):
+        # Docker used to create a missing source root-owned 0755; model it as a
+        # directory owned by someone other than the container uid.
+        data = self.root / "data"
+        self.mkdir(data, 0o755)
+        other = self.uid + 1
+        with self.assertRaises(BudgetError) as raised:
+            self.check(self.service(data, user=f"{other}:{other}"))
+        message = str(raised.exception)
+        self.assertIn(f"owned by {self.uid}:{self.gid} mode 0755", message)
+        self.assertIn(f"sudo chown -R {other}:{other} {data}", message)
+
+    def test_owner_without_write_bits_gets_chmod_not_chown(self):
+        data = self.root / "data"
+        self.mkdir(data, 0o555)
+        self.addCleanup(data.chmod, 0o755)
+        with self.assertRaises(BudgetError) as raised:
+            self.check(self.service(data, user=f"{self.uid}:{self.gid}"))
+        self.assertIn(f"sudo chmod u+rwx {data}", str(raised.exception))
+        self.assertNotIn("chown", str(raised.exception))
+
+    def test_writable_data_directory_passes(self):
+        data = self.root / "data"
+        self.mkdir(data, 0o700)
+        self.check(self.service(data, user=f"{self.uid}:{self.gid}"))
+
+    def test_group_write_through_pgid_or_numeric_group_add_passes(self):
+        data = self.root / "data"
+        self.mkdir(data, 0o770)
+        other = self.uid + 1
+        self.check(self.service(data, user=f"{other}:{self.gid}"))
+        self.check(self.service(data, user=f"{other}:{other}", group_add=[str(self.gid)]))
+        data.chmod(0o750)
+        with self.assertRaises(BudgetError):
+            self.check(self.service(data, user=f"{other}:{self.gid}"))
+
+    def test_identities_host_modes_cannot_judge_check_existence_only(self):
+        data = self.root / "data"
+        self.mkdir(data, 0o700)
+        other = self.uid + 1
+        for service in (
+            self.service(data),
+            self.service(data, user="plurx"),
+            self.service(data, user=f"{other}:{other}", group_add=["media"]),
+        ):
+            with self.subTest(service=service):
+                self.check(service)
+        with self.assertRaises(BudgetError) as raised:
+            self.check(self.service(self.root / "missing"))
+        self.assertNotIn("sudo install -d " + str(self.root), str(raised.exception))
+
+    def test_posix_acl_leaves_ownership_to_the_kernel(self):
+        data = self.root / "data"
+        self.mkdir(data, 0o700)
+        other = self.uid + 1
+        with mock.patch.dict(CHECKER_GLOBALS, {"has_posix_acl": lambda path: True}):
+            self.check(self.service(data, user=f"{other}:{other}"))
+
+    def test_uninspectable_source_warns_instead_of_refusing(self):
+        data = self.root / "data"
+        with mock.patch.object(Path, "stat", side_effect=PermissionError("denied")):
+            self.check(self.service(data, user=f"{self.uid}:{self.gid}"))
+
+    def test_a_file_or_dangling_symlink_is_refused(self):
+        data = self.root / "data"
+        data.write_text("")
+        with self.assertRaisesRegex(BudgetError, "is not a directory"):
+            self.check(self.service(data, user=f"{self.uid}:{self.gid}"))
+        link = self.root / "link"
+        link.symlink_to(self.root / "nowhere")
+        with self.assertRaisesRegex(BudgetError, "symlink to nothing"):
+            self.check(self.service(link, user=f"{self.uid}:{self.gid}"))
+
+    def test_engines_whose_ownership_differs_skip_the_host_check(self):
+        with mock.patch.dict(CHECKER_GLOBALS, {"engine_shares_host_ownership": lambda: False}):
+            self.check(self.service(self.root / "missing", user=f"{self.uid}:{self.gid}"))
+
+    def test_engine_detection_excludes_remote_desktop_rootless_and_userns(self):
+        self.local.stop()
+        self.addCleanup(self.local.start)
+        detect = CHECKER["engine_shares_host_ownership"]
+
+        def engine(endpoint, info):
+            def run(command, **_):
+                out = endpoint if command[1] == "context" else json.dumps(info)
+                return subprocess.CompletedProcess(command, 0, stdout=out)
+            return run
+
+        rootful = {"OperatingSystem": "Ubuntu 24.04", "SecurityOptions": ["name=apparmor"]}
+        cases = (
+            ("unix:///var/run/docker.sock", rootful, True),
+            ("ssh://media1", rootful, False),
+            ("unix:///var/run/docker.sock", {"OperatingSystem": "Docker Desktop"}, False),
+            ("unix:///run/user/1000/docker.sock", {"SecurityOptions": ["name=rootless"]}, False),
+            ("unix:///var/run/docker.sock", {"SecurityOptions": ["name=userns"]}, False),
+        )
+        for endpoint, info, expected in cases:
+            with self.subTest(endpoint=endpoint, info=info), \
+                    mock.patch.dict(os.environ, {"DOCKER_HOST": "", "DOCKER_CONTEXT": ""}), \
+                    mock.patch.object(CHECKER["platform"], "system", return_value="Linux"), \
+                    mock.patch.object(CHECKER["subprocess"], "run", side_effect=engine(endpoint, info)):
+                self.assertEqual(detect(), expected)
+        with mock.patch.object(CHECKER["platform"], "system", return_value="Darwin"):
+            self.assertFalse(detect())
+
+    def test_cache_scratch_and_nested_roots_follow_their_deepest_bind(self):
+        user = f"{self.uid}:{self.gid}"
+        data = self.root / "data"
+        self.mkdir(data, 0o700)
+        cache_missing = self.root / "cache"
+        service = {
+            "user": user,
+            "environment": {"PLURX_CACHE_DIR": "/var/cache/plurx", "PLURX_DATA_DIR": "/var/lib/plurx/node1"},
+            "volumes": [
+                {"type": "bind", "source": str(data), "target": "/var/lib/plurx"},
+                {"type": "bind", "source": str(cache_missing), "target": "/var/cache/plurx"},
+            ],
+        }
+        with self.assertRaisesRegex(BudgetError, "PLURX_CACHE_DIR bind source .* does not exist"):
+            self.check(service)
+        self.mkdir(cache_missing, 0o700)
+        self.check(service)  # node1 is created by plurxd inside the writable data bind
+        data.chmod(0o500)
+        self.addCleanup(data.chmod, 0o700)
+        with self.assertRaisesRegex(BudgetError, "PLURX_DATA_DIR directory"):
+            self.check(service)
+
+    def test_named_volumes_and_read_only_binds_are_not_judged(self):
+        user = f"{self.uid}:{self.gid}"
+        self.check({"user": user, "volumes": [{"type": "volume", "source": "plurx-data", "target": "/var/lib/plurx"}]})
+        self.check({"user": user, "volumes": [{"type": "bind", "source": str(self.root / "missing"),
+                                               "target": "/var/lib/plurx", "read_only": True}]})
+
+    def test_the_preflight_runs_the_check_before_anything_changes(self):
+        document = compose_document(
+            volumes=[{"type": "bind", "source": str(self.root / "missing"), "target": "/var/lib/plurx"}]
+        )
+        document["services"]["plurxd"]["user"] = f"{self.uid}:{self.gid}"
+        with self.assertRaisesRegex(BudgetError, "does not exist"):
+            CHECKER["validate_document"](document)
 
 
 class DockerStartupBudgetTests(unittest.TestCase):

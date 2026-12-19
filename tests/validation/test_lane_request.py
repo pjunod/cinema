@@ -22,6 +22,14 @@ HEAVY = ("preflight", "worker_control_proof", "rust_units", "apple_compile")
 CHEAP = ("rust_compile", "web_compile", "android_compile")
 
 
+def AFFECTED(payload):
+    return True
+
+
+def UNAFFECTED(payload):
+    return False
+
+
 def event(action="label_updated", labels=("lane",), draft=False, body=""):
     return {"action": action, "number": 7,
             "pull_request": {"number": 7, "draft": draft, "body": body,
@@ -61,22 +69,38 @@ class RequestedCase(unittest.TestCase):
         self.assertFalse(requested(case))
 
     def test_scope_passes_surfaces_through_and_adds_the_request(self):
-        out = dict(line.split("=", 1) for line in scope(SCOPE_LINES, event()))
+        out = dict(line.split("=", 1) for line in scope(SCOPE_LINES, event(), AFFECTED))
         self.assertEqual(out["lane_requested"], "true")
         self.assertEqual((out["rust"], out["apple"], out["web_layout"]), ("true", "false", "true"))
         for output in ("preflight", "worker_control", "rust_units"):
             self.assertEqual(out[output], "true")
-        cheap = dict(line.split("=", 1) for line in scope(SCOPE_LINES, event("synchronized")))
+        cheap = dict(line.split("=", 1) for line in scope(SCOPE_LINES, event("synchronized"), AFFECTED))
         self.assertEqual(cheap["lane_requested"], "false")
         self.assertEqual({k: v for k, v in cheap.items() if k != "lane_requested"},
                          {k: v for k, v in out.items() if k != "lane_requested"})
 
-    def test_a_requested_run_always_selects_preflight_and_the_worker_proof(self):
+    def test_a_requested_run_always_selects_preflight(self):
         # The gate accepts skipped jobs; a scope that switched preflight off would
         # otherwise skip every job behind it and still go green.
-        lines = SCOPE_LINES + ["preflight=false", "worker_control=false", "rust_units=false"]
-        out = dict(line.split("=", 1) for line in scope(lines, event()))
-        self.assertEqual((out["preflight"], out["worker_control"], out["rust_units"]), ("true", "true", "true"))
+        lines = SCOPE_LINES + ["preflight=false", "worker_control=true", "rust_units=false"]
+        out = dict(line.split("=", 1) for line in scope(lines, event(), UNAFFECTED))
+        self.assertEqual((out["preflight"], out["rust_units"]), ("true", "true"))
+
+    def test_the_worker_proof_follows_its_inputs_not_the_upstream_line(self):
+        # The gate requires the proof exactly when this says `true`
+        # (validation/worker_control_scope.py; every uncertainty is `true`).
+        for upstream in ([], ["worker_control=true"], ["worker_control=false"]):
+            with self.subTest(upstream=upstream):
+                for selected, expected in ((AFFECTED, "true"), (UNAFFECTED, "false")):
+                    out = dict(line.split("=", 1) for line in scope(SCOPE_LINES + upstream, event(), selected))
+                    self.assertEqual(out["worker_control"], expected)
+        seen = []
+        scope(SCOPE_LINES, event(), lambda payload: seen.append(payload) or True)
+        self.assertEqual(seen, [event()])
+
+    def test_by_default_a_payload_without_shas_selects_the_worker_proof(self):
+        out = dict(line.split("=", 1) for line in scope(SCOPE_LINES, event()))
+        self.assertEqual(out["worker_control"], "true")
 
     def test_the_gate_requires_the_requested_preflight_and_structure_to_pass(self):
         self.assertIn('if [ "$PREFLIGHT_RESULT" != success ]', job_block("promotion_gate"))

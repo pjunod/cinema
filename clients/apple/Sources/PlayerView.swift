@@ -444,6 +444,35 @@ struct PlayerOverlayVisibility: Equatable {
 struct PlayerFrame: Equatable {
     var size: CGSize = .zero
     var safeTop: CGFloat = 0
+    /// The chrome is laid out inside the safe area while the panel is placed
+    /// in full-screen coordinates; these turn a panel edge into a chrome inset.
+    var safeBottom: CGFloat = 0
+    var safeTrailing: CGFloat = 0
+}
+
+extension View {
+    /// Reports the space this player is offered, never the size of what it
+    /// draws. Playback info is laid out from this frame, and the chrome it
+    /// insets can be taller than the room left beside the panel; measuring
+    /// the content would feed that overflow back as a larger frame, a larger
+    /// panel and more overflow, so the update never converged (the iPhone
+    /// froze on Info and the watchdog killed it on close). A clear layer
+    /// takes exactly the proposal, whatever the content does.
+    func reportsPlayerFrame(_ action: @escaping (PlayerFrame) -> Void) -> some View {
+        // The clear layer is the base and the player its overlay: a ZStack
+        // would size to its largest child and hand that back to the layer.
+        Color.clear
+            .onGeometryChange(for: PlayerFrame.self) { proxy in
+                PlayerFrame(size: CGSize(width: proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing,
+                                         height: proxy.size.height + proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom),
+                            safeTop: proxy.safeAreaInsets.top,
+                            safeBottom: proxy.safeAreaInsets.bottom,
+                            safeTrailing: proxy.safeAreaInsets.trailing)
+            } action: { action($0) }
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
+            .overlay(alignment: .topLeading) { self }
+    }
 }
 
 enum PlayerNaturalEndAction: Equatable {
@@ -759,6 +788,46 @@ enum DynamicRange {
         return digits.isEmpty ? nil : String(digits)
     }
 
+    /// Whether a delivered `"hdr10"` carries HDR10+ metadata, from the server's
+    /// `delivered_hdr10plus` / `sent_stream.video.hdr10plus`.
+    ///
+    /// A sibling of `deliveredDolbyVisionProfile`: the grade stays `"hdr10"`
+    /// for every control decision and this only decides the label.
+    enum HDR10PlusDelivery: String {
+        case copied
+        case carried
+        case generated
+        case notCarried = "not_carried"
+
+        /// The delivered picture has HDR10+ metadata.
+        var isCarried: Bool { self != .notCarried }
+    }
+
+    /// The typed answer, or nil for absent and for any string this client does
+    /// not know — an unknown word is "no answer", never a guess.
+    static func hdr10PlusDelivery(_ raw: String?) -> HDR10PlusDelivery? {
+        raw.flatMap { HDR10PlusDelivery(rawValue: $0.trimmingCharacters(in: .whitespaces).lowercased()) }
+    }
+
+    /// Short label for a delivered grade, composing the HDR10+ attribute:
+    /// `"hdr10"` with copied/carried/generated reads `HDR10+`; anything else is
+    /// `shortLabel`, so an absent attribute reproduces today's text.
+    static func deliveredShortLabel(_ grade: String, hdr10Plus: String?) -> String {
+        grade == hdr10 && hdr10PlusDelivery(hdr10Plus)?.isCarried == true ? "HDR10+" : shortLabel(grade)
+    }
+
+    /// `deliveredShortLabel` for sentences.
+    static func deliveredLongLabel(_ grade: String, hdr10Plus: String?) -> String {
+        grade == hdr10 && hdr10PlusDelivery(hdr10Plus)?.isCarried == true ? "HDR10+" : longLabel(grade)
+    }
+
+    /// Whether the source file itself is HDR10+, from its rich label (or a
+    /// coarse `hdr10plus`). The coarse grade alone cannot say.
+    static func sourceIsHDR10Plus(hdr: String?, hdrFormat: String?) -> Bool {
+        if hdr?.trimmingCharacters(in: .whitespaces).lowercased() == "hdr10plus" { return true }
+        return hdrFormat?.localizedCaseInsensitiveContains("hdr10+") == true
+    }
+
     static func shortLabel(_ grade: String) -> String {
         switch grade {
         case Self.dolbyVision: return "DV"
@@ -978,26 +1047,7 @@ struct PlayerView: View {
                     failureView
                 } else {
                     if overlayVisibility.controls {
-                        VStack(spacing: 0) {
-                            HStack(alignment: .top) {
-                                #if os(iOS)
-                                closeButton
-                                #else
-                                if marqueeChrome { marqueePlaybackHeader }
-                                #endif
-                                Spacer()
-                            }
-                            Spacer()
-                            playbackControls
-                                #if os(tvOS)
-                                // Playback info is a modal surface on the TV.
-                                // Keep the remote inside its visible Done action
-                                // instead of letting focus escape to dimmed
-                                // transport controls behind the panel.
-                                .disabled(showStats)
-                                #endif
-                        }
-                        .padding(20)
+                        playerChrome
                         #if os(iOS)
                         // The transport stays live beside the panel, clear of it.
                         .padding(playbackInfoChromeInsets)
@@ -1218,11 +1268,7 @@ struct PlayerView: View {
             // The pin belongs to one playback (design §3): the next file starts unpinned.
             stripPinned = false
         }
-        .onGeometryChange(for: PlayerFrame.self) { proxy in
-            PlayerFrame(size: CGSize(width: proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing,
-                                     height: proxy.size.height + proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom),
-                        safeTop: proxy.safeAreaInsets.top)
-        } action: { playerFrame = $0 }
+        .reportsPlayerFrame { playerFrame = $0 }
         .onChange(of: controller.isPlaying) { _, _ in revealControls() }
         #if os(iOS)
         .onChange(of: controller.currentSessionId) { _, _ in enhancementStagesOpen = false }
@@ -1359,6 +1405,95 @@ struct PlayerView: View {
         if surface.isDemoted { return fault.title ?? fault.detail }
         return fault.detail ?? fault.title
     }
+
+    /// The player's chrome. With the phone's bottom sheet open it has only
+    /// the picture strip above the sheet; when the full chrome does not fit
+    /// there, the compact form keeps the transport live (design §3, portrait
+    /// sheet). The choice is SwiftUI's own fit test against the offered strip,
+    /// never a measurement fed back into the layout. The chrome is an overlay
+    /// on a clear layer that takes exactly the strip: if even the compact form
+    /// is taller (very large text, a very wide film) it runs under the sheet
+    /// rather than growing the player, whose bounds must not change.
+    @ViewBuilder private var playerChrome: some View {
+        #if os(iOS)
+        if showStats && playbackInfoLayout.surface == .sheet {
+            Color.clear
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .overlay(alignment: .top) {
+                    ViewThatFits(in: .vertical) {
+                        fullPlayerChrome
+                        compactPlayerChrome
+                    }
+                }
+        } else {
+            fullPlayerChrome
+        }
+        #else
+        fullPlayerChrome
+        #endif
+    }
+
+    private var fullPlayerChrome: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .top) {
+                #if os(iOS)
+                closeButton
+                #else
+                if marqueeChrome { marqueePlaybackHeader }
+                #endif
+                Spacer()
+            }
+            Spacer()
+            playbackControls
+                #if os(tvOS)
+                // Playback info is a modal surface on the TV.
+                // Keep the remote inside its visible Done action
+                // instead of letting focus escape to dimmed
+                // transport controls behind the panel.
+                .disabled(showStats)
+                #endif
+        }
+        .padding(20)
+    }
+
+    #if os(iOS)
+    /// Close and Info, the core transport and the timeline: what fits the
+    /// picture strip of a wide film. Like all chrome beside an open panel it
+    /// stays while the sheet is open (input contract §7). The title and
+    /// synopsis are the sheet's Overview; the option menus return when the
+    /// sheet closes.
+    private var compactPlayerChrome: some View {
+        VStack(spacing: 4) {
+            HStack(alignment: .center) {
+                closeButton
+                Spacer()
+                statsButton
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                skipBackButton
+                playPauseButton
+                skipForwardButton
+            }
+            .frame(maxWidth: .infinity)
+            Spacer(minLength: 0)
+            if controller.knownDurationMs > 0 {
+                HStack(spacing: 10) {
+                    playbackTimeLabel(Int(isScrubbing ? scrubMs : Double(controller.currentMs)))
+                    touchProgressSlider
+                    playbackTimeLabel(controller.knownDurationMs)
+                }
+                .font(.system(.caption, design: .monospaced))
+            }
+        }
+        .font(.body)
+        .buttonStyle(IOSPlayerControlButtonStyle())
+        .foregroundStyle(.white)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+    }
+    #endif
 
     #if os(iOS)
     private var playerSystemOverlayPreferences: PlayerSystemOverlayPreferences {
@@ -1584,8 +1719,10 @@ struct PlayerView: View {
         guard showStats else { return EdgeInsets() }
         let layout = playbackInfoLayout
         switch layout.surface {
-        case .sheet: return EdgeInsets(top: 0, leading: 0, bottom: layout.panel.height, trailing: 0)
-        default: return EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: layout.panel.width)
+        case .sheet:
+            return EdgeInsets(top: 0, leading: 0, bottom: max(0, layout.panel.height - playerFrame.safeBottom), trailing: 0)
+        default:
+            return EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: max(0, layout.panel.width - playerFrame.safeTrailing))
         }
     }
     #endif
@@ -2378,6 +2515,7 @@ struct PlayerView: View {
             delivered: controller.deliveredRange,
             displayHDR: Caps.displayIsHDR,
             deliveredDolbyVisionProfile: controller.deliveredDolbyVisionProfile,
+            deliveredHDR10Plus: controller.deliveredHDR10Plus,
             effectiveProcessing: controller.effectiveProcessing,
             activeGeneration: controller.effectiveProcessingGeneration,
             enhancement: controller.playbackEnhancement,
@@ -2476,6 +2614,7 @@ struct PlayerView: View {
         delivered: String? = nil,
         displayHDR: Bool = true,
         deliveredDolbyVisionProfile: Int? = nil,
+        deliveredHDR10Plus: String? = nil,
         effectiveProcessing: EffectiveProcessingReport? = nil,
         activeGeneration: String? = nil,
         enhancement: PlaybackEnhancement? = nil,
@@ -2498,6 +2637,7 @@ struct PlayerView: View {
             delivered: delivered,
             displayHDR: displayHDR,
             deliveredDolbyVisionProfile: deliveredDolbyVisionProfile,
+            deliveredHDR10Plus: deliveredHDR10Plus,
             effectiveProcessing: effectiveProcessing,
             activeGeneration: activeGeneration
         ) {
@@ -2664,6 +2804,7 @@ struct PlayerView: View {
         delivered: String?,
         displayHDR: Bool,
         deliveredDolbyVisionProfile: Int? = nil,
+        deliveredHDR10Plus: String? = nil,
         effectiveProcessing: EffectiveProcessingReport? = nil,
         activeGeneration: String? = nil
     ) -> PlayerMetadataBadge? {
@@ -2690,6 +2831,24 @@ struct PlayerView: View {
                 accessibilityLabel: report.detail,
                 renderedMark: source == delivered ? nil : report.mark,
                 dimmed: source != DynamicRange.hdr10)
+        }
+        // HDR10+ is HDR10 plus per-picture metadata, so the coarse grade cannot
+        // tell "kept" from "dropped". `delivered_hdr10plus` can, the way
+        // `deliveredDolbyVisionProfile` tells P7 from P8 under one DV grade.
+        // Absent (or unknown) skips all of this and the badge is unchanged.
+        let plus = DynamicRange.hdr10PlusDelivery(deliveredHDR10Plus)
+        let sourcePlus = (source == DynamicRange.hdr10 || source == "hdr10plus")
+            && DynamicRange.sourceIsHDR10Plus(hdr: hdr, hdrFormat: hdrFormat)
+        if rendered == DynamicRange.hdr10, delivered == DynamicRange.hdr10, let plus, sourcePlus {
+            if plus == .notCarried {
+                // An HDR10+ title delivered as plain HDR10: the same
+                // dimmed-source-then-delivered shape a grade change draws.
+                return PlayerMetadataBadge(
+                    kind: .dynamicRange, tone: tone, mark: sourceMark,
+                    accessibilityLabel: "HDR10+, playing as HDR10",
+                    renderedMark: "HDR10", dimmed: true)
+            }
+            return lit
         }
         guard rendered != source else {
             // Same grade — but not necessarily the same profile. A Profile 7
@@ -2723,8 +2882,9 @@ struct PlayerView: View {
             tone: tone,
             mark: sourceMark,
             accessibilityLabel:
-                "\(DynamicRange.longLabel(source)), playing as \(DynamicRange.longLabel(rendered))",
-            renderedMark: DynamicRange.shortLabel(rendered),
+                "\(DynamicRange.longLabel(source)), playing as "
+                    + DynamicRange.deliveredLongLabel(rendered, hdr10Plus: deliveredHDR10Plus),
+            renderedMark: DynamicRange.deliveredShortLabel(rendered, hdr10Plus: deliveredHDR10Plus),
             dimmed: true
         )
     }
@@ -2761,6 +2921,7 @@ struct PlayerView: View {
         delivered: String?,
         displayHDR: Bool,
         reasons: [String]?,
+        deliveredHDR10Plus: String? = nil,
         effectiveProcessing: EffectiveProcessingReport? = nil,
         activeGeneration: String? = nil
     ) -> String? {
@@ -2776,7 +2937,12 @@ struct PlayerView: View {
            report.matches(generation: activeGeneration, delivered: delivered), rendered == delivered {
             return "\(report.mark) — \(report.detail)"
         }
-        let long = DynamicRange.longLabel(rendered)
+        let long = DynamicRange.deliveredLongLabel(rendered, hdr10Plus: deliveredHDR10Plus)
+        if rendered == DynamicRange.hdr10, grade == DynamicRange.hdr10,
+           DynamicRange.hdr10PlusDelivery(deliveredHDR10Plus) == .notCarried,
+           DynamicRange.sourceIsHDR10Plus(hdr: source?.hdr, hdrFormat: source?.hdrFormat) {
+            return "HDR10 — HDR10+ metadata not carried"
+        }
         guard rendered != grade else { return "\(long) (rendering)" }
         let displayLoss = delivered != DynamicRange.sdr && !displayHDR
         let note: String
