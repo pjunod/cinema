@@ -94,6 +94,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [FONT-ATTESTATION-AND-BLOCKING-IO.md](FONT-ATTESTATION-AND-BLOCKING-IO.md) | Move font/engine `stat` loops off runtime and freeze burn-recipe fontconfig identity. | open |
 | [FFMPEG-SPAWN-UNIFICATION.md](FFMPEG-SPAWN-UNIFICATION.md) | Unified HLS/VOD/remux spawn path and strict progress-line classifier. | open |
 | [ENCODER-RATE-CONTROL-DEFAULTS.md](ENCODER-RATE-CONTROL-DEFAULTS.md) | Per-encoder CRF/QVBR vs ABR evidence before default changes; HDR10 policy and VBV remain separate. | open |
+| [TONE-MAP-NEUTRAL-GATE.md](TONE-MAP-NEUTRAL-GATE.md) | The boot probe's neutral PQ exposure gate for every GPU tone-map graph, and the zero-copy Intel libplacebo graph Intel nodes fall to; Hable stays the reference. | in review |
 | [TONE-MAP-CENSUS.md](TONE-MAP-CENSUS.md) | Operator census of each GPU/encoder graph against the CPU chain on authored PQ signals; feeds ruling R2. | built |
 | [TONE-MAP-CHAIN-CORRECTIONS.md](TONE-MAP-CHAIN-CORRECTIONS.md) | 2026-09-20 review plan: the hardware-download metadata test first, then MaxCLL at scan, explicit `peak=`, gamut before curve, dither, with an image-comparison protocol. | open |
 | [INTERLACE-IN-THE-MEDIA-CONTRACT.md](INTERLACE-IN-THE-MEDIA-CONTRACT.md) | Field order contract, deinterlace/frame policy, Live TV field-rate bitrate fix and fixture acceptance. | open |

@@ -998,8 +998,8 @@ fn probe_args_at_height(
     };
     // The CPU path uploads for a hardware encoder; the vendor graphs already
     // hand over surfaces of the right family. Same rule the real builder uses.
-    let vendor_gpu = candidate.keeps_frames_off_the_cpu();
-    if let Some(suffix) = candidate.encoder_upload(encoder).filter(|_| !vendor_gpu) {
+    let downloaded = !candidate.keeps_frames_off_the_cpu();
+    if let Some(suffix) = candidate.encoder_handoff(encoder, downloaded) {
         vf.push(',');
         vf.push_str(suffix);
     }
@@ -2997,13 +2997,58 @@ mod tests {
             .windows(2)
             .any(|p| p == ["-init_hw_device", "vulkan=vk@hw"]));
         let graph = &args[args.iter().position(|a| a == "-vf").expect("graph") + 1];
-        assert!(graph.starts_with("libplacebo="), "{graph}");
+        assert!(
+            graph.starts_with("scale_vaapi=w=-1:h=1080:format=p010,libplacebo="),
+            "{graph}"
+        );
         assert!(
             graph.ends_with("hwmap=derive_device=vaapi,format=vaapi"),
             "{graph}"
         );
         assert!(!graph.contains("hwupload"), "{graph}");
         assert!(!graph.contains("hwdownload"), "{graph}");
+    }
+
+    /// The Intel graph: VA-API decode and prescale, Vulkan tone map, and a
+    /// zero-copy map into QSV for the encoder — the same spelling the session
+    /// builder emits through `Pipeline::encoder_handoff`.
+    #[test]
+    fn vulkan_vaapi_probe_maps_frames_into_the_qsv_encoder() {
+        let args = probe_args(
+            Path::new("/f.mkv"),
+            Path::new("/o.mp4"),
+            Pipeline::LibplaceboVaapi,
+            Encoder::Qsv,
+        );
+        let joined = args.join(" ");
+        assert_eq!(
+            args.iter().filter(|a| *a == "-filter_hw_device").count(),
+            1,
+            "{joined}"
+        );
+        assert!(joined.contains("-init_hw_device vaapi=va:"), "{joined}");
+        assert!(joined.contains("-init_hw_device qsv=hw@va"), "{joined}");
+        assert!(joined.contains("-init_hw_device vulkan=vk@va"), "{joined}");
+        assert!(
+            joined.contains("-hwaccel vaapi -hwaccel_output_format vaapi"),
+            "{joined}"
+        );
+        let vf = &args[args.iter().position(|a| a == "-vf").expect("graph") + 1];
+        assert!(
+            vf.starts_with("scale_vaapi=w=-1:h=1080:format=p010,libplacebo="),
+            "{vf}"
+        );
+        assert!(
+            vf.ends_with(
+                "hwmap=derive_device=vaapi,format=vaapi,hwmap=derive_device=qsv,format=qsv"
+            ),
+            "{vf}"
+        );
+        assert!(
+            !vf.contains("hwupload") && !vf.contains("hwdownload"),
+            "{vf}"
+        );
+        assert!(joined.contains("h264_qsv"), "{joined}");
     }
 
     #[test]

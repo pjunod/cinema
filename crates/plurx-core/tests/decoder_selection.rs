@@ -3324,6 +3324,96 @@ fn vulkan_vaapi_plan_preserves_hardware_frames_and_subtitle_boundaries() {
     }
 }
 
+/// The Intel graph: the same VA-API Vulkan plan feeding the QSV encoder. The
+/// renderer's VA-API output is mapped into QSV with no upload; a subtitle
+/// composite downloads once and uploads through the derived QSV device.
+#[test]
+fn vaapi_vulkan_graph_maps_into_the_qsv_encoder_without_a_copy() {
+    let input = facts(video(
+        0,
+        Some("hevc"),
+        Some("main 10"),
+        3840,
+        2160,
+        Some("yuv420p10le"),
+        "24/1",
+        "24/1",
+        Some("smpte2084"),
+    ));
+    for burn in [None, Some(false), Some(true)] {
+        let mut media = options(Pipeline::LibplaceboVaapi);
+        media.subtitle_burn = burn.map(|bitmap| SubtitleBurn {
+            subtitle_index: 0,
+            bitmap,
+        });
+        let plan = resolve_transcode(
+            &TranscodeRequest::new(Encoder::Qsv, media),
+            &input,
+            &capabilities(vec![]),
+            &DecodePolicySnapshot::new(DecodePlanPolicy::Legacy, None),
+            &AttemptRestrictions::none(),
+        )
+        .expect("QSV Vulkan plan");
+        assert_eq!(plan.options().pipeline, Pipeline::LibplaceboVaapi);
+        assert_eq!(plan.decode().backend(), DecodeBackend::Vaapi);
+        let mut opts = execution_options();
+        opts.subtitle_burn = plan.options().subtitle_burn.clone();
+        let file = execution_file("/fixture/source.mkv");
+        let execution =
+            TranscodeExecution::from_options(&file, &opts, Pacing::unpaced(), "/fixture/out")
+                .expect("execution");
+        let args = hls_args(&plan, &execution);
+        let joined = args.join(" ");
+        assert!(joined.contains("-init_hw_device qsv=hw@va"), "{joined}");
+        assert!(joined.contains("-init_hw_device vulkan=vk@va"), "{joined}");
+        assert!(joined.contains("-hwaccel_output_format vaapi"), "{joined}");
+        let flag = if burn == Some(true) {
+            "-filter_complex"
+        } else {
+            "-vf"
+        };
+        let graph = &args[args.iter().position(|a| a == flag).expect("graph") + 1];
+        assert!(graph.contains("scale_vaapi="), "{graph}");
+        assert!(graph.contains("tonemapping=bt.2390"), "{graph}");
+        if burn.is_some() {
+            assert_eq!(graph.matches("hwdownload").count(), 1, "{graph}");
+            assert!(
+                graph.contains("hwupload=derive_device=qsv:extra_hw_frames=64,format=qsv"),
+                "{graph}"
+            );
+            assert!(!graph.contains("derive_device=qsv,format=qsv"), "{graph}");
+        } else {
+            assert!(
+                graph.ends_with(
+                    "hwmap=derive_device=vaapi,format=vaapi,hwmap=derive_device=qsv,format=qsv"
+                ),
+                "{graph}"
+            );
+            assert!(
+                !graph.contains("hwupload") && !graph.contains("hwdownload"),
+                "{graph}"
+            );
+        }
+        let surface = DecodeSurfaceContract::for_plan(
+            DecodeBackend::Vaapi,
+            Pipeline::LibplaceboVaapi,
+            &input,
+            Encoder::Qsv,
+            if burn.is_some() {
+                SubtitleRendering::BitmapBurn
+            } else {
+                SubtitleRendering::None
+            },
+        );
+        assert_eq!(surface.decode_domain(), FrameDomain::Vaapi);
+        assert_eq!(surface.renderer_domain(), FrameDomain::Vulkan);
+        assert_eq!(
+            surface.encoder_upload_domain(),
+            burn.map(|_| FrameDomain::Qsv)
+        );
+    }
+}
+
 #[test]
 fn planned_command_uses_actual_decoder_and_absolute_video_stream() {
     let input = facts(video(

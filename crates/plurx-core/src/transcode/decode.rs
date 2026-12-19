@@ -3377,6 +3377,16 @@ impl ResolvedTranscode {
         if let Some(terms) = options.pipeline.tone_map_terms(self.input_hdr_format()) {
             feed("renderer_tone_map_terms", terms.as_bytes());
         }
+        // The VA-API prescale moved the libplacebo VA-API graph's raster path
+        // under the same renderer name. Key only that graph on it, so a
+        // rendition scaled by libplacebo is not served for one scaled on the
+        // VA-API block; every other renderer keeps its key.
+        if options
+            .pipeline
+            .prescales_on_vaapi(self.input_hdr_format().is_some())
+        {
+            feed("renderer_prescale", b"scale_vaapi_p010");
+        }
         // Metal's explicit peak unit changed after real-title acceptance found
         // the 1,000-nit fixture masking a factor-of-ten conversion error. Bind
         // the serialized option so older bright/clipped renditions cannot be
@@ -4965,6 +4975,10 @@ fn surface_contract(
     };
     let rendered_domain = if renderer_download_format.is_some() {
         FrameDomain::SystemMemory
+    } else if pipeline == Pipeline::LibplaceboVaapi && encoder == Encoder::Qsv {
+        // Mapped back to VA-API, then into QSV on the shared VA display
+        // (`Pipeline::encoder_handoff`): the encoder reads it with no upload.
+        FrameDomain::Qsv
     } else if pipeline == Pipeline::LibplaceboVaapi {
         // The renderer's Vulkan output is hardware-mapped back to VA-API.
         FrameDomain::Vaapi

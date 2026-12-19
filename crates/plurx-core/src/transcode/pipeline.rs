@@ -104,6 +104,15 @@ pub enum Pipeline {
     /// VA-API decode and encode around Vulkan tone mapping. Hardware frames
     /// are imported by libplacebo and mapped back to VA-API without a CPU
     /// download. Probed separately because not every driver supports mapping.
+    ///
+    /// Also the Intel QSV graph: on Linux QSV sits on a VA-API display, so the
+    /// mapped VA-API output is mapped once more into QSV for the encoder
+    /// ([`Pipeline::encoder_handoff`]). An HDR source is first scaled on the
+    /// VA-API block (`scale_vaapi`, P010) so Vulkan maps the output raster
+    /// rather than the 4K source: measured on an Iris Xe node, 4K HDR10 to
+    /// 1080p ran 19.0 fps without the prescale and 28.2 fps with it, against
+    /// 7.6 fps for the CPU chain, with identical neutral-ramp output
+    /// (docs/streaming/TONE-MAP-NEUTRAL-GATE.md).
     LibplaceboVaapi,
     /// Vulkan, vendor-neutral. The likely answer for the AMD boxes, whose VCN
     /// has no tone-map block of its own. Already reachable as
@@ -301,7 +310,8 @@ impl Pipeline {
             }
             Pipeline::TonemapCuda => encoder == Encoder::Nvenc,
             Pipeline::VppQsv => encoder == Encoder::Qsv,
-            Pipeline::TonemapVaapi | Pipeline::LibplaceboVaapi => encoder == Encoder::Vaapi,
+            Pipeline::TonemapVaapi => encoder == Encoder::Vaapi,
+            Pipeline::LibplaceboVaapi => matches!(encoder, Encoder::Vaapi | Encoder::Qsv),
             Pipeline::Libplacebo | Pipeline::TonemapOpencl => encoder != Encoder::Software,
             Pipeline::LibplaceboSoftware => encoder == Encoder::Software,
             // Current production policy pins software decode until each
@@ -529,9 +539,10 @@ impl Pipeline {
     /// ancestors and creates a fresh QSV session on the VA-API parent (the
     /// named `hw` is a sibling of Vulkan, not an ancestor, so it is not the
     /// one reused); both sit on the same VA display. The named QSV device is
-    /// what a QSV hardware decode picks up. Only [`Pipeline::Libplacebo`]
-    /// pairs with QSV ([`Pipeline::pairs_with`]); the VA-API-mapped variant
-    /// ends in VA-API surfaces a QSV upload cannot take.
+    /// what a QSV hardware decode picks up. [`Pipeline::LibplaceboVaapi`]
+    /// takes the same three devices: it decodes on VA-API, renders on Vulkan
+    /// and ends in VA-API surfaces that `hwmap=derive_device=qsv` hands to the
+    /// QSV encoder without a copy ([`Pipeline::encoder_handoff`]).
     pub fn device_args(self, encoder: Encoder) -> Vec<String> {
         if matches!(self, Pipeline::Libplacebo | Pipeline::LibplaceboVaapi) {
             let vaapi = super::encoder::vaapi_device();
@@ -546,7 +557,7 @@ impl Pipeline {
                         "vk".into(),
                     ];
                 }
-                Encoder::Qsv if self == Pipeline::Libplacebo => {
+                Encoder::Qsv => {
                     return vec![
                         "-init_hw_device".into(),
                         format!("vaapi=va:{vaapi}"),
@@ -576,11 +587,39 @@ impl Pipeline {
             (Pipeline::Libplacebo | Pipeline::LibplaceboVaapi, Encoder::Vaapi) => {
                 Some("format=nv12,hwupload=derive_device=vaapi")
             }
-            (Pipeline::Libplacebo, Encoder::Qsv) => {
+            (Pipeline::Libplacebo | Pipeline::LibplaceboVaapi, Encoder::Qsv) => {
                 Some("hwupload=derive_device=qsv:extra_hw_frames=64,format=qsv")
             }
             _ => encoder.filter_suffix_for(self.output_grade()),
         }
+    }
+
+    /// What joins this graph's output to `encoder`, for the session builder
+    /// and the boot probe alike, so the graph a node proves is the graph its
+    /// sessions run.
+    ///
+    /// `downloaded` says the chain brought the frames down to system memory
+    /// after the graph (a subtitle composite, or a graph that never left it);
+    /// those take [`Pipeline::encoder_upload`]. A vendor graph whose frames
+    /// are still on the GPU hands over surfaces directly: nothing for a graph
+    /// that already ends in its encoder's family, and a zero-copy map for
+    /// [`Pipeline::LibplaceboVaapi`] feeding QSV, whose VA-API surfaces QSV
+    /// imports from the shared VA display.
+    pub fn encoder_handoff(self, encoder: Encoder, downloaded: bool) -> Option<&'static str> {
+        if downloaded || !self.keeps_frames_off_the_cpu() {
+            return self.encoder_upload(encoder);
+        }
+        match (self, encoder) {
+            (Pipeline::LibplaceboVaapi, Encoder::Qsv) => Some("hwmap=derive_device=qsv,format=qsv"),
+            _ => None,
+        }
+    }
+
+    /// Whether this graph scales on the VA-API block before it maps — a
+    /// different raster path from the same renderer's earlier spelling, so
+    /// plan identity keys on it ([`super::decode`]'s `plan_digest`).
+    pub fn prescales_on_vaapi(self, hdr: bool) -> bool {
+        self == Pipeline::LibplaceboVaapi && hdr
     }
 
     /// The scale + tone-map segment of the filter chain, for a source with
@@ -681,7 +720,14 @@ impl Pipeline {
                     ""
                 };
                 let renderer = format!("libplacebo=w={w}:h={height}{tm}:format=nv12");
-                if self == Pipeline::LibplaceboVaapi {
+                if self.prescales_on_vaapi(hdr) {
+                    // Scale the 10-bit PQ surface on the VA-API block first;
+                    // libplacebo then maps an output-sized raster.
+                    format!(
+                        "scale_vaapi=w={w}:h={height}:format=p010,{renderer},\
+                         hwmap=derive_device=vaapi,format=vaapi"
+                    )
+                } else if self == Pipeline::LibplaceboVaapi {
                     format!("{renderer},hwmap=derive_device=vaapi,format=vaapi")
                 } else {
                     format!("hwupload,{renderer},hwdownload,format=nv12")
@@ -1307,7 +1353,10 @@ mod tests {
                     (
                         Pipeline::Libplacebo | Pipeline::LibplaceboVaapi,
                         Encoder::Vaapi
-                    ) | (Pipeline::Libplacebo, Encoder::Qsv)
+                    ) | (
+                        Pipeline::Libplacebo | Pipeline::LibplaceboVaapi,
+                        Encoder::Qsv
+                    )
                 ) {
                     continue;
                 }
@@ -1319,6 +1368,83 @@ mod tests {
                     encoder.filter_suffix_for(pipeline.output_grade())
                 );
             }
+        }
+    }
+
+    /// The Intel graph reuses libplacebo's VA-API parent and maps its
+    /// VA-API output into QSV without an upload; a subtitle composite brings
+    /// frames down and takes the same derived upload as `Libplacebo`.
+    #[test]
+    fn libplacebo_vaapi_hands_off_to_qsv_without_a_copy() {
+        let pipeline = Pipeline::LibplaceboVaapi;
+        assert!(pipeline.pairs_with(Encoder::Qsv) && pipeline.pairs_with(Encoder::Vaapi));
+        assert!(!pipeline.pairs_with(Encoder::Software) && !pipeline.pairs_with(Encoder::Nvenc));
+        assert_eq!(
+            pipeline.device_args(Encoder::Qsv),
+            Pipeline::Libplacebo.device_args(Encoder::Qsv)
+        );
+        assert_eq!(
+            pipeline.encoder_handoff(Encoder::Qsv, false),
+            Some("hwmap=derive_device=qsv,format=qsv")
+        );
+        assert_eq!(pipeline.encoder_handoff(Encoder::Vaapi, false), None);
+        assert_eq!(
+            pipeline.encoder_handoff(Encoder::Qsv, true),
+            Some("hwupload=derive_device=qsv:extra_hw_frames=64,format=qsv")
+        );
+        assert_eq!(
+            pipeline.encoder_handoff(Encoder::Vaapi, true),
+            Some("format=nv12,hwupload=derive_device=vaapi")
+        );
+        // Every other graph keeps its incumbent handoff exactly.
+        for &other in CANDIDATES.iter().filter(|p| **p != pipeline) {
+            for encoder in [
+                Encoder::Software,
+                Encoder::Vaapi,
+                Encoder::Qsv,
+                Encoder::Nvenc,
+            ] {
+                for downloaded in [false, true] {
+                    let incumbent = other
+                        .encoder_upload(encoder)
+                        .filter(|_| downloaded || !other.keeps_frames_off_the_cpu());
+                    assert_eq!(
+                        other.encoder_handoff(encoder, downloaded),
+                        incumbent,
+                        "{other:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// HDR is prescaled on the VA-API block before the Vulkan map; SDR keeps
+    /// its spelling, and so does every other libplacebo graph.
+    #[test]
+    fn libplacebo_vaapi_prescales_hdr_on_the_vaapi_block() {
+        let hdr = Pipeline::LibplaceboVaapi
+            .filters(Some(1920), 1080, Some("hdr10"))
+            .expect("graph");
+        assert_eq!(
+            hdr,
+            "scale_vaapi=w=1920:h=1080:format=p010,libplacebo=w=1920:h=1080:\
+             tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709:\
+             format=nv12,hwmap=derive_device=vaapi,format=vaapi"
+        );
+        let sdr = Pipeline::LibplaceboVaapi
+            .filters(Some(1920), 1080, None)
+            .expect("graph");
+        assert_eq!(
+            sdr,
+            "libplacebo=w=1920:h=1080:format=nv12,hwmap=derive_device=vaapi,format=vaapi"
+        );
+        assert!(Pipeline::LibplaceboVaapi.prescales_on_vaapi(true));
+        assert!(!Pipeline::LibplaceboVaapi.prescales_on_vaapi(false));
+        for &other in CANDIDATES
+            .iter()
+            .filter(|p| **p != Pipeline::LibplaceboVaapi)
+        {
+            assert!(!other.prescales_on_vaapi(true), "{other:?}");
         }
     }
 
