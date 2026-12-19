@@ -2,8 +2,8 @@
 
 Status: **building** (effort E-1DB29C8723). The index pass's full-source
 proof reads the source's packets (`hevc_configuration::Scan`), and so does
-the live copy's range reader (§7). The M7 check still reads `trace_headers`
-until its own pull request (§7). The design was reviewed by Fable on 2026-12-17; its corrections are
+the live copy's range reader and the M7 clip check (§7). Only the Windows
+index pass still reads `trace_headers` (§6). The design was reviewed by Fable on 2026-12-17; its corrections are
 folded in.
 
 ## 1. Why the trace has to go
@@ -225,7 +225,7 @@ Other readers of `trace_headers`:
 | Reader | Where | Retired by |
 |---|---|---|
 | Live-copy range inspection | `copyrange/observed.rs`, `transcode::copy_pipe_args_with_index_measurement*` | §7 (retired) |
-| M7 authored-clip check | `source_probe/m7_candidate/production.rs`; fixture in `process/source_lifetime/policy.rs` | §7, third pull request |
+| M7 authored-clip check | `source_probe/m7_candidate/production.rs`; fixture in `process/source_lifetime/policy.rs` | §7 (retired; its single-output `trace_headers` child stays for the SPS/VUI field checks and the library closure, read as text, not by `Trace`) |
 | Windows index pass | `HevcProofReader::Trace` | the transport above |
 | Developer advice | `ffmpeg::hevc_header_trace_available` | with the last of these |
 
@@ -280,14 +280,29 @@ transcode. The range child now writes the same tap as one more output
 - **The head census** writes no tap. Its one packet is inspected by the range
   that follows, and an unlimited tap would read the whole file.
 
-Fable reviewed this on 2026-12-18 and split M7 out. M7 runs its own
-single-output child, so no other muxer writes into its log, and the
-Windows index pass keeps `Trace` alive either way. Its pull request scans
-the clip's own fragmented MP4 with `Scan` for the packet count and digest,
-and keeps the single-output `trace_headers` child only for the field checks
-(`validate_hevc_trace`) and `loaded_closure`. That text reader is not
-`Trace`. Its receipts' digest domain changes with it. The effort is complete
-only once `Trace` is deleted.
+Fable reviewed this on 2026-12-18 and split M7 out into a third pull
+request. M7 runs its own single-output child, so no other muxer writes into
+its log, and the Windows index pass keeps `Trace` alive either way.
+
+### M7, the third pull request
+
+`clip_configuration` runs `Scan` over each clip's own fragmented MP4: its
+`hvcC` and every sample, one slice per frame. Dolby Vision's RPU units are
+skipped, as for any source. The single-output `trace_headers` child stays
+only for what FFmpeg alone reports: the loaded-library closure, and the
+coded SPS/PPS fields of a candidate (`validate_hevc_trace`). That is a
+text read, not `Trace`.
+
+The digest is stored in M7's durable trial journal, and a new daemon resumes
+an old trial: the frozen protocol does not cover code. Fable's ruling of
+2026-12-18 needs no migration. A stored digest met a fresh one in one place:
+the authored clip's check against its encode. That check now scans the encode's
+bytes, which the journal also keeps, so both digests are fresh. The stored
+value stays an opaque part of the recorded proofs. Bumping
+`JOURNAL_REVISION` would instead have left every trial in progress a durable
+`Inconclusive`.
+
+The effort is complete only once `Trace` is deleted.
 
 ## 8. Tests
 
