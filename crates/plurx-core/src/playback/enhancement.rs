@@ -629,7 +629,9 @@ mod tests {
             .iter()
             .any(|row| row.text
                 == "RPU: not used — this display gets SDR, tone-mapped from the HDR10 base"));
-        sdr.decline_reason = Some("the client does not report HLS fMP4 HEVC (hvc1)");
+        sdr.decline_reason = Some(
+            "the client does not report HLS fMP4 HEVC (hvc1), which processed output needs",
+        );
         // The decline wins over a setting that reads off: a worker-degraded
         // decline is reported whatever the setting says.
         sdr.hdr_processing_enabled = Some(false);
@@ -642,8 +644,8 @@ mod tests {
             .expect("RPU row");
         assert_eq!(
             rpu.text,
-            "RPU: not used for this play — the client does not report HLS fMP4 HEVC (hvc1); \
-             this display gets SDR, tone-mapped from the HDR10 base"
+            "RPU: not used for this play — the client does not report HLS fMP4 HEVC (hvc1), \
+             which processed output needs; this display gets SDR, tone-mapped from the HDR10 base"
         );
         // Every client's processing-skip overlay keys on the "{badge}: not used" prefix.
         assert!(shown

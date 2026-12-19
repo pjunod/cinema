@@ -318,6 +318,8 @@ test("macOS Safari from the qualified 27.2 floor claims native HEVC HLS despite 
   {userAgent:mac("27.1")},
   {userAgent:mac("27")},
   {userAgent:mac("26.4")},
+  // The token must be Version/ itself, not the tail of another product token.
+  {userAgent:"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) FooVersion/99.0 Version/26.0 Safari/605.1.15"},
   {userAgent:"Mozilla/5.0 (iPhone; CPU iPhone OS 27_3 like Mac OS X) Version/27.3 Mobile/15E148 Safari/604.1"},
   {userAgent:"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"},
   {userAgent:"Mozilla/5.0 (Macintosh; Intel Mac OS X 15.7; rv:147.0) Gecko/20100101 Firefox/147.0"},

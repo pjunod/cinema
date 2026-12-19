@@ -89,7 +89,7 @@ async function hlsHevcSampleEntries(claimedTiers, claimedPqTiers, injected){
       // releases are claimed too. An exact pin silently withdrew HEVC HLS
       // (and every processed Dolby Vision output) from each point update;
       // a release that regresses the path now fails visibly instead.
-      const version=/Version\/(\d+)(?:\.(\d+))?/.exec(ua);
+      const version=/(?:^|[\s(;])Version\/(\d+)(?:\.(\d+))?/.exec(ua);
       const major=version?parseInt(version[1],10):0, minor=version&&version[2]!==undefined?parseInt(version[2],10):0;
       const qualified=/Macintosh/.test(ua)&&!(touchPoints>1)&&(major>27||(major===27&&minor>=2))&&/Safari\//.test(ua);
       const playable=video&&video.canPlayType("application/vnd.apple.mpegurl");
