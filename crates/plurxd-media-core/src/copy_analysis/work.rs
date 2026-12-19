@@ -999,21 +999,23 @@ pub(super) fn publish_source<'a>(
             }
             None => Ok(()),
         };
+        // Each step's failure keeps its step, so the request's attempt
+        // history says which one spent the budget.
         let outcome = match quarantined {
             Ok(()) => match fill_gaps(context, pending, &source, &claim, &claimed, &lost).await {
-                Ok(()) => {
-                    publish_claimed(context, key, pending, &source, &claim, &claimed, &lost).await
-                }
-                Err(attempt) => Err(attempt),
+                Ok(()) => publish_claimed(context, key, pending, &source, &claim, &claimed, &lost)
+                    .await
+                    .map_err(|attempt| (CopyStep::Publish, attempt)),
+                Err(attempt) => Err((CopyStep::FillGaps, attempt)),
             },
-            Err(attempt) => Err(attempt),
+            Err(attempt) => Err((CopyStep::Quarantine, attempt)),
         };
         // Retire the heartbeat before the outcome write, as the legacy worker does.
         stop.cancel();
         let _ = heartbeat.await;
         match outcome {
             Ok(()) => Attempt::Done,
-            Err(attempt) => {
+            Err((step, attempt)) => {
                 if !lost.is_cancelled() {
                     let now = crate::clock::clock_ms();
                     // A generation is used once (enqueue refuses a second request
@@ -1023,7 +1025,7 @@ pub(super) fn publish_source<'a>(
                     // request becomes terminal, as a legacy index build does.
                     let code = match &attempt {
                         Attempt::Discard(_) => "copy_observation_refused",
-                        _ => "copy_publication_retry",
+                        _ => step.retry_code(),
                     };
                     // Best effort: a refused retry leaves the claim to the
                     // store's own lease expiry, which returns it to the queue.
@@ -1046,6 +1048,26 @@ pub(super) fn publish_source<'a>(
             }
         }
     })
+}
+
+/// The copy-index step an attempt failed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CopyStep {
+    Quarantine,
+    FillGaps,
+    Publish,
+}
+
+impl CopyStep {
+    /// The retry code a failed (not busy) step records in the request's
+    /// attempt history.
+    pub(super) fn retry_code(self) -> &'static str {
+        match self {
+            Self::Quarantine => "copy_quarantine_retry",
+            Self::FillGaps => "copy_gap_fill_retry",
+            Self::Publish => "copy_publication_retry",
+        }
+    }
 }
 
 /// What the head of a source means for a set of its observations.
