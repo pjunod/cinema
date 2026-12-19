@@ -1695,10 +1695,7 @@ mod tests {
                 .await
                 .expect("settle");
             assert!(
-                matches!(
-                    answer,
-                    IndexCensus::Failed(IndexCensusFailure::Interrupted)
-                ),
+                matches!(answer, IndexCensus::Failed(IndexCensusFailure::Interrupted)),
                 "run {run}: {answer:?}"
             );
             let probe = store.get_file_probe_json(file.id).await.expect("probe");
