@@ -2181,7 +2181,10 @@ async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_back
             Query(Caps::default()),
             HeaderMap::new(),
             crate::http::network::RemoteAddress(None),
-            Json(DecisionBody { caps }),
+            Json(DecisionBody {
+                caps,
+                overrides: None,
+            }),
         ),
     )
     .await
@@ -3028,14 +3031,19 @@ fn compatible_hdr_base_override_delivers_a_hybrids_own_hdr10plus() {
     let q = decision_document(Caps::default(), body).expect("decision document");
     assert!(q.compatible_hdr_base);
     assert_eq!(
-        q.caps_v2.as_ref().map(|recorded| recorded.video[0].dv_profiles.clone()),
+        q.caps_v2
+            .as_ref()
+            .map(|recorded| recorded.video[0].dv_profiles.clone()),
         Some(vec![5, 8]),
         "the recorded device capabilities are not lowered"
     );
     let source = authored_hdr10plus_hybrid(Some(true));
     let render = decision_render_caps(playback::RenderCaps::proven(true), q.caps_v2.as_ref());
     let mut decision = q.decide(&source, &render, NOW_MS);
-    assert!(decision.preserve_dolby_vision, "Dolby Vision without the override");
+    assert!(
+        decision.preserve_dolby_vision,
+        "Dolby Vision without the override"
+    );
     assert_eq!(decision.delivered_dynamic_range, "dolby_vision");
     assert_eq!(decision.delivered_hdr10plus, None);
     let method = decision.method;
@@ -3046,14 +3054,20 @@ fn compatible_hdr_base_override_delivers_a_hybrids_own_hdr10plus() {
     assert!(!decision.convert_dolby_vision);
     assert_eq!(decision.delivered_dynamic_range, "hdr10");
     assert_eq!(decision.delivered_dolby_vision_profile, None);
-    assert_eq!(decision.delivered_hdr10plus, Some(Hdr10PlusDelivered::Copied));
+    assert_eq!(
+        decision.delivered_hdr10plus,
+        Some(Hdr10PlusDelivered::Copied)
+    );
 
     // Checked without HDR10+ of its own: the base is plain HDR10.
     let plain = authored_hdr10plus_hybrid(Some(false));
     let mut decision = q.decide(&plain, &render, NOW_MS);
     apply_compatible_hdr_base(&mut decision, &plain, true);
     assert_eq!(decision.delivered_dynamic_range, "hdr10");
-    assert_ne!(decision.delivered_hdr10plus, Some(Hdr10PlusDelivered::Copied));
+    assert_ne!(
+        decision.delivered_hdr10plus,
+        Some(Hdr10PlusDelivered::Copied)
+    );
 }
 
 /// The override only lowers a Dolby Vision plan: absent, it changes

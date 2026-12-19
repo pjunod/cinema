@@ -607,11 +607,8 @@ fn apply_compatible_hdr_base(decision: &mut Decision, file: &MediaFile, asked: b
         plurx_core::transcode::OutputGrade::Sdr,
     );
     decision.delivered_dolby_vision_profile = None;
-    decision.delivered_hdr10plus = playback::delivered_hdr10plus(
-        file,
-        decision.method,
-        decision.delivered_dynamic_range,
-    );
+    decision.delivered_hdr10plus =
+        playback::delivered_hdr10plus(file, decision.method, decision.delivered_dynamic_range);
     decision.reasons.push(
         "override compatible_hdr_base: Dolby Vision declined for the HDR10-compatible base"
             .to_owned(),
@@ -1651,18 +1648,18 @@ async fn decision_for_file(
     // pictures, which the processed (re-encoded) route would replace.
     let processed_hdr10 = !q.compatible_hdr_base
         && apply_processed_hdr10(
-        &mut decision,
-        &file,
-        q.caps_v2.as_ref(),
-        plurx_core::store::stored_switch(
-            state
-                .applied
-                .setting(plurx_core::store::keys::DV_HDR_PROCESSING)
-                .await?
-                .as_deref(),
-            false,
-        ),
-    );
+            &mut decision,
+            &file,
+            q.caps_v2.as_ref(),
+            plurx_core::store::stored_switch(
+                state
+                    .applied
+                    .setting(plurx_core::store::keys::DV_HDR_PROCESSING)
+                    .await?
+                    .as_deref(),
+                false,
+            ),
+        );
     // Subtitle burn and an explicit non-default track can change the method
     // after the pure decision ran. Resolve audio again against that final
     // method. The legacy bool intentionally keeps its old compatibility
