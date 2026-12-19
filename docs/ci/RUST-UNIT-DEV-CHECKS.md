@@ -48,8 +48,9 @@ unchanged) takes the `units` branch instead of running a command:
    features (`rust_units.LANE_FEATURES`, today `plurxd/cluster`), because
    feature unification decides which tests exist: the workspace scope passes
    them as the lane does, and the targeted scope, where Cargo refuses another
-   package's feature, turns on for each named crate the features the lane's
-   `cargo metadata` resolves for it (`devcheck-features`). A declared
+   package's feature, turns on for each named crate the features `cargo tree`
+   resolves for it in the lane's own selection, excluded crates left out
+   (`devcheck-features`). The archive uses the lane's 16 MiB compiler stack. A declared
    dynamic-read test missing from that listing still fails the plan. Crate
    sources come from a fresh Cargo home and
    are checked against `Cargo.lock`. The build uses a runner-local Cargo

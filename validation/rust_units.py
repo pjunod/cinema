@@ -1627,39 +1627,49 @@ def devcheck_crates(text, keys):
     return crates
 
 
-def lane_resolved_features(metadata, crates):
-    """Each named crate's features as the lane's build resolves them.
+def lane_tree_command(crate, excluded):
+    """`cargo tree` of one crate as the lane's archive resolves it, with its features.
 
-    `metadata` is `cargo metadata` run with LANE_FEATURES. Its resolve is the
-    union over every workspace member and target, which is what the lane's
-    `--workspace` archive compiles each crate's tests with.
+    The same selection as the archive (`--workspace`, the excluded crates,
+    LANE_FEATURES) on the host target, with dev units, which a test build
+    unifies. `cargo metadata` cannot stand in: it has no `--exclude`, so an
+    excluded crate's feature requests would leak into the selection.
     """
-    require(isinstance(metadata, dict) and isinstance(metadata.get("resolve"), dict),
-            "cargo metadata must contain a resolve graph")
-    members = set(metadata.get("workspace_members") or ())
-    ids = {p["name"]: p["id"] for p in metadata.get("packages", ()) if p.get("id") in members}
-    nodes = {node["id"]: node for node in metadata["resolve"].get("nodes", ())}
-    resolved = {}
-    for crate in crates:
-        require(crate in ids and ids[crate] in nodes, f"{crate}: not a workspace member in cargo metadata")
-        resolved[crate] = sorted(nodes[ids[crate]].get("features") or ())
-    return resolved
+    command = ["cargo", "tree", "--locked", "--workspace"]
+    for name in excluded:
+        command += ["--exclude", name]
+    return command + ["--features", ",".join(LANE_FEATURES), "--edges", "normal,build,dev",
+                      "--invert", crate, "--depth", "0", "--prefix", "none", "--format", "{p}|{f}"]
 
 
-def devcheck_features(scope, crates, metadata=None):
+def tree_features(output, crate):
+    """The features `cargo tree --format '{p}|{f}'` reports for `crate`."""
+    found, seen = set(), False
+    for line in output.splitlines():
+        package, separator, features = line.partition("|")
+        if not separator or package.split(" ", 1)[0] != crate:
+            continue
+        seen = True
+        found.update(feature for feature in features.strip().split(",") if feature)
+    require(seen, f"{crate}: cargo tree does not resolve it in the lane's selection")
+    return sorted(found)
+
+
+def devcheck_features(scope, crates, excluded=(), tree=None):
     """Cargo arguments that give a development check the lane's feature selection.
 
     The workspace scope builds what the lane builds, so it selects the lane's
     features. The targeted scope builds only the named packages, where Cargo
     refuses another package's feature; it enables, on each named crate, the
-    features the lane's unification gives it, so its tests are the lane's.
+    features the lane's unification gives it (`tree` runs a `cargo tree`
+    command and returns its output), so its tests are the lane's.
     """
     require(scope in ("targeted", "workspace"), f"unknown development check scope {scope!r}")
     if scope == "workspace":
         return ["--features", ",".join(LANE_FEATURES)]
-    require(metadata is not None, "a targeted development check needs the lane's cargo metadata")
-    features = [f"{crate}/{feature}" for crate, names in lane_resolved_features(metadata, crates).items()
-                for feature in names]
+    require(tree is not None, "a targeted development check needs the lane's cargo tree")
+    features = [f"{crate}/{feature}" for crate in crates
+                for feature in tree_features(tree(lane_tree_command(crate, excluded)), crate)]
     return ["--features", ",".join(features)] if features else []
 
 
@@ -1709,17 +1719,18 @@ def command_devcheck_filter(args):
     return 0
 
 
+def cargo_output(command):
+    try:
+        return subprocess.run(command, stdout=subprocess.PIPE, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise UnitsError(f"{' '.join(command[:2])} failed: {error}") from None
+
+
 def command_devcheck_features(args):
     """One Cargo argument per line: the lane's feature selection for this check's scope."""
     config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
     crates = devcheck_crates(args.crates, Keys(Tree("HEAD"), config))
-    metadata = None
-    if args.scope == "targeted":
-        result = subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1",
-                                 "--features", ",".join(LANE_FEATURES)],
-                                stdout=subprocess.PIPE, check=True)
-        metadata = json.loads(result.stdout)
-    for argument in devcheck_features(args.scope, crates, metadata):
+    for argument in devcheck_features(args.scope, crates, config.excluded, cargo_output):
         print(argument)
     return 0
 

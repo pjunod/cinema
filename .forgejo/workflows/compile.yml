@@ -277,7 +277,8 @@ jobs:
           if [ -n "$selected" ]; then mapfile -t features <<< "$selected"; fi
           echo "archive build scope: $UNITS_SCOPE (${packages[*]} ${features[*]})"
           echo "archive filterset: $filter"
-          cargo nextest archive --locked "${packages[@]}" "${features[@]}" \
+          # The lane archive's compiler stack (rust-units.yml); the tests still get 8 MiB.
+          RUST_MIN_STACK=16777216 cargo nextest archive --locked "${packages[@]}" "${features[@]}" \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst
           list() {
             cargo-nextest nextest list --archive-file target/rust-units/archive.tar.zst \

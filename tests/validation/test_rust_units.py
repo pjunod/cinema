@@ -693,24 +693,54 @@ class DevelopmentCheckPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ru.UnitsError, "selects no test"):
             ru.devcheck_plan("a" * 40, ["app"], self.keys, self.listing, self.config, run=9, matching=set())
 
-    # `cargo metadata --features plurxd/cluster` in miniature: `core` has
-    # features only because another member's unification turns them on.
-    METADATA = {"workspace_members": ["core 1", "app 1"],
-                "packages": [{"name": "core", "id": "core 1"}, {"name": "app", "id": "app 1"},
-                             {"name": "dep", "id": "dep 1"}],
-                "resolve": {"nodes": [{"id": "core 1", "features": ["hiqlite-store", "fixtures"]},
-                                      {"id": "app 1", "features": []},
-                                      {"id": "dep 1", "features": ["std"]}]}}
+    def fake_tree(self, resolved):
+        """`cargo tree` in miniature: features per crate for the selection the command names.
+
+        `checker` alone enables `contracts` on `core`, so the lane, which
+        excludes `checker`, never compiles it.
+        """
+        calls = []
+
+        def tree(command):
+            calls.append(command)
+            crate = command[command.index("--invert") + 1]
+            features = set(resolved.get(crate, ()))
+            excluded = {command[i + 1] for i, part in enumerate(command) if part == "--exclude"}
+            if crate == "core" and "checker" not in excluded:
+                features.add("contracts")
+            if crate not in resolved:
+                return ""
+            return f"{crate} v0.1.0 (/w/crates/{crate})|{','.join(sorted(features))}\n"
+        return tree, calls
 
     def test_a_targeted_check_turns_on_the_features_the_lane_gives_each_named_crate(self):
-        self.assertEqual(ru.devcheck_features("targeted", ["core", "app"], self.METADATA),
+        tree, calls = self.fake_tree({"core": ["hiqlite-store", "fixtures"], "app": []})
+        self.assertEqual(ru.devcheck_features("targeted", ["core", "app"], ("checker",), tree),
                          ["--features", "core/fixtures,core/hiqlite-store"])
-        self.assertEqual(ru.devcheck_features("targeted", ["app"], self.METADATA), [])
-        for crate in ("dep", "nope"):
-            with self.subTest(crate=crate), self.assertRaisesRegex(ru.UnitsError, "not a workspace member"):
-                ru.devcheck_features("targeted", [crate], self.METADATA)
-        with self.assertRaisesRegex(ru.UnitsError, "needs the lane's cargo metadata"):
+        # The lane's own selection: its exclusions and features, dev units, one crate at a time.
+        self.assertEqual(calls[0], ["cargo", "tree", "--locked", "--workspace", "--exclude", "checker",
+                                    "--features", "plurxd/cluster", "--edges", "normal,build,dev",
+                                    "--invert", "core", "--depth", "0", "--prefix", "none",
+                                    "--format", "{p}|{f}"])
+        self.assertEqual(ru.devcheck_features("targeted", ["app"], ("checker",), tree), [])
+        with self.assertRaisesRegex(ru.UnitsError, "does not resolve it"):
+            ru.devcheck_features("targeted", ["nope"], ("checker",), tree)
+        with self.assertRaisesRegex(ru.UnitsError, "needs the lane's cargo tree"):
             ru.devcheck_features("targeted", ["core"])
+
+    def test_a_feature_only_an_excluded_crate_enables_is_not_selected(self):
+        tree, _ = self.fake_tree({"core": ["hiqlite-store"]})
+        self.assertEqual(ru.devcheck_features("targeted", ["core"], ("checker",), tree),
+                         ["--features", "core/hiqlite-store"])
+        self.assertEqual(ru.devcheck_features("targeted", ["core"], (), tree),
+                         ["--features", "core/contracts,core/hiqlite-store"])
+
+    def test_cargo_tree_output_is_read_for_the_named_crate_only(self):
+        output = ("core v0.1.0 (/w/crates/core)|fixtures,hiqlite-store\n"
+                  "core-extra v0.1.0 (/w/crates/core-extra)|x\n"
+                  "core v0.1.0 (/w/crates/core)|\n")
+        self.assertEqual(ru.tree_features(output, "core"), ["fixtures", "hiqlite-store"])
+        self.assertEqual(ru.tree_features("app v0.1.0 (/w/crates/app)|\n", "app"), [])
 
     def test_a_workspace_check_builds_with_the_lanes_features(self):
         self.assertEqual(ru.devcheck_features("workspace", ["core"]), ["--features", "plurxd/cluster"])
@@ -825,7 +855,9 @@ class CompileWorkflowContractTests(unittest.TestCase):
         self.assertLess(build.index("esac"), build.index("devcheck-features"))
         self.assertIn('selected="$(python3 -m validation.rust_units devcheck-features --crates "$UNITS" '
                       '--scope "$UNITS_SCOPE")"', build)
-        self.assertIn('cargo nextest archive --locked "${packages[@]}" "${features[@]}"', build)
+        self.assertIn('RUST_MIN_STACK=16777216 cargo nextest archive --locked "${packages[@]}" "${features[@]}"',
+                      build)
+        self.assertIn("RUST_MIN_STACK=16777216 cargo nextest archive", self.lane)
         # The lane's own archive and the graph check use the same selection.
         lane = f"--features {','.join(ru.LANE_FEATURES)}"
         archive = self.lane.split("      - name: Build the due crates' tests into one nextest archive", 1)[1]
