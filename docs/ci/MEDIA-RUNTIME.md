@@ -51,7 +51,8 @@ The dependency image records the files it was built from
 (`/opt/dv-dependencies/build-inputs.sha256`, printed by
 `tools/dv_processing/dependency-inputs.sh`): the dependency recipe, the decoder
 patch, the Python build requirements, the renderer source fetcher (libplacebo
-7.387 and its Vulkan headers), the parser preparation script and its lock
+7.387 and its Vulkan headers, and glslang 16.6.0 with the SPIRV-Tools and
+SPIRV-Headers revisions it names), the parser preparation script and its lock
 (`tools/dv_processing/prepare-dovi-source.sh`, `dovi_tool.Cargo.lock`) and
 every file but the Markdown of the vendored `dolby_vision` and
 `bitvec_helpers` crates libdovi is built from. `Dockerfile` records the same
