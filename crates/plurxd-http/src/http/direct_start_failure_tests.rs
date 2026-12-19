@@ -686,6 +686,7 @@ async fn finished_direct_ranges_free_their_owner_slots_without_waiting_for_the_t
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: None,
         audio_streams: vec![],
         subtitle_streams: vec![],
