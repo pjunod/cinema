@@ -1468,7 +1468,9 @@ fn the_census_counts_every_daemon_crate_but_the_uncounted() {
             "{name}: an uncounted crate exists"
         );
     }
-    let mut expected: Vec<String> = discovered
+    // The expectation comes from the workspace manifest, not from
+    // `daemon_crates`, so a filter added to the discovery fails here.
+    let mut expected: Vec<String> = workspace_daemon_members()
         .into_iter()
         .filter(|name| name != env!("CARGO_PKG_NAME"))
         .filter(|name| !UNCOUNTED.iter().any(|(uncounted, _)| uncounted == name))
@@ -1494,6 +1496,26 @@ fn the_census_counts_every_daemon_crate_but_the_uncounted() {
             "{owner} is counted"
         );
     }
+}
+
+/// The `plurxd*` crates the workspace manifest lists as members, read
+/// independently of the on-disk discovery so a narrowed discovery fails.
+fn workspace_daemon_members() -> Vec<String> {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let manifest: toml::Table = std::fs::read_to_string(&manifest)
+        .expect("read the workspace manifest")
+        .parse()
+        .expect("the workspace manifest parses");
+    let mut members: Vec<String> = manifest["workspace"]["members"]
+        .as_array()
+        .expect("workspace members")
+        .iter()
+        .filter_map(|member| member.as_str()?.strip_prefix("crates/"))
+        .filter(|name| name.starts_with("plurxd"))
+        .map(str::to_owned)
+        .collect();
+    members.sort();
+    members
 }
 
 /// Synthetic controls: each spelling a new reach-around could take is

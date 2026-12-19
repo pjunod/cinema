@@ -1257,6 +1257,26 @@ fn the_plan_slot_survives_cfg_gated_arguments() {
     );
 }
 
+/// The `plurxd*` crates the workspace manifest lists as members, read
+/// independently of the on-disk discovery so a narrowed discovery fails.
+fn workspace_daemon_members() -> Vec<String> {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let manifest: toml::Table = std::fs::read_to_string(&manifest)
+        .expect("read the workspace manifest")
+        .parse()
+        .expect("the workspace manifest parses");
+    let mut members: Vec<String> = manifest["workspace"]["members"]
+        .as_array()
+        .expect("workspace members")
+        .iter()
+        .filter_map(|member| member.as_str()?.strip_prefix("crates/"))
+        .filter(|name| name.starts_with("plurxd"))
+        .map(str::to_owned)
+        .collect();
+    members.sort();
+    members
+}
+
 /// The inventories cover every daemon crate, as they covered the whole daemon
 /// before the crate split, and the lower crates stay independent of the
 /// daemon's applied view.
@@ -1266,6 +1286,16 @@ fn every_lower_daemon_crate_is_inventoried_and_never_reads_the_applied_settings_
         .parent()
         .expect("workspace crates directory");
     let lower = lower_daemon_crates(crates);
+    // The expectation comes from the workspace manifest, not from
+    // `lower_daemon_crates`, so a filter added to the discovery fails here.
+    let expected: Vec<String> = workspace_daemon_members()
+        .into_iter()
+        .filter(|name| !NAMED_DAEMON_CRATES.contains(&name.as_str()))
+        .collect();
+    assert_eq!(
+        lower, expected,
+        "every other workspace daemon crate is walked"
+    );
     for owner in [
         "plurxd-admission",
         "plurxd-base",

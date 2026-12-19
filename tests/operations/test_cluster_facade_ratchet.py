@@ -90,6 +90,24 @@ def crate_of(path: str) -> str:
     return first if "/" in path and first.startswith("plurxd") else HTTP_CRATE
 
 
+UNCOUNTED_DECLARATION = re.compile(
+    r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:const|static)[ \t]+UNCOUNTED\b", re.MULTILINE)
+CANONICAL_UNCOUNTED = re.compile(r"^const UNCOUNTED: &\[\(&str, &str\)\] = &\[", re.MULTILINE)
+
+
+def head_scope_errors(source: str) -> list[str]:
+    """HEAD must declare its scope the one way this test reads: exactly one
+    `const UNCOUNTED: &[(&str, &str)] = &[ … ];` and no fixed sibling list. A
+    reshaped declaration would otherwise read as uncounting nothing."""
+    found = []
+    if len(UNCOUNTED_DECLARATION.findall(source)) != 1 or len(CANONICAL_UNCOUNTED.findall(source)) != 1:
+        found.append("the census must declare scope as exactly one "
+                     "`const UNCOUNTED: &[(&str, &str)] = &[ … ];`")
+    if re.search(r"\bCENSUS_SIBLINGS\b", source):
+        found.append("the census must count every daemon crate but UNCOUNTED, not a CENSUS_SIBLINGS list")
+    return found
+
+
 def daemon_crates() -> set[str]:
     crates = ROOT / "crates"
     if not crates.is_dir():
@@ -225,11 +243,13 @@ def base_census(base: str) -> Census | None:
 
 def findings() -> list[str] | None:
     """What this checkout's census loosens; None when a local checkout has no base."""
-    head = parse((ROOT / CENSUS).read_text(encoding="utf-8"))
+    source = (ROOT / CENSUS).read_text(encoding="utf-8")
+    head = parse(source)
+    scope = head_scope_errors(source)
     against = resolve_comparison()
     if against is None:
         return None
-    found = [item for base in against.bases for item in loosened(base_census(base), head)]
+    found = scope + [item for base in against.bases for item in loosened(base_census(base), head)]
     if not found and against.merged is not None:
         merged = base_census(against.merged)
         if merged is not None:
@@ -259,6 +279,7 @@ const REACH_AROUNDS: &[(&str, &str, usize)] = &[
     ("a.rs", "membership", 3),
     ("b.rs", "roster", 2),
 ];
+const UNCOUNTED: &[(&str, &str)] = &[];
 const CEILING: usize = 5;
 """
 
@@ -324,7 +345,7 @@ class ClusterFacadeRatchetTest(unittest.TestCase):
         with mock.patch(f"{__name__}.daemon_crates", return_value=crates):
             base = parse(SOURCE)
             uncounted = parse(SOURCE.replace(
-                listed, 'const UNCOUNTED: &[(&str, &str)] = &[("plurxd-media", "x")];\n' + listed))
+                'const UNCOUNTED: &[(&str, &str)] = &[];', 'const UNCOUNTED: &[(&str, &str)] = &[("plurxd-media", "x")];'))
             self.assertEqual(loosened(base, uncounted), ["the census stopped counting plurxd-media"])
             self.assertEqual(loosened(uncounted, base), [], "counting a crate again tightens")
             fixed = parse(SOURCE.replace(
@@ -334,6 +355,23 @@ class ClusterFacadeRatchetTest(unittest.TestCase):
             legacy = parse(SOURCE, legacy=True)
             self.assertIsNone(legacy.siblings)
             self.assertEqual(loosened(legacy, fixed), ["the census stopped counting plurxd-cluster"])
+
+    def test_head_declares_scope_the_one_readable_way(self) -> None:
+        canonical = 'const UNCOUNTED: &[(&str, &str)] = &[("plurxd-media", "x")];\n'
+        self.assertEqual(head_scope_errors(canonical), [])
+        self.assertEqual(head_scope_errors((ROOT / CENSUS).read_text(encoding="utf-8")), [])
+        for reshaped in (
+            'const UNCOUNTED: &[(&str, &str)] =\n    &[("plurxd-media", "x")];\n',
+            'pub(crate) const UNCOUNTED: &[(&str, &str)] = &[("plurxd-media", "x")];\n',
+            'static UNCOUNTED: &[(&str, &str)] = &[("plurxd-media", "x")];\n',
+            'const UNCOUNTED: [(&str, &str); 1] = [("plurxd-media", "x")];\n',
+            canonical + canonical,
+            "",
+        ):
+            self.assertTrue(head_scope_errors(reshaped), reshaped)
+        self.assertEqual(
+            head_scope_errors(canonical + 'const CENSUS_SIBLINGS: &[&str] = &["plurxd"];\n'),
+            ["the census must count every daemon crate but UNCOUNTED, not a CENSUS_SIBLINGS list"])
 
     def test_a_shrunk_name_list_is_refused(self) -> None:
         base = parse(SOURCE)

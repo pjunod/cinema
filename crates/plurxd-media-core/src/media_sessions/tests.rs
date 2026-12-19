@@ -4933,7 +4933,11 @@ fn the_counted_route_read_counts_its_site_before_reading_the_store() {
         .1
         .split_once("\n}\n")
         .expect("end of the counted read")
-        .0;
+        .0
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let count = helper
         .find("ROUTE_READS[site.index()][0].fetch_add(1, Ordering::Relaxed);")
         .expect("the counted read counts its site as an authority read");
