@@ -896,7 +896,13 @@ fn evaluate(file: &MediaFile, profile: &DeviceProfile) -> (Checks, Vec<String>) 
     // negotiated is excused. Plain HDR10/HLG still needs `supports_hdr`, and
     // a client that never claimed DV (or claimed other profiles) still
     // tone-maps, so an SDR-only client cannot be handed HDR by this.
-    let dolby_vision_claimed = is_dolby_vision(file) && profile.allows_dolby_vision(file);
+    //
+    // An in-band-only source is not claimed by anyone: a copy of it is its
+    // base layer, so the base layer's own HDR has to be presentable, and the
+    // DV copy-remux normalization has nothing to normalize.
+    let dolby_vision_claimed = is_dolby_vision(file)
+        && !dolby_vision_in_band_only(file)
+        && profile.allows_dolby_vision(file);
     let hdr_ok = file.hdr.is_none() || profile.supports_hdr || dolby_vision_claimed;
     if !hdr_ok {
         reasons.push(format!(

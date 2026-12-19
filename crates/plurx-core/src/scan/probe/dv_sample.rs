@@ -64,19 +64,26 @@ const SAMPLE_MAX_BYTES: usize = 1024 * 1024;
 const RPU_DATA: &str = "Dolby Vision RPU Data";
 const RPU_METADATA: &str = "Dolby Vision Metadata";
 
-/// Whether the stream read declared Dolby Vision through a configuration
-/// record of any completeness.
+/// Whether the stream read declared Dolby Vision at all: a configuration
+/// record of any completeness, or a Dolby Vision sample-entry tag. A tagged
+/// stream is signalled to every client whether or not its record survived,
+/// so it is never "in-band only" and its own declaration decides it.
 fn declares_record(stream: &Value) -> bool {
-    stream
-        .get("side_data_list")
-        .and_then(Value::as_array)
-        .is_some_and(|list| {
-            list.iter().any(|side| {
-                side.get("side_data_type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| kind.contains("DOVI") || kind.contains("Dolby Vision"))
+    let tagged = stream
+        .get("codec_tag_string")
+        .and_then(Value::as_str)
+        .is_some_and(|tag| matches!(tag, "dvh1" | "dvhe" | "dav1" | "dvav"));
+    tagged
+        || stream
+            .get("side_data_list")
+            .and_then(Value::as_array)
+            .is_some_and(|list| {
+                list.iter().any(|side| {
+                    side.get("side_data_type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| kind.contains("DOVI") || kind.contains("Dolby Vision"))
+                })
             })
-        })
 }
 
 /// Whether to read a sample: the selected video is HEVC, has no record, and
@@ -115,6 +122,14 @@ pub(super) async fn read_sample(
         OsString::from("error"),
         OsString::from("-err_detect"),
         OsString::from("crccheck+explode"),
+        // The diagnostic's discovery bounds: a sample read never decodes a
+        // picture larger than 8K and never scans past 8 MiB to find streams.
+        OsString::from("-max_pixels"),
+        OsString::from("33554432"),
+        OsString::from("-probesize"),
+        OsString::from("8388608"),
+        OsString::from("-analyzeduration"),
+        OsString::from("3000000"),
         OsString::from("-print_format"),
         OsString::from("json"),
         OsString::from("-select_streams"),
@@ -273,7 +288,12 @@ pub(super) fn verify(stream: &Value, sample: &Value) -> Option<Value> {
         "stream_index": stream.get("index")?.as_i64()?,
         "sampled_profile": profile,
         "packets": positions.len(),
-        "base_transfer": frames[0].get("color_transfer")?.as_str()?,
+        // FFprobe omits an unspecified transfer, the usual case for a
+        // Profile 5 base; record that rather than refuse the sample.
+        "base_transfer": frames[0]
+            .get("color_transfer")
+            .and_then(Value::as_str)
+            .unwrap_or("unspecified"),
     }))
 }
 
@@ -304,11 +324,17 @@ pub(crate) fn sampled_facts(
         return None;
     }
     let profile = graft.get("sampled_profile").and_then(Value::as_i64)?;
-    let compatibility = match (profile, graft.get("base_transfer").and_then(Value::as_str)?) {
+    let transfer = graft
+        .get("base_transfer")
+        .and_then(Value::as_str)
+        .unwrap_or("unspecified");
+    let compatibility = match (profile, transfer) {
         (5, _) => None,
         (7, "smpte2084") | (8, "smpte2084") => Some(" (HDR10-compatible)"),
         (8, "arib-std-b67") => Some(" (HLG-compatible)"),
-        (8, "bt709") => None,
+        // A Profile 8.2 SDR base has no route here that would not grade it
+        // as an unrenderable Dolby Vision source, while its copy is plain
+        // SDR; leave it to the stream verdict rather than promote it.
         _ => return None,
     };
     Some((
@@ -428,15 +454,22 @@ mod tests {
     fn profile_five_needs_full_range_and_earns_no_compatibility() {
         let mut p5_stream = stream();
         p5_stream["color_range"] = json!("pc");
-        p5_stream["color_transfer"] = json!("unknown");
-        let graft = verify(
-            &p5_stream,
-            &sample(vec![
-                picture(0, (0, 1, 0, 1), "pc", "unknown"),
-                picture(10, (0, 1, 0, 1), "pc", "unknown"),
-            ]),
-        )
-        .expect("Profile 5");
+        p5_stream
+            .as_object_mut()
+            .expect("stream")
+            .remove("color_transfer");
+        // FFprobe 9.1 omits an unspecified transfer from the frame too.
+        let unspecified = |pos| {
+            let mut frame = picture(pos, (0, 1, 0, 1), "pc", "");
+            frame
+                .as_object_mut()
+                .expect("frame")
+                .remove("color_transfer");
+            frame
+        };
+        let graft =
+            verify(&p5_stream, &sample(vec![unspecified(0), unspecified(10)])).expect("Profile 5");
+        assert_eq!(graft["base_transfer"], "unspecified");
         assert_eq!(graft["sampled_profile"], 5);
         let (facts, compatibility) =
             sampled_facts(&json!({PACKET_SAMPLE_FIELD: graft}), &p5_stream).expect("facts");
@@ -576,6 +609,20 @@ mod tests {
         let mut av1 = stream();
         av1["codec_name"] = json!("av1");
         assert!(!sample_wanted(&av1, &frame));
+        // A Dolby Vision sample-entry tag is a declaration even without a
+        // record: such a stream is never in-band only.
+        let mut tagged = stream();
+        tagged["codec_tag_string"] = json!("dvh1");
+        assert!(!sample_wanted(&tagged, &frame));
+        let graft = verify(
+            &stream(),
+            &sample(vec![
+                picture(0, P8, "tv", "smpte2084"),
+                picture(4096, P8, "tv", "smpte2084"),
+            ]),
+        )
+        .expect("verified sample");
+        assert!(sampled_facts(&json!({ PACKET_SAMPLE_FIELD: graft }), &tagged).is_none());
         assert!(!sample_wanted(
             &stream(),
             &json!({"frames": [{"side_data_list": []}]})

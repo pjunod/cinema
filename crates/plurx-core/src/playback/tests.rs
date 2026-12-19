@@ -763,6 +763,23 @@ fn in_band_only_dolby_vision_is_routed_by_its_base_layer() {
     assert_eq!(safari.method, PlaybackMethod::DirectPlay);
     assert!(!safari.preserve_dolby_vision);
 
+    // A client that normalizes Dolby Vision through a copy remux (Apple)
+    // has nothing to normalize: the HDR10 base direct-plays.
+    let mut apple = client(true);
+    apple.remux_dolby_vision = true;
+    let apple = decide(&sampled, &apple, &RenderCaps::proven(true));
+    assert_eq!(
+        apple.method,
+        PlaybackMethod::DirectPlay,
+        "{:?}",
+        apple.reasons
+    );
+    // And the base layer's own HDR still has to be presentable: a DV client
+    // whose display never proved HDR is not excused by a claim it cannot use.
+    let mut unproven = client(true);
+    unproven.supports_hdr = false;
+    assert!(!evaluate(&sampled, &unproven).0.hdr_ok);
+
     // The same row from a declared record keeps its earlier routing.
     let mut declared = sampled.clone();
     declared.dolby_vision.in_band_only = false;
