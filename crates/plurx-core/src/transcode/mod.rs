@@ -551,6 +551,7 @@ pub struct CopyVideoOptions {
     dv_refit_digest: Option<[u8; 32]>,
     hdr10plus_generated_digest: Option<[u8; 32]>,
     retain_hevc_parameter_sets: bool,
+    packet_clock_timescale: Option<u32>,
 }
 
 impl CopyVideoOptions {
@@ -563,7 +564,28 @@ impl CopyVideoOptions {
             dv_refit_digest: None,
             hdr10plus_generated_digest: None,
             retain_hevc_parameter_sets: false,
+            packet_clock_timescale: None,
         }
+    }
+
+    /// The canonical MP4 track's timescale, in which the packet clock is
+    /// written ([`copy_packet_clock_output_args`]).
+    ///
+    /// FFmpeg gives each output a decode time one tick past the last one it
+    /// wrote, in that output's own time base. Matroska stores no decode
+    /// times, so FFmpeg synthesizes equal runs at a reordered head; a clock
+    /// left in the source's 1/1000 then reads a whole millisecond where the
+    /// 1/16000 MP4 reads one tick, and no sample can be associated with it.
+    /// On the packaged FFmpeg 8.1.3 a clock in the MP4's own time base agrees
+    /// with it at the head and after a seek. It is not part of the copied
+    /// bytes or of `copy_video_args`, so it leaves the argv fingerprint alone.
+    pub const fn with_packet_clock_timescale(mut self, timescale: Option<u32>) -> Self {
+        self.packet_clock_timescale = timescale;
+        self
+    }
+
+    pub const fn packet_clock_timescale(self) -> Option<u32> {
+        self.packet_clock_timescale
     }
 
     /// Keep the source's in-band VPS/SPS/PPS in the copied stream.
@@ -673,6 +695,7 @@ impl CopyVideoOptions {
     pub const fn with_probe_facts(self, facts: CopyVideoProbeFacts) -> Self {
         self.with_parameter_set_promotion(facts.promotes_parameter_sets)
             .with_parameter_set_retention(facts.retains_parameter_sets)
+            .with_packet_clock_timescale(facts.packet_clock_timescale)
     }
 
     pub const fn promotes_parameter_sets(self) -> bool {
@@ -3652,7 +3675,18 @@ pub fn copy_packet_clock_output_args(
     clock_url: &str,
 ) -> Vec<String> {
     let mut args = ["-map", "0:v:0?", "-an", "-sn"].map(str::to_owned).to_vec();
-    let clock_video = strip_plurx_markers(&copy_video_args(source, video));
+    let mut clock_video = strip_plurx_markers(&copy_video_args(source, video));
+    if let Some(timescale) = video.packet_clock_timescale() {
+        // The clock is written in the MP4 track's own time base, so a
+        // timestamp FFmpeg synthesizes is raised identically in both.
+        let setts = format!("setts=time_base=1/{timescale}:pts=PTS:dts=DTS");
+        match clock_video.iter().rposition(|arg| arg == "-bsf:v") {
+            Some(at) if at + 1 < clock_video.len() => {
+                clock_video[at + 1] = format!("{},{setts}", clock_video[at + 1]);
+            }
+            _ => clock_video.extend(["-bsf:v".to_owned(), setts]),
+        }
+    }
     args.extend(clock_video);
     args.extend(
         [
