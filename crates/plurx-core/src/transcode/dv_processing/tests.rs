@@ -134,6 +134,14 @@ fn completed_packet_authoring_keeps_base_and_dynamic_association() {
     .expect("HDR10 control");
     let authored = dv_author_profile81_window(&base, (64, 64), 24000, 48048, 1001, &rpus, 1)
         .expect("packet-aware author");
+    // M7 checks an authored clip's decoder configuration against its encode's
+    // from both clips' own bytes (`clip_configuration`): authoring must keep
+    // the VPS, SPS and PPS byte for byte, adding only RPU units.
+    assert_eq!(
+        scanned_configuration(&authored),
+        scanned_configuration(&base),
+        "authoring keeps the encode's parameter sets"
+    );
     let mut completed = fmp4::FragmentReader::new();
     completed.push(&authored);
     while completed
@@ -2395,4 +2403,34 @@ fn a_source_the_processing_cannot_serve_is_not_reported_as_off_in_settings() {
         processed_destination(&destination_inputs(&hlg_base, DvPreferences::default())),
         ProcessedDestination::None
     );
+}
+
+/// A clip's `Scan` digest, as M7's `clip_configuration` takes it.
+fn scanned_configuration(bytes: &[u8]) -> String {
+    use crate::fmp4::{self, Unit};
+    let mut reader = fmp4::FragmentReader::new();
+    reader.push(bytes);
+    let mut scan = crate::hevc_configuration::Scan::for_copy(false);
+    let mut track = 0;
+    while let Some(unit) = reader.next_unit().expect("clip parses") {
+        match unit {
+            Unit::Init(init) => {
+                track = init.video().expect("video").id;
+                scan.configuration_record(
+                    fmp4::hevc_configuration_record(&init)
+                        .expect("one hvcC")
+                        .expect("hvcC"),
+                );
+            }
+            Unit::Fragment(fragment) => {
+                for (_, sample) in fragment.samples_with_bytes(track) {
+                    scan.packet(sample.expect("sample bytes"));
+                }
+            }
+            Unit::Trailer => {}
+        }
+    }
+    scan.finish_range()
+        .expect("one configuration")
+        .configuration_sha256
 }

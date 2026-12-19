@@ -1755,7 +1755,7 @@
         "table": "subtitle audio finish capacity ranking",
         "scope": "item",
         "item": "macro_rules! finish_slots",
-        "item_sha256": "7045f1b52296ef19cfcb186654e835d45399345d08d98ba4842b4f2485dd0a4b"
+        "item_sha256": "b336f50a11a418e4642b5741e2eb5cda6556e6ec06e576d8c6993855ec717b6c"
       },
       {
         "anchor": "macro_rules! finish_has_slot {",
@@ -1803,7 +1803,7 @@
         "table": "Family dispatch: enqueue uses the lifecycle envelope",
         "scope": "item",
         "item": "const ENQUEUE_SQL",
-        "item_sha256": "39ef571d37e7eade9a32a6d60353ed5d173bc617c85da5dce269d78cfd2538a8"
+        "item_sha256": "a3919b06b92ba32ec140735d5e1f181899c35b0df65e951694a757980d7113c7"
       },
       {
         "anchor": "CREATE TRIGGER job_dispatch_background_job_enqueue_command\n",
