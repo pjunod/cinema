@@ -1155,6 +1155,15 @@ pub fn is_hdr10plus(file: &MediaFile) -> bool {
     file.hdr_format.as_deref() == Some("HDR10+") || file.hdr10plus_authored == Some(true)
 }
 
+/// Whether the title was checked and carries no HDR10+ of its own, so
+/// plurx may generate HDR10+ for it. A Dolby Vision title with an HDR10
+/// base needs a negative check for its current identity
+/// ([`MediaFile::hdr10plus_authored`] `Some(false)`); a title not yet
+/// checked waits, as the store's generation candidates do.
+pub fn checked_without_own_hdr10plus(file: &MediaFile) -> bool {
+    !is_hdr10plus(file) && file.hdr10plus_authored == Some(false)
+}
+
 /// Whether a delivery of `file` counts its own HDR10+: only an HDR10 one.
 /// HDR10+ is an attribute of an `hdr10` delivery; a delivery that keeps
 /// Dolby Vision is answered by its profile, even when its bytes still carry

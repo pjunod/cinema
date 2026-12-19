@@ -16,11 +16,12 @@ use plurx_core::transcode::CopyVideoOptions;
 use crate::dv_refit_serving::digest_bytes;
 
 /// Whether a file's stripped copy is HDR10 that generated HDR10+ can join:
-/// Dolby Vision with an HDR10 base, HEVC, and no HDR10+ of its own.
+/// Dolby Vision with an HDR10 base, HEVC, and checked to carry no HDR10+ of
+/// its own (a title not yet checked waits).
 pub fn eligible(file: &MediaFile) -> bool {
     matches!(file.dolby_vision.profile, Some(7 | 8))
         && matches!(file.dolby_vision.bl_compat_id, Some(1 | 6))
-        && !plurx_core::playback::is_hdr10plus(file)
+        && plurx_core::playback::checked_without_own_hdr10plus(file)
         && matches!(file.video_codec.as_deref(), Some("hevc" | "h265"))
 }
 
@@ -214,7 +215,7 @@ mod tests {
         file.hdr_format = Some("Dolby Vision · Profile 8.1 (HDR10-compatible)".to_owned());
         file.dolby_vision.profile = Some(8);
         file.dolby_vision.bl_compat_id = Some(1);
-        assert!(eligible(&file), "not yet observed: the store's candidates wait");
+        assert!(!eligible(&file), "not yet checked: it waits");
         file.hdr10plus_authored = Some(false);
         assert!(eligible(&file));
         file.hdr10plus_authored = Some(true);

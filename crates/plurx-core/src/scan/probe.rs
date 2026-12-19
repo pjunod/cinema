@@ -619,14 +619,19 @@ pub fn frame_shows_hdr10plus(probe_json: &str, frame: &Value) -> bool {
 /// HDR10+ (`store::hdr10plus_authored`). The same record test as the plain
 /// HDR10 relabel ([`frame_shows_hdr10plus`]); the Dolby Vision label is left
 /// as it is, because the record decides the label and this is a second fact.
-pub fn first_frame_carries_hdr10plus(frame: &Value) -> bool {
-    frame
+/// `None` when the document holds no frame: ffprobe can exit cleanly
+/// without decoding one, and that is no answer, never "no HDR10+".
+pub fn first_frame_carries_hdr10plus(frame: &Value) -> Option<bool> {
+    let first = frame
         .get("frames")
         .and_then(Value::as_array)
-        .and_then(|frames| frames.first())
-        .and_then(|frame| frame.get("side_data_list"))
-        .and_then(Value::as_array)
-        .is_some_and(|entries| carries_hdr10plus(entries))
+        .and_then(|frames| frames.first())?;
+    Some(
+        first
+            .get("side_data_list")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| carries_hdr10plus(entries)),
+    )
 }
 
 /// The scanner's bounded first-frame read (one frame, one thread, 30 s /
@@ -2101,20 +2106,23 @@ pub(crate) mod tests {
 
     #[test]
     fn a_first_frame_carries_hdr10plus_only_with_an_st_2094_40_record() {
-        assert!(first_frame_carries_hdr10plus(&hdr10plus_first_frame()));
+        assert_eq!(first_frame_carries_hdr10plus(&hdr10plus_first_frame()), Some(true));
         for side_data in [
             json!([{"side_data_type": "Mastering display metadata"}]),
             json!([{"side_data_type": "HDR Dynamic Metadata CUVA 005.1 2021 (Vivid)"}]),
             json!([{"side_data_type": "Dolby Vision RPU Data"}]),
             json!([]),
         ] {
-            assert!(
-                !first_frame_carries_hdr10plus(&first_frame("smpte2084", side_data.clone())),
+            assert_eq!(
+                first_frame_carries_hdr10plus(&first_frame("smpte2084", side_data.clone())),
+                Some(false),
                 "{side_data}"
             );
         }
-        assert!(!first_frame_carries_hdr10plus(&json!({})));
-        assert!(!first_frame_carries_hdr10plus(&json!({"frames": []})));
+        assert_eq!(first_frame_carries_hdr10plus(&json!({"frames": [{}]})), Some(false));
+        // No decoded frame is no answer.
+        assert_eq!(first_frame_carries_hdr10plus(&json!({})), None);
+        assert_eq!(first_frame_carries_hdr10plus(&json!({"frames": []})), None);
     }
 
     #[test]

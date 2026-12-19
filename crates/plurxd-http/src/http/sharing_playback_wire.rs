@@ -547,8 +547,11 @@ mod tests {
         ] {
             let mut expected =
                 serde_json::to_value(decision(method)).expect("actual typed engine serializer");
+            // The authored-HDR10+ source fact never reaches the closed wire.
+            let mut authored = decision(method);
+            authored.source.hdr10plus_authored = Some(true);
             let projected =
-                project_shared_decision(decision(method), &reference, &key).expect("projection");
+                project_shared_decision(authored, &reference, &key).expect("projection");
             let actual = serde_json::to_value(projected).expect("wire");
             expected["file_id"] = json!(reference.file_id);
             expected["reference"] = json!({"item":reference.item,"file_id":reference.file_id,"revision":reference.revision,"lifecycle_generation":reference.lifecycle_generation});
@@ -701,6 +704,11 @@ mod tests {
             let peer = super::super::shared_playback::source_decision_payload(engine);
             assert!(peer.get("delivered_hdr10plus").is_none());
             assert!(peer["source"].get("hdr10plus_authored").is_none());
+            // The source fact alone, on a payload that otherwise decodes, is
+            // refused: clearing it is what keeps older receivers decoding.
+            let mut source_only = peer.clone();
+            source_only["source"]["hdr10plus_authored"] = json!(true);
+            assert!(DecodedDecision::parse(source_only, i64::MAX).is_err());
             DecodedDecision::parse(peer, i64::MAX).expect("closed peer decision");
         }
     }

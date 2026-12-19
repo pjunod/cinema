@@ -497,6 +497,8 @@ async fn authored_hdr10plus_walk_records_each_dolby_vision_title_once() {
     let (hybrid_id, hybrid) = fixture.dolby_vision_row("hybrid.mkv", 8, 1).await;
     let (plain_id, plain) = fixture.dolby_vision_row("p7.mkv", 7, 6).await;
     let (unreadable_id, unreadable) = fixture.dolby_vision_row("broken.mkv", 8, 1).await;
+    // ffprobe exits cleanly without a frame: no answer, never "no HDR10+".
+    let (empty_id, empty) = fixture.dolby_vision_row("empty.mkv", 7, 6).await;
     // Profile 5 has no HDR10 base: never read.
     let (p5_id, _) = fixture.dolby_vision_row("p5.mkv", 5, 0).await;
     let generation_ids = || async {
@@ -517,11 +519,13 @@ async fn authored_hdr10plus_walk_records_each_dolby_vision_title_once() {
     let reads = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
     let read_frame = {
         let reads = Arc::clone(&reads);
-        let (hybrid, unreadable) = (hybrid.clone(), unreadable.clone());
+        let (hybrid, unreadable, empty) = (hybrid.clone(), unreadable.clone(), empty.clone());
         move |path: PathBuf| {
             reads.lock().expect("reads").push(path.clone());
             let answer = if path == hybrid {
                 Ok(hdr10plus_frame())
+            } else if path == empty {
+                Ok(serde_json::json!({"frames": []}))
             } else if path == unreadable {
                 Err(plurx_core::error::ProbeError::Parse("no frame".to_owned()))
             } else {
@@ -530,10 +534,12 @@ async fn authored_hdr10plus_walk_records_each_dolby_vision_title_once() {
             async move { answer }
         }
     };
+    // The walk's node-local cursor is process-wide: start this test at the top.
+    crate::job_manager::hdr10plus_authored_cursor().store(0, std::sync::atomic::Ordering::Relaxed);
     fixture.jobs.observe_hdr10plus_authored_with(&read_frame).await;
     assert_eq!(
         *reads.lock().expect("reads"),
-        vec![hybrid.clone(), plain.clone(), unreadable.clone()],
+        vec![hybrid.clone(), plain.clone(), unreadable.clone(), empty.clone()],
         "Dolby Vision titles with an HDR10 base, in id order"
     );
     let hybrid_row = fixture.file(hybrid_id).await;
@@ -548,6 +554,7 @@ async fn authored_hdr10plus_walk_records_each_dolby_vision_title_once() {
     assert_eq!(plain_row.hdr10plus_authored, Some(false));
     assert!(!plurx_core::playback::is_hdr10plus(&plain_row));
     assert_eq!(fixture.file(unreadable_id).await.hdr10plus_authored, None);
+    assert_eq!(fixture.file(empty_id).await.hdr10plus_authored, None);
     assert_eq!(fixture.file(p5_id).await.hdr10plus_authored, None);
     assert_eq!(
         generation_ids().await,
@@ -555,7 +562,7 @@ async fn authored_hdr10plus_walk_records_each_dolby_vision_title_once() {
         "only a title checked and found without HDR10+ of its own is generated for"
     );
 
-    // Observed titles are not read again; the unreadable one is held back.
+    // Observed titles are not read again; the unanswered ones are held back.
     reads.lock().expect("reads").clear();
     fixture.jobs.observe_hdr10plus_authored_with(&read_frame).await;
     assert!(reads.lock().expect("reads").is_empty());

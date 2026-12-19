@@ -168,27 +168,44 @@ const HDR10PLUS_AUTHORED_PAGES_PER_TICK: usize = 8;
 /// How long this node leaves a title whose first frame it could not read.
 const HDR10PLUS_AUTHORED_BACK_OFF: Duration = Duration::from_secs(3600);
 
-fn hdr10plus_authored_back_offs() -> &'static std::sync::Mutex<HashMap<i64, Instant>> {
-    static BACK_OFFS: OnceLock<std::sync::Mutex<HashMap<i64, Instant>>> = OnceLock::new();
+/// A title version the authored-HDR10+ check holds back: its id and the
+/// size and mtime it was read at, so a replaced file is read again at once.
+type AuthoredVersion = (i64, i64, i64);
+
+fn hdr10plus_authored_back_offs() -> &'static std::sync::Mutex<HashMap<AuthoredVersion, Instant>> {
+    static BACK_OFFS: OnceLock<std::sync::Mutex<HashMap<AuthoredVersion, Instant>>> =
+        OnceLock::new();
     BACK_OFFS.get_or_init(Default::default)
 }
 
+fn authored_version(candidate: &plurx_core::store::MissingVideoCodecTag) -> AuthoredVersion {
+    (candidate.id, candidate.size, candidate.mtime)
+}
+
 /// Hold a title back from the authored-HDR10+ check on this node.
-fn hdr10plus_authored_back_off(file_id: i64) {
+fn hdr10plus_authored_back_off(version: AuthoredVersion) {
     let mut held = hdr10plus_authored_back_offs()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = Instant::now();
     held.retain(|_, until| *until > now);
-    held.insert(file_id, now + HDR10PLUS_AUTHORED_BACK_OFF);
+    held.insert(version, now + HDR10PLUS_AUTHORED_BACK_OFF);
 }
 
-fn hdr10plus_authored_backing_off(file_id: i64) -> bool {
+fn hdr10plus_authored_backing_off(version: AuthoredVersion) -> bool {
     hdr10plus_authored_back_offs()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&file_id)
+        .get(&version)
         .is_some_and(|until| *until > Instant::now())
+}
+
+/// Where this node's next authored-HDR10+ tick resumes listing candidates.
+/// Node-local and advisory: the store's candidate query is the truth, and a
+/// tick that reaches the end starts over from the first id.
+pub(crate) fn hdr10plus_authored_cursor() -> &'static std::sync::atomic::AtomicI64 {
+    static CURSOR: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    &CURSOR
 }
 
 /// Where a first-frame walk's cursor ends after a page whose every attempted
@@ -7328,14 +7345,17 @@ impl JobManager {
     /// checked before it could be scanned.
     ///
     /// One cluster lease (`catalogue:hdr10plus-authored`), at most
-    /// [`HDR10PLUS_AUTHORED_READS_PER_TICK`] reads a tick. The store's
+    /// [`HDR10PLUS_AUTHORED_READS_PER_TICK`] reads and
+    /// [`HDR10PLUS_GENERATION_PAGES_PER_TICK`] pages a tick. The store's
     /// candidate query skips every title observed for its current identity,
-    /// so no cursor or completion stamp is kept; a replaced file is a
-    /// candidate again. A title this node cannot read (changed and not yet
-    /// rescanned, an offline root, a frame ffprobe refuses or a transient
-    /// fault) records nothing and is paged past, held back on this node for
-    /// [`HDR10PLUS_AUTHORED_BACK_OFF`] when the read itself failed, so it
-    /// never hides the titles behind it.
+    /// so no completion stamp is kept; a replaced file is a candidate again.
+    /// A title this node cannot read (changed and not yet rescanned, an
+    /// offline root, a read that fails or decodes no frame) records nothing
+    /// and is paged past, held back on this node for
+    /// [`HDR10PLUS_AUTHORED_BACK_OFF`] when the read itself gave no answer.
+    /// Each tick resumes where the last one stopped
+    /// ([`hdr10plus_authored_cursor`]) and wraps at the end, so any number
+    /// of unreadable titles only slows the titles behind them.
     async fn observe_hdr10plus_authored_with<F, Fut>(&self, read_frame: F)
     where
         F: Fn(PathBuf) -> Fut,
@@ -7354,7 +7374,10 @@ impl JobManager {
             }
         };
         let lost = lease.loss_token();
-        let mut after = 0;
+        let cursor = hdr10plus_authored_cursor();
+        let start = cursor.load(std::sync::atomic::Ordering::Relaxed);
+        let mut after = start;
+        let mut wrapped = start == 0;
         let mut reads = 0usize;
         let (mut authored, mut plain, mut skipped) = (0usize, 0usize, 0usize);
         // Pages past titles this tick cannot read, within a bounded tick.
@@ -7367,14 +7390,24 @@ impl JobManager {
                 }
             };
             if candidates.is_empty() {
-                break;
+                after = 0;
+                if wrapped {
+                    break;
+                }
+                wrapped = true;
+                continue;
             }
             for candidate in candidates {
-                after = candidate.id;
                 if lost.is_cancelled() || reads >= HDR10PLUS_AUTHORED_READS_PER_TICK {
                     break 'pages;
                 }
-                if hdr10plus_authored_backing_off(candidate.id) {
+                // Back past the start after wrapping: every title was offered.
+                if wrapped && start > 0 && candidate.id > start {
+                    after = start;
+                    break 'pages;
+                }
+                after = candidate.id;
+                if hdr10plus_authored_backing_off(authored_version(&candidate)) {
                     skipped += 1;
                     continue;
                 }
@@ -7389,7 +7422,20 @@ impl JobManager {
                 }
                 reads += 1;
                 let carries = match read_frame(path).await {
-                    Ok(frame) => plurx_core::scan::probe::first_frame_carries_hdr10plus(&frame),
+                    Ok(frame) => match plurx_core::scan::probe::first_frame_carries_hdr10plus(&frame) {
+                        Some(carries) => carries,
+                        // A clean exit with no decoded frame is no answer:
+                        // recording "none" would let generation over it.
+                        None => {
+                            tracing::warn!(
+                                file_id = candidate.id,
+                                "authored HDR10+ check: no frame was decoded; holding the title back"
+                            );
+                            hdr10plus_authored_back_off(authored_version(&candidate));
+                            skipped += 1;
+                            continue;
+                        }
+                    },
                     Err(error) => {
                         tracing::warn!(
                             file_id = candidate.id,
@@ -7397,7 +7443,7 @@ impl JobManager {
                             verdict = error.is_file_verdict(),
                             "authored HDR10+ check: the first frame could not be read; holding the title back"
                         );
-                        hdr10plus_authored_back_off(candidate.id);
+                        hdr10plus_authored_back_off(authored_version(&candidate));
                         skipped += 1;
                         continue;
                     }
@@ -7427,6 +7473,7 @@ impl JobManager {
                 }
             }
         }
+        cursor.store(after, std::sync::atomic::Ordering::Relaxed);
         let _ = lease.release().await;
         if authored + plain + skipped > 0 {
             tracing::info!(authored, plain, skipped, "authored HDR10+ check: tick");

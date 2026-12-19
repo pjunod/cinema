@@ -4150,7 +4150,7 @@ pub trait MediaStore: Send + Sync + 'static {
         candidate: &MissingVideoCodecTag,
     ) -> Result<bool, StoreError>;
     /// Dolby Vision titles with an HDR10 base (Profile 7, or 8 with
-    /// compatibility 1 or 6), HEVC, with a stored probe and no authored-HDR10+
+    /// compatibility 1 or 6), HEVC, with no authored-HDR10+
     /// observation for their current identity, strictly after `after_id` in
     /// ascending id order. The identity projection fences the write below.
     async fn hdr10plus_authored_candidates(

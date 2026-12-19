@@ -2641,6 +2641,13 @@ impl HiqliteAuthStore {
             .verify_compatibility(ClusterCompatibility::CURRENT)
             .await?;
         store.require_background_job_dispatch().await?;
+        // Every file read projects the authored-HDR10+ fact, so a learner
+        // waits for a voter to commit its extension rather than failing reads.
+        if store.hdr10plus_authored_shape().await? != Some(true) {
+            return Err(StoreError::Migration(
+                "authored HDR10+ extension has not been committed by a voter".into(),
+            ));
+        }
         Ok(store)
     }
 

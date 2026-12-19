@@ -48810,7 +48810,7 @@ async fn authored_hdr10plus_is_fenced_to_the_file_and_gates_generation() {
             vec![hybrid],
             "{backend}: replaced file"
         );
-        // Removing the file removes its observation with it.
+        // An observation never holds its file back from removal.
         assert_eq!(store.delete_files(&[p7]).await.expect("delete"), 1, "{backend}");
         assert!(store.get_file(p7).await.expect("read").is_none());
     })
