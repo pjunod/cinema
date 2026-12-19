@@ -925,6 +925,7 @@ fn decision_body_carries_the_delivered_dolby_vision_profile_at_top_level() {
                 hdr_format: None,
                 dv_profile: None,
                 dv_el_present: None,
+                hdr10plus_authored: None,
                 bitrate: None,
                 duration_ms: None,
                 frame_rate: None,

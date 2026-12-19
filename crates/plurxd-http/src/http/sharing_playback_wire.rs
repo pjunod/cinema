@@ -171,6 +171,7 @@ pub(crate) fn project_shared_decision(
     // decodes it with `deny_unknown_fields`). HDR10+ still travels in the
     // samples, as on Shared Start.
     decision.decision.delivered_hdr10plus = None;
+    decision.source.hdr10plus_authored = None;
     let mut payload = serde_json::to_value(decision).map_err(|_| SharingResourceUnsupported)?;
     payload["file_id"] = json!(reference.file_id);
     payload["reference"] = json!({"item":reference.item,"file_id":reference.file_id,"revision":reference.revision,"lifecycle_generation":reference.lifecycle_generation});
@@ -492,6 +493,7 @@ mod tests {
                 hdr_format: Some("Dolby Vision P7".into()),
                 dv_profile: Some(7),
                 dv_el_present: Some(true),
+                hdr10plus_authored: None,
                 bitrate: Some(30_000_000),
                 duration_ms: Some(100_000),
                 frame_rate: Some("24000/1001".into()),
@@ -691,11 +693,14 @@ mod tests {
             let mut engine = decision(method);
             engine.prior_kbps = None;
             engine.decision.delivered_hdr10plus = Some(Hdr10PlusDelivered::Copied);
+            engine.source.hdr10plus_authored = Some(true);
             let public = serde_json::to_value(&engine).expect("public decision");
             assert_eq!(public["delivered_hdr10plus"], json!("copied"));
+            assert_eq!(public["source"]["hdr10plus_authored"], json!(true));
             assert!(DecodedDecision::parse(public, i64::MAX).is_err());
             let peer = super::super::shared_playback::source_decision_payload(engine);
             assert!(peer.get("delivered_hdr10plus").is_none());
+            assert!(peer["source"].get("hdr10plus_authored").is_none());
             DecodedDecision::parse(peer, i64::MAX).expect("closed peer decision");
         }
     }
