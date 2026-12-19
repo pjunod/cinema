@@ -232,7 +232,7 @@ where
         fill.canonical_title_start,
         fill.recipe.tracks(file),
         video,
-        file.video_codec.as_deref() == Some("hevc"),
+        plurx_core::transcode::copy_inspects_hevc(file),
         memory,
     )
     .map_err(Failed)?;
