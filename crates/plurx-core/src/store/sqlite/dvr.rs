@@ -1752,8 +1752,11 @@ mod recording_page_tests {
         }).await.expect("seed independent ordering and state fixtures");
         store
             .with_conn(|connection| {
+                // v163 and v164 are indexes only; rewind them with v161.
                 connection.execute_batch(
-                    "DROP INDEX dvr_recordings_airing_page; PRAGMA user_version=160;",
+                    "DROP INDEX background_jobs_subtitle_operation;
+                     DROP INDEX live_subtitle_translation_operations;
+                     DROP INDEX dvr_recordings_airing_page; PRAGMA user_version=160;",
                 )?;
                 SqliteStore::migrate(connection)?;
                 let plan = with_recording_page(
