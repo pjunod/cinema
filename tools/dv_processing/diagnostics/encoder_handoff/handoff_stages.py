@@ -66,8 +66,6 @@ def parse(text):
                 raise StageError(f"line {number}: frame {values[0]} out of order")
             frames.append({"frame": values[0], "pts": values[1], **dict(zip(SPANS, values[2:]))})
         elif fields[0] == "gpu":
-            if gpu is not None:
-                raise StageError(f"line {number}: second gpu row")
             if len(values) != 2 * len(COMPOSE_PASSES) or any(value < 0 for value in values):
                 raise StageError(f"line {number}: gpu row needs {2 * len(COMPOSE_PASSES)} counts")
             gpu = {name: {"ns": values[2 * i], "samples": values[2 * i + 1]}
