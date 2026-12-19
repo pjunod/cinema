@@ -1249,6 +1249,38 @@ struct Window {
     audio_index: i64,
     audio_start_samples: i64,
     input_tolerance_samples: i64,
+    /// The selected stream's advertised end. A window ending there may find
+    /// the audio ending slightly earlier (see [`title_end_core`]).
+    source_end_ms: Option<i64>,
+}
+
+/// The advertised end of a title's audio is a millisecond probe estimate,
+/// often the container duration, and video commonly outlasts audio. At that
+/// end a clean decoder EOF is the audio's real end: the final core counts up
+/// to the decoded end, and the rest is silence. Only a shortfall within this
+/// bound is accepted; a larger one, or one before the title end, still fails.
+#[cfg(unix)]
+const TITLE_END_SHORTFALL_SAMPLES: i64 = 2 * 16_000;
+
+/// The core end `inspect_pcm` must see decoded: the window's own core end,
+/// or at the title end the decoded end when the audio stops within the bound.
+#[cfg(unix)]
+fn title_end_core(window: Window, clock: &ClockObservation) -> i64 {
+    let core_end = window.core_end_ms * 16;
+    let decoded_end = clock.anchor_sample + clock.samples;
+    if window.source_end_ms == Some(window.end_ms)
+        && decoded_end < core_end
+        && core_end - decoded_end <= TITLE_END_SHORTFALL_SAMPLES
+        && decoded_end > window.core_begin_ms * 16
+    {
+        tracing::info!(
+            shortfall_samples = core_end - decoded_end,
+            "subtitle window audio ends before the advertised title end"
+        );
+        decoded_end
+    } else {
+        core_end
+    }
 }
 
 /// The pinned whisper.cpp revision's include/whisper.h declares
@@ -1446,6 +1478,7 @@ async fn decode_window(
         .await;
     let pcm_identity = local_file_identity(&pcm).map_err(|_| failure("decode_failed"))?;
     let mut held = pcm.try_clone().map_err(|_| failure("decode_failed"))?;
+    let core_end_sample = title_end_core(window, &clock);
     let scan_cancel = cancel.clone();
     let scan_clock = ClockObservation {
         raw_first_sample: clock.raw_first_sample,
@@ -1457,7 +1490,7 @@ async fn decode_window(
             &mut held,
             &scan_clock,
             window.core_begin_ms * 16,
-            window.core_end_ms * 16,
+            core_end_sample,
             &scan_cancel,
         )
     })
@@ -1642,6 +1675,7 @@ pub(crate) async fn detect_spoken_language(
                 audio_index,
                 audio_start_samples: clock.audio_start_samples,
                 input_tolerance_samples: clock.input_tolerance_samples,
+                source_end_ms: Some(clock.duration_ms),
             },
             scratch.path(),
             &crate::ffmpeg::ffmpeg_bin(),
@@ -1920,6 +1954,7 @@ pub(crate) async fn translate_range(
             audio_index: recipe.audio_index,
             audio_start_samples: clock.audio_start_samples,
             input_tolerance_samples: clock.input_tolerance_samples,
+            source_end_ms: Some(recipe.duration_ms),
         };
         let decoded = decode_window(
             &source.fence.handle,
@@ -2118,6 +2153,7 @@ pub(crate) async fn self_test_translation(
             audio_index: 0,
             audio_start_samples: 0,
             input_tolerance_samples: 1,
+            source_end_ms: None,
         };
         let decoded = decode_window(
             &source,
@@ -2256,6 +2292,7 @@ mod tests {
             audio_index: 2,
             audio_start_samples: 0,
             input_tolerance_samples: 1,
+            source_end_ms: None,
         };
         for (span, seconds) in [
             (12_960, 120),
@@ -2529,6 +2566,66 @@ mod tests {
         assert!(inspect_pcm(&mut malformed, &clock, 0, 2, &CancellationToken::new()).is_err());
     }
 
+    /// File 7065: the final window ends at the advertised 3608.131 s, but the
+    /// DTS track's last packet ends 590 samples earlier. A clean decode there
+    /// covers the final core up to the decoded end; the same shortfall before
+    /// the title end, or one past the bound, still fails the range.
+    #[test]
+    fn a_final_window_accepts_audio_that_ends_just_before_the_title_end() {
+        let window = |end_ms: i64, source_end_ms: Option<i64>| Window {
+            purpose: Purpose::Range,
+            core_begin_ms: 3_600_000,
+            core_end_ms: end_ms,
+            begin_ms: 3_598_000,
+            end_ms,
+            audio_index: 0,
+            audio_start_samples: 0,
+            input_tolerance_samples: 1,
+            source_end_ms,
+        };
+        let decoded = |samples: i64| ClockObservation {
+            raw_first_sample: 3_600_000 * 16,
+            anchor_sample: 3_600_000 * 16,
+            samples,
+        };
+        let title_end = 3_608_131;
+        let short = (title_end - 3_600_000) * 16 - 590;
+        let core_end = title_end * 16;
+        let decoded_end = 3_600_000 * 16 + short;
+        // At the title end: the decoded end bounds the core, so the strict
+        // inspection that follows accepts exactly the samples that exist.
+        let last = title_end_core(window(title_end, Some(title_end)), &decoded(short));
+        assert_eq!(last, decoded_end);
+        assert!(last <= decoded(short).anchor_sample + decoded(short).samples);
+        // Full coverage at the title end keeps the window's own core end.
+        let full = (title_end - 3_600_000) * 16;
+        assert_eq!(
+            title_end_core(window(title_end, Some(title_end)), &decoded(full)),
+            core_end
+        );
+        // The same shortfall before the title end is still a decode failure.
+        assert_eq!(
+            title_end_core(window(title_end, Some(title_end + 30_000)), &decoded(short)),
+            core_end
+        );
+        assert_eq!(
+            title_end_core(window(title_end, None), &decoded(short)),
+            core_end
+        );
+        // A shortfall past the bound, or audio that never reaches the core,
+        // is not the title's natural end.
+        let far = (title_end - 3_600_000) * 16 - TITLE_END_SHORTFALL_SAMPLES - 1;
+        assert_eq!(
+            title_end_core(window(title_end, Some(title_end)), &decoded(far)),
+            core_end
+        );
+        let short_title = 3_601_000;
+        assert_eq!(
+            title_end_core(window(short_title, Some(short_title)), &decoded(0)),
+            short_title * 16
+        );
+    }
+
     #[test]
     fn source_hash_checks_initial_cancellation_and_held_identity_before_qualification() {
         let mut source = tempfile::tempfile().expect("test setup");
@@ -2644,6 +2741,7 @@ mod tests {
             audio_index: 0,
             audio_start_samples: 0,
             input_tolerance_samples: 1,
+            source_end_ms: None,
         };
         let decode = plurx_core::process::bounded::cancellable(
             child.clone(),
@@ -2760,6 +2858,7 @@ mod tests {
                 audio_index: 0,
                 audio_start_samples: 0,
                 input_tolerance_samples: 1,
+                source_end_ms: None,
             },
             &scratch,
             &decoder,
@@ -2811,6 +2910,7 @@ mod tests {
                 audio_index: 0,
                 audio_start_samples: 0,
                 input_tolerance_samples: 1,
+                source_end_ms: None,
             };
             // The held-capability opener rejects symlinked ancestors such as
             // macOS /var. Match the canonical runtime root used in production.
