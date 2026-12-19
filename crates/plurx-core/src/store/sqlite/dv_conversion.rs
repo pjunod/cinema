@@ -1852,6 +1852,9 @@ mod tests {
             // fixture rewind drops both before the native identity table.
             "CREATE INDEX live_subtitle_translation_operations",
             "CREATE INDEX background_jobs_subtitle_operation",
+            // v165 adds only the waiter consumer index; the fixture rewind
+            // drops it with the subtitle scheduling indexes.
+            "CREATE INDEX background_job_waiters_consumer",
         ];
 
         assert!(
