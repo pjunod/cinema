@@ -361,7 +361,10 @@ pub(in crate::source_probe) async fn prepare_authored(
     let raster = planes.layout.raster;
     // The encode's configuration, read from its bytes now: the digest in
     // the journal may predate this reader's domain.
-    let encoded_configuration = clip_configuration(&candidate.bytes)?;
+    // Those bytes were checked when they were sealed. One this reader
+    // cannot prove is an attempt to finish no other way, never a retry.
+    let encoded_configuration = clip_configuration(&candidate.bytes)
+        .map_err(|_| PrepareError::IncompleteAttempt { slot: intent.slot })?;
     let encoded = candidate.bytes;
     let stop = cancel.clone();
     let (recovered, authored, packets) = blocking({
@@ -414,7 +417,13 @@ pub(in crate::source_probe) async fn prepare_authored(
 
     let authored_sha256 = hash(&authored);
     let authored_extent = authored.len() as u64;
-    let authored_configuration = clip_configuration(&authored)?;
+    let authored_configuration = clip_configuration(&authored).map_err(|error| {
+        if recovered.is_some() {
+            PrepareError::IncompleteAttempt { slot: intent.slot }
+        } else {
+            error
+        }
+    })?;
     let authored_dir = tempfile::tempdir_in(scratch.path()).map_err(execution)?;
     let authored_path = authored_dir.path().join("authored.mp4");
     let source = owned_file(authored_path.clone(), authored).await?;
@@ -1446,6 +1455,10 @@ enum TraceRole {
 /// byte-identical, every slice on them, and one slice per frame. Dolby
 /// Vision's RPU units are not configuration and are skipped.
 fn clip_configuration(bytes: &[u8]) -> Result<String> {
+    clip_configuration_of(bytes, FRAMES)
+}
+
+fn clip_configuration_of(bytes: &[u8], frames: u32) -> Result<String> {
     let mut reader = FragmentReader::new();
     reader.push(bytes);
     let mut scan = Scan::for_copy(false);
@@ -1476,7 +1489,7 @@ fn clip_configuration(bytes: &[u8]) -> Result<String> {
         return Err(PrepareError::Authority("whole clip"));
     }
     let exact = scan.finish_range().map_err(PrepareError::Execution)?;
-    if exact.packets != u64::from(FRAMES) || exact.slices != u64::from(FRAMES) {
+    if exact.packets != u64::from(frames) || exact.slices != u64::from(frames) {
         return Err(PrepareError::Authority("complete coded HEVC configuration"));
     }
     Ok(exact.configuration_sha256)
@@ -2009,5 +2022,37 @@ mod durable_attempt_tests {
             slot_route(&held[..2], &proposal(2)).unwrap(),
             SlotRoute::Launch
         );
+    }
+}
+
+#[cfg(test)]
+mod clip_configuration_tests {
+    use super::*;
+
+    /// Three Main10 pictures from the retained x265 control, authored with
+    /// Dolby Vision RPUs by the independent C libdovi tool.
+    const AUTHORED: &[u8] =
+        include_bytes!("../../../../plurx-core/tests/fixtures/dv-runtime/authored.mp4");
+
+    #[test]
+    fn a_real_authored_clip_is_read_from_its_own_bytes() {
+        let digest = clip_configuration_of(AUTHORED, 3).expect("whole authored clip");
+        assert_eq!(digest.len(), 64);
+        assert_eq!(clip_configuration_of(AUTHORED, 3).expect("again"), digest);
+        // The frame count is exact, one slice per frame.
+        for frames in [2, 4] {
+            assert!(matches!(
+                clip_configuration_of(AUTHORED, frames),
+                Err(PrepareError::Authority(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_cut_short_clip_is_refused() {
+        for end in [AUTHORED.len() - 1, AUTHORED.len() / 2, 16] {
+            assert!(clip_configuration_of(&AUTHORED[..end], 3).is_err());
+        }
+        assert!(clip_configuration_of(&[], 3).is_err());
     }
 }
