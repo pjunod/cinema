@@ -1,5 +1,7 @@
 # Retained S disposal after a reboot
 
+**Status:** done · implemented in `reboot_exit.rs`; unit-tested, with the isolated reboot test run in the private lab · **Written:** 2026-12-18.
+
 The one exception to "reboot recovery remains unsupported" in the
 [delivery log](ADAPTIVE-PLAYBACK-DELIVERY.md#finite-lifecycle-and-restart-qualification).
 It only disposes. Output from an earlier boot is never served again.
