@@ -1717,7 +1717,11 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn boundary_tick(turn: &mut BackgroundTurn, decision_demand: bool, title_demand: bool) -> Started {
+    fn boundary_tick(
+        turn: &mut BackgroundTurn,
+        decision_demand: bool,
+        title_demand: bool,
+    ) -> Started {
         if turn.offer_decision_read() && decision_demand {
             turn.decision_read_started();
             return Started::DecisionRead;
@@ -1740,7 +1744,16 @@ mod tests {
         use Started::{DecisionRead, Title};
         assert_eq!(
             ticks,
-            [DecisionRead, Title, DecisionRead, Title, DecisionRead, Title, DecisionRead, Title]
+            [
+                DecisionRead,
+                Title,
+                DecisionRead,
+                Title,
+                DecisionRead,
+                Title,
+                DecisionRead,
+                Title
+            ]
         );
         // Started behind a title: the very next free lane is the read's.
         let mut turn = BackgroundTurn::TitleWork;
