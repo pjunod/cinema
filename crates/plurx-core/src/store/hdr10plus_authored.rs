@@ -142,24 +142,24 @@ mod tests {
     use super::*;
 
     fn store() -> rusqlite::Connection {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite fixture");
         conn.execute_batch(
             "CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT, size INTEGER, mtime INTEGER, \
              video_codec TEXT, dv_profile INTEGER, dv_bl_compat_id INTEGER, probe_json TEXT);",
         )
-        .unwrap();
-        install_sqlite(&conn).unwrap();
+        .expect("in-memory SQLite fixture");
+        install_sqlite(&conn).expect("in-memory SQLite fixture");
         conn
     }
 
     fn candidates(conn: &rusqlite::Connection) -> Vec<i64> {
         let sql = CANDIDATES.replace("$1", "?1").replace("$2", "?2");
-        let mut query = conn.prepare(&sql).unwrap();
+        let mut query = conn.prepare(&sql).expect("in-memory SQLite fixture");
         query
             .query_map(rusqlite::params![0, 100], |row| row.get(0))
-            .unwrap()
+            .expect("in-memory SQLite fixture")
             .collect::<Result<_, _>>()
-            .unwrap()
+            .expect("in-memory SQLite fixture")
     }
 
     fn upsert(conn: &rusqlite::Connection, id: i64, size: i64, authored: bool) -> usize {
@@ -170,15 +170,15 @@ mod tests {
             &sql,
             rusqlite::params![authored, 1, id, format!("/m/{id}.mkv"), size, 20, "{}"],
         )
-        .unwrap()
+        .expect("in-memory SQLite fixture")
     }
 
     #[test]
     fn install_is_idempotent_and_refuses_a_mutated_shape() {
         let conn = store();
-        install_sqlite(&conn).unwrap();
+        install_sqlite(&conn).expect("in-memory SQLite fixture");
         conn.execute_batch("DROP TABLE hdr10plus_authored_r1; CREATE TABLE hdr10plus_authored_r1(file_id INTEGER);")
-            .unwrap();
+            .expect("in-memory SQLite fixture");
         assert!(install_sqlite(&conn).is_err());
     }
 
@@ -198,13 +198,13 @@ mod tests {
                 "INSERT INTO files VALUES(?1, ?2, 10, 20, ?3, ?4, ?5, ?6)",
                 rusqlite::params![id, format!("/m/{id}.mkv"), codec, profile, compat, probe],
             )
-            .unwrap();
+            .expect("in-memory SQLite fixture");
         }
         assert_eq!(candidates(&conn), vec![1, 2, 7]);
         assert_eq!(upsert(&conn, 1, 10, false), 1);
         assert_eq!(candidates(&conn), vec![2, 7]);
         // A replaced file is observed again.
-        conn.execute("UPDATE files SET size = 11 WHERE id = 1", []).unwrap();
+        conn.execute("UPDATE files SET size = 11 WHERE id = 1", []).expect("in-memory SQLite fixture");
         assert_eq!(candidates(&conn), vec![1, 2, 7]);
     }
 
@@ -215,7 +215,7 @@ mod tests {
             "INSERT INTO files VALUES(1, '/m/1.mkv', 11, 20, 'hevc', 8, 1, '{}')",
             [],
         )
-        .unwrap();
+        .expect("in-memory SQLite fixture");
         assert_eq!(upsert(&conn, 1, 10, true), 0);
         assert_eq!(upsert(&conn, 1, 11, true), 1);
         let projected: Option<i64> = conn
@@ -224,16 +224,16 @@ mod tests {
                 [],
                 |row| row.get(0),
             )
-            .unwrap();
+            .expect("in-memory SQLite fixture");
         assert_eq!(projected, Some(1));
-        conn.execute("UPDATE files SET mtime = 21 WHERE id = 1", []).unwrap();
+        conn.execute("UPDATE files SET mtime = 21 WHERE id = 1", []).expect("in-memory SQLite fixture");
         let projected: Option<i64> = conn
             .query_row(
                 concat!("SELECT ", hdr10plus_authored_projection!(), " FROM files WHERE id = 1"),
                 [],
                 |row| row.get(0),
             )
-            .unwrap();
+            .expect("in-memory SQLite fixture");
         assert_eq!(projected, None, "a stale observation is not read");
     }
 }
