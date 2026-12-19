@@ -823,6 +823,7 @@ fn http_route_group(path: &str) -> usize {
         | internal_clock::PATH
         | cluster_operations::INTERNAL_PATH
         | cluster_features::INTERNAL_PATH
+        | crate::sharing_handoff::PATH
         | internal_auth_revocation::PATH
         | crate::subtitle_ranges::PATH
         | crate::media_pool::SNAPSHOT_PATH
@@ -2603,6 +2604,12 @@ pub fn router(state: AppState) -> Router {
         .route(
             cluster_features::INTERNAL_PATH,
             get(cluster_features::local),
+        )
+        .route(
+            crate::sharing_handoff::PATH,
+            post(crate::sharing_handoff::receive).layer(DefaultBodyLimit::max(
+                crate::sharing_handoff::MAX_REQUEST_BYTES,
+            )),
         )
         .route(
             internal_auth_revocation::PATH,

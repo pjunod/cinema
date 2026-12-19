@@ -130,9 +130,17 @@ pub(crate) async fn mint_join_key(state: &AppState) -> Result<Secret> {
     join_key(&reply)
 }
 fn join_key(reply: &Value) -> Result<Secret> {
-    reply
-        .get("key")
-        .and_then(Value::as_str)
+    auth_key(
+        reply
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or("sharing_network_invalid_response")?,
+    )
+}
+/// A Tailscale auth key in its only accepted form, wherever it came from:
+/// this node's own API call, or the cluster's key holder (`sharing_handoff`).
+pub(crate) fn auth_key(key: &str) -> Result<Secret> {
+    Some(key)
         .filter(|key| {
             key.starts_with("tskey-auth-")
                 && key.len() <= 512
@@ -142,6 +150,37 @@ fn join_key(reply: &Value) -> Result<Secret> {
         })
         .map(Secret::from_cleartext)
         .ok_or("sharing_network_invalid_response")
+}
+/// Whether this node holds a usable saved API key: then it acts for the
+/// cluster's other nodes' own devices (`sharing_handoff`).
+pub(crate) async fn holds_authorization(state: &AppState) -> bool {
+    token(state).await.is_ok()
+}
+/// How a device a cluster member names relates to that member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeviceMatch {
+    /// The API key's user has no such device (already removed).
+    Absent,
+    /// The device exists and carries the member's own name.
+    Named,
+    /// The device exists under another name, or is shared in from outside.
+    Other,
+}
+/// Look `device` up among the API key's devices, by either ID, and check
+/// that it is a non-external device named `hostname`.
+pub(crate) async fn device_match(state: &AppState, device: &str, hostname: &str) -> Result<DeviceMatch> {
+    if !good_id(device) {
+        return Err("sharing_network_invalid_response");
+    }
+    let token = token(state).await?;
+    Ok(classify_device(&devices(&token).await?, device, hostname))
+}
+fn classify_device(rows: &[Device], device: &str, hostname: &str) -> DeviceMatch {
+    match rows.iter().find(|d| d.id == device || d.node_id == device) {
+        None => DeviceMatch::Absent,
+        Some(d) if !d.is_external && d.name.split('.').next() == Some(hostname) => DeviceMatch::Named,
+        Some(_) => DeviceMatch::Other,
+    }
 }
 /// Keep this Cinema's own device signed in after the API key expires.
 /// `device` is the node's own stable ID, from its own status.
@@ -179,6 +218,9 @@ pub(crate) async fn delete_device(state: &AppState, device: &str) -> Result<()> 
 #[serde(rename_all = "camelCase")]
 struct Device {
     id: String,
+    /// The stable ID a node reports as its own (`Self.ID`); `id` is legacy.
+    #[serde(default)]
+    node_id: String,
     name: String,
     addresses: Vec<String>,
     #[serde(default)]
@@ -783,6 +825,7 @@ pub(crate) async fn run(state: AppState, stop: CancellationToken) {
             }
         }
         observe(&state).await;
+        crate::sharing_handoff::prune_departed(&state).await;
         tokio::select! { _ = stop.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(30)) => {} }
     }
 }
@@ -1004,6 +1047,7 @@ mod tests {
         let endpoint = endpoint();
         let mut rows = vec![Device {
             id: "12345".into(),
+            node_id: "nStable12345".into(),
             name: endpoint.ts_fqdn.clone(),
             addresses: vec![endpoint.ipv4.to_string()],
             is_external: false,
@@ -1020,6 +1064,30 @@ mod tests {
         rows[0].addresses = vec![endpoint.ipv4.to_string()];
         rows[0].id = "../other".into();
         assert!(select_devices(&rows, std::slice::from_ref(&endpoint)).is_err());
+    }
+    #[test]
+    fn a_member_device_is_found_by_either_id_and_must_carry_the_member_name() {
+        let device = |id: &str, node_id: &str, name: &str, is_external: bool| Device {
+            id: id.into(),
+            node_id: node_id.into(),
+            name: name.into(),
+            addresses: vec!["100.64.0.2".into()],
+            is_external,
+        };
+        let rows = vec![
+            device("111", "nMember", "cinema-home-b.tail123.ts.net", false),
+            device("222", "nOther", "laptop.tail123.ts.net", false),
+            device("333", "nShared", "cinema-home-c.tail123.ts.net", true),
+        ];
+        assert_eq!(classify_device(&rows, "nMember", "cinema-home-b"), DeviceMatch::Named);
+        assert_eq!(classify_device(&rows, "111", "cinema-home-b"), DeviceMatch::Named);
+        assert_eq!(classify_device(&rows, "nMember", "cinema-home-c"), DeviceMatch::Other);
+        assert_eq!(classify_device(&rows, "nOther", "cinema-home-b"), DeviceMatch::Other);
+        assert_eq!(classify_device(&rows, "nShared", "cinema-home-c"), DeviceMatch::Other);
+        assert_eq!(classify_device(&rows, "nGone", "cinema-home-b"), DeviceMatch::Absent);
+        // A name that only starts with the member's name is someone else's.
+        let rows = vec![device("444", "nLonger", "cinema-home-b2.tail123.ts.net", false)];
+        assert_eq!(classify_device(&rows, "nLonger", "cinema-home-b"), DeviceMatch::Other);
     }
     #[test]
     fn external_invite_ids_cannot_escape_fixed_control_paths() {
