@@ -124,6 +124,23 @@ ceiling_floor_kb=$((40 * 1024 * 1024))
 if [ "$floor_kb" -gt "$ceiling_floor_kb" ]; then
   floor_kb=$ceiling_floor_kb
 fi
+# ...and never below what the next job is refused for not having.
+#
+# 20 % of the 117 GiB guest under `gha-lab1-plurx-heavy-01` is 23.4 GiB, and
+# `ci-require-disk` refuses a Rust job below 25. A floor under that bar calls
+# the runner healthy at the free space that refuses all its work: on
+# 2026-12-19 this cache and the packaging lane's BuildKit state, each inside
+# its own budget and floor, left lab1 at 22G and every Rust job was refused.
+# Same number and rule as the janitor's `floor_kb_for`:
+# `PLURX_CI_REQUIRED_DISK_GB`, the `disk-gb` default of
+# `.github/actions/cargo-cache`, dropped on a filesystem too small to free it.
+# It sits under the 40 GiB ceiling, so the ceiling's argument is unchanged.
+required_gb=${PLURX_CI_REQUIRED_DISK_GB:-25}
+[[ "$required_gb" =~ ^[1-9][0-9]*$ ]] || die "required space must be whole gigabytes"
+required_floor_kb=$((required_gb * 1024 * 1024))
+if [ "$required_floor_kb" -le $((filesystem_kb / 2)) ] && [ "$required_floor_kb" -gt "$floor_kb" ]; then
+  floor_kb=$required_floor_kb
+fi
 
 healthy() {
   [ $((usage_kb + sibling_kb)) -le "$budget_kb" ] && [ "$available_kb" -ge "$floor_kb" ]
@@ -260,12 +277,22 @@ after_kb=$usage_kb
   echo "- prune decision: \`$reason\`"
 } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
-# Fatal: the reserve a build needs, or this root alone over the budget. Over
-# the shared budget only because of another executor's root is not this job's
-# to fix -- it has already given up everything it may delete -- so it is
-# reported and the other executor's next prune brings the total back.
-if [ "$available_kb" -lt "$floor_kb" ] || [ "$usage_kb" -gt "$budget_kb" ]; then
-  die "cache remains over budget or filesystem remains below reserve"
+# Fatal: this root alone over the budget. Over the shared budget only because
+# of another executor's root is not this job's to fix -- it has already given
+# up everything it may delete -- so it is reported and the other executor's
+# next prune brings the total back.
+#
+# A filesystem still under its reserve once every Cargo byte this root may
+# delete is gone is the same kind of fact: what holds the rest (images,
+# BuildKit state, other repositories) is not this pruner's to delete, and the
+# build it guards is already guarded by `ci-require-disk`. Failing here only
+# turned a finished job red for the state of the host, so it is reported, and
+# `plurx-ci-janitor` -- which may reach the rest -- restores the reserve.
+if [ "$usage_kb" -gt "$budget_kb" ]; then
+  die "cache remains over budget"
+fi
+if [ "$available_kb" -lt "$floor_kb" ]; then
+  echo "::warning::Runner filesystem has $((available_kb / 1024 / 1024)) GiB free against a $((floor_kb / 1024 / 1024)) GiB reserve after the Cargo cache gave up everything it may; the rest is held outside this cache"
 fi
 if [ $((usage_kb + sibling_kb)) -gt "$budget_kb" ]; then
   echo "::warning::Cargo cache for this runner is $(((usage_kb + sibling_kb) / 1024)) MiB against a ${budget_gb} GiB budget; $((sibling_kb / 1024)) MiB is under other executors' roots, which prune themselves at their next job"

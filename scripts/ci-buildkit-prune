@@ -26,24 +26,49 @@ canonical_directory() {
 
 docker_root_raw=$(docker info --format '{{.DockerRootDir}}') \
   || die "cannot read the Docker root directory"
+# Where the reserve is measured: the filesystem BuildKit itself writes to,
+# read from inside the builder container, because that is the filesystem
+# `--min-free-space` is enforced against and the only view that never needs
+# the Docker root.
+#
 # The Docker root is root:root 0710 on a stock engine, so a runner that is in
 # the `docker` group can talk to the daemon and still not enter its directory.
 # `gha-macb-linux-arm-01` proved it: `cannot resolve Docker root directory:
 # /var/lib/docker`, and the package lane failed after its build had succeeded.
+# The fix for that was to call an unreadable root "unmeasured" and pass no
+# floor at all -- and that is every Linux runner whose jobs run as `runner`,
+# `gha-lab1-plurx-heavy-01` included. Its builder was held to the 50 GiB budget
+# alone, on a 117 GiB disk that also carries the 30 GiB Cargo budget, and on
+# 2026-12-19 it was left at 22G free; every Rust job after it was refused for
+# want of 25G, and the in-job prune that could have stopped it had passed.
 #
-# Failing there would be the wrong trade. The budget is the bound that matters
-# and BuildKit enforces it without anyone reading the filesystem; only the
-# free-space reserve needs `df`, and a reserve that cannot be measured is
-# reported as unmeasured rather than guessed or fatal.
-if docker_root=$(canonical_directory "$docker_root_raw"); then
-  filesystem_readable=true
+# The builder container is alive whenever this runs after a build (the job
+# that named it started it), and its image ships busybox `df`. The Docker root
+# remains the fallback for a builder that never started; only when neither can
+# be read is the reserve reported as unmeasured rather than guessed or fatal.
+builder_container="buildx_buildkit_${builder_name}0"
+builder_disk() {
+  docker exec "$builder_container" df -Pk /var/lib/buildkit 2>/dev/null \
+    | awk 'NR == 2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { print $2, $4 }'
+}
+filesystem_readable=true
+if [ -n "$(builder_disk)" ]; then
+  disk_source=builder
+  docker_root=$docker_root_raw
+elif docker_root=$(canonical_directory "$docker_root_raw"); then
+  disk_source=root
 else
   filesystem_readable=false
+  disk_source=none
   docker_root=$docker_root_raw
 fi
 
 read_disk() {
-  df -Pk "$docker_root" | awk 'NR == 2 { print $2, $4 }'
+  if [ "$disk_source" = builder ]; then
+    builder_disk
+  else
+    df -Pk "$docker_root" | awk 'NR == 2 { print $2, $4 }'
+  fi
 }
 
 # buildx changed what `Size` means in its JSON. It was a byte count; on 0.30.1,
@@ -137,6 +162,23 @@ floor_kb=$percent_floor_kb
 if [ "$minimum_floor_kb" -gt "$floor_kb" ]; then
   floor_kb=$minimum_floor_kb
 fi
+# ...and never below what the next job is refused for not having.
+#
+# 20 % of the 117 GiB guest under `gha-lab1-plurx-heavy-01` is 23.4 GiB, and
+# `ci-require-disk` refuses a Rust job below 25. A pruner whose floor sits under
+# that bar declares the host healthy at exactly the free space that refuses
+# all its work -- the band `deploy/runner-janitor/plurx-ci-janitor` closed for
+# itself on 2026-09-08 and this script kept. Same number, same rule as the
+# janitor's `floor_kb_for`: `PLURX_CI_REQUIRED_DISK_GB`, the `disk-gb` default
+# of `.github/actions/cargo-cache`, and dropped -- not chased -- on a
+# filesystem too small to free it, where it would only empty the cache and
+# fail anyway.
+required_gb=${PLURX_CI_REQUIRED_DISK_GB:-25}
+[[ "$required_gb" =~ ^[1-9][0-9]*$ ]] || die "required space must be whole gigabytes"
+required_floor_kb=$((required_gb * 1024 * 1024))
+if [ "$required_floor_kb" -le $((filesystem_kb / 2)) ] && [ "$required_floor_kb" -gt "$floor_kb" ]; then
+  floor_kb=$required_floor_kb
+fi
 floor_bytes=$((floor_kb * 1024))
 budget_bytes=$((budget_gb * 1024 * 1024 * 1024))
 before_bytes=$(read_builder_bytes)
@@ -162,14 +204,14 @@ fi
   echo "### BuildKit cache"
   echo
   echo "- builder: \`$builder_name\`"
-  echo "- Docker root: \`$docker_root\`"
+  echo "- Docker root: \`$docker_root\` (space measured from: $disk_source)"
   echo "- budget: ${budget_gb} GiB"
   if [ "$filesystem_readable" = true ]; then
     echo "- filesystem floor: ${floor_kb} KiB"
     echo "- before: $((before_bytes / 1024 / 1024)) MiB cache, $((before_available_kb / 1024 / 1024)) GiB free"
     echo "- after: $((after_bytes / 1024 / 1024)) MiB cache, $((after_available_kb / 1024 / 1024)) GiB free"
   else
-    echo "- filesystem floor: not enforced — the Docker root is not readable by this user"
+    echo "- filesystem floor: not enforced — neither the builder nor the Docker root could be measured"
     echo "- before: $((before_bytes / 1024 / 1024)) MiB cache"
     echo "- after: $((after_bytes / 1024 / 1024)) MiB cache"
   fi
@@ -177,7 +219,10 @@ fi
 
 [ "$after_bytes" -le "$budget_bytes" ] \
   || die "BuildKit cache remains over its ${budget_gb} GiB budget"
-if [ "$filesystem_readable" = true ]; then
-  [ "$after_available_kb" -ge "$floor_kb" ] \
-    || die "Docker filesystem remains below its required reserve"
+# Under the reserve with the builder's cache already pruned to it is a fact
+# about the rest of the host (images, the Cargo cache, other repositories), not
+# about this build, which has finished. `--min-free-space` has taken all it
+# may; `plurx-ci-janitor` may reach the rest. Reported, never a red job.
+if [ "$filesystem_readable" = true ] && [ "$after_available_kb" -lt "$floor_kb" ]; then
+  echo "::warning::BuildKit's filesystem has $((after_available_kb / 1024 / 1024)) GiB free against a $((floor_kb / 1024 / 1024)) GiB reserve after pruning $builder_name; the rest is held outside this builder"
 fi

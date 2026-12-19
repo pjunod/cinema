@@ -236,7 +236,10 @@ runs:
             fi
           fi
         fi
-        "$GITHUB_WORKSPACE/scripts/ci-cache-prune" \
+        # The pruner's reserve is this lane's own requirement, the number
+        # `ci-require-disk` just held it to; the sccache sizing below mirrors it.
+        PLURX_CI_REQUIRED_DISK_GB=$required_disk_gb \
+          "$GITHUB_WORKSPACE/scripts/ci-cache-prune" \
           "$cache_root" "$CACHE_BUDGET_GB"
         # A separate tool-cache disk can be smaller than the job's workspace.
         # Keep Cargo downloads there, but put linker output on the workspace
@@ -314,12 +317,17 @@ runs:
             disk_free_kib=0
           }
           # scripts/ci-cache-prune's floor: 20% of the filesystem, at least
-          # min(10 GiB, 25%), at most 40 GiB.
+          # min(10 GiB, 25%), at most 40 GiB, and at least this job's own
+          # disk requirement unless that is over half the filesystem.
           floor_kib=$(( (disk_total_kib + 4) / 5 ))
           minimum_floor_kib=$(( 10 * gib_kib ))
           (( minimum_floor_kib <= (disk_total_kib + 3) / 4 )) || minimum_floor_kib=$(( (disk_total_kib + 3) / 4 ))
           (( floor_kib >= minimum_floor_kib )) || floor_kib=$minimum_floor_kib
           (( floor_kib <= 40 * gib_kib )) || floor_kib=$(( 40 * gib_kib ))
+          required_floor_kib=$(( required_disk_gb * gib_kib ))
+          if (( required_floor_kib <= disk_total_kib / 2 && required_floor_kib > floor_kib )); then
+            floor_kib=$required_floor_kib
+          fi
           by_disk_kib=$(( disk_free_kib + compiler_used_kib - floor_kib ))
           if [ "$target_persistent" = true ]; then
             by_disk_kib=$(( by_disk_kib - required_disk_gb * gib_kib ))
