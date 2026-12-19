@@ -325,23 +325,28 @@ async fn fixture_with(media: bool, synthetic_model: bool) -> Fixture {
         user: user.id,
     }
 }
+/// This boot's held source with its complete digest, as the background hash
+/// lane leaves it.
 async fn verified(f: &Fixture) -> VerifiedSource {
-    let admission = f
-        .state
-        .transcode
-        .admit_speech()
-        .await
-        .expect("idle speech admission");
-    verify_source(
+    let source = attest_local_source(
         f.state.local_worker().execution(),
         &f.file,
         &f.revision,
         &f.fence(),
-        &admission,
         &CancellationToken::new(),
     )
     .await
-    .expect("complete held source verification")
+    .expect("held source attestation");
+    let held = source
+        .fence
+        .handle
+        .try_clone()
+        .expect("independent held descriptor");
+    source.set_content_sha256(
+        hash_source(held, source.identity(), &CancellationToken::new())
+            .expect("complete held source hash"),
+    );
+    source
 }
 async fn range(f: &mut Fixture, source: &VerifiedSource) -> RangeRecipe {
     assert!(f
@@ -353,6 +358,7 @@ async fn range(f: &mut Fixture, source: &VerifiedSource) -> RangeRecipe {
             None,
             crate::subtitle_models::artifacts::identity_key(source.identity()),
             None,
+            false,
         )
         .await
         .expect("authoritative source publication"));
@@ -611,23 +617,16 @@ async fn full_source_verification_hashes_every_chunk_and_rechecks_catalogue_and_
 }
 
 #[tokio::test]
-async fn verification_rejects_cancelled_or_mismatched_revisions_without_a_source_binding() {
+async fn attestation_rejects_cancelled_or_mismatched_revisions_without_a_source_binding() {
     let mut f = fixture(false).await;
-    let admission = f
-        .state
-        .transcode
-        .admit_speech()
-        .await
-        .expect("idle admission");
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     reason(
-        verify_source(
+        attest_local_source(
             f.state.local_worker().execution(),
             &f.file,
             &f.revision,
             &f.fence(),
-            &admission,
             &cancelled,
         )
         .await,
@@ -636,12 +635,11 @@ async fn verification_rejects_cancelled_or_mismatched_revisions_without_a_source
     let mut changed = f.revision.clone();
     changed.source_size += 1;
     reason(
-        verify_source(
+        attest_local_source(
             f.state.local_worker().execution(),
             &f.file,
             &changed,
             &f.fence(),
-            &admission,
             &CancellationToken::new(),
         )
         .await,
@@ -666,143 +664,6 @@ async fn verification_rejects_cancelled_or_mismatched_revisions_without_a_source
         .cached(&f.file)
         .await
         .is_none());
-    drop(admission);
-    f.finish().await;
-}
-
-#[tokio::test]
-async fn interrupted_source_verification_resumes_its_held_prefix_instead_of_rehashing() {
-    // Regression: a viewer playing the same root raises source pressure every
-    // few seconds. Each prepare attempt used to rehash from byte zero, so the
-    // job yielded `worker_interrupted` forever and the operation stayed queued.
-    let mut f = fixture(false).await;
-    let admission = f
-        .state
-        .transcode
-        .admit_speech()
-        .await
-        .expect("idle admission");
-    let translation = &f.state.subtitle_models.translation;
-    let open = || async {
-        let fence = open_source_playback_fence(&f.file, None)
-            .await
-            .expect("held source");
-        let identity = plurx_core::media_io::identity(&fence.handle)
-            .await
-            .expect("held identity");
-        let hash = SourceHash::new(fence.handle.try_clone().expect("held"), identity)
-            .expect("source hash");
-        (fence, identity, hash)
-    };
-
-    // Pressure interrupts the hash after one bounded chunk; the settled
-    // prefix survives the interruption.
-    let (fence, identity, mut hash) = open().await;
-    assert!(hash
-        .step(&CancellationToken::new())
-        .expect("first chunk")
-        .is_none());
-    let pressure = CancellationToken::new();
-    pressure.cancel();
-    reason(
-        hash_source_budgeted(&mut hash, &pressure, None),
-        "worker_interrupted",
-    );
-    let prefix = hash.bytes;
-    assert!(prefix > 0 && prefix < f.file.size as u64);
-    // Mark the parked digest state: only a resumed hash can produce it.
-    hash.hash = Sha256::new();
-    hash.hash.update(b"parked prefix");
-    translation.park_verification(PausedVerification {
-        revision: f.revision.clone(),
-        fence,
-        identity,
-        hash,
-    });
-    let resumed = verify_source(
-        f.state.local_worker().execution(),
-        &f.file,
-        &f.revision,
-        &f.fence(),
-        &admission,
-        &CancellationToken::new(),
-    )
-    .await
-    .expect("resumed verification completes");
-    let mut expected = Sha256::new();
-    expected.update(b"parked prefix");
-    expected.update(vec![b'x'; f.file.size as usize - prefix as usize]);
-    assert_eq!(
-        resumed.content_sha256().expect("complete digest"),
-        hex::encode(expected.finalize())
-    );
-    assert!(translation.resume_verification(&f.revision).is_none());
-
-    // A hash parked at the end of the source (its recheck was interrupted)
-    // finalizes again on resume instead of rehashing.
-    let (fence, identity, mut hash) = open().await;
-    let digest =
-        hash_source_budgeted(&mut hash, &CancellationToken::new(), None).expect("complete hash");
-    translation.park_verification(PausedVerification {
-        revision: f.revision.clone(),
-        fence,
-        identity,
-        hash,
-    });
-    let finished = verify_source(
-        f.state.local_worker().execution(),
-        &f.file,
-        &f.revision,
-        &f.fence(),
-        &admission,
-        &CancellationToken::new(),
-    )
-    .await
-    .expect("finished hash resumes");
-    assert_eq!(finished.content_sha256().expect("complete digest"), digest);
-    assert!(translation.resume_verification(&f.revision).is_none());
-
-    // A concurrent attempt's shorter prefix never displaces a longer one.
-    let (fence, identity, mut hash) = open().await;
-    assert!(hash
-        .step(&CancellationToken::new())
-        .expect("first chunk")
-        .is_none());
-    let longer = hash.bytes;
-    translation.park_verification(PausedVerification {
-        revision: f.revision.clone(),
-        fence,
-        identity,
-        hash,
-    });
-    let (fence, identity, hash) = open().await;
-    translation.park_verification(PausedVerification {
-        revision: f.revision.clone(),
-        fence,
-        identity,
-        hash,
-    });
-    assert_eq!(
-        translation
-            .resume_verification(&f.revision)
-            .expect("longer prefix kept")
-            .hashed_bytes(),
-        longer
-    );
-
-    // A prefix parked for another revision of the file is never resumed.
-    let (fence, identity, hash) = open().await;
-    let mut stale = f.revision.clone();
-    stale.source_mtime += 1;
-    translation.park_verification(PausedVerification {
-        revision: stale,
-        fence,
-        identity,
-        hash,
-    });
-    assert!(translation.resume_verification(&f.revision).is_none());
-    assert!(translation.resume_verification(&f.revision).is_none());
-    drop(admission);
     f.finish().await;
 }
 
@@ -1321,6 +1182,7 @@ fn promotion(
         operation_id: f.operation.clone(),
         operation_epoch: 1,
         revision_key: held.local_key().into(),
+        expected: None,
         file: f.file.clone(),
         source: Arc::clone(held),
     }
@@ -1350,12 +1212,10 @@ async fn local_attestation_binds_before_hash_and_promotion_resumes_parked_prefix
     assert!(prefix > 0 && prefix < f.file.size as u64);
     hash.hash = Sha256::new();
     hash.hash.update(b"parked prefix");
-    translation.park_verification(PausedVerification::new(
-        f.revision.clone(),
-        fence,
-        identity,
-        hash,
-    ));
+    super::super::promotion::park(
+        translation,
+        PausedVerification::new(f.revision.clone(), fence, identity, hash),
+    );
     let mut expected = Sha256::new();
     expected.update(b"parked prefix");
     expected.update(vec![b'x'; f.file.size as usize - prefix as usize]);
@@ -1384,7 +1244,6 @@ async fn local_attestation_binds_before_hash_and_promotion_resumes_parked_prefix
     assert_eq!(op["asset_id"], asset.as_str());
     assert_eq!(op["content_revision"], held.local_key());
     assert_eq!(held.content_sha256(), Some(expected.as_str()));
-    assert!(translation.resume_verification(&f.revision).is_none());
     assert!(super::super::promotion::queued(&f.state.subtitle_models.translation).is_empty());
 }
 
@@ -1483,8 +1342,43 @@ async fn retry_after_the_source_changed_identity_discards_this_boots_provisional
     assert!(super::super::promotion::queued(&f.state.subtitle_models.translation).is_empty());
 }
 
+/// The unconfirmed mark of `state`'s boot's binding of the operation's asset.
+async fn unconfirmed_mark(
+    f: &Fixture,
+    state: &SubtitleWorkerFixture,
+    asset: &str,
+) -> Option<String> {
+    state
+        .store
+        .read_subtitle_translation(
+            plurx_core::store::subtitle_translation_read::TranslationRead {
+                user_id: 0,
+                now_ms: crate::clock::clock_ms(),
+                query:
+                    plurx_core::store::subtitle_translation_read::TranslationQuery::SourceBinding {
+                        asset_id: asset.into(),
+                        node_id: state.node_id.clone(),
+                    },
+            },
+        )
+        .await
+        .expect("binding read")
+        .iter()
+        .find(|b| {
+            b["operation_id"] == f.operation.as_str()
+                && b["boot_id"] == state.subtitle_models.boot_id.as_str()
+        })
+        .expect("this boot's binding")["unconfirmed"]
+        .as_str()
+        .map(str::to_owned)
+}
+
 #[tokio::test]
-async fn a_restarted_boot_rejoins_the_promoted_asset_and_vouches_for_its_key() {
+async fn a_restarted_boot_rejoins_the_promoted_asset_unconfirmed_and_re_proves_it_in_the_background(
+) {
+    // Regression: a restarted boot used to re-hash the whole source in the
+    // foreground preparation, holding the node's heavy permit, before any
+    // range of a promoted asset could run.
     let mut f = registered_fixture().await;
     let (held, asset) = provisional(&mut f).await;
     let key = held.local_key().to_owned();
@@ -1492,8 +1386,8 @@ async fn a_restarted_boot_rejoins_the_promoted_asset_and_vouches_for_its_key() {
     let first = f.state.clone();
     promoted_to(&f, &first, &sha256).await;
 
-    // The node restarted: a new boot re-prepares the operation, proves the
-    // promoted digest with a full hash and joins the asset under its key.
+    // The node restarted: a new boot re-prepares the operation and joins the
+    // asset under its key without hashing the source.
     let next = restarted(&f);
     assert_ne!(
         next.subtitle_models.boot_id,
@@ -1531,14 +1425,17 @@ async fn a_restarted_boot_rejoins_the_promoted_asset_and_vouches_for_its_key() {
         .cached(&f.file)
         .await
         .expect("held on the new boot");
-    assert_eq!(rejoined.content_sha256(), Some(sha256.as_str()));
+    assert!(
+        rejoined.content_sha256().is_none(),
+        "the preparation read no content"
+    );
     assert!(
         !rejoined.vouches(SourceProofKind::Local, &key),
         "the new boot's own local key differs"
     );
     assert!(
         translation.vouches(&rejoined, SourceProofKind::Local, &key),
-        "the joined key vouches for this boot's ranges"
+        "the joined key vouches for this boot's ranges at once"
     );
     assert!(super::super::manager::this_boot_binding(
         next.store.as_ref(),
@@ -1550,6 +1447,32 @@ async fn a_restarted_boot_rejoins_the_promoted_asset_and_vouches_for_its_key() {
     .await
     .expect("binding read")
     .is_some_and(|(bound, kind)| kind == SourceProofKind::Local && bound == key));
+    assert_eq!(
+        unconfirmed_mark(&f, &next, &asset).await.as_deref(),
+        Some("bound")
+    );
+    assert_eq!(
+        super::super::promotion::queued(translation),
+        vec![asset.clone()],
+        "the re-proof waits on the background hash lane"
+    );
+
+    // The background lane re-proves the recorded digest and confirms.
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !super::super::promotion::queued(translation).is_empty()
+        || super::super::promotion::running(translation)
+    {
+        super::super::promotion::pass(&next.local_worker())
+            .await
+            .expect("promotion pass");
+        assert!(
+            tokio::time::Instant::now() < until,
+            "background re-proof did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(unconfirmed_mark(&f, &next, &asset).await, None, "confirmed");
+    assert_eq!(rejoined.content_sha256(), Some(sha256.as_str()));
     // The join is kept per file: a re-held source of the same object still
     // vouches after the held cache lost it.
     translation.forget_sources().await;
@@ -1746,11 +1669,6 @@ async fn promotion_parks_beyond_eight_sources_without_losing_the_long_prefix() {
         parked.contains(&(f.file.id, long_bytes)),
         "the long prefix survives: {parked:?}"
     );
-    // A preparation parking its own prefixes never touches promotion's.
-    let translation = &f.state.subtitle_models.translation;
-    for other in 1..=9 {
-        translation.park_verification(held_prefix(revision(f.file.id + 2000 + other), 1).await);
-    }
     let parked = super::super::promotion::park(
         &f.state.subtitle_models.translation,
         held_prefix(revision(f.file.id), 1).await,

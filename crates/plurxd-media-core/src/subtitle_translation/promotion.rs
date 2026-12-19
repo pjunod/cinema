@@ -1,4 +1,5 @@
-//! Background promotion of provisional (node-local) source proofs.
+//! Background promotion of provisional (node-local) source proofs, and the
+//! re-proof of a resumed asset's recorded digest.
 //!
 //! A preparation binds its operation to this boot's local attestation of the
 //! held source in milliseconds, so live cues start at once. This module then
@@ -6,13 +7,21 @@
 //! digest beside the asset's revision key. The asset keeps its identity, and
 //! a finished track becomes a durable stored track.
 //!
-//! The store is the authority on what still needs promotion: every pass reads
-//! this node and boot's unpromoted provisional bindings in one query
-//! ([`TranslationQuery::Promotable`], with the store's own promotion guards).
+//! An asset that already records a complete digest (a promoted provisional
+//! asset, or a full-digest one) is resumed the same way after a restart: the
+//! preparation binds this boot's attestation as an unconfirmed binding, and
+//! this lane re-proves the recorded digest (`Promotion::expected`). The store
+//! confirms the binding when the digests match and otherwise retires the
+//! asset; until then no core this boot publishes reaches a durable product.
+//!
+//! The store is the authority on what still needs hashing: every pass reads
+//! this node and boot's unpromoted provisional and unconfirmed bindings in
+//! one query ([`TranslationQuery::Promotable`], with the store's own guards).
 //! The in-memory queue only carries the held source of each, so an entry
 //! dropped by cancellation, a same-boot retry or a cleared queue is refilled
 //! from the store by re-holding the catalogued source; a re-held object that
-//! is not the attested one retires its asset.
+//! is not the attested one retires its provisional asset, or settles an
+//! unconfirmed binding as gone.
 //!
 //! The hash runs inside the existing source arbiter, exactly like a read
 //! attestation ([`super::read_attestation::custodied_hash`]), on its own
@@ -37,7 +46,8 @@ use plurx_core::{
     domain::MediaFile,
     store::{
         subtitle_translation::SourceRevision,
-        subtitle_translation_publication::PromoteTranslationSource, Store,
+        subtitle_translation_publication::{ConfirmTranslationSource, PromoteTranslationSource},
+        Store,
     },
 };
 use serde_json::Value;
@@ -59,14 +69,19 @@ const PAUSE_RETRY: Duration = Duration::from_secs(2);
 const FAILURE_RETRY: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(300);
 
-/// One provisional asset waiting for its source's complete digest.
+/// One asset waiting for its held source's complete digest.
 #[derive(Clone)]
 pub(crate) struct Promotion {
     pub(crate) asset_id: String,
     pub(crate) operation_id: String,
     pub(crate) operation_epoch: i64,
-    /// The asset's revision key: the held source's local key.
+    /// The asset's key: the held source's local key for a provisional asset;
+    /// for a re-proof the asset's own key (an earlier boot's local key, or
+    /// the digest of a full-digest asset).
     pub(crate) revision_key: String,
+    /// The complete digest the asset already records, which the re-proof of
+    /// an unconfirmed binding must reproduce; absent for a promotion.
+    pub(crate) expected: Option<String>,
     pub(crate) file: MediaFile,
     pub(crate) source: Arc<VerifiedSource>,
 }
@@ -75,6 +90,25 @@ impl Promotion {
     fn local_identity(&self) -> String {
         super::artifacts::identity_key(self.source.identity())
     }
+    fn target(&self) -> Target {
+        Target {
+            asset_id: self.asset_id.clone(),
+            operation_id: self.operation_id.clone(),
+            revision_key: self.revision_key.clone(),
+            local_identity: self.local_identity(),
+            reproof: self.expected.is_some(),
+        }
+    }
+}
+
+/// The asset of one queued hash, as retiring or releasing it names it.
+struct Target {
+    asset_id: String,
+    operation_id: String,
+    revision_key: String,
+    local_identity: String,
+    /// An unconfirmed binding's re-proof, not a provisional promotion.
+    reproof: bool,
 }
 
 struct Entry {
@@ -141,8 +175,8 @@ pub(crate) struct Promotions {
     running: Option<Running>,
     /// Per asset: when its next hash or re-hold may start.
     backoff: HashMap<String, Backoff>,
-    /// Prefixes of paused promotion hashes, owned here so that preparation
-    /// verifications parking their own prefixes never evict them.
+    /// Prefixes of paused promotion hashes, resumed by the next hash of the
+    /// same held object.
     parked: Vec<PausedVerification>,
     /// Asks a running undemanded hash to yield to a demanded one.
     demand_yield: Arc<YieldSignal>,
@@ -331,9 +365,10 @@ impl super::Runtime {
     }
 }
 
-/// Queue the provisional asset a preparation just bound. The next pass
-/// bounds the queue to the store's promotable set, which the store caps at
-/// its working assets, so nothing live is dropped here.
+/// Queue the asset a preparation just bound: provisional, or unconfirmed on
+/// a recorded digest. The next pass bounds the queue to the store's
+/// promotable set, which the store caps at its working assets, so nothing
+/// live is dropped here.
 pub(super) fn enqueue(translation: &super::Runtime, promotion: Promotion) {
     {
         let mut promotions = translation.promotions();
@@ -369,6 +404,8 @@ struct Promotable {
     revision: SourceRevision,
     revision_key: String,
     local_identity: String,
+    /// The recorded digest an unconfirmed binding's re-proof must reproduce.
+    expected: Option<String>,
     demanded: bool,
 }
 
@@ -381,19 +418,46 @@ impl Promotable {
             revision: serde_json::from_value(row["source"].clone()).ok()?,
             revision_key: row["source_sha256"].as_str()?.to_owned(),
             local_identity: row["local_identity"].as_str()?.to_owned(),
+            expected: match &row["expected_sha256"] {
+                Value::Null => None,
+                expected => Some(expected.as_str()?.to_owned()),
+            },
             demanded: row["demanded"].as_bool()?,
         })
     }
 
     /// Whether `promotion` is exactly this binding: the same asset, epoch,
-    /// revision key and attested object.
+    /// key, expected digest and attested object.
     fn names(&self, promotion: &Promotion) -> bool {
         promotion.asset_id == self.asset_id
             && promotion.operation_id == self.operation_id
             && promotion.operation_epoch == self.operation_epoch
             && promotion.revision_key == self.revision_key
+            && promotion.expected == self.expected
             && *promotion.source.revision() == self.revision
             && promotion.local_identity() == self.local_identity
+    }
+
+    fn target(&self) -> Target {
+        Target {
+            asset_id: self.asset_id.clone(),
+            operation_id: self.operation_id.clone(),
+            revision_key: self.revision_key.clone(),
+            local_identity: self.local_identity.clone(),
+            reproof: self.expected.is_some(),
+        }
+    }
+
+    /// Whether `held` is the object this binding attested. A provisional
+    /// binding's key is this boot's local key of that object; an unconfirmed
+    /// binding keeps the asset's key, so its object is named by identity.
+    fn attested(&self, held: &VerifiedSource) -> bool {
+        *held.revision() == self.revision
+            && if self.expected.is_some() {
+                super::artifacts::identity_key(held.identity()) == self.local_identity
+            } else {
+                held.local_key() == self.revision_key
+            }
     }
 }
 
@@ -415,6 +479,10 @@ pub(super) async fn pass(worker: &LocalWorker<'_>) -> Result<(), StoreError> {
     .iter()
     .filter_map(Promotable::parse)
     .collect();
+    // A node binds one asset in several epochs; the rows of one asset are
+    // adjacent and one hash settles them all.
+    let mut rows = rows;
+    rows.dedup_by(|later, earlier| later.asset_id == earlier.asset_id);
     let now = Instant::now();
     let missing: Vec<Promotable> = {
         let mut promotions = scope.translation.promotions();
@@ -485,7 +553,7 @@ pub(super) async fn pass(worker: &LocalWorker<'_>) -> Result<(), StoreError> {
     for promotion in hashed {
         if let Some(sha256) = promotion.source.content_sha256() {
             if let Err(error) = settle(scope, &promotion, sha256.to_owned()).await {
-                tracing::warn!(%error, "provisional translation source promotion deferred");
+                tracing::warn!(%error, "translation source promotion or re-proof deferred");
             }
         }
     }
@@ -517,15 +585,16 @@ async fn refill(scope: Scope<'_>, row: Promotable) {
                     operation_id: row.operation_id,
                     operation_epoch: row.operation_epoch,
                     revision_key: row.revision_key,
+                    expected: row.expected,
                     file,
                     source,
                 },
                 demanded: row.demanded,
             });
         }
-        Ok(None) => retire(scope, &row.asset_id).await,
+        Ok(None) => retire(scope, &row.target()).await,
         Err(StoreError::Task(reason)) if reason == "source_changed" => {
-            retire(scope, &row.asset_id).await
+            retire(scope, &row.target()).await
         }
         Err(error) => {
             tracing::debug!(%error, "provisional translation source not held yet");
@@ -554,7 +623,7 @@ async fn hold(
     .ok_or_else(|| StoreError::Task("source_changed".into()))?;
     let translation = scope.translation;
     if let Some(held) = translation.cached(&file).await {
-        if held.local_key() == row.revision_key && *held.revision() == row.revision {
+        if row.attested(&held) {
             return Ok(Some((file, held)));
         }
     }
@@ -566,7 +635,7 @@ async fn hold(
         &CancellationToken::new(),
     )
     .await?;
-    if held.local_key() != row.revision_key {
+    if !row.attested(&held) {
         return Ok(None);
     }
     let held = Arc::new(held);
@@ -574,12 +643,43 @@ async fn hold(
     Ok(Some((file, held)))
 }
 
-/// Retire one provisional asset whose attested object is gone.
-async fn retire(scope: Scope<'_>, asset_id: &str) {
-    forget(scope.translation, asset_id);
-    if let Err(error) = manager::discard_provisional(scope.store, scope.boot, asset_id).await {
-        tracing::warn!(%error, "retiring a changed provisional translation source");
+/// The attested object of one queued hash is gone. A provisional asset
+/// retires. An unconfirmed binding settles as gone: the store retires the
+/// asset if this boot published a core from that object, and otherwise only
+/// drops the binding.
+async fn retire(scope: Scope<'_>, target: &Target) {
+    forget(scope.translation, &target.asset_id);
+    let result = if target.reproof {
+        confirm(scope, target, None).await.map(|_| ())
+    } else {
+        manager::discard_provisional(scope.store, scope.boot, &target.asset_id).await
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, "retiring a changed translation source");
     }
+}
+
+/// Settle this boot's unconfirmed bindings of `target`'s asset with the
+/// re-proof's digest, or (`None`) as gone. Returns whether the store holds
+/// none of them on the live asset any more.
+async fn confirm(
+    scope: Scope<'_>,
+    target: &Target,
+    sha256: Option<String>,
+) -> Result<bool, StoreError> {
+    scope
+        .store
+        .confirm_translation_source(ConfirmTranslationSource {
+            asset_id: target.asset_id.clone(),
+            operation_id: target.operation_id.clone(),
+            node_id: scope.boot.node_id.to_owned(),
+            boot_id: scope.boot.boot_id.to_owned(),
+            local_identity: target.local_identity.clone(),
+            revision_key: target.revision_key.clone(),
+            sha256,
+            now_ms: crate::clock::clock_ms(),
+        })
+        .await
 }
 
 /// Recheck that the path still names the attested object, then promote. A
@@ -592,22 +692,38 @@ async fn settle(scope: Scope<'_>, promotion: &Promotion, sha256: String) -> Resu
         .await
     {
         Ok(()) => {
-            let promoted = scope
-                .store
-                .promote_translation_source(PromoteTranslationSource {
-                    asset_id: promotion.asset_id.clone(),
-                    operation_id: promotion.operation_id.clone(),
-                    node_id: scope.boot.node_id.to_owned(),
-                    boot_id: scope.boot.boot_id.to_owned(),
-                    local_identity: promotion.local_identity(),
-                    revision_key: promotion.revision_key.clone(),
-                    sha256,
-                    now_ms: crate::clock::clock_ms(),
-                })
-                .await;
+            let mismatch = promotion
+                .expected
+                .as_deref()
+                .is_some_and(|expected| expected != sha256);
+            let promoted = match &promotion.expected {
+                // The store compares the digests: a match confirms this
+                // boot's binding, another digest retires the asset.
+                Some(_) => confirm(scope, &promotion.target(), Some(sha256)).await,
+                None => {
+                    scope
+                        .store
+                        .promote_translation_source(PromoteTranslationSource {
+                            asset_id: promotion.asset_id.clone(),
+                            operation_id: promotion.operation_id.clone(),
+                            node_id: scope.boot.node_id.to_owned(),
+                            boot_id: scope.boot.boot_id.to_owned(),
+                            local_identity: promotion.local_identity(),
+                            revision_key: promotion.revision_key.clone(),
+                            sha256,
+                            now_ms: crate::clock::clock_ms(),
+                        })
+                        .await
+                }
+            };
             match promoted {
                 Ok(true) => {
                     forget(translation, &promotion.asset_id);
+                    if mismatch {
+                        // This held object is not the asset's source: its
+                        // key no longer vouches for this boot's ranges.
+                        translation.unadopt(&promotion.revision_key);
+                    }
                     Ok(())
                 }
                 // A refusal lost a guard the promotable set had a moment ago
@@ -637,19 +753,20 @@ async fn settle(scope: Scope<'_>, promotion: &Promotion, sha256: String) -> Resu
     }
 }
 
-/// Retire every queued provisional asset attested on `source`: the object it
-/// held is no longer the catalogued source, so no promotion may name it.
+/// Retire every queued asset attested on `source`, or settle its unconfirmed
+/// binding as gone: the object it held is no longer the catalogued source,
+/// so no promotion or confirmation may name it.
 async fn discard(scope: Scope<'_>, source: &Arc<VerifiedSource>) {
-    let assets: Vec<String> = scope
+    let targets: Vec<Target> = scope
         .translation
         .promotions()
         .queue
         .iter()
         .filter(|queued| Arc::ptr_eq(&queued.promotion.source, source))
-        .map(|queued| queued.promotion.asset_id.clone())
+        .map(|queued| queued.promotion.target())
         .collect();
-    for asset in assets {
-        retire(scope, &asset).await;
+    for target in targets {
+        retire(scope, &target).await;
     }
 }
 
@@ -775,8 +892,7 @@ impl Drop for Finish<'_> {
 }
 
 /// Hash the held object of `promotion.source` to its end on an independent
-/// file description, resuming a prefix parked for the same object: its own,
-/// else one a preparation parked.
+/// file description, resuming a prefix parked for the same object.
 async fn hash(
     scope: Scope<'_>,
     promotion: &Promotion,
@@ -786,12 +902,7 @@ async fn hash(
 ) -> Outcome {
     let source = &promotion.source;
     let translation = scope.translation;
-    let own = translation.promotions().take_parked(source);
-    let resumed = own.or_else(|| {
-        translation
-            .resume_verification(source.revision())
-            .filter(|parked| parked.identity() == source.identity())
-    });
+    let resumed = translation.promotions().take_parked(source);
     let work = match resumed {
         Some(parked) => {
             let (fence, hash) = parked.into_parts();

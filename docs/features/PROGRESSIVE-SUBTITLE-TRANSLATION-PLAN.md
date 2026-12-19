@@ -270,8 +270,8 @@ large file under playback. Live translation now uses a two-tier proof
    Playback pressure (checked before the hash takes its lease, and while it
    runs), a foreground read attestation waiting for the hash lane, a demanded
    promotion and cancellation park the prefix in promotion's own parked
-   prefixes, which preparation verifications never evict and where a shorter
-   prefix never displaces a longer one. A paused source keeps its place and
+   prefixes, where a shorter prefix never displaces a longer one. No
+   preparation hashes in the foreground any more (see 3 below). A paused source keeps its place and
    the longest parked prefix resumes first, so large files finish under
    sustained pressure; only a failed source moves to the back of the queue,
    with its own backoff (up to five minutes), so it never starves the others.
@@ -300,11 +300,49 @@ large file under playback. Live translation now uses a two-tier proof
 Each boot's first worker pass, and its periodic maintenance, retires this
 node's unpromoted local assets that an earlier boot attested and suspends
 their operations into a new epoch; a later request re-proves the source. Read
-leases do not protect them. A preparation for an operation whose asset already
-holds a complete digest (a full-digest asset, or a local asset an earlier boot
-promoted) keeps the full hash before binding; for a promoted asset it binds
-under the asset's own `K` with the digest it hashed, which must equal the
-promoted digest. A cluster import retires unpromoted local assets.
+leases do not protect them. A cluster import retires unpromoted local assets.
+
+3. **Unconfirmed resume of a digest-holding asset.** A preparation for an
+   operation whose asset already records a complete digest (a full-digest
+   asset, or a local asset an earlier boot promoted) no longer hashes in the
+   foreground, where it held the node's heavy permit for minutes after every
+   restart. Unless this boot already hashed the held object, it binds this
+   boot's attestation as an **unconfirmed** binding under the asset's own key
+   and kind, joins the asset (its held object vouches for that key) and
+   returns; ranges publish at once under the same per-boot rules as a
+   provisional proof. The same background lane then re-proves the recorded
+   digest: the store lists the binding as promotable with that digest as
+   `expected_sha256`. A matching digest confirms the binding (and a complete
+   finish becomes a stored track in the same transaction); another digest,
+   or an attested object that is gone after this boot published from it,
+   retires the asset, deletes its cores and suspends the operation into a new
+   epoch. A gone object that published nothing only drops its binding. A
+   boot that already holds the digest binds it as before (`content_sha256`).
+
+   The durability rule lives in the store guards. The binding row's
+   `unconfirmed` column is NULL (confirmed: every row an older binary wrote,
+   and every full-hash or provisional binding), `'bound'`, or `'published'`
+   once a core was accepted under it (set in the publication's transaction).
+   No stored track is written and no Shared-caption read sees an asset while
+   any binding of its operation under its key, in any epoch and from any
+   node, is `'published'`. A `'bound'` row produced nothing and never blocks,
+   so a node that bound and left is inert. A `'published'` row resolves only
+   by its own boot's re-proof, by retirement, or by the boot-wide discard of a
+   later boot of that node, or of any removed node, which retires the asset.
+   Another boot, held object or key cannot take that binding over. Viewers'
+   live reads are unchanged: they already follow the per-node provisional
+   rules.
+
+   Consequences, accepted: a restart after an unconfirmed boot published but
+   before it confirmed retires the whole asset (its other cores included), as
+   for an unpromoted provisional asset; a node that stays down without being
+   removed keeps that asset out of stored tracks and Shared captions until it
+   returns or is removed. In a mixed-version cluster an older binary refuses
+   the new schema shape on restart (as for every migration), still writes
+   only confirmed bindings, and its finish and Shared-caption guards do not
+   read the column: an older node could materialize an asset carrying a newer
+   node's unconfirmed cores after a same-epoch retarget. That window closes
+   when the last old binary is upgraded.
 Core/lead own the identity protocol and engine owns held-source enforcement.
 Test equal scanner metadata with different bytes on two nodes (refuse), same
 bytes/different inodes (allow after verification), replacement during hashing,
