@@ -242,12 +242,7 @@ completed exact PID-namespace teardown can close its process domain, but a resta
 request/new namespace cannot. No service/security/configuration/deployment change.
 Same-host restart target means same-kernel-boot daemon restart with proven original
 object/owner continuity; reboot/rollback/foreign-domain recovery remains unsupported,
-with one disposal-only exception: retained S output (encoded or indexed) whose owner
-ran on an earlier kernel boot of the same node is removed at startup and its obligation settled
-(`retained_s_boot_ended_v1`). The reboot ended every process that could hold it;
-because mount ids, the mount namespace and some st_dev values change across a reboot,
-the closer re-identifies the output by directory and file inode, size and recorded
-name under the recorded configured root, and leaves anything it cannot identify held.
+except that [reboot disposal](ADAPTIVE-PLAYBACK-REBOOT-DISPOSAL.md) removes earlier-boot retained S.
 
 ## Why Windows LIVE advanced before Linux/restart
 
