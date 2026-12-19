@@ -3162,7 +3162,7 @@ impl TranscodeManager {
                 return Err("the continuous adaptive route has no processed rendition yet".into());
             }
             if request.subtitle_burn.is_some() {
-                return Err("burned-in subtitles are not drawn into processed HDR10 yet".into());
+                return Err("burned-in subtitles are not drawn into processed output yet".into());
             }
             let Some(caps) = original.canonical_caps.as_ref() else {
                 return Err("the client did not report its playback capabilities".into());

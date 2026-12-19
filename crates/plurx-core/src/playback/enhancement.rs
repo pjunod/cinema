@@ -414,7 +414,15 @@ pub fn playback_enhancement(facts: &EnhancementFacts<'_>) -> Option<PlaybackEnha
             ));
         }
         EnhancementRoute::ToneMappedSdr => {
-            let why = "not used — this display gets SDR, tone-mapped from the HDR10 base";
+            // A declined processed SDR output names its reason here, as the
+            // HDR10 base does; the SDR statement stays (docs/API.md). The
+            // reason is formatted directly, not through `not_used`, because a
+            // worker-degraded decline can arrive while the setting reads off.
+            let sdr = "this display gets SDR, tone-mapped from the HDR10 base";
+            let why = match facts.decline_reason {
+                Some(reason) => format!("not used for this play — {reason}; {sdr}"),
+                None => format!("not used — {sdr}"),
+            };
             if mel {
                 details.push(mel_row(""));
             } else if has_el {
@@ -609,6 +617,40 @@ mod tests {
         assert!(shown.details[0]
             .text
             .contains("is off in Settings → Playback"));
+    }
+
+    #[test]
+    fn tone_mapped_sdr_names_a_declined_processing_reason() {
+        let mut sdr = facts(EnhancementRoute::ToneMappedSdr);
+        let plain = playback_enhancement(&sdr).expect("DV source");
+        assert!(plain.active.is_empty());
+        assert!(plain
+            .details
+            .iter()
+            .any(|row| row.text
+                == "RPU: not used — this display gets SDR, tone-mapped from the HDR10 base"));
+        sdr.decline_reason = Some("the client does not report HLS fMP4 HEVC (hvc1)");
+        // The decline wins over a setting that reads off: a worker-degraded
+        // decline is reported whatever the setting says.
+        sdr.hdr_processing_enabled = Some(false);
+        let shown = playback_enhancement(&sdr).expect("DV source");
+        assert!(shown.active.is_empty());
+        let rpu = shown
+            .details
+            .iter()
+            .find(|row| row.text.starts_with("RPU: "))
+            .expect("RPU row");
+        assert_eq!(
+            rpu.text,
+            "RPU: not used for this play — the client does not report HLS fMP4 HEVC (hvc1); \
+             this display gets SDR, tone-mapped from the HDR10 base"
+        );
+        // Every client's processing-skip overlay keys on the "{badge}: not used" prefix.
+        assert!(shown
+            .details
+            .iter()
+            .filter(|row| !row.text.starts_with("DYN: "))
+            .all(|row| row.text.contains(": not used")));
     }
 
     #[test]

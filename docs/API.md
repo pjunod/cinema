@@ -2404,7 +2404,8 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   current, generation-matching `effective_processing` report; they clear with
   it on seek, fallback or replacement. Omitted for non-Dolby-Vision sources. A
   tone-mapped SDR play has no `active` badges, but its `details` still say what
-  the source carries and that none of it reaches an SDR picture.
+  the source carries and that none of it reaches an SDR picture; when processed
+  SDR was declined for the play, those rows also name the decline reason.
   `dv_metadata` (omitted for a non-DV source, and for a processed HDR10 or
   SDR delivery, whose rows ride `effective_processing`) is the Playback info
   `Dolby Vision metadata` row: `{in_file: {levels, cm_version, text},
