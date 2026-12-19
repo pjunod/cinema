@@ -416,8 +416,10 @@ impl GroupState {
 /// True while new work of kind `$kind` is declined at admission: its group,
 /// or all background work, is draining. Over the admission body `$body`.
 /// Only an admission that would create a job asks (joining live work is not
-/// new work), and a request a viewer waits on (urgent priority, or a playback
-/// consumer) is never declined, as a pause never holds one up.
+/// new work), and a request a viewer waits on (urgent priority, a playback
+/// consumer, or an admission marked `viewer_waited` because a viewer asked
+/// for it and attaches its waiter after) is never declined, as a pause never
+/// holds one up.
 macro_rules! job_draining_sql {
     ($body:literal, $kind:literal) => {
         concat!(
