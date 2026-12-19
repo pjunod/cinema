@@ -70,11 +70,12 @@ stream-copies every RPU of each Dolby Vision title once. Today it keeps only
 which levels occur. The timeline is built **in that same pass**, not in
 another full read:
 
-- The pass keeps **one ffmpeg process and one read of the source**. That
-  process gets two outputs: a `framecrc` listing on `pipe:1`, which gives
-  every picture's PTS and duration, and the RPU-filtered packets
-  (`filter_units=pass_types=62`) as raw data on `pipe:3`. Neither output
-  decodes anything.
+- The pass keeps **one ffmpeg process and one read of the source**. A `tee`
+  muxer gives that process two outputs of the same stream copy: the Annex B
+  payload on stdout, which the levels fold reads as before, and a `framecrc`
+  listing on descriptor 7, which gives every packet's PTS, duration and
+  size. It runs with `-copyts`, so the PTS are raw source PTS (§4.3).
+  Neither output decodes anything.
   - Do not reuse `metadata_span_reads` as it is: it starts two separate reads
     of the input.
   - The listing's packet sizes cut the payload apart, as the HDR10+ reader
@@ -126,9 +127,13 @@ Store the timeline as runs:
 {start, end, step, area}
 ```
 
-- `start` and `end` are integer PTS in the source stream's time base, which is
-  stored once. This avoids millisecond rounding at frame boundaries (a
-  23.976 fps frame lasts 41.708 ms).
+- `start` and `end` are integer raw source PTS in the source stream's time
+  base, which is stored once. This avoids millisecond rounding at frame
+  boundaries (a 23.976 fps frame lasts 41.708 ms).
+- The body also stores `origin_us`, the container's format start time in
+  microseconds from the probe document (`format.start_time`). A run's time
+  on the source timeline of §4.3 is `start * num / den` seconds minus the
+  origin.
 - `step` is the smallest PTS step between consecutive pictures in the run. It
   is the frame duration the client needs for the expansion lead (§6.2), and
   it stays correct for variable frame rate.
@@ -161,7 +166,12 @@ feed `DvTitleStats`, which is hashed into display-target identity (see the
     everywhere;
   - `unreadable`, when the levels record is unreadable (no RPU, nothing
     parsable, or the read degraded after its attempt limit);
-  - `too_variable`, when the timeline's JSON is over 256 KiB.
+  - `too_variable`, when the timeline's JSON is over 256 KiB;
+  - `refused`, when the levels were read but the packet listing, the
+    timing, the frame size or the container origin cannot yield a
+    trustworthy timeline. The levels record still stands. The refusal
+    holds for this source, probe document and FFmpeg build; the warning
+    log names the file and the reason. A changed source is read again.
 
   The endpoint answers from that outcome, so a title with no usable Level 5
   gets a stable `404`. It is never re-enqueued on every GET.
@@ -199,7 +209,8 @@ feed `DvTitleStats`, which is hashed into display-target identity (see the
 - `202` while the levels job is queued or running, or after a miss enqueued
   it (§3.5).
 - `404` with a typed code read from the durable outcome: `no_active_area`
-  (not Dolby Vision, or Level 5 zero or unknown everywhere) or `unreadable`.
+  (not Dolby Vision, or Level 5 zero or unknown everywhere), `unreadable`,
+  `too_variable` or `refused` (§3.5).
 
 ### 4.2 Wiring
 
@@ -218,17 +229,27 @@ The endpoint mirrors the wiring of `subs/{index}/overlay.json`:
 
 ### 4.3 Time base
 
-Run times are source-stream PTS on **the same source timeline as the
-`pgs-v1` overlay cue times**, the timeline whose value at player-local zero is
-the session's `media_origin_ms`.
+Run times are stored as **raw source-stream PTS** with the container's
+format start (`origin_us`, §3.4) beside them. The endpoint serves them on
+**the same source timeline as the `pgs-v1` overlay cue times**, `raw −
+origin`, the timeline whose value at player-local zero is the session's
+`media_origin_ms` (`copyrange/census.rs::project_media_origin_ms` subtracts
+the same format start).
 
-`rpu_reads` currently passes `ReportedOrigin(0)` and gets raw source
-timestamps. The levels pass must use the same source clock as the producers
-that define `media_origin_ms`. Slice 1 has to prove this with a fixture whose
-video stream starts at a nonzero time. The fixture checks that the first and
-**last** runs line up with PGS cue times and with `media_origin_ms` for both a
-copy session and a transcode. Checking the last run as well catches a read
-whose `-t` with `-copyts` cuts the tail.
+Raw PTS are stored because FFmpeg's own rebasing depends on what a command
+maps. Without `-copyts`, and with `-copyts -start_at_zero`, it rebases MPEG-TS
+on the start of the *mapped* streams: a video-only read of a TS whose audio
+leads the video starts at 0, not at the video's offset from the container
+start. A stored clock that is wrong would need another parser bump and a
+library re-read to fix. A wrong conversion is fixed in the endpoint.
+
+Slice 1 proves the stored clock with MKV and MPEG-TS fixtures whose audio
+leads a delayed video: the first listed picture minus the origin is the
+video's own start on the container clock, and the last one ends where the
+video does (a read that cuts the tail fails). Slice 2, which serves the
+conversion, proves end to end that the first and last runs line up with PGS
+cue times and with `media_origin_ms` for both a copy session and a
+transcode.
 
 Files with a nonzero video origin are already a known hazard (backlog: "Disk
 conversion, preserve nonzero video origin"). The timeline must not add a
@@ -369,8 +390,8 @@ client asks again on the next bind.
 
 | Slice | Content | Verification |
 |---|---|---|
-| S1 | Shared Level 5 parser; single-process timestamped levels pass; runs with `step`; durable outcomes (timeline and negative); parser-version backfill | Unit tests on RPUs built in-test from the published RPU syntax, with no third-party vectors: DM present with `use_prev` set, DM absent, missing block, zero block, duplicates. A B-frame (reordered) fixture. A 1088-coded conformance-window fixture. A nonzero-origin fixture tying the first and last runs to PGS cue times and `media_origin_ms`. A check that `plurx_dv_levels_v1` is unchanged on existing fixtures. |
-| S2 | Endpoint with 200/202/304/404, cluster mirrors, resource kind, receiver `202`, `docs/API.md` | HTTP tests for each status, ETag and 304; enqueue-on-miss dedupe; mirror parity tests beside the overlay ones. |
+| S1 | Shared Level 5 parser; single-process timestamped levels pass; runs with `step`; durable outcomes (timeline and negative); parser-version backfill | Unit tests on RPUs built in-test from the published RPU syntax, with no third-party vectors: DM present with `use_prev` set, DM absent, missing block, zero block, duplicates. A B-frame (reordered) fixture. A 1088-coded conformance-window fixture. Nonzero-origin MKV and MPEG-TS fixtures pinning the stored raw clock and origin (§4.3). A check that `plurx_dv_levels_v1` is unchanged on existing fixtures. |
+| S2 | Endpoint with 200/202/304/404, cluster mirrors, resource kind, receiver `202`, `docs/API.md` | HTTP tests for each status, ETag and 304; enqueue-on-miss dedupe; mirror parity tests beside the overlay ones. A nonzero-origin fixture tying the first and last served runs to PGS cue times and `media_origin_ms` for a copy session and a transcode (§4.3). |
 | S3 | `CaptionInsets`, timeline fetch, trust and cross-check, synchronized-layer scheduling, shared-playback base, Playback Info row | `CaptionPlacementTests` additions with an injected timeline: animation keytimes equal run boundaries (half-frame lead on expansion), the 1 s contraction rule, confirmation and both kinds of contradiction, unknown runs leaving the detector in charge, zero runs withdrawing and then distrusting against a larger detector bar, a probe-unavailable frame, `reset()` recomputing from the hint, and the detector path unchanged when there is no timeline. |
 | S4 | Real Dolby Vision verification | The simulator decodes no Dolby Vision frames. On a physical device, with E-9DF17D04C0: a Profile 8.1 title with known Level 5 changes (captions checked against the frame at each boundary), and a title with deliberately wrong Level 5 that must end up distrusted. |
 
@@ -432,4 +453,6 @@ A-241442F7):
 | Decision | Change |
 |---|---|
 | A-241442F7 | §3.5: the outcome is a replicated per-file table written in the levels job's fenced publication, not a node-local file |
+| A-4F64626B | §3.4, §4.3: runs are stored as raw source PTS (`-copyts`) with the container start as `origin_us`; the endpoint serves `raw − origin`, and the end-to-end PGS and `media_origin_ms` fixture moves to S2 |
+| A-15C075D3 | §3.5: a fifth outcome, `refused`, keeps the levels record when the listing, timing, frame size or origin cannot yield a timeline |
 

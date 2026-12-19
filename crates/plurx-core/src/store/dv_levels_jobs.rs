@@ -20,7 +20,8 @@ pub(super) async fn publish<T: QueueSql>(
     now_ms: i64,
 ) -> Result<bool, StoreError> {
     token.validate()?;
-    // An unreadable record has no active area to report, and only it.
+    // An unreadable record has no active area to report, and only it. A
+    // recorded one may still have a refused active area: the levels stand.
     let unreadable = matches!(record, DvLevelsRecord::Unreadable { .. });
     if !active_area.well_formed() || unreadable != (active_area.outcome == StoredKind::Unreadable) {
         return Err(StoreError::Task(

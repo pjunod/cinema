@@ -31,7 +31,7 @@ CREATE TABLE dv_active_area (
   source_mtime INTEGER NOT NULL,
   parser INTEGER NOT NULL,
   outcome TEXT NOT NULL
-    CHECK (outcome IN ('timeline','no_active_area','unreadable','too_variable')),
+    CHECK (outcome IN ('timeline','no_active_area','unreadable','too_variable','refused')),
   body TEXT
     CHECK ((outcome='timeline') = (body IS NOT NULL)
       AND (body IS NULL OR length(CAST(body AS BLOB)) <= 262144))
@@ -175,10 +175,11 @@ mod tests {
         }
         verify_sqlite(&conn).expect("complete");
         conn.execute_batch(
-            "INSERT INTO files VALUES(10,1,1),(11,1,1);
+            "INSERT INTO files VALUES(10,1,1),(11,1,1),(13,1,1);
              INSERT INTO dv_active_area VALUES
               (10,1,1,3,'timeline','{}'),
-              (11,1,1,3,'no_active_area',NULL);
+              (11,1,1,3,'no_active_area',NULL),
+              (13,1,1,3,'refused',NULL);
              DELETE FROM files WHERE id=10;",
         )
         .expect("delete a file");
@@ -189,11 +190,12 @@ mod tests {
             .expect("rows")
             .collect::<Result<_, _>>()
             .expect("file ids");
-        assert_eq!(left, vec![11]);
+        assert_eq!(left, vec![11, 13]);
         // A body only with a timeline, and never over the stored bound.
         for bad in [
             "(12,1,1,3,'timeline',NULL)",
             "(12,1,1,3,'unreadable','{}')",
+            "(12,1,1,3,'refused','{}')",
             "(12,1,1,3,'other',NULL)",
         ] {
             assert!(

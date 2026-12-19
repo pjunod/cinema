@@ -136,8 +136,8 @@ impl Serialize for Area {
     }
 }
 
-/// Consecutive pictures with the same area: `[start, end)` in the stream
-/// time base. `step` is the shortest picture span in the run, the frame
+/// Consecutive pictures with the same area: `[start, end)` in raw source
+/// PTS, in the stream time base. `step` is the shortest picture span in the run, the frame
 /// duration a client leads an expansion by. `area` is `None` when unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Run {
@@ -165,6 +165,10 @@ pub struct Timeline {
     pub format: &'static str,
     pub frame: Frame,
     pub time_base: TimeBase,
+    /// The container's format start time in microseconds, the origin of the
+    /// source timeline that subtitle cues and `media_origin_ms` are on: a
+    /// run's film time is `start * num / den` seconds minus this.
+    pub origin_us: i64,
     pub runs: Vec<Run>,
     /// Pictures whose Level 5 was malformed (read as unknown); diagnostics.
     pub malformed: u64,
@@ -195,6 +199,7 @@ pub enum TimelineError {
 pub fn build(
     frame: Frame,
     time_base: TimeBase,
+    origin_us: i64,
     pictures: &[Picture],
 ) -> Result<Outcome, TimelineError> {
     if frame.width == 0 || frame.height == 0 || time_base.num == 0 || time_base.den == 0 {
@@ -258,6 +263,7 @@ pub fn build(
         format: FORMAT,
         frame,
         time_base,
+        origin_us,
         runs,
         malformed,
     }))
@@ -395,6 +401,10 @@ pub enum StoredKind {
     Unreadable,
     /// The timeline's JSON is over [`MAX_STORED_BODY`].
     TooVariable,
+    /// The levels were read, but the packet listing, the timing, the frame
+    /// size or the source origin could not yield a trustworthy timeline.
+    /// It holds for this source, probe document and FFmpeg build.
+    Refused,
 }
 
 impl StoredKind {
@@ -404,6 +414,7 @@ impl StoredKind {
             Self::NoActiveArea => "no_active_area",
             Self::Unreadable => "unreadable",
             Self::TooVariable => "too_variable",
+            Self::Refused => "refused",
         }
     }
 }
@@ -436,6 +447,10 @@ impl StoredOutcome {
         Self::kind(StoredKind::Unreadable)
     }
 
+    pub fn refused() -> Self {
+        Self::kind(StoredKind::Refused)
+    }
+
     fn kind(outcome: StoredKind) -> Self {
         Self {
             outcome,
@@ -443,8 +458,8 @@ impl StoredOutcome {
         }
     }
 
-    /// Whether this is an outcome [`Self::of`] or [`Self::unreadable`] could
-    /// have produced.
+    /// Whether this is an outcome [`Self::of`], [`Self::unreadable`] or
+    /// [`Self::refused`] could have produced.
     pub fn well_formed(&self) -> bool {
         match (&self.outcome, &self.body) {
             (StoredKind::Timeline, Some(body)) => body.len() <= MAX_STORED_BODY,
@@ -567,7 +582,7 @@ mod tests {
             picture(1001, letterbox),
             picture(2002, Level5::Zero),
         ];
-        let Outcome::Timeline(timeline) = build(UHD, TB, &pictures).expect("timeline") else {
+        let Outcome::Timeline(timeline) = build(UHD, TB, 0, &pictures).expect("timeline") else {
             panic!("timeline");
         };
         assert_eq!(
@@ -601,7 +616,7 @@ mod tests {
             picture(3503, Level5::Malformed),
             picture(4504, letterbox),
         ];
-        let Outcome::Timeline(timeline) = build(UHD, TB, &pictures).expect("timeline") else {
+        let Outcome::Timeline(timeline) = build(UHD, TB, 0, &pictures).expect("timeline") else {
             panic!("timeline");
         };
         assert_eq!(
@@ -639,7 +654,7 @@ mod tests {
             height: 1080,
         };
         let Outcome::Timeline(timeline) =
-            build(hd, TB, &[picture(0, Level5::Area([0, 140, 0, 140]))]).expect("built")
+            build(hd, TB, 0, &[picture(0, Level5::Area([0, 140, 0, 140]))]).expect("built")
         else {
             panic!("timeline");
         };
@@ -652,7 +667,7 @@ mod tests {
             picture(0, Level5::Area([0, 1080, 0, 1080])),
             picture(1001, Level5::Area([0, 200, 0, 200])),
         ];
-        let Outcome::Timeline(timeline) = build(UHD, TB, &pictures).expect("timeline") else {
+        let Outcome::Timeline(timeline) = build(UHD, TB, 0, &pictures).expect("timeline") else {
             panic!("timeline");
         };
         assert_eq!(timeline.runs[0].area, None);
@@ -667,7 +682,7 @@ mod tests {
             picture(2002, Level5::Malformed),
         ];
         assert_eq!(
-            build(UHD, TB, &pictures),
+            build(UHD, TB, 0, &pictures),
             Ok(Outcome::NoActiveArea { malformed: 1 })
         );
     }
@@ -675,19 +690,19 @@ mod tests {
     #[test]
     fn corrupt_timing_and_geometry_are_refused() {
         let twice = [picture(0, Level5::Zero), picture(0, Level5::Zero)];
-        assert_eq!(build(UHD, TB, &twice), Err(TimelineError::Timing));
-        assert_eq!(build(UHD, TB, &[]), Err(TimelineError::Empty));
+        assert_eq!(build(UHD, TB, 0, &twice), Err(TimelineError::Timing));
+        assert_eq!(build(UHD, TB, 0, &[]), Err(TimelineError::Empty));
         let flat = Frame {
             width: 3840,
             height: 0,
         };
-        assert_eq!(build(flat, TB, &twice), Err(TimelineError::Geometry));
+        assert_eq!(build(flat, TB, 0, &twice), Err(TimelineError::Geometry));
         let last = [Picture {
             pts: 0,
             duration: 0,
             level5: Level5::Zero,
         }];
-        assert_eq!(build(UHD, TB, &last), Err(TimelineError::Timing));
+        assert_eq!(build(UHD, TB, 0, &last), Err(TimelineError::Timing));
     }
 
     #[test]
@@ -756,7 +771,7 @@ mod tests {
     #[test]
     fn the_served_shape_matches_the_design() {
         let Outcome::Timeline(timeline) =
-            build(UHD, TB, &[picture(0, Level5::Area([0, 260, 0, 260]))]).expect("built")
+            build(UHD, TB, 0, &[picture(0, Level5::Area([0, 260, 0, 260]))]).expect("built")
         else {
             panic!("timeline");
         };
@@ -766,6 +781,7 @@ mod tests {
                 "format": "dv-active-area-v1",
                 "frame": {"width": 3840, "height": 2160},
                 "time_base": {"num": 1, "den": 24000},
+                "origin_us": 0,
                 "runs": [{"start": 0, "end": 1001, "step": 1001,
                           "area": {"top": 0.1204, "bottom": 0.1204, "left": 0.0, "right": 0.0}}],
                 "malformed": 0
@@ -777,7 +793,8 @@ mod tests {
     /// record and an oversized timeline are stored without a body.
     #[test]
     fn the_stored_outcome_carries_a_body_only_for_a_timeline() {
-        let built = build(UHD, TB, &[picture(0, Level5::Area([0, 260, 0, 260]))]).expect("built");
+        let built =
+            build(UHD, TB, 0, &[picture(0, Level5::Area([0, 260, 0, 260]))]).expect("built");
         let stored = StoredOutcome::of(&built);
         assert_eq!(stored.outcome, StoredKind::Timeline);
         let Outcome::Timeline(timeline) = &built else {
@@ -795,6 +812,7 @@ mod tests {
             (StoredKind::NoActiveArea, None)
         );
         assert!(none.well_formed() && StoredOutcome::unreadable().well_formed());
+        assert!(StoredOutcome::refused().well_formed());
         assert_eq!(
             serde_json::to_value(StoredOutcome::unreadable()).expect("JSON"),
             serde_json::json!({"outcome": "unreadable", "body": null})
@@ -807,7 +825,7 @@ mod tests {
                 picture(index * 1001, Level5::Area([0, rows, 0, rows]))
             })
             .collect();
-        let variable = StoredOutcome::of(&build(UHD, TB, &pictures).expect("built"));
+        let variable = StoredOutcome::of(&build(UHD, TB, 0, &pictures).expect("built"));
         assert_eq!(
             (variable.outcome, variable.body),
             (StoredKind::TooVariable, None)
@@ -817,6 +835,7 @@ mod tests {
             StoredKind::NoActiveArea,
             StoredKind::Unreadable,
             StoredKind::TooVariable,
+            StoredKind::Refused,
         ] {
             assert_eq!(
                 serde_json::to_value(kind).expect("JSON"),
