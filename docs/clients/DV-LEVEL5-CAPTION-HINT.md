@@ -2,8 +2,8 @@
 
 **Status:** open — design only, nothing built (P69, effort E-ABBC02BC14). It
 follows P55, the Apple caption placement that landed in #2552. The slices in
-§7 are the build order. An adversarial review on 2026-12-19 found 11 issues,
-and all of them are addressed in this revision (§9).
+§7 are the build order. Two adversarial review rounds on 2026-12-19 are
+recorded, with their resolutions, in §9.
 
 ## 1. Problem
 
@@ -40,12 +40,13 @@ but it never overrides what the picture shows:
 - **Earlier withdrawal.** When the hint says the picture expands at a known
   time, captions leave the bar on that frame. The change is scheduled on the
   synchronized caption layer, not reacted to (§6.2).
-- **Never weaker than the detector.** The detector keeps running all the time.
-  A run that claims no bar, or a smaller bar than the detector's stable one,
-  is not followed. A stable detector bar larger than the hint's is a
-  contradiction (§6.3). Level 5 in real masters is often zero, or copied from
-  another cut, so a hint that could suppress the detector would make
-  placement worse than today.
+- **Never over picture, never worse for long.** The detector keeps running
+  all the time. A run that claims no bar, or a smaller bar than the detector's
+  stable one, can only put captions in their default position inside the
+  picture. A stable detector bar larger than the hint's is a contradiction,
+  and the timeline is dropped for the item within about 0.75 s (§6.3).
+  Level 5 in real masters is often zero, or copied from another cut, so the
+  picture always keeps the last word.
 - **No hint** (not Dolby Vision, no usable Level 5, not prepared yet, a fetch
   error, or a frame-geometry mismatch): behaviour is exactly as it is today.
 
@@ -69,14 +70,22 @@ stream-copies every RPU of each Dolby Vision title once. Today it keeps only
 which levels occur. The timeline is built **in that same pass**, not in
 another full read:
 
-- The pass switches from its bare Annex B pipe to the timestamped listing and
-  payload pair that `transcode/vod_hdr10plus.rs::metadata_span_reads` already
-  uses for HDR10+. The listing gives every picture's PTS, and the payload
-  gives the RPU bytes, both without decoding. Both the levels record and the
-  timeline come from the same RPUs.
-- `plurx_dv_levels_v1` keeps its shape and meaning. The timeline is a second
-  output of the job.
-- A title whose levels record has no Level 5 gets no timeline (§4.1, `404`).
+- The pass keeps **one ffmpeg process and one read of the source**. That
+  process gets two outputs: a `framecrc` listing on `pipe:1`, which gives
+  every picture's PTS and duration, and the RPU-filtered packets
+  (`filter_units=pass_types=62`) as raw data on `pipe:3`. Neither output
+  decodes anything.
+  - Do not reuse `metadata_span_reads` as it is: it starts two separate reads
+    of the input.
+  - The listing's packet sizes cut the payload apart, as the HDR10+ reader
+    does.
+- `plurx_dv_levels_v1` keeps its shape and meaning. A test checks that the
+  record, including its `rpus` and `unparsed` counts, is byte-identical to
+  today's on existing fixtures. The timeline is a second output of the job.
+- **Backfill.** Bump the levels job's parser version so that titles already
+  scanned get a timeline. Each Dolby Vision title in the library is then read
+  once more. The cost is one stream-copy read per title, I/O-bound, under the
+  usual background source budget. It is not done per GET.
 
 ### 3.2 Reading Level 5 from each RPU
 
@@ -89,10 +98,13 @@ these rules:
   not matter here: it reuses *mapping* (composer) data by `prev_vdr_rpu_id`,
   not DM data. The M7 scorer refuses it for its own reasons.
 - **No DM metadata in an RPU:** that picture's area is *unknown*.
-- **DM present without a Level 5 block, or a Level 5 block that is all
-  zeros:** *unknown*. A zero block cannot be told apart from metadata that was
-  left unset, and the M7 scorer's `[0; 4]` default is the wrong answer for a
-  hint.
+- **DM present without a Level 5 block:** *unknown*. The M7 scorer's `[0; 4]`
+  default is the wrong answer for a hint.
+- **A Level 5 block that is all zeros:** stored as a zero area ("no bar").
+  A zero block cannot be told apart from metadata that was left unset, so the
+  client uses a zero area only to *withdraw* captions, never to keep them
+  out of a bar the detector has confirmed (§6.2, §6.3). A title whose Level 5
+  is zero or unknown everywhere gets `no_active_area`.
 - **Malformed, oversized or duplicate Level 5 blocks:** unknown, and the
   diagnostics count them.
 - **Order.** Parse in decode order, the order the RPUs arrive in, and give
@@ -111,12 +123,15 @@ fixture coded at 1088 lines with a conformance window tests this.
 Store the timeline as runs:
 
 ```text
-{start, end, area}
+{start, end, step, area}
 ```
 
 - `start` and `end` are integer PTS in the source stream's time base, which is
   stored once. This avoids millisecond rounding at frame boundaries (a
   23.976 fps frame lasts 41.708 ms).
+- `step` is the smallest PTS step between consecutive pictures in the run. It
+  is the frame duration the client needs for the expansion lead (§6.2), and
+  it stays correct for variable frame rate.
 - `area` is `{top, bottom, left, right}` as fractions of the display height
   and width, rounded to 1/10000, or `null` for unknown.
 
@@ -135,13 +150,21 @@ is not a graft in the probe JSON, which every browse read carries. It must
 never feed `DvTitleStats`, which is hashed into display-target identity (see
 the `scan/dv_levels.rs` header).
 
-- A new source generation makes the old file stale, and the levels job runs
-  again under its usual dedupe key.
-- A GET that misses, with no queued or running job for that generation,
-  enqueues the levels job (the same dedupe key, so it cannot pile up) and
-  answers `202`.
-- A missing file whose levels record says Level 5 is present counts as a miss.
-  This covers loss after a restore and keeps the endpoint answerable.
+- **Every job writes a durable outcome** for its generation:
+  - `timeline`, with the runs;
+  - `no_active_area`, when the title is not Dolby Vision or its Level 5 is
+    zero or unknown everywhere;
+  - `unreadable`, when the job degraded after its attempt limit.
+
+  The endpoint answers from that outcome, so a title with no usable Level 5
+  gets a stable `404`. It is never re-enqueued on every GET.
+- A **miss** means there is no outcome for the current generation. That
+  happens for a new or changed source, a title scanned before the backfill,
+  or a lost file after a restore. A miss enqueues the levels job under its
+  usual dedupe key (one per source generation), so requests cannot pile up,
+  and answers `202`.
+- A new source generation replaces the old outcome. Removing a file deletes
+  its outcome together with its other per-file data, so no orphans are left.
 
 ## 4. Transport
 
@@ -167,10 +190,8 @@ the `scan/dv_levels.rs` header).
   (`crates/plurxd-http/src/http/pgs_overlay.rs`), so this is new work in S2.
 - `202` while the levels job is queued or running, or after a miss enqueued
   it (§3.5).
-- `404` with a typed code when the file is not Dolby Vision
-  (`not_dolby_vision`), has no usable Level 5 (`no_active_area`, which
-  includes every run unknown or all-zero), or the levels job degraded to
-  `unreadable` (`unreadable`).
+- `404` with a typed code read from the durable outcome: `no_active_area`
+  (not Dolby Vision, or Level 5 zero or unknown everywhere) or `unreadable`.
 
 ### 4.2 Wiring
 
@@ -210,10 +231,13 @@ second offset convention.
 Every plurx delivery today shows the source's full displayed raster, scaled
 uniformly: no production transcode path crops or pads. There is no new
 decision field for this. On each sampled frame, the client compares the pixel
-buffer's display size and aspect with `frame`, reusing the checks
-`CaptionBars.measure` already makes (clean rect, aspect within 0.01). On a
-mismatch, the hint is not applied for that frame. If a future pipeline crops,
-the same comparison catches it.
+buffer's display **aspect** with `frame`'s aspect, within 0.01, and checks
+that the clean rect covers the whole buffer. These are the checks
+`CaptionBars.measure` already makes. Size is not compared, because a
+downscaled transcode is still the full raster. If they do not match, the hint
+is not confirmed and any installed hint animations are removed. A future
+cropping pipeline changes the aspect or the clean rect and is caught the same
+way.
 
 ## 6. Apple client
 
@@ -235,56 +259,81 @@ the same comparison catches it.
 ### 6.2 Scheduling run boundaries on the synchronized layer
 
 Cue visibility is already scheduled in item time on the caption
-`AVSynchronizedLayer` (`PlayerSurface.applyCaptionWindow`). The hint uses the
-same mechanism, so boundaries are frame-synchronous, not driven by display
-ticks:
+`AVSynchronizedLayer` (`PlayerSurface.applyCaptionWindow`). Each cue's
+visibility animation uses `fillMode .removed`, so the layer's model values
+show through outside it. The hint uses the same mechanism, so boundaries are
+frame-synchronous, not driven by display ticks.
 
-- For each cue, compute its frame for each distinct hinted bottom inset that
-  overlaps the cue's interval, plus the detector-driven frame. Each cue lasts
-  seconds, so there are few distinct insets per cue.
-- Add a discrete `CAKeyframeAnimation` on the cue layer's position, with
-  `beginTime` in item time and keytimes at the run boundaries. A boundary in
-  ticks converts to item time exactly, as `start · num / den − baseMs`.
-- Bring **expansions** (the bar shrinks) forward by half a frame, so the
-  first wider frame never shows a caption in the old bar. A **contraction**
-  (the bar grows) waits until at least 1 s of its run remains, so a one-shot
-  letterbox insert does not make captions jump down and back.
-- While the timeline is untrusted or not yet confirmed, these animations are
-  not installed, and placement is the detector's `setCaptionInset` path,
-  exactly as today. A change in trust re-runs `applyCaptionWindow` for the
-  current window.
+- **Model position stays the detector's.** `layoutCaptions` keeps writing
+  each cue layer's model frame from the detector inset, as it does today.
+  Anywhere no hint animation runs, the detector is in charge.
+- **One animation per hinted run, clipped to the cue.** For each run with a
+  known area that overlaps a cue's interval, add a discrete animation on the
+  cue layer's position covering only that overlap, with `fillMode .removed`.
+  Its value is the frame `CaptionPlacement.layout` gives for that run's
+  bottom inset. Unknown runs get no animation, so the model (detector)
+  position shows through.
+- **Zero runs** get an animation at inset 0, which is inside the picture.
+  Withdrawing is always safe, because it is today's default position.
+- **Rebuilt on every layout pass.** The values are absolute layer coordinates,
+  so they are rebuilt inside `layoutCaptions` from the same
+  `CaptionPlacement.layout` results whenever the video rect, safe area,
+  Playback Info clearance or Dynamic Type changes.
+- **Installed and removed separately.** Hint animations are added and removed
+  on the existing caption nodes by separate `installHintAnimations` and
+  `removeHintAnimations` steps, never by re-running `applyCaptionWindow`.
+  That function returns early for an unchanged window, and rebuilding the
+  synchronized layer partway through a cue would make it flash.
+- **Timing.** A boundary in ticks converts to item time exactly, as
+  `start · num / den − baseMs`.
+  - An **expansion** (the next run's bar is smaller) starts half the run's
+    `step` early, so the first wider frame never shows a caption in the old
+    bar.
+  - A **contraction** (the bar grows) gets an animation only for runs with at
+    least 1 s left at the time the cue starts showing, so a one-shot letterbox
+    insert does not make captions jump down and back.
 
 ### 6.3 Trust and the cross-check
 
-The hint starts unconfirmed for each item:
+The hint starts unconfirmed for each item, and no hint animations are
+installed:
 
-1. **Confirmation.** The monitor samples decoded frames as it does now. In a
-   run that claims a bar, it probes inside the claimed band, starting at least
-   1% of the picture height away from the boundary so that soft matte edges
-   and small offset errors don't count. It uses the detector's **bright**
-   rule: at least 8 of 32 probes above `black + 18` (BGRA: `min(b, g, r) > 18`)
-   in a row. If the band has no bright row for 0.5 s of sampled frames, the
-   hint is confirmed and the animations are installed. A dark picture inside
-   the band supports the hint.
-2. **Contradiction** marks the timeline distrusted for the rest of the item
-   and removes the animations. It is either of these:
+1. **Confirmation** needs two things in a run that claims a bar, within the
+   same 0.5 s of sampled frames:
+   - **Picture inside the claimed area.** At least one sampled frame has a
+     bright row inside the claimed active area, within 5% of the picture
+     height of the band edge.
+   - **No picture in the band.** No sampled frame has a bright row inside
+     the claimed band. Probing starts at least 1% of the height away from the
+     boundary, so soft matte edges and small offset errors do not count.
+
+   "Bright" is the detector's own rule: at least 8 of 32 probes above
+   `black + 18` (BGRA: `min(b, g, r) > 18`). A black opening, such as studio
+   logos, confirms nothing, because it has no picture inside the claimed
+   area. Once confirmed, `installHintAnimations` runs.
+2. **Contradiction** marks the timeline distrusted for the rest of the item,
+   and `removeHintAnimations` runs. It is either of these:
    - bright rows inside a claimed band, sustained for 0.5 s; or
-   - a stable detector bar (the 250 ms rule) larger than the hint's bottom for
-     0.5 s.
+   - a stable detector bar (the 250 ms rule) larger than the hint's bottom,
+     zero runs included, for 0.5 s.
 
-   Forced or burned-in text inside the bar counts as bright. Captions then
-   stay out of a bar that already holds text, which is also what the detector
-   does.
+   The second rule means a wrong zero or too-small Level 5 costs at most about
+   0.75 s with captions in their default position inside the picture. Captions
+   never sit over picture. Forced or burned-in text inside the bar counts as
+   bright, so captions stay out of a bar that already holds text, which is
+   also what the detector does.
 3. **Probe unavailable.** If `measure` cannot read the frame (an unsupported
    pixel format, a clean-rect or aspect mismatch, or too small), the hint is
-   not confirmed. Placement stays with the detector, which likewise reads
+   not confirmed. If it was confirmed, it is suspended: the animations are
+   removed until frames are readable again. The detector likewise reads
    nothing from such frames.
-4. **Unknown runs** fall back to the detector for their span. The detector
-   has kept running throughout, so its 250 ms evidence is already there.
+4. **The detector never stops.** It keeps running while the hint is
+   confirmed, so its 250 ms evidence is ready in unknown spans and after any
+   distrust.
 
-`reset()` no longer writes an inset of 0 when the hint is confirmed. After a
-seek or a change of video rect, it recomputes from the run at the new time,
-while the detector restarts its own evidence. If the hint is not confirmed,
+`reset()`, after a seek or a change of video rect, no longer writes an inset
+of 0 when the hint is confirmed. The animations already cover the new time,
+and the detector restarts its own evidence. If the hint is not confirmed,
 `reset()` behaves as it does today.
 
 ### 6.4 Fetching
@@ -308,9 +357,9 @@ client asks again on the next bind.
 
 | Slice | Content | Verification |
 |---|---|---|
-| S1 | Shared Level 5 parser; timestamped levels pass; runs; durable store and re-queue on miss | Unit tests on RPUs built in-test from the published RPU syntax, with no third-party vectors: DM present with `use_prev` set, DM absent, missing block, zero block, duplicates. A B-frame (reordered) fixture. A 1088-coded conformance-window fixture. A nonzero-origin fixture tying the first and last runs to PGS cue times and `media_origin_ms`. A check that `plurx_dv_levels_v1` is unchanged on existing fixtures. |
+| S1 | Shared Level 5 parser; single-process timestamped levels pass; runs with `step`; durable outcomes (timeline and negative); parser-version backfill | Unit tests on RPUs built in-test from the published RPU syntax, with no third-party vectors: DM present with `use_prev` set, DM absent, missing block, zero block, duplicates. A B-frame (reordered) fixture. A 1088-coded conformance-window fixture. A nonzero-origin fixture tying the first and last runs to PGS cue times and `media_origin_ms`. A check that `plurx_dv_levels_v1` is unchanged on existing fixtures. |
 | S2 | Endpoint with 200/202/304/404, cluster mirrors, resource kind, receiver `202`, `docs/API.md` | HTTP tests for each status, ETag and 304; enqueue-on-miss dedupe; mirror parity tests beside the overlay ones. |
-| S3 | `CaptionInsets`, timeline fetch, trust and cross-check, synchronized-layer scheduling, shared-playback base, Playback Info row | `CaptionPlacementTests` additions with an injected timeline: animation keytimes equal run boundaries (half-frame lead on expansion), the 1 s contraction rule, confirmation and both kinds of contradiction, zero and unknown runs leaving the detector in charge, a probe-unavailable frame, `reset()` recomputing from the hint, and the detector path unchanged when there is no timeline. |
+| S3 | `CaptionInsets`, timeline fetch, trust and cross-check, synchronized-layer scheduling, shared-playback base, Playback Info row | `CaptionPlacementTests` additions with an injected timeline: animation keytimes equal run boundaries (half-frame lead on expansion), the 1 s contraction rule, confirmation and both kinds of contradiction, unknown runs leaving the detector in charge, zero runs withdrawing and then distrusting against a larger detector bar, a probe-unavailable frame, `reset()` recomputing from the hint, and the detector path unchanged when there is no timeline. |
 | S4 | Real Dolby Vision verification | The simulator decodes no Dolby Vision frames. On a physical device, with E-9DF17D04C0: a Profile 8.1 title with known Level 5 changes (captions checked against the frame at each boundary), and a title with deliberately wrong Level 5 that must end up distrusted. |
 
 S1 comes first: S2 serves what it stores. S3 can be written against a fixture
@@ -345,3 +394,16 @@ An adversarial review on 2026-12-19, of the first draft at `9b5a61af5`, found
 | 9 | Raster denominator | §3.3 |
 | 10 | `picture_crop` protected nothing | §5: dropped, replaced by a per-frame check |
 | 11 | `reset()` dropping captions | §6.3 |
+
+A re-review of the revision at `bf6c13d00` confirmed 1, 2, 4, 5, 7, 8, 9
+and 11, and raised these:
+
+| # | Finding | Resolution |
+|---|---|---|
+| 10b | Comparing size rejected downscaled transcodes | §5: compare aspect only |
+| A | A whole-cue position animation hid the detector, and its absolute values went stale on relayout | §6.2: one animation per known run with `fillMode .removed`, rebuilt in `layoutCaptions` |
+| B | Re-running `applyCaptionWindow` on a trust change does nothing | §6.2: separate install and remove steps |
+| C | `metadata_span_reads` is two reads | §3.1: one process with two outputs; levels record byte-identical |
+| D | Enqueue-on-miss could stall or loop; backfill unstated | §3.1 backfill by parser bump; §3.5 durable outcomes, including the negative ones |
+| E | No frame duration for the half-frame lead | §3.4 `step` |
+| F | A black opening confirmed a wrong hint | §6.3: confirmation needs picture inside the claimed area |
