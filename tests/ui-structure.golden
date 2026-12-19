@@ -113,7 +113,6 @@ catalog|activity@1280x860|dom|div.px-user > div.px-pop|1
 catalog|activity@1280x860|dom|div.v[text] > span.act-dot.good|1
 catalog|activity@1280x860|dom|div.what > div.d[text]|1
 catalog|activity@1280x860|dom|div.what > div.t[text]|1
-catalog|activity@1280x860|dom|div.where > div.act-node[text]|1
 catalog|activity@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 catalog|activity@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 catalog|activity@1280x860|dom|main#main > div#activity-root|1
@@ -242,7 +241,6 @@ catalog|activity@390x780|dom|div.px-user > div.px-pop|1
 catalog|activity@390x780|dom|div.v[text] > span.act-dot.good|1
 catalog|activity@390x780|dom|div.what > div.d[text]|1
 catalog|activity@390x780|dom|div.what > div.t[text]|1
-catalog|activity@390x780|dom|div.where > div.act-node[text]|1
 catalog|activity@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 catalog|activity@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 catalog|activity@390x780|dom|main#main > div#activity-root|1
@@ -3874,7 +3872,6 @@ classic|activity@1280x860|dom|div.topctl > div|2
 classic|activity@1280x860|dom|div.v[text] > span.act-dot.good|1
 classic|activity@1280x860|dom|div.what > div.d[text]|1
 classic|activity@1280x860|dom|div.what > div.t[text]|1
-classic|activity@1280x860|dom|div.where > div.act-node[text]|1
 classic|activity@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 classic|activity@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 classic|activity@1280x860|dom|header.top > a.logo[text]|1
@@ -3973,7 +3970,6 @@ classic|activity@390x780|dom|div.topctl > div|2
 classic|activity@390x780|dom|div.v[text] > span.act-dot.good|1
 classic|activity@390x780|dom|div.what > div.d[text]|1
 classic|activity@390x780|dom|div.what > div.t[text]|1
-classic|activity@390x780|dom|div.where > div.act-node[text]|1
 classic|activity@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 classic|activity@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 classic|activity@390x780|dom|header.top > a.logo[text]|1
@@ -7102,7 +7098,6 @@ marquee|activity@1280x860|dom|div.mq-top-lead > a.mq-brand.mq-top-brand|1
 marquee|activity@1280x860|dom|div.v[text] > span.act-dot.good|1
 marquee|activity@1280x860|dom|div.what > div.d[text]|1
 marquee|activity@1280x860|dom|div.what > div.t[text]|1
-marquee|activity@1280x860|dom|div.where > div.act-node[text]|1
 marquee|activity@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 marquee|activity@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 marquee|activity@1280x860|dom|header.mq-top > div.mq-ctl|1
@@ -7245,7 +7240,6 @@ marquee|activity@390x780|dom|div.mq-top-lead > a.mq-brand.mq-top-brand|1
 marquee|activity@390x780|dom|div.v[text] > span.act-dot.good|1
 marquee|activity@390x780|dom|div.what > div.d[text]|1
 marquee|activity@390x780|dom|div.what > div.t[text]|1
-marquee|activity@390x780|dom|div.where > div.act-node[text]|1
 marquee|activity@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 marquee|activity@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 marquee|activity@390x780|dom|header.mq-top > div.mq-ctl|1
@@ -11261,7 +11255,6 @@ meridian|activity@1280x860|dom|div.mid > div.d|1
 meridian|activity@1280x860|dom|div.v[text] > span.act-dot.good|1
 meridian|activity@1280x860|dom|div.what > div.d[text]|1
 meridian|activity@1280x860|dom|div.what > div.t[text]|1
-meridian|activity@1280x860|dom|div.where > div.act-node[text]|1
 meridian|activity@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 meridian|activity@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 meridian|activity@1280x860|dom|header.md-top > a.logo.md-mobile-brand[text]|1
@@ -11378,7 +11371,6 @@ meridian|activity@390x780|dom|div.mid > div.d|1
 meridian|activity@390x780|dom|div.v[text] > span.act-dot.good|1
 meridian|activity@390x780|dom|div.what > div.d[text]|1
 meridian|activity@390x780|dom|div.what > div.t[text]|1
-meridian|activity@390x780|dom|div.where > div.act-node[text]|1
 meridian|activity@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 meridian|activity@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 meridian|activity@390x780|dom|header.md-top > a.logo.md-mobile-brand[text]|1
@@ -14855,7 +14847,6 @@ theater|activity@1280x860|dom|div.th-pop > div#profilemenu.amenu|1
 theater|activity@1280x860|dom|div.v[text] > span.act-dot.good|1
 theater|activity@1280x860|dom|div.what > div.d[text]|1
 theater|activity@1280x860|dom|div.what > div.t[text]|1
-theater|activity@1280x860|dom|div.where > div.act-node[text]|1
 theater|activity@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 theater|activity@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 theater|activity@1280x860|dom|header.th-top > a.logo[text]|1
@@ -14955,7 +14946,6 @@ theater|activity@390x780|dom|div.th-pop > div#profilemenu.amenu|1
 theater|activity@390x780|dom|div.v[text] > span.act-dot.good|1
 theater|activity@390x780|dom|div.what > div.d[text]|1
 theater|activity@390x780|dom|div.what > div.t[text]|1
-theater|activity@390x780|dom|div.where > div.act-node[text]|1
 theater|activity@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 theater|activity@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 theater|activity@390x780|dom|header.th-top > a.logo[text]|1
