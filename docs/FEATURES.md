@@ -863,8 +863,8 @@ under Shared libraries.
   Funnel and no Cinema-hosted relay. Phones and TVs need no Tailscale: they
   reach their own Cinema as usual. Managed native installs (Mac app, systemd)
   configure the Tailscale forward when sharing is switched on; Linux Docker
-  uses a separately installed host helper and an explicit bridge profile
-  ([host setup](features/SHARING-HOST-SETUP.md)). Settings → Sharing shows a
+  joins Tailscale as its own device from the saved API key and needs nothing
+  on its host ([own node](features/SHARING-OWN-NODE.md)). Settings → Sharing shows a
   checklist naming the exact failing step (not signed in, port conflict, share
   not yet accepted, source offline, certificate mismatch). Setup problems never
   reverse the saved on/off choice.

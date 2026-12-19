@@ -1659,7 +1659,9 @@ const FILE_COLS: &str = concat!(
      max_cll, max_fall, mastering_max_luminance, luminance_source, ",
     crate::scan::audio_equivalence::file_graft_projection!(),
     ", ",
-    super::downloaded_subtitles::file_track_projection!()
+    super::downloaded_subtitles::file_track_projection!(),
+    ", ",
+    crate::scan::probe::file_in_band_projection!()
 );
 
 fn file_from_row(row: &Row<'_>) -> rusqlite::Result<MediaFile> {
@@ -1698,6 +1700,7 @@ fn file_from_row(row: &Row<'_>) -> rusqlite::Result<MediaFile> {
             bl_compat_id: row.get(22)?,
             el_present: row.get::<_, Option<i64>>(23)?.map(|value| value != 0),
             rpu_present: row.get::<_, Option<i64>>(24)?.map(|value| value != 0),
+            in_band_only: row.get::<_, Option<i64>>(33)?.unwrap_or(0) != 0,
         },
         max_cll: row.get(27)?,
         max_fall: row.get(28)?,

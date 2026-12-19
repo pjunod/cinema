@@ -139,7 +139,7 @@ async function sharingRequest(path,{method="GET",body=null,capture=sharingCaptur
   if(!sharingCurrent(capture))throw new Error("Sharing authorization changed");
   const parts=path.split("?");if(parts.length>2)throw new Error("Invalid management route");
   const segments=parts[0].split("/").slice(1);
-  let allowed=["/libraries","/users","/sharing/status","/sharing/imports","/sharing/exports","/sharing/invitations","/sharing/endpoints","/sharing/network-authorization","/sharing/connection"].includes(parts[0])||(parts[0]==="/system/logs"&&method==="GET");
+  let allowed=["/libraries","/users","/sharing/status","/sharing/imports","/sharing/exports","/sharing/invitations","/sharing/endpoints","/sharing/network-authorization","/sharing/connection","/sharing/own-node"].includes(parts[0])||(parts[0]==="/system/logs"&&method==="GET");
   if(segments[0]==="sharing"&&["imports","exports","invitations"].includes(segments[1])&&segments.length>=3&&segments.length<=4){
     sharingUUID(segments[2]);allowed=segments.length===3||(segments[1]==="imports"&&["re-pair","rotate","assignments","libraries","endpoints","connection","name"].includes(segments[3]))||(segments[1]==="exports"&&["approve","libraries","name"].includes(segments[3]));
   }
@@ -293,22 +293,34 @@ function sharingAccountCheck(status,busy){
 // problem and the steps to fix it for each state that is not ready.
 function sharingTailscaleModel(status,busy=false){
   const setup=status?.host_setup,phase=setup?.state,checked=setup?.checked_at_ms,age=checked==null?null:Date.now()-Number(checked);
-  const id=sharingIdentity(status),host=id?.dns?id.dns.split(".")[0]:"this computer",who=id?.login||id?.tailnet||"";
+  const own=setup?.own_node===true,id=sharingIdentity(status),host=id?.dns?id.dns.split(".")[0]:own?"Cinema's Tailscale device":"this computer",who=id?.login||id?.tailnet||"";
   const server=id?.dns?`<strong>${esc(id.dns)}</strong>${id.ipv4?" ("+esc(id.ipv4)+")":""}`:"";
   const signed=who?`Signed in as <strong>${esc(who)}</strong>`:"";
   const message=typeof setup?.message==="string"?setup.message:"",detail=typeof setup?.detail==="string"?setup.detail:"";
   const foot=checked!=null?"Checked "+sharingAgo(checked):"";
   const stale=!!status?.observation_error||(age!=null&&(!Number.isFinite(age)||age>30000||age< -30000));
   const account=sharingAccountCheck(status,busy);
-  const tailscale=ok=>sharingCheckHTML(ok?"ok":"bad","Tailscale",ok?"Running and signed in on this computer":"Not connected");
+  const tailscale=ok=>sharingCheckHTML(ok?"ok":"bad","Tailscale",ok?(own?"Cinema's own Tailscale device is running and signed in":"Running and signed in on this computer"):"Not connected");
+  // Cinema in a container joins Tailscale as its own device; these lines
+  // only appear for that device.
+  const keyed=status?.network_authorization?.configured===true;
+  const expiry=own&&typeof setup?.key_expiry==="string"?sharingCheckHTML("wait","Device key","Expires "+setup.key_expiry+". "+(keyed?"Cinema turns expiry off with the saved API key and retries hourly; if this date stays, check that the key can manage devices.":"This server has no saved API key, so an admin must use the sign-in link again then; sharing through this server stops until they do.")):"";
+  const legacy=own&&setup?.legacy_host_component===true?sharingCheckHTML("bad","Old host helper","A sharing helper from an earlier Cinema is still set up on the Docker host and is no longer used. On the Docker host, in the Cinema folder, run"," <code>python3 scripts/uninstall-sharing-host</code>"):"";
+  const extra=[expiry,legacy].filter(Boolean);
   const manifest=status&&Object.hasOwn(status,"address_manifest")?status.address_manifest:undefined;
   const listening=!status?.listener||status.listener==="listening";
   if(stale)return {kind:"warn",mark:"?",title:"Can't tell right now. The last check didn't finish.",lead:(checked!=null?"The last successful check was "+esc(sharingAgo(checked))+". ":"")+"Sharing may still be working.",foot:checked!=null?"Last successful check "+sharingAgo(checked):"",blocked:false};
-  if(!phase||phase==="pending"||phase==="disabled")return {kind:"wait",mark:"…",title:"Checking Tailscale…",lead:"Cinema is setting up its private connection. This usually takes a few seconds.",foot,blocked:true};
+  if(own&&phase==="disabled")return {kind:"wait",mark:"…",title:"Sharing is off. Cinema's Tailscale device is offline.",lead:"It comes back as the same device when you turn sharing on. To take it off your tailnet for good, remove it: Cinema forgets its sign-in"+(status?.network_authorization?.configured===true?" and deletes it with the saved API key.":". With no saved API key, also remove it in the Tailscale admin console."),steps:[sharingButton("Remove Cinema's Tailscale device","sharingRemoveOwnNode()",busy)],checks:extra.length?extra:undefined,foot,blocked:true};
+  if(!phase||phase==="pending"||phase==="disabled")return {kind:"wait",mark:"…",title:"Checking Tailscale…",lead:(own?"Cinema is starting its own Tailscale device. ":"Cinema is setting up its private connection. ")+"This usually takes a few seconds."+(detail?" <span class=\"muted\">"+esc(detail)+"</span>":""),foot,blocked:true};
   const steps=(lead,list,title="Not connected.")=>({kind:"bad",mark:"✗",title,lead,steps:list,foot,blocked:true});
   if(phase==="tailscale_missing")return steps("Shared libraries travel over Tailscale, a private network between your computers. Cinema can't share without it.",[`Install Tailscale on <strong>${esc(host)}</strong> from <a href="https://tailscale.com/download" target="_blank" rel="noopener noreferrer">tailscale.com/download</a>.`,"Sign in to your Tailscale account.","Come back here and choose Check again."],"Not connected. Tailscale isn't installed on this computer.");
   if(phase==="sign_in_required")return steps("Nobody can reach your shared libraries and libraries shared with you are unavailable. Nothing is deleted.",[`Open the Tailscale app on <strong>${esc(host)}</strong>.`,"Sign in.","Come back here. Cinema finishes its setup by itself and this page updates within 30 seconds."],"Not connected. Tailscale is signed out on this computer.");
-  if(phase==="host_helper_required")return steps("The Docker host needs a small helper so Cinema can use the host's Tailscale connection. This is a one-time step.",["On the Docker host, open a terminal in the Cinema folder.","Run <code>python3 scripts/install-sharing-host</code>","Come back here and choose Check again."],"Not ready. Cinema runs in Docker and can't see Tailscale yet.");
+  if(phase==="node_sign_in_required"){
+    const link=typeof setup?.sign_in_url==="string"&&/^https:\/\/login\.tailscale\.com\/[^\s"<>]+$/.test(setup.sign_in_url)?setup.sign_in_url:"";
+    const linkAccount=`<button type="button" class="linkbtn" onclick="sharingOpen('network')"${busy?" disabled":""}>Link your Tailscale account</button>`;
+    return steps("Cinema joins Tailscale as its own device. It needs nothing on the Docker host, only one sign-in."+(detail?" <span class=\"muted\">"+esc(detail)+"</span>":""),[linkAccount+" with an API key. Cinema then signs its device in by itself and keeps it signed in.",link?`Or <a href="${esc(link)}" target="_blank" rel="noopener noreferrer">sign Cinema's device in to Tailscale</a> yourself, as the same Tailscale user that owns your other Cinema devices.`:"Or wait a few seconds for a sign-in link to appear here.","This page updates within 30 seconds."],"Not connected. Cinema's Tailscale device isn't signed in yet.");
+  }
+  if(phase==="tailnet_locked")return steps("Tailnet Lock is on for your tailnet, and Cinema's new device has not been signed yet."+(detail?" <span class=\"muted\">"+esc(detail)+"</span>":""),["On one of your trusted Tailscale devices, run <code>tailscale lock status</code> to find Cinema's device.","Sign it with <code>tailscale lock sign</code> and its node key.","Cinema retries by itself."],"Not connected. Tailnet Lock is waiting for a signature.");
   if(phase==="port_conflict")return {kind:"bad",mark:"✗",title:"Almost ready. Other Cinemas can't reach this server yet.",lead:(who?`Tailscale is connected as <strong>${esc(who)}</strong>, but private`:"Private")+" port 32443 on this computer is already used by another Tailscale Serve rule.",steps:[`Remove the other Serve rule on port 32443 on <strong>${esc(host)}</strong>.`,"Choose Check again. Cinema sets up its own forwarding."],checks:[tailscale(true),sharingCheckHTML("bad","Reachable by other Cinemas","Port 32443 is in use by another rule"),account.html],foot:foot+(foot?" · ":"")+"libraries shared with you still work",blocked:true};
   if(phase!=="ready")return steps(esc(message||"Cinema could not finish setting up its private connection.")+(detail?" <span class=\"muted\">"+esc(detail)+"</span>":""),["Follow the step above on this Cinema's host.","Come back here and choose Check again. Cinema also retries by itself."],"Not ready.");
   // Connected is claimed only from a fresh boolean observation of the host.
@@ -316,7 +328,7 @@ function sharingTailscaleModel(status,busy=false){
   if(setup.tailscale_online===false)return {kind:"bad",mark:"✗",title:"Not connected. Tailscale is disconnected.",lead:(signed?signed+", but this":"This")+" computer isn't connected to your Tailscale network right now.",steps:["Check this computer's internet connection.",`Open Tailscale on <strong>${esc(host)}</strong> and choose Connect.`,"Cinema checks again every 30 seconds and reconnects by itself."],foot,blocked:true};
   const lead=[signed,server?"this server is "+server:""].filter(Boolean).join(" · ");
   const reach=!listening?sharingCheckHTML("bad","Reachable by other Cinemas","Cinema's sharing listener is "+String(status.listener).replaceAll("_"," ")):manifest===null?sharingCheckHTML("wait","Reachable by other Cinemas","Publishing this server's private address…"):sharingCheckHTML("ok","Reachable by other Cinemas","Private port 32443 forwards to Cinema and this server's address is published");
-  const checks=[tailscale(true),reach,account.html];
+  const checks=[tailscale(true),reach,account.html,...extra];
   if(!listening||manifest===null)return {kind:"wait",mark:"…",title:"Almost ready. Publishing this server's address…",lead,checks,foot,blocked:true};
   if(account.kind==="bad")return {kind:"warn",mark:"!",title:"Connected to Tailscale. One thing needs attention.",lead:lead+(lead?". ":"")+"Existing shares keep working.",checks,foot:foot+(foot?" · ":"")+"checks again every 30 seconds",blocked:false};
   return {kind:"ok",mark:"✓",title:"Connected to Tailscale. Sharing is ready.",lead,checks,foot:foot+(foot?" · ":"")+"checks again every 30 seconds",blocked:false};
@@ -989,6 +1001,10 @@ async function sharingReload(){await sharingWork(async(s)=>{
   const [,status]=await Promise.all([sharingRefreshLists(s,s.requestCapture),sharingManagementRead("/sharing/status",s.requestCapture)]);
   if(!sharingCurrent(s.requestCapture))throw new Error("Sharing edit changed");s.status=status;s.error="";s.details=Object.create(null);
 });sharingScheduleBackground(false);}
+async function sharingRemoveOwnNode(){
+  if(typeof confirm==="function"&&!confirm("Remove Cinema's Tailscale device from your tailnet? People you share with lose the connection until you turn sharing on again, which adds a new device."))return;
+  await sharingWork(async(s)=>{const reply=await sharingRequest("/sharing/own-node",{method:"DELETE",capture:s.requestCapture});if(typeof reply?.device_removed!=="boolean")throw new Error("Removal did not return a confirmed result");s.flash=reply.device_removed?"Cinema's Tailscale device was removed.":"Cinema forgot its Tailscale sign-in. No API key is saved, so remove the device in the Tailscale admin console too.";});
+}
 async function sharingCancelInvitation(){await sharingWork(async(s)=>{if(!s.invitation)throw new Error("No current invitation");await sharingMutation("/sharing/invitations/"+sharingUUID(s.invitation.id),"DELETE",null,s.requestCapture,"cancelled");s.invitation.invitation="";s.invitation=null;try{await sharingRefreshLists(s,s.requestCapture);}catch(_){/* The next refresh shows it. */}});}
 
 async function sharingFreshExport(id,capture){
