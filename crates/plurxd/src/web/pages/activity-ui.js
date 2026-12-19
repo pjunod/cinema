@@ -176,7 +176,9 @@ const ACTIVITY_ICONS={
   done:'<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="m3 8.5 3.2 3L13 4.5"/></svg>',
 };
 function actState(tone,label){return `<span class="act-st ${tone==="bad"||tone==="warn"?tone:""}"><span class="act-dot ${tone||""}"></span>${esc(label)}</span>`;}
-function actNode(name,note){return name?`<div class="act-node">${esc(name)}${note?`<small>${esc(note)}</small>`:""}</div>`:"";}
+// Where a row runs and how. With no machine to name (a standalone server) the
+// how stands alone, so the cell never loses it.
+function actNode(name,note){return name||note?`<div class="act-node">${esc(name||note)}${name&&note?`<small>${esc(note)}</small>`:""}</div>`:"";}
 function actMeters(list){return `<div class="act-meters">${list.map(([k,v,t])=>`<div><span class="mk">${esc(k)}</span><span class="mv ${t||""}">${esc(v)}</span></div>`).join("")}</div>`;}
 function actProgress(pct,text,cls=""){
   const p=Number.isFinite(pct)?Math.max(0,Math.min(100,pct)):null;

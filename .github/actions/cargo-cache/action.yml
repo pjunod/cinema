@@ -216,6 +216,26 @@ runs:
         target_dir=${cache_paths[1]}
         cargo_home=${cache_paths[2]}
         last_used=${cache_paths[3]}
+        # A CI Fleet Firecracker VM holds its owner's cache disk alone: the disk
+        # is this cache and nothing else. Keep as much on it as still leaves a
+        # cold lane its full disk requirement after pruning, instead of the
+        # shared-runner default that kept about one lane and made every other
+        # lane on the disk start cold.
+        # Whatever else the disk holds (tool installs, filesystem overhead) is
+        # charged too, so a pruned disk always has the cold lane's room free.
+        if [ "${RUNNER_NAME:-}" = ci-fleet-firecracker ]; then
+          read -r disk_total_kib disk_used_kib < <(df -Pk "$RUNNER_TOOL_CACHE" | awk 'NR == 2 { print $2, $3 }')
+          cargo_roots_kib=$(du -sk -- "$(dirname -- "$cache_root")" 2>/dev/null | awk '{ print $1 }')
+          if [[ "$disk_total_kib" =~ ^[0-9]+$ && "$disk_used_kib" =~ ^[0-9]+$ && "$cargo_roots_kib" =~ ^[0-9]+$ ]]; then
+            other_gb=$(( (disk_used_kib - cargo_roots_kib + 1048575) / 1048576 ))
+            (( other_gb >= 0 )) || other_gb=0
+            disk_budget_gb=$(( disk_total_kib / 1048576 - required_disk_gb - other_gb - 1 ))
+            if (( disk_budget_gb > CACHE_BUDGET_GB )); then
+              CACHE_BUDGET_GB=$disk_budget_gb
+              echo "Cargo cache budget: ${CACHE_BUDGET_GB} GiB of the $(( disk_total_kib / 1048576 )) GiB CI Fleet cache disk (${other_gb} GiB other content)"
+            fi
+          fi
+        fi
         "$GITHUB_WORKSPACE/scripts/ci-cache-prune" \
           "$cache_root" "$CACHE_BUDGET_GB"
         # A separate tool-cache disk can be smaller than the job's workspace.

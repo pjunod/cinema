@@ -1,3 +1,25 @@
+plurx-player (0.5.16-1) stonking; urgency=medium
+
+  * Keep mpv on PipeWire output whenever PipeWire reports the audio
+    route and mpv has a PipeWire output, so encoded audio no longer
+    falls back to the PulseAudio output.
+  * Follow verified PipeWire routes on stock mpv and release stale
+    route candidates before mpv retires the current output. A generic
+    DTS-HD carrier no longer counts as DTS-HD Master Audio.
+  * Bound output channel claims by the channels each codec carries.
+  * Restore playback choices per viewer, edition and output, and keep
+    the active Matroska edition and attached subtitles across reopens.
+  * Replace stalled seeks, preserve confirmed progress and clear
+    recovered stream errors only once the replacement plays.
+  * Keep captions clear of Playback Info and preserve HLS quality
+    controls.
+  * Guide speaker and picture checks through Cinema and reject missing
+    setup evidence or changed audio devices.
+  * Collect Wayland presentation feedback and timing snapshots on
+    demand from a running Cinema.
+
+ -- Claude <noreply@anthropic.com>  Fri, 18 Dec 2026 08:23:56 +0000
+
 plurx-player (0.5.15-1) stonking; urgency=medium
 
   * Keep encoded audio on the default output when PipeWire reports

@@ -491,18 +491,21 @@ final class PlayerSurfaceView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        updateCaptionMonitor()
         reportPresentationTarget()
     }
 
     private struct OverlayNode {
         let layer: CALayer
         let object: PGSOverlayObject
-        let canvasWidth: Int
-        let canvasHeight: Int
+        let cue: PGSOverlayCue
+        let appearance: PGSAppearance
     }
 
+    private let barMonitor = CaptionBarMonitor()
+    private var captionInset: CGFloat = 0
     private var captionLayer: AVSynchronizedLayer?
-    private var captionNodes: [CATextLayer] = []
+    private var captionNodes: [(layer: CATextLayer, text: String)] = []
     private var captionWindow: CaptionRenderWindow?
     private weak var captionItem: AVPlayerItem?
     private var synchronizedLayer: AVSynchronizedLayer?
@@ -522,6 +525,9 @@ final class PlayerSurfaceView: UIView {
         layer.addSublayer(playerLayer)
         layer.addSublayer(stagedLayer)
         clipsToBounds = true
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) {
+            (view: PlayerSurfaceView, _: UITraitCollection) in view.setNeedsLayout()
+        }
         observeVideoRect()
     }
 
@@ -540,26 +546,38 @@ final class PlayerSurfaceView: UIView {
         let videoRect = playerLayer.videoRect
         let region = CaptionClearance.region(videoRect: videoRect, bounds: bounds, clearance: captionClearance)
         // Bitmap subtitles scale into the visible part of the picture, kept on
-        // its bottom edge; text captions wrap inside it.
+        // its bottom edge; text captions are placed inside it.
         synchronizedLayer?.frame = CaptionClearance.bitmapFrame(videoRect: videoRect, region: region)
-        captionLayer?.frame = videoRect
-        for node in captionNodes {
-            let font = max(18, min(44, videoRect.width / 32))
-            node.fontSize = font
-            node.frame = CGRect(x: region.minX - videoRect.minX + region.width * 0.06,
-                                y: max(0, videoRect.height - font * 4.5),
-                                width: region.width * 0.88, height: font * 4)
-        }
+        layoutCaptions(videoRect: region)
         let destination = CGRect(origin: .zero, size: synchronizedLayer?.frame.size ?? videoRect.size)
         for node in overlayNodes {
-            node.layer.frame = PGSOverlayPolicy.objectFrame(
-                node.object,
-                canvasWidth: node.canvasWidth,
-                canvasHeight: node.canvasHeight,
-                destination: destination
-            )
+            node.layer.frame = node.appearance.frame(for: node.object, in: node.cue, destination: destination)
         }
         CATransaction.commit()
+    }
+
+    private func updateCaptionMonitor() {
+        barMonitor.bind(window != nil && !captionNodes.isEmpty ? captionItem : nil, surface: self)
+    }
+
+    func setCaptionInset(_ inset: CGFloat) {
+        guard inset != captionInset else { return }
+        captionInset = inset
+        setNeedsLayout()
+    }
+
+    func layoutCaptions(videoRect: CGRect) {
+        // Unlike authored objects, generated text may use the display margins.
+        captionLayer?.frame = bounds
+        // Oversized cues may widen into the margins, but never behind Playback Info.
+        let display = captionLayer?.bounds ?? .zero
+        let safeArea = CaptionClearance.region(videoRect: display.inset(by: safeAreaInsets),
+                                               bounds: display, clearance: captionClearance)
+        let picture = videoRect.insetBy(dx: 0, dy: videoRect.height * captionInset)
+        for node in captionNodes {
+            CaptionPlacement.layout(node.layer, text: node.text, video: picture, safeArea: safeArea,
+                                    traits: traitCollection, displayScale: windowScale)
+        }
     }
 
     /// Literal text scheduled on AVPlayerItem time, including paused seeks.
@@ -568,6 +586,7 @@ final class PlayerSurfaceView: UIView {
         guard let window, let item else {
             captionLayer?.removeFromSuperlayer(); captionLayer = nil
             captionNodes = []; captionWindow = nil; captionItem = nil
+            updateCaptionMonitor()
             return
         }
         guard captionWindow != window || captionItem !== item else { return }
@@ -578,12 +597,8 @@ final class PlayerSurfaceView: UIView {
         for cue in window.cues {
             guard let interval = CaptionRenderWindow.itemInterval(cue, baseMs: window.baseMs, offsetMs: window.offsetMs) else { continue }
             let text = CATextLayer()
-            text.string = cue.text
-            text.font = UIFont.boldSystemFont(ofSize: 24)
             text.alignmentMode = .center; text.isWrapped = true
-            text.foregroundColor = UIColor.white.cgColor
             text.backgroundColor = UIColor.black.withAlphaComponent(0.7).cgColor
-            text.contentsScale = windowScale
             text.opacity = 0
             text.actions = ["bounds": NSNull(), "position": NSNull(), "opacity": NSNull()]
             let visibility = CABasicAnimation(keyPath: "opacity")
@@ -596,8 +611,10 @@ final class PlayerSurfaceView: UIView {
             visibility.fillMode = .removed
             visibility.isRemovedOnCompletion = false
             text.add(visibility, forKey: "caption-visibility")
-            synchronized.addSublayer(text); captionNodes.append(text)
+            synchronized.addSublayer(text)
+            captionNodes.append((text, cue.text))
         }
+        updateCaptionMonitor()
         setNeedsLayout()
     }
 
@@ -682,8 +699,8 @@ final class PlayerSurfaceView: UIView {
                 overlayNodes.append(OverlayNode(
                     layer: imageLayer,
                     object: object.object,
-                    canvasWidth: cue.canvasWidth,
-                    canvasHeight: cue.canvasHeight
+                    cue: cue,
+                    appearance: window.appearance
                 ))
             }
         }
