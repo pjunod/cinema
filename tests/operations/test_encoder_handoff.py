@@ -7,8 +7,9 @@ from lab run records, compares arms only under identical controls, and
 checks pixel equivalence. These tests pin: the logical payload figure and
 its separation from modelled copies and measured counters; subtitle burn
 kept off the FEL routes; the metric definitions; the refusals; the gain
-rule; equivalence across yuv420p10le and p010le; and the offline host-stage
-runner's fidelity on a tiny raster.
+rule; equivalence across yuv420p10le and p010le; the offline host-stage
+runner's fidelity on a tiny raster; and the attribution of the window
+helper's frame_stages.tsv rows.
 """
 import contextlib
 import copy
@@ -27,6 +28,7 @@ import handoff_bench  # noqa: E402
 import handoff_equivalence as eq  # noqa: E402
 import handoff_metrics as hm  # noqa: E402
 import handoff_model as model  # noqa: E402
+import handoff_stages as stages  # noqa: E402
 
 UHD24 = model.Raster(3840, 2160, Fraction(24))
 
@@ -382,6 +384,70 @@ class HostStageTests(unittest.TestCase):
         self.assertEqual(result["verified_frames"], 4)
         report = handoff_bench.run(W, H, Fraction(24), 4, ("pipe",))
         self.assertIn("not an arm run", report["kind"])
+
+
+def _stage_rows(spans, gpu=None):
+    rows = [f"frame\t{i}\t{i * 1000}\t" + "\t".join(str(v) for v in span) for i, span in enumerate(spans)]
+    if gpu is not None:
+        rows.append("gpu\t" + "\t".join(str(v) for v in gpu))
+    return "\n".join(rows) + "\n"
+
+
+class StageAttributionTests(unittest.TestCase):
+    # between, submit, handoff, gpu_wait, write
+    def test_writer_paced_by_encoder_pipe(self):
+        text = _stage_rows([(90000, 1, 1, 1, 1)] + [(2000, 3000, 30000, 1000, 34000)] * 4)
+        result = stages.attribute(text)
+        self.assertEqual(result["steady_frames"], 4)
+        self.assertEqual(result["paced_by"], "writer")
+        self.assertEqual(result["pace_stage"], "encoder_pipe")
+        self.assertEqual(result["spans"]["write_us"]["median_us"], 34000)
+        self.assertIsNone(result["compose_gpu_mean_us"])
+
+    def test_writer_paced_by_gpu_completion(self):
+        result = stages.attribute(_stage_rows([(0, 0, 0, 0, 0)] + [(2000, 3000, 30000, 33000, 2000)] * 3))
+        self.assertEqual((result["paced_by"], result["pace_stage"]), ("writer", "gpu"))
+
+    def test_render_paced_by_decode_or_submission(self):
+        decode = stages.attribute(_stage_rows([(0, 0, 0, 0, 0)] + [(40000, 3000, 100, 900, 9000)] * 3))
+        self.assertEqual((decode["paced_by"], decode["pace_stage"]), ("render", "decode"))
+        submit = stages.attribute(_stage_rows([(0, 0, 0, 0, 0)] + [(2000, 40000, 100, 900, 9000)] * 3))
+        self.assertEqual(submit["pace_stage"], "gpu_submission")
+
+    def test_warmup_excluded_and_p95_nearest_rank(self):
+        rows = [(10 ** 6, 0, 0, 0, 0)] + [(0, 0, 0, 0, v) for v in range(1, 21)]
+        result = stages.attribute(_stage_rows(rows))
+        self.assertEqual(result["spans"]["write_us"]["p95_us"], 19)
+        self.assertEqual(result["spans"]["between_us"]["total_us"], 0)
+
+    def test_compose_gpu_means_skip_unanswered_passes(self):
+        text = _stage_rows([(0, 0, 0, 0, 0), (1, 1, 1, 1, 1)], gpu=(4000000, 2, 0, 0, 900000, 3, 300000, 3))
+        self.assertEqual(stages.attribute(text)["compose_gpu_mean_us"],
+                         {"v_luma": 2000.0, "v_chroma": None, "luma": 300.0, "chroma": 100.0})
+
+    def test_malformed_rows_refused(self):
+        for text, why in (("", "no frame rows"),
+                          ("frame\t1\t0\t1\t1\t1\t1\t1\n", "out of order"),
+                          ("frame\t0\t0\t1\t1\n", "frame row needs"),
+                          ("frame\t0\t0\t1\t-1\t1\t1\t1\n", "negative span"),
+                          ("frame\t0\t0\tx\t1\t1\t1\t1\n", "non-integer"),
+                          ("frame\t0\t0\t+1\t1\t1\t1\t1\n", "non-integer"),
+                          ("frame\t0\t0\t1_0\t1\t1\t1\t1\n", "non-integer"),
+                          ("stage\t0\n", "unknown row"),
+                          (_stage_rows([(0,) * 5], gpu=(0,) * 8) + "gpu\t" + "\t".join("0" * 8) + "\n",
+                           "row after the gpu row"),
+                          (_stage_rows([(0,) * 5], gpu=(0,) * 8) + "frame\t1\t0\t0\t0\t0\t0\t0\n",
+                           "row after the gpu row")):
+            with self.subTest(why=why), self.assertRaisesRegex(stages.StageError, why):
+                stages.attribute(text, warmup_frames=0)
+        with self.assertRaisesRegex(stages.StageError, "no frames after warmup"):
+            stages.attribute(_stage_rows([(0,) * 5]))
+        with self.assertRaisesRegex(stages.StageError, "must not be negative"):
+            stages.attribute(_stage_rows([(0,) * 5] * 2), warmup_frames=-1)
+
+    def test_negative_pts_accepted(self):
+        text = "frame\t0\t-3003\t0\t0\t0\t0\t0\nframe\t1\t0\t1\t1\t1\t1\t1\n"
+        self.assertEqual(stages.attribute(text)["steady_frames"], 1)
 
 
 if __name__ == "__main__":
