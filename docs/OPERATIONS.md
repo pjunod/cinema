@@ -1527,6 +1527,18 @@ needs two voters to commit and still tolerates one voter failure. Eligibility
 for singleton work is re-derived from committed Raft membership on every
 decision, not from the role the process booted with.
 
+A learner also runs no AI subtitle work (owner, 2026-12-19): it neither claims
+those jobs nor takes over an operation, and a voter's next reconciliation moves
+any operation still targeted at a learner to itself. A learner on a binary
+older than this rule may still take over an operation while every voter's
+worker observation is stale (more than 30 seconds old, as during a rolling
+restart). The next voter reconciliation moves it back: a viewer's start or
+heartbeat handled by a voter, or, for a finish request, the voter's
+library sweep, which runs every 60 seconds. The learner therefore holds the
+operation for about one heartbeat or sweep interval; any preparation it started
+there is fenced off by the retarget. In steady state the old learner sees a fresh voter owner and
+leaves the operation alone, so the two do not trade it.
+
 #### Eligibility and readiness
 
 The learner route matrix is fail-closed. A route not listed here returns `503
@@ -4597,7 +4609,13 @@ nodes; adding workers does not multiply that allowance. The
 `durable_cluster_work` readiness item (`GET /api/v1/developer/readiness`)
 reports this node's artifact and catalogue authority separately. Learners
 retain immutable-result execution only; they cannot become scan/provider
-coordinators through the artifact claim path.
+coordinators through the artifact claim path. They run no AI subtitle work
+(speech recognition, translation, or their model installs and self-tests): the
+owner ruled on 2026-12-19 that the learner, the slowest and most loaded node,
+is not used for it. A voter's reconciliation pulls an AI subtitle operation
+that is targeted at a learner back to itself, even while that learner answers
+as a fresh owner. Plain embedded-track subtitle extraction stays
+learner-eligible.
 
 Whole-source subtitle preparation uses that same queue. Different selected
 tracks join the existing all-track pass, with immutable representations fetched

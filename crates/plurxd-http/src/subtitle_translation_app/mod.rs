@@ -13,7 +13,7 @@ use plurx_core::{
 };
 use serde_json::Value;
 
-fn local_worker(state: &AppState) -> LocalWorker<'_> {
+pub(crate) fn local_worker(state: &AppState) -> LocalWorker<'_> {
     LocalWorker {
         store: &state.store,
         node_id: &state.node_id,

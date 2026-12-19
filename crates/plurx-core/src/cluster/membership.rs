@@ -1339,7 +1339,8 @@ impl ClusterJobAuthority for MembershipManager {
         if self.may_run_cluster_jobs().await {
             return true;
         }
-        if !kind.permits_artifact_execution()
+        // A learner runs immutable work except AI subtitles (owner, 2026-12-19).
+        if !kind.permits_learner_execution()
             || self.local_maintenance_active()
             || !matches!(
                 self.local_serving_role().await,

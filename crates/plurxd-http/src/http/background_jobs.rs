@@ -699,7 +699,7 @@ fn node_takes_work(
                 "{name} is a learner that is not serving, so it does not take background work."
             ));
         }
-        if kind.is_some_and(|kind| !kind.permits_artifact_execution()) {
+        if kind.is_some_and(|kind| !kind.permits_learner_execution()) {
             return Err(format!(
                 "{name} is a learner; it runs only media preparation and analysis, not this kind of job."
             ));
@@ -1558,6 +1558,14 @@ mod placement_tests {
         assert!(node_takes_work(&learner, Some(JobKind::LibraryScan))
             .is_err_and(|reason| reason.contains("not this kind")));
         assert!(node_takes_work(&learner, Some(JobKind::FragmentIndexBuild)).is_ok());
+        // AI subtitle work is voter work (owner, 2026-12-19); plain
+        // embedded-track extraction is not AI work and stays learner work.
+        assert!(
+            node_takes_work(&learner, Some(JobKind::SubtitleTranslationPrepare))
+                .is_err_and(|reason| reason.contains("not this kind"))
+        );
+        assert!(node_takes_work(&voter, Some(JobKind::SubtitleTranslationPrepare)).is_ok());
+        assert!(node_takes_work(&learner, Some(JobKind::SubtitleExtract)).is_ok());
     }
 
     /// A queued job pinned to a node that stopped taking work shows as

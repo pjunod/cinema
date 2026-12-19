@@ -1761,6 +1761,133 @@ async fn ai_audio_start_and_heartbeat_recover_a_removed_producer() {
     }
 }
 
+/// Owner, 2026-12-19: AI subtitle work never stays on the learner. A voter
+/// pulls an operation off a learner even while the learner answers as a
+/// fresh, accepting owner (an older binary that still claims the work). A
+/// fresh voter incumbent keeps it, so the two never trade it in steady
+/// state. A learner's own reconcile never takes an operation over.
+#[tokio::test]
+async fn ai_audio_work_moves_off_a_learner_and_never_onto_one() {
+    use crate::cluster::ClusterError;
+    use crate::subtitle_translation::{
+        manager, profile, Manager, TranslationOwners, TEST_WORKER_OBSERVATIONS,
+    };
+    use plurx_core::cluster::coordination::ClusterJobAuthority;
+
+    /// The incumbent always answers as fresh and accepting; only its
+    /// membership role differs.
+    struct Roster {
+        incumbent_is_learner: bool,
+    }
+    #[async_trait::async_trait]
+    impl TranslationOwners for Roster {
+        async fn owner(
+            &self,
+            _: &str,
+        ) -> Result<Option<crate::subtitle_models::OwnerAvailability>, ClusterError> {
+            Ok(Some(crate::subtitle_models::OwnerAvailability {
+                accepting_work: true,
+                observed_at_ms: crate::clock::clock_ms(),
+            }))
+        }
+        async fn learner(&self, _: &str) -> Result<bool, ClusterError> {
+            Ok(self.incumbent_is_learner)
+        }
+    }
+    /// The execution authority a committed, ready learner has.
+    struct LearnerAuthority;
+    #[plurx_core::cluster::coordination::cluster_job_async_trait]
+    impl ClusterJobAuthority for LearnerAuthority {
+        async fn may_run_cluster_jobs(&self) -> bool {
+            false
+        }
+        async fn may_execute_job(&self, kind: JobKind) -> bool {
+            kind.permits_learner_execution()
+        }
+    }
+
+    for (incumbent_is_learner, local_is_learner) in [(true, false), (false, false), (true, true)] {
+        let f = fixture().await;
+        let profile = profile::default_profile();
+        let verified = vec![
+            json!({"eligible":true,"capabilities":[{"status":"verified","profile_id":profile.id().expect("registered profile")}]}),
+        ];
+        let now = crate::clock::clock_ms();
+        let created = f
+            .state
+            .store
+            .mutate_subtitle_translation(TranslationMutation {
+                user_id: f.admin.id,
+                request_id: uuid::Uuid::new_v4().to_string(),
+                request_digest: "a".repeat(64),
+                now_ms: now,
+                intent_expires_at_ms: now + 60_000,
+                action: TranslationAction::Create {
+                    source: SourceRevision {
+                        file_id: f.file.id,
+                        source_size: f.file.size,
+                        source_mtime: f.file.mtime,
+                    },
+                    profile,
+                    audio_index: 0,
+                    spoken_language: "de".into(),
+                    duration_ms: 61_000,
+                    target_node_id: "peer-node".into(),
+                    playback_id: String::new(),
+                    position_ms: 0,
+                    playback_rate: 1.0,
+                    paused: false,
+                    finish: true,
+                    continuity_id: None,
+                },
+            })
+            .await
+            .expect("create an operation on the peer");
+        assert_eq!(created["outcome"], "accepted", "{created}");
+        let operation_id = created["operation_id"].as_str().expect("operation ID");
+        let mut worker = crate::subtitle_translation_app::local_worker(&f.state);
+        if local_is_learner {
+            worker.authority = Arc::new(LearnerAuthority);
+        }
+        let roster = Roster {
+            incumbent_is_learner,
+        };
+        let inputs = Manager {
+            worker,
+            owners: &roster,
+        };
+        TEST_WORKER_OBSERVATIONS
+            .scope(
+                verified,
+                manager::reconcile_after_demand(&inputs, operation_id, f.admin.id),
+            )
+            .await;
+        let op = f
+            .state
+            .store
+            .read_subtitle_translation(TranslationRead {
+                user_id: f.admin.id,
+                now_ms: crate::clock::clock_ms(),
+                query: TranslationQuery::Operation {
+                    operation_id: operation_id.into(),
+                },
+            })
+            .await
+            .expect("read current producer")
+            .pop()
+            .expect("current producer exists");
+        let expected = if incumbent_is_learner && !local_is_learner {
+            f.state.node_id.as_str()
+        } else {
+            "peer-node"
+        };
+        assert_eq!(
+            op["target_node_id"], expected,
+            "incumbent learner {incumbent_is_learner}, local learner {local_is_learner}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn scheduled_provider_search_and_cursor_respect_backoff_and_service_receipt_quota() {
     use crate::subtitle_translation::{profile, TEST_WORKER_OBSERVATIONS};

@@ -1851,8 +1851,10 @@ pub enum JobKind {
 }
 
 impl JobKind {
-    /// Learners may compute immutable results, but never own catalogue scans
-    /// or provider passes. Every publication still uses its typed transaction.
+    /// Immutable-result kinds: the artifact-only claim interface accepts
+    /// them, and they never own catalogue scans or provider passes. Every
+    /// publication still uses its typed transaction. Which of them a learner
+    /// may run is [`Self::permits_learner_execution`].
     pub const fn permits_artifact_execution(self) -> bool {
         match self {
             Self::TranscodePrepare
@@ -1882,6 +1884,67 @@ impl JobKind {
             // A catalogue graft, like the levels pass.
             Self::AudioEquivalenceScan => false,
         }
+    }
+
+    /// AI subtitle work: speech recognition, translation, and the model
+    /// installs and self-tests behind them. Embedded-track extraction
+    /// (`SubtitleExtract`) demuxes text the file already carries and is not
+    /// AI work.
+    pub const fn is_ai_subtitle(self) -> bool {
+        matches!(
+            self,
+            Self::SubtitleTranscribe
+                | Self::SubtitleTranscribeManaged
+                | Self::SubtitleModelOperation
+                | Self::SubtitleTranslationPrepare
+                | Self::SubtitleTranslationRange
+                | Self::SubtitleTextTranslate
+                | Self::SubtitleTextTranslateArtifact
+                | Self::SubtitleTextModelOperation
+        )
+    }
+
+    /// Whether a committed, ready learner may run this kind: an immutable
+    /// result that is not AI subtitle work. The owner ruled on 2026-12-19
+    /// that the learner, the cluster's slowest and most loaded node, does no
+    /// AI subtitle work; voters own it.
+    pub const fn permits_learner_execution(self) -> bool {
+        self.permits_artifact_execution() && !self.is_ai_subtitle()
+    }
+}
+
+/// A learner never runs AI subtitle work, but every AI subtitle kind stays
+/// claimable through the artifact-only interface on a voter, and the
+/// learner keeps its other immutable work, plain extraction included.
+#[cfg(test)]
+#[test]
+fn learner_execution_excludes_ai_subtitle_kinds_only() {
+    for kind in [
+        JobKind::SubtitleTranscribe,
+        JobKind::SubtitleTranscribeManaged,
+        JobKind::SubtitleModelOperation,
+        JobKind::SubtitleTranslationPrepare,
+        JobKind::SubtitleTranslationRange,
+        JobKind::SubtitleTextTranslate,
+        JobKind::SubtitleTextTranslateArtifact,
+        JobKind::SubtitleTextModelOperation,
+    ] {
+        assert!(kind.is_ai_subtitle(), "{kind:?}");
+        assert!(!kind.permits_learner_execution(), "{kind:?}");
+        assert!(kind.permits_artifact_execution(), "{kind:?}");
+    }
+    for kind in [
+        JobKind::SubtitleExtract,
+        JobKind::FragmentIndexBuild,
+        JobKind::TranscodePrepare,
+        JobKind::ArtifactHydrate,
+        JobKind::MediaProbe,
+    ] {
+        assert!(!kind.is_ai_subtitle(), "{kind:?}");
+        assert!(kind.permits_learner_execution(), "{kind:?}");
+    }
+    for kind in [JobKind::LibraryScan, JobKind::MetadataRefresh] {
+        assert!(!kind.permits_learner_execution(), "{kind:?}");
     }
 }
 

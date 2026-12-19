@@ -1080,6 +1080,10 @@ impl crate::subtitle_translation::TranslationOwners for PeerActivityClient {
         let outcome = self.owner_snapshot(target).await?;
         Ok(outcome.translation_owner(target))
     }
+
+    async fn learner(&self, target: &str) -> Result<bool, ClusterError> {
+        self.directory.is_learner(target).await
+    }
 }
 
 #[async_trait::async_trait]
