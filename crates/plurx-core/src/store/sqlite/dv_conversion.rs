@@ -1848,6 +1848,9 @@ mod tests {
             "CREATE INDEX dvr_recordings_airing_page",
             // v162 adds the empty native identity table.
             "CREATE TABLE storage_identity",
+            // v163 adds the empty DV active-area table; the shared rewind
+            // drops it before v162.
+            "CREATE TABLE dv_active_area",
         ];
 
         assert!(

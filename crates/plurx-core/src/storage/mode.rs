@@ -122,7 +122,7 @@ fn native_authority_without_records(
         )
         .optional()?;
     if (require_adoption_for_current_schema
-        && (schema >= crate::store::SQLITE_SCHEMA_VERSION
+        && (schema >= crate::store::NATIVE_AUTHORITY_VERSION
             || (matches!(
                 schema,
                 crate::store::PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION
@@ -488,6 +488,7 @@ mod tests {
             crate::store::PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION,
             crate::store::PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION,
             crate::store::PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION,
+            crate::store::NATIVE_AUTHORITY_VERSION,
             crate::store::SQLITE_SCHEMA_VERSION,
         ] {
             let root = fixture();

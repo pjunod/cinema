@@ -136,6 +136,17 @@ impl Descriptors {
         self
     }
 
+    /// A metadata read's packet listing (ffmpeg's `pipe:7`, e.g. a `framecrc`
+    /// tee slave) beside its payload on stdout. The caller retains the
+    /// handle through spawn and drains the read end concurrently with
+    /// stdout until both close.
+    #[cfg(unix)]
+    pub fn with_metadata_listing(mut self, listing: &std::fs::File) -> Self {
+        use std::os::fd::AsRawFd as _;
+        self.inherited.push((listing.as_raw_fd(), 7));
+        self
+    }
+
     #[cfg(target_os = "linux")]
     pub fn with_copy_picture_clock(mut self, clock: &std::fs::File) -> Self {
         use std::os::fd::AsRawFd as _;

@@ -894,8 +894,9 @@ async fn v6_rebuild_preserves_everything() {
     // v160 expands command-family dispatch.
     // v161 seeks the cursor in newest-airing DVR recording pages.
     // v162 records native storage identity and generation.
+    // v163 records each Dolby Vision title's Level 5 active-area outcome.
     assert_eq!(
-        version, 162,
+        version, 163,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

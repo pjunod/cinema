@@ -1,6 +1,13 @@
 //! The Dolby Vision levels pass: reads each DV title's selected video stream
 //! once and records which display-metadata levels it carries
-//! (`plurx_dv_levels_v1`), for the Playback info `In the file` row.
+//! (`plurx_dv_levels_v1`), for the Playback info `In the file` row, and the
+//! title's Level 5 active-area outcome (`dv_active_area`), the caption
+//! placement hint of `docs/clients/DV-LEVEL5-CAPTION-HINT.md`.
+//!
+//! One FFmpeg stream copy feeds both: a tee writes the Annex B payload to
+//! stdout and a `framecrc` listing of the same packets to descriptor 7. The
+//! listing's sizes cut the payload into packets, which gives each RPU the
+//! presentation time of the picture it belongs to.
 //!
 //! Each source generation has one durable job. Its claim owns the background
 //! source budget until the stream copy and input bridge have both joined.
@@ -10,6 +17,7 @@ use crate::background_jobs::{claim_with_resolution, ActiveBackgroundJob};
 use crate::fragment_index_cluster::{open_source_playback_fence, SourceFence};
 use plurx_core::domain::MediaFile;
 use plurx_core::error::StoreError;
+use plurx_core::scan::dv_active_area::{self, Frame, Level5, StoredOutcome};
 use plurx_core::scan::dv_levels::{AnnexBSplitter, DvLevelsAccumulator, DvLevelsRecord};
 use plurx_core::store::background_jobs::{
     BackgroundJob, ClaimJob, EnqueueJob, EnqueueOutcome, JobKind, JobPayload, JobRequest,
@@ -21,7 +29,9 @@ use tokio_util::sync::CancellationToken;
 use super::ProbeDeps;
 use crate::source_input::SourceInput;
 
-use super::dv_title::{selected_video_index, source_read, SourceRead, TitleScanError};
+use super::dv_title::{
+    selected_video_frame, selected_video_index, source_read, SourceRead, TitleScanError,
+};
 
 /// The pass streams the whole selected video stream, so it gets the title
 /// scanner's wall time.
@@ -29,6 +39,9 @@ const WALL_TIME: Duration = Duration::from_secs(6 * 60 * 60);
 /// No RPU is larger; anything longer is a slice and is dropped as it streams.
 const MAX_HELD_NAL: usize = 64 * 1024;
 const READ_CHUNK: usize = 1 << 20;
+/// The packet listing is held whole until the read ends: about 60 bytes a
+/// picture, so this covers some two million pictures (six hours at 90 fps).
+const MAX_LISTING_BYTES: u64 = 128 << 20;
 /// A read that did not finish is retried after 15 min, doubling to a day.
 const RETRY_FIRST: Duration = Duration::from_secs(15 * 60);
 const RETRY_MAX: Duration = Duration::from_secs(24 * 60 * 60);
@@ -259,6 +272,22 @@ struct LevelsRead {
     ffmpeg: std::path::PathBuf,
 }
 
+/// What one finished read publishes: the levels record and the active-area
+/// outcome, which always agree on whether the title was readable.
+struct LevelsOutput {
+    record: DvLevelsRecord,
+    active_area: StoredOutcome,
+}
+
+impl LevelsOutput {
+    fn unreadable(reason: String) -> Self {
+        Self {
+            record: DvLevelsRecord::unreadable(reason),
+            active_area: StoredOutcome::unreadable(),
+        }
+    }
+}
+
 async fn run(
     store: Arc<dyn plurx_core::store::Store>,
     worker: Arc<dyn crate::fragment_admission::FragmentWorker + Send>,
@@ -294,7 +323,7 @@ async fn run(
             checkpoint: None,
             not_before_ms: now,
         }),
-        Ok(record) => Ok(record),
+        Ok(output) => Ok(output),
         Err(TitleScanError::SourceInterrupted(error)) => {
             tracing::debug!(file_id=file.id,%error,"DV levels source temporarily unavailable");
             Err(JobSettlement::Yield {
@@ -305,7 +334,7 @@ async fn run(
             })
         }
         Err(error) if job.failed_attempts + 1 >= job.attempt_limit => {
-            Ok(DvLevelsRecord::unreadable(format!(
+            Ok(LevelsOutput::unreadable(format!(
                 "{} reads did not finish; last: {error}",
                 job.failed_attempts + 1
             )))
@@ -320,7 +349,10 @@ async fn run(
         }
     };
     let settlement = match outcome {
-        Ok(record) => match fence.publish_dv_levels(&record).await {
+        Ok(output) => match fence
+            .publish_dv_levels(&output.record, &output.active_area)
+            .await
+        {
             Ok(true) => None,
             Ok(false) => Some(JobSettlement::Stop {
                 error_code: "levels_source_changed".into(),
@@ -347,7 +379,7 @@ async fn read_levels(
     store: &dyn plurx_core::store::Store,
     input: &LevelsRead,
     budget: Arc<crate::background_jobs::SourceReadBudget>,
-) -> Result<DvLevelsRecord, TitleScanError> {
+) -> Result<LevelsOutput, TitleScanError> {
     use crate::producer_spawn::{ChildStdio, ChildStdios, Descriptors};
 
     let LevelsRead {
@@ -363,11 +395,16 @@ async fn read_levels(
     let document: serde_json::Value =
         serde_json::from_str(&document).map_err(|error| error.to_string())?;
     let index = selected_video_index(&document).ok_or("unknown selected video stream")?;
+    let frame = selected_video_frame(&document).ok_or("unknown selected video size")?;
     let (reader, writer) =
         std::io::pipe().map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?;
     let writer: std::fs::File = std::os::fd::OwnedFd::from(writer).into();
+    let (listing_reader, listing_writer) =
+        std::io::pipe().map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?;
+    let listing_writer: std::fs::File = std::os::fd::OwnedFd::from(listing_writer).into();
     let mut command = tokio::process::Command::new(ffmpeg);
     let manifest = Descriptors::from_files(None, None, None, false)
+        .with_metadata_listing(&listing_writer)
         .prepare(
             &mut command,
             ChildStdios {
@@ -389,9 +426,11 @@ async fn read_levels(
     .await
     .map_err(TitleScanError::SourceInterrupted)?;
     command.args(stream_copy_args(input.url(), index));
-    // The reader drains the pipe while the child runs; it sees EOF once the
-    // child has exited and the parent's write end below is dropped.
+    // Both readers drain their pipes while the child runs, so neither output
+    // can stall the other; each sees EOF once the child has exited and the
+    // parent's write end is dropped.
     let folding = tokio::task::spawn_blocking(move || fold(reader));
+    let listing = tokio::task::spawn_blocking(move || read_listing(listing_reader));
     let output = plurx_core::process::bounded::output_command_bundle_env_to_file(
         &mut command,
         WALL_TIME,
@@ -406,9 +445,15 @@ async fn read_levels(
     );
     let output = plurx_core::process::source_lifetime::mediated(output).await;
     drop(command);
+    // The child has exited (or never ran): the last write end of the listing.
+    drop(listing_writer);
     let read = source_read(Some(&input));
     let closed = input.close_and_wait().await;
-    let accumulator = folding
+    let folded = folding
+        .await
+        .map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?
+        .map_err(TitleScanError::SourceInterrupted)?;
+    let listing = listing
         .await
         .map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?
         .map_err(TitleScanError::SourceInterrupted)?;
@@ -420,11 +465,18 @@ async fn read_levels(
         ));
     }
     // A clean read to the end with no display metadata is itself a verdict.
-    Ok(accumulator.finish())
+    let record = folded.accumulator.finish();
+    let active_area = active_area(&record, &listing, &folded.rpus, folded.total, frame)?;
+    Ok(LevelsOutput {
+        record,
+        active_area,
+    })
 }
 
-/// The selected video stream as an Annex B elementary stream on stdout: a
-/// stream copy, so no picture is decoded.
+/// The selected video stream as an Annex B elementary stream on stdout, and
+/// a `framecrc` listing of the same packets on descriptor 7: a stream copy,
+/// so no picture is decoded. The bitstream filter runs before the tee, so
+/// each listed size is the bytes that packet occupies on stdout.
 fn stream_copy_args(input: &str, index: u8) -> Vec<String> {
     [
         "-nostdin",
@@ -439,30 +491,90 @@ fn stream_copy_args(input: &str, index: u8) -> Vec<String> {
         "-bsf:v",
         "hevc_mp4toannexb",
         "-f",
-        "hevc",
-        "pipe:1",
+        "tee",
+        "[f=hevc]pipe:1|[f=framecrc]pipe:7",
     ]
     .map(str::to_owned)
     .to_vec()
 }
 
-/// Every RPU in the stream, folded as it arrives.
-fn fold(mut reader: impl std::io::Read) -> Result<DvLevelsAccumulator, String> {
+/// The stdout payload, folded as it arrives.
+struct Folded {
+    accumulator: DvLevelsAccumulator,
+    /// Each RPU's stream offset and Level 5 reading, in stream order.
+    rpus: Vec<(u64, Level5)>,
+    /// Bytes the payload carried.
+    total: u64,
+}
+
+/// Every RPU in the stream, folded into the levels as it arrives and read
+/// for Level 5 at its stream offset.
+fn fold(mut reader: impl std::io::Read) -> Result<Folded, String> {
     let mut splitter = AnnexBSplitter::default();
     let mut accumulator = DvLevelsAccumulator::default();
+    let mut rpus = Vec::new();
+    let mut total = 0u64;
+    let mut observe = |nal: &[u8], offset: u64| {
+        accumulator.observe_nal(nal);
+        if nal.first().is_some_and(|header| (header >> 1) & 0x3f == 62) {
+            rpus.push((offset, dv_active_area::read_level5(nal)));
+        }
+    };
     let mut buffer = vec![0; READ_CHUNK];
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
-            Ok(read) => splitter.push(&buffer[..read], MAX_HELD_NAL, &mut |nal| {
-                accumulator.observe_nal(nal)
-            }),
+            Ok(read) => {
+                total += read as u64;
+                splitter.push_at(&buffer[..read], MAX_HELD_NAL, &mut observe);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error.to_string()),
         }
     }
-    splitter.finish(&mut |nal| accumulator.observe_nal(nal));
-    Ok(accumulator)
+    splitter.finish_at(&mut observe);
+    Ok(Folded {
+        accumulator,
+        rpus,
+        total,
+    })
+}
+
+/// The whole `framecrc` listing, refused past [`MAX_LISTING_BYTES`].
+fn read_listing(reader: impl std::io::Read) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut listing = Vec::new();
+    reader
+        .take(MAX_LISTING_BYTES + 1)
+        .read_to_end(&mut listing)
+        .map_err(|error| error.to_string())?;
+    if listing.len() as u64 > MAX_LISTING_BYTES {
+        return Err("the packet listing exceeds its bound".into());
+    }
+    String::from_utf8(listing).map_err(|_| "the packet listing is not text".into())
+}
+
+/// The active-area outcome of a read whose levels are `record`. An
+/// unreadable record has none to report. Otherwise a listing that does not
+/// cover the payload exactly, or timing the timeline cannot order, refuses
+/// the whole read: a partial timeline is never stored.
+fn active_area(
+    record: &DvLevelsRecord,
+    listing: &str,
+    rpus: &[(u64, Level5)],
+    total: u64,
+    frame: Frame,
+) -> Result<StoredOutcome, TitleScanError> {
+    if matches!(record, DvLevelsRecord::Unreadable { .. }) {
+        return Ok(StoredOutcome::unreadable());
+    }
+    let listing = dv_active_area::parse_listing(listing)
+        .map_err(|error| format!("the packet listing was refused: {error}"))?;
+    let pictures = dv_active_area::assign(&listing, rpus, total)
+        .map_err(|error| format!("the packet listing was refused: {error}"))?;
+    let outcome = dv_active_area::build(frame, listing.time_base, &pictures)
+        .map_err(|error| format!("the active-area timeline was refused: {error:?}"))?;
+    Ok(StoredOutcome::of(&outcome))
 }
 
 /// A failed source read outranks the stream copy's own exit, as it does for
@@ -502,7 +614,7 @@ async fn read_levels(
     _: &dyn plurx_core::store::Store,
     _: &LevelsRead,
     _: Arc<crate::background_jobs::SourceReadBudget>,
-) -> Result<DvLevelsRecord, TitleScanError> {
+) -> Result<LevelsOutput, TitleScanError> {
     Err(TitleScanError::SourceInterrupted(
         "the DV levels read needs a Unix descriptor handoff".into(),
     ))
@@ -670,9 +782,12 @@ mod tests {
     use super::*;
 
     /// The pass's own command line, run by the real FFmpeg over a Profile 8
-    /// fixture, folds to the levels its RPUs carry.
+    /// fixture, folds to the levels its RPUs carry, and its packet listing
+    /// covers the payload exactly and yields an active-area outcome.
     #[test]
     fn the_stream_copy_of_a_dolby_vision_file_records_its_levels() {
+        use crate::producer_spawn::{ArgumentProfile, ChildStdio, ChildStdios, Descriptors};
+
         let ffmpeg = crate::ffmpeg::ffmpeg_bin();
         if std::process::Command::new(&ffmpeg)
             .arg("-version")
@@ -686,28 +801,104 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../plurx-core/tests/fixtures/dv-runtime/authored.mp4"
         );
-        let mut child = std::process::Command::new(&ffmpeg)
-            .args(stream_copy_args(fixture, 0))
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("ffmpeg");
-        let accumulator = fold(child.stdout.take().expect("stdout")).expect("fold");
+        let (reader, writer) = std::io::pipe().expect("payload pipe");
+        let writer: std::fs::File = std::os::fd::OwnedFd::from(writer).into();
+        let (listing_reader, listing_writer) = std::io::pipe().expect("listing pipe");
+        let listing_writer: std::fs::File = std::os::fd::OwnedFd::from(listing_writer).into();
+        let mut command = std::process::Command::new(&ffmpeg);
+        command.args(stream_copy_args(fixture, 0));
+        Descriptors::from_files(None, None, None, false)
+            .with_metadata_listing(&listing_writer)
+            .prepare_std_with_profile(
+                &mut command,
+                ChildStdios {
+                    stdin: ChildStdio::Null,
+                    stdout: ChildStdio::File(&writer),
+                    stderr: ChildStdio::Null,
+                },
+                ArgumentProfile::Default,
+            )
+            .expect("descriptors");
+        let mut child = command.spawn().expect("ffmpeg");
+        drop(command);
+        drop((writer, listing_writer));
+        let listing = std::thread::spawn(move || read_listing(listing_reader));
+        let folded = fold(reader).expect("fold");
+        let listing = listing.join().expect("listing reader").expect("listing");
         assert!(child.wait().expect("ffmpeg exits").success());
+
+        let parsed = dv_active_area::parse_listing(&listing).expect("listing parses");
+        assert!(!parsed.packets.is_empty());
+        assert_eq!(
+            parsed.packets.iter().map(|packet| packet.size).sum::<u64>(),
+            folded.total,
+            "the listed sizes cover the Annex B payload"
+        );
+        let rpus = folded.rpus.len() as u64;
+        let record = folded.accumulator.finish();
         let DvLevelsRecord::Recorded {
             levels,
-            rpus,
+            rpus: recorded_rpus,
             unparsed,
             ..
-        } = accumulator.finish()
+        } = &record
         else {
             panic!("a Dolby Vision fixture records levels");
         };
         assert!(
-            rpus > 0 && unparsed == 0,
-            "{rpus} RPUs, {unparsed} unparsed"
+            *recorded_rpus > 0 && *unparsed == 0,
+            "{recorded_rpus} RPUs, {unparsed} unparsed"
         );
+        assert_eq!(rpus, *recorded_rpus, "every RPU is read for Level 5");
         assert!(levels.contains(&1), "{levels:?}");
+        let outcome = active_area(
+            &record,
+            &listing,
+            &folded.rpus,
+            folded.total,
+            Frame {
+                width: 1920,
+                height: 1080,
+            },
+        )
+        .expect("an active-area outcome");
+        assert!(outcome.well_formed(), "{outcome:?}");
+        assert_ne!(
+            outcome.outcome,
+            plurx_core::scan::dv_active_area::StoredKind::Unreadable
+        );
+    }
+
+    /// A listing that does not cover the payload refuses the read, and an
+    /// unreadable record has an unreadable outcome without a listing.
+    #[test]
+    fn a_listing_that_misses_payload_bytes_refuses_the_read() {
+        let record = DvLevelsRecord::Recorded {
+            schema: plurx_core::scan::dv_levels::SCHEMA,
+            levels: vec![1],
+            untyped: vec![],
+            cm_v40: false,
+            rpus: 1,
+            unparsed: 0,
+            parser: plurx_core::scan::dv_levels::PARSER,
+        };
+        let listing = "#tb 0: 1/24000\n0, 0, 0, 1001, 100, 0x1\n";
+        let frame = Frame {
+            width: 1920,
+            height: 1080,
+        };
+        assert!(active_area(&record, listing, &[], 101, frame).is_err());
+        assert_eq!(
+            active_area(&record, listing, &[], 100, frame)
+                .expect("outcome")
+                .outcome,
+            plurx_core::scan::dv_active_area::StoredKind::NoActiveArea
+        );
+        let unreadable = DvLevelsRecord::unreadable("no RPU");
+        assert_eq!(
+            active_area(&unreadable, "", &[], 0, frame).expect("outcome"),
+            StoredOutcome::unreadable()
+        );
     }
 
     #[test]
@@ -719,9 +910,10 @@ mod tests {
 
     #[test]
     fn a_stream_without_rpus_is_unreadable_not_empty() {
-        let accumulator = fold(&[0u8, 0, 0, 1, 0x40, 0x01, 0xaa][..]).expect("fold");
+        let folded = fold(&[0u8, 0, 0, 1, 0x40, 0x01, 0xaa][..]).expect("fold");
+        assert_eq!((folded.total, folded.rpus.len()), (7, 0));
         assert!(matches!(
-            accumulator.finish(),
+            folded.accumulator.finish(),
             DvLevelsRecord::Unreadable { .. }
         ));
     }

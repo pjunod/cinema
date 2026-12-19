@@ -1894,6 +1894,33 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Remove the v163 Dolby Vision active-area table and its file trigger from a
+/// historical Store fixture. An outcome cannot be rewound, so the fixture
+/// must hold none.
+pub(super) fn rewind_empty_dv_active_area_to_v162(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("active-area ordinal");
+    if version != 163 {
+        return;
+    }
+    within_fixture_savepoint(conn, || {
+        let outcomes: i64 = conn
+            .query_row("SELECT count(*) FROM dv_active_area", [], |r| r.get(0))
+            .expect("active-area row count");
+        assert_eq!(
+            outcomes, 0,
+            "historical fixture must not discard an active-area outcome"
+        );
+        conn.execute_batch(
+            "DROP TRIGGER dv_active_area_file_delete; \
+             DROP TABLE dv_active_area; \
+             PRAGMA user_version=162;",
+        )
+        .expect("rewind the empty active-area extension");
+    });
+}
+
 /// Remove the empty native identity extension from a historical Store fixture.
 pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) {
     let version = conn
@@ -1918,8 +1945,9 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: native identity (v162)
-    // is the newest, then DVR paging (v161) and dispatch (v160), the Activity
+    // Rewind appended extensions in reverse order: the DV active-area table
+    // (v163) is the newest, then native identity (v162), then DVR paging
+    // (v161) and dispatch (v160), the Activity
     // later-run indexes (v159), then terminal history sweep version 2 (v158),
     // then provisional subtitle source proofs (v157), then F+ retention by key
     // (v156), then the terminal history sweep (v155), then the apply-path
@@ -1930,6 +1958,7 @@ fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
     // The v152 ordinal with the per-job view exists only inside this
     // transaction, so a refused later step leaves the fixture unchanged.
     within_fixture_savepoint(conn, || {
+        rewind_empty_dv_active_area_to_v162(conn);
         rewind_empty_native_identity_to_v161(conn);
         rewind_dispatch_to_v159(conn);
         rewind_later_run_indexes_to_v158(conn);

@@ -10,6 +10,11 @@
 //! The key is an application graft (`plurx_` root key), so an ordinary probe
 //! republish replaces the document without it, and the size/mtime fence on
 //! the graft refuses a write for a source that changed under the pass.
+//!
+//! The same pass also builds the title's Level 5 active-area outcome
+//! (`super::dv_active_area`). That is stored in its own replicated table,
+//! written in the same fenced publication as this graft, and never in the
+//! probe document.
 
 use std::collections::BTreeSet;
 
@@ -21,9 +26,12 @@ pub const SCHEMA: u32 = 1;
 /// no `parser` field) refused any RPU carrying an extension level it had no
 /// type for — a CM4+ level such as L15 or L18, or an extended L11 — so such
 /// RPUs counted as `unparsed` and added no level. Revision 2 keeps them
-/// (`vendor/dolby_vision/PLURX-PATCH.md`, patch 6). A revision-1 record that
-/// a refusal could have changed is read again: see [`needs_read_sql`].
-pub const PARSER: u32 = 2;
+/// (`vendor/dolby_vision/PLURX-PATCH.md`, patch 6). Revision 3 reads the same
+/// levels and also records the title's Level 5 active-area outcome
+/// (`super::dv_active_area`, the `dv_active_area` table) in the same
+/// publication, so every record from an earlier revision is read again: see
+/// [`needs_read_sql`].
+pub const PARSER: u32 = 3;
 
 fn legacy_parser() -> u32 {
     1
@@ -159,19 +167,6 @@ impl DvLevelsRecord {
     }
 }
 
-/// An SQLite predicate over the probe-document expression `$probe` (a string
-/// literal): the levels pass should read this source. True when there is no
-/// record, and when a record from an earlier [`PARSER`] could change on a
-/// re-read — one whose parser refused at least one RPU (`unparsed > 0`) or
-/// that found nothing it could parse (`unreadable`). A record whose every RPU
-/// parsed is unchanged by a newer parser, which only stops refusing RPUs, and
-/// is not read again.
-///
-/// The candidate page, the enqueue demand check and both stores' graft fence
-/// use this one predicate, so a stale record is replaced under the same
-/// fence that keeps a fresh one from being overwritten. A macro so the
-/// background-job SQL, a `concat!` constant, can use it; the `2` is pinned
-/// to [`PARSER`] by a test.
 /// The levels job's dedupe key for one source revision, naming the
 /// [`PARSER`] revision it reads with. Dedupe covers active jobs only: demand
 /// comes from [`needs_read_sql`], so a source whose record is still from an
@@ -182,21 +177,26 @@ pub fn job_key(file_id: i64, size: i64, mtime: i64) -> String {
     format!("dv-levels-v1:{file_id}:{size}:{mtime}:parser{PARSER}")
 }
 
+/// An SQLite predicate over the probe-document expression `$probe` (a string
+/// literal): the levels pass should read this source. True when there is no
+/// record, and when the record is from an earlier [`PARSER`]: revision 3
+/// adds the active-area outcome, which no earlier read recorded, so every
+/// older record is read again whatever it found.
+///
+/// The candidate page, the enqueue demand check and both stores' graft fence
+/// use this one predicate, so a stale record is replaced under the same
+/// fence that keeps a fresh one from being overwritten. A macro so the
+/// background-job SQL, a `concat!` constant, can use it; the `3` is pinned
+/// to [`PARSER`] by a test.
 macro_rules! needs_read_sql {
     ($probe:literal) => {
         concat!(
             "(json_type(",
             $probe,
-            ",'$.plurx_dv_levels_v1') IS NULL OR (",
+            ",'$.plurx_dv_levels_v1') IS NULL OR ",
             "COALESCE(json_extract(",
             $probe,
-            ",'$.plurx_dv_levels_v1.parser'),1) < 2 AND (",
-            "json_extract(",
-            $probe,
-            ",'$.plurx_dv_levels_v1.outcome')='unreadable' OR ",
-            "COALESCE(json_extract(",
-            $probe,
-            ",'$.plurx_dv_levels_v1.unparsed'),0) > 0)))"
+            ",'$.plurx_dv_levels_v1.parser'),1) < 3)"
         )
     };
 }
@@ -640,15 +640,12 @@ mod tests {
         }
     }
 
-    /// The SQL predicate's revision is [`PARSER`], and it selects exactly the
-    /// records a newer parser could change.
+    /// The SQL predicate's revision is [`PARSER`], and it selects every
+    /// record from an earlier revision and none from the current one.
     #[test]
-    fn the_reread_predicate_selects_only_records_a_newer_parser_could_change() {
+    fn the_reread_predicate_selects_every_record_from_an_earlier_parser() {
         let predicate = needs_read_sql!("doc");
-        assert!(
-            predicate.contains(&format!("< {PARSER} AND")),
-            "{predicate}"
-        );
+        assert!(predicate.contains(&format!("< {PARSER})")), "{predicate}");
         assert!(predicate.contains(PROBE_FIELD));
         let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
         let selects = |doc: serde_json::Value| -> bool {
@@ -662,16 +659,20 @@ mod tests {
         let v1_clean = serde_json::json!({"outcome":"recorded","schema":1,"levels":[1],"cm_v40":false,"rpus":4,"unparsed":0});
         let v1_refused = serde_json::json!({"outcome":"recorded","schema":1,"levels":[1],"cm_v40":false,"rpus":4,"unparsed":2});
         let v1_unreadable = serde_json::json!({"outcome":"unreadable","schema":1,"reason":"no parsable Dolby Vision display metadata in any RPU"});
-        let mut v2_refused = v1_refused.clone();
-        v2_refused["parser"] = PARSER.into();
-        let mut v2_unreadable = v1_unreadable.clone();
-        v2_unreadable["parser"] = PARSER.into();
+        let revision = |record: &serde_json::Value, parser: u32| {
+            let mut record = record.clone();
+            record["parser"] = parser.into();
+            serde_json::json!({ PROBE_FIELD: record })
+        };
         assert!(selects(serde_json::json!({})));
-        assert!(!selects(serde_json::json!({ PROBE_FIELD: v1_clean })));
-        assert!(selects(serde_json::json!({ PROBE_FIELD: v1_refused })));
-        assert!(selects(serde_json::json!({ PROBE_FIELD: v1_unreadable })));
-        assert!(!selects(serde_json::json!({ PROBE_FIELD: v2_refused })));
-        assert!(!selects(serde_json::json!({ PROBE_FIELD: v2_unreadable })));
+        for record in [&v1_clean, &v1_refused, &v1_unreadable] {
+            assert!(
+                selects(serde_json::json!({ PROBE_FIELD: record })),
+                "{record}"
+            );
+            assert!(selects(revision(record, 2)), "{record}");
+            assert!(!selects(revision(record, PARSER)), "{record}");
+        }
     }
 
     /// A record from before the `parser` and `untyped` fields still reads,

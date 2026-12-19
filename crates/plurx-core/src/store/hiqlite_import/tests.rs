@@ -484,6 +484,9 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     assert!(names.contains(&"cluster_fragment_index_artifacts"));
     assert!(names.contains(&"cluster_fragment_index_locations"));
     assert!(names.contains(&"dv_conversions"));
+    // The active-area outcome travels with the levels record it was
+    // published with; the record alone would never be read again.
+    assert!(names.contains(&"dv_active_area"));
     assert!(names.contains(&"dv_recovery_guards"));
     assert!(names.contains(&"analysis_requests"));
     assert!(names.contains(&"analysis_attempts"));

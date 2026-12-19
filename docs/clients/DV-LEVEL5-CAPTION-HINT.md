@@ -142,29 +142,37 @@ JSON before compression.
 
 ### 3.5 Storage and lifecycle
 
-The timeline is stored as a durable node-local file under the data directory,
-keyed by `(file_id, source_size, source_mtime)`. It is not kept in a
+The outcome is a **replicated per-file table**, `dv_active_area`, keyed by
+file id and stamped with the source size and mtime it was read from
+(`crates/plurx-core/src/store/dv_active_area.rs`). The levels job writes its
+row in its existing token-fenced publication, in the same transaction and
+under the same conditions as the `plurx_dv_levels_v1` graft, so the row
+lands exactly when the levels record does. It is not a node-local file
+(another node would miss it, and a restore would lose it), not a
 size-pruned cache such as the PGS overlay cache
-(`crates/plurxd-media-core/src/pgs_overlay.rs`, which prunes by size), and it
-is not a graft in the probe JSON, which every browse read carries. It must
-never feed `DvTitleStats`, which is hashed into display-target identity (see
-the `scan/dv_levels.rs` header).
+(`crates/plurxd-media-core/src/pgs_overlay.rs`), and not a graft in the probe
+JSON, which about 96 playback and detail paths parse whole. It must never
+feed `DvTitleStats`, which is hashed into display-target identity (see the
+`scan/dv_levels.rs` header).
 
 - **Every job writes a durable outcome** for its generation:
   - `timeline`, with the runs;
-  - `no_active_area`, when the title is not Dolby Vision or its Level 5 is
-    zero or unknown everywhere;
-  - `unreadable`, when the job degraded after its attempt limit.
+  - `no_active_area`, when the title's Level 5 is zero or unknown
+    everywhere;
+  - `unreadable`, when the levels record is unreadable (no RPU, nothing
+    parsable, or the read degraded after its attempt limit);
+  - `too_variable`, when the timeline's JSON is over 256 KiB.
 
   The endpoint answers from that outcome, so a title with no usable Level 5
   gets a stable `404`. It is never re-enqueued on every GET.
-- A **miss** means there is no outcome for the current generation. That
-  happens for a new or changed source, a title scanned before the backfill,
-  or a lost file after a restore. A miss enqueues the levels job under its
-  usual dedupe key (one per source generation), so requests cannot pile up,
-  and answers `202`.
-- A new source generation replaces the old outcome. Removing a file deletes
-  its outcome together with its other per-file data, so no orphans are left.
+- A **miss** means there is no row, or the row's size or mtime differs from
+  the file's. That happens for a new or changed source, or a title scanned
+  before the backfill. A miss enqueues the levels job under its usual dedupe
+  key (one per source generation), so requests cannot pile up, and answers
+  `202`.
+- A new source generation's publication replaces the old row. Removing a
+  file deletes its row by trigger, together with its other per-file data,
+  so no orphans are left.
 
 ## 4. Transport
 
@@ -417,3 +425,11 @@ major issue. Its four nits are applied: the levels record is identical except
 for `parser` (§3.1); expansion animations hand over without overlap (§6.2);
 the larger-bar contradiction has a 1% margin (§6.3); and `reset()` keeps
 writing 0 (§6.3).
+
+During S1 the storage of §3.5 changed (owner-reviewable decision
+A-241442F7):
+
+| Decision | Change |
+|---|---|
+| A-241442F7 | §3.5: the outcome is a replicated per-file table written in the levels job's fenced publication, not a node-local file |
+

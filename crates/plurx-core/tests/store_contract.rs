@@ -812,6 +812,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "probe_can_preempt_title",
     "active_dv_levels_job",
     "publish_dv_levels_job",
+    "dv_active_area",
     "active_audio_equivalence_job",
     "publish_audio_equivalence_job",
     // F+ curve fits: demand, the one-write fenced publication, the current
@@ -21359,6 +21360,7 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "delegation_clients",
             "delegation_codes",
             "delegation_grants",
+            "dv_active_area",
             "dv_conversions",
             "dv_recovery_guards",
             "dvr_recordings",
@@ -23721,7 +23723,12 @@ fn contract_inventory_matches_every_store_method() {
     // 693 -> 694: scans_behind_subtitles is a replica-only scheduling hint.
     // claim_local_verdict::subtitle_scan_hint_without_requests_is_empty_on_both_stores
     // checks the deployed schemas. The scan_tests module covers contention.
-    assert_eq!(declared.len(), 694, "review the Store method count");
+    // 694 -> 695: `dv_active_area` reads a title's Level 5 active-area
+    // outcome, which `publish_dv_levels_job` now writes with the levels
+    // graft. Named in BACKGROUND_JOB_METHODS, covered on both backends by
+    // dv_title_probe_provenance::dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 695, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

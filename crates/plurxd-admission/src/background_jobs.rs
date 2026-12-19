@@ -1944,6 +1944,7 @@ impl JobFence {
     pub async fn publish_dv_levels(
         &self,
         record: &plurx_core::scan::dv_levels::DvLevelsRecord,
+        active_area: &plurx_core::scan::dv_active_area::StoredOutcome,
     ) -> Result<bool, StoreError> {
         let mut state = self.0.state.lock().await;
         if !self.may_publish() || !self.0.authority.may_execute_job(self.0.kind).await {
@@ -1955,7 +1956,7 @@ impl JobFence {
         let published = self
             .0
             .store
-            .publish_dv_levels_job(token.clone(), record, unix_ms()?)
+            .publish_dv_levels_job(token.clone(), record, active_area, unix_ms()?)
             .await?;
         if published {
             state.logical_closed |= original_claim_binding(&token) == self.0.claim_binding;

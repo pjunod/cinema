@@ -23,7 +23,7 @@
 use dolby_vision::rpu::{
     dovi_rpu::DoviRpu, extension_metadata::blocks::ExtMetadataBlock, vdr_dm_data::VdrDmData,
 };
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 pub const FORMAT: &str = "dv-active-area-v1";
 /// The largest RPU NAL read; the processing contract bounds an RPU to the
@@ -377,6 +377,83 @@ pub fn assign(
     Ok(pictures)
 }
 
+/// The largest stored timeline body. A title over it changes aspect so often
+/// that it is recorded as [`StoredKind::TooVariable`] instead (a few thousand
+/// runs are about 100 KB).
+pub const MAX_STORED_BODY: usize = 256 * 1024;
+
+/// The kind of a title's durable outcome (design §3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredKind {
+    /// A timeline, in the body.
+    Timeline,
+    /// No picture carries a usable, non-zero Level 5 area.
+    NoActiveArea,
+    /// The levels record is unreadable: no RPU, nothing parsable, or the
+    /// read degraded after its attempt limit.
+    Unreadable,
+    /// The timeline's JSON is over [`MAX_STORED_BODY`].
+    TooVariable,
+}
+
+impl StoredKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeline => "timeline",
+            Self::NoActiveArea => "no_active_area",
+            Self::Unreadable => "unreadable",
+            Self::TooVariable => "too_variable",
+        }
+    }
+}
+
+/// What the levels job stores for a title beside its levels record: the
+/// outcome and, for a timeline, the timeline's JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredOutcome {
+    pub outcome: StoredKind,
+    /// The [`Timeline`] JSON; present exactly when `outcome` is `timeline`.
+    pub body: Option<String>,
+}
+
+impl StoredOutcome {
+    pub fn of(outcome: &Outcome) -> Self {
+        let Outcome::Timeline(timeline) = outcome else {
+            return Self::kind(StoredKind::NoActiveArea);
+        };
+        match serde_json::to_string(timeline) {
+            Ok(body) if body.len() <= MAX_STORED_BODY => Self {
+                outcome: StoredKind::Timeline,
+                body: Some(body),
+            },
+            _ => Self::kind(StoredKind::TooVariable),
+        }
+    }
+
+    pub fn unreadable() -> Self {
+        Self::kind(StoredKind::Unreadable)
+    }
+
+    fn kind(outcome: StoredKind) -> Self {
+        Self {
+            outcome,
+            body: None,
+        }
+    }
+
+    /// Whether this is an outcome [`Self::of`] or [`Self::unreadable`] could
+    /// have produced.
+    pub fn well_formed(&self) -> bool {
+        match (&self.outcome, &self.body) {
+            (StoredKind::Timeline, Some(body)) => body.len() <= MAX_STORED_BODY,
+            (StoredKind::Timeline, None) => false,
+            (_, body) => body.is_none(),
+        }
+    }
+}
+
 /// Pixel offsets as fractions of the displayed raster; `None` when they leave
 /// no picture.
 fn fractions([left, top, right, bottom]: [u16; 4], frame: Frame) -> Option<Area> {
@@ -694,5 +771,62 @@ mod tests {
                 "malformed": 0
             })
         );
+    }
+
+    /// A timeline is stored as its served JSON; no usable area, an unreadable
+    /// record and an oversized timeline are stored without a body.
+    #[test]
+    fn the_stored_outcome_carries_a_body_only_for_a_timeline() {
+        let built = build(UHD, TB, &[picture(0, Level5::Area([0, 260, 0, 260]))]).expect("built");
+        let stored = StoredOutcome::of(&built);
+        assert_eq!(stored.outcome, StoredKind::Timeline);
+        let Outcome::Timeline(timeline) = &built else {
+            panic!("timeline");
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(stored.body.as_deref().expect("body"))
+                .expect("JSON"),
+            serde_json::to_value(timeline).expect("timeline JSON")
+        );
+        assert!(stored.well_formed());
+        let none = StoredOutcome::of(&Outcome::NoActiveArea { malformed: 2 });
+        assert_eq!(
+            (none.outcome, none.body.as_deref()),
+            (StoredKind::NoActiveArea, None)
+        );
+        assert!(none.well_formed() && StoredOutcome::unreadable().well_formed());
+        assert_eq!(
+            serde_json::to_value(StoredOutcome::unreadable()).expect("JSON"),
+            serde_json::json!({"outcome": "unreadable", "body": null})
+        );
+
+        // Alternating areas never merge, so each picture is its own run.
+        let pictures: Vec<Picture> = (0..4000)
+            .map(|index| {
+                let rows = if index % 2 == 0 { 260 } else { 280 };
+                picture(index * 1001, Level5::Area([0, rows, 0, rows]))
+            })
+            .collect();
+        let variable = StoredOutcome::of(&build(UHD, TB, &pictures).expect("built"));
+        assert_eq!(
+            (variable.outcome, variable.body),
+            (StoredKind::TooVariable, None)
+        );
+        for kind in [
+            StoredKind::Timeline,
+            StoredKind::NoActiveArea,
+            StoredKind::Unreadable,
+            StoredKind::TooVariable,
+        ] {
+            assert_eq!(
+                serde_json::to_value(kind).expect("JSON"),
+                serde_json::json!(kind.as_str())
+            );
+        }
+        let malformed = StoredOutcome {
+            outcome: StoredKind::Unreadable,
+            body: Some("{}".into()),
+        };
+        assert!(!malformed.well_formed());
     }
 }
