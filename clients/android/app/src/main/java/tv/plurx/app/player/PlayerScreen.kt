@@ -2307,9 +2307,16 @@ internal fun Controls(
     playbackMethod: tv.plurx.app.ui.PlaybackMethod? = null,
     playbackReasons: List<String> = emptyList(),
 ) {
+    // Set by the buttons row (see Buttons): a row too narrow for the ±30 s
+    // skips leaves them out, and the remote's order must not keep keys that
+    // nothing on screen answers to, or navigating past ±10 s stops on nothing.
+    var transportCompact by remember { mutableStateOf(false) }
     RemoteOrder(buildList {
         if (durationMs > 0) add("player:Timeline")
-        addAll(listOf("SkipBack30", "SkipBack", "PlayPause", "SkipForward", "SkipForward30").map { "player:$it" })
+        addAll(
+            (if (transportCompact) listOf("SkipBack", "PlayPause", "SkipForward")
+            else listOf("SkipBack30", "SkipBack", "PlayPause", "SkipForward", "SkipForward30")).map { "player:$it" },
+        )
         if (onTracks != null) add("player:Tracks")
     })
     val ownFocus = remember { PlayerControlFocus() }
@@ -2403,6 +2410,7 @@ internal fun Controls(
 
     @Composable
     fun Buttons(scale: Float = 1f, filled: Boolean = false, compact: Boolean = false) {
+        SideEffect { transportCompact = compact }
         TransportButtons(
             scale = scale,
             filled = filled,

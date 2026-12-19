@@ -290,7 +290,9 @@ class NightViewsLayoutTest {
         val focus = PlayerControlFocus()
         val focused = mutableListOf<PlayerControlId>()
         var input: androidx.compose.ui.input.InputModeManager? = null
+        val remote = tv.plurx.app.remote.RemoteNavigationCoordinator()
         compose.setContent {
+          CompositionLocalProvider(tv.plurx.app.remote.LocalRemoteNavigation provides remote) {
             // A remote or keyboard drives focus; under touch the buttons take none.
             input = androidx.compose.ui.platform.LocalInputModeManager.current
             val metrics = compose.activity.resources.displayMetrics
@@ -309,6 +311,15 @@ class NightViewsLayoutTest {
                     onScrub = {}, onScrubEnd = {}, onTracks = {}, onSettings = {}, onInfo = {}, onPip = {},
                 )
             }
+          }
+        }
+        // The phone remote's order holds only skips that are on screen: it can
+        // move focus to Back 10, never to the left-out Back 30.
+        compose.runOnIdle {
+            remote.restoreFocus(remote.scope, "player:SkipBack30")
+            assertTrue("the remote can still aim at Back 30", remote.requestedFocus == null)
+            remote.restoreFocus(remote.scope, "player:SkipBack")
+            assertTrue("the remote cannot aim at Back 10", remote.requestedFocus == "player:SkipBack")
         }
         compose.runOnIdle { input!!.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard) }
         compose.waitForIdle()
