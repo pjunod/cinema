@@ -1268,7 +1268,9 @@ const TITLE_END_SHORTFALL_SAMPLES: i64 = 2 * 16_000;
 fn title_end_core(window: Window, clock: &ClockObservation) -> i64 {
     let core_end = window.core_end_ms * 16;
     let decoded_end = clock.anchor_sample + clock.samples;
-    if window.source_end_ms == Some(window.end_ms)
+    // The core, not the window: the core before a short final one can have
+    // a right context that reaches the end without its own core doing so.
+    if window.source_end_ms == Some(window.core_end_ms)
         && decoded_end < core_end
         && core_end - decoded_end <= TITLE_END_SHORTFALL_SAMPLES
         && decoded_end > window.core_begin_ms * 16
@@ -2624,6 +2626,43 @@ mod tests {
             title_end_core(window(short_title, Some(short_title)), &decoded(0)),
             short_title * 16
         );
+        // Exactly the bound is still the title's natural end.
+        let bound = (title_end - 3_600_000) * 16 - TITLE_END_SHORTFALL_SAMPLES;
+        assert_eq!(
+            title_end_core(window(title_end, Some(title_end)), &decoded(bound)),
+            3_600_000 * 16 + bound
+        );
+        // The core before a short final one: its right context reaches the
+        // title end, but its own core does not, so it must be fully decoded.
+        let penultimate = Window {
+            end_ms: title_end,
+            ..window(title_end - 5_000, Some(title_end))
+        };
+        assert_eq!(
+            title_end_core(penultimate, &decoded(short)),
+            (title_end - 5_000) * 16
+        );
+
+        // The strict inspection accepts the clamped end and refuses the
+        // unclamped one, which is what failed the operation on the fleet.
+        let tiny = Window {
+            core_begin_ms: 0,
+            core_end_ms: 1,
+            begin_ms: 0,
+            end_ms: 1,
+            ..window(1, Some(1))
+        };
+        let clock = ClockObservation {
+            raw_first_sample: 0,
+            anchor_sample: 0,
+            samples: 10,
+        };
+        let cancel = CancellationToken::new();
+        let mut pcm = wav(&[3; 10]);
+        let clamped = title_end_core(tiny, &clock);
+        assert_eq!(clamped, 10);
+        assert!(inspect_pcm(&mut pcm, &clock, 0, clamped, &cancel).expect("clamped end"));
+        assert!(inspect_pcm(&mut pcm, &clock, 0, 16, &cancel).is_err());
     }
 
     #[test]
