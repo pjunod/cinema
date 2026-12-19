@@ -1328,6 +1328,23 @@ async fn charged_retries_exhaust_to_a_terminal_attempt_limit() {
     assert_eq!(requests[0].state, "failed");
     assert_eq!(requests[0].attempts, 2);
     assert_eq!(requests[0].last_error_code, "attempt_limit");
+    // The sweep fails the last claim without overwriting the cause it was
+    // charged with: the history still says what spent each attempt.
+    let history = store
+        .analysis_attempts("attempts", 10)
+        .await
+        .expect("attempt history");
+    assert_eq!(
+        history
+            .iter()
+            .map(|attempt| (attempt.attempt, attempt.terminal_code.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (2, "source_attestation_failed"),
+            (1, "source_attestation_failed")
+        ]
+    );
+    assert_eq!(history[0].phase, "failed");
 }
 
 #[tokio::test]
