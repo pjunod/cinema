@@ -157,7 +157,7 @@ S-07's scope in as many words and deferred operator changes to
 | # | Question | Recommendation | Blocks |
 |---|---|---|---|
 | R1 | Advertised target for eligible encodes. | **8 s.** It is the smallest value that keeps every existing invariant: 1.5 × 8 = 12 s unchanged-playlist tolerance stays above the 10 s producer progress budget, and 2 s segments survive 0.25× playback. It halves the gate. 6 and 4 need those invariants changed first. **Cost you should know:** a paused short-target session reaches the point where the server stops extending its playlist in about six minutes instead of ten, so a long pause ends in a reopen sooner (§4.1). | Nothing — one constant; A-M0 measures all three |
-| R2 | The house tone-map operator, and what a node does when its only fast graph is a driver curve. Today CPU and OpenCL are hable; libplacebo and Profile 5 are bt.2390; QSV and VA-API are whatever the driver does; the recorded plan (Q8c) would move OpenCL to bt.2390. | Decide after C-M0 puts per-graph numbers and same-frame stills in front of you. Until then nothing about selection or any filter string changes. | C-M2, C-M3 |
+| R2 | The house tone-map operator, and what a node does when its only fast graph is a driver curve. Today CPU and OpenCL are hable; libplacebo and Profile 5 are bt.2390; QSV and VA-API are whatever the driver does; the recorded plan (Q8c) would move OpenCL to bt.2390. | Decide after C-M0 puts per-graph numbers and same-frame stills in front of you. *Narrowed 2026-12-19:* a graph more than a third of a stop off the CPU chain on the neutral fixture is a defect, not an operator choice. Every GPU graph now takes the neutral check, which rejects `vpp_qsv` (1.2 stops dark on nuc3), and QSV nodes gained the zero-copy `libplacebo_vaapi` graph ([TONE-MAP-NEUTRAL-GATE.md](TONE-MAP-NEUTRAL-GATE.md)). The house operator (Hable vs BT.2390 for the CPU chain) is still yours. | C-M2, C-M3 |
 | R3 | A session that was a short-target candidate whose owner node dies: take over on another node, or have the client reopen? | Reopen, for the first build. It needs no new durable field and no mixed-version hazard. It applies to every eligible encode while the switch is on, including one that ended up on 16 s. Takeover can follow once the switch is default-on. | A-M2's takeover step |
 | R4 | Turning the short target on by default. | After the device matrix in §4.6 passes. It ships off. | Default flip only |
 
@@ -200,7 +200,11 @@ S-07's scope in as many words and deferred operator changes to
    (`manager/candidates.rs:1518-1520`).
 9. **Do not widen `MAX_CHANNEL_DELTA`** (`pipeprobe.rs:52`), change the
    existing gate's reference, or change which graph any node selects
-   before R2.
+   before R2. *Amended 2026-12-19, by the owner's commission to stop
+   graphs that render a stop dark:* the neutral check
+   ([TONE-MAP-NEUTRAL-GATE.md](TONE-MAP-NEUTRAL-GATE.md)) now runs for
+   every GPU candidate, so a node whose graph fails it selects the next
+   one. `MAX_CHANNEL_DELTA` and the CPU reference are unchanged.
 10. **Do not touch the CPU chain string** (`zscale_tone_map_filter`,
     `plurx-core/src/transcode/mod.rs:1314-1322`).
     `scripts/tone-map-calibration:46` binds to it by regex.
