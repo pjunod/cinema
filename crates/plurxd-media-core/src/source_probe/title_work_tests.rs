@@ -910,7 +910,9 @@ fn prepared_dispatch_uses_ordinary_admission_and_skips_viewer_demand() {
 
 /// A stale-FEL title is requested and claimed in the same turn: the arm asks
 /// for the measurement (never the prewarm's rendered head) and takes only the
-/// demand reopened for this node. A title reopened only for other work
+/// demand reopened for this node. A reopen already queued here is claimed
+/// without requesting again (a refused claim retries every backoff and the
+/// request is a replicated write). A title reopened only for other work
 /// (another node's reopen, an ordinary title scan) or not at all waits the
 /// long retry instead of re-running the turn every backoff.
 #[cfg(target_os = "linux")]
@@ -922,13 +924,19 @@ fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
         .nth(1)
         .and_then(|rest| rest.split("TitleDispatch::Prepared(file_id) => {").next())
         .expect("requalify dispatch arm");
+    let first = arm
+        .find("dv_title_demand_for_file")
+        .expect("the turn reads its title first");
+    let guard = arm
+        .find("if !ours_now(&open) {")
+        .expect("requests only when nothing is reopened here");
     let request = arm
         .find("request_native_fel_measurement")
         .expect("the turn requests the measurement");
     let lookup = arm
-        .find("dv_title_demand_for_file")
+        .rfind("dv_title_demand_for_file")
         .expect("the turn looks up its own demand");
-    assert!(request < lookup, "request first, then claim");
+    assert!(first < guard && guard < request && request < lookup);
     // The last argument is render_admitted: measurement only, no rendered head.
     let call: String = arm[request..lookup]
         .split(".await")

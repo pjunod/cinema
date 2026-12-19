@@ -448,14 +448,7 @@ fn native_matches(file: &File, expected: &v2::NativeObject, domain: &v2::Filesys
 }
 
 fn filename(output: OutputKey) -> String {
-    match output {
-        OutputKey::Init => "init.mp4".into(),
-        OutputKey::Segment { index } => crate::fmp4::segment_name(u64::from(index)),
-        OutputKey::Playlist => "index.m3u8".into(),
-        OutputKey::IdentityMetadata => "identity.json".into(),
-        OutputKey::EncodedProcessMetadata => "encoded-process".into(),
-        OutputKey::CompleteArtifactManifest => "complete-v1.json".into(),
-    }
+    output.file_name()
 }
 
 /// Match recorded native identity and allocation without acquiring another
@@ -597,7 +590,7 @@ impl NodeResourceRuntime {
         &self,
         deadline: Instant,
     ) -> Result<(), RuntimeOpenError> {
-        for (claim, exit) in self.journal.take_recovery_candidates(false) {
+        for (claim, exit) in self.journal.take_recovery_candidates() {
             let id = claim.obligation_id();
             let previous_owner_id = exit.owner_id();
             let proof = match self.install_dormant_retained_s(claim, &exit) {
@@ -625,20 +618,6 @@ impl NodeResourceRuntime {
             // installed before the first possible queue entry.
             let mut operation = operation.try_lock().map_err(|_| unavailable())?;
             let _ = operation.submit(&self.journal, deadline);
-        }
-        Ok(())
-    }
-
-    /// The caller must own checked retained shutdown before opting in.
-    /// Normal startup leaves these candidates untouched and still refuses
-    /// unresolved custody. The import never constructs an adoption proof.
-    #[cfg(test)]
-    pub(super) fn begin_indexed_retained_s_quarantine(&self) -> Result<(), RuntimeOpenError> {
-        for (claim, exit) in self.journal.take_recovery_candidates(true) {
-            if !claim.is_indexed_quarantine() {
-                return Err(unavailable());
-            }
-            self.hold_imported_retained_s(claim, &exit)?;
         }
         Ok(())
     }
@@ -846,6 +825,78 @@ impl NodeResourceRuntime {
         Ok(())
     }
 
+    /// Close and refund every adopted cleanup-only S (indexed output) through
+    /// the ordinary retained close, so startup leaves no charge or protected
+    /// path for it. Serving selection never sees these. A failure keeps the
+    /// charge and the adoption, and the next startup finishes the same close.
+    pub(crate) async fn dispose_cleanup_only_recovered_s(
+        &self,
+        deadline: Instant,
+    ) -> Result<(), RuntimeOpenError> {
+        let operations: Vec<_> = self
+            .recovered_adoptions
+            .lock()
+            .map_err(|_| unavailable())?
+            .values()
+            .cloned()
+            .collect();
+        for operation in operations {
+            let (preparation, id) = {
+                let operation = operation.lock().await;
+                if !operation.acknowledged {
+                    return Err(unavailable());
+                }
+                (
+                    operation
+                        .preparation
+                        .as_ref()
+                        .ok_or_else(unavailable)?
+                        .clone(),
+                    operation.obligation_id,
+                )
+            };
+            let member = {
+                let owners = self.recovered_s.lock().map_err(|_| unavailable())?;
+                let claim = owners.get(&id).ok_or_else(unavailable)?.claim();
+                if !claim.is_cleanup_only() {
+                    continue;
+                }
+                claim.member_id().uuid()
+            };
+            if !self
+                .ledger
+                .inner
+                .lock()
+                .map_err(|_| unavailable())?
+                .entries
+                .contains_key(
+                    &self
+                        .recovered_bindings
+                        .get(&id)
+                        .ok_or_else(unavailable)?
+                        .reservation,
+                )
+            {
+                continue;
+            }
+            self.prepare_retained_finite_output_close(&preparation, 0, member, deadline)
+                .await
+                .map_err(|_| unavailable())?;
+            let app_state = self
+                .finite_app_state(&preparation, 0)
+                .map_err(|_| unavailable())?;
+            if !app_state.wait_released(deadline).await {
+                return Err(unavailable());
+            }
+            drop(app_state);
+            let mut selection = Some(preparation);
+            self.finish_finite_close(&mut selection, 0, deadline)
+                .await
+                .map_err(|_| unavailable())?;
+        }
+        Ok(())
+    }
+
     /// Select only the exact imported/adopted, complete fixed-software cache.
     /// The recipe key alone is insufficient: compare the original journal's
     /// media object association before returning a live response selection.
@@ -895,7 +946,7 @@ impl NodeResourceRuntime {
             let owners = self.recovered_s.lock().map_err(|_| unavailable())?;
             let owner = owners.get(id).ok_or_else(unavailable)?;
             let claim = &owner.claim;
-            if claim.is_indexed_quarantine() {
+            if claim.is_cleanup_only() {
                 return Err(unavailable());
             }
             // S covers its producer's planned range; a suffix starts later.
@@ -973,8 +1024,8 @@ impl NodeResourceRuntime {
         )))
     }
 
-    /// A different still-charged recovery owner at the same immutable
-    /// directory blocks a fresh indexed build. The startup
+    /// A different still-charged recovery owner at the same immutable indexed
+    /// directory (`<key>.ix1`) blocks a fresh indexed build. The startup
     /// snapshot itself never authorizes replacing or removing this path.
     pub(super) fn require_no_recovered_output_conflict(
         &self,
@@ -987,8 +1038,12 @@ impl NodeResourceRuntime {
             .as_ref()
             .and_then(|path| path.to_str())
             .ok_or_else(unavailable)?;
-        let (child, _) = super::finite_vod::finite_directory_path(root, rendition_id)
-            .map_err(|_| unavailable())?;
+        let (child, _) = super::finite_vod::finite_directory_path(
+            root,
+            rendition_id,
+            super::finite_vod::FiniteOutputKind::Indexed,
+        )
+        .map_err(|_| unavailable())?;
         let state = self.ledger.inner.lock().map_err(|_| unavailable())?;
         for obligation in &self.recovered.obligations {
             let protects_child = match &obligation.inventory {
@@ -1127,9 +1182,6 @@ impl NodeResourceRuntime {
         claim: RetainedSImportClaim,
         exit: &PositivePreviousOwnerExit,
     ) -> Result<NativeRetainedSImportProof, RuntimeOpenError> {
-        if claim.is_indexed_quarantine() {
-            return Err(unavailable());
-        }
         let binding = *self
             .recovered_bindings
             .get(&claim.obligation_id())

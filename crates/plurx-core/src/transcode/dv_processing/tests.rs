@@ -303,6 +303,7 @@ fn source() -> DvSourceFacts {
             bl_compat_id: Some(1),
             el_present: Some(true),
             rpu_present: Some(true),
+            in_band_only: false,
         },
         0,
         DecodeSourceIdentity::from_sha256("a".repeat(64)).expect("valid synthetic control"),
@@ -2302,6 +2303,7 @@ fn p7_fel_catalog() -> DolbyVisionFacts {
         bl_compat_id: Some(1),
         el_present: Some(true),
         rpu_present: Some(true),
+        in_band_only: false,
     }
 }
 
@@ -2398,6 +2400,7 @@ fn a_source_the_processing_cannot_serve_is_not_reported_as_off_in_settings() {
         bl_compat_id: Some(4),
         el_present: Some(false),
         rpu_present: Some(true),
+        in_band_only: false,
     };
     assert_eq!(
         processed_destination(&destination_inputs(&hlg_base, DvPreferences::default())),
