@@ -1118,7 +1118,15 @@ impl TranscodeManager {
         let report = planning
             .collect_and_refine(deadline)
             .await
-            .map_err(|error| format!("collecting rolling copy planning facts: {error}"))?;
+            .map_err(|error| match error.probe_engine_refusal() {
+                // Every source would fail the same way until the operator
+                // configures a self-contained FFprobe; say so, typed.
+                Some(reason) => unsupported_build_error(format!(
+                    "rolling copy needs a self-contained FFprobe for planning facts \
+                     (set PLURX_BOUND_FFPROBE): {reason}"
+                )),
+                None => format!("collecting rolling copy planning facts: {error}"),
+            })?;
         if report.source_file_id() != file.id.to_string()
             || report.source_path() != file.path
             || report.scanner_size() != file.size
