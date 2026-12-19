@@ -107,6 +107,10 @@ lets the lease lapse while that sample is still in flight. The sampler's
 interval uses `MissedTickBehavior::Skip` (`:6594`), so requests do not even
 start at least 500 ms apart.
 
+On lab3, C1b came from `-O0` development builds of SQLite, hiqlite and
+openraft, whose slow applies delay every sample. Release builds remove it:
+[SERVING-LEASE-BUILD-PROFILE.md](SERVING-LEASE-BUILD-PROFILE.md).
+
 ### 3.2 The HTTP fence 503s streams that are already running (C2)
 
 Running media work outlives a loss of authority by up to 5 s
@@ -567,6 +571,8 @@ the fast lane once (rerunning only failed tests), then merge. Paul deploys.
 
 - **Do not lengthen `QUORUM_WATERMARK_LEASE` or the election timeouts.**
   The lease must stay below the election floor (`migration.rs:7671`).
+  Never size it from apply time.
+- **Judge serving authority on release builds only** (§3.1, C1b).
 - **Do not hold new admissions or replay control handlers.**
 - **Do not create a `SessionGrace` per request.** The manager's grace is
   the only outage budget.
