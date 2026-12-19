@@ -640,7 +640,7 @@ async fn local_direct_play_prepares_on_the_real_node_runtime() {
 /// slots until the manager reconciles it. Slots were reconciled only on the
 /// 15-second maintenance tick (two ticks to free one), so a player asking
 /// for ranges faster than about two a second held them all and the next
-/// range got 503 "every owner slot is held" (seen live on m6). With the
+/// range got 503 "every owner slot is held" (seen live in production). With the
 /// daemon's maintenance loop running, finished ranges must give their slots
 /// back within moments, and more ranges than there are slots must open one
 /// after another.
@@ -748,7 +748,7 @@ async fn finished_direct_ranges_free_their_owner_slots_without_waiting_for_the_t
         }
     };
 
-    // Every slot held at once: the next range is refused, as on m6.
+    // Every slot held at once: the next range is refused, as seen live.
     let mut held = Vec::with_capacity(SLOTS);
     for range in 0..SLOTS {
         match open().await {
