@@ -200,6 +200,13 @@ async fn no_plex_token_reaches_a_log_line_or_a_response() {
         .with_writer(logs.clone())
         .finish();
     let _scoped = tracing::subscriber::set_default(subscriber);
+    // Callsite interest is process-wide. Under `cargo test`, sibling tests
+    // install and drop their own scoped subscribers on other threads, and a
+    // rebuild racing this one can cache a callsite as uninteresting, so this
+    // capture silently misses events and the token checks below pass
+    // vacuously. Rebuild with this subscriber live, and again before the
+    // failure paths, whose callsites are first hit there.
+    tracing::callsite::rebuild_interest_cache();
     let mut bodies: Vec<String> = Vec::new();
     let (_, decision, _) = decide(&h, "").await;
     bodies.push(decision.to_string());
@@ -216,6 +223,7 @@ async fn no_plex_token_reaches_a_log_line_or_a_response() {
     }
     assert_eq!(h.release(&base).await, StatusCode::NO_CONTENT);
     h.settled().await;
+    tracing::callsite::rebuild_interest_cache();
     // The failure paths log the most.
     h.pms
         .refused
