@@ -459,6 +459,10 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
         // A viewer's Prepare request, read before any tool capture: one
         // targeted title under ordinary admission, ahead of the maintenance
         // walk and behind live viewers, yielding to them as maintenance does.
+        // A running levels or equivalence read holds that same single
+        // background admission, so the request is deferred until the bounded
+        // read ends. Stopping the read instead would let a request this node
+        // cannot start (another node owns the scan) end a read every backoff.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if title.is_none() && refit.is_none() && !yielded && !shutdown.is_cancelled() {
             match prepared.next(state.store.as_ref(), now_ms()).await {
@@ -503,9 +507,12 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         // A running DV levels read does not hold this block back: title scans
-        // and F+ fits feed decisions, the levels read only reports. A running
-        // audio equivalence read feeds decisions too, so background starts
-        // below leave it running; admin priority may still take the lane.
+        // and F+ fits feed decisions, the levels read only reports. (Every
+        // start below takes the same single background admission, so while
+        // any read runs they find none and wait for the next boundary.) A
+        // running audio equivalence read feeds decisions too: background
+        // starts are not even attempted against it, and admin priority waits
+        // for it to finish, as it already waits for a running title scan.
         if title.is_none()
             && refit.is_none()
             && cursor.is_none()
@@ -582,13 +589,16 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
             }
             prefer_prioritized = title.is_none() && refit.is_none();
             let mut decision_read = levels.as_ref().is_some_and(|work| work.feeds_decisions());
+            let mut decision_offered = false;
             // Offered only on an empty slot: a running levels read keeps the
-            // single admission, and a background title started below reaps it.
+            // single background admission until it finishes or playback
+            // qualification or an ordinary probe takes the lane.
             if title.is_none()
                 && refit.is_none()
                 && levels.is_none()
                 && background_turn.offer_decision_read()
             {
+                decision_offered = true;
                 match equivalence_work::start(&state, &mut equivalence_cursor, &boot).await {
                     Ok(Some(task)) => {
                         background_turn.decision_read_started();
@@ -656,7 +666,12 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                 }
             }
             let busy = title.is_some() || refit.is_some() || levels.is_some();
-            for reader in read_turn.attempts(busy) {
+            // An equivalence start already offered this tick is not retried,
+            // and one started here spends the background turn too.
+            for reader in read_turn
+                .attempts(busy)
+                .filter(|reader| !(decision_offered && *reader == ReadTurn::Audio))
+            {
                 let result = match reader {
                     ReadTurn::Levels => {
                         levels_work::LevelsTask::start(&state, &mut levels_after, &boot).await
@@ -666,15 +681,18 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     }
                 };
                 if let Some(task) = read_turn.started(reader, result) {
+                    if reader == ReadTurn::Audio {
+                        background_turn.decision_read_started();
+                    }
                     levels = Some(task);
                     break;
                 }
             }
         }
         // Any title scan or F+ fit that started this tick takes the lane from
-        // a levels read at once, so the lane never runs two children. Against
-        // an audio equivalence read only viewer, prepared and admin starts
-        // can reach here: background starts above leave it running.
+        // a levels read at once, so the lane never runs two children. With a
+        // read running, only playback qualification can start here: every
+        // other start needs the background admission the read holds.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if (title.is_some() || refit.is_some()) && levels.is_some() {
             if let Some(work) = levels.take() {
@@ -1781,6 +1799,17 @@ mod tests {
         // The title turn passes even though no title starts.
         assert_eq!(boundary_tick(&mut turn, true, false), Started::Nothing);
         assert_eq!(boundary_tick(&mut turn, true, false), Started::DecisionRead);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_idle_lane_equivalence_read_spends_the_background_turn() {
+        // The idle filler (`ReadTurn::Audio`) started a read with no title
+        // demand; title demand arriving next gets the following boundary.
+        let mut turn = BackgroundTurn::DecisionRead;
+        turn.decision_read_started();
+        assert_eq!(boundary_tick(&mut turn, true, true), Started::Title);
+        assert_eq!(boundary_tick(&mut turn, true, true), Started::DecisionRead);
     }
 
     #[test]

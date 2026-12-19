@@ -52,9 +52,9 @@ pub(super) struct LevelsTask {
 }
 
 impl LevelsTask {
-    /// Another read sharing this lane, its admission and its preemption by
-    /// viewer work and ordinary probes: the audio equivalence pass, whose
-    /// record feeds playback decisions.
+    /// Another read sharing this lane, its single background admission and
+    /// its preemption by playback qualification and ordinary probes: the
+    /// audio equivalence pass, whose record feeds playback decisions.
     pub(super) fn from_work(
         work: Pin<Box<dyn Future<Output = bool> + Send>>,
         cancel: CancellationToken,
