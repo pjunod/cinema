@@ -384,11 +384,12 @@ static void write_frame_stages(int frame, int64_t pts, int64_t between_us, int64
 }
 // End a window's frame_stages.tsv with composition's GPU pass times over that
 // window (v_luma, v_chroma, luma, chroma, each as total ns and answered
-// queries), then close it. The writer must be idle.
+// queries), then close it. Only pq-ccm001-* windows compose, so only they
+// have timers and a gpu row. The writer must be idle.
 static void finish_frame_stages(void) {
   if (!frame_stage_output)
     return;
-  if (!base_only && context.gpu) {
+  if (!base_only && context.gpu && fel_compose_gpu.timer[0]) {
     fel_compose_timing_drain(context.gpu);
     fprintf(frame_stage_output, "gpu");
     for (int k = 0; k < 4; k++) {

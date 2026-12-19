@@ -70,7 +70,7 @@ Every window the helper runs writes its own `frame_stages.tsv` in its private ev
 | `gpu_wait` | writer | Waiting for this frame's download to complete |
 | `write` | writer | The blocking NUT write into the encoder's pipe. This is the encoder's consumption rate |
 
-A closing `gpu` row gives composition's four GPU pass totals over that window and how many timer queries the GPU answered. The two threads overlap, so the slower one sets the pace. `handoff_stages.attribute()` excludes the first frame and reports each span's median, p95 and total. A render thread whose median handoff is at least 10% of its cycle is paced by the writer. The pacing stage is then the larger of `gpu_wait` and `write`; otherwise it is the larger of `between` and `submit`. These are spans inside one process. They do not measure bus traffic or encoder internals, and a large `write` says the encoder side (repack, upload, encode) is slower without saying which part.
+In `pq-ccm001-*` windows, which compose the layers with `fel_compose.h`, a closing `gpu` row gives composition's four GPU pass totals over that window and how many timer queries the GPU answered. Other output policies do not compose and write no `gpu` row. The two threads overlap, so the slower one sets the pace. `handoff_stages.attribute()` excludes the first frame and reports each span's median, p95 and total. A render thread whose median handoff is at least 10% of its cycle is paced by the writer. The pacing stage is then the larger of `gpu_wait` and `write`; otherwise it is the larger of `between` and `submit`. These are spans inside one process. They do not measure bus traffic or encoder internals, and a large `write` says the encoder side (repack, upload, encode) is slower without saying which part.
 
 ## Historical host-stage runs
 
@@ -92,7 +92,7 @@ On lab3 (Intel iGPU, VA-API, pinned Jellyfin encoder, synthetic 4K FEL window), 
 
 ## Evidence still needed
 
-1. **NVENC baseline and an unloaded host.** Record `fel-streaming-nvenc` at 4K24 the same way, and repeat the VA-API split on a host without competing load. Measure PCIe rx/tx on discrete GPUs. On integrated GPUs there is no PCIe crossing, and memory-bandwidth counters stand in for it. Composition's GPU pass timers returned no answers on the Intel host, so the GPU's share of submission is not yet split.
+1. **NVENC baseline and an unloaded host.** Record `fel-streaming-nvenc` at 4K24 the same way, and repeat the VA-API split on a host without competing load. Measure PCIe rx/tx on discrete GPUs. On integrated GPUs there is no PCIe crossing, and memory-bandwidth counters stand in for it. The lab runs used `pq-bilinear-yuv420p10-v1`, which does not compose, so their all-zero `gpu` rows measured nothing (the helper now omits the row there). Splitting the GPU's share of submission needs a `pq-ccm001-*` run.
 2. **Separate burn runs** on `burn-cpu-overlay`, under the same controls with a bitmap subtitle on.
 3. **Interop probes per node.** On VA-API nodes, check that a VA P010 surface exports and imports into libplacebo as a writable R16 plane plus a writable RG16 plane. On NVIDIA nodes, check Vulkan-to-CUDA external memory with NVENC CUDA input.
 4. **Encoder determinism.** The same p010le input encoded twice must give the same bitstream on each encoder and driver. Only then can decoded-output equivalence serve as a gate rather than a tolerance.
