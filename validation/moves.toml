@@ -2925,3 +2925,13 @@ to = "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs"
 [[moves]]
 from = "crates/plurxd/src/http/shared_start_qualifier/clients/"
 to = "crates/plurxd-http/src/http/shared_start_qualifier/clients/"
+
+# Docker sharing no longer installs a host component (SHARING-OWN-NODE.md);
+# the installer and its tests are replaced by the one-time uninstaller.
+[[moves]]
+from = "scripts/install-sharing-host"
+to = "scripts/uninstall-sharing-host"
+
+[[moves]]
+from = "tests/operations/test_sharing_host.py"
+to = "tests/operations/test_uninstall_sharing_host.py"

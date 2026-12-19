@@ -6,7 +6,7 @@
 
 - **What this is:** Every endpoint plurxd serves and which credential authorizes it; the specification is this file (no OpenAPI document exists), written from the routers and handlers on 2026-10-26.
 - **Where it stands:**
-  - Live reference; maintained with behavior changes. The intro states the merged route inventory as of 2026-12-10.
+  - Live reference; maintained with behavior changes. The intro states the merged route inventory as of 2026-12-18.
 - **Read further only for:**
   - the five surfaces and credentials: `## 1. Surfaces — five things on one port`; `## 2. Authentication — two bearer kinds and five capabilities`
   - error envelopes: `## 3. Errors — three envelopes, and the gates that answer first`
@@ -23,13 +23,13 @@ implement, and [INTEGRATION.md](INTEGRATION.md) for the Curator seam in
 particular.
 
 **There is no OpenAPI document.** The native API was designed to have one and
-does not: `crates/plurxd/src/http/mod.rs` still says a description "will be
+does not: `crates/plurxd-http/src/http/mod.rs` still says a description "will be
 generated from these routes as they stabilize", and nothing generates it yet.
 This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-10, plurx has 490 routes declared by the ordinary listener's
+As of 2026-12-18, Cinema has 491 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 490 routes across the registered routers.
+plurx has 491 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -81,7 +81,7 @@ Five surfaces, five different rules:
   for the pinned Infuse and Android TV clients, using shared native authentication
   and permanent item identities. Implementation and qualification remain open (§25).
 - **Plex-compat** — XML at Plex's own absolute paths, `X-Plex-Token` carrying
-  a plurx token. Tier 1: the endpoint set the Kodi-family clients actually
+  a Cinema token. Tier 1: the endpoint set the Kodi-family clients actually
   use. plex.tv is never contacted.
 - **Web app and health** — unauthenticated static assets, plus the three
   endpoints a load balancer and a Prometheus scraper need.
@@ -96,7 +96,7 @@ Five surfaces, five different rules:
 ### 2.1 One carrier chain, two credential kinds
 
 Every bearer credential travels through one function, `token_from_parts`
-(`crates/plurxd/src/http/extract.rs`), which checks three carriers in this
+(`crates/plurxd-http/src/http/extract.rs`), which checks three carriers in this
 fixed order and takes the first hit:
 
 1. `Authorization: Bearer <secret>` — the `Bearer ` prefix is stripped and the
@@ -640,7 +640,7 @@ No secret and no digest beyond an eight-character fingerprint is ever in it.
 | POST | `/api/v1/developer/macos-video-processing/reprobe` | admin | Returns 202 with the current report and requests a bounded worker-local compatibility observation; saved preference and running plans stay unchanged |
 | POST | `/api/v1/client-log` | bearer | Files one client-side playback error into the server log |
 | GET | `/api/v1/scan/status` | bearer | Per-library scan status |
-| GET | `/api/v1/activity` | bearer | Flat list of what the server is doing |
+| GET | `/api/v1/activity` | bearer | Flat list of what the server is doing. Every signed-in household member reads it, so a `record` entry says only what is recording: `label` `Recording <title>`, `detail` `<channel number> <channel name> · <N> min left`, `percent` of the capture window. The capture's file path and the tuner's node are not in it; the recorder's owner is in a recording's diagnostics (`can_view_diagnostics`) |
 | GET | `/api/v1/activity/detail` | bearer; admin sees more | The activity page. Admin responses include `source_processed[]`: Source-owned Dolby Vision preparation and rendition work with one-way `stop_id`, optional one-way published `session_id`, title, grant, viewer, reason, and `node_id`. They also include `receiver_processed[]` for actual retained B processed successors, with one-way `stop_id`, Receiver node, Source server ID and current import display name where available, viewer ID and an honest shared-item fallback title. The page joins published Source rows to their delivery by `session_id` and shows separate preparation and B successor rows. No trial bytes, progress percentage or invented start time is implied |
 | GET | `/api/v1/activity/starts` | admin | Query `limit`, `before`. One row per playback start across the cluster, newest first: each media-session create (route `vod` or `rolling`, a retry that replayed its owner's session included) and each direct or progressive request that opened a start (route `direct` or `progressive`, so a `vod_index_pending` fallback to the remux is its own row): time, title, client build, route, refusal, phases, owner node, time to first frame, outcome, the engine (`engine` `copy` or `transcode` and `encoder`, from the session's own start row; null for a refusal, a direct or progressive start, or a session another node owns), `rolling_reason` and `rolling_detail` (the VOD refusal that put a `rolling` start on the rolling engine, `requested_live`, `preferred_native_fel`, or `preferred_browser_hdr10_split`), `start_kind` (the client's `cold-start`, `resume`, …), on a rolling start the server's share of the start (`first_publication_ms` from the create's arrival to the first playlist the session could serve, `startup_policy` `native`, `hlsjs` or `mpv` for the window that playlist had to fill, `first_publication_media_ms` and `first_publication_bytes` for what it held, `producer_speed_milli`; null for already published output or when the answering node did not record both the create and the first publication, including cross-node starts), `source` (the file's container, video codec, height, `hdr` and `hdr_format`), index state and the `index now` action (from each title's own newest fragment-index request). `outcome` `unobserved` means no client report reached the node that handled the start (the report may have gone to another node). `before` is the `next_before` cursor of the previous page; a node's page never ends inside a millisecond, so rows sharing one are not skipped. Every committed member is asked, learners included; members that did not answer are listed under `unavailable`; their starts are missing, not absent |
 | DELETE | `/api/v1/activity/sessions/{id}` | admin | Stops one local transcode or VOD session, or a Source processed operation by its Activity `stop_id`. A remote Source stop resolves its committed owner from the signed Activity snapshot and sends a signed, node-bound peer request; 503 means the owner did not confirm physical settlement |
@@ -1352,8 +1352,8 @@ its detail screen from:
 
 `preferred_language_status` is `selected` · `available` · `missing` ·
 `unknown` · `no_tracks`. `available` is deliberately distinct from `selected`,
-because the dual-audio anime rule can pick original-language audio when the
-configured language is also present; `unknown` means an untagged track
+because the configured subtitle language can be present with subtitles off.
+`unknown` means an untagged track
 prevents the "missing" claim; `no_tracks` lets a detail screen say "no
 subtitles" instead of guessing. `playback_defaults` is computed from the
 stored stream rows plus one settings snapshot — never from a playback decision
@@ -1396,7 +1396,7 @@ The optional `wait_ms` query parameter limits how long to wait for completion.
 
 `POST /api/v1/scan` is how Curator says "index exactly this path". It is
 deliberately **not** under `/libraries/{id}`: the caller knows a filesystem
-path, not a plurx library id, and plurx resolving it is one less thing for two
+path, not a Cinema library id, and Cinema resolving it is one less thing for two
 applications to keep in sync. The seam's contract is
 [PIPELINE-CONTRACT.md](features/PIPELINE-CONTRACT.md) §4–§5; this section is
 the wire as built.
@@ -1543,7 +1543,7 @@ series hint once per resolved show. A series-ID conflict does not fail or roll
 back playable placement; it is a bounded diagnostic and never overwrites the
 known provider ID. Every call increments the integration
 notification counter *before* path resolution, so a request rejected for a
-path-mapping mistake still proves the caller reached plurx with a working key;
+path-mapping mistake still proves the caller reached Cinema with a working key;
 a `probe_paths` test counts there too and never as a scan.
 
 `GET /api/v1/scan/requests/{id}` returns the record. A `status:read` key reads
@@ -1902,6 +1902,7 @@ verdict for the same hardware.
 | `preserve_dolby_vision` / `convert_dolby_vision` | Keep DV signalling on a copy; rewrite Profile 7 RPUs to 8.1 in transit. The second is only ever true beside the first |
 | `delivered_dynamic_range` | What the plan actually delivers: `dolby_vision` · `hdr10` · `hlg` · `sdr` |
 | `delivered_dolby_vision_profile` | Omitted when the delivery carries no DV at all — which is not the same as unknown |
+| `delivered_hdr10plus` | What the delivery does with HDR10+ (ST 2094-40) dynamic metadata: `copied` · `carried` · `generated` · `not_carried`. An attribute of an `hdr10` delivery, as the profile is of `dolby_vision`: the grade stays `hdr10`, and a label composes HDR10+ from the two. Omitted when no HDR10+ is involved or a transcode's carriage is known only once its session starts — no answer, never `not_carried`. Shared decisions omit it |
 | `source` | Container, codec, profile, dimensions, bit depth, HDR format, DV profile, bitrate, duration |
 | `audio[]`, `subtitles[]` | The selectable tracks |
 | `selection` | Present only when `audio=` or `subtitle=` was sent |
@@ -2038,7 +2039,7 @@ qualification; the design is
 - **Advertisement.** `GET /api/v1/server` (§4.1) carries
   `display_aware_auto_protocol: "route-v1"` and `playback_display_aware_auto`
   and `playback_auto_abr`, both always `true`
-  (`crates/plurxd/src/http/system.rs`). The native clients enter their
+  (`crates/plurxd-http/src/http/system.rs`). The native clients enter their
   recovery paths only when both are true and the protocol is `route-v1`.
 - **Capabilities.** The v2 capabilities document (§7.1) may carry the
   display's `presentation_target` (`DisplayCaps`) and `audio_sinks`
@@ -2052,14 +2053,14 @@ qualification; the design is
   the fold to the client; without the field an encode stops at `max_channels`
   and a copy has no ceiling.
 - **Decision and session responses.** `DecisionResponse`
-  (`crates/plurxd/src/http/stream.rs`) and the session-create `StartResponse`
-  (`crates/plurxd/src/http/hls/session_guard.rs`) may carry
+  (`crates/plurxd-http/src/http/stream.rs`) and the session-create `StartResponse`
+  (`crates/plurxd-http/src/http/hls/session_guard.rs`) may carry
   `display_aware_auto_protocol`, `quality_candidate_id` and
   `quality_candidates` (`QualityCandidate`,
   `crates/plurx-core/src/playback/candidate.rs`); all three are omitted when
   absent. `quality_candidates` lists each candidate ID once, however many
   workers offer that recipe. Create sets the protocol only when a quality owner was negotiated
-  (`crates/plurxd/src/http/hls/create.rs`). An optional candidate
+  (`crates/plurxd-http/src/http/hls/create.rs`). An optional candidate
   `planned_codec` describes its actual immutable output contract, such as
   `h264`, `h264-constrained-baseline` or `hevc`; it is not selection authority. Absent values preserve
   legacy handling. Candidate lookup still requires full recipe equality,
@@ -2069,14 +2070,14 @@ qualification; the design is
   recovery names its
   predecessor with `previous_session_id` and `reopen_reason`, one of `stall`,
   `link`, `encode`, `decode`, `hold`, `authority` or `route` (`ReopenReason`,
-  `crates/plurxd/src/transcode/session_request.rs`; an unknown value is
+  `crates/plurxd-media-core/src/transcode/session_request.rs`; an unknown value is
   refused). `stall` is the legacy untyped reopen. `route` replaces the session
   because the client's audio output route changed: its `caps` carry the new
   audio claim, it keeps position and track, it is not a failure cause, and
   like every activation it takes the playback pointer only from the exact
   predecessor it names, so a stale route reopen is refused. For the other five the
   server tries to authenticate the cause against the incumbent candidate
-  (`authenticate_cause`, `crates/plurxd/src/http/hls/candidate_recovery.rs`):
+  (`authenticate_cause`, `crates/plurxd-http/src/http/hls/candidate_recovery.rs`):
   `link` needs a fresh negative link proof for that incumbent, `encode` live
   producer pressure, `decode` accepted decoder evidence, and `hold` and
   `authority` must not change the candidate. A cause that cannot be
@@ -2088,10 +2089,10 @@ qualification; the design is
   (`seg*.m4s` / `seg*.ts`) for a bound session may carry
   `X-Plurx-Link-Receipt` (a UUID nonce, valid 30 s) and
   `X-Plurx-Link-Media-Duration-Ms`
-  (`crates/plurxd/src/http/hls/segment.rs`). The client may echo one nonce
+  (`crates/plurxd-http/src/http/hls/segment.rs`). The client may echo one nonce
   back as the request header `X-Plurx-Link-Receipt` on a create; a missing,
   duplicated or malformed header is treated as no receipt
-  (`requested_receipt`, `crates/plurxd/src/http/hls/link_receipts.rs`).
+  (`requested_receipt`, `crates/plurxd-http/src/http/hls/link_receipts.rs`).
 - **Samples on `POST /api/v1/client-log` (§5.5).** Two optional objects,
   each refusing unknown fields:
   - `link_sample` (`ClientLinkSample`, `link_receipts.rs`): `receipt`,
@@ -2110,7 +2111,7 @@ qualification; the design is
     IPv6 client still get no receipts, so they are never acknowledged.
     Anything else gets the ordinary `204` with no header.
   - `candidate_recovery` (`ClientRecoverySample`,
-    `crates/plurxd/src/http/hls/candidate_recovery.rs`): `cause`, `event_id`
+    `crates/plurxd-http/src/http/hls/candidate_recovery.rs`): `cause`, `event_id`
     (a UUID), `candidate_id`, `recipe_digest`, `age_ms` (at most 15 s),
     `decoder_failed`, `rendered_elapsed_ms`, `position_progress_ms`,
     `dropped_frames`, `runway_ms`. Only `cause: "decode"` is accepted, and
@@ -2365,7 +2366,11 @@ and they are reported by `GET /api/v1/system`.
 The response carries `session_id`, `playlist_url`, `duration_ms`,
 `start_seconds`, `media_origin_ms`, `height`, `encoder`, `vod`, `ladder`,
 `prior_kbps`, `delivered_dynamic_range`, `delivered_dolby_vision_profile`,
-`control`, `plan_notes`, `enhancement`.
+`delivered_hdr10plus`, `control`, `plan_notes`, `enhancement`.
+
+- `delivered_hdr10plus` is the session's answer to the decision field of the
+  same name, derived with the `hdr10plus` Playback info row so the two agree.
+  Shared Start omits it, as it omits that row.
 
 - `media_origin_ms` is the source-timeline timestamp represented by
   player-local zero. A copy session can start on the keyframe *before*
@@ -2417,7 +2422,7 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   row: `{delivered: {carried, text}, for_display: {carried, text}}`.
   `delivered` says whether the stream carries ST 2094-40 metadata: copied from
   the file, carried into a re-encode (VOD encodings of the HDR10 grade),
-  generated by plurx from a Dolby Vision title's base-layer pictures (one set
+  generated by Cinema from a Dolby Vision title's base-layer pictures (one set
   per shot, for a display that reported no peak), or not carried with the
   reason.
   `for_display` follows the client's `display.hdr10plus`, and never claims the
@@ -2498,7 +2503,7 @@ used only when `SUPPLEMENTAL-CODECS` is declared, because advertising that
 from a version-7 master makes AVPlayer reject an otherwise valid Profile
 8.1/8.4 rendition.
 
-Before a master is published, plurx reads the exact initialization object for
+Before a master is published, Cinema reads the exact initialization object for
 that session and validates its fMP4/HEVC codec description. The inspection is
 part of the existing five-second response-publication budget and is fenced to
 the same owner as the playlist response. It never falls back to scanner-guessed
@@ -2798,6 +2803,13 @@ the VOD arm carry the same object; the activity listing does not.
 
 Rules a reader can rely on:
 
+- **HDR10+ is an attribute of `dynamic_range`.** `video.hdr10plus` (`copied` ·
+  `carried` · `generated` · `not_carried`) says whether an `hdr10` picture
+  carries HDR10+ dynamic metadata, in the vocabulary of the decision's
+  `delivered_hdr10plus`. Absent is no answer: no HDR10+ involved, or a
+  re-encode whose writer has not reported yet — the start response's answer
+  then stands.
+
 - **Keyed.** `session` is always present, and `session.id` is always a JSON
   string: a direct-play key is `"42"` while the decision's `file_id` is the
   number `42`. A client discards a description whose `session` (or, within an
@@ -3054,7 +3066,7 @@ No user credentials are forwarded and all discovery responses are uncacheable.
 
 | Method | Path | Auth | What it does |
 |---|---|---|---|
-| GET | `/api/v1/files/{id}/subs/{subtitle}` | bearer | Use a numeric track index with optional `.vtt` for WebVTT. Optional `revision` reads the ready representation named by playback control. Use `stored.vtt?track_id={downloaded_subtitle_id}` for a complete saved track by stable ID. This form returns 404 for a missing ID or a track absent from the current source revision, and 400 if combined with `revision`. |
+| GET | `/api/v1/files/{id}/subs/{subtitle}` | bearer | Use a numeric track index with optional `.vtt` for WebVTT. Optional `revision` reads the ready representation named by playback control. Use `stored.vtt?track_id={downloaded_subtitle_id}` for a complete saved track by stable ID. This form returns 404 for a missing ID or a track absent from the current source revision, and 400 if combined with `revision`. A track that must be extracted first and finds no CPU thread free within a few seconds answers 503 `subtitle_pending` with `Retry-After`; ask again. |
 | GET | `/api/v1/subtitle-provider` | admin bearer | Configured flags, account username, automatic mode and language codes; never the API key or password |
 | PUT | `/api/v1/subtitle-provider` | admin bearer | Update optional `api_key`, `username`, `password`, `automatic` and `languages`; omitted fields are retained, empty secrets clear them |
 | GET | `/api/v1/subtitle-transcription/jobs/{id}` | admin bearer | Safe exact-job stage, attempt, reason and successful result identity; no paths, raw payload or child stderr |
@@ -3191,7 +3203,7 @@ verify automatically after an administrator enables the route.
 | GET | `/api/v1/ai-subtitles/settings` | bearer | The document, its `revision` and each node's `readiness` for it. Before the first save the document is derived from the older text translation, speech translation and managed transcription switches. |
 | PUT | `/api/v1/ai-subtitles/settings` | admin bearer | Replace the document; the body is every field plus `expected_revision`. A stale revision is `409 configuration_conflict`. |
 | GET | `/api/v1/files/{id}/ai-subtitles` | bearer | Describe the existing English track or the available AI route for this file. The optional `target` defaults to `en`. Pass `audio_index` for the soundtrack in the player. |
-| POST | `/api/v1/files/{id}/ai-subtitles` | bearer with `who` checked | Start or join work with a stable `request_id`. The `auto` route can return a completed hash-matched download before using text or audio. Specify `text` or `audio` to choose a route. Audio accepts `audio_index`, a `spoken_language` override, and `quality`. Best uses the background model for item requests. |
+| POST | `/api/v1/files/{id}/ai-subtitles` | bearer with `who` checked | Start or join work with a stable `request_id`. The `auto` route can return a completed hash-matched download before using text or audio. Specify `text` or `audio` to choose a route. Audio accepts `audio_index`, a `spoken_language` override, and `quality`. Best uses the background model for item requests. A text route whose source track must first be extracted and finds no CPU thread free within a few seconds answers 503 `subtitle_pending` with `Retry-After`; ask again. |
 | GET | `/api/v1/ai-subtitles/operations/{id}` | bearer | Read the current account’s exact operation, including progress and stored-track identity. |
 | GET | `/api/v1/ai-subtitles/operations/{id}/cues` | bearer | Read up to 90 seconds of accepted cues and report the contiguous coverage around the requested position. |
 | PUT, DELETE | `/api/v1/ai-subtitles/operations/{id}/viewer` | bearer | Update or release this account's playback demand. PUT takes `position_ms`, `playback_rate`, and optional `playback_id`. DELETE takes optional `playback_id` as a query parameter. |
@@ -3239,6 +3251,10 @@ existing import grant; it does not start work on the Source.
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/captions` | import grant | Cursor page of committed captions for shared playback. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/captions/{asset}/manifest` | import grant | Playback-window coverage and segment descriptors; requires `position_ms`. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/captions/{asset}/segments/{segment}` | import grant | Bounded caption segment; requires the manifest `lease` query value. |
+
+Creating or retrying a translation whose source track must first be
+extracted, and finds no CPU thread free within a few seconds, answers 503
+`subtitle_pending` with `Retry-After`; ask again.
 
 Shared caption reads are grant-bound and revalidate the Source asset authority.
 Expired snapshots require refreshing the caption page and manifest; the reads
@@ -3376,7 +3392,9 @@ non-VOD playlist is 410 `package_corrupt`. Segment names must match
 `segNNNNN.ts` exactly. The subtitle route accepts exactly two names,
 `index.m3u8` and the literal `seg00000.vtt`, and re-extracts a pruned sidecar
 only when the current file row still names the same path, size and mtime the
-package snapshotted — otherwise 410 `source_changed`.
+package snapshotted — otherwise 410 `source_changed`. When no CPU thread is
+free for that re-extraction within a few seconds it answers 503
+`subtitle_pending` with `Retry-After`; ask again.
 
 ### 12.4 How to read a package
 
@@ -4078,12 +4096,12 @@ An absent or malformed format field is omitted, not guessed from the virtual
 channel number or from whether the channel is ATSC 1.0 or 3.0.
 
 Nothing else from the device's lineup survives. In particular, these fields
-describe the broadcast source, not the stream plurx delivers. The device URL
+describe the broadcast source, not the stream Cinema delivers. The device URL
 is validated and then **discarded** — a client never receives one, and the
 server never follows a lineup-supplied URL.
 
 **DRM channels are marked, not hidden.** A household that can see channel 2.1
-on the TV should see why plurx will not play it rather than wonder where it
+on the TV should see why Cinema will not play it rather than wonder where it
 went. The DRM marker fails **closed**: `true`/`1` is protected, `false`/`0`
 and absent are not, and *anything else* — a string, a null, an unfamiliar
 number — is protected. The favorite marker uses the same parser with
@@ -4386,9 +4404,9 @@ it is real — but it stands on `POST /api/v1/scan` and
 accepts a scoped key, and a `plx_` key on them is a 401.
 
 That is the direction of the data, not an oversight: scan is Curator calling
-**into** plurx and needs a narrow credential Curator can hold, whereas these
-two are plurx calling **out** to Curator, holding Curator's key server-side. The
-credential that matters here is Curator's key in plurx's settings, and keeping
+**into** Cinema and needs a narrow credential Curator can hold, whereas these
+two are Cinema calling **out** to Curator, holding Curator's key server-side. The
+credential that matters here is Curator's key in Cinema's settings, and keeping
 it off the client is the whole reason both routes exist.
 
 ---
@@ -4978,7 +4996,7 @@ listed in [README.md](README.md) or if any link here stops resolving; and the
 repository's rule that a change to behavior changes the docs in the same
 commit. Nothing yet asserts that every route in the router appears in a table
 here — that is the obvious next test, and until it exists, treat
-`crates/plurxd/src/http/mod.rs` as the authority and this file as its
+`crates/plurxd-http/src/http/mod.rs` as the authority and this file as its
 description.
 
 
@@ -4997,6 +5015,7 @@ including errors, carries `Cache-Control: no-store`.
 | GET / PUT | `/api/v1/sharing/settings` | Read or save the sharing enabled choice. Saving either choice succeeds independently of readiness. |
 | GET | `/api/v1/sharing/status` | Read this serving node's timestamped listener, certificate, egress and import observations. Unobserved host Serve and node-key state are `unknown`. |
 | GET / PUT | `/api/v1/sharing/endpoints` | Read or replace approved source endpoints with `expected_revision` CAS. |
+| DELETE | `/api/v1/sharing/own-node` | Admin. Docker only (404 elsewhere); `409 sharing_own_node_enabled` while sharing is on. Deletes Cinema's own Tailscale device with the saved API key where it can and wipes its sign-in state; returns `device_removed` (`false` when no key could delete it). |
 | GET / PUT | `/api/v1/sharing/network-authorization` | Inspect node-local authorization/cleanup facts or seal a verified user-owned Tailscale API key; never returns the key. GET also returns the key's `tailnet` and, every 30 s, whether each recent device share was `accepted` and `accepted_by` which login (`shares`, `observed_at_ms`, `observation_error`). |
 | POST | `/api/v1/sharing/connection` | Inspect a combined invitation, return bounded Tailscale consent links, or probe pinned reachability with `probe: true`; never accepts provider permissions on behalf of the recipient. |
 | POST | `/api/v1/sharing/invitations` | Issue one expiring Cinema invitation including single-use Tailscale device shares for selected local movie/show libraries. `include_network: false` explicitly issues the legacy format for an existing private connection. |
@@ -5076,15 +5095,22 @@ CAS writes with pin confirmation; no invitation POST is replayed.
 `state`, `message` and `checked_at_ms`. When a step failed, `detail` names
 it, quoting the host tool's own words with links removed. `tailscale` carries
 the host's `login_name`, `tailnet`, `dns_name` and `ipv4` when the host's CLI
-could be observed (native hosts; absent inside a container). Optional `tailscale_online` reports the
-host's observed Tailscale control-plane connection (`true` or `false`); absent
-means unknown, including host helper reports that omit this fact. It is independent of forwarding
+could be observed (native hosts, or Cinema's own device in Docker). Optional `tailscale_online` reports the
+observed Tailscale control-plane connection (`true` or `false`); absent
+means unknown. It is independent of forwarding
 readiness and does not prove reachability from another Cinema. States distinguish `pending`,
 `disabled`, `ready`, `tailscale_missing`, `sign_in_required`,
-`permission_required`, `port_conflict`, `host_helper_required`,
-`deployment_required`, `native_setup_required` and `unavailable`.
+`permission_required`, `port_conflict`, `node_sign_in_required`,
+`tailnet_locked`, `native_setup_required` and `unavailable`.
 `native_setup_required` describes a native installation needing its installed
-service or manual private forwarding, rather than a Docker host helper.
+service or manual private forwarding. In Docker, `own_node: true` marks
+Cinema's own Tailscale device ([own node](features/SHARING-OWN-NODE.md)):
+`node_sign_in_required` carries an optional `sign_in_url` (only
+`https://login.tailscale.com/` links) when no API key is saved,
+`tailnet_locked` means a trusted device must sign it, `key_expiry` is the
+device key's expiry while it is still set, and `legacy_host_component: true`
+reports an earlier release's host helper that `scripts/uninstall-sharing-host`
+removes.
 `ready` confirms local host
 configuration; peer access and two-home reachability still need pairing.
 Managed host reconciliation may CAS-update this node's observed address and
@@ -5095,7 +5121,7 @@ Configuration does not prove reachability. See
 for the private Serve port and trusted pin source.
 
 The separate listener mounts only the peer router in
-[sharing.rs](../crates/plurxd/src/http/sharing.rs). It accepts the dedicated
+[sharing.rs](../crates/plurxd-http/src/http/sharing.rs). It accepts the dedicated
 `CinemaShare` credential after pinned TLS, never household account tokens or
 cluster credentials. It serves no local login, web, metrics or cluster routes.
 Read the [sharing build contract](features/SHARED-LIBRARIES-IMPLEMENTATION.md)

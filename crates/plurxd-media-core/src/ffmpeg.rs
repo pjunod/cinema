@@ -117,6 +117,15 @@ pub struct BoundedDiagnosticChild {
     child_job: Option<crate::process_control::ChildJob>,
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
+    /// The spawning task's original-work keeper, if it scoped one. A drop
+    /// hands the child to a detached reaper, which does not inherit task
+    /// locals, so the keeper travels with it: whatever the keeper holds (an
+    /// admitted CPU thread) is released only once the child is reaped, and a
+    /// failed reap is reported to it. The release follows the leader's reap
+    /// alone, unlike `bounded::OwnedChild`, which reports `CollectorDropped`
+    /// because it may own a process group: ffmpeg here is one process with no
+    /// group of its own, so the leader's reap is the whole of its work.
+    keeper: Option<std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>,
     #[cfg(test)]
     reaped: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -138,6 +147,7 @@ impl BoundedDiagnosticChild {
             child_job: Some(child_job),
             stdout: None,
             stderr,
+            keeper: plurx_core::process::bounded::original_keeper(),
             #[cfg(test)]
             reaped: None,
         })
@@ -163,6 +173,7 @@ impl BoundedDiagnosticChild {
             child_job: Some(child_job),
             stdout,
             stderr,
+            keeper: plurx_core::process::bounded::original_keeper(),
             #[cfg(test)]
             reaped: None,
         })
@@ -368,12 +379,34 @@ impl Drop for BoundedDiagnosticChild {
         };
         let child_job = self.child_job.take();
         let source_input = self.source_input.take();
+        let keeper = self.keeper.take();
         let _ = child.start_kill();
         #[cfg(test)]
         let reaped = self.reaped.take();
-        tokio::spawn(async move {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // Off a runtime (shutdown) nothing can wait for the child: it was
+            // signalled above, and the keeper is told its work outlived us.
+            if let Some(keeper) = &keeper {
+                keeper.retain_uncertainty(
+                    plurx_core::process::bounded::OriginalWorkUncertainty::RuntimeUnavailable,
+                );
+            }
+            if let Some(input) = source_input {
+                input.cleanup_pending();
+            }
+            drop(child_job);
+            return;
+        };
+        runtime.spawn(async move {
             let _child_job = child_job;
             let result = child.wait().await;
+            if result.is_err() {
+                if let Some(keeper) = &keeper {
+                    keeper.retain_uncertainty(
+                        plurx_core::process::bounded::OriginalWorkUncertainty::LeaderReapFailed,
+                    );
+                }
+            }
             if let Some(input) = source_input {
                 if result.is_ok() {
                     let _ = input.close_and_wait().await;
@@ -1203,7 +1236,7 @@ async fn held_source_packet_probe(
     result
 }
 
-async fn brokered_packet_probe_output(
+pub(crate) async fn brokered_packet_probe_output(
     command: &mut tokio::process::Command,
     timeout: Duration,
     cap: usize,

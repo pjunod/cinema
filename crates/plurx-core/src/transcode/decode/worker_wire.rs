@@ -462,6 +462,7 @@ impl<'a> Reader<'a> {
                 bl_compat_id: self.optional(Self::i64)?,
                 el_present: self.optional(Self::boolean)?,
                 rpu_present: self.optional(Self::boolean)?,
+                in_band_only: false,
             },
             max_cll: self.optional(Self::u32)?,
             mastering_max_luminance: self.optional(Self::u32)?,

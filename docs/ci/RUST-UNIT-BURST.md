@@ -1,10 +1,22 @@
 # Rust units: a faster archive and a wider fan-out (proposal)
 
-Status: proposal, 2026-12-04, effort E-1FA51D7D3D. Nothing here is built.
-[RUST-UNIT-FANOUT.md](RUST-UNIT-FANOUT.md) is the guide to the stage as it
-is; section numbers below without a file name (§4, §5a, §8) are that
-guide's. Every step that changes a runner, the overflow scaler or the cloud
-account needs the owner's recorded approval first.
+**Status:** proposal of 2026-12-04 (effort E-1FA51D7D3D), reviewed against `main`
+on 2026-12-18. [RUST-UNIT-FANOUT.md](RUST-UNIT-FANOUT.md) is the guide to the
+stage as it is; section numbers below without a file name (§4, §5a, §8) are
+that guide's. Other work has since built parts of this differently:
+
+| Section | State on 2026-12-18 |
+|---|---|
+| 1 Archive digest in the plan | **Not built, still proposed.** The fan-out job hashes the archive itself (§5b); the plan carries no archive digest and `rust_units shard` checks none. |
+| 2 Archive served from an object store | **Superseded.** Home shards read the forge artifact; the fan-out job copies the archive to its bucket at most once per run, and not at all when the bucket already holds that digest (§5b). A mirror for ordinary cloud shards is not planned. |
+| 3 Archive built on a large cloud VM | **Built** as an optional route: [RUST-UNIT-ARCHIVE-VM.md](RUST-UNIT-ARCHIVE-VM.md), with the measurements that replace this section's estimates and the peak-memory line. That page records the route as not yet run end to end on 2026-12-06. |
+| 4 Wider fan-out | **Superseded.** Step 2's work queue is the fan-out of §5b; step 1 (fifty forge shards) is not planned. |
+| 5 and 6 | Historical; section 7 replaces the first point of section 5. |
+
+Sections 1 to 6 are kept as written on 2026-12-04; the timings in the table
+below predate the crate split and the shard VMs. Every step that changes a
+runner, the overflow scaler or the cloud account needs the owner's recorded
+approval first.
 
 **Where a full run's time goes now** (forge runs 11757 and 11786, fifteen
 shards):
@@ -189,3 +201,40 @@ therefore batched:
    pull request, with a burst launch first at twenty
    VMs: owner approval for the scaler change and the spot limit.
 5. Decide on the work queue from what step 4 measures.
+
+## 7. After a shard is lost: what is kept and who starts the retry
+
+Added 2026-12-18. Nothing in this repository requests a lane again on its own:
+after every loss below, the pull request's author (or their agent) requests
+the lane again, on the same head or on the new head after a push
+([REQUESTED-LANE.md](REQUESTED-LANE.md)). The new run plans by test: only the
+tests that have no pass under the same keys run, which includes any that
+failed.
+
+| What was lost | Inside the run | What the next run repeats |
+|---|---|---|
+| A shard job on a home shard VM (killed, timed out, its host lost) | The shard leaves no receipt. The verdict reads that job's log and claims its checkpoints (§5a), publishes the receipts, and fails; the gate fails. The log is claimed only when the forge ended the job as failed or succeeded, not as cancelled. | That shard's tests without a checkpoint. Measured: a shard killed after 350 of 696 tests left 346 to run and repeated none (forge runs 11878 and 11909). |
+| A shard job that died before its first test | No checkpoint exists. The verdict and the gate fail. | That whole shard and nothing else (forge runs 16358 and 16363: 677 tests run, 10,149 passes adopted). |
+| A fan-out executor VM reclaimed by the cloud provider (§5b) | Once the batch's lease lapses (two minutes) any executor takes it again. The fan-out job launches a replacement while batches are still pending, up to twice the slots it wanted. The run fails only if a batch is lost three times or the 80 minutes pass. | Nothing, unless the run failed that way. |
+| The fan-out job itself (killed, or 80 minutes pass) | No receipt. The verdict claims the frames already printed. | The tests with no pass in a printed frame. |
+| The archive job, or its cloud VM | No archive, so no shard and no verdict runs; the gate fails. | The build. It is warm only on a home compile runner that still holds the target directory; a cloud build starts cold. |
+| The whole run cancelled (a new push, a label change, or leaving the lane) | The verdict never runs, so nothing is published. | Everything that run had passed, unless an earlier run published it. |
+
+Not measured: a shard VM that vanishes without any signal, and which status
+the forge gives its job. The runner sends the log as it grows, so the bound
+on what is lost is the last unsent batch of checkpoint lines.
+
+**An automatic second request is designed and not built.** The owner chose
+that the lane may request itself again once when the only cause of a failure
+is a reclaimed spot VM. A lost shard also fails the verdict and the gate, so
+that rule needs proof of what those two jobs saw. The chosen design: the
+verdict prints one framed statement naming the shards that left no evidence
+and stating that nothing else failed, and the lane service checks each named
+shard job against its own record of reclaimed VMs before it requests again.
+Until both halves exist nothing requests again: the verdict's summary names
+the incomplete shards and the gate fails. The work is parked while no forge
+job of the stage runs on a reclaimable VM: shard jobs, the fan-out job
+included, run on home VMs, the archive VM is on-demand, and the fan-out
+replaces a reclaimed executor inside the run. It would not cover a lost home
+runner, which has no record that distinguishes it from a failure of the
+change.

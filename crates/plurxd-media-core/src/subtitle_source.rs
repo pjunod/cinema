@@ -111,6 +111,34 @@ pub struct StoreAccess {
     calls: Option<PeerTransport>,
     directory: Option<plurxd_cluster::cluster::Directory>,
     jobs: Option<std::sync::Arc<dyn JobsPort>>,
+    /// Where a subtitle extraction flight this access starts takes its one
+    /// CPU thread. Without it (tests, tools) a flight runs unadmitted.
+    admission: Option<FlightAdmission>,
+}
+
+/// The node's CPU admission as a subtitle extraction flight sees it: the
+/// shared admissions and the store the software budget is read from.
+#[derive(Clone)]
+pub struct FlightAdmission {
+    admissions: crate::admission::Admissions,
+    store: std::sync::Arc<dyn plurx_core::store::Store>,
+}
+
+impl FlightAdmission {
+    pub fn new(
+        admissions: crate::admission::Admissions,
+        store: std::sync::Arc<dyn plurx_core::store::Store>,
+    ) -> Self {
+        Self { admissions, store }
+    }
+
+    pub(crate) fn admissions(&self) -> &crate::admission::Admissions {
+        &self.admissions
+    }
+
+    pub(crate) async fn budget(&self) -> usize {
+        crate::transcode::TranscodeManager::software_budget_of(&*self.store).await
+    }
 }
 
 #[derive(Clone)]
@@ -132,6 +160,7 @@ impl StoreAccess {
             calls: None,
             directory: None,
             jobs: None,
+            admission: None,
         }
     }
 
@@ -160,6 +189,7 @@ impl StoreAccess {
             calls: None,
             directory: None,
             jobs: None,
+            admission: None,
         }
     }
 
@@ -183,6 +213,17 @@ impl StoreAccess {
     pub fn with_jobs(mut self, jobs: std::sync::Arc<dyn JobsPort>) -> Self {
         self.jobs = Some(jobs);
         self
+    }
+
+    /// Admit the extraction flights this access starts against the node's
+    /// CPU budget.
+    pub fn with_flight_admission(mut self, admission: FlightAdmission) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    pub(crate) fn flight_admission(&self) -> Option<&FlightAdmission> {
+        self.admission.as_ref()
     }
 
     pub(crate) fn directory(&self) -> Option<&plurxd_cluster::cluster::Directory> {

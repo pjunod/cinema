@@ -102,6 +102,9 @@ struct PlaybackSourceFacts: Equatable {
     /// `dolby_vision | hdr10 | hlg | sdr` or the decision's `hdr` word.
     var dynamicRange: String?
     var dolbyVisionProfile: Int?
+    /// The source file is HDR10+ (its rich label says so; the coarse
+    /// `dynamicRange` is just `hdr10`).
+    var hdr10Plus: Bool = false
     var videoCodec: String?
     var videoProfile: String?
     var bitrateBps: Int?
@@ -327,7 +330,14 @@ extension PlaybackComparison {
     /// carries no value for, and its own where it carries one.
     static func picture(kind: PlaybackSessionKind, source: PlaybackSourceFacts,
                         sent: SentStream?) -> PlaybackComparison? {
+        // `hdr10plus` sits beside `dynamic_range` as `dolby_vision_profile`
+        // does: the grade stays HDR10 and the attribute decides the mark. The
+        // source spells HDR10+ only beside an answer, so a description
+        // without one (an older server, a shared session, a re-encode that
+        // has not reported) compares HDR10 with HDR10, as it always did.
+        let sentPlus = DynamicRange.hdr10PlusDelivery(sent?.video?.hdr10plus?.value)
         let sourceRange = PlaybackInfoFormat.dynamicRange(source.dynamicRange, dolbyVisionProfile: source.dolbyVisionProfile)
+            .map { $0 == "HDR10" && source.hdr10Plus && sentPlus != nil ? "HDR10+" : $0 }
         let sourceCodec = [PlaybackInfoFormat.codec(source.videoCodec), PlaybackInfoFormat.profile(source.videoProfile)]
             .compactMap { $0 }.joined(separator: " ")
         let sourceRows: [(String, String?)] = [
@@ -353,7 +363,8 @@ extension PlaybackComparison {
         // Vision" against "Dolby Vision 8.1" would mark a plain copy changed.
         let sourceIsDolbyVision = PlaybackInfoFormat.dynamicRange(source.dynamicRange) == "Dolby Vision"
         let sentProfile = sourceIsDolbyVision && source.dolbyVisionProfile == nil ? nil : video?.dolbyVisionProfile?.value
-        let sentRange = pick(PlaybackInfoFormat.dynamicRange(video?.dynamicRange?.value, dolbyVisionProfile: sentProfile),
+        let sentRange = pick(PlaybackInfoFormat.dynamicRange(video?.dynamicRange?.value, dolbyVisionProfile: sentProfile)
+            .map { $0 == "HDR10" && sentPlus?.isCarried == true ? "HDR10+" : $0 },
                              sourceRange)
         let ownCodec = [PlaybackInfoFormat.codec(video?.codec?.value), PlaybackInfoFormat.profile(video?.profile?.value)]
             .compactMap { $0 }.joined(separator: " ")

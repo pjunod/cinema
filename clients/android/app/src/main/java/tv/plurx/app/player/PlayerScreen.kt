@@ -204,6 +204,7 @@ private class Plan(
     override val preserveDolbyVision: Boolean,
     override val deliveredDynamicRange: String?,
     override val deliveredDolbyVisionProfile: Int?,
+    override val deliveredHdr10Plus: String? = null,
     override val enhancement: tv.plurx.app.data.PlaybackEnhancement?,
     /** Both protocol spellings from the route probe that produced the plan. */
     val legacyCaps: Map<String, String>,
@@ -238,6 +239,8 @@ private class Plan(
      * sends. HLS sessions describe theirs on the session status instead.
      */
     val decisionSentStream: kotlinx.serialization.json.JsonElement? = null,
+    /** The poster the listening view shows. */
+    val artwork: String? = null,
 ) : PlanLike {
     fun globalPosition(localPositionMs: Long): Long =
         audiobookGlobalPosition(localPositionMs, progressOffsetMs)
@@ -308,6 +311,7 @@ private suspend fun loadPlan(
                 ?: decision.preserve_dolby_vision,
             deliveredDynamicRange = decision.delivered_dynamic_range,
             deliveredDolbyVisionProfile = decision.delivered_dolby_vision_profile,
+            deliveredHdr10Plus = decision.delivered_hdr10plus,
             enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(decision.enhancement),
             legacyCaps = playbackDecision.capabilities.legacyQuery,
             decisionCaps = playbackDecision.capabilities.document,
@@ -335,6 +339,7 @@ private suspend fun loadPlan(
             isAudioOnly = detail.item.isAudiobook,
             requestedQuality = requestedQuality,
             decisionSentStream = decision.sent_stream,
+            artwork = tv.plurx.app.ui.components.imageUrl(detail.item.poster ?: detail.item.backdrop),
         )
     }
 }
@@ -535,6 +540,9 @@ fun PlayerScreen(
             detail = playbackExitDetail(origin), ua = "Android Media3"))
         onExit()
     }
+    // The sleep timer, listening and the bedside view live as long as this
+    // screen, through loading and every replan; the next item continues them.
+    HoldPlaybackCarry()
     val presentationLifecycle = LocalLifecycleOwner.current
     var presentationTarget by remember(itemId, fileId) { mutableStateOf<PresentationTarget?>(null) }
     var presentationRevision by remember(itemId, fileId) { mutableLongStateOf(0L) }
@@ -691,7 +699,10 @@ fun PlayerScreen(
                     plan = null
                     generation++
                 },
-                onPlayNext = onPlayNext,
+                onPlayNext = { target ->
+                    PlaybackCarry.handOn()
+                    onPlayNext(target)
+                },
                 onExit = onExit,
             )
         }
@@ -932,7 +943,7 @@ private fun PlayerContent(
     val controlFocus = remember { PlayerControlFocus() }
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
     val screenOn = remember(controller) {
-        PlayerScreenOn(view = { playerView }, player = { controller.player }, isVideo = !plan.isAudioOnly)
+        PlayerScreenOn(view = { playerView }, player = { controller.player }, isVideo = !plan.isAudioOnly, listening = { PlaybackCarry.listen != null })
     }
     var isInPip by remember(activity) {
         mutableStateOf(
@@ -972,11 +983,51 @@ private fun PlayerContent(
             cutoutTop = stageEdges.calculateTopPadding(), cutoutBottom = stageEdges.calculateBottomPadding(),
         )
     } ?: PlayerStage.Overlay
-    val stage = stageFor(preferences.playerCompanion)
+    val stage = stageFor(preferences.playerCompanion).withTouchpad(preferences.playerTouchpad)
+    val touchpad = rememberDockTouchpad(
+        stage, preferences.playerTouchpad, vm::setPlayerTouchpad,
+        onScrubCancel = { pendingMs = null; lastInteraction += 1 },
+        chapters = plan.source?.chapters.orEmpty(), fileId = plan.fileId,
+    )
+    val dimmer = remember { DockDimmer() }
     // A stage change disposes the timeline a finger may be dragging, and the
     // drag then never ends. Nothing was chosen, so the preview is dropped.
     LaunchedEffect(stage::class) { pendingMs = null }
     val shortOverlay = stage == PlayerStage.Overlay && stageNode != null && shortWindow(stageNode.width, stageNode.height, television)
+    // The sleep timer, the bedside view and listening (PlayerNight.kt).
+    val coverWindow = stageNode != null && shortWindow(stageNode.width, stageNode.height, television)
+    val night = rememberFoldNight(
+        target = remember(controller) {
+            object : ListenTarget {
+                override fun setListening(on: Boolean) {
+                    controller.setListening(on)
+                    screenOn.sync()
+                }
+                override fun holdBackground(hold: Boolean) = controller.holdBackgroundService(hold)
+            }
+        },
+        eligible = !television && !plan.isAudioOnly,
+        coverWindow = coverWindow,
+        pictureInPicture = isInPip,
+        behaviour = preferences.closeBehaviour,
+        bedsideOnTent = preferences.bedsideOnTent,
+    )
+    val bedsideUp = PlaybackCarry.bedside != null && coverWindow && PlaybackCarry.listen == null
+    val sleepItem = sleepItemNoun(episode = plan.subtitle != null, audio = plan.isAudioOnly)
+    val sleepTarget = remember(controller) {
+        object : SleepTarget {
+            override val positionMs get() = controller.realPosition()
+            // The player's own length where it knows it: the plan's is the
+            // catalogue's, and an end-of-item timer must stop where the item does.
+            override val durationMs get() = controller.knownDurationMs() ?: plan.durationMs
+            override val playing get() = controller.player.isPlaying
+            override var volume: Float
+                get() = controller.player.volume
+                set(value) { controller.player.volume = value }
+            override fun pause() { if (playbackIntent.playbackRequested) controller.playPause() }
+        }
+    }
+    if (!television) SleepTimerDriver(sleepTarget)
     val companionHidden = !stage.hasCompanion && stageFor(companionShown = true).hasCompanion
     // The transport is on screen while docked or while the viewer's chrome is
     // up. Read through a State, so a timer or callback started in another
@@ -1387,6 +1438,7 @@ private fun PlayerContent(
     DisposableEffect(controller, playbackLifecycleOwner, componentActivity) {
         val lifecycle = playbackLifecycleOwner.lifecycle
         fun updateForeground() {
+            night.beforeForeground(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
             controller.setPresentationForeground(
                 lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED),
                 inPictureInPicture = componentActivity?.let(::isInPictureInPicture) == true,
@@ -1414,7 +1466,10 @@ private fun PlayerContent(
                 if (state == Player.STATE_ENDED) {
                     vm.postProgress(itemId, plan.globalPosition(plan.durationMs), plan.progressDurationMs, method = controller.deliveryMode)
                     controlsVisible = true
-                    if (plan.nextAudiobookPartId != null) {
+                    // A sleep timer set for the end of this item stops here.
+                    sleepTarget.take(sleepItemEnded(PlaybackCarry.sleep))
+                    if (PlaybackCarry.sleep.holdsNext) Unit
+                    else if (plan.nextAudiobookPartId != null) {
                         playNext(PlaybackTarget(itemId, plan.nextAudiobookPartId, 0))
                     } else if (autoplayNext && !findingNext) {
                         findingNext = true
@@ -1462,7 +1517,7 @@ private fun PlayerContent(
         return pictureInPictureParams(pipAspectRatio, sourceRect, autoEnter)
     }
 
-    val canEnterPip = canUsePip && !controller.pgsOverlayIsActive
+    val canEnterPip = canUsePip && pictureCanFloat(controller.pgsOverlayIsActive, PlaybackCarry.listen)
 
     DisposableEffect(componentActivity, canEnterPip) {
         if (!canEnterPip || componentActivity == null) {
@@ -1627,7 +1682,7 @@ private fun PlayerContent(
     val infoOpen = panel == PlayerPanel.Info && !isInPip && blockingFault == null
     // The phone sheet leaves the picture clear and the picture refits above it;
     // the television panel lies over the picture and only moves captions.
-    val stageInsets = stage.pictureInsets(stageNode?.height ?: 0.dp)
+    val stageInsets = if (bedsideUp) androidx.compose.foundation.layout.PaddingValues() else stage.pictureInsets(stageNode?.height ?: 0.dp)
     val pictureInsets = combinedInsets(stageInsets, playbackInfoPictureInsets(infoOpen, infoSurface))
     val captionInsets = playbackInfoCaptionInsets(infoOpen, infoSurface)
     // A progressive remux describes what it sends at /stream/{id}/status, keyed
@@ -1681,8 +1736,10 @@ private fun PlayerContent(
             .then(stageNodeModifier)
             .semantics { testTagsAsResourceId = true }
             .testTag(controller.lastTimeToFirstFrameMs?.let { "plurx-first-frame-$it" } ?: "plurx-first-frame-pending")
+            .sleepTimerTouches { sleepTarget }
             .focusRequester(surfaceFocusRequester)
             .focusable()
+            .dockDimInput(dimmer)
             .playerInputAdapter(surface = playerSurface, state = ::inputState) { outcome, input, repeats ->
                 repeatCount = repeats
                 applyOutcome(outcome, input)
@@ -1714,6 +1771,8 @@ private fun PlayerContent(
                 }
                 screenOn.sync(view)
                 playerView = view
+                // The bedside view's picture fills the window under its scrim.
+                view.resizeMode = if (bedsideUp) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
                 // On a television the panel covers the trailing 40%: the
                 // player's own captions move into what stays visible.
                 val captionEnd = (captionInsets.calculateEndPadding(LayoutDirection.Ltr).value * view.resources.displayMetrics.density).roundToInt()
@@ -1798,7 +1857,7 @@ private fun PlayerContent(
             }
         }
 
-        if (stage.docked && !isInPip) PlayerDockBackdrop(stage)
+        if (stage.docked && !isInPip && !bedsideUp) PlayerDockBackdrop(stage)
         if (stage.hasCompanion && !isInPip && panel == null && blockingFault == null) {
             PlayerCompanionPanel(
                 vm = vm,
@@ -1856,12 +1915,14 @@ private fun PlayerContent(
                 onDismiss = { enhancementJob = null },
             )
         }
-        if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null)) {
+        if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null) && !nightCovers(coverWindow)) {
             Controls(
                 stage = stage,
+                foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, stage.docked && stage !is PlayerStage.Cover), night.propped, vm::setBedsideOnTent),
                 window = stageNode?.let { DpSize(it.width, it.height) } ?: DpSize.Zero,
                 onNextEpisode = tabletopNext?.let { next -> { playNext(next) } },
                 onShowCompanion = if (companionHidden) { { vm.setPlayerCompanion(true) } } else null,
+                touchpad = touchpad,
                 diagnosticGeneration = controller.diagnosticAuthorizationGeneration,
                 title = plan.title,
                 subtitle = plan.subtitle,
@@ -1895,6 +1956,7 @@ private fun PlayerContent(
                         hdrTypes = displayHdrTypes,
                     ),
                     deliveredDolbyVisionProfile = controller.deliveredDolbyVisionProfile,
+                    deliveredHdr10Plus = controller.deliveredHdr10Plus,
                     effectiveProcessing = controller.effectiveProcessing,
                     activeGeneration = controller.effectiveProcessingGeneration,
                     enhancement = controller.enhancement,
@@ -1960,6 +2022,30 @@ private fun PlayerContent(
             )
         }
 
+        DockDimLayer(
+            dimmer,
+            armed = dockDimArmed(
+                tabletop = stage is PlayerStage.Tabletop, playing = isPlaying,
+                waiting = findingNext || progressFault != null, failed = blockingFault != null,
+                panelOpen = panel != null || PlaybackCarry.listen != null || remoteTrackMenu != null || enhancementJob != null || stripPinned,
+                scrubbing = pendingMs != null,
+                skipOffered = activeMarker != null && !(preferences.autoSkip && activeMarker.isAutoSkipEligible),
+                touchExploration = touchExplorationOn(),
+            ),
+            interaction = lastInteraction, stage = stage, title = playerHeading(plan.title, plan.subtitle),
+            positionMs = positionMs, durationMs = plan.durationMs, touchpad = touchpad.on,
+        )
+        if (!isInPip && blockingFault == null && !television) PlayerNightLayer(
+            night = night,
+            coverWindow = coverWindow,
+            playback = NightPlayback(
+                title = plan.title, series = plan.subtitle, artwork = plan.artwork, item = sleepItem,
+                positionMs = positionMs, durationMs = plan.durationMs, isPlaying = isPlaying,
+                onPlayPause = { controller.playPause() }, onSeekBy = controller::seekBy,
+            ),
+            onRememberBedside = vm::setBedsideOnTent,
+        )
+
         when (if (isInPip || blockingFault != null) null else panel) {
             PlayerPanel.Tracks -> TrackMenu(
                 player = controller.player,
@@ -2018,6 +2104,19 @@ private fun PlayerContent(
                     panel = null
                     poke()
                     focus(panelOpener)
+                },
+                extra = {
+                    if (!television) NightSettings(
+                        hinge = night.hinge, item = sleepItem,
+                        behaviour = preferences.closeBehaviour, onBehaviour = vm::setCloseBehaviour,
+                        onTimerChosen = { choice ->
+                            if (bedsideAfterTimer(choice, night.hinge, coverWindow, PlaybackCarry.listen != null)) {
+                                PlaybackCarry.bedside = BedsideReason.Manual
+                                vm.setBedsideOnTent(true)
+                            }
+                        },
+                        onDismiss = { panel = null },
+                    )
                 },
             )
             PlayerPanel.Info -> if (playbackInfo != null) PlaybackInfoHost(
@@ -2161,6 +2260,10 @@ internal fun Controls(
     onShowCompanion: (() -> Unit)? = null,
     /** Tabletop, for an episode with a next one. */
     onNextEpisode: (() -> Unit)? = null,
+    /** Tabletop: the switch to the touchpad and the pad's state (PlayerTouchpad.kt). */
+    touchpad: DockTouchpad? = null,
+    /** A foldable's Listen and Bedside (PlayerNight.kt): in the overlay's options and the cover's buttons row. */
+    foldOptions: List<PlayerOption> = emptyList(),
     diagnosticGeneration: Long? = null,
     title: String,
     subtitle: String? = null,
@@ -2204,9 +2307,16 @@ internal fun Controls(
     playbackMethod: tv.plurx.app.ui.PlaybackMethod? = null,
     playbackReasons: List<String> = emptyList(),
 ) {
+    // Set by the buttons row (see Buttons): a row too narrow for the ±30 s
+    // skips leaves them out, and the remote's order must not keep keys that
+    // nothing on screen answers to, or navigating past ±10 s stops on nothing.
+    var transportCompact by remember { mutableStateOf(false) }
     RemoteOrder(buildList {
         if (durationMs > 0) add("player:Timeline")
-        addAll(listOf("SkipBack30", "SkipBack", "PlayPause", "SkipForward", "SkipForward30").map { "player:$it" })
+        addAll(
+            (if (transportCompact) listOf("SkipBack", "PlayPause", "SkipForward")
+            else listOf("SkipBack30", "SkipBack", "PlayPause", "SkipForward", "SkipForward30")).map { "player:$it" },
+        )
         if (onTracks != null) add("player:Tracks")
     })
     val ownFocus = remember { PlayerControlFocus() }
@@ -2223,7 +2333,9 @@ internal fun Controls(
     // The timeline row is composed only when a duration is known, so pointing
     // `up` at its requester on an unknown-duration stream aimed focus at a
     // node that was never attached.
-    val upFromTransport = if (durationMs > 0L) resolvedFocus.timeline else FocusRequester.Cancel
+    val pad = touchpad?.takeIf { stage is PlayerStage.Tabletop }
+    // The pad's thin timeline takes no focus.
+    val upFromTransport = if (durationMs > 0L && pad?.on != true) resolvedFocus.timeline else FocusRequester.Cancel
 
     @Composable
     fun transportModifier(control: PlayerControlId): Modifier = Modifier
@@ -2235,23 +2347,25 @@ internal fun Controls(
     // every arrangement.
     // Keep the shared transport options contiguous in their contract
     // order; reporting follows them without intercepting D-pad steps.
+    val tracksOption = onTracks?.let { tracks ->
+        PlayerOption(
+            Icons.Filled.ClosedCaption, "Audio and subtitles", "Subtitles",
+            transportModifier(PlayerControlId.Tracks).remoteAction("player:Tracks", "Audio and subtitles") {
+                tracks(TrackMenuOrigin.Companion)
+                RemoteOutcome.Applied
+            },
+            { tracks(TrackMenuOrigin.Local) },
+        )
+    }
+    val nextOption = onNextEpisode?.let { PlayerOption(Icons.Filled.SkipNext, "Next episode", "Next", onClick = it) }
     val options = buildList {
-        onTracks?.let { tracks ->
-            add(PlayerOption(
-                Icons.Filled.ClosedCaption, "Audio and subtitles", "Subtitles",
-                transportModifier(PlayerControlId.Tracks).remoteAction("player:Tracks", "Audio and subtitles") {
-                    tracks(TrackMenuOrigin.Companion)
-                    RemoteOutcome.Applied
-                },
-                { tracks(TrackMenuOrigin.Local) },
-            ))
-        }
+        tracksOption?.let(::add)
         onSettings?.let { add(PlayerOption(Icons.Filled.Tune, "Playback settings", "Settings", transportModifier(PlayerControlId.Settings), it)) }
         add(PlayerOption(Icons.Filled.Info, "Playback info", "Info", transportModifier(PlayerControlId.Info), onInfo))
         onPip?.let { add(PlayerOption(Icons.Filled.PictureInPictureAlt, "Picture in picture", "Mini", transportModifier(PlayerControlId.PictureInPicture), it)) }
     }
     val dockExtras = buildList {
-        onNextEpisode?.let { add(PlayerOption(Icons.Filled.SkipNext, "Next episode", "Next", onClick = it)) }
+        nextOption?.let(::add)
         onShowCompanion?.let { add(PlayerOption(Icons.Filled.VerticalSplit, "Show panel", "Panel", onClick = it)) }
     }
 
@@ -2261,7 +2375,7 @@ internal fun Controls(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            (options + dockExtras).forEach { option ->
+            (options + dockExtras + foldOptions).forEach { option ->
                 TvIconButton(onClick = option.onClick, modifier = option.modifier) {
                     Icon(option.icon, contentDescription = option.description, tint = Color.White)
                 }
@@ -2295,10 +2409,12 @@ internal fun Controls(
     }
 
     @Composable
-    fun Buttons(scale: Float = 1f, filled: Boolean = false) {
+    fun Buttons(scale: Float = 1f, filled: Boolean = false, compact: Boolean = false) {
+        SideEffect { transportCompact = compact }
         TransportButtons(
             scale = scale,
             filled = filled,
+            compact = compact,
             isPlaying = isPlaying,
             timelineAbove = durationMs > 0L,
             focus = resolvedFocus,
@@ -2319,12 +2435,18 @@ internal fun Controls(
         val report = PlayerOption(
             Icons.Filled.Flag, "Report a problem", "Report", Modifier.testTag("diagnostics-open"),
         ) { tv.plurx.app.diagnostics.openDiagnosticReport("playback", title, diagnosticGeneration) }
+        val switchInRow = pad != null && !pad.on && touchpadSwitchInRow(window.width - 48.dp, options.size + dockExtras.size + 1)
         DockedTransport(
             stage = stage,
             window = window,
             onClose = onClose,
             // A cover screen has room for the options beside the title only.
-            options = if (stage is PlayerStage.Cover) options else options + dockExtras + report,
+            options = when {
+                stage is PlayerStage.Cover -> options
+                pad?.on == true -> listOfNotNull(tracksOption, nextOption, touchpadSwitch(pad))
+                switchInRow -> options + dockExtras + report + touchpadSwitch(pad!!)
+                else -> options + dockExtras + report
+            },
             title = playerHeading(title, subtitle),
             heading = { modifier, wide ->
                 DockHeading(
@@ -2336,15 +2458,29 @@ internal fun Controls(
                     onClose = onClose,
                     modifier = modifier,
                     hasFacts = mediaFacts.isNotEmpty() || enhancementStatus != null || marquee && playbackMethod != null,
+                    action = pad?.takeIf { !it.on && !switchInRow }?.let(::touchpadSwitch),
                 ) {
-                    mediaFacts.forEach { if (marquee) tv.plurx.app.ui.QualityPill(it, VideoChrome.text) else MediaFactChip(it) }
+                    mediaFacts.forEach { if (marquee) tv.plurx.app.ui.QualityPill(it, VideoChrome.text) else MediaFactChip(it, ground = VideoChrome.background) }
                     if (marquee) playbackMethod?.let { tv.plurx.app.ui.PlaybackMethodBadge(it, playbackReasons, VideoChrome) }
                     enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, onViewJob = onViewJob) }
                 }
             },
             timeline = { Timeline(it) },
-            buttons = { Buttons(it, filled = true) },
+            buttons = { scale -> if (stage is PlayerStage.Cover) ButtonsBetween(foldOptions) { compact -> Buttons(scale, filled = true, compact = compact) } else Buttons(scale, filled = true) },
             notice = notice,
+            pad = pad?.takeIf { it.on }?.let { touch ->
+                { modifier ->
+                    TouchPad(
+                        positionMs, durationMs, pendingMs, isPlaying, onScrub, onScrubEnd, touch.onScrubCancel,
+                        onPlayPause, onSeekBack, onSeekForward, touch.brightness,
+                        transportModifier(PlayerControlId.PlayPause), modifier,
+                    )
+                }
+            },
+            thinTimeline = { ThinTimeline(positionMs, durationMs, pendingMs, it) },
+            preview = pendingMs?.takeIf { stage is PlayerStage.Tabletop }?.let { target ->
+                { modifier -> ScrubPreviewCard(target, positionMs, pad?.chapterAt?.invoke(target), modifier) }
+            },
         )
         return
     }
@@ -2357,7 +2493,7 @@ internal fun Controls(
                 onClose = onClose,
                 options = options,
                 timeline = { Timeline(it) },
-                buttons = { Buttons(it, filled = true) },
+                buttons = { scale -> ButtonsBetween(foldOptions) { compact -> Buttons(scale, filled = true, compact = compact) } },
                 notice = notice,
                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(VideoChrome.background),
             )
@@ -2396,7 +2532,7 @@ internal fun Controls(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    mediaFacts.forEach { fact -> MediaFactChip(fact) }
+                    mediaFacts.forEach { fact -> MediaFactChip(fact, ground = VideoChrome.background) }
                     enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, onViewJob = onViewJob) }
                 }
             }
@@ -2517,6 +2653,12 @@ private fun TransportButtons(
     scale: Float = 1f,
     /** In a dock the play button is the screen's one primary action and carries the accent. */
     filled: Boolean = false,
+    /**
+     * Too narrow for all five ([transportCompact]): the ±30 s skips are left
+     * out and their focus requesters move onto the ±10 s ones, so focus sent
+     * to a ±30 s skip (restored, or from the timeline) lands beside it.
+     */
+    compact: Boolean = false,
     isPlaying: Boolean,
     timelineAbove: Boolean,
     focus: PlayerControlFocus,
@@ -2528,7 +2670,7 @@ private fun TransportButtons(
     onSeekForward30: () -> Unit,
 ) {
     @Composable
-    fun modifier(control: PlayerControlId, size: Dp): Modifier = Modifier
+    fun modifier(control: PlayerControlId, size: Dp, standsIn: PlayerControlId? = null): Modifier = Modifier
         .remoteAction("player:${control.name}", when (control) { PlayerControlId.SkipBack30 -> "Back 30 seconds"; PlayerControlId.SkipBack -> "Back 10 seconds"; PlayerControlId.PlayPause -> if (isPlaying) "Pause" else "Play"; PlayerControlId.SkipForward -> "Forward 10 seconds"; PlayerControlId.SkipForward30 -> "Forward 30 seconds"; else -> "Playback control" }) {
             when (control) {
                 PlayerControlId.SkipBack30 -> onSeekBack30()
@@ -2542,6 +2684,7 @@ private fun TransportButtons(
         }
         .size(size)
         .focusRequester(focus.requester(control))
+        .then(standsIn?.let { Modifier.focusRequester(focus.requester(it)) } ?: Modifier)
         .focusProperties { up = if (timelineAbove) focus.timeline else FocusRequester.Cancel }
         .onFocusChanged { if (it.isFocused) onFocused(control) }
 
@@ -2551,7 +2694,7 @@ private fun TransportButtons(
         horizontalArrangement = Arrangement.spacedBy(8.dp * scale),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TvIconButton(onClick = onSeekBack30, modifier = modifier(PlayerControlId.SkipBack30, skip)) {
+        if (!compact) TvIconButton(onClick = onSeekBack30, modifier = modifier(PlayerControlId.SkipBack30, skip)) {
             SeekArrows(
                 count = 3,
                 backward = true,
@@ -2559,7 +2702,7 @@ private fun TransportButtons(
                 extent = arrows,
             )
         }
-        TvIconButton(onClick = onSeekBack, modifier = modifier(PlayerControlId.SkipBack, skip)) {
+        TvIconButton(onClick = onSeekBack, modifier = modifier(PlayerControlId.SkipBack, skip, PlayerControlId.SkipBack30.takeIf { compact })) {
             SeekArrows(
                 count = 2,
                 backward = true,
@@ -2579,7 +2722,7 @@ private fun TransportButtons(
                 modifier = Modifier.size((if (filled) 32.dp else 42.dp) * scale),
             )
         }
-        TvIconButton(onClick = onSeekForward, modifier = modifier(PlayerControlId.SkipForward, skip)) {
+        TvIconButton(onClick = onSeekForward, modifier = modifier(PlayerControlId.SkipForward, skip, PlayerControlId.SkipForward30.takeIf { compact })) {
             SeekArrows(
                 count = 2,
                 backward = false,
@@ -2587,7 +2730,7 @@ private fun TransportButtons(
                 extent = arrows,
             )
         }
-        TvIconButton(onClick = onSeekForward30, modifier = modifier(PlayerControlId.SkipForward30, skip)) {
+        if (!compact) TvIconButton(onClick = onSeekForward30, modifier = modifier(PlayerControlId.SkipForward30, skip)) {
             SeekArrows(
                 count = 3,
                 backward = false,
@@ -2612,6 +2755,8 @@ private fun PlayerSettings(
     retainOutput: Boolean,
     onRetainOutput: (Boolean, () -> Unit) -> Unit,
     onDismiss: () -> Unit,
+    /** The sleep timer and, on a foldable, Listen and the close preference. */
+    extra: @Composable ColumnScope.() -> Unit = {},
 ) {
     val preferences by vm.preferences.collectAsStateWithLifecycle()
     var retain by remember(retainOutput) { mutableStateOf(retainOutput) }
@@ -2672,6 +2817,7 @@ private fun PlayerSettings(
         if (retainFailed) {
             Text("Could not update this playback. Playback continues.", color = Muted, style = MaterialTheme.typography.labelMedium)
         }
+        extra()
     }
 }
 
@@ -2784,6 +2930,7 @@ private fun playerPlaybackInfo(
                 profile = it.video_profile?.takeIf(String::isNotBlank),
                 bitDepth = it.bit_depth?.takeIf { depth -> depth > 0 },
                 range = sourceDynamicRange(it) ?: it.hdr?.takeIf { hdr -> hdr.equals("sdr", ignoreCase = true) }?.let { "sdr" },
+                hdr10plus = it.hdr_format.equals("HDR10+", ignoreCase = true),
                 dolbyVisionProfile = it.dv_profile,
                 bitrateBps = it.bitrate?.takeIf { rate -> rate > 0 },
                 container = it.container,
@@ -2796,6 +2943,7 @@ private fun playerPlaybackInfo(
         sourceAudioTracks = sourceStreams.size,
         playerSize = pictureReadings(player.videoSize).playerSize,
         renderedRange = rendered,
+        deliveredHdr10Plus = controller.deliveredHdr10Plus,
         streamPixelAspect = pictureReadings(player.videoSize).streamPixelAspect,
         // What the player decodes, once it has reported a format. Not the
         // plan's track label: that names the source track, and before the

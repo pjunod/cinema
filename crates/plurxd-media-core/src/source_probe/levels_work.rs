@@ -84,6 +84,15 @@ impl LevelsTask {
             *after = 0;
             return Ok(None);
         };
+        if !state
+            .store
+            .scans_behind_subtitles(&[file.id], &state.node_id, super::now_ms())
+            .await?
+            .is_empty()
+        {
+            *after = file.id;
+            return Ok(None);
+        }
         let Some(probe_pipeline) = plurx_core::scan::probe::pipeline_digest().await else {
             return Ok(None);
         };
@@ -570,6 +579,7 @@ pub async fn the_levels_read_is_admitted_and_releases_its_admission<A>(
                     bl_compat_id: Some(1),
                     rpu_present: Some(true),
                     el_present: Some(false),
+                    in_band_only: false,
                 },
                 raw_json: Some(r#"{"streams":[{"index":0,"codec_type":"video"}]}"#.into()),
                 ..Default::default()

@@ -53,6 +53,12 @@ pub enum ControlCommand {
         lines: u16,
     },
     ValidateInstallation,
+    /// Stop the server cleanly and remove a native macOS installation.
+    /// The library, configuration and logs stay.
+    Uninstall {
+        #[arg(long)]
+        confirm_interruption: bool,
+    },
     /// Explicit root-authorized local source packages, independently of signed releases.
     SourceInstall {
         #[arg(long)]
@@ -270,6 +276,12 @@ pub fn control_entry() -> i32 {
         Ok(i) => i,
         Err(e) => return emit(Err(e)),
     };
+    if cli.installation.is_some() && matches!(cli.command, ControlCommand::Uninstall { .. }) {
+        return emit(Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "uninstall removes only the default installation record",
+        )));
+    }
     if needs_authority(&cli.command) && installation::native_uid() != i.owner_uid {
         if cli.installation.is_some() {
             return emit(Err(Error::new(
@@ -376,6 +388,7 @@ pub fn helper_entry() -> i32 {
         ControlCommand::Bootstrap { .. }
             | ControlCommand::ValidateInstallation
             | ControlCommand::SourceInstall { .. }
+            | ControlCommand::Uninstall { .. }
     ) {
         return emit(Err(Error::new(
             ErrorCode::AuthorizationDenied,
@@ -500,6 +513,15 @@ pub fn execute(i: &InstallationV1, command: ControlCommand) -> Result<ControlRes
         ControlCommand::Logs { lines } => {
             let (lines, truncated) = supervisor::logs(i, lines as usize)?;
             Ok(ControlResultV1::Logs { lines, truncated })
+        }
+        ControlCommand::Uninstall {
+            confirm_interruption: false,
+        } => Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "explicit --confirm-interruption required",
+        )),
+        ControlCommand::Uninstall { .. } => {
+            crate::uninstall::uninstall(i, &installation::default_record()?)
         }
         ControlCommand::ValidateInstallation => {
             i.validate()?;
