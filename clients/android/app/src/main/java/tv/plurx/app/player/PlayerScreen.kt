@@ -2402,10 +2402,11 @@ internal fun Controls(
     }
 
     @Composable
-    fun Buttons(scale: Float = 1f, filled: Boolean = false) {
+    fun Buttons(scale: Float = 1f, filled: Boolean = false, compact: Boolean = false) {
         TransportButtons(
             scale = scale,
             filled = filled,
+            compact = compact,
             isPlaying = isPlaying,
             timelineAbove = durationMs > 0L,
             focus = resolvedFocus,
@@ -2457,7 +2458,7 @@ internal fun Controls(
                 }
             },
             timeline = { Timeline(it) },
-            buttons = { if (stage is PlayerStage.Cover) ButtonsBetween(foldOptions) { Buttons(it, filled = true) } else Buttons(it, filled = true) },
+            buttons = { scale -> if (stage is PlayerStage.Cover) ButtonsBetween(foldOptions) { compact -> Buttons(scale, filled = true, compact = compact) } else Buttons(scale, filled = true) },
             notice = notice,
             pad = pad?.takeIf { it.on }?.let { touch ->
                 { modifier ->
@@ -2484,7 +2485,7 @@ internal fun Controls(
                 onClose = onClose,
                 options = options,
                 timeline = { Timeline(it) },
-                buttons = { ButtonsBetween(foldOptions) { Buttons(it, filled = true) } },
+                buttons = { scale -> ButtonsBetween(foldOptions) { compact -> Buttons(scale, filled = true, compact = compact) } },
                 notice = notice,
                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(VideoChrome.background),
             )
@@ -2644,6 +2645,12 @@ private fun TransportButtons(
     scale: Float = 1f,
     /** In a dock the play button is the screen's one primary action and carries the accent. */
     filled: Boolean = false,
+    /**
+     * Too narrow for all five ([transportCompact]): the ±30 s skips are left
+     * out and their focus requesters move onto the ±10 s ones, so focus sent
+     * to a ±30 s skip (restored, or from the timeline) lands beside it.
+     */
+    compact: Boolean = false,
     isPlaying: Boolean,
     timelineAbove: Boolean,
     focus: PlayerControlFocus,
@@ -2655,7 +2662,7 @@ private fun TransportButtons(
     onSeekForward30: () -> Unit,
 ) {
     @Composable
-    fun modifier(control: PlayerControlId, size: Dp): Modifier = Modifier
+    fun modifier(control: PlayerControlId, size: Dp, standsIn: PlayerControlId? = null): Modifier = Modifier
         .remoteAction("player:${control.name}", when (control) { PlayerControlId.SkipBack30 -> "Back 30 seconds"; PlayerControlId.SkipBack -> "Back 10 seconds"; PlayerControlId.PlayPause -> if (isPlaying) "Pause" else "Play"; PlayerControlId.SkipForward -> "Forward 10 seconds"; PlayerControlId.SkipForward30 -> "Forward 30 seconds"; else -> "Playback control" }) {
             when (control) {
                 PlayerControlId.SkipBack30 -> onSeekBack30()
@@ -2669,6 +2676,7 @@ private fun TransportButtons(
         }
         .size(size)
         .focusRequester(focus.requester(control))
+        .then(standsIn?.let { Modifier.focusRequester(focus.requester(it)) } ?: Modifier)
         .focusProperties { up = if (timelineAbove) focus.timeline else FocusRequester.Cancel }
         .onFocusChanged { if (it.isFocused) onFocused(control) }
 
@@ -2678,7 +2686,7 @@ private fun TransportButtons(
         horizontalArrangement = Arrangement.spacedBy(8.dp * scale),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TvIconButton(onClick = onSeekBack30, modifier = modifier(PlayerControlId.SkipBack30, skip)) {
+        if (!compact) TvIconButton(onClick = onSeekBack30, modifier = modifier(PlayerControlId.SkipBack30, skip)) {
             SeekArrows(
                 count = 3,
                 backward = true,
@@ -2686,7 +2694,7 @@ private fun TransportButtons(
                 extent = arrows,
             )
         }
-        TvIconButton(onClick = onSeekBack, modifier = modifier(PlayerControlId.SkipBack, skip)) {
+        TvIconButton(onClick = onSeekBack, modifier = modifier(PlayerControlId.SkipBack, skip, PlayerControlId.SkipBack30.takeIf { compact })) {
             SeekArrows(
                 count = 2,
                 backward = true,
@@ -2706,7 +2714,7 @@ private fun TransportButtons(
                 modifier = Modifier.size((if (filled) 32.dp else 42.dp) * scale),
             )
         }
-        TvIconButton(onClick = onSeekForward, modifier = modifier(PlayerControlId.SkipForward, skip)) {
+        TvIconButton(onClick = onSeekForward, modifier = modifier(PlayerControlId.SkipForward, skip, PlayerControlId.SkipForward30.takeIf { compact })) {
             SeekArrows(
                 count = 2,
                 backward = false,
@@ -2714,7 +2722,7 @@ private fun TransportButtons(
                 extent = arrows,
             )
         }
-        TvIconButton(onClick = onSeekForward30, modifier = modifier(PlayerControlId.SkipForward30, skip)) {
+        if (!compact) TvIconButton(onClick = onSeekForward30, modifier = modifier(PlayerControlId.SkipForward30, skip)) {
             SeekArrows(
                 count = 3,
                 backward = false,
