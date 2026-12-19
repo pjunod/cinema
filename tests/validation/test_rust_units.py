@@ -865,6 +865,17 @@ class CompileWorkflowContractTests(unittest.TestCase):
                       archive.split("      - name:", 1)[0])
         self.assertIn(f"cargo metadata --locked --format-version 1 {lane}", self.lane)
 
+    def test_the_merge_base_listing_selects_the_features_its_run_does(self):
+        step = self.lane.split("      - name: Run the failing tests at the merge-base and classify them\n", 1)[1]
+        step = step.split("\n      - ", 1)[0]
+        self.assertIn("features=(--features plurxd/cluster)", step)
+        self.assertEqual(step.count('cargo nextest list --locked --workspace --exclude plurx-cluster-check '
+                                    '"${features[@]}"'), 1)
+        self.assertEqual(step.count('cargo nextest run --locked --workspace --exclude plurx-cluster-check '
+                                    '"${features[@]}"'), 1)
+        self.assertLess(step.index("features=()"), step.index("cargo nextest list"))
+        self.assertEqual(ru.LANE_FEATURES, ("plurxd/cluster",))
+
     def test_workspace_receipts_do_not_use_the_fallback_compiler_cache(self):
         step = self.compile.split("        id: compiler-cache\n", 1)[1].split("        run: |", 1)[0]
         self.assertIn("inputs.units_scope != 'workspace' && steps.cargo-cache.outputs.compiler-cache-dir", step)
