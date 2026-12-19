@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.cover-transport-narrow"
+commits = ["cca1b04f1b5233ec4cb5cf1b0b812b0038d8cb74"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerStage.kt"
+source_anchor = "internal fun transportCompact("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/NightViewsLayoutTest.kt"
+test_anchor = "fun coverTransportOnAnUprightCover()"
