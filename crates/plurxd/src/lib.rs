@@ -369,8 +369,6 @@ enum Command {
 
 #[derive(Subcommand)]
 enum SharingCommand {
-    /// Fixed host-installer compatibility probe; no credentials or mutations.
-    HostCapabilities,
     /// Create an owner-only node key and certificate; refuse existing identity files.
     InitTls {
         #[arg(long)]
@@ -645,12 +643,6 @@ async fn dispatch(
     }
     match command {
         Command::Run => run(config).await,
-        Command::Sharing {
-            command: SharingCommand::HostCapabilities,
-        } => {
-            println!("{{\"schema_version\":1,\"managed_host_egress_guard\":true}}");
-            Ok(())
-        }
         Command::Sharing {
             command:
                 SharingCommand::QualifyStart {

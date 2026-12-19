@@ -13484,13 +13484,13 @@ async fn sharing_connection_probe_reports_failure_preserves_consent_and_does_not
     state.sharing = Arc::new(crate::sharing::SharingManager::new(
         state.sharing.key.clone(),
         crate::test_temp_path(format!("sharing-probe-{}", uuid::Uuid::new_v4())),
-        SharingNetworkConfig {
-            // Missing host custody must fail closed rather than using an
-            // ordinary network route, on every test host.
-            require_host_egress_guard: true,
-            ..Default::default()
-        },
+        SharingNetworkConfig::default(),
     ));
+    // An own node that is not ready must fail closed rather than using an
+    // ordinary network route, on every test host.
+    state
+        .sharing
+        .observe_own_node(crate::test_temp_path("sharing-probe-node.sock"));
     let app = router(state.clone());
     let admin = setup_admin(&app).await;
     let invitation = Invitation {
