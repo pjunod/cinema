@@ -3116,10 +3116,16 @@ fn compatible_hdr_base_override_refuses_a_base_that_cannot_be_delivered() {
     p5.dolby_vision.profile = Some(5);
     p5.dolby_vision.bl_compat_id = Some(0);
     let mut decision = q.decide(&p5, &render, NOW_MS);
-    let before = (decision.preserve_dolby_vision, decision.delivered_dynamic_range);
+    let before = (
+        decision.preserve_dolby_vision,
+        decision.delivered_dynamic_range,
+    );
     apply_compatible_hdr_base(&mut decision, &p5, &render, true);
     assert_eq!(
-        (decision.preserve_dolby_vision, decision.delivered_dynamic_range),
+        (
+            decision.preserve_dolby_vision,
+            decision.delivered_dynamic_range
+        ),
         before
     );
     assert!(decision
@@ -3135,5 +3141,8 @@ fn compatible_hdr_base_override_refuses_a_base_that_cannot_be_delivered() {
         ..render
     };
     apply_compatible_hdr_base(&mut decision, &hybrid, &unstrippable, true);
-    assert!(decision.preserve_dolby_vision, "a copy this node cannot strip");
+    assert!(
+        decision.preserve_dolby_vision,
+        "a copy this node cannot strip"
+    );
 }
