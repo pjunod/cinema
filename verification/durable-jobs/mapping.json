@@ -331,7 +331,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/hiqlite.rs:3585",
         "scope": "item",
         "item": "impl HiqliteAuthStore > fn migrate_schema",
-        "item_sha256": "dea62b393188f36e84106c2c04424e2d441b8a1a203af4aa1060b4aa0999a7fd"
+        "item_sha256": "f7a4cc9c0787d6eaaf383bffe73b4c1a992f60ac8eb7eb12c912acdaa50b3c02"
       },
       {
         "anchor": "impl QueueSql for HiqliteAuthStore {",
@@ -587,7 +587,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/sqlite/mod.rs:1267",
         "scope": "item",
         "item": "const MIGRATIONS",
-        "item_sha256": "d31e3b81c6a1d58ed993387a0692493dbc599e1ab8d803e3ef8e2e7883e470ea"
+        "item_sha256": "3b3d0193d9f6cfcc5e83f6dc6a8cb5892b219fc4cb4bd7d9bd740ae755fe259a"
       },
       {
         "anchor": "async fn insert_item_fenced(",
@@ -1755,7 +1755,7 @@
         "table": "subtitle audio finish capacity ranking",
         "scope": "item",
         "item": "macro_rules! finish_slots",
-        "item_sha256": "b336f50a11a418e4642b5741e2eb5cda6556e6ec06e576d8c6993855ec717b6c"
+        "item_sha256": "cfacb1df62cf6415b17d63620d3068de79915c7c8c25d010b3f43a4b6ada4793"
       },
       {
         "anchor": "macro_rules! finish_has_slot {",
