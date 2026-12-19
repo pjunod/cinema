@@ -164,7 +164,7 @@ async fn reap_owned(child: &mut Child) -> ExitStatus {
                 // a measurement, the node's FEL reconstruction slot and the
                 // title job's extension) until this child is waited. Logged
                 // once, then every minute, not on every retry.
-                if failures % 600 == 0 {
+                if failures.is_multiple_of(600) {
                     tracing::error!(%error, failures, "FEL group child join failed; retaining the group's owner and what it holds");
                 }
                 failures = failures.saturating_add(1);
