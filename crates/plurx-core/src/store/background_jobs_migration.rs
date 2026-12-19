@@ -348,6 +348,300 @@ mod tests {
         );
     }
 
+    #[test]
+    fn admission_dedupe_seeks_active_key_and_preserves_legacy_fallback() {
+        let (_directory, _path, connection) = legacy_database();
+        connection
+            .execute_batch(
+                "INSERT INTO background_jobs
+                    (id, kind, payload_version, payload_json, dedupe_key, priority, state,
+                     not_before_ms, created_at_ms, updated_at_ms)
+                 VALUES
+                    ('active', 'fragment_index_build', 1, '{}', 'shared', 0, 'queued', 0, 1, 1),
+                    ('7', 'fragment_index_build', 1, '{}', 'shared', 0, 'failed', 0, 2, 2),
+                    ('mapped-a', 'fragment_index_build', 1, '{}', 'shared', 0, 'failed', 0, 3, 3),
+                    ('mapped-b', 'fragment_index_build', 1, '{}', 'shared', 0, 'cancelled', 0, 3, 3),
+                    ('wrong', 'fragment_index_build', 1, '{}', 'other', 0, 'failed', 0, 4, 4),
+                    ('pending', 'fragment_index_build', 1, '{}', 'shared', 0, 'failed', 0, 4, 4),
+                    ('wrong-kind', 'transcode_prepare', 1, '{}', 'shared', 0, 'failed', 0, 4, 4);
+                 INSERT INTO background_job_legacy (legacy_key, kind, snapshot_json, state, job_id)
+                 VALUES
+                    ('a', 'fragment_index_build', json_object('cache_key', 7), 'materialized', 'mapped-a'),
+                    ('a-duplicate', 'fragment_index_build', json_object('cache_key', 7), 'materialized', 'mapped-a'),
+                    ('b', 'fragment_index_build', json_object('cache_key', 7), 'materialized', 'mapped-b'),
+                    ('wrong', 'fragment_index_build', json_object('cache_key', 7), 'materialized', 'wrong'),
+                    ('pending', 'fragment_index_build', json_object('cache_key', 7), 'awaiting_import', 'pending'),
+                    ('wrong-kind', 'transcode_prepare', json_object('cache_key', 7), 'materialized', 'wrong-kind'),
+                    ('null', 'fragment_index_build', json_object('cache_key', 7), 'materialized', NULL);",
+            )
+            .expect("dedupe fixture");
+        let (snapshot, _) = ENQUEUE_SQL
+            .split_once("\n), active AS MATERIALIZED")
+            .expect("enqueue snapshot");
+        let sql = format!("{snapshot}\n) SELECT keyed_job FROM snapshot");
+        let mut statement = connection.prepare(&sql).expect("keyed job lookup");
+        let mut chosen = |body: &serde_json::Value| {
+            statement.reset_status(rusqlite::StatementStatus::VmStep);
+            let id: Option<String> = statement
+                .query_row([body.to_string()], |row| row.get(0))
+                .expect("chosen job");
+            (id, statement.get_status(rusqlite::StatementStatus::VmStep))
+        };
+        let ordinary = json!({"id": 7, "dedupe_key": "shared", "payload": {"cache_key": 7}});
+        let explicit_null = json!({
+            "id": 7, "dedupe_key": "shared", "payload": {"cache_key": 7}, "legacy_key": null
+        });
+        let legacy = json!({
+            "id": "mapped-b", "dedupe_key": "shared", "payload": {"cache_key": 7}, "legacy_key": "old"
+        });
+        for body in [&ordinary, &explicit_null, &legacy] {
+            assert_eq!(chosen(body).0.as_deref(), Some("active"));
+        }
+        connection
+            .execute("DELETE FROM background_jobs WHERE id = 'active'", [])
+            .expect("remove active job");
+        let miss = chosen(&ordinary);
+        assert_eq!(miss.0, None);
+        let fallback = chosen(&legacy);
+        assert_eq!(fallback.0.as_deref(), Some("mapped-a"));
+        assert_eq!(chosen(&explicit_null).0.as_deref(), Some("mapped-a"));
+        let mut requested = explicit_null.clone();
+        requested["payload"]["cache_key"] = json!("7");
+        assert_eq!(chosen(&requested).0.as_deref(), Some("7"));
+        requested["id"] = json!(null);
+        assert_eq!(chosen(&requested).0, None);
+
+        let mut explain = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("dedupe plan");
+        let plan = explain
+            .query_map(["{}"], |row| row.get::<_, String>(3))
+            .expect("plan rows")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("plan");
+        assert!(
+            plan.iter().any(|step| step
+                .contains("SEARCH background_jobs USING INDEX background_jobs_active_key")),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter().any(|step| step
+                .contains("SEARCH background_jobs USING INDEX sqlite_autoindex_background_jobs_1")),
+            "{plan:?}"
+        );
+
+        connection
+            .execute_batch(
+                "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n < 1024)
+                 INSERT INTO background_jobs
+                    (id, kind, payload_version, payload_json, dedupe_key, priority, state,
+                     not_before_ms, created_at_ms, updated_at_ms)
+                 SELECT 'unrelated:' || n, 'fragment_index_build', 1, '{}', 'other', 0,
+                    'succeeded', 0, n, n FROM rows;",
+            )
+            .expect("unrelated terminal jobs");
+        assert_eq!(chosen(&ordinary), miss);
+        assert_eq!(chosen(&legacy), fallback);
+    }
+
+    #[test]
+    fn cache_repair_requires_the_latest_job_across_kinds() {
+        use crate::store::background_jobs::CACHE_REPAIR_PREDECESSOR_SQL;
+        use rusqlite::{OptionalExtension, StatementStatus};
+
+        let (_directory, _path, connection) = legacy_database();
+        let seed = |id: &str, kind: &str, state: &str, created_at: i64| {
+            connection
+                .execute(
+                    "INSERT INTO background_jobs
+                        (id, kind, payload_version, payload_json, dedupe_key, priority, state,
+                         not_before_ms, created_at_ms, updated_at_ms, result_ref)
+                     VALUES (?1, ?2, 1, '{}', 'shared', 0, ?3, 0, ?4, ?4, '{}')",
+                    rusqlite::params![id, kind, state, created_at],
+                )
+                .expect("seed retained job");
+        };
+        let guard_start = "WHEN json_type(body, '$.cache_repair_of') IS NOT NULL AND NOT EXISTS (";
+        let (_, rest) = ENQUEUE_SQL
+            .split_once(guard_start)
+            .expect("cache-repair guard");
+        let (guard, _) = rest.split_once(" THEN 'no_demand'").expect("guard verdict");
+        let guard_sql = format!(
+            "WITH input AS (SELECT json($1) AS body)
+             SELECT CASE {guard_start}{guard} THEN 0 ELSE 1 END FROM input"
+        );
+        let has_statistics: bool = connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_stat1')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("fixture statistics");
+        assert!(!has_statistics);
+        let mut advisory = connection
+            .prepare(CACHE_REPAIR_PREDECESSOR_SQL)
+            .expect("advisory query");
+        let mut guard = connection
+            .prepare(&guard_sql)
+            .expect("replicated guard query");
+        let mut check = |id: &str, key: &str, expected: bool| {
+            let body = json!({"cache_repair_of": id, "dedupe_key": key}).to_string();
+            advisory.reset_status(StatementStatus::VmStep);
+            guard.reset_status(StatementStatus::VmStep);
+            let predecessor: Option<String> = advisory
+                .query_row([&body], |row| row.get(0))
+                .optional()
+                .expect("advisory predecessor");
+            assert_eq!(
+                predecessor.map(|result| serde_json::from_str::<serde_json::Value>(&result)
+                    .expect("predecessor JSON")["id"]
+                    .clone()),
+                expected.then(|| json!(id))
+            );
+            let accepted: bool = guard
+                .query_row([&body], |row| row.get(0))
+                .expect("replicated guard");
+            assert_eq!(accepted, expected, "cache repair of {id} for {key}");
+            (
+                advisory.get_status(StatementStatus::VmStep),
+                guard.get_status(StatementStatus::VmStep),
+            )
+        };
+        check("transcode-b", "shared", false);
+        seed("transcode-b", "transcode_prepare", "succeeded", 10);
+        seed("transcode-a", "transcode_prepare", "failed", 10);
+        seed("z-artwork", "artwork_fetch", "succeeded", 9);
+        check("transcode-b", "shared", true);
+        check("transcode-b", "missing", false);
+
+        seed("z-fragment", "fragment_index_build", "failed", 10);
+        check("transcode-b", "shared", false);
+        seed("transcode-c", "transcode_prepare", "succeeded", 11);
+        let before = check("transcode-c", "shared", true);
+        connection.execute_batch(
+            "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n < 8000)
+             INSERT INTO background_jobs
+                (id, kind, payload_version, payload_json, dedupe_key, priority, state,
+                 not_before_ms, created_at_ms, updated_at_ms)
+             SELECT 'unrelated:' || n, 'artwork_fetch', 1, '{}', 'other', 0, 'succeeded', 0, n, n
+             FROM rows;"
+        ).expect("unrelated retained history");
+        let after = check("transcode-c", "shared", true);
+        assert!(
+            after.0 <= before.0 + 8 && after.1 <= before.1 + 8,
+            "adding unrelated history grew the repair lookup from {before:?} to {after:?} VM steps"
+        );
+        seed("transcode-d", "transcode_prepare", "failed", 11);
+        check("transcode-c", "shared", false);
+
+        for sql in [CACHE_REPAIR_PREDECESSOR_SQL, &guard_sql] {
+            let mut explain = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("repair query plan");
+            let plan = explain
+                .query_map(["{}"], |row| row.get::<_, String>(3))
+                .expect("plan rows")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("plan details");
+            assert!(
+                plan.iter().any(
+                    |step| step.contains("SEARCH background_jobs") && step.contains("(kind>?)")
+                ),
+                "{plan:?}"
+            );
+            assert!(
+                plan.iter().any(
+                    |step| step.contains("background_jobs_later_run (kind=? AND dedupe_key=?)")
+                ),
+                "{plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_hydrate_retry_seeks_keys_and_checks_full_uris() {
+        let start =
+            "AND json_extract(body, '$.payload.kind') = 'artifact_hydrate' AND NOT EXISTS (";
+        let (_, rest) = ENQUEUE_SQL.split_once(start).expect("artifact retry guard");
+        let (probe, _) = rest
+            .split_once(") THEN 'source_changed'")
+            .expect("guard verdict");
+        let sql =
+            format!("WITH input AS (SELECT json($1) AS body) SELECT EXISTS ({probe}) FROM input");
+        for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+            let connection = rusqlite::Connection::open_in_memory().expect("retry fixture");
+            connection
+                .execute_batch(&format!(
+                    "PRAGMA encoding = '{encoding}';
+                     CREATE TABLE files(id INTEGER PRIMARY KEY, size INTEGER, mtime INTEGER);
+                     CREATE TABLE cluster_fragment_index_artifacts(
+                       cache_key TEXT PRIMARY KEY, file_id INTEGER, source_size INTEGER, source_mtime INTEGER
+                     ) STRICT;
+                     CREATE TABLE background_artwork_locations(artifact_key TEXT PRIMARY KEY) STRICT;
+                     CREATE TABLE background_transcode_artifacts(
+                       recipe_hash TEXT, manifest_digest TEXT, file_id INTEGER, source_size INTEGER, source_mtime INTEGER
+                     ) STRICT;
+                     INSERT INTO files VALUES (1, 100, 100);"
+                ))
+                .expect("retry fixture schema");
+            connection
+                .execute(
+                    "INSERT INTO cluster_fragment_index_artifacts VALUES (?1, 1, 100, 100)",
+                    ["é\0fragment"],
+                )
+                .expect("fragment");
+            connection
+                .execute(
+                    "INSERT INTO background_artwork_locations VALUES (?1)",
+                    ["é\0artwork"],
+                )
+                .expect("artwork");
+            let accepts = |uri: &str| {
+                connection
+                    .query_row(
+                        &sql,
+                        [json!({"payload": {"artifact_key": uri}}).to_string()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .expect("artifact retry verdict")
+            };
+            assert!(accepts("fragment:é\0fragment"), "{encoding}");
+            assert!(accepts("artwork:é\0artwork"), "{encoding}");
+            for mismatched in [
+                "FRAGMENT:é\0fragment",
+                "ARTWORK:é\0artwork",
+                "artwork:é",
+                "fragment:é",
+                "artwork:é\0fragment",
+            ] {
+                assert!(!accepts(mismatched), "{encoding}: {mismatched:?}");
+            }
+            connection
+                .execute("UPDATE files SET mtime = 101", [])
+                .expect("replace fragment source");
+            assert!(!accepts("fragment:é\0fragment"), "{encoding}");
+
+            let mut explain = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("artifact retry plan");
+            let plan = explain
+                .query_map(["{}"], |row| row.get::<_, String>(3))
+                .expect("plan rows")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("plan");
+            for index in [
+                "sqlite_autoindex_cluster_fragment_index_artifacts_1",
+                "sqlite_autoindex_background_artwork_locations_1",
+            ] {
+                assert!(
+                    plan.iter()
+                        .any(|step| step.contains(index) && step.contains("SEARCH artifact")),
+                    "{encoding}: {plan:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn migration_overflow_retains_all_accepted_work_until_capacity_frees() {
         let (_directory, path, connection) = legacy_database();

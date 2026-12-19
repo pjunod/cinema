@@ -258,6 +258,7 @@ impl SubtitleSegmentSource for WindowFixtureSubtitleSource {
             dir,
             file,
             index,
+            None,
             move |tmp, _, _| async move {
                 runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 started.add_permits(1);
@@ -296,6 +297,7 @@ impl SubtitleSegmentSource for WindowFixtureSubtitleSource {
             index,
             anchor_seconds,
             window_seconds,
+            None,
             move |tmp, _, _, anchor_seconds, _| async move {
                 runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let now = live.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -1284,6 +1286,7 @@ mod seek_coalescing {
                     0,
                     anchor,
                     WINDOW_SECONDS,
+                    None,
                     move |_tmp, _, _, _, _| async move {
                         runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         started.add_permits(1);
@@ -1413,6 +1416,7 @@ mod seek_coalescing {
                     0,
                     anchor,
                     WINDOW_SECONDS,
+                    None,
                     move |_tmp, _, _, _, _| async move {
                         started.add_permits(1);
                         hold.acquire().await.expect("hold").forget();
@@ -1501,6 +1505,7 @@ mod seek_coalescing {
                     0,
                     anchor,
                     WINDOW_SECONDS,
+                    None,
                     move |_tmp, _, _, _, _| async move {
                         runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         hold.acquire().await.expect("hold").forget();
@@ -2622,6 +2627,7 @@ async fn staging_route_with_recovery_on(
         prior_kbps: None,
         delivered_dynamic_range: Some("sdr".to_owned()),
         delivered_dolby_vision_profile: None,
+        delivered_hdr10plus: None,
         control: crate::playback_control::ControlBootstrap::new(
             &session_id,
             &incarnation_id,

@@ -263,23 +263,27 @@ jobs:
     name: "Rust units shard ${{ matrix.shard }}"
     needs: rust_units_archive
     if: github.server_url != 'https://github.com' && (needs.rust_units_archive.outputs.shards != '[]')
-    # Each shard in a fresh one-job CI Fleet Firecracker VM (3 vCPU, 9 GiB)
+    # Each shard in a fresh one-job CI Fleet Firecracker VM (2 vCPU, 6 GiB)
     # on the non-voter slots the shards policy lists, not on the shared
     # `general` pool: sixteen shards a lane there queued behind every other
     # general job and ran up to 55 minutes on its slowest hosts. The guest
     # gives the container the VM's vCPUs and its memory less 2 GiB, which the
-    # options and the bounds check below say again.
+    # options and the bounds check below say again. Sized from 755 shard VM
+    # receipts (2026-12-17): two test threads used 1.06 cores on average
+    # (p95 1.75) of the 3 vCPU granted, and the guest's peak use was at most
+    # 2.3 GiB of 9 GiB. The grant is charged whole against the worker's
+    # budget, so the old size held a third of the shards a worker could run.
     runs-on: [ci-fleet-plurx-shards-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7168m --memory-swap 7168m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096
+      options: --memory 4096m --memory-swap 4096m --cpus 2 --cpuset-cpus 0-1 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     defaults:
       run:
         shell: bash
-    # About 700 tests: 10 to 16 minutes of tests on 3 whole vCPUs, plus two
+    # About 700 tests: 10 to 16 minutes of tests on two threads, plus two
     # minutes to fetch the archive. The rest is room for one hung test,
     # which nextest ends after 20 minutes (docs/ci/RUST-UNIT-FANOUT.md §8).
     timeout-minutes: 90
@@ -307,7 +311,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=7516192768 memory.swap.max=0 'cpu.max=300000 100000' cpuset.cpus.effective=0-2 pids.max=4096; do
+          for limit in memory.max=4294967296 memory.swap.max=0 'cpu.max=200000 100000' cpuset.cpus.effective=0-1 pids.max=4096; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"
