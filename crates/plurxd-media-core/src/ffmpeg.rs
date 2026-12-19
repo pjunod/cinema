@@ -1236,7 +1236,7 @@ async fn held_source_packet_probe(
     result
 }
 
-async fn brokered_packet_probe_output(
+pub(crate) async fn brokered_packet_probe_output(
     command: &mut tokio::process::Command,
     timeout: Duration,
     cap: usize,

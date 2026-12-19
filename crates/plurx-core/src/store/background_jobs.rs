@@ -1821,6 +1821,7 @@ pub enum JobKind {
     EncodedOutputPrepare,
     FragmentIndexBuild,
     SplitTrueHdPrepare,
+    AudioPacketPrepare,
     /// Canonical publication consumes verified bytes, never original media.
     FragmentIndexPublish,
     ArtifactHydrate,
@@ -1859,6 +1860,7 @@ impl JobKind {
             | Self::EncodedOutputPrepare
             | Self::FragmentIndexBuild
             | Self::SplitTrueHdPrepare
+            | Self::AudioPacketPrepare
             | Self::FragmentIndexPublish
             | Self::ArtifactHydrate
             | Self::SubtitleTranscribe
@@ -2061,6 +2063,15 @@ pub enum JobPayload {
         source_mtime: i64,
         source_object_version: String,
         demand_key: String,
+        target_node_id: String,
+    },
+    AudioPacketPrepare {
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        source_object_version: String,
+        demand_key: String,
+        contract: String,
         target_node_id: String,
     },
     /// Engine provenance never participates in contract identity or dedupe.
@@ -2294,6 +2305,7 @@ impl JobPayload {
             Self::CopyOutputPrepare { .. } => JobKind::CopyOutputPrepare,
             Self::TranscodePrepare { .. } => JobKind::TranscodePrepare,
             Self::FragmentIndexBuild { .. } => JobKind::FragmentIndexBuild,
+            Self::AudioPacketPrepare { .. } => JobKind::AudioPacketPrepare,
             Self::SplitTrueHdPrepare { .. } => JobKind::SplitTrueHdPrepare,
             Self::FragmentIndexPublish { .. } => JobKind::FragmentIndexPublish,
             Self::ArtifactHydrate { .. } => JobKind::ArtifactHydrate,
@@ -2324,7 +2336,8 @@ impl JobPayload {
             Self::FragmentIndexPublish { origin_node_id, .. } => Some(origin_node_id),
             Self::EncodedOutputPrepare { intent, .. } => Some(&intent.target_node_id),
             Self::CopyOutputPrepare { intent, .. } => Some(&intent.target_node_id),
-            Self::SplitTrueHdPrepare { target_node_id, .. }
+            Self::AudioPacketPrepare { target_node_id, .. }
+            | Self::SplitTrueHdPrepare { target_node_id, .. }
             | Self::ArtifactHydrate { target_node_id, .. }
             | Self::ArtifactVerify { target_node_id, .. }
             | Self::SubtitleModelOperation { target_node_id, .. }
@@ -2445,6 +2458,27 @@ impl JobPayload {
                     && digest(source_sha256)
                     && digest(cache_key)
                     && digest(pipeline_digest)
+            }
+            Self::AudioPacketPrepare {
+                contract,
+                file_id,
+                source_size,
+                source_object_version,
+                demand_key,
+                target_node_id,
+                ..
+            } => {
+                *file_id > 0
+                    && !contract.is_empty()
+                    && contract.len() <= 4096
+                    && *source_size > 0
+                    && !source_object_version.is_empty()
+                    && source_object_version.len() <= 4096
+                    && !source_object_version
+                        .bytes()
+                        .any(|byte| byte.is_ascii_control())
+                    && digest(demand_key)
+                    && identifier(target_node_id)
             }
             Self::SplitTrueHdPrepare {
                 file_id,
@@ -3501,27 +3535,55 @@ RETURNING result_json
 
 /// The same source on multiple storage-serving nodes owns a separate
 /// derived soundtrack cache on each node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SoundtrackProof {
+    TrueHd,
+    Packets,
+}
+impl SoundtrackProof {
+    fn kind(self) -> JobKind {
+        match self {
+            Self::TrueHd => JobKind::SplitTrueHdPrepare,
+            Self::Packets => JobKind::AudioPacketPrepare,
+        }
+    }
+    pub fn key(self, demand: &str, node: &str) -> String {
+        let prefix = match self {
+            Self::TrueHd => "split-truehd",
+            Self::Packets => "audio-packets",
+        };
+        use sha2::{Digest, Sha256};
+        format!(
+            "{prefix}:{}",
+            hex::encode(Sha256::digest(format!("{demand}:{node}")))
+        )
+    }
+    fn tag(self) -> &'static str {
+        match self {
+            Self::TrueHd => "thd1",
+            Self::Packets => "pkt1",
+        }
+    }
+}
 pub fn split_truehd_job_key(demand: &str, node: &str) -> String {
-    use sha2::{Digest, Sha256};
-    format!(
-        "split-truehd:{}",
-        hex::encode(Sha256::digest(format!("{demand}:{node}")))
-    )
+    SoundtrackProof::TrueHd.key(demand, node)
 }
 
 /// No generic public enqueue endpoint is implied by this internal boundary.
 /// Domain producers authorize the request before attaching a waiter.
 #[async_trait]
 pub trait BackgroundJobStore: Send + Sync {
-    async fn latest_split_truehd_job(
+    async fn latest_soundtrack_job(
         &self,
+        proof: SoundtrackProof,
         demand_key: &str,
         node: &str,
     ) -> Result<Option<BackgroundJob>, StoreError>;
 
     /// Commit a sealed local soundtrack only under its exact source-owning job claim.
-    async fn publish_split_truehd(
+    async fn publish_soundtrack(
         &self,
+        proof: SoundtrackProof,
         token: &JobToken,
         source_object_version: &str,
         demand_key: &str,
@@ -4701,12 +4763,12 @@ pub(super) fn file_job_ownership_sql(kind: &str, body: &str, file: &str) -> Stri
 
 // Use the common job and waiter histories. This distinct job kind has no
 // generic success settlement and never creates a fragment-index result.
-const PUBLISH_SPLIT_TRUEHD_SQL: &str = r#"
+const PUBLISH_SOUNDTRACK_SQL: &str = r#"
 UPDATE background_jobs AS job
 SET state = 'succeeded', result_ref = json_extract($1,'$.result_ref'),
     owner_node_id = NULL, owner_boot_id = NULL, claim_id = NULL, lease_expires_ms = NULL,
     last_error_code = NULL, revision = revision + 1, updated_at_ms = json_extract($1,'$.now')
-WHERE job.kind = 'split_true_hd_prepare' AND job.payload_version = 1 AND job.state = 'running'
+WHERE job.kind = json_extract($1,'$.kind') AND job.payload_version = 1 AND job.state = 'running'
   AND job.id = json_extract($1,'$.token.job_id')
   AND job.fence = json_extract($1,'$.token.fence')
   AND job.revision = json_extract($1,'$.token.revision') AND job.revision < 9223372036854775807
@@ -4729,12 +4791,12 @@ WHERE job.kind = 'split_true_hd_prepare' AND job.payload_version = 1 AND job.sta
       AND w.state = 'pending' AND (w.deadline_ms IS NULL OR w.deadline_ms > json_extract($1,'$.now')))
 "#;
 
-macro_rules! split_truehd_publication_observation {
+macro_rules! soundtrack_publication_observation {
     () => {
         r#"
 FROM background_jobs job JOIN background_job_attempts attempt
     ON attempt.job_id = job.id AND attempt.fence = job.fence
-WHERE job.kind = 'split_true_hd_prepare' AND job.state = 'succeeded'
+WHERE job.kind = json_extract($1,'$.kind') AND job.state = 'succeeded'
   AND job.id = json_extract($1,'$.token.job_id') AND job.result_ref = json_extract($1,'$.result_ref')
   AND json_extract(job.payload_json,'$.source_object_version') = json_extract($1,'$.object')
   AND json_extract(job.payload_json,'$.demand_key') = json_extract($1,'$.demand')
@@ -4746,7 +4808,7 @@ WHERE job.kind = 'split_true_hd_prepare' AND job.state = 'succeeded'
     };
 }
 
-const COMPLETE_SPLIT_TRUEHD_WAITERS_SQL: &str = concat!(
+const COMPLETE_SOUNDTRACK_WAITERS_SQL: &str = concat!(
     r#"
 UPDATE background_job_waiters
 SET state = CASE WHEN deadline_ms <= json_extract($1,'$.now') THEN 'cancelled' ELSE 'succeeded' END,
@@ -4755,13 +4817,13 @@ SET state = CASE WHEN deadline_ms <= json_extract($1,'$.now') THEN 'cancelled' E
 WHERE job_id = json_extract($1,'$.token.job_id') AND state = 'pending'
   AND (target_node_id IS NULL OR target_node_id = json_extract($1,'$.token.node_id'))
   AND EXISTS (SELECT 1 "#,
-    split_truehd_publication_observation!(),
+    soundtrack_publication_observation!(),
     ")"
 );
 
-const OBSERVE_SPLIT_TRUEHD_PUBLICATION_SQL: &str = concat!(
+const OBSERVE_SOUNDTRACK_PUBLICATION_SQL: &str = concat!(
     "SELECT json_quote(job.result_ref) AS result_json ",
-    split_truehd_publication_observation!(),
+    soundtrack_publication_observation!(),
 );
 
 // Claim acknowledgement and renewal reconciliation must not revive a token
@@ -4813,22 +4875,23 @@ pub(super) async fn enqueue_body<T: QueueSql>(
 
 #[async_trait]
 impl<T: QueueSql> BackgroundJobStore for T {
-    async fn latest_split_truehd_job(
+    async fn latest_soundtrack_job(
         &self,
+        proof: SoundtrackProof,
         demand_key: &str,
         node: &str,
     ) -> Result<Option<BackgroundJob>, StoreError> {
         if !digest(demand_key) || !identifier(node) {
-            return Err(invalid("invalid split TrueHD result lookup"));
+            return Err(invalid("invalid soundtrack result lookup"));
         }
         let sql = format!(
             "SELECT {JOB_JSON} AS result_json FROM background_jobs
-             WHERE kind='split_true_hd_prepare' AND dedupe_key=json_extract($1,'$.key')
+             WHERE kind=json_extract($1,'$.kind') AND dedupe_key=json_extract($1,'$.key')
                AND target_node_id=json_extract($1,'$.node')
              ORDER BY created_at_ms DESC, id DESC LIMIT 1"
         );
         let request = encode(&serde_json::json!({
-            "key": split_truehd_job_key(demand_key, node), "node": node,
+            "kind":proof.kind(),"key": proof.key(demand_key, node), "node": node,
         }))?;
         self.queue_sql(sql, request, false, true)
             .await?
@@ -4837,8 +4900,9 @@ impl<T: QueueSql> BackgroundJobStore for T {
             .transpose()
     }
 
-    async fn publish_split_truehd(
+    async fn publish_soundtrack(
         &self,
+        proof: SoundtrackProof,
         token: &JobToken,
         source_object_version: &str,
         demand_key: &str,
@@ -4852,27 +4916,22 @@ impl<T: QueueSql> BackgroundJobStore for T {
             || source_object_version.is_empty()
             || source_object_version.len() > 4096
         {
-            return Err(invalid("invalid split TrueHD publication"));
+            return Err(invalid("invalid soundtrack publication"));
         }
         let body = encode(&serde_json::json!({
             "token": token,
             "object": source_object_version,
             "demand": demand_key,
-            "result_ref": format!("thd1:{demand_key}:{manifest_sha256}"),
+            "kind":proof.kind(),"result_ref": format!("{}:{demand_key}:{manifest_sha256}",proof.tag()),
             "now": now_ms,
         }))?;
         self.queue_transaction(vec![
-            (PUBLISH_SPLIT_TRUEHD_SQL.into(), body.clone()),
-            (COMPLETE_SPLIT_TRUEHD_WAITERS_SQL.into(), body.clone()),
+            (PUBLISH_SOUNDTRACK_SQL.into(), body.clone()),
+            (COMPLETE_SOUNDTRACK_WAITERS_SQL.into(), body.clone()),
         ])
         .await?;
         let rows = self
-            .queue_sql(
-                OBSERVE_SPLIT_TRUEHD_PUBLICATION_SQL.into(),
-                body,
-                false,
-                true,
-            )
+            .queue_sql(OBSERVE_SOUNDTRACK_PUBLICATION_SQL.into(), body, false, true)
             .await?;
         Ok(!rows.is_empty())
     }
