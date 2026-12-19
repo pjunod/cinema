@@ -80,8 +80,8 @@ another full read:
   - The listing's packet sizes cut the payload apart, as the HDR10+ reader
     does.
 - `plurx_dv_levels_v1` keeps its shape and meaning. A test checks that the
-  record, including its `rpus` and `unparsed` counts, is byte-identical to
-  today's on existing fixtures. The timeline is a second output of the job.
+  record is identical to today's on existing fixtures in everything but its
+  `parser` field: the same `levels`, `rpus` and `unparsed` counts. The timeline is a second output of the job.
 - **Backfill.** Bump the levels job's parser version so that titles already
   scanned get a timeline. Each Dolby Vision title in the library is then read
   once more. The cost is one stream-copy read per title, I/O-bound, under the
@@ -288,7 +288,8 @@ frame-synchronous, not driven by display ticks.
   `start · num / den − baseMs`.
   - An **expansion** (the next run's bar is smaller) starts half the run's
     `step` early, so the first wider frame never shows a caption in the old
-    bar.
+    bar. The outgoing run's animation ends at the same moment, so two
+    position animations never overlap.
   - A **contraction** (the bar grows) gets an animation only for runs with at
     least 1 s left at the time the cue starts showing, so a one-shot letterbox
     insert does not make captions jump down and back.
@@ -314,8 +315,10 @@ installed:
 2. **Contradiction** marks the timeline distrusted for the rest of the item,
    and `removeHintAnimations` runs. It is either of these:
    - bright rows inside a claimed band, sustained for 0.5 s; or
-   - a stable detector bar (the 250 ms rule) larger than the hint's bottom,
-     zero runs included, for 0.5 s.
+   - a stable detector bar (the 250 ms rule) larger than the hint's bottom by
+     more than 1% of the picture height, zero runs included, for 0.5 s. The
+     margin allows for the detector's row quantisation (`h / 192`) and for a
+     correct Level 5 that sits a few rows inside the matte.
 
    The second rule means a wrong zero or too-small Level 5 costs at most about
    0.75 s with captions in their default position inside the picture. Captions
@@ -331,10 +334,11 @@ installed:
    confirmed, so its 250 ms evidence is ready in unknown spans and after any
    distrust.
 
-`reset()`, after a seek or a change of video rect, no longer writes an inset
-of 0 when the hint is confirmed. The animations already cover the new time,
-and the detector restarts its own evidence. If the hint is not confirmed,
-`reset()` behaves as it does today.
+`reset()` still writes an inset of 0 after a seek or a change of video rect,
+as it does today. Where a hint animation covers the new time it overrides the
+model position, so a confirmed hint loses nothing. Elsewhere, the 0 keeps a
+stale detector inset from showing in an unknown span while the detector
+rebuilds its evidence.
 
 ### 6.4 Fetching
 
@@ -393,7 +397,7 @@ An adversarial review on 2026-12-19, of the first draft at `9b5a61af5`, found
 | 8 | Client time base; tail cut | §4.3, §6.1 |
 | 9 | Raster denominator | §3.3 |
 | 10 | `picture_crop` protected nothing | §5: dropped, replaced by a per-frame check |
-| 11 | `reset()` dropping captions | §6.3 |
+| 11 | `reset()` dropping captions | §6.3: per-run animations override the 0 in hinted spans; `reset()` keeps writing 0 (third round, nit 4) |
 
 A re-review of the revision at `bf6c13d00` confirmed 1, 2, 4, 5, 7, 8, 9
 and 11, and raised these:
@@ -407,3 +411,9 @@ and 11, and raised these:
 | D | Enqueue-on-miss could stall or loop; backfill unstated | §3.1 backfill by parser bump; §3.5 durable outcomes, including the negative ones |
 | E | No frame duration for the half-frame lead | §3.4 `step` |
 | F | A black opening confirmed a wrong hint | §6.3: confirmation needs picture inside the claimed area |
+
+A third check of `1d66560cd` confirmed 10b and A–F and found no blocker or
+major issue. Its four nits are applied: the levels record is identical except
+for `parser` (§3.1); expansion animations hand over without overlap (§6.2);
+the larger-bar contradiction has a 1% margin (§6.3); and `reset()` keeps
+writing 0 (§6.3).
