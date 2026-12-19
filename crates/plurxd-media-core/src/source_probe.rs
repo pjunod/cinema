@@ -263,6 +263,39 @@ impl ReadTurn {
     }
 }
 
+/// Background turns at the maintenance boundary. The audio equivalence read
+/// feeds playback decisions, as title scans and F+ fits do, so it takes every
+/// other turn against that background work instead of waiting for the DV
+/// backlog to empty. Viewer, prepared and admin dispatches are not turns.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundTurn {
+    DecisionRead,
+    TitleWork,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl BackgroundTurn {
+    /// Whether this tick offers the decision read first. A title-work turn
+    /// is spent by reaching the boundary, whether or not a title starts, so
+    /// an empty DV queue cannot hold the decision read back.
+    fn offer_decision_read(&mut self) -> bool {
+        match self {
+            Self::DecisionRead => true,
+            Self::TitleWork => {
+                *self = Self::DecisionRead;
+                false
+            }
+        }
+    }
+
+    /// Only a started read spends the decision turn; a declined one lets
+    /// background title work start in the same tick.
+    fn decision_read_started(&mut self) {
+        *self = Self::TitleWork;
+    }
+}
+
 pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     #[cfg(target_os = "linux")]
     title_work::initialize_native_fel_backend(&state).await;
@@ -291,7 +324,9 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     let mut refit_after = 0;
     // The DV levels pass is the lowest-priority occupant of the same lane: it
     // starts only when neither a title scan nor an F+ fit does, and yields to
-    // all of them and to ordinary probes.
+    // all of them and to ordinary probes. The audio equivalence read runs in
+    // the same slot but feeds decisions: it takes `background_turn` against
+    // background title and F+ work and holds the lane against it.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut levels: Option<levels_work::LevelsTask> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -299,6 +334,8 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     // Start with DV levels, then give the other reader first refusal.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut read_turn = ReadTurn::Levels;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut background_turn = BackgroundTurn::DecisionRead;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut equivalence_cursor = equivalence_work::Cursor::default();
     #[cfg(target_os = "linux")]
@@ -466,7 +503,9 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         // A running DV levels read does not hold this block back: title scans
-        // and F+ fits feed decisions, the levels read only reports.
+        // and F+ fits feed decisions, the levels read only reports. A running
+        // audio equivalence read feeds decisions too, so background starts
+        // below leave it running; admin priority may still take the lane.
         if title.is_none()
             && refit.is_none()
             && cursor.is_none()
@@ -542,11 +581,29 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                 }
             }
             prefer_prioritized = title.is_none() && refit.is_none();
+            let mut decision_read = levels.as_ref().is_some_and(|work| work.feeds_decisions());
+            // Offered only on an empty slot: a running levels read keeps the
+            // single admission, and a background title started below reaps it.
+            if title.is_none()
+                && refit.is_none()
+                && levels.is_none()
+                && background_turn.offer_decision_read()
+            {
+                match equivalence_work::start(&state, &mut equivalence_cursor, &boot).await {
+                    Ok(Some(task)) => {
+                        background_turn.decision_read_started();
+                        levels = Some(task);
+                        decision_read = true;
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, "audio equivalence demand unavailable"),
+                }
+            }
             // A stale-FEL title the stale pass listed: requested and claimed
             // in one turn, alternating with the maintenance walk so neither
             // starves the other. A turn that cannot start falls through.
             #[cfg(target_os = "linux")]
-            if title.is_none() && refit.is_none() {
+            if title.is_none() && refit.is_none() && !decision_read {
                 if !prefer_requalify {
                     prefer_requalify = true;
                 } else if let Some(file_id) = state.transcode.next_fel_requalification() {
@@ -575,7 +632,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     }
                 }
             }
-            if title.is_none() && refit.is_none() {
+            if title.is_none() && refit.is_none() && !decision_read {
                 match box_background_work(|| {
                     title_work::TitleTask::start(
                         &state,
@@ -592,7 +649,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     Err(error) => tracing::warn!(%error,"title demand unavailable"),
                 }
             }
-            if title.is_none() && refit.is_none() {
+            if title.is_none() && refit.is_none() && !decision_read {
                 match refit_work::RefitTask::start(&state, &boot, &mut refit_after).await {
                     Ok(work) => refit = work,
                     Err(error) => tracing::warn!(%error, "F+ demand unavailable"),
@@ -614,9 +671,10 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                 }
             }
         }
-        // Any title scan or F+ fit that started this tick (maintenance, native
-        // prewarm or playback) takes the lane from a levels read at once, so
-        // the lane never runs two children.
+        // Any title scan or F+ fit that started this tick takes the lane from
+        // a levels read at once, so the lane never runs two children. Against
+        // an audio equivalence read only viewer, prepared and admin starts
+        // can reach here: background starts above leave it running.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if (title.is_some() || refit.is_some()) && levels.is_some() {
             if let Some(work) = levels.take() {
@@ -1645,6 +1703,71 @@ mod tests {
             assert_eq!(turn.attempts(true).next(), None);
             assert_eq!(turn.attempts(false).next(), Some(turn));
         }
+    }
+
+    /// One maintenance-boundary tick as `run` takes it: the decision read is
+    /// offered first on its turn and holds the lane once started; otherwise
+    /// background title work starts if any is queued.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[derive(Debug, PartialEq, Eq)]
+    enum Started {
+        DecisionRead,
+        Title,
+        Nothing,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn boundary_tick(turn: &mut BackgroundTurn, decision_demand: bool, title_demand: bool) -> Started {
+        if turn.offer_decision_read() && decision_demand {
+            turn.decision_read_started();
+            return Started::DecisionRead;
+        }
+        if title_demand {
+            Started::Title
+        } else {
+            Started::Nothing
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_dv_title_backlog_cannot_starve_the_decision_read() {
+        // Every tick here is a free lane: the previous occupant finished.
+        let mut turn = BackgroundTurn::DecisionRead;
+        let ticks = (0..8)
+            .map(|_| boundary_tick(&mut turn, true, true))
+            .collect::<Vec<_>>();
+        use Started::{DecisionRead, Title};
+        assert_eq!(
+            ticks,
+            [DecisionRead, Title, DecisionRead, Title, DecisionRead, Title, DecisionRead, Title]
+        );
+        // Started behind a title: the very next free lane is the read's.
+        let mut turn = BackgroundTurn::TitleWork;
+        assert_eq!(boundary_tick(&mut turn, true, true), Title);
+        assert_eq!(boundary_tick(&mut turn, true, true), DecisionRead);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_declined_decision_read_spends_no_turn_and_lets_a_title_start() {
+        let mut turn = BackgroundTurn::DecisionRead;
+        for _ in 0..4 {
+            assert_eq!(boundary_tick(&mut turn, false, true), Started::Title);
+            assert_eq!(turn, BackgroundTurn::DecisionRead);
+        }
+        // Demand arriving later is served on the next free lane.
+        assert_eq!(boundary_tick(&mut turn, true, true), Started::DecisionRead);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_empty_title_queue_does_not_hold_the_decision_read_back() {
+        let mut turn = BackgroundTurn::DecisionRead;
+        assert_eq!(boundary_tick(&mut turn, true, false), Started::DecisionRead);
+        // The title turn passes even though no title starts.
+        assert_eq!(boundary_tick(&mut turn, true, false), Started::Nothing);
+        assert_eq!(boundary_tick(&mut turn, true, false), Started::DecisionRead);
     }
 
     #[test]
