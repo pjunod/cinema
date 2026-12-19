@@ -19,6 +19,7 @@ use crate::error::ProbeError;
 
 mod dv_sample;
 mod input;
+pub(crate) use dv_sample::file_in_band_projection;
 pub use dv_sample::PACKET_SAMPLE_FIELD;
 pub use input::{probe_input_provider, with_probe_inputs, ProbeInput, ProbeInputProvider};
 
@@ -1186,6 +1187,7 @@ pub(crate) fn detect_dolby_vision(stream: &Value) -> DolbyVisionFacts {
                 .and_then(|v| v.as_i64()),
             el_present: flag("el_present_flag"),
             rpu_present: flag("rpu_present_flag"),
+            in_band_only: false,
         };
     }
     DolbyVisionFacts::default()

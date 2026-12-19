@@ -10561,6 +10561,7 @@ mod source_copy_head_tests {
                 bl_compat_id: Some(compat),
                 el_present: Some(profile == 7),
                 rpu_present: Some(true),
+                in_band_only: false,
             },
             ..file()
         }

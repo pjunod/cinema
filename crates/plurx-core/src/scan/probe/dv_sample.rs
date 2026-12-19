@@ -37,6 +37,21 @@ use crate::error::ProbeError;
 /// than reinterpreting documents verified under this one.
 pub const PACKET_SAMPLE_FIELD: &str = "plurx_dv_packet_sample_v1";
 
+/// The in-band-only fact as a store selects it next to a file's columns.
+///
+/// The graft is written only for a verified sample of a stream with no
+/// record, so its presence is the fact; both stores project it rather than
+/// keep a column, and it travels with the probe document every probe writer
+/// already replicates. `instr` first, so a listing does not parse the probe
+/// documents of files that were never sampled.
+macro_rules! file_in_band_projection {
+    () => {
+        "(instr(probe_json,'plurx_dv_packet_sample_v1')>0 \
+         AND json_type(probe_json,'$.plurx_dv_packet_sample_v1')='object') AS dv_in_band_only"
+    };
+}
+pub(crate) use file_in_band_projection;
+
 /// Packets read for one sample.
 const SAMPLE_PACKETS: usize = 16;
 /// Fewest distinct packet positions that make a sample.
@@ -300,6 +315,7 @@ pub(crate) fn sampled_facts(
         DolbyVisionFacts {
             profile: Some(profile),
             rpu_present: Some(true),
+            in_band_only: true,
             ..DolbyVisionFacts::default()
         },
         compatibility,
@@ -391,7 +407,7 @@ mod tests {
         let mut missing_picture = sample(good());
         missing_picture["packets_and_frames"]
             .as_array_mut()
-            .unwrap()
+            .expect("rows")
             .remove(3);
         assert!(verify(&stream(), &missing_picture).is_none());
         let mut level = sample(good());
@@ -403,7 +419,7 @@ mod tests {
         let mut raw_only = sample(good());
         raw_only["packets_and_frames"][1]["side_data_list"]
             .as_array_mut()
-            .unwrap()
+            .expect("rows")
             .remove(1);
         assert!(verify(&stream(), &raw_only).is_none());
     }
@@ -437,7 +453,7 @@ mod tests {
                 picture(4096, P8, "tv", "smpte2084"),
             ]),
         )
-        .unwrap();
+        .expect("verified sample");
         let document = json!({PACKET_SAMPLE_FIELD: graft});
         let mut declared = stream();
         declared["side_data_list"] = json!([{"side_data_type": "DOVI configuration record"}]);
@@ -477,7 +493,8 @@ mod tests {
                 .await
                 .expect("fixture probes");
             let document: Value =
-                serde_json::from_str(result.raw_json.as_deref().expect("raw json")).unwrap();
+                serde_json::from_str(result.raw_json.as_deref().expect("raw json"))
+                    .expect("probe json");
             if !reporter_parses_rpu_headers(&elementary).await {
                 assert!(
                     result.dolby_vision.is_empty(),
@@ -498,7 +515,7 @@ mod tests {
                 ))
             );
             // The FFprobe measurements stay as reported; the graft is beside them.
-            let stream = super::super::first_playable_video(&document).unwrap();
+            let stream = super::super::first_playable_video(&document).expect("selected video");
             assert!(!declares_record(stream));
             assert_eq!(stream["color_transfer"], "smpte2084");
             assert_eq!(document[PACKET_SAMPLE_FIELD]["sampled_profile"], family);
@@ -515,9 +532,38 @@ mod tests {
             .expect("fixture probes");
             assert_eq!(declared.dolby_vision.profile, Some(family));
             let declared: Value =
-                serde_json::from_str(declared.raw_json.as_deref().unwrap()).unwrap();
+                serde_json::from_str(declared.raw_json.as_deref().expect("raw json"))
+                    .expect("probe json");
             assert!(declared.get(PACKET_SAMPLE_FIELD).is_none());
         }
+    }
+
+    #[test]
+    fn the_store_projection_names_the_graft() {
+        assert!(file_in_band_projection!().contains(PACKET_SAMPLE_FIELD));
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
+        let read = |probe: Option<&str>| -> i64 {
+            conn.query_row(
+                concat!(
+                    "SELECT ",
+                    file_in_band_projection!(),
+                    " FROM (SELECT ?1 AS probe_json)"
+                ),
+                [probe],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .expect("projection query")
+            .unwrap_or(0)
+        };
+        assert_eq!(read(None), 0);
+        assert_eq!(read(Some("{}")), 0);
+        assert_eq!(
+            read(Some(
+                r#"{"plurx_dv_packet_sample_v1":{"sampled_profile":8}}"#
+            )),
+            1
+        );
+        assert_eq!(read(Some(r#"{"note":"plurx_dv_packet_sample_v1"}"#)), 0);
     }
 
     #[test]

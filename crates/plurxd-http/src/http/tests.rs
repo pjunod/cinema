@@ -17643,6 +17643,7 @@ async fn processed_hdr10_setting_routes_a_non_dv_client_over_hls() {
             bl_compat_id: Some(1),
             el_present: Some(profile == 7),
             rpu_present: Some(true),
+            in_band_only: false,
         },
         bitrate: Some(2_000_000),
         audio_streams: vec![AudioStream {
@@ -17795,6 +17796,7 @@ async fn android_dv_delivery_http_boundaries_bind_conversion_to_hls_and_narrow_p
                     bl_compat_id: Some(1),
                     el_present: Some(true),
                     rpu_present: Some(true),
+                    in_band_only: false,
                 },
                 bitrate: Some(2_000_000),
                 audio_streams: vec![AudioStream {

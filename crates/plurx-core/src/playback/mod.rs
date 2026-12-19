@@ -419,7 +419,15 @@ impl DeviceProfile {
     /// asked for; everything else is routed by `dv_handling` to the conversion
     /// where this node can build one, and to the compatible base layer or a
     /// re-encode where it cannot — all of which decode.
+    ///
+    /// A source whose RPUs were found only in its pictures, with no
+    /// configuration record, is never decoded *as Dolby Vision* by a copy:
+    /// the copy carries no signalling for a decoder to act on, and a Profile 5
+    /// base read without its RPUs is the wrong picture.
     pub fn decodes_dolby_vision_as_copied(&self, file: &MediaFile) -> bool {
+        if dolby_vision_in_band_only(file) {
+            return false;
+        }
         if dolby_vision_is_dual_layer(file) {
             return self.enumerates_dolby_vision_profile(file);
         }
@@ -1018,8 +1026,9 @@ fn progressive_hevc_normalization_reason(file: &MediaFile) -> String {
     }
 }
 
-/// Is this source Dolby Vision — i.e. does it carry a DV configuration a
-/// player either understands or chokes on?
+/// Is this source Dolby Vision — i.e. does it carry Dolby Vision RPUs,
+/// declared by a configuration record a player either understands or chokes
+/// on, or found in its own pictures ([`dolby_vision_in_band_only`])?
 pub fn is_dolby_vision(file: &MediaFile) -> bool {
     file.hdr.as_deref() == Some("dolby_vision")
 }
@@ -1273,6 +1282,17 @@ pub fn dolby_vision_is_dual_layer(file: &MediaFile) -> bool {
 /// to; SDR and none are not — which is exactly what the label's
 /// "(HDR10-compatible)" and "(HLG-compatible)" markers were derived from, so
 /// the column and the fallback answer the same question from the same fact.
+/// Was this source's Dolby Vision found only in its pictures, with no
+/// configuration record for a copy to hand over?
+///
+/// Such a stream reaches every client as its base layer: a decoder without
+/// Dolby Vision ignores the RPU NAL units and has no configuration to
+/// reject, and one with Dolby Vision is told nothing that would make it read
+/// them.
+pub fn dolby_vision_in_band_only(file: &MediaFile) -> bool {
+    is_dolby_vision(file) && file.dolby_vision.in_band_only
+}
+
 fn has_compatible_dv_base(file: &MediaFile) -> bool {
     if let Some(compat) = file.dolby_vision.bl_compat_id {
         return matches!(compat, 1 | 4 | 6);
@@ -1422,7 +1442,11 @@ fn dv_handling(
     node: &RenderCaps,
     target: OutputGrade,
 ) -> DvHandling {
-    if !is_dolby_vision(file) || profile.decodes_dolby_vision_as_copied(file) {
+    if !is_dolby_vision(file)
+        || profile.decodes_dolby_vision_as_copied(file)
+        // Nothing to strip: the compatible base is what every client decodes.
+        || (dolby_vision_in_band_only(file) && has_compatible_dv_base(file))
+    {
         DvHandling::None
     } else if dolby_vision_converts_to_p81(file, profile, node) {
         DvHandling::Convert
