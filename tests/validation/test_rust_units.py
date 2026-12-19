@@ -1859,7 +1859,7 @@ class TestDiskTests(unittest.TestCase):
                 mock.patch.object(ru, "require_test_disk"), mock.patch.object(ru, "bound_cpus"), \
                 mock.patch.object(ru, "run_nextest", return_value=(0, {})) as nextest, \
                 mock.patch("sys.stdout", io.StringIO()):
-            ru.run_shard_tests(plan, "archive.tar.zst", 1, 3, 2, Path(directory))
+            ru.run_shard_tests(plan, "archive.tar.zst", 1, 3, 2, Path(directory), checked="d" * 64)
             receipt = json.loads(Path(directory, "shard", "receipt.json").read_text())
         # The receipt names the digest run_shard checked, for the verdict to hold to its plan.
         self.assertEqual(receipt["archive"], "d" * 64)
@@ -1980,6 +1980,19 @@ class TestDiskTests(unittest.TestCase):
                         ru.run_shard(path, archive, 1, 2)
                     tests.assert_not_called()
                     scratch.assert_not_called()
+
+    def test_the_shard_receipt_names_the_digest_it_measured(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan = Path(directory) / "plan.json"
+            archive = Path(directory) / "archive.tar.zst"
+            archive.write_bytes(b"archive")
+            identity = ru.archive_identity(archive)
+            plan.write_text(json.dumps({"shards": 1, "filters": ["all()"], "serial_filters": [],
+                                        "archive": identity}))
+            with mock.patch.object(ru, "use_checkout_test_tmp", return_value=Path(directory, "tmp")), \
+                    mock.patch.object(ru, "run_shard_tests") as tests:
+                ru.run_shard(plan, archive, 1, 2)
+            self.assertEqual(tests.call_args.kwargs["checked"], identity["sha256"])
 
     def test_the_shard_checks_the_disk_before_it_runs_a_test(self):
         with tempfile.TemporaryDirectory() as directory:

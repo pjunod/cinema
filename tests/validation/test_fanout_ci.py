@@ -79,7 +79,7 @@ class ReceiptTest(unittest.TestCase):
 
     def test_the_receipt_is_the_one_the_verdict_collects(self):
         plan = self.plan()
-        made = ci.receipt(plan, {A: "PASS", B: "FAIL", C: "PASS"})
+        made = ci.receipt(plan, {A: "PASS", B: "FAIL", C: "PASS"}, "d" * 64)
         self.assertEqual(made["archive"], "d" * 64)
         outcome, problems = ru.collect(plan, [made])
         self.assertEqual(problems, [])
@@ -87,7 +87,7 @@ class ReceiptTest(unittest.TestCase):
 
     def test_a_test_without_an_outcome_keeps_the_run_incomplete(self):
         plan = self.plan()
-        _, problems = ru.collect(plan, [ci.receipt(plan, {A: "PASS", B: "PASS"})])
+        _, problems = ru.collect(plan, [ci.receipt(plan, {A: "PASS", B: "PASS"}, "d" * 64)])
         self.assertEqual(len(problems), 1)
         self.assertIn("did not run", problems[0])
 

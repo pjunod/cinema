@@ -115,7 +115,7 @@ def failure_output(console, failed):
     return out
 
 
-def receipt(plan, outcomes):
+def receipt(plan, outcomes, checked):
     results = {}
     for crate in plan["crates"]:
         mine = {t: o for t, o in outcomes.items() if rust_units.crate_of(t.split(" ", 1)[0]) == crate}
@@ -124,8 +124,9 @@ def receipt(plan, outcomes):
                           "skipped": sorted(t for t, o in mine.items() if o == "SKIP")}
     return {"schema": rust_units.SCHEMA, "producer": "validation.fanout.ci", "run": plan["run"],
             "index": 1, "shards": plan["shards"], "head": plan["head"],
-            # Run.upload checked the archive against the plan before anything reached S3.
-            "archive": plan["archive"]["sha256"],
+            # `checked` is the digest Run.upload measured and matched to the plan before anything
+            # reached S3.
+            "archive": checked,
             "job": rust_units.JOB_SHARD.format(index=1), "results": results}
 
 
@@ -328,7 +329,7 @@ class Run:
         else:
             log(f"fan-out did not finish in {DEADLINE_SECONDS // 60} minutes; the frames printed so far stand")
             return 1
-        rust_units.write_json(rust_units.STATE / "shard" / "receipt.json", receipt(plan, self.outcomes))
+        rust_units.write_json(rust_units.STATE / "shard" / "receipt.json", receipt(plan, self.outcomes, digest))
         self.summary(started, per_vm)
         passed = sum(o == "PASS" for o in self.outcomes.values())
         failed = sum(o == "FAIL" for o in self.outcomes.values())
