@@ -42,12 +42,16 @@ pub const PACKET_SAMPLE_FIELD: &str = "plurx_dv_packet_sample_v1";
 /// The graft is written only for a verified sample of a stream with no
 /// record, so its presence is the fact; both stores project it rather than
 /// keep a column, and it travels with the probe document every probe writer
-/// already replicates. `instr` first, so a listing does not parse the probe
-/// documents of files that were never sampled.
+/// already replicates. `CASE` rather than `AND`, because SQLite evaluates both
+/// operands of an `AND` in a result column: only `CASE` keeps a listing from
+/// parsing the probe documents of files that were never sampled, and keeps
+/// a malformed legacy document from failing the whole read. A malformed
+/// document that names the graft reads as not proven.
 macro_rules! file_in_band_projection {
     () => {
-        "(instr(probe_json,'plurx_dv_packet_sample_v1')>0 \
-         AND json_type(probe_json,'$.plurx_dv_packet_sample_v1')='object') AS dv_in_band_only"
+        "CASE WHEN instr(probe_json,'plurx_dv_packet_sample_v1')>0 AND json_valid(probe_json) \
+         THEN json_type(probe_json,'$.plurx_dv_packet_sample_v1')='object' ELSE 0 END \
+         AS dv_in_band_only"
     };
 }
 pub(crate) use file_in_band_projection;
@@ -597,6 +601,9 @@ mod tests {
             1
         );
         assert_eq!(read(Some(r#"{"note":"plurx_dv_packet_sample_v1"}"#)), 0);
+        // Legacy rows can hold unparseable probe documents; the read must not fail.
+        assert_eq!(read(Some("{not json")), 0);
+        assert_eq!(read(Some(r#"{"plurx_dv_packet_sample_v1":{"#)), 0);
     }
 
     #[test]
