@@ -278,7 +278,7 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
     && /opt/playwright-venv/bin/python3 -m playwright install --with-deps chromium \
     # Debian's python3 (3.11) stays installed for the packages that depend on
     # it, but nothing in this image may reach it: scripts that name
-    # /usr/bin/python3 (install-sharing-host, prepare-linux-dolby-sdk's meson
+    # /usr/bin/python3 (uninstall-sharing-host, prepare-linux-dolby-sdk's meson
     # launcher, evaluation_isolation) and any job with a reset PATH get 3.12.
     # After the last apt step so no package install puts 3.11 back.
     && ln -sf /opt/python/bin/python3 /usr/bin/python3 \
@@ -337,6 +337,12 @@ COPY --from=build /plurxd.dwp /usr/local/bin/plurxd.dwp
 # lock, and lets an operator diagnose the same image that produced the
 # on-disk state without installing Rust on the host.
 COPY --from=build /cluster-tools/ /usr/local/bin/
+# Cinema's own Tailscale node for sharing from a container
+# (docs/features/SHARING-OWN-NODE.md): only the static tailscale and tailscaled
+# binaries from Tailscale's pinned multi-arch image. plurxd runs tailscaled
+# only while sharing is on, as this container's user, in userspace networking
+# mode: no host component and no added capability.
+COPY --from=tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4 /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
 # The DV helper bundle built above from this context's tools/dv_processing.
 # This stage owns the directory outright: a media base that still carries a
 # bundle of its own contributes no file to it. Each helper must then load
