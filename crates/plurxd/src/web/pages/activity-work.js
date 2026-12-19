@@ -20,6 +20,7 @@ function activityCauseTitle(code){return analysisErrorInfo(code).title;}
 function activityCauseWhere(c){
   const nodes=(c.nodes||[]).map(activityNodeName).filter(Boolean);
   const info=analysisErrorInfo(c.code);
+  if(!activityClustered())return info.next;
   return `${nodes.length===1?`All on ${nodes[0]}. `:nodes.length?`On ${nodes.join(", ")}. `:""}${info.next}`;
 }
 function activityPaceText(g){
@@ -348,7 +349,7 @@ function activityAnalysisHeaderHtml(o){
 function activityQueueSplitHtml(){
   const h=ACTIVITY_DATA.detail&&ACTIVITY_DATA.detail.analysis&&ACTIVITY_DATA.detail.analysis.health;
   if(!h||h.eligible==null)return "";
-  const parts=[`${actNum(h.eligible)} can start now`,`${actNum(h.waiting||0)} waiting to retry`,h.incompatible?`${actNum(h.incompatible)} queued for an engine no node runs`:"",h.oldest_queued_at_ms?`oldest queued ${actSpan(Date.now()-h.oldest_queued_at_ms)}`:""].filter(Boolean);
+  const parts=[`${actNum(h.eligible)} can start now`,`${actNum(h.waiting||0)} waiting to retry`,h.incompatible?`${actNum(h.incompatible)} queued for an engine ${activityClustered()?"no node runs":"this server doesn’t run"}`:"",h.oldest_queued_at_ms?`oldest queued ${actSpan(Date.now()-h.oldest_queued_at_ms)}`:""].filter(Boolean);
   return `<div class="act-legend" style="margin-top:6px"><span>In the queue: ${esc(parts.join(" · "))}</span></div>`;
 }
 function activityCoverageClassLabel(id){
@@ -444,7 +445,7 @@ function activityScanFor(j){
 }
 function activityJobWaitText(j){
   if(j.not_before_ms>Date.now())return `Retrying at ${new Date(j.not_before_ms).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"})}`;
-  if(j.waiting_on){const w=String(j.waiting_on),i=w.indexOf(":"),detail=w.slice(i+1),k=w.slice(0,i);return ({full_scan:`Waiting for the full scan of ${detail}`,root_unreadable:`Waiting for a node that can read ${detail}`,queue_position:`Queue position ${detail}`})[k]||w;}
+  if(j.waiting_on){const w=String(j.waiting_on),i=w.indexOf(":"),detail=w.slice(i+1),k=w.slice(0,i);return ({full_scan:`Waiting for the full scan of ${detail}`,root_unreadable:activityClustered()?`Waiting for a node that can read ${detail}`:`Waiting until this server can read ${detail}`,queue_position:`Queue position ${detail}`})[k]||w;}
   if(j.target_node_id)return `Waiting for ${activityNodeName(j.target_node_id)||activityPlace()}`;
   return "Waiting for a free slot";
 }
@@ -523,7 +524,9 @@ function activityJobDetailHtml(j){
   const extras=job.state==="running"&&p?activityProgressExtras(p):"";
   const now=job.observed_at_ms||Date.now();
   const hist=attempts.slice().reverse().map(a=>{const w=activityAttemptWords(a,job);return [esc(activityNodeName(a.node_id)||"This server"),esc(w.outcome),w.code?`<span title="${esc(w.code)}">${esc(w.reason)}</span>`:esc(w.reason),esc(actClock(a.started_at_ms)),esc(actSpan((a.finished_at_ms??now)-a.started_at_ms))];});
-  const history=actSection("History",detail?actPlural(hist.length,"attempt"):(cached&&cached.error?"unavailable":"loading…"),[["Node","14%"],["Outcome","16%"],["Reason","36%"],["Started","18%","mono"],["Elapsed","16%","mono"]],hist,cached&&cached.error?`Could not load: ${cached.error}`:"No attempts yet.");
+  const histHead=[["Node","14%"],["Outcome","16%"],["Reason","36%"],["Started","18%","mono"],["Elapsed","16%","mono"]];
+  const [histCols,histRows]=activityClustered()?[histHead,hist]:actOmitColumn(histHead,hist,0);
+  const history=actSection("History",detail?actPlural(hist.length,"attempt"):(cached&&cached.error?"unavailable":"loading…"),histCols,histRows,cached&&cached.error?`Could not load: ${cached.error}`:"No attempts yet.");
   const note=[activityJobNote(job),yields&&!charged?"A yield hands work back without counting as a failure.":job.state==="failed"&&job.error_code&&!activityRetryCovered(job)?analysisErrorInfo(job.error_code).next:""].filter(Boolean).join(" ");
   // An index build's own diagnostics come with the job detail the row reads.
   // The admin detail carries the decoded diagnostic inside the job object.

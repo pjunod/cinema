@@ -5087,10 +5087,13 @@ provider-invitation cleanup records currently belong to each node. Create extern
 invitations through the node where the account key was saved; configuring it on
 one member does not install that key on the other members.
 
-Linux Compose uses the separately installed component in
-[the host setup guide](features/SHARING-HOST-SETUP.md). Its one-time local
-administrator installation prepares the private bridge and worker; the worker
-then follows the sharing switch. Ordinary deploys do not install host components.
+Linux Compose needs no host component: the container joins Tailscale as its
+own device while sharing is on ([own node](features/SHARING-OWN-NODE.md)).
+Save an API key under Private network and that device signs in by itself and
+has key expiry turned off. A cluster node without the saved key uses the
+sign-in link instead (sign in as the key's Tailscale user); its device key keeps
+Tailscale's expiry, shown in Settings, and an admin must sign it in again then.
+`scripts/uninstall-sharing-host` removes an earlier release's host helper.
 **Advanced addresses** supports custom or older setups.
 
 Sharing lists the local listener, certificate, saved addresses and setup status.

@@ -466,7 +466,9 @@ const FILE_COLS: &str = concat!(
      max_cll, max_fall, mastering_max_luminance, luminance_source, ",
     crate::scan::audio_equivalence::file_graft_projection!(),
     ", ",
-    super::downloaded_subtitles::file_track_projection!()
+    super::downloaded_subtitles::file_track_projection!(),
+    ", ",
+    crate::scan::probe::file_in_band_projection!()
 );
 
 fn planning_snapshot_from_rows(
@@ -561,6 +563,7 @@ struct FileRow {
     mastering_max_luminance: Option<i64>,
     luminance_source: Option<String>,
     audio_equivalence: Option<String>,
+    dv_in_band_only: Option<i64>,
 }
 
 impl From<&mut Row<'_>> for FileRow {
@@ -599,6 +602,7 @@ impl From<&mut Row<'_>> for FileRow {
             mastering_max_luminance: row.get("mastering_max_luminance"),
             luminance_source: row.get("luminance_source"),
             audio_equivalence: row.get("audio_equivalence"),
+            dv_in_band_only: row.get("dv_in_band_only"),
         }
     }
 }
@@ -639,6 +643,7 @@ impl TryFrom<FileRow> for MediaFile {
                 bl_compat_id: row.dv_bl_compat_id,
                 el_present: row.dv_el_present.map(|value| value != 0),
                 rpu_present: row.dv_rpu_present.map(|value| value != 0),
+                in_band_only: row.dv_in_band_only.unwrap_or(0) != 0,
             },
             max_cll: row.max_cll,
             max_fall: row.max_fall,

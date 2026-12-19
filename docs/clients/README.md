@@ -123,6 +123,7 @@ player obeys, subtitles and overlays, layouts and themes.
 | [PGS-OVERLAY-M0-FEASIBILITY.md](PGS-OVERLAY-M0-FEASIBILITY.md) | The feasibility evidence for M0. | open |
 | [PGS-OVERLAY-REVIEW-ASSESSMENT.md](PGS-OVERLAY-REVIEW-ASSESSMENT.md) | Accepted findings, and the re-review requested. | done |
 | [APPLE-PGS-OVERLAY-ACCEPTANCE.md](APPLE-PGS-OVERLAY-ACCEPTANCE.md) | One iPad Pro run, one decidable acceptance record. | open |
+| [DV-LEVEL5-CAPTION-HINT.md](DV-LEVEL5-CAPTION-HINT.md) | How Apple caption placement can prefer frame-bound Dolby Vision Level 5 active-area offsets, served as a source-timed sidecar, while keeping the luma bar detector as fallback and cross-check. | open |
 | [UI-LAYOUTS-PLAN.md](UI-LAYOUTS-PLAN.md) | Four layouts and five themes, proposed for review. | done |
 | [MERIDIAN-IMPLEMENTATION.md](MERIDIAN-IMPLEMENTATION.md) | Meridian web/Apple/Android layout and theme: visual contract, native navigation ownership, Sol build packets, review and rendered acceptance ledger. | open |
 | [MERIDIAN-M0.md](MERIDIAN-M0.md) | Meridian M0 platform references, route/state-owner map, lifetime adapters, semantic tokens, toolchains and reproducible design gallery. | open |

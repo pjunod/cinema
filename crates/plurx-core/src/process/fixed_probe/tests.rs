@@ -338,6 +338,7 @@ fn both_planning_routes_select_one_stream_through_one_rule() {
             bl_compat_id: Some(1),
             el_present: Some(false),
             rpu_present: Some(true),
+            in_band_only: false,
         },
     )
     .expect("catalog facts");
@@ -2824,6 +2825,7 @@ printf '%s\n' '{"streams":[{"index":4,"codec_type":"video","codec_name":"mjpeg",
             bl_compat_id: Some(1),
             el_present: Some(false),
             rpu_present: Some(true),
+            in_band_only: false,
         },
     )
     .expect("catalog facts");
