@@ -956,6 +956,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "refresh_output_job_catalog",
     // The verdict alone, for dv_title_scan before it binds (same test file).
     "claim_verdict",
+    "scans_behind_subtitles",
     "explain_job_claim",
     "claim_artifact_job",
     "resolve_claim",
@@ -23728,14 +23729,17 @@ fn contract_inventory_matches_every_store_method() {
     // `publish_audio_equivalence_job`, BACKGROUND_JOB_METHODS). Covered on
     // both backends by
     // dv_title_probe_provenance::audio_equivalence_jobs_page_claim_once_and_fence_publication.
-    // 693 -> 695: cluster-wide fresh-file priority for fragment-index
+    // 693 -> 694: scans_behind_subtitles is a replica-only scheduling hint.
+    // claim_local_verdict::subtitle_scan_hint_without_requests_is_empty_on_both_stores
+    // checks the deployed schemas. The scan_tests module covers contention.
+    // 694 -> 696: cluster-wide fresh-file priority for fragment-index
     // discovery (E-D92D1C5E0C): `fragment_index_fresh` reads the replicated
     // list `files` triggers fill on publication, oldest first, and
     // `settle_fragment_index_fresh` removes one fenced on its revision. Named
     // in MEDIA_METHODS, covered on both backends by
     // fresh_index_files_follow_publication_and_settle_fenced. No new trait or
     // supertrait of `Store`.
-    assert_eq!(declared.len(), 695, "review the Store method count");
+    assert_eq!(declared.len(), 696, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

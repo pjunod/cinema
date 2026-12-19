@@ -626,6 +626,10 @@ impl TranscodeManager {
             (Some(calls), Some(directory)) => access.with_cluster(calls.clone(), directory.clone()),
             _ => access,
         };
+        let access = access.with_flight_admission(crate::subtitle_source::FlightAdmission::new(
+            self.admissions.clone(),
+            Arc::clone(&self.store),
+        ));
         match &self.subtitle_jobs {
             Some(jobs) => access.with_jobs(jobs.clone()),
             None => access,
@@ -1054,7 +1058,10 @@ impl TranscodeManager {
             copy_memory_used,
             copy_memory_max,
             live_waiting: self.admissions.live_is_waiting(),
-            background_active: self.admissions.background_is_active(),
+            // Placement asks whether a start could begin now. Companion work
+            // (a chapter thumbnail, a qualification) runs beside a start that
+            // fits, so only background a start must wait out counts here.
+            background_active: self.admissions.preempting_background_is_active(),
         }
     }
 

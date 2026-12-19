@@ -1,0 +1,15 @@
+[[fixes]]
+id = "linux-player.guided-setup"
+commits = ["c94822457e873774a5030a9914cf21d6f3404a8e"]
+source = "clients/linux-player/plurx_player/setup_check.py"
+source_anchor = 'mpv.command("loadfile", str(MEDIA / check.file), "replace")'
+test = "clients/linux-player/tests/test_setup.py"
+test_anchor = "def test_setup_plays_known_clip_without_handoff_or_implicit_confirmation(self):"
+
+[[fixes]]
+id = "linux-player.setup-missing-output"
+commits = ["aa9bd577a3e2ad353360aebac5b446da1ec2b8d8"]
+source = "clients/linux-player/plurx_player/setup_check.py"
+source_anchor = "if ao == fmt == channels == rate == UNKNOWN:"
+test = "clients/linux-player/tests/test_setup.py"
+test_anchor = "def test_audio_eof_without_output_is_inconclusive(self):"

@@ -1,0 +1,9 @@
+# One anchor per corrective commit. The landing also records the Linux
+# muxed-reselection and reset regressions in test_cinema_controls.py.
+[[fixes]]
+id = "apple.caption-panel"
+commits = ["73ee0aeb6c57f8b940b1ceae333ab2f159124056"]
+source = "clients/apple/Sources/PlayerSurface.swift"
+source_anchor = 'let safeArea = CaptionClearance.region(videoRect: display.inset(by: safeAreaInsets),'
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testOversizedCaptionRespectsPlaybackInfoUntilClosed() throws {"

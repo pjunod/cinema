@@ -49,6 +49,8 @@ RUNTIME = runtime_identifier('tvOS', XCODE.split()[1])
 # commands conditional only on affected scope; failure-preserving artifacts.
 CASE_LEGACY_JOB_SHA256 = '2543b6deb3f55e0743422125cff95f0fb3d7ecee18c4d9e07cd322b7d4e831d8'
 LEGACY_JOB_SHA256 = 'c6b5c40ac94f5505d0afd1f9d724a9fec8ca4f5a077fff01a6e738933bd8a415'
+# Same journeys before screenshots and result bundles were uploaded separately.
+COMBINED_TV_JOB_SHA256 = 'b16e8c1fc8fb536b2543aba6853bc37bc6b906be683492d7a72ddcaa9b784839'
 # The same producer before its TV evidence went from 90 to 14 days' retention
 # (plurx#1932): the job is unchanged, only how long its artifact is kept.
 RETENTION90_JOB_SHA256 = '7edf7a8e71d8096ce3f51b11afcab6184b6d91b51148d1668f055b12b2ade5bf'
@@ -155,7 +157,9 @@ BUILD_SPECS = {
     # Playback info also runs android-test's Kotlin compiler out of process
     # (one GRADLE_OPTS line; the gradlew line is unchanged); no native recipe
     # changes.
-    'Makefile': 'f351dc4f876092aced271ed663b01ea1f19f65e48fd34be789db3de0be6bd563',
+    # The HDR10+ delivered attribute adds its Node test to web-unit-check; no
+    # native recipe changes.
+    'Makefile': 'abb355c684c69ba20b2279c59b36796ad501e60fca82877a1d59fd67f1dedbb4',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -165,7 +169,11 @@ BUILD_SPECS = {
     # fingerprints and case compatibility. Resource, script, or flag changes
     # require a newly reviewed boundary, not counter normalization.
     # release: v0.11.0 changes only MARKETING_VERSION "0.10.1" -> "0.11.0".
-    'clients/apple/project.yml': '2b70729ffce29cfeed7e0b50a0069bc938cda4bb398912e69d08fb9aaac78cca',
+    # PR #2646 adds UITests/TVNavigationServer.swift, PhonePlayerTapTests.swift
+    # and the UITests/Fixtures/navigation.mp4 resource to plurx-iOSUITests;
+    # all are in-tree under clients/apple/UITests, which plurx-tvOSUITests
+    # already builds whole. No script, flag, package or outside path changes.
+    'clients/apple/project.yml': '9b58336a00d4f0505183d8961f656929c84e0974116b71cabc6c552e9e0e80d6',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -196,7 +204,8 @@ def producer(commit, current):
     old = native_block(mirror_guard.strip(read_workflow(commit, WORKFLOW, git)))
     now = native_block(mirror_guard.strip(read_workflow(current, WORKFLOW, git)))
     require(hashlib.sha256(old.encode()).hexdigest() in (LEGACY_JOB_SHA256, CASE_LEGACY_JOB_SHA256,
-                                                         RETENTION90_JOB_SHA256, PREFLIGHT_GATED_JOB_SHA256)
+                                                         RETENTION90_JOB_SHA256, PREFLIGHT_GATED_JOB_SHA256,
+                                                         COMBINED_TV_JOB_SHA256)
             or old == now,
             'Unknown native workflow producer')
     # The adapter's own adoption records are deliberately never accepted as
@@ -206,7 +215,7 @@ def producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "f0bfdfbaa7d711becc7c57ad4d26164ef9e0b84aed93caf967780f7e83d85b55"
+APPLE_PROJECT_SHAPE = "aad34b2aa8a37c6a995d18715333eb68a2b733ad0f517d3d6f98783b645a23aa"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 

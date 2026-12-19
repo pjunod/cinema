@@ -66,11 +66,9 @@ class AppleTVNavigationGateTests(unittest.TestCase):
                 step = job(path, apple).split("- name: Preserve TV navigation evidence including failures", 1)[1].split("- name:", 1)[0]
                 self.assertIn("if: always()", step)
                 self.assertIn("if-no-files-found: error", step)
-                self.assertIn("path: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}", step)
+                self.assertIn("${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/receipt.json", step)
 
-    def test_tv_navigation_evidence_keeps_the_server_retention(self):
-        """About 300 MB a run: held 90 days it reached 29 GB on the forge's
-        disk on 2026-11-25 and was still growing."""
+    def test_tv_diagnostics_expire_before_reusable_receipts(self):
         for path, apple in (
             (".forgejo/workflows/main-fast-lane.yml", "apple_compile"),
             (".forgejo/workflows/ci.yml", "apple"),
@@ -79,6 +77,15 @@ class AppleTVNavigationGateTests(unittest.TestCase):
                 step = job(path, apple).split("- name: Preserve TV navigation evidence including failures", 1)[1].split("- name:", 1)[0]
                 self.assertRegex(step, r"retention-days:\s*14\b")
 
+                diagnostics = job(path, apple).split("- name: Preserve short-lived TV diagnostics", 1)[1].split("- name:", 1)[0]
+                self.assertEqual(re.search(r"if: .*", step)[0], re.search(r"if: .*", diagnostics)[0])
+                self.assertIn("name: tv-diagnostics-", diagnostics)
+                self.assertRegex(diagnostics, r"retention-days:\s*3\b")
+                for item in ("screenshots", "navigation.xcresult"):
+                    self.assertIn("/" + item, diagnostics)
+                    self.assertNotIn("/" + item, step)
+                self.assertIn("/xcodebuild.log", step)
+
     def test_tv_evidence_from_before_the_retention_cut_stays_adoptable(self):
         """Native receipts accept an earlier producer only by digest; the 90-day
         block differs from today's in retention alone, so it must be accepted."""
@@ -86,6 +93,16 @@ class AppleTVNavigationGateTests(unittest.TestCase):
         from validation import native_receipts
 
         block = native_receipts.native_block(mirror_guard.read_file(ROOT / ".forgejo/workflows/main-fast-lane.yml"))
+        start = block.index("          # Reuse needs")
+        end = block.index("          retention-days: 3\n", start) + len("          retention-days: 3\n")
+        block = block[:start] + """          path: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          # About 300 MB per run. Held 90 days, they reached 29 GB on the forge's
+          # disk and kept growing; 14 is the server default every other evidence
+          # artifact uses. Native receipts adopt journeys from the last 14 days.
+          retention-days: 14
+""" + block[end:]
+        self.assertEqual(hashlib.sha256(block.encode()).hexdigest(), native_receipts.COMBINED_TV_JOB_SHA256)
         # Undo the structural gate first: the producer that waited on preflight.
         gate = (("needs: [scope, structure]", "needs: [scope, preflight]"),
                 ("# Requested lane only, once the structural gate passed.",
@@ -135,7 +152,7 @@ class AppleTVNavigationGateTests(unittest.TestCase):
         self.assertIn("runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.2]", fast)
         workflow = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
         self.assertIn("group: main-fast-lane-${{ github.event.pull_request.number }}", workflow)
-        self.assertIn("path: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}", fast)
+        self.assertIn("${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/receipt.json", fast)
         runner = (ROOT / "scripts/apple-tv-navigation-test").read_text()
         self.assertIn('device = run("xcrun", "simctl", "create",', runner)
         self.assertIn('"-destination", f"id={device}"', runner)

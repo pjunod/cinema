@@ -327,5 +327,9 @@ internal fun PlayerStage.transportScale(width: Dp, height: Dp): Float {
 }
 
 /** A skip button's size at [scale]: 48 dp at 1, 68 dp at [TransportMaxScale]. */
+/** The transport buttons' row: four skips, play and four gaps, as `TransportButtons` draws them. */
+internal fun transportButtonsWidth(scale: Float): Dp =
+    transportSkipSize(scale) * 4 + 56.dp * scale + 8.dp * scale * 4
+
 internal fun transportSkipSize(scale: Float): Dp =
     48.dp + 20.dp * ((scale - 1f) / (TransportMaxScale - 1f)).coerceIn(0f, 1f)

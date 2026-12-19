@@ -13,6 +13,7 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -795,6 +796,15 @@ class Controller internal constructor(
         private set
 
     /**
+     * `delivered_hdr10plus`: whether the HDR10+ metadata survives this
+     * delivery. Moves with [deliveredRange] exactly as
+     * [deliveredDolbyVisionProfile] does, and is a LABEL input only: every
+     * control decision still reads [deliveredRange].
+     */
+    var deliveredHdr10Plus: String? by mutableStateOf(tv.plurx.app.data.Hdr10PlusDelivery.normalized(plan.deliveredHdr10Plus))
+        private set
+
+    /**
      * Take a session's delivery answer, both halves at once.
      *
      * The two fields are one answer and are assigned together, deliberately.
@@ -814,6 +824,7 @@ class Controller internal constructor(
         val range = hls.delivered_dynamic_range ?: return
         deliveredRange = range
         deliveredDolbyVisionProfile = hls.delivered_dolby_vision_profile
+        deliveredHdr10Plus = tv.plurx.app.data.Hdr10PlusDelivery.normalized(hls.delivered_hdr10plus)
     }
 
     /**
@@ -972,6 +983,49 @@ class Controller internal constructor(
     private var presentationForeground = true
     private var lifecyclePaused = false
     private var pendingLifecyclePauseCallback = false
+
+    /**
+     * The picture is off on purpose and the sound goes on (ListeningMode.kt).
+     * For the presentation contract that is a hidden page: no frame is owed,
+     * every frame deadline and the decode and quality watchers are paused.
+     * The sound is still owed, so the stall guard, the seek deadline (settled
+     * by the audio clock, as for an audio plan) and the server session go on.
+     */
+    private var listening = false
+    private var backgroundServiceHeld = false
+    private var lastForeground = true
+    private var lastPictureInPicture = false
+
+    /** Playback that is owed to the viewer: seen, or heard with the picture off. */
+    private fun audible(): Boolean = presentationForeground || listening
+
+    /** Picture off, sound on; a stopped activity then keeps playing, like an audiobook. */
+    fun setListening(on: Boolean) {
+        if (plan.isAudioOnly || on == listening) return
+        listening = on
+        // The screen may go dark: the wake lock keeps the network and the decoder running.
+        player.setWakeMode(if (on) C.WAKE_MODE_NETWORK else C.WAKE_MODE_NONE)
+        if (on) PlaybackService.attach(context, mediaSession)
+        else if (!backgroundServiceHeld) PlaybackService.detach(context, mediaSession)
+        setPresentationForeground(lastForeground, lastPictureInPicture)
+    }
+
+    /**
+     * Attach the media service while the activity can still start it: a
+     * foreground service cannot be started once the app is in the background,
+     * and a close that keeps the sound happens exactly then.
+     */
+    fun holdBackgroundService(hold: Boolean) {
+        if (plan.isAudioOnly || hold == backgroundServiceHeld) return
+        backgroundServiceHeld = hold
+        if (hold) PlaybackService.attach(context, mediaSession)
+        else if (!listening) PlaybackService.detach(context, mediaSession)
+    }
+
+    /** A swapped-in player keeps the wake lock a listener needs. */
+    private fun carryListening(next: ExoPlayer) {
+        if (listening) next.setWakeMode(C.WAKE_MODE_NETWORK)
+    }
 
     private fun effectivePlayWhenReady(): Boolean =
         playbackIntent.playbackRequested && !lifecyclePaused
@@ -1695,7 +1749,9 @@ class Controller internal constructor(
             // moving, and it never moves a surface on its own.
             surfaceOwner.inert("isPlayingChanged")
             settleAudioPlaybackIntentIfPresented()
-            if (isPlaying && plan.videoCodec == null) {
+            // With the picture off on purpose no frame will come; the sound
+            // playing is the proof, as for an audio plan.
+            if (isPlaying && (plan.videoCodec == null || listening)) {
                 establishedPlayback = true
                 openStallTracker.reset()
             }
@@ -1739,7 +1795,7 @@ class Controller internal constructor(
                 viewerTransport.report(playWhenReady)?.let(surfaceOwner::playbackRequested)
                 // A notification can ask a stopped video activity to play.
                 // Remember that viewer intent, then keep the owner pause in force.
-                if (playWhenReady && !presentationForeground && !plan.isAudioOnly) {
+                if (playWhenReady && !presentationForeground && !plan.isAudioOnly && !listening) {
                     setPresentationForeground(foreground = false)
                     applyEffectivePlayWhenReady()
                 }
@@ -1888,7 +1944,7 @@ class Controller internal constructor(
                 playbackTelemetry.sampleStall(establishedPlayback, observedAtMs)
                 val mediaPositionMs = realPosition()
                 val openStall = openStallTracker.sample(
-                    playbackRequested = player.playWhenReady && presentationForeground &&
+                    playbackRequested = player.playWhenReady && audible() &&
                         playbackIntent.pendingSeek == null,
                     playbackEnded = player.playbackState == Player.STATE_ENDED,
                     establishedPlayback = establishedPlayback,
@@ -1941,6 +1997,18 @@ class Controller internal constructor(
             restartAt(position, reason, observedAtMs)
         }
     }
+
+    /**
+     * The item's length on [realPosition]'s clock, from the player itself:
+     * known only for a whole file or a finished VOD session, where the
+     * player's timeline is the film's. A growing playlist's length is not the
+     * item's, so it is null there, as it is before the player knows.
+     */
+    fun knownDurationMs(): Long? = filmDurationMs(
+        playerDurationMs = player.duration,
+        filmClock = directTransport || sessionIsVod,
+        dynamic = player.isCurrentMediaItemDynamic,
+    )
 
     fun realPosition(): Long {
         return realMediaPositionMs(
@@ -2594,7 +2662,7 @@ class Controller internal constructor(
         surfaceOwner.retire(mediaMutationEpoch)
         player.removeListener(listener)
         disarmVideoPresentation()
-        if (plan.isAudioOnly) PlaybackService.detach(context, mediaSession)
+        if (plan.isAudioOnly || listening || backgroundServiceHeld) PlaybackService.detach(context, mediaSession)
         mediaSession.release()
         preparedVideoSurfaces?.release()
         continuousAttachment?.closeAdmission()
@@ -3195,7 +3263,7 @@ class Controller internal constructor(
         // that invalidated the guard, all leave the id alone.
         if (sessionId != session) return
         if (!stallGuard.isCurrent(observation)) return
-        if (!playbackControlBootstrapFence.isActive() || !presentationForeground) return
+        if (!playbackControlBootstrapFence.isActive() || !audible()) return
         if (!player.playWhenReady || player.playbackState == Player.STATE_ENDED) return
         if (kotlin.math.abs(realPosition() - positionMs) >= 250L) return
         // The incumbent stalled: whatever recovery follows (a hold, a
@@ -3524,6 +3592,7 @@ class Controller internal constructor(
                 override val preserveDolbyVision = delivery?.preserve_dolby_vision ?: d.preserve_dolby_vision
                 override val deliveredDynamicRange = d.delivered_dynamic_range
                 override val deliveredDolbyVisionProfile = d.delivered_dolby_vision_profile
+                override val deliveredHdr10Plus = d.delivered_hdr10plus
                 override val audioOutputRoute = result.capabilities.audioOutputRoute
                 override val enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(d.enhancement)
             }
@@ -3704,6 +3773,7 @@ class Controller internal constructor(
         next.playWhenReady = false
         next.playbackParameters = previous.playbackParameters
         next.volume = previous.volume
+        carryListening(next)
         next.addListener(listener)
         externalListeners.forEach { next.addListener(it) }
         progressiveMediaOrigin = built.progressiveMediaOrigin
@@ -3992,6 +4062,7 @@ class Controller internal constructor(
         } else null
         deliveredRange = plan.deliveredDynamicRange
         deliveredDolbyVisionProfile = plan.deliveredDolbyVisionProfile
+        deliveredHdr10Plus = tv.plurx.app.data.Hdr10PlusDelivery.normalized(plan.deliveredHdr10Plus)
     }
 
     /**
@@ -5132,7 +5203,7 @@ class Controller internal constructor(
 
     /** Audio-only playback has no video-frame callback; an advancing active clock is presentation. */
     private fun settleAudioPlaybackIntentIfPresented() {
-        if (plan.videoCodec != null) return
+        if (plan.videoCodec != null && !listening) return
         val sequence = playbackIntent.pendingSeek?.sequence ?: return
         if (playbackTelemetry.presentedAudio(
                 playbackIntent,
@@ -5144,13 +5215,21 @@ class Controller internal constructor(
                 presentationReady = selectionRecipe?.let(recipeOwnership::canPresent) == true &&
                     !textSelectionArmed && !audioSelectionArmed,
             )
-        ) playbackControl.playerChanged()
+        ) {
+            if (plan.videoCodec != null) {
+                disarmVideoPresentation()
+                firstVideoFrameForSeek = null
+            }
+            playbackControl.playerChanged()
+        }
     }
 
     /** STARTED includes visible PiP; stopped video is owner-paused without changing intent. */
     fun setPresentationForeground(foreground: Boolean, inPictureInPicture: Boolean = false) {
+        lastForeground = foreground
+        lastPictureInPicture = inPictureInPicture
         if (!playbackControlBootstrapFence.isActive()) return
-        val visible = foreground || inPictureInPicture
+        val visible = (foreground || inPictureInPicture) && !listening
         val visibilityChanged = presentationForeground != visible
         if (visibilityChanged) stallGuard.invalidateObservation()
         presentationForeground = visible
@@ -5160,6 +5239,7 @@ class Controller internal constructor(
             inPictureInPicture = inPictureInPicture,
             audioOnly = plan.isAudioOnly,
             viewerRequested = playbackIntent.playbackRequested,
+            listening = listening,
         )
         lifecyclePaused = lifecycle.ownerPaused
         if (visibilityChanged) {
@@ -5198,7 +5278,7 @@ class Controller internal constructor(
         val event = targetPresentationDeadline.sample(
             pending = playbackIntent.pendingSeek,
             playbackRequested = player.playWhenReady && player.playbackState != Player.STATE_ENDED,
-            foreground = presentationForeground,
+            foreground = audible(),
             nowMs = now,
             expectedOwner = targetPresentationOwner,
         ) ?: return
@@ -5957,6 +6037,7 @@ class Controller internal constructor(
         val activeMediaPath: String?,
         val deliveredRange: String?,
         val deliveredDolbyVisionProfile: Int?,
+        val deliveredHdr10Plus: String?,
         val enhancement: tv.plurx.app.data.PlaybackEnhancement?,
         val hdr10plus: tv.plurx.app.data.Hdr10PlusTexts?,
         val deliveredAudio: tv.plurx.app.data.DeliveredAudio?,
@@ -6601,6 +6682,7 @@ class Controller internal constructor(
             activeMediaPath = activeMediaPath,
             deliveredRange = deliveredRange,
             deliveredDolbyVisionProfile = deliveredDolbyVisionProfile,
+            deliveredHdr10Plus = deliveredHdr10Plus,
             enhancement = enhancement,
             hdr10plus = hdr10plus,
             deliveredAudio = deliveredAudio,
@@ -6612,6 +6694,7 @@ class Controller internal constructor(
 
         handOverAudioFocus(previous.asAudioFocusOwner(), successor.asAudioFocusOwner())
         successor.volume = previousVolume
+        carryListening(successor)
         successor.playbackParameters = previousPlaybackParameters
         successor.playWhenReady = previousPlayWhenReady
         preparedOrigin?.let { progressiveMediaOrigin = it }
@@ -6673,7 +6756,7 @@ class Controller internal constructor(
         // The badges and the info panel describe the stream on the screen, and
         // both halves of the grade move together or neither does.
         adoptedGrade(
-            DeliveredGrade(deliveredRange, deliveredDolbyVisionProfile),
+            DeliveredGrade(deliveredRange, deliveredDolbyVisionProfile, deliveredHdr10Plus),
             action.effectiveSelection,
         ).let {
             effectiveProcessing = null
@@ -6687,6 +6770,7 @@ class Controller internal constructor(
             deliveredAudio = null
             deliveredRange = it.range
             deliveredDolbyVisionProfile = it.dolbyVisionProfile
+            deliveredHdr10Plus = it.hdr10plus
         }
         // The successor is a different encoder on a different session. The
         // status poll started above refills both within a couple of seconds;
@@ -6851,6 +6935,7 @@ class Controller internal constructor(
         deliveredAudio = predecessor.deliveredAudio
         deliveredRange = predecessor.deliveredRange
         deliveredDolbyVisionProfile = predecessor.deliveredDolbyVisionProfile
+        deliveredHdr10Plus = predecessor.deliveredHdr10Plus
         encoder = predecessor.encoder
         establishedPlayback = predecessor.establishedPlayback
         predecessor.sessionId?.let(::startStatusPolling) ?: clearStatusPolling()
@@ -6874,6 +6959,7 @@ class Controller internal constructor(
         retiredPlayer = failedSuccessor
         retiredParkedAtMs = monotonicNowMs()
         player = predecessor.player
+        carryListening(predecessor.player)
         confirmSplitAudio(predecessor.player.currentTracks)
         mediaSessionRebindAwaitsFrame = false
         rebindMediaSessionTransport()
@@ -7248,6 +7334,13 @@ interface PlanLike {
      * see the field's own doc on [tv.plurx.app.data.Decision].
      */
     val deliveredDolbyVisionProfile: Int?
+
+    /**
+     * `decision.delivered_hdr10plus`: whether this delivery carries the
+     * title's HDR10+ metadata. Null means "no answer"; a label input only.
+     * Defaults to null so a plan that predates the field needs no change.
+     */
+    val deliveredHdr10Plus: String? get() = null
 }
 
 /**
@@ -7944,21 +8037,9 @@ internal fun TrackMenu(
             .focusProperties { canFocus = false }
             .clickable(onClick = onDismiss),
     ) {
-        Column(
-            Modifier
-                .align(Alignment.CenterEnd)
-                .fillMaxHeight()
-                .widthIn(max = 380.dp)
-                .fillMaxWidth(0.92f)
-                .background(Color(0xFF141418))
-                .verticalScroll(rememberScrollState())
-                .focusGroup()
-                .focusProperties { onExit = { cancelFocusChange() } }
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
+        TrackMenuSheet(Modifier.align(Alignment.CenterEnd)) {
             if (serverControlledAudio && serverAudio.isNotEmpty()) {
-                Text("Audio", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(bottom = 4.dp))
+                TrackMenuHeading("Audio")
                 serverAudio.forEach { track ->
                     TrackRow(
                         label = serverAudioLabel(track),
@@ -7968,7 +8049,7 @@ internal fun TrackMenu(
                     ) { onServerAudio(track.index) }
                 }
             } else if (audio.isNotEmpty()) {
-                Text("Audio", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(bottom = 4.dp))
+                TrackMenuHeading("Audio")
                 audio.forEach { group ->
                     for (i in 0 until group.length) {
                         val enabled = group.isTrackSupported(i)
@@ -8001,7 +8082,7 @@ internal fun TrackMenu(
             // player's own groups remain the fallback for a source the server
             // told us nothing about.
             run {
-                Text("Subtitles", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 14.dp, bottom = 4.dp))
+                TrackMenuHeading("Subtitles", Modifier.padding(top = 14.dp))
                 val serverOwnsSubtitles = serverSubtitles.isNotEmpty()
                 TrackRow(
                     label = "Off",
@@ -8087,8 +8168,34 @@ internal fun TrackMenu(
     }
 }
 
+/**
+ * The track menu's panel: the room's surface, like the player's other panels
+ * ([PlayerPanelSurface]), so its headings and rows read in light and dark.
+ */
 @Composable
-private fun TrackRow(
+internal fun TrackMenuSheet(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        modifier
+            .fillMaxHeight()
+            .widthIn(max = 380.dp)
+            .fillMaxWidth(0.92f)
+            .background(tv.plurx.app.ui.theme.Surface)
+            .verticalScroll(rememberScrollState())
+            .focusGroup()
+            .focusProperties { onExit = { cancelFocusChange() } }
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        content = content,
+    )
+}
+
+@Composable
+internal fun TrackMenuHeading(text: String, modifier: Modifier = Modifier) {
+    Text(text, color = tv.plurx.app.ui.theme.OnBg, style = MaterialTheme.typography.titleMedium, modifier = modifier.padding(bottom = 4.dp))
+}
+
+@Composable
+internal fun TrackRow(
     label: String,
     selected: Boolean,
     enabled: Boolean,
@@ -8100,7 +8207,7 @@ private fun TrackRow(
         color = when {
             selected -> Accent
             !enabled -> Muted
-            else -> Color(0xFFECECEF)
+            else -> tv.plurx.app.ui.theme.OnBg
         },
         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
         style = MaterialTheme.typography.bodyMedium,
