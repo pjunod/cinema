@@ -1,0 +1,584 @@
+//! Long-form source audio proof. Only a completed job can authorize a cache read.
+//! The worker owns all original reads. The request owns only its verified hashes.
+use super::truehd_artifact::root;
+use crate::{
+    background_jobs::JobFence, playback_cache, source_input::SourceInput,
+    transcode::TranscodeManager,
+};
+use plurx_core::{
+    domain::MediaFile,
+    fs_secure::SecureDirectory,
+    store::{
+        background_jobs::{
+            BackgroundJob, EnqueueJob, JobPayload, JobRequest, JobState, SoundtrackProof,
+        },
+        Store,
+    },
+    transcode::audio_packets::{SourceAudioCensus, SourceAudioPacketEvidence},
+};
+use sha2::{Digest, Sha256};
+use std::{io, path::Path, time::Duration};
+use tokio_util::sync::CancellationToken;
+
+const LIMIT: u64 = 32 * 1024 * 1024;
+const PROOF: SoundtrackProof = SoundtrackProof::Packets;
+const PACKET_FIELDS: &str =
+    "packet=stream_index,pts,dts,duration,size,flags,data_hash:packet_side_data=side_data_type";
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Contract {
+    pub stream: u32,
+    pub ordinal: i64,
+    pub codec: String,
+    pub channels: u16,
+    pub rate: u32,
+    pub time_base: String,
+    pub origin: i64,
+    pub ticks: u32,
+    pub clock_reporter: String,
+    pub scanner: String,
+}
+fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid soundtrack packet proof",
+    )
+}
+fn key(file: &MediaFile, version: &str, contract: &str) -> io::Result<String> {
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+        "audio-packets-v1",
+        file.id,
+        file.size,
+        file.mtime,
+        version,
+        contract,
+    ))?)))
+}
+fn witness(key: &str, bytes: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(key.as_bytes());
+    hash.update(bytes);
+    hex::encode(hash.finalize())
+}
+
+fn unpack(bytes: &[u8]) -> Option<SourceAudioPacketEvidence> {
+    let (clock, body) = bytes.split_at_checked(4)?;
+    if body.is_empty() || !body.len().is_multiple_of(36) || bytes.len() > LIMIT as usize {
+        return None;
+    }
+    let packets = body
+        .chunks_exact(36)
+        .map(|b| {
+            Some((
+                b[..32].try_into().ok()?,
+                u32::from_le_bytes(b[32..].try_into().ok()?),
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(SourceAudioPacketEvidence {
+        packets,
+        clock_tolerance: u32::from_le_bytes(clock.try_into().ok()?),
+    })
+}
+async fn read(runtime: &Path, key: &str, result: &str) -> io::Result<SourceAudioPacketEvidence> {
+    let digest = result
+        .strip_prefix(&format!("pkt1:{key}:"))
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(invalid)?;
+    let path = root(runtime).join("packets");
+    let _pin = playback_cache::pin(&path.join(digest))?;
+    let bytes = SecureDirectory::open(&path)
+        .await?
+        .read_bounded_child(digest, LIMIT)
+        .await?;
+    let key = key.to_owned();
+    let digest = digest.to_owned();
+    tokio::task::spawn_blocking(move || {
+        if witness(&key, &bytes) != digest {
+            return Err(invalid());
+        }
+        unpack(&bytes).ok_or_else(invalid)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+enum Status {
+    Missing,
+    Pending,
+    Verified(SourceAudioPacketEvidence),
+}
+
+/// Only verified prepared evidence replaces the bounded probe: a queued or
+/// failed job never does, so a track the probe can census still proves
+/// itself and an issued layout stays exact. On a miss, if the probe has not
+/// finished by an advisory share of the stage deadline, queue the durable
+/// read while the request still has time (a caller that gives up at its own
+/// deadline still leaves it behind). Durable reads and writes share that
+/// deadline; a slow store or cache falls back instead of extending startup.
+/// Never detach a foreground reader.
+pub(crate) async fn foreground(
+    manager: &TranscodeManager,
+    store: &dyn Store,
+    file: &MediaFile,
+    version: &str,
+    mut request: Contract,
+    probe: impl std::future::Future<Output = Result<Vec<u8>, crate::ffmpeg::HeldPacketProbeError>>,
+) -> Option<SourceAudioPacketEvidence> {
+    use crate::ffmpeg::{ffprobe_bin, EncodedExecutable, HeldPacketProbeError};
+    use crate::media_pool::{advisory_share, create_stage_deadline};
+    let deadline = create_stage_deadline(Duration::from_secs(2));
+    let mut queue = false;
+    if manager.cache_location().is_some() {
+        let found = tokio::time::timeout_at(
+            advisory_share(deadline, Duration::from_millis(250)),
+            async {
+                let scanner = EncodedExecutable::capture_program(&ffprobe_bin())
+                    .await
+                    .ok()?;
+                request.scanner = scanner.digest;
+                lookup(manager, store, file, version, &request, false)
+                    .await
+                    .ok()
+            },
+        )
+        .await
+        .ok()
+        .flatten();
+        match found {
+            Some(Status::Verified(found)) => return Some(found),
+            Some(Status::Missing) => queue = true,
+            Some(Status::Pending) | None => {}
+        }
+    }
+    let submit = || async {
+        match tokio::time::timeout_at(
+            deadline,
+            lookup(manager, store, file, version, &request, true),
+        )
+        .await
+        {
+            Ok(Ok(Status::Verified(found))) => Some(found),
+            _ => None,
+        }
+    };
+    let bytes = if queue {
+        tokio::pin!(probe);
+        let queue_at = advisory_share(deadline, Duration::from_millis(350));
+        tokio::select! {
+            biased;
+            result = &mut probe => result,
+            () = tokio::time::sleep_until(queue_at) => {
+                // The durable write runs beside the probe and is never dropped
+                // half way because the probe finished first.
+                queue = false;
+                let (result, prepared) = tokio::join!(&mut probe, submit());
+                match (result, prepared) {
+                    (Err(_), Some(found)) => return Some(found),
+                    (result, _) => result,
+                }
+            }
+        }
+    } else {
+        probe.await
+    };
+    match bytes {
+        Ok(bytes) => plurx_core::transcode::audio_packets::source_audio_packet_evidence(
+            &bytes,
+            request.stream,
+            &request.time_base,
+            request.origin,
+            request.ticks,
+            request.rate,
+        ),
+        Err(HeldPacketProbeError::Timeout | HeldPacketProbeError::OutputLimit) if queue => {
+            submit().await
+        }
+        Err(_) => None,
+    }
+}
+/// How long a failed preparation stays settled before a playback may queue
+/// it again. A source that cannot be read inside the worker's wall limit
+/// would fail the same way, so it waits a day rather than rereading the
+/// whole file every hour; an invalid source never re-arms for this key.
+fn rearm_after(error_code: Option<&str>) -> i64 {
+    match error_code {
+        Some("audio_packet_source_invalid") => i64::MAX,
+        Some(TIMED_OUT) => 24 * 3_600_000,
+        _ => 3_600_000,
+    }
+}
+pub(super) const TIMED_OUT: &str = "audio_packet_prepare_timed_out";
+
+/// The whole-file census outlived the worker's wall limit. Only this error,
+/// not any other timeout on the way, settles a preparation as timed out.
+#[derive(Debug)]
+pub(super) struct WallLimit;
+impl std::fmt::Display for WallLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("packet census exceeded the worker wall limit")
+    }
+}
+impl std::error::Error for WallLimit {}
+pub(super) fn exceeded_wall_limit(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<WallLimit>())
+}
+
+async fn lookup(
+    manager: &TranscodeManager,
+    store: &dyn Store,
+    file: &MediaFile,
+    version: &str,
+    request: &Contract,
+    enqueue: bool,
+) -> io::Result<Status> {
+    let Some((_, node)) = manager.cache_location() else {
+        return Ok(Status::Missing);
+    };
+    let contract = serde_json::to_string(request)?;
+    let demand = key(file, version, &contract)?;
+    let prior = store
+        .latest_soundtrack_job(PROOF, &demand, node)
+        .await
+        .map_err(io::Error::other)?;
+    let now = crate::clock::clock_ms();
+    if let Some(job) = &prior {
+        match job.state {
+            JobState::Succeeded => {
+                let result = job.result_ref.as_deref().ok_or_else(invalid)?;
+                match read(manager.runtime_cache_dir(), &demand, result).await {
+                    Ok(found) => return Ok(Status::Verified(found)),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            JobState::Cancelled => {}
+            JobState::Failed
+                if now.saturating_sub(job.updated_at_ms)
+                    >= rearm_after(job.last_error_code.as_deref()) => {}
+            _ => return Ok(Status::Pending),
+        }
+    }
+    if !enqueue {
+        return Ok(Status::Missing);
+    }
+    let old = prior.as_ref().map_or("", |j| j.id.as_str());
+    let request_id = hex::encode(Sha256::digest(format!(
+        "audio-packets:{demand}:{node}:{old}"
+    )));
+    store
+        .enqueue_job(EnqueueJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            payload: JobPayload::AudioPacketPrepare {
+                file_id: file.id,
+                source_size: file.size,
+                source_mtime: file.mtime,
+                source_object_version: version.into(),
+                contract,
+                demand_key: demand.clone(),
+                target_node_id: node.into(),
+            },
+            dedupe_key: PROOF.key(&demand, node),
+            priority: 1,
+            not_before_ms: now,
+            now_ms: now,
+            request: JobRequest {
+                scope: "audio-packets".into(),
+                request_id: request_id.clone(),
+                request_digest: request_id,
+                consumer_kind: "audio-packets".into(),
+                consumer_ref: demand,
+                target_node_id: Some(node.into()),
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .map_err(io::Error::other)?;
+    crate::background_work::wake_fragment_analysis();
+    Ok(Status::Pending)
+}
+
+// Compact JSON places one packet per line. A malformed or truncated document,
+// including any unexpected side-data section, must fail as a unit.
+fn pack(bytes: &[u8], contract: &Contract, stop: &CancellationToken) -> io::Result<Vec<u8>> {
+    let mut lines = bytes
+        .split(|b| *b == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .filter(|l| !l.is_empty());
+    if lines.next() != Some(b"{".as_slice()) || lines.next() != Some(b"\"packets\": [".as_slice()) {
+        return Err(invalid());
+    }
+    let mut clock = SourceAudioCensus::new(
+        contract.stream,
+        &contract.time_base,
+        contract.origin,
+        contract.ticks,
+        contract.rate,
+    )
+    .ok_or_else(invalid)?;
+    let mut count = 0;
+    loop {
+        let line = lines.next().ok_or_else(invalid)?;
+        if stop.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let record = line.strip_suffix(b",").unwrap_or(line);
+        count += 1;
+        if count > (LIMIT - 4) / 36 {
+            return Err(invalid());
+        }
+        clock = clock.push_json(record).ok_or_else(invalid)?;
+        if record.len() == line.len() {
+            break;
+        }
+    }
+    if lines.next() != Some(b"]".as_slice())
+        || lines.next() != Some(b"}".as_slice())
+        || lines.next().is_some()
+    {
+        return Err(invalid());
+    }
+    let evidence = clock.finish().ok_or_else(invalid)?;
+    let mut out = Vec::with_capacity(4 + 36 * evidence.packets.len());
+    out.extend(evidence.clock_tolerance.to_le_bytes());
+    for (hash, size) in evidence.packets {
+        if !(1..=16384).contains(&size) {
+            return Err(invalid());
+        }
+        out.extend(hash);
+        out.extend(size.to_le_bytes());
+    }
+    Ok(out)
+}
+
+async fn collect(
+    input: SourceInput,
+    request: Contract,
+    reporter: &crate::ffmpeg::EncodedExecutable,
+    version: &str,
+    stop: &CancellationToken,
+) -> io::Result<Vec<u8>> {
+    let mut cmd = tokio::process::Command::new(&reporter.path);
+    cmd.args([
+        "-v",
+        "error",
+        "-print_format",
+        "json=compact=1",
+        "-select_streams",
+        &request.stream.to_string(),
+        "-show_packets",
+        "-show_entries",
+        PACKET_FIELDS,
+        "-show_data_hash",
+        "sha256",
+    ])
+    .arg(input.url())
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+    let output = plurx_core::process::bounded::cancellable(
+        stop.clone(),
+        crate::ffmpeg::brokered_packet_probe_output(
+            &mut cmd,
+            Duration::from_secs(3600),
+            160 * 1024 * 1024,
+        ),
+    )
+    .await;
+    let current =
+        !input.source_read_failed() && input.source_object_version().as_deref() == Some(version);
+    input.close_and_wait().await?;
+    if stop.is_cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let output = output.map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut => io::Error::new(io::ErrorKind::TimedOut, WallLimit),
+        _ => error,
+    })?;
+    if !current || !output.status.success() || !output.stderr.is_empty() {
+        return Err(io::Error::other("packet census incomplete"));
+    }
+    let stop = stop.clone();
+    tokio::task::spawn_blocking(move || pack(&output.stdout, &request, &stop))
+        .await
+        .map_err(io::Error::other)?
+}
+
+pub(super) async fn prepare(
+    store: &dyn Store,
+    job: &BackgroundJob,
+    fence: &JobFence,
+    manager: &TranscodeManager,
+    stop: &CancellationToken,
+) -> io::Result<()> {
+    let JobPayload::AudioPacketPrepare {
+        file_id,
+        source_size,
+        source_mtime,
+        source_object_version: version,
+        demand_key: demand,
+        contract,
+        target_node_id,
+    } = job.supported_payload().map_err(io::Error::other)?
+    else {
+        return Err(invalid());
+    };
+    let file = store
+        .get_file(file_id)
+        .await
+        .map_err(io::Error::other)?
+        .filter(|f| f.size == source_size && f.mtime == source_mtime)
+        .ok_or_else(invalid)?;
+    let req: Contract = serde_json::from_str(&contract)?;
+    if key(&file, &version, &contract)? != demand
+        || manager.cache_location().map(|(_, n)| n) != Some(target_node_id.as_str())
+        || !file.audio_streams.iter().any(|s| {
+            s.index == req.ordinal
+                && s.codec == req.codec
+                && s.channels == Some(i64::from(req.channels))
+                && s.sample_rate == Some(i64::from(req.rate))
+        })
+    {
+        return Err(invalid());
+    }
+    let reporter = crate::ffmpeg::EncodedExecutable::capture_program(&crate::ffmpeg::ffprobe_bin())
+        .await
+        .map_err(io::Error::other)?;
+    if reporter.digest != req.scanner {
+        return Err(invalid());
+    }
+    let runtime = manager.runtime_cache_dir();
+    let dir = SecureDirectory::open(runtime)
+        .await?
+        .create_child_directory("split-truehd")
+        .await?
+        .create_child_directory("packets")
+        .await?;
+    let path = root(runtime).join("packets");
+    let reserve = playback_cache::reserve_without_eviction(&path, LIMIT).await?;
+    if stop.is_cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let source = crate::fragment_index_cluster::open_source_fence(&file, Some(&version))
+        .await
+        .map_err(io::Error::other)?;
+    let input = SourceInput::open_background_held(
+        source,
+        "application/octet-stream",
+        fence.source_budget(),
+    )
+    .await
+    .map_err(io::Error::other)?;
+    let bytes = collect(input, req, &reporter, &version, stop).await?;
+    if !reporter.is_current().await {
+        return Err(invalid());
+    }
+    let digest = witness(&demand, &bytes);
+    if crate::fragment_index_cluster::inspect_source(&file)
+        .await
+        .map_err(io::Error::other)?
+        != version
+    {
+        return Err(invalid());
+    }
+    if stop.is_cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let _pin = playback_cache::pin(&path.join(&digest))?;
+    dir.atomic_write_child(&digest, &bytes).await?;
+    if let Some(reserve) = reserve {
+        reserve.commit(bytes.len() as u64);
+    }
+    if stop.is_cancelled()
+        || !fence
+            .publish_soundtrack(&version, &demand, &digest)
+            .await
+            .map_err(io::Error::other)?
+    {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn contract() -> Contract {
+        Contract {
+            stream: 1,
+            ordinal: 0,
+            codec: "eac3".into(),
+            channels: 6,
+            rate: 48000,
+            time_base: "1/1000".into(),
+            origin: 0,
+            ticks: 1536,
+            clock_reporter: "clock".into(),
+            scanner: "scanner".into(),
+        }
+    }
+    #[test]
+    fn only_the_wall_limit_counts_as_a_timed_out_preparation() {
+        let wall = io::Error::new(io::ErrorKind::TimedOut, WallLimit);
+        assert!(exceeded_wall_limit(&wall));
+        assert!(!exceeded_wall_limit(&io::ErrorKind::TimedOut.into()));
+        assert!(!exceeded_wall_limit(&io::Error::other("stall")));
+    }
+    #[test]
+    fn failed_preparation_rearms_by_cause() {
+        assert_eq!(rearm_after(Some("audio_packet_source_invalid")), i64::MAX);
+        assert_eq!(rearm_after(Some(TIMED_OUT)), 24 * 3_600_000);
+        assert_eq!(rearm_after(Some("audio_packet_prepare_failed")), 3_600_000);
+        assert_eq!(rearm_after(None), 3_600_000);
+    }
+    #[test]
+    fn packet_proof_rejects_discontinuity_edits_truncation_and_cancellation() {
+        let make = |pts: u32, edit: bool| {
+            let mut packet = serde_json::json!({"stream_index":1,"pts":pts,"dts":pts,"duration":32,"size":"512","flags":"K__","data_hash":format!("SHA256:{}","ab".repeat(32))});
+            if edit {
+                packet["side_data_list"] = serde_json::json!([{"side_data_type":"Skip Samples"}]);
+            }
+            packet
+        };
+        let document = |pts, edit| {
+            format!(
+                "{{\n \"packets\": [\n {},\n {}\n ]\n}}\n",
+                make(0, false),
+                make(pts, edit)
+            )
+        };
+        let doc = document(32, false);
+        let stop = CancellationToken::new();
+        let check = |s: &str| pack(s.as_bytes(), &contract(), &stop);
+        let bytes = check(&doc).expect("valid packet proof fixture");
+        let expected = plurx_core::transcode::audio_packets::source_audio_packet_evidence(
+            doc.as_bytes(),
+            1,
+            "1/1000",
+            0,
+            1536,
+            48000,
+        )
+        .expect("valid packet proof fixture");
+        let found = unpack(&bytes).expect("valid packet proof fixture");
+        assert_eq!(found.packets, expected.packets);
+        assert_eq!(found.clock_tolerance, expected.clock_tolerance);
+        assert_ne!(witness("one", &bytes), witness("two", &bytes));
+        assert!(unpack(&bytes[1..]).is_none());
+        assert!(check(&document(35, false)).is_err());
+        assert!(check(&document(32, true)).is_err());
+        assert!(check(&doc[..doc.len() - 2]).is_err());
+        stop.cancel();
+        assert_eq!(
+            check(&doc).expect_err("cancelled packet proof").kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+}

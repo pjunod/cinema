@@ -13,8 +13,9 @@
 //! VPS, and no unit of another layer.
 
 use super::{
-    Proof, MISSING_EXTRADATA_CONFIGURATION, MULTILAYER_CONFIGURATION, PARAMETER_SETS_CHANGE,
-    PARSER, REVISION, UNPROVED_SLICE_CONFIGURATION,
+    PacketInspection, Proof, RangeInspection, MISSING_EXTRADATA_CONFIGURATION,
+    MULTILAYER_CONFIGURATION, PARAMETER_SETS_CHANGE, PARSER, REVISION,
+    UNPROVED_SLICE_CONFIGURATION,
 };
 
 const VPS: u8 = 32;
@@ -48,7 +49,16 @@ pub struct Scan {
     packets: u64,
     slices: u64,
     refusal: Option<String>,
+    /// The digest of the one VPS, SPS and PPS, sealed by the first packet
+    /// that has all three ([`Scan::inspect_packet`]).
+    configuration_sha256: Option<String>,
 }
+
+/// The domain of [`Scan`]'s configuration digest: the raw bytes of the VPS,
+/// SPS and PPS it compares, in that order, each with a length prefix. The
+/// trace's `v1` digest was over FFmpeg's printed fields, so a `v1` and a
+/// `v2` digest of one source never agree.
+const CONFIGURATION_DOMAIN: &[u8] = b"plurx.hevc-configuration.v2\0";
 
 impl Scan {
     /// The scan for a copy recipe; `promotes_parameter_sets` is
@@ -256,6 +266,64 @@ impl Scan {
             return;
         }
         self.slices += 1;
+    }
+
+    /// One source packet of a range, as [`Scan::packet`], with its evidence:
+    /// `None` once the scan has refused, and for no packet after that. A
+    /// reader that waits for the inspection of a packet must end on
+    /// [`Scan::refusal`] instead.
+    pub fn inspect_packet(&mut self, sample: &[u8]) -> Option<PacketInspection> {
+        let before = self.slices;
+        self.packet(sample);
+        if self.refusal.is_some() {
+            return None;
+        }
+        let configuration_sha256 = self.seal_configuration()?;
+        Some(PacketInspection {
+            sequence: self.packets - 1,
+            slices: self.slices - before,
+            configuration_sha256,
+        })
+    }
+
+    /// The digest of the decoder configuration, once all of it is known: at
+    /// the first packet for a complete record, or once the first packet's
+    /// in-band sets were read for a promoting copy. A packet always has its
+    /// sets by then: a slice on a missing set was refused.
+    fn seal_configuration(&mut self) -> Option<String> {
+        if self.configuration_sha256.is_none() {
+            use sha2::{Digest, Sha256};
+            let mut digest = Sha256::new();
+            digest.update(CONFIGURATION_DOMAIN);
+            for set in &self.sets {
+                let bytes = &set.as_ref()?.bytes;
+                digest.update((bytes.len() as u64).to_be_bytes());
+                digest.update(bytes);
+            }
+            self.configuration_sha256 = Some(format!("{:x}", digest.finalize()));
+        }
+        self.configuration_sha256.clone()
+    }
+
+    /// Close the packets drained from one range child. Range-local evidence
+    /// only: a seeked range never read the packets before its first, so this
+    /// can never become a whole-source [`Proof`]. The caller still checks the
+    /// child's exit and matches every packet to its sample and clock.
+    pub fn finish_range(mut self) -> Result<RangeInspection, String> {
+        if self.slices == 0 || self.packets == 0 || self.sets.iter().any(Option::is_none) {
+            self.reject("no complete pre-filter HEVC configuration scan");
+        }
+        if let Some(reason) = self.refusal.take() {
+            return Err(reason);
+        }
+        let configuration_sha256 = self
+            .seal_configuration()
+            .ok_or_else(|| "missing inspected configuration".to_owned())?;
+        Ok(RangeInspection {
+            packets: self.packets,
+            slices: self.slices,
+            configuration_sha256,
+        })
     }
 
     /// The whole-source proof. Call it only once the tap reached end of
@@ -524,6 +592,68 @@ mod tests {
         let proof = scan(Scan::for_copy(false), &record, &samples);
         assert_eq!(proof.refusal.as_deref(), Some(PARAMETER_SETS_CHANGE));
         assert!(!proof.permits("source"));
+    }
+
+    /// The live copy's range reader: one inspection per packet, in order,
+    /// all under one digest, closed by a range inspection that sums them.
+    #[test]
+    fn a_range_emits_one_inspection_per_packet_under_one_configuration() {
+        let (record, samples) = tap(REPEATED);
+        let mut scanner = Scan::for_copy(false);
+        scanner.configuration_record(&record);
+        let inspected: Vec<PacketInspection> = samples
+            .iter()
+            .map(|sample| scanner.inspect_packet(sample).expect("inspected"))
+            .collect();
+        let range = scanner.finish_range().expect("range closes");
+        assert_eq!(range.packets, 24);
+        assert_eq!(range.slices, 24);
+        for (at, packet) in inspected.iter().enumerate() {
+            assert_eq!(packet.sequence, at as u64);
+            assert_eq!(packet.slices, 1);
+            assert_eq!(packet.configuration_sha256, range.configuration_sha256);
+        }
+        // An Annex B source of the same encode has the same sets, so the
+        // same digest; a promoting copy whose record lost them reads them
+        // from the first packet and still agrees.
+        let (annexb, annexb_samples) = tap(MPEGTS);
+        for (record, promotes) in [(annexb.clone(), false), (empty_record(&annexb), true)] {
+            let mut scanner = Scan::for_copy(promotes);
+            scanner.configuration_record(&record);
+            for sample in &annexb_samples {
+                scanner.inspect_packet(sample).expect("inspected");
+            }
+            assert_eq!(
+                scanner.finish_range().expect("closes").configuration_sha256,
+                range.configuration_sha256
+            );
+        }
+    }
+
+    /// A refused range emits nothing from the refusing packet on, so a reader
+    /// waiting on inspections ends on the refusal, and the range is no
+    /// evidence either.
+    #[test]
+    fn a_refused_range_stops_emitting_and_closes_as_its_refusal() {
+        let (record, samples) = tap(SPS_CHANGE);
+        let mut scanner = Scan::for_copy(false);
+        scanner.configuration_record(&record);
+        let emitted = samples
+            .iter()
+            .map_while(|sample| scanner.inspect_packet(sample))
+            .count();
+        assert!(emitted > 0 && emitted < samples.len());
+        assert_eq!(scanner.refusal(), Some(PARAMETER_SETS_CHANGE));
+        for sample in &samples[emitted..] {
+            assert_eq!(scanner.inspect_packet(sample), None);
+        }
+        assert_eq!(
+            scanner.finish_range().err().as_deref(),
+            Some(PARAMETER_SETS_CHANGE)
+        );
+        let mut empty = Scan::for_copy(false);
+        empty.configuration_record(&record);
+        assert!(empty.finish_range().is_err(), "a range of no packets");
     }
 
     #[test]

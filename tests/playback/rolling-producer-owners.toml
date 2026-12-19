@@ -769,9 +769,10 @@ replacement = "every new sleep requires classification; actor-managed producer v
 # attempt_settlement.rs 0 -> 1: process_terminal_is_early_but_task_settlement_joins_the_reader polls the
 # root's terminal latch (try_wait) at 10 ms inside its 5 s bound; the supervisor stays joined to the held
 # diagnostic reader, and the test-only terminal Notify on AttemptChild was removed.
+# local_direct.rs 1 -> 2: the bounded 1 ms retry in settle_returned_local_direct (see namespaced-time-constructor).
 [symbols.occurrences]
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 8
-"crates/plurxd-media-core/src/transcode/local_direct.rs" = 1
+"crates/plurxd-media-core/src/transcode/local_direct.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/cache.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/construct.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/create.rs" = 1
@@ -3129,6 +3130,8 @@ pattern = "purge_if_dormant"
 
 [[module_structures]]
 id = "namespaced-task-spawn"
+# Soundtrack packet proof (#2675): two awaited spawn_blocking calls verify and
+# pack an already bounded census; neither detaches or holds a source.
 # Subtitle timing preview (#2496, moved to plurxd-media-core by the split):
 # one spawn_blocking per request holds a permit from a static two-slot
 # semaphore. The request awaits it; if the request is dropped, the bounded
@@ -3262,6 +3265,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/desktop_control.rs" = 3
 "crates/plurxd-http/src/http/desktop_control/tests.rs" = 3
 "crates/plurxd-http/src/http/developer.rs" = 6
+# The owner-slot regression test runs the real manager reap_loop as a test task and aborts and joins it.
+"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 1
 "crates/plurxd-http/src/http/dvr.rs" = 1
 "crates/plurxd-http/src/http/extract.rs" = 3
 "crates/plurxd-http/src/http/fix_match.rs" = 1
@@ -3352,8 +3357,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/ai_subtitles/timing/external.rs" = 1
 "crates/plurxd-media-core/src/availability.rs" = 1
 "crates/plurxd-media-core/src/cachekeep.rs" = 4
+"crates/plurxd-media-core/src/copy_analysis/packet_work.rs" = 2
 "crates/plurxd-media-core/src/copy_analysis/truehd_artifact.rs" = 2
-"crates/plurxd-media-core/src/copy_analysis/work.rs" = 3
+"crates/plurxd-media-core/src/copy_analysis/work.rs" = 4
 "crates/plurxd-media-core/src/copyrange/observed.rs" = 2
 "crates/plurxd-media-core/src/copyrange/pipes.rs" = 2
 "crates/plurxd-media-core/src/copyrange/production.rs" = 3
@@ -5076,6 +5082,8 @@ pattern = "(?<![:.\\w])spawn(?:_blocking|_local)?\\s*\\("
 
 [[module_structures]]
 id = "namespaced-time-constructor"
+# Soundtrack packet proof (#2675): the foreground stage deadline and its
+# advisory shares, and the worker census wall limit; none outlives its caller.
 # AI subtitle promotion (#2348): bounded store lookups and retry deadlines for the
 # background SHA-256 promotion; test fixtures bound waits. No unowned production timer.
 # The existing custody regression wait moves to the daemon-only source file.
@@ -5254,7 +5262,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/desktop_control/tests.rs" = 10
 # The existing preparation budget bounds the local accepted-platform read.
 "crates/plurxd-http/src/http/developer.rs" = 5
-"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 7
+# direct_start_failure_tests.rs 7 -> 10: the owner-slot regression test bounds each release wait by
+# a 5 s timeout and polls at 5 ms, and lets the spawned reaper start (test-only, no production timer).
+"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 10
 # Bound the accepted-platform scheduling hint by the preparation store budget.
 "crates/plurxd-http/src/http/extract.rs" = 2
 "crates/plurxd-http/src/http/file_grants.rs" = 1
@@ -5384,8 +5394,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # The pre-start owner reaps its unclaimed encoder at the rolling candidate cutoff.
 "crates/plurxd-media-core/src/copy_analysis/gap_fill_tests.rs" = 1
 "crates/plurxd-media-core/src/copy_analysis/lease.rs" = 2
+"crates/plurxd-media-core/src/copy_analysis/packet_work.rs" = 3
 "crates/plurxd-media-core/src/copy_analysis/physical.rs" = 3
 "crates/plurxd-media-core/src/copy_analysis/truehd_work.rs" = 1
+"crates/plurxd-media-core/src/copy_analysis/work.rs" = 1
 "crates/plurxd-media-core/src/copyrange/census.rs" = 1
 "crates/plurxd-media-core/src/copyrange/meter.rs" = 4
 "crates/plurxd-media-core/src/copyrange/observed.rs" = 5
@@ -5480,7 +5492,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/adaptive_attempts/processed.rs" = 1
 "crates/plurxd-media-core/src/transcode/background_static.rs" = 1
 "crates/plurxd-media-core/src/transcode/content_encoding.rs" = 3
-"crates/plurxd-media-core/src/transcode/local_direct.rs" = 1
+# local_direct.rs 1 -> 2: settle_returned_local_direct sleeps 1 ms between bounded retries (64 at most)
+# while a returned owner task is not yet marked finished; it decides nothing and the tick still frees the slot.
+"crates/plurxd-media-core/src/transcode/local_direct.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/cache.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/candidates.rs" = 4
 "crates/plurxd-media-core/src/transcode/manager/construct.rs" = 3
@@ -5577,7 +5591,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/tests/retained_durable.rs" = 3
 "crates/plurxd-media-core/src/vod/tests/source_lifetime.rs" = 8
 "crates/plurxd-media-core/src/vodencode.rs" = 16
-"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 13
+"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 14
 "crates/plurxd-media-core/src/vodencode_tests.rs" = 13
 "crates/plurxd-media-core/src/vodserve.rs" = 1
 # Main 7dfcde82b merge: main's copy-memory pool and fixtures (2 -> 21); the effort's trial lane is in playback_trial.rs.
@@ -7348,6 +7362,8 @@ pattern = "use\\s+tokio::time"
 
 [[module_structures]]
 id = "process-command-construction"
+# Soundtrack packet proof (#2675): one ffprobe census over the held brokered
+# source input, killed on drop and closed with the input on every path.
 # Cinema regression fixtures add four FFmpeg command shapes for the cover,
 # source media, decoded output frames, and embedded chapter fixture. The
 # synchronous helpers wait for the children to exit.
@@ -7903,6 +7919,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-http/src/telemetry/tests.rs" = 1
 "crates/plurxd-media-core/src/chapter_markers.rs" = 1
 "crates/plurxd-media-core/src/copy_analysis/gap_fill_tests.rs" = 2
+"crates/plurxd-media-core/src/copy_analysis/packet_work.rs" = 1
 "crates/plurxd-media-core/src/copyrange/start_window_tests.rs" = 2
 "crates/plurxd-media-core/src/copyseg.rs" = 3
 "crates/plurxd-media-core/src/dv_disk.rs" = 6
@@ -7993,7 +8010,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/vod/tests/finite_software_restart.rs" = 4
 "crates/plurxd-media-core/src/vod/tests/retained_durable.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/source_lifetime.rs" = 4
-"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 19
+"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 21
 "crates/plurxd-media-core/src/vodencode_tests.rs" = 25
 # Test-only ffmpeg -version is synchronously reaped, as in transcode/test_support.
 "crates/plurxd-media-core/src/vodgen.rs" = 10
@@ -8289,7 +8306,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # Test-only ffmpeg -version is synchronously reaped, as in transcode/test_support.
 "crates/plurxd-media-core/src/vod/tests/retained_durable.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/source_store.rs" = 1
-"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 17
+"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 19
 "crates/plurxd-media-core/src/vodencode_tests.rs" = 32
 "crates/plurxd-media-core/src/vodgen.rs" = 3
 "crates/plurxd-media/src/decoder_health.rs" = 1
@@ -9663,6 +9680,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 
 [[module_structures]]
 id = "kill-on-drop-construction"
+# Soundtrack packet proof (#2675): the census child dies with its owning job.
 # Source-budget audit (8ab61a779 -> bbc5c1664): +2 shell-fixture backstops.
 # Group/QualificationStage owns explicit kill/quiescence/reap and broker close;
 # kill_on_drop does not replace physical confirmation or permit early release.
@@ -9848,6 +9866,7 @@ pattern = "kill_on_drop\\s*\\("
 "crates/plurxd-http/src/http/tests.rs" = 1
 "crates/plurxd-http/src/subtitle_translation/installer.rs" = 1
 "crates/plurxd-media-core/src/chapter_markers.rs" = 1
+"crates/plurxd-media-core/src/copy_analysis/packet_work.rs" = 1
 "crates/plurxd-media-core/src/copyseg.rs" = 1
 "crates/plurxd-media-core/src/dv_disk.rs" = 4
 "crates/plurxd-media-core/src/dv_runtime.rs" = 2
