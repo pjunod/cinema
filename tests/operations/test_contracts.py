@@ -3866,7 +3866,7 @@ assert.equal(context.ACT_TIMER, null);
                               (lab1, {**store, "host": "lab5"}),
                               ({**lab1, "host": "lab2"}, {**store, "host": "lab1"}),
                               (lab1, {**store, "host": "lab1"})):
-            with self.subTest(primary=first["host"], store=second and second["host"]), self.assertRaises(AssertionError):
+            with self.subTest(primary=first["host"], store=second["host"] if second else None), self.assertRaises(AssertionError):
                 check_carriers(first, second)
         for host in ("lab1", "lab4"):
             with self.subTest(backup_host=host), self.assertRaises(AssertionError):

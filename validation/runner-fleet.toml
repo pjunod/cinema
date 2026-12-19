@@ -201,13 +201,15 @@ labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-s
 # host capacity. The stopped registration and its cache are retained.
 
 # --- lab2 (nuc2): retired from CI 2026-12-19; dedicated Forgejo host --------
-# Both Incus Android VMs below were deleted when nuc2 became the forge host
-# (effort E-DB38C1F13D); it also left the Incus cluster and the Firecracker
-# fleet. Its rows are gone; the history stays because it is the entry to read
+# nuc2 became the forge host (effort E-DB38C1F13D) and left the Incus cluster
+# and the Firecracker fleet. Its two Incus VM runners were deleted with it:
+# gha-lab2-android-01 (android-kvm, ci-store, ci-nonvoter-store) and
+# gha-lab2-android-02 (android-kvm; already out of CI eligibility since
+# 2026-11-13, when registration 63 advertised 20 GiB in a ~10 GiB guest).
+# Their rows are gone; the history below stays because it is the entry to read
 # before adding or removing a Store slot.
 #
-#
-# It carried the label earlier on 2026-09-02 and failed `replicated Store
+# gha-lab2-android-01 carried the `ci-store` label earlier on 2026-09-02 and failed `replicated Store
 # contracts (legacy)` three runs in a row — 2840, 2842 and 2845 — about twelve
 # seconds into each job, before compiling anything:
 #
@@ -234,10 +236,6 @@ labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-s
 # passes on it.** An ownership fix, a successful write probe and a convincing
 # explanation are not together evidence that a 27-minute three-voter hiqlite
 # test will run here. One green run of that test is.
-# gha-lab2-android-01 (android-kvm, ci-store, ci-nonvoter-store) and
-# gha-lab2-android-02 (android-kvm; already out of CI eligibility since
-# 2026-11-13, when registration 63 advertised 20 GiB in a ~10 GiB guest) were
-# removed with their VMs on 2026-12-19.
 
 # --- lab5 (`asus` in the ansible inventory): baremetal, non-voter ---------
 # lab5 is not a plurx voter (it is absent from `voter_hosts`; this header
