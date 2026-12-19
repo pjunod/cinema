@@ -1,6 +1,6 @@
 # Indexed AVC copy routing
 
-**Status:** built · routing source and its unit tests are on the effort branch; the change merges into `main` only after the [rollback-floor release](../RELEASING.md#rollback-floor) · **Written:** 2026-12-18.
+**Status:** built · routing source and its unit tests; a node that has routed must not roll back below the [rollback floor](../RELEASING.md#rollback-floor) · **Written:** 2026-12-18.
 
 Which copy builds the one-entry indexed AVC finite producer serves, and what
 every other copy build keeps. The delivery checklist this belongs to is the
