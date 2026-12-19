@@ -40,6 +40,11 @@ pub(crate) struct CopyGapFill<'a> {
     pub(crate) runtime_cache: &'a Path,
     /// The phase's loss token. There is no deadline: a paused budget waits.
     pub(crate) stop: &'a CancellationToken,
+    /// Requested work wants this source's reader. Once the fill holds at least
+    /// one segment's rows it ends at the next segment boundary and returns
+    /// them, as a fill that reached an observed row does, so the rows it cut
+    /// stand and the remaining gap is filled later. Never a failure.
+    pub(crate) yield_turn: Option<&'a CancellationToken>,
     /// The node's copy memory pool; a gap fill is a copy, and counts.
     pub(crate) copy_memory: &'a Arc<crate::admission::CopyMemoryPool>,
 }
@@ -87,7 +92,18 @@ fn failure(reason: String) -> CopyGapFillError {
 enum FillEnd {
     /// A row at or past the gap's end was verified: the child is retired.
     NextObservedRow,
+    /// Requested work asked for the reader after rows were held: the child is
+    /// retired and the rows cut so far are returned.
+    Yielded,
     Eof(Option<RangeInspection>),
+}
+
+/// Resolves once `turn` is cancelled; never without one.
+async fn turn_requested(turn: Option<&CancellationToken>) {
+    match turn {
+        Some(turn) => turn.cancelled().await,
+        None => std::future::pending().await,
+    }
 }
 
 struct FillBatch<'a> {
@@ -275,8 +291,13 @@ where
                 .pipes
                 .as_mut()
                 .ok_or("copy_output_readers_missing")?;
+            // The batch holds only whole segments, so a yield between events
+            // returns a prefix that ends on a segment boundary.
             let event = tokio::select! {biased;
                 ()=fill.stop.cancelled()=>return Err("copy_range_cancelled".to_owned()),
+                ()=turn_requested(fill.yield_turn), if !batch.rows.is_empty() => {
+                    return Ok(FillEnd::Yielded);
+                }
                 event=pipes.next()=>event.ok_or("copy_output_readers_lost")?,
             };
             let eof = pipes.all_eof();
@@ -330,7 +351,7 @@ where
             }
             (true, inspection)
         }
-        FillEnd::NextObservedRow => (false, None),
+        FillEnd::NextObservedRow | FillEnd::Yielded => (false, None),
     };
     let FillBatch {
         init,
