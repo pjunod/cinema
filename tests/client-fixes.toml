@@ -9925,7 +9925,7 @@ id = "linux-player.system-mpv-frontend-package"
 commits = []
 supplements = "linux-player.system-mpv-default"
 source = "clients/linux-player/debian/control"
-source_anchor = "Depends: ${misc:Depends}, ${python3:Depends}, mpv, python3 (>= 3.10), zenity"
+source_anchor = "Depends: ${misc:Depends}, ${python3:Depends}, mpv (>= 0.36), python3 (>= 3.10), zenity"
 test = "clients/linux-player/tests/test_packaging.py"
 test_anchor = "def test_package_ships_only_the_frontend_and_depends_on_system_mpv(self):"
 
