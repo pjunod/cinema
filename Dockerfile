@@ -107,7 +107,7 @@ FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:d7fb5c7db1cb66ada62f23406a9c270c4b
 # These stages sit before runtime-assets so release packaging keeps them
 # (validation/release_dockerfile.py); they see no daemon source.
 FROM dv-processing-dependencies AS dv-processing-helpers
-ARG PLURX_DV_DEPENDENCY_INPUTS="sha256:181d53e0ec1c157b00a295357fa2154b7cfffeebb633b02f5947eaf7aac75f7f"
+ARG PLURX_DV_DEPENDENCY_INPUTS="sha256:dcade695d329d79557ee5af0ef3cb8d11bcf4f55fd6aff9e06bae8e656ae05d3"
 COPY vendor/dolby_vision /build-inputs/vendor/dolby_vision/
 COPY vendor/bitvec_helpers /build-inputs/vendor/bitvec_helpers/
 COPY tools/dv_processing /build-inputs/dv_processing
