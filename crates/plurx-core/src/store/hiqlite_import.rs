@@ -3632,25 +3632,25 @@ fn open_validated_source(
     {
         // The private native v158 has the published v157 proofs, the version-1
         // history sweep and no later-run indexes: project it as v157.
-        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        super::subtitle_translation_schema::verify_sqlite_at(&source, schema_version)?;
         schema_version - 1
     } else if schema_version == super::PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION
         && super::SqliteStore::is_native_preview_v160(&source)?
     {
         // The private native v160 has the published v159 indexes and no
         // command dispatch catalogue: project it as v159.
-        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        super::subtitle_translation_schema::verify_sqlite_at(&source, schema_version)?;
         schema_version - 1
     } else if schema_version == super::PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION
         && super::SqliteStore::is_native_preview_v161(&source)?
     {
         // The private native v161 has the published v160 dispatch catalogue
         // and no DVR airing page index: project it as v160.
-        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        super::subtitle_translation_schema::verify_sqlite_at(&source, schema_version)?;
         schema_version - 1
     } else {
         if schema_version >= provisional_version {
-            super::subtitle_translation_schema::verify_sqlite(&source)?;
+            super::subtitle_translation_schema::verify_sqlite_at(&source, schema_version)?;
         }
         schema_version
     };

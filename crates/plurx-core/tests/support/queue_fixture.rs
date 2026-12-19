@@ -49,11 +49,11 @@ pub(crate) fn translation_fixture_shape() -> Vec<(String, String)> {
 
 #[allow(dead_code)]
 pub(crate) fn current_translation_fixture_shape() -> Vec<(String, String)> {
-    translation_fixture_shape_at(5)
+    translation_fixture_shape_at(6)
 }
 
 fn translation_fixture_version(actual: &[(String, String)]) -> u8 {
-    (0..=5)
+    (0..=6)
         .find(|version| actual == translation_fixture_shape_at(*version))
         .expect("only an exact published translation shape may be rewound")
 }
@@ -1390,8 +1390,9 @@ pub(crate) fn remove_empty_post_migration_extensions(connection: &rusqlite::Conn
         }
     }
     // The family handlers depend on the encoded-output ledger that is
-    // removed below. Drop the empty native identity (v162) and then the
-    // DVR paging index (v161) with the exact, empty dispatch catalogue (v160).
+    // removed below. Drop the unused unconfirmed binding column (v163), the
+    // empty native identity (v162) and then the DVR paging index (v161) with
+    // the exact, empty dispatch catalogue (v160).
     source_extensions_fixture::rewind_empty_native_identity_to_v161(connection);
     source_extensions_fixture::rewind_dispatch_to_v159(connection);
     for (kind, name) in objects {

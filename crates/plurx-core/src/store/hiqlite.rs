@@ -5117,11 +5117,14 @@ impl HiqliteAuthStore {
         admit_schema_migration(admission)?;
         let bridge = self.ai_subtitle_compat_installed().await?;
         let current = self.subtitle_translation_schema_version().await?;
-        if current == Some(5) && bridge {
+        if current == Some(6) && bridge {
             return Ok(());
         }
         let finish = super::subtitle_translation_schema::finish_statements;
-        let provisional = super::subtitle_translation_schema::provisional_statements;
+        let provisional = || {
+            super::subtitle_translation_schema::provisional_statements()
+                .chain(super::subtitle_translation_schema::unconfirmed_statements())
+        };
         let mut statements = if bridge {
             Vec::new()
         } else {
@@ -5149,11 +5152,12 @@ impl HiqliteAuthStore {
             Some(3) => finish().chain(provisional()).collect(),
             // The finish shape already superseded the legacy jobs.
             Some(4) => provisional().collect(),
-            Some(5) => Vec::new(),
+            Some(5) => super::subtitle_translation_schema::unconfirmed_statements().collect(),
+            Some(6) => Vec::new(),
             _ => super::subtitle_translation_schema::statements(),
         };
         if !migration.is_empty() {
-            let finished = current == Some(4);
+            let finished = matches!(current, Some(4 | 5));
             statements.extend(migration);
             if !finished {
                 statements
@@ -5164,7 +5168,7 @@ impl HiqliteAuthStore {
         let result = self
             .schema_migration_transaction(statements.into_iter().map(|sql| (sql, params!())))
             .await;
-        if self.subtitle_translation_schema_version().await? == Some(5)
+        if self.subtitle_translation_schema_version().await? == Some(6)
             && self.ai_subtitle_compat_installed().await?
         {
             return Ok(());

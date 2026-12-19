@@ -1752,8 +1752,11 @@ mod recording_page_tests {
         }).await.expect("seed independent ordering and state fixtures");
         store
             .with_conn(|connection| {
+                // The later unconfirmed binding column (v163) has no replay
+                // form, so the rewind drops it with the index.
                 connection.execute_batch(
-                    "DROP INDEX dvr_recordings_airing_page; PRAGMA user_version=160;",
+                    "ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed;
+                     DROP INDEX dvr_recordings_airing_page; PRAGMA user_version=160;",
                 )?;
                 SqliteStore::migrate(connection)?;
                 let plan = with_recording_page(

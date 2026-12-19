@@ -1724,6 +1724,7 @@ impl JobFence {
                 content_sha256,
                 local_identity,
                 resolved_language,
+                unconfirmed: false,
                 now_ms: unix_ms()?,
             };
         let result = match self.0.store.bind_translation_source(request.clone()).await {

@@ -849,6 +849,10 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     // and discard_retires_only_this_nodes_stale_boot_provisional_assets_despite_read_leases.
     "promote_translation_source",
     "discard_provisional_translation_sources",
+    // Unconfirmed bindings: subtitle_translation_contract's
+    // unconfirmed_bind_withholds_durable_products_until_the_re_proof_confirms
+    // and the both-backend unconfirmed_bindings_confirm_or_retire_on_every_backend.
+    "confirm_translation_source",
     // text_caption_dispatch_refuses_unowned_work_and_reads_absent_state checks
     // typed dispatch, absent state and invalid-input refusal on every backend.
     // subtitle_text_contract_preserves_receipts_and_immutable_cues additionally
@@ -23721,7 +23725,13 @@ fn contract_inventory_matches_every_store_method() {
     // 693 -> 694: scans_behind_subtitles is a replica-only scheduling hint.
     // claim_local_verdict::subtitle_scan_hint_without_requests_is_empty_on_both_stores
     // checks the deployed schemas. The scan_tests module covers contention.
-    assert_eq!(declared.len(), 694, "review the Store method count");
+    // 694 -> 695: `confirm_translation_source` settles a restarted boot's
+    // unconfirmed binding of a digest-holding asset with its background
+    // re-proof: a match confirms and materializes a finished track, another
+    // digest or a gone source retires the asset. Background-job store, beside
+    // `promote_translation_source`; covered on both backends by
+    // unconfirmed_bindings_confirm_or_retire_on_every_backend.
+    assert_eq!(declared.len(), 695, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

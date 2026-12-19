@@ -3674,11 +3674,18 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         request: super::subtitle_translation_publication::PromoteTranslationSource,
     ) -> Result<bool, StoreError>;
-    /// Retire this node's unpromoted provisional assets from earlier boots.
+    /// Retire this node's unpromoted provisional assets from earlier boots,
+    /// and every asset carrying unconfirmed cores no live boot can confirm.
     async fn discard_provisional_translation_sources(
         &self,
         request: super::subtitle_translation_publication::DiscardProvisionalSources,
     ) -> Result<(), StoreError>;
+    /// Confirm, release or retire this boot's unconfirmed bindings of one
+    /// digest-holding asset from the background re-proof of its digest.
+    async fn confirm_translation_source(
+        &self,
+        request: super::subtitle_translation_publication::ConfirmTranslationSource,
+    ) -> Result<bool, StoreError>;
 
     /// File-scoped preparation history for the current catalog source only.
     /// This projection excludes payloads, paths and consumer credentials.
@@ -5057,6 +5064,12 @@ impl<T: QueueSql> BackgroundJobStore for T {
         request: super::subtitle_translation_publication::DiscardProvisionalSources,
     ) -> Result<(), StoreError> {
         super::subtitle_translation_publication::discard_provisional(self, request).await
+    }
+    async fn confirm_translation_source(
+        &self,
+        request: super::subtitle_translation_publication::ConfirmTranslationSource,
+    ) -> Result<bool, StoreError> {
+        super::subtitle_translation_publication::confirm(self, request).await
     }
 
     async fn media_preparation_history(

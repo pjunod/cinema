@@ -1718,7 +1718,7 @@ pub(crate) const TRANSLATION_FIXTURE_SHAPE_SQL: &str = "SELECT name,sql FROM sql
 
 pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)> {
     assert!(
-        version <= 5,
+        version <= 6,
         "only published translation shapes are recognized"
     );
     let expected = rusqlite::Connection::open_in_memory().expect("translation shape witness");
@@ -1761,6 +1761,13 @@ pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)>
                 "../../src/store/subtitle_translation_provisional.sql"
             ))
             .expect("published translation provisional proof extension");
+    }
+    if version >= 6 {
+        expected
+            .execute_batch(include_str!(
+                "../../src/store/subtitle_translation_unconfirmed.sql"
+            ))
+            .expect("published translation unconfirmed binding extension");
     }
     translation_shape(&expected)
 }
@@ -1894,8 +1901,38 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
-/// Remove the empty native identity extension from a historical Store fixture.
+/// Step v163 (unconfirmed AI subtitle source bindings) back to v162. Only a
+/// catalogue whose every binding is confirmed can rewind: an unconfirmed
+/// binding has no v162 form.
+fn rewind_confirmed_bindings_to_v162(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("unconfirmed binding ordinal");
+    if version != 163 {
+        return;
+    }
+    let unconfirmed: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM subtitle_translation_source_bindings WHERE unconfirmed IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("unconfirmed binding rows");
+    assert_eq!(
+        unconfirmed, 0,
+        "unconfirmed source bindings cannot be discarded"
+    );
+    conn.execute_batch(
+        "ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed;
+         PRAGMA user_version=162;",
+    )
+    .expect("rewind unconfirmed source binding schema");
+}
+
+/// Remove the empty native identity extension from a historical Store
+/// fixture, after the newer unconfirmed binding column.
 pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) {
+    rewind_confirmed_bindings_to_v162(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("native identity ordinal");
@@ -1918,8 +1955,8 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: native identity (v162)
-    // is the newest, then DVR paging (v161) and dispatch (v160), the Activity
+    // Rewind appended extensions in reverse order: unconfirmed bindings
+    // (v163) are the newest, then native identity (v162), then DVR paging (v161) and dispatch (v160), the Activity
     // later-run indexes (v159), then terminal history sweep version 2 (v158),
     // then provisional subtitle source proofs (v157), then F+ retention by key
     // (v156), then the terminal history sweep (v155), then the apply-path
