@@ -1622,6 +1622,57 @@ def devcheck_crates(text, keys):
     return crates
 
 
+# One `cargo tree --prefix none --format '{p}|{f}'` line of a path package: its name,
+# version and directory, then the features resolution enabled in it; a repeat ends in ` (*)`.
+TREE_FEATURE_LINE = re.compile(r"(?P<name>[A-Za-z0-9_-]+) v\S+ \((?P<path>/[^)]*)\)\|(?P<features>[^ ]*)(?: \(\*\))?")
+
+
+def lane_tree_features(tree_text):
+    """Features by path package from `cargo tree --prefix none --format '{p}|{f}'`."""
+    enabled = {}
+    for line in tree_text.splitlines():
+        match = TREE_FEATURE_LINE.fullmatch(line.strip())
+        if match:
+            features = sorted(f for f in match["features"].split(",") if f and f != "default")
+            previous = enabled.setdefault(match["name"], features)
+            # A package built for both host and target (a build-dependency or a proc-macro's
+            # dependency) is listed twice with its own features; none is, and one would need
+            # choosing which set the test build sees.
+            require(previous == features, f"cargo tree lists {match['name']} with two feature sets")
+    return enabled
+
+
+def devcheck_features(tree_text, crates, metadata):
+    """The `--features` a targeted check passes so its packages build as the lane builds them.
+
+    The lane builds `--workspace --exclude plurx-cluster-check --features plurxd/cluster`
+    (rust-units.yml), and Cargo unifies what that turns on in every member. Cargo accepts
+    `plurxd/cluster` only while `plurxd` is itself selected, so a targeted check names instead the
+    features that same resolution enables in each named package and in each workspace package it
+    depends on directly (`dep/feature`, `dep?/feature` for an optional one, so nothing is pulled
+    in), read from `cargo tree` run with the lane's selection; `metadata` is `cargo metadata
+    --no-deps`, for the dependency names. A workspace package reached only through others gets
+    what their features forward, which is how the lane's flags reach it too. (`cargo metadata`
+    with features cannot leave out `plurx-cluster-check`, whose dependencies would add
+    validation-only features.) Empty when nothing is enabled.
+    """
+    enabled = lane_tree_features(tree_text)
+    packages = {package["name"]: package for package in (metadata or {}).get("packages") or []}
+    selected = set()
+    for crate in crates:
+        require(crate in enabled and crate in packages,
+                f"{crate!r} is not a path package in the lane's cargo tree")
+        selected.update(f"{crate}/{feature}" for feature in enabled[crate])
+        for dependency in packages[crate].get("dependencies") or []:
+            name = dependency.get("name")
+            if not dependency.get("path") or name not in packages or dependency.get("kind") == "build":
+                continue
+            key = dependency.get("rename") or name
+            weak = "?" if dependency.get("optional") else ""
+            selected.update(f"{key}{weak}/{feature}" for feature in enabled.get(name, []))
+    return ",".join(sorted(selected))
+
+
 def filter_matches(listing):
     """Tests a `nextest list -E <filterset>` listing reports as matching."""
     require(isinstance(listing, dict) and isinstance(listing.get("rust-suites"), dict),
@@ -1665,6 +1716,16 @@ def command_devcheck_filter(args):
     config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
     crates = devcheck_crates(args.crates, Keys(Tree("HEAD"), config))
     print(" | ".join(f"package(={c})" for c in crates))
+    return 0
+
+
+def command_devcheck_features(args):
+    """A targeted check's `--features` value: the lane's selection, per named package."""
+    config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
+    crates = devcheck_crates(args.crates, Keys(Tree("HEAD"), config))
+    tree = Path(args.tree).read_text(encoding="utf-8")
+    require(len(tree) <= 64 * 1024 * 1024, f"{args.tree} exceeds 64 MiB")
+    print(devcheck_features(tree, crates, read_json(args.metadata, limit=256 * 1024 * 1024)))
     return 0
 
 
@@ -1786,6 +1847,12 @@ def main(argv=None):
     p = sub.add_parser("devcheck-filter", help="nextest archive filterset for a development check's crates")
     p.add_argument("--crates", required=True)
     p.set_defaults(func=command_devcheck_filter)
+    p = sub.add_parser("devcheck-features", help="a targeted check's --features, as the lane selects them")
+    p.add_argument("--crates", required=True)
+    p.add_argument("--tree", required=True,
+                   help="`cargo tree --prefix none --format '{p}|{f}'` under the lane's selection")
+    p.add_argument("--metadata", required=True, help="`cargo metadata --no-deps`, for dependency names")
+    p.set_defaults(func=command_devcheck_features)
     p = sub.add_parser("devcheck-plan", help="a one-shard plan of a development check's tests")
     p.add_argument("--crates", required=True)
     p.add_argument("--listing", required=True)

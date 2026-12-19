@@ -694,6 +694,61 @@ class DevelopmentCheckPlanTests(unittest.TestCase):
             ru.devcheck_plan("a" * 40, ["app"], self.keys, self.listing, self.config, run=9, matching=set())
 
 
+class DevelopmentCheckFeatureTests(unittest.TestCase):
+    """A targeted check gives its packages the features the lane's resolution enables in them."""
+
+    TREE = textwrap.dedent("""\
+        plurxd v0.11.0 (/w/crates/plurxd)|cluster,default
+        plurxd-http v0.11.0 (/w/crates/plurxd-http)|cluster,test-support
+        plurx-core v0.11.0 (/w/crates/plurx-core)|fixtures,hiqlite-store
+        serde v1.0.228|derive,std
+        plurx-core v0.11.0 (/w/crates/plurx-core)|fixtures,hiqlite-store (*)
+        plurxd-media v0.11.0 (/w/crates/plurxd-media)|
+        plurx-plain v0.11.0 (/w/crates/plurx-plain)|
+        """)
+
+    @staticmethod
+    def member(name, *dependencies):
+        return {"name": name, "dependencies": [
+            {"name": dep, "path": f"/w/crates/{dep}", **extra} for dep, extra in dependencies]}
+
+    def metadata(self):
+        return {"packages": [
+            self.member("plurxd", ("plurxd-http", {})),
+            self.member("plurxd-http", ("plurx-core", {})),
+            # No cluster feature of its own: the lane's hiqlite-store reaches plurx-core
+            # only through `plurx-core/...` on the command line.
+            self.member("plurxd-media", ("plurx-core", {"kind": "dev"})),
+            self.member("plurx-core"),
+            self.member("plurx-plain", ("plurx-core", {"rename": "core", "optional": True}),
+                        ("plurxd", {"kind": "build"})),
+        ]}
+
+    def test_named_packages_and_their_workspace_dependencies_get_the_lanes_features(self):
+        self.assertEqual(ru.devcheck_features(self.TREE, ["plurxd-http"], self.metadata()),
+                         "plurx-core/fixtures,plurx-core/hiqlite-store,"
+                         "plurxd-http/cluster,plurxd-http/test-support")
+        self.assertEqual(ru.devcheck_features(self.TREE, ["plurxd-media"], self.metadata()),
+                         "plurx-core/fixtures,plurx-core/hiqlite-store")
+
+    def test_renamed_and_optional_dependencies_and_build_dependencies(self):
+        # A renamed dependency goes by its key, an optional one stays weak, a build one is left alone.
+        self.assertEqual(ru.devcheck_features(self.TREE, ["plurx-plain"], self.metadata()),
+                         "core?/fixtures,core?/hiqlite-store")
+
+    def test_a_package_with_nothing_enabled_adds_nothing(self):
+        metadata = {"packages": [self.member("plurx-plain")]}
+        self.assertEqual(ru.devcheck_features(self.TREE, ["plurx-plain"], metadata), "")
+
+    def test_a_registry_crate_a_missing_crate_or_two_feature_sets_are_refused(self):
+        for crate in ("serde", "plurxd-app"):
+            with self.subTest(crate=crate), self.assertRaisesRegex(ru.UnitsError, "not a path package"):
+                ru.devcheck_features(self.TREE, [crate], self.metadata())
+        torn = self.TREE + "plurx-core v0.11.0 (/w/crates/plurx-core)|fixtures\n"
+        with self.assertRaisesRegex(ru.UnitsError, "two feature sets"):
+            ru.devcheck_features(torn, ["plurxd-http"], self.metadata())
+
+
 class CompileWorkflowContractTests(unittest.TestCase):
     """compile.yml's development check runs the lane shard's harness and nothing the request supplies."""
 
@@ -770,9 +825,24 @@ class CompileWorkflowContractTests(unittest.TestCase):
         build = self.compile.split("      - name: Build the named crates' tests into one nextest archive", 1)[1]
         build = build.split("      - name:", 1)[0]
         self.assertIn('packages+=(--package "$crate")', build)
-        self.assertIn("workspace) packages=(--workspace --exclude plurx-cluster-check)", build)
+        self.assertIn("workspace)\n              packages=(--workspace --exclude plurx-cluster-check)", build)
         self.assertIn('cargo nextest archive --locked "${packages[@]}"', build)
         self.assertIn("-E \"$filter\"", build)
+
+    def test_both_scopes_build_with_the_lanes_cluster_feature(self):
+        build = self.compile.split("      - name: Build the named crates' tests into one nextest archive", 1)[1]
+        build = build.split("      - name:", 1)[0]
+        lane = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
+        self.assertIn("--features plurxd/cluster", lane)
+        self.assertIn("if grep -q '^cluster =' crates/plurxd/Cargo.toml; then", build)
+        self.assertIn("lane_features=(--features plurxd/cluster)", build)
+        # Workspace scope: exactly the lane's selection.
+        self.assertIn('packages+=("${lane_features[@]}")', build)
+        # Targeted scope: the lane's resolution, per named package.
+        self.assertIn('cargo tree --locked --workspace --exclude plurx-cluster-check "${lane_features[@]}"', build)
+        self.assertIn("python3 -m validation.rust_units devcheck-features --crates \"$UNITS\"", build)
+        self.assertIn("cargo metadata --locked --format-version 1 --no-deps", build)
+        self.assertIn('packages+=(--features "$features")', build)
 
     def test_workspace_receipts_do_not_use_the_fallback_compiler_cache(self):
         step = self.compile.split("        id: compiler-cache\n", 1)[1].split("        run: |", 1)[0]

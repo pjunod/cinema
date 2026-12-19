@@ -42,9 +42,18 @@ The same `compile` job (same runner label, container, 90-minute limit and
 job name, so the ci-fleet background policy and its catalog profile are
 unchanged) takes the `units` branch instead of running a command:
 
-1. builds a nextest archive with one `--package` per named crate. The
-   `workspace` scope instead selects the whole unit workspace to match the
-   lane's feature unification. Crate sources come from a fresh Cargo home and
+1. builds a nextest archive with one `--package` per named crate. Each named
+   crate, and each workspace crate it depends on directly (`dep/feature`), gets
+   the features the lane's selection (`--workspace --exclude
+   plurx-cluster-check --features plurxd/cluster`) enables in it, read from
+   `cargo tree` by `devcheck-features`; crates further down get what those
+   forward, as in the lane. Cargo accepts `plurxd/cluster` only while `plurxd`
+   is selected, and `cargo metadata` with features cannot leave out
+   `plurx-cluster-check`. For every unit crate this reproduces the lane's
+   features on each workspace crate the check builds. The `workspace` scope instead selects the
+   whole unit workspace with `--features plurxd/cluster`, exactly the lane's
+   feature unification. A tree whose `plurxd` has no `cluster` feature builds
+   without it, as the lane does. Crate sources come from a fresh Cargo home and
    are checked against `Cargo.lock`. The build uses a runner-local Cargo
    target when it has space, and builds on workspace scratch when it does not.
    Every `compile.yml` job except a workspace-scope check also wraps rustc in
