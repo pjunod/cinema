@@ -362,12 +362,50 @@ class CinemaModel(unittest.TestCase):
         mpv.command.assert_called_with('vf', 'remove', '@plurx-hdr-base')
         self.assertFalse(player.hdr_base, 'the next title starts from Dolby Vision')
 
-        # A remux sends the named override again on create.
+        # A remux echoes the decision's plan; the decision already declined
+        # Dolby Vision, so create needs no override of its own.
         player.hdr_base, player.mode = True, 'remux'
         player.delivery = {'preserve_dolby_vision': False, 'sessions_url': '/sessions'}
         player._call = mock.Mock(return_value=(201, {'session_id': 's', 'playlist_url': '/p.m3u8'}))
         player.create_session(0)
-        self.assertEqual(player._call.call_args.args[2]['overrides'], {'compatible_hdr_base': True})
+        created = player._call.call_args.args[2]
+        self.assertNotIn('overrides', created)
+        self.assertFalse(created['preserve_dolby_vision'])
+
+    def test_authored_hdr10plus_reopen_refused_by_an_older_server_rolls_back(self):
+        mpv, http = mock.Mock(), mock.Mock()
+        mpv.get.side_effect = lambda _name, default=None: default
+        http.url.side_effect = lambda url: url
+        player = Playback(http, mpv, {'file_id': FILE_ID}, {}, lambda: 0, lambda _: None)
+        incumbent = {'source': {'hdr': 'dolby_vision', 'dv_profile': 8, 'hdr10plus_authored': True},
+                     'delivered_dynamic_range': 'dolby_vision', 'delivery': {'mode': 'direct', 'url': '/direct'}}
+        player.started, player.mode, player.decision = True, 'direct', incumbent
+        player.delivery = incumbent['delivery']
+        player.mpv.plurx_drops_dolby_vision = True
+        for name in ('publish_chrome', 'progress', 'load', 'show_film_timeline'):
+            setattr(player, name, mock.Mock())
+        player.position_ms = mock.Mock(return_value=65000)
+        # An older server ignores the unknown override and answers Dolby Vision.
+        http.request.return_value = (200, incumbent)
+        player.replace_session(hdr_base=True, updates={'range': 'hdr10plus'})
+        self.assertFalse(player.hdr_base, 'the incumbent state is restored')
+        self.assertEqual(player.chrome_error, "This server cannot play the title's own HDR10+")
+        player.load.assert_not_called()
+        self.assertEqual(http.request.call_args.args[2]['overrides'], {'compatible_hdr_base': True})
+
+    def test_saved_authored_hdr10plus_is_asked_for_even_when_auto_transcodes(self):
+        mpv, http = mock.Mock(), mock.Mock()
+        mpv.get.side_effect = lambda _name, default=None: default
+        player = Playback(http, mpv, {'file_id': FILE_ID}, {}, lambda: 0, lambda _: None)
+        player.mode = 'transcode'
+        player.decision = {'source': {'hdr': 'dolby_vision', 'dv_profile': 7, 'hdr10plus_authored': True}}
+        title = player.title
+        title.choices.values = {'range': 'hdr10plus', 'quality': 'original'}
+        self.assertTrue(title.saved_hdr_base(), 'the reopen at Original quality decides the mode')
+        mpv.command.assert_not_called()
+        player.decision['source']['hdr10plus_authored'] = False
+        self.assertFalse(title.saved_hdr_base())
+        self.assertEqual(player.chrome_error, 'No HDR10+ of its own · Using Dolby Vision')
 
     def test_authored_hdr10plus_choice_reopens_through_the_decision_or_explains(self):
         mpv, http = mock.Mock(), mock.Mock()

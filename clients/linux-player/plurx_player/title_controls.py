@@ -93,23 +93,41 @@ class TitleControls:
         self.output = output_menu(p.caps.get("display", {}).get("dolby_vision"),
                                   p.mpv.get("track-list", []), p.preferences.defaults["brightness"],
                                   self.choices.values.get("brightness", "auto"))
+        if p.hdr_base_filter:
+            # The picture is the HDR10 base: Dolby Vision mapping does not apply.
+            for row in self.output[1:3]:
+                row["reason"] = "Showing HDR10+ (authored)"
         self.output += self.range_rows()
 
     def range_rows(self):
+        """Rendering the menu never probes mpv; a renderer not yet asked is
+        offered, and asked when the viewer chooses."""
         p = self.player
-        rows = range_menu(p.decision, True, p.mode, self.choices.values.get("range"))
-        # Ask the renderer only for a direct play that is actually offered the choice.
-        if p.mode == "direct" and any(r["id"] == "hdr10plus" and not r.get("reason") for r in rows):
-            rows = range_menu(p.decision, p.can_drop_dolby_vision(), p.mode, self.choices.values.get("range"))
-        return rows
+        return range_menu(p.decision, p.known_drops_dolby_vision() is not False, p.mode)
+
+    def hdr10plus_reason(self, renderer=True):
+        """Why this title cannot be asked for its own HDR10+, judged by the
+        server's fact alone: the reopen's own decision chooses the mode."""
+        p = self.player
+        rows = range_menu(p.decision, renderer, "remux")
+        row = next((r for r in rows if r["id"] == "hdr10plus"), None)
+        if row is None:
+            return "No Dolby Vision HDR10+ choice"
+        if row.get("reason"):
+            return row["reason"]
+        if not renderer:
+            return "Needs Cinema’s DV renderer"
+        return None
 
     def saved_hdr_base(self):
-        """The saved HDR10+ choice when this title and delivery can honour it.
-        A choice it cannot honour now stays saved for a later check."""
+        """The saved HDR10+ choice when the title can honour it. A choice it
+        cannot honour now plays Dolby Vision and stays saved for a later check."""
         if self.choices.values.get("range") != "hdr10plus":
             return False
-        row = next((r for r in self.range_rows() if r["id"] == "hdr10plus"), None)
-        reason = row.get("reason") if row else "No Dolby Vision HDR10+ choice"
+        reason = self.hdr10plus_reason()
+        if reason is None and self.player.mode == "direct":
+            # Asked before the reopen that applies it, never during playback.
+            reason = self.hdr10plus_reason(self.player.can_drop_dolby_vision())
         if reason:
             self.player.chrome_error = reason + " · Using Dolby Vision"
             return False
@@ -217,15 +235,19 @@ class TitleControls:
                     tracks[kind] = selected
         hdr_base = self.saved_hdr_base()
         if self.editions:
-            if hdr_base != p.hdr_base:
-                p.replace_session(hdr_base=hdr_base)
-                return
+            resume = None
             if edition_change and saved.get("resume"):
                 # The transport seek margin protects growing streams. A known
                 # direct cut can resume exactly, including its last two seconds.
                 duration = p.duration_ms()
                 if duration is not None and saved["resume"] < duration:
-                    p.mpv.command("seek", saved["resume"] / 1000, "absolute+exact")
+                    resume = saved["resume"]
+            if hdr_base != p.hdr_base:
+                # One reopen carries this cut's tracks and resume point too.
+                p.replace_session(hdr_base=hdr_base, tracks=tracks, at_ms=resume)
+                return
+            if resume is not None:
+                p.mpv.command("seek", resume / 1000, "absolute+exact")
             if tracks:
                 p.audio = tracks.get("audio", p.audio)
                 p.subtitle = tracks.get("subtitle", p.subtitle)
@@ -321,7 +343,7 @@ class TitleControls:
                                   hdr_base=False)
                 return
             if p.hdr_base:
-                p.replace_session(hdr_base=False, updates=clear)
+                p.replace_session(hdr_base=False, updates=clear, reset_tracks=True)
                 return
             self.save(**clear)
             self.apply_local()
@@ -340,6 +362,9 @@ class TitleControls:
                 p.chrome_error = row["reason"] if row else "Unknown output"
                 return
             hdr_base = value == "hdr10plus"
+            if hdr_base and p.mode == "direct" and not p.can_drop_dolby_vision():
+                p.chrome_error = "Needs Cinema’s DV renderer"
+                return
             if hdr_base == p.hdr_base:
                 self.save(range=value if hdr_base else None)
                 return

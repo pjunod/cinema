@@ -294,7 +294,6 @@ class Playback:
         # The viewer's "HDR10+ (authored)" choice, asked of the server as
         # overrides.compatible_hdr_base; the decision says what plays.
         self.hdr_base = False
-        self.hdr_base_renderer = None
         self.hdr_base_filter = False
         self.title = TitleControls(self, handoff)
         self.awaiting_file = False
@@ -509,8 +508,6 @@ class Playback:
         if self.mode == "remux":
             body.update(copy=True, aac=bool(self.delivery.get("aac")),
                         preserve_dolby_vision=bool(self.delivery.get("preserve_dolby_vision")))
-            if self.hdr_base:
-                body["overrides"] = {"compatible_hdr_base": True}
         else:
             body["quality_auto"] = self.quality == "auto"
             if self.quality.isdigit():
@@ -636,20 +633,42 @@ class Playback:
         self.awaiting_start = True
         self.entry_id = self.mpv.get("playlist/0/id")
 
+    def known_drops_dolby_vision(self):
+        """This mpv process's answer to [`can_drop_dolby_vision`], or None
+        before anything has needed to ask."""
+        known = getattr(self.mpv, "plurx_drops_dolby_vision", None)
+        return known if isinstance(known, bool) else None
+
     def can_drop_dolby_vision(self):
         """Whether this mpv can read a Dolby Vision file as its HDR10 base.
 
-        Asked once of the running renderer: the filter's option parser
-        refuses a suboption the build does not know.
+        Asked once per mpv process, and only when the choice is wanted (a
+        reopen follows): the filter's option parser refuses a suboption the
+        build does not know.
         """
-        if self.hdr_base_renderer is None:
+        known = self.known_drops_dolby_vision()
+        if known is None:
             try:
                 self.mpv.command("vf", "add", HDR_BASE_FILTER)
                 self.mpv.command("vf", "remove", "@plurx-hdr-base")
-                self.hdr_base_renderer = True
+                known = True
             except MpvError:
-                self.hdr_base_renderer = False
-        return self.hdr_base_renderer
+                known = False
+            self.mpv.plurx_drops_dolby_vision = known
+        return known
+
+    def decision_honours_hdr_base(self):
+        """A Dolby Vision copy or direct play asked for its HDR10 base must be
+        answered with it; anything else (an older server) is refused rather
+        than played as something the menu does not say."""
+        source = (self.decision or {}).get("source")
+        if not (self.hdr_base and self.mode != "transcode" and isinstance(source, dict)
+                and source.get("hdr") == "dolby_vision"):
+            return True
+        if self.decision.get("delivered_dynamic_range") == "dolby_vision":
+            return False
+        # A direct play of the base needs a renderer that drops Dolby Vision.
+        return self.mode != "direct" or self.known_drops_dolby_vision() is not False
 
     def apply_hdr_base(self):
         """Render what the decision says: a direct play the server answered as
@@ -660,10 +679,17 @@ class Playback:
                   and self.decision.get("delivered_dynamic_range") == "hdr10")
         if wanted == self.hdr_base_filter:
             return
-        if wanted:
-            self.mpv.command("vf", "add", HDR_BASE_FILTER)
-        else:
-            self.mpv.command("vf", "remove", "@plurx-hdr-base")
+        try:
+            if wanted:
+                self.mpv.command("vf", "add", HDR_BASE_FILTER)
+            else:
+                self.mpv.command("vf", "remove", "@plurx-hdr-base")
+        except MpvError as error:
+            # Already probed for this process, so not expected; never let it
+            # end playback. The menu then says Dolby Vision plays.
+            self.log(f"could not change the HDR10 base filter: {error}")
+            self.mpv.plurx_drops_dolby_vision = False
+            return
         self.hdr_base_filter = wanted
 
     def start(self):
@@ -1006,7 +1032,7 @@ class Playback:
         return True
 
     def replace_session(self, *, quality=None, caps=None, route_key=None, tracks=None, updates=None,
-                        reset_tracks=False, hdr_base=None):
+                        reset_tracks=False, hdr_base=None, at_ms=None):
         """Admit a replacement at the current position while mpv keeps the incumbent.
 
         A quality change passes ``quality``; a route change passes the new
@@ -1016,7 +1042,7 @@ class Playback:
             self.chrome_error = "Choose a library track or reset title choices before changing quality"
             self.publish_chrome()
             return
-        requested_position = self.position_ms() or 0
+        requested_position = at_ms if at_ms is not None else (self.position_ms() or 0)
         saved = {key: getattr(self, key) for key in (
             "quality", "caps", "decision", "delivery", "mode", "method", "sidecar", "burn", "notice",
             "audio", "requested_audio", "subtitle", "playback_id", "session", "origin_ms", "control_binding", "sequence",
@@ -1046,6 +1072,8 @@ class Playback:
             self.decide()
             if self.route_superseded(route_key):
                 raise RouteSuperseded()
+            if not self.decision_honours_hdr_base():
+                raise PlaybackError("This server cannot play the title's own HDR10+")
             self.plan_subtitle()
             if self.notice:
                 raise PlaybackError(self.notice)
@@ -1065,7 +1093,7 @@ class Playback:
             if not paused:
                 self.mpv.set("pause", True)
                 frozen = True
-            position = self.position_ms()
+            position = at_ms if at_ms is not None else self.position_ms()
             self.paused = paused
             if rolling and position is not None and position > origin:
                 published_end = self.published_end_local_ms(replacement)

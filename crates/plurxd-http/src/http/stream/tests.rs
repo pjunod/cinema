@@ -3048,7 +3048,7 @@ fn compatible_hdr_base_override_delivers_a_hybrids_own_hdr10plus() {
     assert_eq!(decision.delivered_hdr10plus, None);
     let method = decision.method;
 
-    apply_compatible_hdr_base(&mut decision, &source, q.compatible_hdr_base);
+    apply_compatible_hdr_base(&mut decision, &source, &render, q.compatible_hdr_base);
     assert_eq!(decision.method, method, "the server still picks the mode");
     assert!(!decision.preserve_dolby_vision);
     assert!(!decision.convert_dolby_vision);
@@ -3062,7 +3062,7 @@ fn compatible_hdr_base_override_delivers_a_hybrids_own_hdr10plus() {
     // Checked without HDR10+ of its own: the base is plain HDR10.
     let plain = authored_hdr10plus_hybrid(Some(false));
     let mut decision = q.decide(&plain, &render, NOW_MS);
-    apply_compatible_hdr_base(&mut decision, &plain, true);
+    apply_compatible_hdr_base(&mut decision, &plain, &render, true);
     assert_eq!(decision.delivered_dynamic_range, "hdr10");
     assert_ne!(
         decision.delivered_hdr10plus,
@@ -3083,13 +3083,13 @@ fn compatible_hdr_base_override_never_changes_a_plan_without_dolby_vision() {
 
     let source = authored_hdr10plus_hybrid(Some(true));
     let mut decision = q.decide(&source, &render, NOW_MS);
-    apply_compatible_hdr_base(&mut decision, &source, false);
+    apply_compatible_hdr_base(&mut decision, &source, &render, false);
     assert!(decision.preserve_dolby_vision);
 
     let hdr10 = hevc_file(Some("hdr10"));
     let mut decision = q.decide(&hdr10, &render, NOW_MS);
     let (range, method) = (decision.delivered_dynamic_range, decision.method);
-    apply_compatible_hdr_base(&mut decision, &hdr10, true);
+    apply_compatible_hdr_base(&mut decision, &hdr10, &render, true);
     assert_eq!(
         (decision.delivered_dynamic_range, decision.method),
         (range, method)
@@ -3098,4 +3098,42 @@ fn compatible_hdr_base_override_never_changes_a_plan_without_dolby_vision() {
         .reasons
         .iter()
         .any(|reason| reason.contains("compatible_hdr_base had nothing to decline")));
+}
+
+/// Profile 5 has no HDR10-compatible base, and a node without the strip
+/// filter cannot copy one out: the override declines nothing in either case.
+#[test]
+fn compatible_hdr_base_override_refuses_a_base_that_cannot_be_delivered() {
+    let caps = android_dv_caps(&["progressive"]);
+    let q = Caps {
+        caps_v2: Some(caps.clone()),
+        compatible_hdr_base: true,
+        ..Default::default()
+    };
+    let render = decision_render_caps(playback::RenderCaps::proven(true), Some(&caps));
+    let mut p5 = authored_hdr10plus_hybrid(Some(true));
+    p5.hdr_format = Some("Dolby Vision · Profile 5".into());
+    p5.dolby_vision.profile = Some(5);
+    p5.dolby_vision.bl_compat_id = Some(0);
+    let mut decision = q.decide(&p5, &render, NOW_MS);
+    let before = (decision.preserve_dolby_vision, decision.delivered_dynamic_range);
+    apply_compatible_hdr_base(&mut decision, &p5, &render, true);
+    assert_eq!(
+        (decision.preserve_dolby_vision, decision.delivered_dynamic_range),
+        before
+    );
+    assert!(decision
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("no HDR10-compatible base")));
+
+    let hybrid = authored_hdr10plus_hybrid(Some(true));
+    let mut decision = q.decide(&hybrid, &render, NOW_MS);
+    decision.method = playback::PlaybackMethod::Remux;
+    let unstrippable = playback::RenderCaps {
+        dv_strippable: false,
+        ..render
+    };
+    apply_compatible_hdr_base(&mut decision, &hybrid, &unstrippable, true);
+    assert!(decision.preserve_dolby_vision, "a copy this node cannot strip");
 }

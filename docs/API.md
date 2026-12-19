@@ -1843,8 +1843,9 @@ example, a hybrid's authored HDR10+ (`source.hdr10plus_authored`). It only
 lowers the plan. A copy or direct play that would keep Dolby Vision answers
 `preserve_dolby_vision: false`, `delivered_dynamic_range: "hdr10"` (or `"hlg"`)
 and the base's `delivered_hdr10plus`, and the server still picks the method. A
-plan that was not Dolby Vision, or a transcode, is unchanged apart from a
-`reasons` note. `caps` stays the device's own report. The shared-title decision
+plan that was not Dolby Vision, a transcode, a title without an
+HDR10-compatible base, or a remux on a node that cannot strip Dolby Vision is
+unchanged apart from a `reasons` note. `caps` stays the device's own report. The shared-title decision
 ignores the override.
 
 `progressive_hevc_sample_entries` is an additive, bounded progressive

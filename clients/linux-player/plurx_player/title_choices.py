@@ -140,7 +140,7 @@ def output_menu(native, tracks, default, selected):
     ]
 
 
-def range_menu(decision, renderer, mode, selected):
+def range_menu(decision, renderer, mode):
     """Dolby Vision or the title's own HDR10+ on its HDR10 base.
 
     Offered only for a Dolby Vision title the server checked

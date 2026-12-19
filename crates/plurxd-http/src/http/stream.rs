@@ -584,8 +584,16 @@ fn apply_processed_hdr10(
 /// grade and HDR10+ carriage are answered as for any delivery that does not
 /// keep it, so a hybrid with authored HDR10+ reports `copied`. A transcode
 /// already chose its own grade, and a plan that was never Dolby Vision has
-/// nothing to decline; both only leave a note.
-fn apply_compatible_hdr_base(decision: &mut Decision, file: &MediaFile, asked: bool) {
+/// nothing to decline; both only leave a note. So does a title with no
+/// HDR10- or HLG-compatible base (Profile 5), and a copy this node cannot
+/// strip: the same conditions under which the automatic plan would ever
+/// strip one ([`playback::has_compatible_dv_base`], `dv_strippable`).
+fn apply_compatible_hdr_base(
+    decision: &mut Decision,
+    file: &MediaFile,
+    node: &playback::RenderCaps,
+    asked: bool,
+) {
     if !asked {
         return;
     }
@@ -594,6 +602,21 @@ fn apply_compatible_hdr_base(decision: &mut Decision, file: &MediaFile, asked: b
     {
         decision.reasons.push(
             "override compatible_hdr_base had nothing to decline: the plan was not Dolby Vision"
+                .to_owned(),
+        );
+        return;
+    }
+    if !playback::has_compatible_dv_base(file) {
+        decision.reasons.push(
+            "override compatible_hdr_base declined nothing: the title has no HDR10-compatible base"
+                .to_owned(),
+        );
+        return;
+    }
+    if decision.method == playback::PlaybackMethod::Remux && !node.dv_strippable {
+        decision.reasons.push(
+            "override compatible_hdr_base declined nothing: this server cannot strip Dolby Vision \
+             from a copy"
                 .to_owned(),
         );
         return;
@@ -1580,14 +1603,9 @@ async fn decision_for_file(
     } else {
         None
     };
-    let mut decision = capability_verdict(
-        &file,
-        &q,
-        render_caps(state).await,
-        decision_now_ms,
-        geometry.as_ref(),
-    );
-    apply_compatible_hdr_base(&mut decision, &file, q.compatible_hdr_base);
+    let node = render_caps(state).await;
+    let mut decision = capability_verdict(&file, &q, node, decision_now_ms, geometry.as_ref());
+    apply_compatible_hdr_base(&mut decision, &file, &node, q.compatible_hdr_base);
 
     // The grade of the plan **with no subtitle burn**. Read here, before
     // `apply_selected_subtitle` can rewrite it, because both users below are

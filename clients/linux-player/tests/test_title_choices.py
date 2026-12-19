@@ -83,19 +83,19 @@ class TitlePolicy(unittest.TestCase):
         def reason(rows):
             return next(row["reason"] for row in rows if row["id"] == "hdr10plus")
 
-        self.assertEqual(range_menu({"source": {"hdr": "hdr10", "hdr_format": "HDR10+"}}, True, "direct", None), [])
-        self.assertEqual(range_menu(decision(True, profile=5), True, "direct", None), [], "no HDR10 base")
-        self.assertEqual(reason(range_menu(decision(None), True, "remux", None)), "Not checked yet")
-        self.assertEqual(reason(range_menu(decision(False), True, "remux", None)), "No HDR10+ of its own")
-        self.assertEqual(reason(range_menu(decision(True), True, "transcode", None)), "Original quality only")
-        self.assertEqual(reason(range_menu(decision(True), False, "direct", None)), "Needs Cinema’s DV renderer")
-        self.assertIsNone(reason(range_menu(decision(True), False, "remux", None)), "a remux needs no local filter")
-        rows = range_menu(decision(True), True, "direct", "hdr10plus")
+        self.assertEqual(range_menu({"source": {"hdr": "hdr10", "hdr_format": "HDR10+"}}, True, "direct"), [])
+        self.assertEqual(range_menu(decision(True, profile=5), True, "direct"), [], "no HDR10 base")
+        self.assertEqual(reason(range_menu(decision(None), True, "remux")), "Not checked yet")
+        self.assertEqual(reason(range_menu(decision(False), True, "remux")), "No HDR10+ of its own")
+        self.assertEqual(reason(range_menu(decision(True), True, "transcode")), "Original quality only")
+        self.assertEqual(reason(range_menu(decision(True), False, "direct")), "Needs Cinema’s DV renderer")
+        self.assertIsNone(reason(range_menu(decision(True), False, "remux")), "a remux needs no local filter")
+        rows = range_menu(decision(True), True, "direct")
         self.assertEqual([(row["id"], row["selected"]) for row in rows], [("auto", True), ("hdr10plus", False)],
                          "a saved choice is not what plays until the decision says so")
         self.assertTrue(all(row["choice"] == "range" for row in rows))
         playing = decision(True, delivered_dynamic_range="hdr10", delivered_hdr10plus="copied")
-        self.assertEqual([row["selected"] for row in range_menu(playing, True, "direct", "hdr10plus")], [False, True])
+        self.assertEqual([row["selected"] for row in range_menu(playing, True, "direct")], [False, True])
         self.assertEqual(valid_choices({"range": "hdr10plus"}), {"range": "hdr10plus"})
         self.assertEqual(valid_choices({"range": "dolby_vision"}), {})
 

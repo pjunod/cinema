@@ -419,8 +419,11 @@ agreed, which is what it should be on every create once the fleet has moved.
 per-title choice: the HDR10 base instead of Dolby Vision, for example to see a
 hybrid's own HDR10+. The decision then answers `delivered_dynamic_range: hdr10`
 for the copy or direct play it would otherwise have kept as Dolby Vision. A
-direct-play client reads the file without its Dolby Vision metadata, and a
-remux client sends the override again on create ([API.md](API.md) §7).
+direct-play client reads the file without its Dolby Vision metadata. A remux
+client creates the session with the decision's `preserve_dolby_vision: false`,
+so create needs no override of its own. A title without an HDR10-compatible
+base, or a remux on a node that cannot strip Dolby Vision, keeps the plan and
+says why in `reasons` ([API.md](API.md) §7).
 
 `GET /api/v1/system` (admin) carries the fleet view under `plan_derivation`:
 
