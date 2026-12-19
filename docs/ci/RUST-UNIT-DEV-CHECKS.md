@@ -45,7 +45,7 @@ unchanged) takes the `units` branch instead of running a command:
 1. builds a nextest archive with one `--package` per named crate. The
    `workspace` scope instead builds the archive exactly as the lane does:
    the whole unit workspace with `--features plurxd/cluster` and the lane's
-   compiler stack. A targeted check builds only the named packages' own
+   `RUST_MIN_STACK=16777216`. A targeted check builds only the named packages' own
    features, so a crate whose tests need the cluster features needs the
    workspace scope. Crate sources come from a fresh Cargo home and
    are checked against `Cargo.lock`. The build uses a runner-local Cargo
