@@ -355,6 +355,9 @@ pub(crate) async fn run_source_census(
                                 format.feed(&bytes);
                                 None
                             }
+                            // The head census writes no source tap: its one
+                            // packet is inspected by the range that follows.
+                            CopyPipeKind::Tap => return Err("copy_head_unexpected_tap".to_owned()),
                         };
                         if let Some((target, max)) = target {
                             if target.len().saturating_add(bytes.len()) > max {

@@ -115,6 +115,9 @@ pub(crate) enum CopyPipeKind {
     Canonical,
     Clock,
     Diagnostic,
+    /// The HEVC source tap ([`super::SOURCE_TAP_URL`]), only when the argv
+    /// writes one.
+    Tap,
 }
 pub(crate) enum CopyPipeEvent {
     Data(CopyPipeKind, Vec<u8>),
@@ -125,6 +128,8 @@ pub(crate) struct CopyPipeReaders {
     receiver: tokio::sync::mpsc::Receiver<CopyPipeEvent>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     eof: u8,
+    /// One bit per pipe this child was spawned with.
+    spawned: u8,
 }
 impl CopyPipeReaders {
     pub(crate) async fn next(&mut self) -> Option<CopyPipeEvent> {
@@ -135,11 +140,11 @@ impl CopyPipeReaders {
         Some(event)
     }
     pub(crate) fn all_eof(&self) -> bool {
-        self.eof == 15
+        self.eof == self.spawned
     }
     /// Closing the queue drops every output read end after an in-flight read
     /// returns. The generation owner must request child retirement first on
-    /// failure; successful EOF paths have already drained all four streams.
+    /// failure; successful EOF paths have already drained every stream.
     pub(crate) async fn join(mut self) -> Result<(), String> {
         self.receiver.close();
         while self.receiver.try_recv().is_ok() {}
@@ -261,8 +266,13 @@ pub(crate) async fn spawn_source_generation(
 ) -> Result<RunningCopyGeneration, String> {
     // Pair creation is fallible before any child exists. Retain and explicitly
     // close/join the input on every refusal rather than dropping its waiter.
-    let pairs = output_pair().and_then(|canonical| output_pair().map(|clock| (canonical, clock)));
-    let ((canonical_write, canonical), (clock_write, clock)) = match pairs {
+    let tapped = args.iter().any(|arg| arg == super::SOURCE_TAP_URL);
+    let pairs = output_pair().and_then(|canonical| {
+        let clock = output_pair()?;
+        let tap = if tapped { Some(output_pair()?) } else { None };
+        Ok((canonical, clock, tap))
+    });
+    let ((canonical_write, canonical), (clock_write, clock), tap) = match pairs {
         Ok(pairs) => pairs,
         Err(error) => {
             let _ = input.close_and_wait().await;
@@ -282,8 +292,12 @@ pub(crate) async fn spawn_source_generation(
         let _ = input.close_and_wait().await;
         return Err("copy_requires_one_input".into());
     }
-    let descriptors = crate::producer_spawn::Descriptors::from_files(None, None, None, false)
+    let (tap_write, tap) = tap.unzip();
+    let mut descriptors = crate::producer_spawn::Descriptors::from_files(None, None, None, false)
         .with_copy_measurements(&canonical_write, &clock_write);
+    if let Some(tap_write) = &tap_write {
+        descriptors = descriptors.with_copy_source_tap(tap_write);
+    }
     let (permit, work): (Option<Box<dyn Send>>, _) = match &owner {
         CopyGenerationOwner::Source { owners, .. } => match owners.retained_initial_permit() {
             Some(permit) => (
@@ -328,6 +342,7 @@ pub(crate) async fn spawn_source_generation(
     };
     drop(canonical_write);
     drop(clock_write);
+    drop(tap_write);
     let (registration, writers) = slot
         .attach_registered_source_job_owned(
             spawned.child,
@@ -376,12 +391,26 @@ pub(crate) async fn spawn_source_generation(
         | CopyGenerationOwner::Rehearsal => {}
     }
     let (sender, receiver) = tokio::sync::mpsc::channel(PIPE_CHANNEL);
-    let tasks = vec![
+    let mut tasks = vec![
         reader(spawned.stdout, CopyPipeKind::Av, sender.clone()),
         reader(canonical, CopyPipeKind::Canonical, sender.clone()),
         reader(clock, CopyPipeKind::Clock, sender.clone()),
-        reader(spawned.stderr, CopyPipeKind::Diagnostic, sender),
     ];
+    let mut kinds = [
+        CopyPipeKind::Av,
+        CopyPipeKind::Canonical,
+        CopyPipeKind::Clock,
+        CopyPipeKind::Diagnostic,
+    ]
+    .to_vec();
+    if let Some(tap) = tap {
+        tasks.push(reader(tap, CopyPipeKind::Tap, sender.clone()));
+        kinds.push(CopyPipeKind::Tap);
+    }
+    tasks.push(reader(spawned.stderr, CopyPipeKind::Diagnostic, sender));
+    let spawned_pipes = kinds
+        .iter()
+        .fold(0u8, |mask, kind| mask | 1u8 << (*kind as u8));
     Ok(RunningCopyGeneration {
         slot,
         registration,
@@ -391,6 +420,7 @@ pub(crate) async fn spawn_source_generation(
             receiver,
             tasks,
             eof: 0,
+            spawned: spawned_pipes,
         }),
     })
 }

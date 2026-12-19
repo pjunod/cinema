@@ -798,15 +798,16 @@ pub async fn work_copy_observations(
     }
 }
 
-/// Whether a viewer holds this source's domain now: the attempt to return
-/// if so, or if the read-only look itself failed.
+/// Whether a viewer holds this source's domain now, or explicitly requested
+/// subtitle audio is due on a reader it shares: the attempt to return if so,
+/// or if the read-only look itself failed.
 async fn source_is_busy(context: &CopyAnalysisContext, file_id: i64) -> Option<Attempt> {
     match context
         .store
         .foreground_source_pressure(file_id, crate::clock::clock_ms())
         .await
     {
-        Ok(false) => None,
+        Ok(false) => behind_requested_audio(context, file_id).await,
         Ok(true) => Some(Attempt::Busy),
         Err(error) => Some(Attempt::Retry(error.to_string())),
     }
@@ -848,6 +849,58 @@ async fn build_in_flight(
             Some(Attempt::Busy)
         }
         Err(error) => Some(Attempt::Retry(error.to_string())),
+    }
+}
+
+/// A fill nobody waits on gives a due, explicitly requested subtitle finish
+/// the readers it shares, like the automatic source scans: the same local
+/// replica hint and its alternating maintenance turn, so automatic work still
+/// advances.
+async fn behind_requested_audio(context: &CopyAnalysisContext, file_id: i64) -> Option<Attempt> {
+    match context
+        .store
+        .scans_behind_subtitles(&[file_id], &context.node_id, crate::clock::clock_ms())
+        .await
+    {
+        Ok(files) if files.is_empty() => None,
+        Ok(_) => Some(Attempt::Busy),
+        Err(error) => Some(Attempt::Retry(error.to_string())),
+    }
+}
+
+/// How often a running gap fill asks whether requested audio wants its reader.
+#[cfg(unix)]
+const REQUESTED_AUDIO_POLL: Duration = Duration::from_secs(5);
+
+/// Cancels `turn` once requested subtitle audio is due on a reader this
+/// source shares. A failed look is not a request: the fill keeps its reader.
+#[cfg(unix)]
+async fn watch_requested_audio(
+    store: Arc<dyn Store>,
+    node_id: String,
+    file_id: i64,
+    turn: CancellationToken,
+) {
+    loop {
+        tokio::time::sleep(REQUESTED_AUDIO_POLL).await;
+        let behind = store
+            .scans_behind_subtitles(&[file_id], &node_id, crate::clock::clock_ms())
+            .await;
+        if behind.is_ok_and(|files| !files.is_empty()) {
+            turn.cancel();
+            return;
+        }
+    }
+}
+
+/// Ends a gap fill's requested-audio watch with the gap fill.
+#[cfg(unix)]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+#[cfg(unix)]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -1618,6 +1671,11 @@ async fn fill_gaps(
                 "copy recipe is not this source's video identity".into(),
             ));
         }
+        // Between gaps, and after a fill that yielded its reader, requested
+        // subtitle audio due on a shared reader goes first.
+        if let Some(busy) = behind_requested_audio(context, source.file_id).await {
+            return Err(busy);
+        }
         let active =
             physical::ActivePhase::begin(&context.store, source, claim.clone(), request, lost)
                 .await
@@ -1631,6 +1689,13 @@ async fn fill_gaps(
                 return Err(Attempt::Busy);
             }
         }
+        let turn = CancellationToken::new();
+        let _watch = AbortOnDrop(tokio::spawn(watch_requested_audio(
+            Arc::clone(&context.store),
+            context.node_id.clone(),
+            source.file_id,
+            turn.clone(),
+        )));
         let filled = fill_copy_gap(
             CopyGapFill {
                 file: &pending.file,
@@ -1648,6 +1713,7 @@ async fn fill_gaps(
                 max_rows: plurx_core::store::MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES / 28,
                 runtime_cache: &context.cache_dir,
                 stop: &active.cancel,
+                yield_turn: Some(&turn),
                 copy_memory: &context.copy_memory,
             },
             || {
@@ -1678,6 +1744,8 @@ async fn fill_gaps(
         active.finish(&context.store).await;
         let rows = filled.map_err(|error| match error {
             CopyGapFillError::Failed(reason) => Attempt::Retry(reason),
+            // Requested audio took the reader before this fill read anything.
+            CopyGapFillError::Yielded => Attempt::Busy,
             CopyGapFillError::Contradicted(reason) | CopyGapFillError::Refused(reason) => {
                 Attempt::Discard(reason)
             }

@@ -351,7 +351,10 @@ class PrivateBuild(unittest.TestCase):
     def test_package_ships_only_the_frontend_and_depends_on_system_mpv(self):
         control = read("debian/control")
         depends = re.search(r"^Depends: (.*)$", control, re.M).group(1).split(", ")
-        self.assertIn("mpv", depends)
+        # The launcher drives mpv through user-data/ properties, which mpv
+        # 0.36 introduced; an older system mpv (Debian 12 ships 0.35.1)
+        # refuses the first set_property and every play exits 5.
+        self.assertIn("mpv (>= 0.36)", depends)
         recommends = re.search(r"^Recommends: (.*)$", control, re.M).group(1).split(", ")
         self.assertIn("plurx-cinema-jellyfin-runtime", recommends)
         self.assertNotIn("Built-Using:", control)

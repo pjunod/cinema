@@ -10,8 +10,8 @@ use axum::Json;
 use plurx_core::domain::{ItemKind, MediaFile};
 use plurx_core::playback::{self, Decision};
 use plurx_core::tracks::{
-    is_bitmap_subtitle, is_native_text_subtitle, is_pgs_subtitle, is_text_subtitle,
-    prefers_original_audio, subtitle_kind, SubtitleKind,
+    is_bitmap_subtitle, is_native_text_subtitle, is_pgs_subtitle, is_text_subtitle, subtitle_kind,
+    SubtitleKind,
 };
 use serde::Deserialize;
 use std::path::Path;
@@ -575,13 +575,8 @@ fn apply_processed_hdr10(
 /// The audio track the server's language policy plays when the viewer chose
 /// none.
 fn policy_audio_index(file: &MediaFile, prefs: &plurx_core::tracks::LangPrefs) -> Option<i64> {
-    plurx_core::tracks::select_tracks(
-        &file.audio_streams,
-        &file.subtitle_streams,
-        prefers_original_audio(&file.audio_streams),
-        prefs,
-    )
-    .audio_index
+    plurx_core::tracks::select_tracks(&file.audio_streams, &file.subtitle_streams, prefs)
+        .audio_index
 }
 
 /// Whether a capability document limits decoder width or cadence, so the
@@ -1484,7 +1479,6 @@ async fn decision_for_file(
         user,
     )
     .await;
-    let prefer_original = prefers_original_audio(&file.audio_streams);
     let policy_audio = policy_audio_index(&file, &prefs);
     let selected_audio = effective_audio_selection(&file, q.audio, policy_audio)?;
     let selection_requested = q.audio.is_some() || q.subtitle.is_some();
@@ -1542,7 +1536,6 @@ async fn decision_for_file(
     let policy_subtitle = plurx_core::tracks::select_tracks_with(
         &container_audio_streams,
         &file.subtitle_streams,
-        prefer_original,
         &prefs,
         |track| {
             plurx_core::tracks::deliverable_as_default(
@@ -2525,7 +2518,7 @@ fn remux_audio_index(
     if let Some(index) = audio_override.filter(|index| *index >= 0) {
         return index;
     }
-    plurx_core::tracks::select_tracks(audio, &[], prefers_original_audio(audio), prefs)
+    plurx_core::tracks::select_tracks(audio, &[], prefs)
         .audio_index
         .unwrap_or(0)
         .max(0)

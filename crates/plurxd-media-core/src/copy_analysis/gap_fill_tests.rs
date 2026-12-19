@@ -543,6 +543,7 @@ async fn head_and_gap_equal_the_whole_title(stop: CancellationToken) -> Result<(
         max_rows: plurx_core::store::MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES / 28,
         runtime_cache: cache.path(),
         stop: &stop,
+        yield_turn: None,
         copy_memory: &copy_memory,
     };
 
@@ -697,5 +698,52 @@ async fn head_and_gap_equal_the_whole_title(stop: CancellationToken) -> Result<(
         Err(CopyObservationError::Coverage)
     ));
     assert_eq!(set.rows.rows(), whole.rows.as_slice());
+
+    // Requested audio wants the reader while a whole-title fill of an
+    // unobserved source runs. The fill holds its first segment, then ends
+    // with the rows cut so far instead of keeping the reader to the end of
+    // the title; a later fill of the remaining gap completes the same set.
+    let turn = CancellationToken::new();
+    turn.cancel();
+    let yielded = fill_copy_gap(
+        CopyGapFill {
+            init_contract_sha256: None,
+            yield_turn: Some(&turn),
+            ..fill(RangeGap {
+                start: None,
+                end: None,
+            })
+        },
+        opener(&bytes, &held),
+    )
+    .await
+    .map_err(failed("yielded generation"))?;
+    assert!(yielded.boundaries.begins_title && !yielded.boundaries.eof);
+    assert!(
+        !yielded.rows.is_empty() && yielded.rows.len() < whole.rows.len(),
+        "a yield returns a non-empty prefix: {} of {}",
+        yielded.rows.len(),
+        whole.rows.len()
+    );
+    let mut resumed = CopyObservationSet::from_analysis(NAMESPACE, &source, &phase, &yielded)
+        .expect("a yielded first generation establishes the set");
+    assert!(!resumed.is_complete());
+    let rest = resumed.first_gap().expect("the tail the yield left");
+    let rest_rows = fill_copy_gap(
+        CopyGapFill {
+            init_contract_sha256: Some(resumed.init_contract_sha256()),
+            timescale: resumed.timescale(),
+            canonical_title_start: resumed.canonical_title_start(),
+            ..fill(rest)
+        },
+        opener(&bytes, &held),
+    )
+    .await
+    .map_err(failed("fill after the yield"))?;
+    resumed
+        .observe_analysis(&phase, &rest_rows)
+        .expect("the remaining gap agrees with the yielded prefix");
+    assert!(resumed.is_complete());
+    assert_eq!(resumed.rows.rows(), whole.rows.as_slice());
     Ok(())
 }

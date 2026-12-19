@@ -1010,7 +1010,7 @@ fn playback_measurement_shares_one_input_and_preserves_both_output_recipes() {
                 let measurement = &measured[playback.len()..];
                 assert_eq!(
                     measurement,
-                    copy_index_output_args(&file, video, "pipe:4", true)
+                    copy_index_output_args(&file, video, "pipe:4", false)
                 );
                 assert_eq!(
                     measured.iter().filter(|arg| arg.as_str() == "-i").count(),
@@ -1018,14 +1018,9 @@ fn playback_measurement_shares_one_input_and_preserves_both_output_recipes() {
                 );
                 assert!(!measurement.contains(&"-i".to_owned()));
                 assert!(measurement.contains(&"-an".to_owned()));
-                assert!(!playback.iter().any(|arg| arg.contains("trace_headers")));
-                assert_eq!(
-                    measured
-                        .iter()
-                        .filter(|arg| arg.contains("trace_headers"))
-                        .count(),
-                    usize::from(codec == "hevc")
-                );
+                // The live copy inspects its HEVC from a source tap, never
+                // from the log its other outputs' muxers also write.
+                assert!(!measured.iter().any(|arg| arg.contains("trace_headers")));
                 let index = copy_index_output_args(&file, video, "pipe:1", false);
                 assert_eq!(
                     &index[index.len() - 9..index.len() - 1],
@@ -1782,5 +1777,209 @@ fn the_source_tap_copies_the_source_video_with_no_deleting_filter() {
     assert!(
         !tap.contains(&"-i".to_owned()),
         "an output, never a second read"
+    );
+}
+
+/// The live copy's range recipe: the clock recipe unchanged, then for HEVC
+/// alone a source tap of one packet per fragment on its own descriptor.
+#[test]
+fn a_live_copy_range_taps_its_hevc_source_on_its_own_descriptor() {
+    for codec in ["hevc", "h264"] {
+        let mut file = hevc_dv();
+        file.video_codec = Some(codec.into());
+        for video in every_copy_option() {
+            let args = |tap| {
+                copy_pipe_args_with_index_packet_clock_and_source_tap(
+                    &file,
+                    12.5,
+                    None,
+                    true,
+                    Pacing::unpaced(),
+                    video,
+                    None,
+                    "pipe:6",
+                    "pipe:7",
+                    tap,
+                )
+            };
+            let clocked = copy_pipe_args_with_index_and_packet_clock(
+                &file,
+                12.5,
+                None,
+                true,
+                Pacing::unpaced(),
+                video,
+                None,
+                "pipe:6",
+                "pipe:7",
+            )
+            .expect("clock recipe");
+            let tapped = args("pipe:8").expect("tap recipe");
+            assert_eq!(&tapped[..clocked.len()], clocked.as_slice());
+            let tap = &tapped[clocked.len()..];
+            if codec == "hevc" {
+                assert_eq!(tap, hevc_range_source_tap_args("pipe:8"));
+                assert!(tap.windows(2).any(|pair| pair[0] == "-movflags"
+                    && pair[1].split('+').any(|flag| flag == "frag_every_frame")));
+            } else {
+                assert!(tap.is_empty(), "{tap:?}");
+            }
+            assert!(!tapped.iter().any(|arg| arg.contains("trace_headers")));
+            for refused in ["pipe:6", "pipe:7", "pipe:2", "tap.mp4"] {
+                assert!(args(refused).is_err(), "{refused}");
+            }
+        }
+    }
+}
+
+/// Avatar (2026-12) refused as `hevc_configuration_unsupported` on its live
+/// copy: the range child transcoded TrueHD, whose encoder's header dump
+/// shares stderr with the `trace_headers` dump the copy then parsed. The
+/// copy now reads its configuration from the source tap. This runs the real
+/// range argv of an HEVC + TrueHD source with the audio transcoded, from
+/// the start and after a seek, and checks that the tap's packets are the
+/// canonical output's and the clock's one for one, all under one digest,
+/// with nothing taken from the log but the damaged-read scan.
+#[test]
+fn a_live_copy_transcoding_truehd_inspects_its_hevc_from_the_tap() {
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().expect("fixture dir");
+    let source = dir.path().join("hevc-truehd.mkv");
+    let made = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x72:rate=24:duration=6",
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=6",
+        ])
+        .args(["-map", "0:v", "-map", "1:a", "-c:v", "libx265"])
+        .args([
+            "-x265-params",
+            "keyint=24:bframes=2:repeat-headers=1:log-level=error",
+        ])
+        .args([
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "truehd",
+            "-strict",
+            "experimental",
+        ])
+        .args(["-ac", "2"])
+        .arg(&source)
+        .output()
+        .expect("ffmpeg must be installed to run this test");
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+
+    let mut file = hevc_dv();
+    file.path = source.clone();
+    file.hdr = None;
+    file.hdr_format = None;
+    file.video_profile = Some("Main".into());
+    file.bit_depth = Some(8);
+    let video = CopyVideoOptions::new(false, false);
+    let mut digests = std::collections::BTreeSet::new();
+    for start in [0.0, 2.3] {
+        let argv = copy_pipe_args_with_index_packet_clock_and_source_tap(
+            &file,
+            start,
+            Some(0),
+            true,
+            Pacing::unpaced(),
+            video,
+            None,
+            "pipe:6",
+            "pipe:7",
+            "pipe:8",
+        )
+        .expect("range recipe");
+        assert!(
+            !argv.iter().any(|arg| arg.contains("trace_headers")),
+            "{argv:?}"
+        );
+        let out = |name: &str| dir.path().join(format!("{start}-{name}"));
+        let argv: Vec<String> = argv
+            .into_iter()
+            .map(|arg| match arg.as_str() {
+                "pipe:6" => out("canonical.mp4").to_string_lossy().into_owned(),
+                "pipe:7" => out("clock.txt").to_string_lossy().into_owned(),
+                "pipe:8" => out("tap.mp4").to_string_lossy().into_owned(),
+                _ => arg,
+            })
+            .collect();
+        let run = Command::new("ffmpeg")
+            .args(&argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .output()
+            .expect("ffmpeg");
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let mut faults = crate::hevc_configuration::SourceFaults::default();
+        faults.feed(&run.stderr);
+        assert_eq!(
+            faults.fault(),
+            None,
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+
+        let mut tap =
+            crate::hevc_configuration::RangeTap::for_copy(video.promotes_parameter_sets());
+        let mut inspected = Vec::new();
+        for chunk in std::fs::read(out("tap.mp4"))
+            .expect("tap")
+            .chunks(32 * 1024)
+        {
+            tap.feed(chunk, 1 << 24, |packet| inspected.push(packet))
+                .expect("tap reads");
+        }
+        assert_eq!(tap.refusal(), None);
+        let range = tap.finish_range().expect("range inspection");
+        let mut reader = crate::fmp4::FragmentReader::new();
+        reader.push(&std::fs::read(out("canonical.mp4")).expect("canonical"));
+        let mut canonical = 0;
+        let mut track = 0;
+        while let Some(unit) = reader.next_unit().expect("canonical parses") {
+            match unit {
+                crate::fmp4::Unit::Init(init) => track = init.video().expect("video").id,
+                crate::fmp4::Unit::Fragment(fragment) => {
+                    canonical += fragment.track(track).map_or(0, |run| run.sample_count())
+                }
+                crate::fmp4::Unit::Trailer => {}
+            }
+        }
+        let clock = std::fs::read_to_string(out("clock.txt")).expect("clock");
+        let clock = clock.lines().filter(|line| !line.starts_with('#')).count();
+        assert!(canonical > 24, "start {start}: {canonical}");
+        assert_eq!(inspected.len(), canonical, "start {start}");
+        assert_eq!(clock, canonical, "start {start}");
+        assert_eq!(range.packets, canonical as u64);
+        assert!(inspected
+            .iter()
+            .enumerate()
+            .all(|(at, packet)| packet.sequence == at as u64
+                && packet.configuration_sha256 == range.configuration_sha256));
+        digests.insert(range.configuration_sha256);
+    }
+    assert_eq!(
+        digests.len(),
+        1,
+        "a seeked range has the head's configuration"
     );
 }
