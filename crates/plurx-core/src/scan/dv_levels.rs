@@ -292,6 +292,10 @@ pub struct AnnexBSplitter {
     pending: Vec<u8>,
     /// The pending buffer holds a NAL whose start code has been seen.
     started: bool,
+    /// Stream offset of `pending[0]`.
+    consumed: u64,
+    /// Stream offset of the pending NAL's first byte, after its start code.
+    nal_start: u64,
 }
 
 impl AnnexBSplitter {
@@ -299,6 +303,12 @@ impl AnnexBSplitter {
     /// longer than `max_held` is dropped as it streams (an RPU never is one),
     /// so a huge slice cannot grow the buffer without bound.
     pub fn push(&mut self, bytes: &[u8], max_held: usize, nal: &mut impl FnMut(&[u8])) {
+        self.push_at(bytes, max_held, &mut |unit, _| nal(unit));
+    }
+
+    /// [`Self::push`], also giving each NAL's stream offset (its first byte
+    /// after the start code), so a caller can tell which packet it was in.
+    pub fn push_at(&mut self, bytes: &[u8], max_held: usize, nal: &mut impl FnMut(&[u8], u64)) {
         if bytes.is_empty() {
             return;
         }
@@ -308,9 +318,10 @@ impl AnnexBSplitter {
         while let Some(offset) = find_start_code(&self.pending[search..]) {
             let code_at = search + offset;
             if self.started {
-                emit(&self.pending[..code_at], nal);
+                emit(&self.pending[..code_at], self.nal_start, nal);
             }
-            self.pending.drain(..code_at + 3);
+            self.drop_front(code_at + 3);
+            self.nal_start = self.consumed;
             self.started = true;
             search = 0;
         }
@@ -318,20 +329,29 @@ impl AnnexBSplitter {
             // Garbage before the first start code: keep only a possible
             // partial start code.
             let keep = self.pending.len().min(2);
-            self.pending.drain(..self.pending.len() - keep);
+            self.drop_front(self.pending.len() - keep);
         } else if self.pending.len() > max_held {
             // Not an RPU; keep the tail that may begin the next start code.
-            let keep = 2;
-            self.pending.drain(..self.pending.len() - keep);
+            self.drop_front(self.pending.len() - 2);
             self.started = false;
         }
     }
 
     /// The final NAL at end of stream.
     pub fn finish(self, nal: &mut impl FnMut(&[u8])) {
+        self.finish_at(&mut |unit, _| nal(unit));
+    }
+
+    /// [`Self::finish`] with the NAL's stream offset.
+    pub fn finish_at(self, nal: &mut impl FnMut(&[u8], u64)) {
         if self.started {
-            emit(&self.pending, nal);
+            emit(&self.pending, self.nal_start, nal);
         }
+    }
+
+    fn drop_front(&mut self, count: usize) {
+        self.pending.drain(..count);
+        self.consumed += count as u64;
     }
 }
 
@@ -341,13 +361,13 @@ fn find_start_code(bytes: &[u8]) -> Option<usize> {
 
 /// A four-byte start code leaves a trailing zero on the previous NAL, and
 /// trailing zero bytes are never part of a NAL's payload.
-fn emit(bytes: &[u8], nal: &mut impl FnMut(&[u8])) {
+fn emit(bytes: &[u8], start: u64, nal: &mut impl FnMut(&[u8], u64)) {
     let end = bytes
         .iter()
         .rposition(|byte| *byte != 0)
         .map_or(0, |i| i + 1);
     if end > 0 {
-        nal(&bytes[..end]);
+        nal(&bytes[..end], start);
     }
 }
 
@@ -391,6 +411,27 @@ mod tests {
             out.extend_from_slice(nal);
         }
         out
+    }
+
+    #[test]
+    fn nal_offsets_survive_any_read_split() {
+        let first = rpu(false, vec![]);
+        let second = rpu(true, vec![]);
+        let stream = annexb(&[&first, &second]);
+        // VPS-shaped NAL at 4, then each RPU after its four-byte start code.
+        let expected = vec![4u64, 11, 11 + first.len() as u64 + 4];
+        for chunk in [1usize, 2, 3, 7, stream.len()] {
+            let mut splitter = AnnexBSplitter::default();
+            let mut seen = Vec::new();
+            for piece in stream.chunks(chunk) {
+                splitter.push_at(piece, 1 << 20, &mut |nal, at| seen.push((at, nal.len())));
+            }
+            splitter.finish_at(&mut |nal, at| seen.push((at, nal.len())));
+            let offsets: Vec<u64> = seen.iter().map(|(at, _)| *at).collect();
+            assert_eq!(offsets, expected, "chunk {chunk}");
+            assert_eq!(seen[1].1, first.len());
+            assert_eq!(seen[2].1, second.len());
+        }
     }
 
     #[test]

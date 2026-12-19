@@ -263,6 +263,120 @@ pub fn build(
     }))
 }
 
+/// One packet of the levels pass's `framecrc` listing, in decode order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Packet {
+    pub pts: i64,
+    pub duration: i64,
+    /// Bytes of the packet as the Annex B output carries it.
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub time_base: TimeBase,
+    pub packets: Vec<Packet>,
+}
+
+/// Parses a one-stream `framecrc` listing (`#tb 0: num/den`, then
+/// `stream, dts, pts, duration, size, crc` per packet).
+pub fn parse_listing(framecrc: &str) -> Result<Listing, String> {
+    let mut time_base = None;
+    let mut packets = Vec::new();
+    for line in framecrc.lines() {
+        if let Some(rest) = line.strip_prefix("#tb ") {
+            let (stream, base) = rest
+                .split_once(':')
+                .ok_or_else(|| format!("unreadable time base {line:?}"))?;
+            let (num, den) = base
+                .trim()
+                .split_once('/')
+                .ok_or_else(|| format!("unreadable time base {line:?}"))?;
+            let parsed = (num.trim().parse::<u32>(), den.trim().parse::<u32>());
+            match (stream.trim(), parsed) {
+                ("0", (Ok(num), Ok(den))) if num > 0 && den > 0 && time_base.is_none() => {
+                    time_base = Some(TimeBase { num, den });
+                }
+                _ => return Err(format!("unexpected time base {line:?}")),
+            }
+            continue;
+        }
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+        let number = |at: usize| -> Result<i64, String> {
+            fields
+                .get(at)
+                .and_then(|field| field.parse::<i64>().ok())
+                .ok_or_else(|| format!("unreadable packet line {line:?}"))
+        };
+        if number(0)? != 0 {
+            return Err(format!("unexpected stream in {line:?}"));
+        }
+        let pts = number(2)?;
+        if pts == i64::MIN {
+            return Err(format!("a packet has no presentation time: {line:?}"));
+        }
+        let size =
+            u64::try_from(number(4)?).map_err(|_| format!("unreadable packet size {line:?}"))?;
+        packets.push(Packet {
+            pts,
+            duration: number(3)?,
+            size,
+        });
+    }
+    let time_base = time_base.ok_or("the listing has no time base")?;
+    Ok(Listing { time_base, packets })
+}
+
+/// Gives each listed packet the Level 5 of the RPU that lies in it. `rpus`
+/// are `(stream offset, reading)` in stream order; `total` is the byte count
+/// of the Annex B output, which must equal the listed sizes or the read is
+/// refused. A packet without an RPU is unknown; one with two is malformed.
+pub fn assign(
+    listing: &Listing,
+    rpus: &[(u64, Level5)],
+    total: u64,
+) -> Result<Vec<Picture>, String> {
+    let mut ends = Vec::with_capacity(listing.packets.len());
+    let mut end = 0u64;
+    for packet in &listing.packets {
+        end = end
+            .checked_add(packet.size)
+            .ok_or("the listed sizes overflow")?;
+        ends.push(end);
+    }
+    if end != total {
+        return Err(format!(
+            "the listing covers {end} bytes but the stream carried {total}"
+        ));
+    }
+    let mut pictures: Vec<Picture> = listing
+        .packets
+        .iter()
+        .map(|packet| Picture {
+            pts: packet.pts,
+            duration: packet.duration,
+            level5: Level5::Unknown,
+        })
+        .collect();
+    let mut filled = vec![false; pictures.len()];
+    for &(offset, level5) in rpus {
+        let index = ends.partition_point(|&end| end <= offset);
+        let picture = pictures
+            .get_mut(index)
+            .ok_or_else(|| format!("an RPU at byte {offset} lies past the listing"))?;
+        picture.level5 = if filled[index] {
+            Level5::Malformed
+        } else {
+            level5
+        };
+        filled[index] = true;
+    }
+    Ok(pictures)
+}
+
 /// Pixel offsets as fractions of the displayed raster; `None` when they leave
 /// no picture.
 fn fractions([left, top, right, bottom]: [u16; 4], frame: Frame) -> Option<Area> {
@@ -497,6 +611,69 @@ mod tests {
             level5: Level5::Zero,
         }];
         assert_eq!(build(UHD, TB, &last), Err(TimelineError::Timing));
+    }
+
+    #[test]
+    fn the_listing_parses_one_stream_in_decode_order() {
+        let framecrc = "#format: frame checksums\n#tb 0: 1/24000\n#media_type 0: video\n\
+            0,          0,          0,     1001,     4096, 0x1\n\
+            0,       1001,       3003,     1001,      300, 0x2\n\
+            0,       2002,       1001,     1001,      280, 0x3\n";
+        let listing = parse_listing(framecrc).expect("listing");
+        assert_eq!(listing.time_base, TB);
+        assert_eq!(
+            listing
+                .packets
+                .iter()
+                .map(|p| (p.pts, p.size))
+                .collect::<Vec<_>>(),
+            vec![(0, 4096), (3003, 300), (1001, 280)]
+        );
+        assert!(parse_listing("0, 0, 0, 1001, 10, 0x1\n").is_err());
+        assert!(parse_listing("#tb 0: 1/24000\n1, 0, 0, 1001, 10, 0x1\n").is_err());
+        assert!(parse_listing("#tb 0: 1/24000\n0, 0, -9223372036854775808, 1, 10, 0x1\n").is_err());
+    }
+
+    #[test]
+    fn rpus_are_assigned_to_the_packet_that_holds_them() {
+        let listing = Listing {
+            time_base: TB,
+            packets: vec![
+                Packet {
+                    pts: 0,
+                    duration: 1001,
+                    size: 100,
+                },
+                Packet {
+                    pts: 2002,
+                    duration: 1001,
+                    size: 50,
+                },
+                Packet {
+                    pts: 1001,
+                    duration: 1001,
+                    size: 50,
+                },
+            ],
+        };
+        let letterbox = Level5::Area([0, 260, 0, 260]);
+        let pictures =
+            assign(&listing, &[(90, letterbox), (104, Level5::Zero)], 200).expect("assigned");
+        assert_eq!(
+            pictures
+                .iter()
+                .map(|p| (p.pts, p.level5))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, letterbox),
+                (2002, Level5::Zero),
+                (1001, Level5::Unknown)
+            ]
+        );
+        let twice = assign(&listing, &[(10, letterbox), (90, letterbox)], 200).expect("assigned");
+        assert_eq!(twice[0].level5, Level5::Malformed);
+        assert!(assign(&listing, &[], 199).is_err());
+        assert!(assign(&listing, &[(200, letterbox)], 200).is_err());
     }
 
     #[test]
