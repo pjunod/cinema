@@ -220,6 +220,10 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # input-selection step and its steps' `affected` conditions go, and the promotion gate takes
 # scope's `worker_control` to require success when selected and skipped otherwise. No Rust
 # compile or test command, filter, image or resource bound changes.
+# rust_units.py re-reviewed for dev checks with the lane's features: it gains only the
+# devcheck-features command, which compile.yml's units check uses to read per-package features
+# from `cargo tree`. Every select, shard, verdict, merge-base and archive command, filter,
+# image, bound and the continuation schema used by the lane are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '0ca8eda8814be345abc1104d9cdcb8592edbea8928a3e031fbfc6e2047cfd08e',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
@@ -229,7 +233,7 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': '14f4c5627e81edf969c7433c1dc6a46d5f1329cba0dfd04a3c93824f6f2ef93a'}
+ 'validation/rust_units.py': '9313e140eae818e2df406f12c43489f16534e6a1edbf7482e712eb609cb6d868'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
