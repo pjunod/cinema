@@ -267,6 +267,25 @@ absent. Sample start and duration use the monotonic clock in nanoseconds.
 - `outputs` lists displays covered by the window. `loaded_interop` lists
   loaded drivers. The native renderer's active generation can report current
   EL composition and NLQ. None establishes a direct import or plane layout.
+- `renderer_import` comes from the Cinema renderer's `native-dovi-import-state`
+  when the installed mpv provides it. Per layer of the frame presented by the
+  last successful render it reports `hwdec` (a decoder surface mapped through
+  the named interop), `upload` (planes copied from system memory), `failed`
+  (the frame carried the layer but its setup failed, so the base layer was
+  rendered alone) or `none`. It adds the decoder format and any hardware
+  subformat, and for a mapped layer the mapped format and size. For `hwdec`,
+  `acquired` says whether the renderer actually mapped the surface through the
+  interop; it acquires an enhancement layer only when it composes it. A `hwdec`
+  path is a mapping, not proof that no later pass copies the picture, and it
+  carries no plane layout or modifier.
+- `renders`, `composed_fresh` and `composed_reused` only increase. Difference
+  two snapshots with the same `generation` to count enhancement-layer
+  compositions made in a render versus reused from the renderer's cache; a
+  re-created output restarts the counters under a new generation. They count
+  physical-path compositions only, so `renders` minus both is not a count of
+  renders without an enhancement layer, and `composition_count` leaving
+  `unmeasured` means only that these counters were read. Without the
+  property, `composition_count` stays unmeasured.
 - On Linux, `rss_kib` and [DRM client statistics](https://docs.kernel.org/gpu/drm-usage-stats.html)
   come from the socket peer's procfs records when readable. Compare cumulative
   engine busy time only within the same device and client. Memory regions can

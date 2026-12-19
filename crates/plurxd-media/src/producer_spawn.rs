@@ -128,6 +128,14 @@ impl Descriptors {
         self
     }
 
+    /// The HEVC source tap of a copy's range child, on descriptor 8.
+    #[cfg(unix)]
+    pub fn with_copy_source_tap(mut self, tap: &std::fs::File) -> Self {
+        use std::os::fd::AsRawFd as _;
+        self.inherited.push((tap.as_raw_fd(), 8));
+        self
+    }
+
     #[cfg(target_os = "linux")]
     pub fn with_copy_picture_clock(mut self, clock: &std::fs::File) -> Self {
         use std::os::fd::AsRawFd as _;

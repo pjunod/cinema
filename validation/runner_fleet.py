@@ -28,8 +28,7 @@ IMPLICIT = "self-hosted"
 # carry them: FORGEJO_ROLE_LABELS leaves them out, so `rostered_runners` refuses such a row.
 SCALER_LABEL_SETS = frozenset({("ci-nonvoter-archive-amd64",)})
 # `ci-nonvoter-heavy-amd64` is the multi-host heavy test pool;
-# `ci-nonvoter-release-amd64` is the same bounds contract pinned to the one
-# fixed publishing host.
+# `ci-nonvoter-release-amd64` applies the same bounds to qualified publishing hosts.
 FORGEJO_ROLE_LABEL_SETS = frozenset({
     ("ci-nonvoter-release-amd64",),
     ("ci-nonvoter-heavy-amd64",),

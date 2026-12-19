@@ -1352,8 +1352,8 @@ its detail screen from:
 
 `preferred_language_status` is `selected` · `available` · `missing` ·
 `unknown` · `no_tracks`. `available` is deliberately distinct from `selected`,
-because the dual-audio anime rule can pick original-language audio when the
-configured language is also present; `unknown` means an untagged track
+because the configured subtitle language can be present with subtitles off.
+`unknown` means an untagged track
 prevents the "missing" claim; `no_tracks` lets a detail screen say "no
 subtitles" instead of guessing. `playback_defaults` is computed from the
 stored stream rows plus one settings snapshot — never from a playback decision

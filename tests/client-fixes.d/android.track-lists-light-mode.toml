@@ -1,7 +1,0 @@
-[[fixes]]
-id = "android.track-lists-light-mode"
-commits = ["f803b8b45255db3a0491e91de4be5ee4feb181a9"]
-source = "clients/android/app/src/main/java/tv/plurx/app/ui/DetailScreen.kt"
-source_anchor = "private fun TrackChoiceRow("
-test = "clients/android/app/src/test/java/tv/plurx/app/ui/TrackListContrastTest.kt"
-test_anchor = "fun theDetailPagesTrackListsReadInEveryTheme()"
