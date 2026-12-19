@@ -470,8 +470,12 @@ Bedside and Listen sit at either end of its buttons row (`ButtonsBetween`),
 each its icon over its word like every docked option (`DockOption`), only
 on a device with a hinge. Each takes what the buttons leave, from 64 dp down
 to its 48 dp target (`nightOptionSlot`), so a cover down to 408 dp keeps both
-whole, and its word stops growing at 1.25x text so the fixed strip never cuts
-it off; a docked transport (408 dp clamshell
+whole beside all five buttons, and its word stops growing at 1.25x text so the
+fixed strip never cuts it off. A narrower cover (an upright one, about 393 dp)
+has no room for five buttons and two 48 dp options, so the buttons leave out
+their ±30 s skips (`transportCompact`) and keep ±10 s and play at full size:
+shrinking every target or wrapping the row onto the picture would cost more.
+Focus sent to a left-out skip lands on the ±10 s one beside it. A docked transport (408 dp clamshell
 dock: at most seven 48 dp options) gets neither, and has both in its
 Settings panel.
 

@@ -243,6 +243,7 @@ async fn title(fx: &Fixture, name: &str, profile: i64, fel: bool) -> MediaFile {
                     bl_compat_id: Some(1),
                     rpu_present: Some(true),
                     el_present: Some(true),
+                    in_band_only: false,
                 },
                 raw_json: Some(raw.to_string()),
                 ..Default::default()
@@ -360,6 +361,7 @@ pub async fn seed_preparation_refit(store: &Arc<dyn Store>, file: &MediaFile) ->
                     bl_compat_id: Some(1),
                     rpu_present: Some(true),
                     el_present: Some(true),
+                    in_band_only: false,
                 },
                 raw_json: Some(
                     serde_json::json!({"streams":[{"index":0,"codec_type":"video"}]}).to_string(),

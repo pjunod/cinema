@@ -2137,6 +2137,7 @@ async fn resolving_one_identity_queues_every_sibling_beside_it() {
             bl_compat_id: Some(6),
             el_present: Some(true),
             rpu_present: Some(true),
+            in_band_only: false,
         },
         ..Default::default()
     };
