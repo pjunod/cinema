@@ -1003,6 +1003,7 @@ mod tests {
                         bl_compat_id: Some(compat_id),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
