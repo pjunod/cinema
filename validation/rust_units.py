@@ -65,6 +65,11 @@ EVIDENCE_END = FRAMES.end
 EVIDENCE_PASS = FRAMES.passed
 STREAM_ARGUMENTS = evidence.STREAM_ARGUMENTS
 NEXTEST_VERSION = "0.9.151"
+# The Cargo features the requested lane builds the unit workspace with
+# (rust-units.yml's archive, `make unit`): feature unification decides which
+# tests exist at all, so a development check builds with the same selection
+# (`devcheck_features`) or its listing is not the lane's.
+LANE_FEATURES = ("plurxd/cluster",)
 # Partitioning: one shard until a selection is worth splitting, then about this
 # many tests per shard. A shard is the unit a timeout, a lost runner or a spot
 # reclaim costs, so it stays small: a full run (about 10,500 tests) is about
@@ -1622,6 +1627,42 @@ def devcheck_crates(text, keys):
     return crates
 
 
+def lane_resolved_features(metadata, crates):
+    """Each named crate's features as the lane's build resolves them.
+
+    `metadata` is `cargo metadata` run with LANE_FEATURES. Its resolve is the
+    union over every workspace member and target, which is what the lane's
+    `--workspace` archive compiles each crate's tests with.
+    """
+    require(isinstance(metadata, dict) and isinstance(metadata.get("resolve"), dict),
+            "cargo metadata must contain a resolve graph")
+    members = set(metadata.get("workspace_members") or ())
+    ids = {p["name"]: p["id"] for p in metadata.get("packages", ()) if p.get("id") in members}
+    nodes = {node["id"]: node for node in metadata["resolve"].get("nodes", ())}
+    resolved = {}
+    for crate in crates:
+        require(crate in ids and ids[crate] in nodes, f"{crate}: not a workspace member in cargo metadata")
+        resolved[crate] = sorted(nodes[ids[crate]].get("features") or ())
+    return resolved
+
+
+def devcheck_features(scope, crates, metadata=None):
+    """Cargo arguments that give a development check the lane's feature selection.
+
+    The workspace scope builds what the lane builds, so it selects the lane's
+    features. The targeted scope builds only the named packages, where Cargo
+    refuses another package's feature; it enables, on each named crate, the
+    features the lane's unification gives it, so its tests are the lane's.
+    """
+    require(scope in ("targeted", "workspace"), f"unknown development check scope {scope!r}")
+    if scope == "workspace":
+        return ["--features", ",".join(LANE_FEATURES)]
+    require(metadata is not None, "a targeted development check needs the lane's cargo metadata")
+    features = [f"{crate}/{feature}" for crate, names in lane_resolved_features(metadata, crates).items()
+                for feature in names]
+    return ["--features", ",".join(features)] if features else []
+
+
 def filter_matches(listing):
     """Tests a `nextest list -E <filterset>` listing reports as matching."""
     require(isinstance(listing, dict) and isinstance(listing.get("rust-suites"), dict),
@@ -1665,6 +1706,21 @@ def command_devcheck_filter(args):
     config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
     crates = devcheck_crates(args.crates, Keys(Tree("HEAD"), config))
     print(" | ".join(f"package(={c})" for c in crates))
+    return 0
+
+
+def command_devcheck_features(args):
+    """One Cargo argument per line: the lane's feature selection for this check's scope."""
+    config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
+    crates = devcheck_crates(args.crates, Keys(Tree("HEAD"), config))
+    metadata = None
+    if args.scope == "targeted":
+        result = subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1",
+                                 "--features", ",".join(LANE_FEATURES)],
+                                stdout=subprocess.PIPE, check=True)
+        metadata = json.loads(result.stdout)
+    for argument in devcheck_features(args.scope, crates, metadata):
+        print(argument)
     return 0
 
 
@@ -1786,6 +1842,10 @@ def main(argv=None):
     p = sub.add_parser("devcheck-filter", help="nextest archive filterset for a development check's crates")
     p.add_argument("--crates", required=True)
     p.set_defaults(func=command_devcheck_filter)
+    p = sub.add_parser("devcheck-features", help="the lane's Cargo features for a development check, one argument a line")
+    p.add_argument("--crates", required=True)
+    p.add_argument("--scope", required=True, choices=("targeted", "workspace"))
+    p.set_defaults(func=command_devcheck_features)
     p = sub.add_parser("devcheck-plan", help="a one-shard plan of a development check's tests")
     p.add_argument("--crates", required=True)
     p.add_argument("--listing", required=True)

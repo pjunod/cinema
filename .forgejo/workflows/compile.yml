@@ -11,8 +11,9 @@ name: Compile
 # A request is either a command or a development check of Rust unit tests
 # (`ci-fleet compile submit --units`): `units` names unit crates, and
 # `units_filter` optionally narrows them to a nextest filterset. A check runs
-# exactly those tests with the lane shard's harness. The workspace scope
-# also matches the lane's Cargo features and publishes adoptable passes
+# exactly those tests with the lane shard's harness and the lane's Cargo
+# features. The workspace scope also builds the whole workspace as the lane
+# does and publishes adoptable passes
 # (docs/ci/RUST-UNIT-FANOUT.md §4a). A units check never runs a command.
 # This file is a key input of every crate (rust-unit-inputs.toml).
 on:
@@ -268,9 +269,15 @@ jobs:
               ;;
             workspace) packages=(--workspace --exclude plurx-cluster-check) ;;
           esac
-          echo "archive build scope: $UNITS_SCOPE (${packages[*]})"
+          # The lane's features decide which tests exist; without them the
+          # listing is not the lane's (validation.rust_units.devcheck_features).
+          # A command substitution, not a process one, so a failure stops the step.
+          selected="$(python3 -m validation.rust_units devcheck-features --crates "$UNITS" --scope "$UNITS_SCOPE")"
+          features=()
+          if [ -n "$selected" ]; then mapfile -t features <<< "$selected"; fi
+          echo "archive build scope: $UNITS_SCOPE (${packages[*]} ${features[*]})"
           echo "archive filterset: $filter"
-          cargo nextest archive --locked "${packages[@]}" \
+          cargo nextest archive --locked "${packages[@]}" "${features[@]}" \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst
           list() {
             cargo-nextest nextest list --archive-file target/rust-units/archive.tar.zst \

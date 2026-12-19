@@ -693,6 +693,50 @@ class DevelopmentCheckPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ru.UnitsError, "selects no test"):
             ru.devcheck_plan("a" * 40, ["app"], self.keys, self.listing, self.config, run=9, matching=set())
 
+    # `cargo metadata --features plurxd/cluster` in miniature: `core` has
+    # features only because another member's unification turns them on.
+    METADATA = {"workspace_members": ["core 1", "app 1"],
+                "packages": [{"name": "core", "id": "core 1"}, {"name": "app", "id": "app 1"},
+                             {"name": "dep", "id": "dep 1"}],
+                "resolve": {"nodes": [{"id": "core 1", "features": ["hiqlite-store", "fixtures"]},
+                                      {"id": "app 1", "features": []},
+                                      {"id": "dep 1", "features": ["std"]}]}}
+
+    def test_a_targeted_check_turns_on_the_features_the_lane_gives_each_named_crate(self):
+        self.assertEqual(ru.devcheck_features("targeted", ["core", "app"], self.METADATA),
+                         ["--features", "core/fixtures,core/hiqlite-store"])
+        self.assertEqual(ru.devcheck_features("targeted", ["app"], self.METADATA), [])
+        for crate in ("dep", "nope"):
+            with self.subTest(crate=crate), self.assertRaisesRegex(ru.UnitsError, "not a workspace member"):
+                ru.devcheck_features("targeted", [crate], self.METADATA)
+        with self.assertRaisesRegex(ru.UnitsError, "needs the lane's cargo metadata"):
+            ru.devcheck_features("targeted", ["core"])
+
+    def test_a_workspace_check_builds_with_the_lanes_features(self):
+        self.assertEqual(ru.devcheck_features("workspace", ["core"]), ["--features", "plurxd/cluster"])
+        self.assertEqual(ru.LANE_FEATURES, ("plurxd/cluster",))
+        with self.assertRaises(ru.UnitsError):
+            ru.devcheck_features("everything", ["core"])
+
+    def test_a_declared_reader_behind_a_lane_feature_is_found_and_a_missing_one_still_fails(self):
+        config = ru.Config.load(CONFIG + textwrap.dedent("""
+            [[dynamic]]
+            crate = "app"
+            file = "crates/app/src/store.rs"
+            function = "walk"
+            reads = ["crates/**"]
+            tests = ["store::gated::reads_the_tree"]
+            reason = "walks the workspace"
+            """))
+        gated = listing(app=[("t::a", False), ("store::gated::reads_the_tree", False)])
+        plan = ru.devcheck_plan("a" * 40, ["app"], self.keys, gated, config, run=9)
+        self.assertIn("app store::gated::reads_the_tree", plan["crates"]["app"]["remaining"])
+        # Built with the lane's features the reader exists; when it does not
+        # exist even so, the declaration is wrong and the plan refuses it.
+        missing = listing(app=[("t::a", False)])
+        with self.assertRaisesRegex(ru.UnitsError, "declared dynamic-read tests not found"):
+            ru.devcheck_plan("a" * 40, ["app"], self.keys, missing, config, run=9)
+
 
 class CompileWorkflowContractTests(unittest.TestCase):
     """compile.yml's development check runs the lane shard's harness and nothing the request supplies."""
@@ -773,6 +817,21 @@ class CompileWorkflowContractTests(unittest.TestCase):
         self.assertIn("workspace) packages=(--workspace --exclude plurx-cluster-check)", build)
         self.assertIn('cargo nextest archive --locked "${packages[@]}"', build)
         self.assertIn("-E \"$filter\"", build)
+
+    def test_both_scopes_build_the_archive_with_the_lanes_features(self):
+        build = self.compile.split("      - name: Build the named crates' tests into one nextest archive", 1)[1]
+        build = build.split("      - name:", 1)[0]
+        # Outside the scope switch, so both scopes take it.
+        self.assertLess(build.index("esac"), build.index("devcheck-features"))
+        self.assertIn('selected="$(python3 -m validation.rust_units devcheck-features --crates "$UNITS" '
+                      '--scope "$UNITS_SCOPE")"', build)
+        self.assertIn('cargo nextest archive --locked "${packages[@]}" "${features[@]}"', build)
+        # The lane's own archive and the graph check use the same selection.
+        lane = f"--features {','.join(ru.LANE_FEATURES)}"
+        archive = self.lane.split("      - name: Build the due crates' tests into one nextest archive", 1)[1]
+        self.assertIn(f"cargo nextest archive --locked --workspace --exclude plurx-cluster-check {lane}",
+                      archive.split("      - name:", 1)[0])
+        self.assertIn(f"cargo metadata --locked --format-version 1 {lane}", self.lane)
 
     def test_workspace_receipts_do_not_use_the_fallback_compiler_cache(self):
         step = self.compile.split("        id: compiler-cache\n", 1)[1].split("        run: |", 1)[0]

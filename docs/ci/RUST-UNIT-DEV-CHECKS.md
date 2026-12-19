@@ -44,7 +44,14 @@ unchanged) takes the `units` branch instead of running a command:
 
 1. builds a nextest archive with one `--package` per named crate. The
    `workspace` scope instead selects the whole unit workspace to match the
-   lane's feature unification. Crate sources come from a fresh Cargo home and
+   lane's feature unification. Both scopes build with the lane's Cargo
+   features (`rust_units.LANE_FEATURES`, today `plurxd/cluster`), because
+   feature unification decides which tests exist: the workspace scope passes
+   them as the lane does, and the targeted scope, where Cargo refuses another
+   package's feature, turns on for each named crate the features the lane's
+   `cargo metadata` resolves for it (`devcheck-features`). A declared
+   dynamic-read test missing from that listing still fails the plan. Crate
+   sources come from a fresh Cargo home and
    are checked against `Cargo.lock`. The build uses a runner-local Cargo
    target when it has space, and builds on workspace scratch when it does not.
    Every `compile.yml` job except a workspace-scope check also wraps rustc in
