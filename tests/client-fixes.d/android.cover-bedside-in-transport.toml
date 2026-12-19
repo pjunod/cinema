@@ -1,7 +1,0 @@
-[[fixes]]
-id = "android.cover-bedside-in-transport"
-commits = ["a13274bc902ea8dcd76aa89f8a67908b5edc1e66"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerNight.kt"
-source_anchor = "internal fun nightPlayerOptions("
-test = "clients/android/app/src/test/java/tv/plurx/app/player/ListeningModeTest.kt"
-test_anchor = "fun bedsideFromTheTransportIsRememberedOnlyWhenPropped()"

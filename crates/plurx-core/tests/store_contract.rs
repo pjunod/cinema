@@ -763,8 +763,8 @@ const SHARED_CACHE_METHODS: &[&str] = &[
 const BACKGROUND_JOB_METHODS: &[&str] = &[
     // The split soundtrack publication test checks source and job fencing
     // and resolves the result only on the placement that prepared it.
-    "latest_split_truehd_job",
-    "publish_split_truehd",
+    "latest_soundtrack_job",
+    "publish_soundtrack",
     "ai_subtitle_active_work",
     "ai_subtitle_intent",
     "ai_subtitle_viewer",
