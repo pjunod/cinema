@@ -66,6 +66,19 @@ pub(super) fn recycled_init_namespace(old: &OwnerIdentity, witness: &OwnerIdenti
         && matches!(markers, (Some(old), Some(witness)) if old != 0 && witness > old)
 }
 
+/// Both boot identities are known Linux kernel boot ids of one node, and they
+/// differ. Pure comparison of recorded owners; journal order is the caller's.
+pub(super) fn earlier_boot_of_same_node(old: &OwnerIdentity, current: &OwnerIdentity) -> bool {
+    matches!(
+        (known_linux_boot(&old.os_boot), known_linux_boot(&current.os_boot)),
+        (Some(old_boot), Some(current_boot)) if old_boot != current_boot
+    ) && old.owner_id != current.owner_id
+        && old.node_id == current.node_id
+        && old.cluster_id == current.cluster_id
+        && old.platform_domain.platform == "linux"
+        && current.platform_domain.platform == "linux"
+}
+
 /// Owner rows are only ever inserted, one per daemon instance, under the held
 /// installation lock; their rowid is the journal's registration order.
 pub(super) fn registration_rank(

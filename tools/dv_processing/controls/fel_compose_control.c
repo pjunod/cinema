@@ -121,10 +121,7 @@ int main(int argc, char **argv) {
   for (int i = 0; i < timing && !why; i++)
     why = fel_compose_render(log, gpu, &p, &bll, &ell, w, h, ew, eh, &luma, &chroma);
   if (timing > 0) {
-    pl_gpu_finish(gpu);
-    for (int k = 0; k < 4; k++)
-      for (uint64_t ns; (ns = pl_timer_query(gpu, fel_compose_gpu.timer[k])); )
-        fel_compose_gpu.timing_ns[k] += ns;
+    fel_compose_timing_drain(gpu);
     printf("{\"kind\":\"fel_compose_timing\",\"frames\":%d,\"v_luma_us\":%.1f,\"v_chroma_us\":%.1f,"
            "\"luma_us\":%.1f,\"chroma_us\":%.1f}\n", timing,
            fel_compose_gpu.timing_ns[0] / 1e3 / timing, fel_compose_gpu.timing_ns[1] / 1e3 / timing,

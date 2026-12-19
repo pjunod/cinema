@@ -915,3 +915,33 @@ test("a refused inline approval shows on its row and leaves no hidden editor tha
  h.m.paint();assert.match(h.element.innerHTML,/role="alert">Pairing code does not match/);
  assert.match(h.element.innerHTML,new RegExp('id="sharing-approve-'+grantId+'"'),"the input is keyed by its grant, not its position");
 });
+
+test("Cinema's own Tailscale device asks for one sign-in and never for a host helper",()=>{
+ const h=harness(),now=Date.now(),link="https://login.tailscale.com/a/1a2b3c";
+ const model=status=>h.c.sharingTailscaleModel(status);
+ const signIn=model({node_id:"node-a",host_setup:{state:"node_sign_in_required",own_node:true,sign_in_url:link,checked_at_ms:now},network_authorization:{configured:false}});
+ assert.equal(signIn.blocked,true);
+ assert.match(signIn.steps.join(" "),/Link your Tailscale account/);
+ assert.ok(signIn.steps.join(" ").includes(`href="${link}"`));
+ assert.doesNotMatch(JSON.stringify(signIn),/install-sharing-host|Docker host needs/);
+ const forged=model({node_id:"node-a",host_setup:{state:"node_sign_in_required",own_node:true,sign_in_url:"https://evil.example/a",checked_at_ms:now}});
+ assert.doesNotMatch(forged.steps.join(" "),/evil\.example/);
+ const locked=model({node_id:"node-a",host_setup:{state:"tailnet_locked",own_node:true,checked_at_ms:now}});
+ assert.match(locked.steps.join(" "),/tailscale lock sign/);
+ const ready=model({...readyStatus(now),host_setup:{state:"ready",own_node:true,legacy_host_component:true,key_expiry:"2027-06-01T00:00:00Z",tailscale_online:true,checked_at_ms:now}});
+ const checks=ready.checks.join(" ");
+ assert.match(checks,/Cinema&#39;s own Tailscale device is running|Cinema's own Tailscale device is running/);
+ assert.match(checks,/uninstall-sharing-host/);
+ assert.match(checks,/Expires 2027-06-01/);
+ const off=model({node_id:"node-a",host_setup:{state:"disabled",own_node:true,checked_at_ms:now}});
+ assert.match(off.steps.join(" "),/sharingRemoveOwnNode\(\)/);
+ const native=model({node_id:"node-a",host_setup:{state:"disabled",checked_at_ms:now}});
+ assert.doesNotMatch(JSON.stringify(native),/sharingRemoveOwnNode/);
+});
+test("Removing Cinema's Tailscale device uses only its fixed admin route",async()=>{
+ const h=harness(async(path,options)=>path==="/api/v1/sharing/own-node"&&options.method==="DELETE"?reply({device_removed:true}):listReply(path)||reply({}));
+ h.c.confirm=()=>true;
+ await h.c.sharingRemoveOwnNode();await settle(h);
+ assert.ok(h.requests.some(r=>r.path==="/api/v1/sharing/own-node"&&r.options.method==="DELETE"));
+ assert.equal(h.m.state().flash,"Cinema's Tailscale device was removed.");
+});

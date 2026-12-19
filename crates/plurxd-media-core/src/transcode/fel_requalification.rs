@@ -10,8 +10,15 @@
 //! (A 30-minute reopen lapsed unclaimed behind the per-root reader cap on
 //! 2026-12-10, after which any node's walk could take the title and measure
 //! its own recipe instead of this node's.)
+//!
+//! The listing, not this queue, remembers a reopen: the stale pass lists
+//! this node's queued reopens first, from their durable waiters. This queue
+//! only paces the turns between passes. (Held here alone, a reopen whose
+//! first claim the reader cap refused was dropped by the next pass, which no
+//! longer listed a title with a queued job, and by every restart; one waited
+//! 4.5 days for the maintenance walk from 2026-12-13.)
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// How long this node leaves a stale title whose turn could not start
@@ -28,44 +35,28 @@ pub(crate) const REQUALIFY_RETRY: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, Default)]
 pub(crate) struct FelRequalification {
-    /// The last stale listing, oldest title revision first, less the titles
-    /// already attempted; resumed titles go first.
+    /// The last stale listing (this node's queued reopens, then settled
+    /// titles, oldest revision first in each), less the titles already
+    /// attempted; a yielded title goes first until the next pass.
     queue: VecDeque<i64>,
     /// Titles attempted here (measurement started, or no reopen possible),
     /// and when.
     attempted: HashMap<i64, Instant>,
     /// Titles whose turn could not start, until when they wait.
     deferred: HashMap<i64, Instant>,
-    /// Titles whose measurement yielded: their reopen stays queued for this
-    /// node until a turn claims it again.
-    resume: HashSet<i64>,
 }
 
 impl FelRequalification {
     /// Replace the listing with the stale pass's current one. A title no
-    /// longer listed (measured, refused, or the setting turned off) is
-    /// dropped unless its yielded measurement is waiting to resume; one
-    /// attempted within [`REQUALIFY_RETRY`] is not listed again.
+    /// longer listed (measured, refused, joined by a viewer, or the setting
+    /// turned off) is dropped; one attempted within [`REQUALIFY_RETRY`] is
+    /// not listed again.
     pub(crate) fn replace(&mut self, titles: Vec<i64>, now: Instant) {
         self.attempted
             .retain(|_, at| now.saturating_duration_since(*at) < REQUALIFY_RETRY);
-        self.deferred.retain(|file_id, until| {
-            *until > now && (titles.contains(file_id) || self.resume.contains(file_id))
-        });
-        let mut resumed: Vec<i64> = self
-            .queue
-            .iter()
-            .copied()
-            .filter(|file_id| self.resume.contains(file_id))
-            .collect();
-        let mut rest: Vec<i64> = self.resume.iter().copied().collect();
-        rest.sort_unstable();
-        for file_id in rest {
-            if !resumed.contains(&file_id) {
-                resumed.push(file_id);
-            }
-        }
-        self.queue = resumed.into_iter().collect();
+        self.deferred
+            .retain(|file_id, until| *until > now && titles.contains(file_id));
+        self.queue.clear();
         for file_id in titles {
             if !self.attempted.contains_key(&file_id) && !self.queue.contains(&file_id) {
                 self.queue.push_back(file_id);
@@ -88,7 +79,6 @@ impl FelRequalification {
     pub(crate) fn attempted(&mut self, file_id: i64, now: Instant) {
         self.queue.retain(|id| *id != file_id);
         self.deferred.remove(&file_id);
-        self.resume.remove(&file_id);
         self.attempted.insert(file_id, now);
     }
 
@@ -100,12 +90,11 @@ impl FelRequalification {
     }
 
     /// `file_id`'s measurement yielded the lane (a probe or a viewer took
-    /// it): its reopen stays queued for this node, so offer it first again
-    /// until a turn claims it or finds nothing left to claim.
+    /// it): its reopen stays queued for this node, so offer it first again.
+    /// The stale pass keeps listing it while it stays queued here.
     pub(crate) fn yielded(&mut self, file_id: i64) {
         self.attempted.remove(&file_id);
         self.deferred.remove(&file_id);
-        self.resume.insert(file_id);
         self.queue.retain(|id| *id != file_id);
         self.queue.push_front(file_id);
     }
@@ -177,18 +166,38 @@ mod tests {
         queue.attempted(1, now);
         queue.yielded(1);
         assert_eq!(queue.next(now), Some(1));
-        // Its job is queued again, so the pass no longer lists it. Its
-        // reopen has no deadline: hours later it still goes first.
+        // Its reopen is queued again for this node, so the pass lists it
+        // first; it has no deadline: hours later it still goes first.
         let pass = now + Duration::from_secs(600);
-        queue.replace(vec![2], pass);
+        queue.replace(vec![1, 2], pass);
         assert_eq!(queue.next(pass), Some(1));
         let hours = now + Duration::from_secs(5 * 60 * 60);
-        queue.replace(Vec::new(), hours);
+        queue.replace(vec![1, 2], hours);
         assert_eq!(queue.next(hours), Some(1));
         // A turn that claims it (or finds nothing left to claim) ends it.
         queue.attempted(1, hours);
-        queue.replace(vec![2], hours);
+        queue.replace(vec![1, 2], hours);
         assert_eq!(queue.next(hours), Some(2));
+    }
+
+    #[test]
+    fn a_reopen_refused_a_reader_survives_the_next_pass_and_a_restart() {
+        let now = Instant::now();
+        let mut queue = FelRequalification::default();
+        queue.replace(vec![6781, 2], now);
+        // The reader cap refused its claim: it waits the turn backoff.
+        queue.defer(6781, now);
+        assert_eq!(queue.next(now), Some(2));
+        // The next pass lists it first from its queued waiter, still
+        // backing off, then offers it again.
+        let pass = now + Duration::from_secs(10);
+        queue.replace(vec![6781], pass);
+        assert_eq!(queue.next(pass), None);
+        assert_eq!(queue.next(now + REQUALIFY_BACKOFF), Some(6781));
+        // A restarted node starts empty; its first pass lists it again.
+        let mut restarted = FelRequalification::default();
+        restarted.replace(vec![6781], pass);
+        assert_eq!(restarted.next(pass), Some(6781));
     }
 
     #[test]

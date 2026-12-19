@@ -19,6 +19,8 @@ pub(crate) mod codec_v2;
 mod direct_exit;
 mod planning_exit;
 #[cfg(target_os = "linux")]
+mod reboot_exit;
+#[cfg(target_os = "linux")]
 pub(crate) mod recovery;
 #[cfg(target_os = "linux")]
 mod rolling_copy_reader_exit;
@@ -684,6 +686,11 @@ enum Command {
     ClosePreviousPlanning {
         claim: planning_exit::Claim,
         proof: recovery::PositivePreviousNamespaceExtinction,
+    },
+    #[cfg(target_os = "linux")]
+    ClosePreviousBootEndedS {
+        claim: reboot_exit::Claim,
+        proof: recovery::PositivePreviousBootEnd,
     },
     #[cfg(target_os = "linux")]
     ClosePreviousRollingCopyReaders {
