@@ -438,8 +438,10 @@ async fn source_io_keeps_second_slot_for_playback_analysis() {
 }
 
 /// A request that failed before it resolved to a worker job has no job
-/// history to project. The list shows its own claims' codes instead, oldest
-/// first and bounded, without repeating the row's terminal `attempt_limit`.
+/// history to project. The list shows its own charged attempts instead: an
+/// uncharged retry gives its attempt number back, so the last claim at each
+/// number is the one that spent it. Waits are left out, and so is the row's
+/// terminal `attempt_limit`.
 #[tokio::test]
 async fn analysis_history_shows_request_attempts_when_no_job_exists() {
     let store = SqliteStore::open_in_memory().expect("store");
@@ -452,33 +454,52 @@ async fn analysis_history_shows_request_attempts_when_no_job_exists() {
                        force_rebuild, target_node_id, state, fence, attempts,
                        not_before_ms, result_cache_key, created_at_ms, updated_at_ms)
                      VALUES ('jobless', 1, 100, 10, 'fragment_index', 0,
-                             'node-a', 'failed', 41, 5, 0, NULL, 1, 10)",
+                             'node-a', 'failed', 21, 5, 0, NULL, 1, 10),
+                            ('legacy', 1, 100, 10, 'fragment_index', 0,
+                             'node-b', 'failed', 2, 2, 0, NULL, 2, 20)",
                 [],
             )?;
             conn.execute(
                 "UPDATE analysis_requests SET last_error_code = 'attempt_limit'
-                      WHERE request_id = 'jobless'",
+                      WHERE request_id IN ('jobless', 'legacy')",
                 [],
             )?;
-            for epoch in 1..=41_i64 {
-                let code = match epoch {
-                    41 => "attempt_limit",
-                    epoch if epoch % 2 == 0 => "hevc_census_interrupted",
-                    _ => "hevc_census_pending",
-                };
+            // Four uncharged waits, then the charged failure, per attempt.
+            let mut epoch = 0_i64;
+            let mut claim = |conn: &rusqlite::Connection,
+                             request: &str,
+                             attempt: i64,
+                             code: &str|
+             -> rusqlite::Result<()> {
+                epoch += 1;
                 conn.execute(
                     "INSERT INTO analysis_attempts
                           (request_id, attempt, claim_node_id, claim_epoch,
                            claim_expires_at_ms, phase, started_at_ms,
                            phase_updated_at_ms, terminal_code)
-                         VALUES ('jobless', 1, 'node-a', ?1, 0, 'retry_wait', ?1, ?1, ?2)",
-                    params![epoch, code],
+                         VALUES (?1, ?2, 'node-a', ?3, 0, 'retry_wait', ?3, ?3, ?4)",
+                    params![request, attempt, epoch, code],
                 )?;
+                Ok(())
+            };
+            for attempt in 1..=5_i64 {
+                for _ in 0..4 {
+                    claim(conn, "jobless", attempt, "hevc_census_pending")?;
+                }
+                let charged = if attempt == 3 {
+                    "hevc_census_source_unreadable"
+                } else {
+                    "hevc_census_interrupted"
+                };
+                claim(conn, "jobless", attempt, charged)?;
             }
+            // A history the old sweep overwrote ends in attempt_limit.
+            claim(conn, "legacy", 1, "source_unavailable")?;
+            claim(conn, "legacy", 2, "attempt_limit")?;
             Ok(())
         })
         .await
-        .expect("seed jobless request");
+        .expect("seed jobless requests");
 
     let page = store
         .analysis_history(&AnalysisHistoryQuery {
@@ -491,24 +512,21 @@ async fn analysis_history_shows_request_attempts_when_no_job_exists() {
         })
         .await
         .expect("history page");
-    let row = page
-        .rows
-        .iter()
-        .find(|row| row.request_id == "jobless")
-        .expect("jobless request");
-    assert!(row.job_id.is_empty());
-    let codes = row.job_attempt_errors.split(',').collect::<Vec<_>>();
-    // Claims 9..=40: the last 32 charged or waiting claims, oldest first.
-    let expected = (9..=40_i64)
-        .map(|epoch| {
-            if epoch % 2 == 0 {
-                "hevc_census_interrupted"
-            } else {
-                "hevc_census_pending"
-            }
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(codes, expected);
+    let codes = |request: &str| {
+        let row = page
+            .rows
+            .iter()
+            .find(|row| row.request_id == request)
+            .expect("request row");
+        assert!(row.job_id.is_empty());
+        row.job_attempt_errors.clone()
+    };
+    assert_eq!(
+        codes("jobless"),
+        "hevc_census_interrupted,hevc_census_interrupted,hevc_census_source_unreadable,\
+         hevc_census_interrupted,hevc_census_interrupted"
+    );
+    assert_eq!(codes("legacy"), "source_unavailable");
 }
 
 #[tokio::test]

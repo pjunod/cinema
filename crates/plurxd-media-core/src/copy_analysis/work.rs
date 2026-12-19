@@ -1025,6 +1025,7 @@ pub(super) fn publish_source<'a>(
                     // request becomes terminal, as a legacy index build does.
                     let code = match &attempt {
                         Attempt::Discard(_) => "copy_observation_refused",
+                        Attempt::Busy => "copy_index_busy",
                         _ => step.retry_code(),
                     };
                     // Best effort: a refused retry leaves the claim to the
