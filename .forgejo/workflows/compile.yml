@@ -266,11 +266,12 @@ jobs:
               packages=()
               for crate in "${crates[@]}"; do packages+=(--package "$crate"); done
               ;;
-            workspace) packages=(--workspace --exclude plurx-cluster-check) ;;
+            # The lane archive's own selector and features (rust-units.yml; a test keeps them equal).
+            workspace) packages=(--workspace --exclude plurx-cluster-check --features plurxd/cluster) ;;
           esac
           echo "archive build scope: $UNITS_SCOPE (${packages[*]})"
           echo "archive filterset: $filter"
-          cargo nextest archive --locked "${packages[@]}" \
+          RUST_MIN_STACK=16777216 cargo nextest archive --locked "${packages[@]}" \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst
           list() {
             cargo-nextest nextest list --archive-file target/rust-units/archive.tar.zst \
