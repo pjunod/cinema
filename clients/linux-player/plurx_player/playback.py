@@ -98,6 +98,9 @@ NATIVE_TARGET = re.compile(
     rf"PQ transport gain {_DV_NUMBER} -> signal {_DV_NUMBER}\.\.{_DV_NUMBER}; "
     r"generation (?P<generation>\d{1,20})")
 NATIVE_TARGET_STATE = "native-dovi-target-state"
+# A labelled mpv video filter that reads a Dolby Vision file as its
+# HDR10-compatible base, keeping the base's own HDR10+ side data.
+HDR_BASE_FILTER = "@plurx-hdr-base:format:dolbyvision=no"
 HLS_ATTRIBUTE = re.compile(r'(?:^|,)([A-Z0-9-]+)=("[^"]*"|[^,]+)')
 SPLIT_CHILD = re.compile(r'([a-z]+)/[0-9a-f]{64}/index\.m3u8')
 # How long the PipeWire route must hold still before its claim is compared:
@@ -288,6 +291,11 @@ class Playback:
         self.context = None
         self.next_handoff = None
         self.quality = "auto"
+        # The viewer's "HDR10+ (authored)" choice, asked of the server as
+        # overrides.compatible_hdr_base; the decision says what plays.
+        self.hdr_base = False
+        self.hdr_base_renderer = None
+        self.hdr_base_filter = False
         self.title = TitleControls(self, handoff)
         self.awaiting_file = False
         self.changing = False
@@ -412,8 +420,11 @@ class Playback:
         if self.subtitle is not None:
             query.append(f"subtitle={self.subtitle}")
         try:
+            request = {"caps": self.caps}
+            if self.hdr_base:
+                request["overrides"] = {"compatible_hdr_base": True}
             status, body = self._call("POST", f"/api/v1/files/{self.file_id}/decision?{'&'.join(query)}",
-                                      {"caps": self.caps})
+                                      request)
         except ApiError as error:
             raise PlaybackError(f"Could not reach plurx: {error}") from None
         if status != 200 or not isinstance(body, dict) or not isinstance(body.get("delivery"), dict):
@@ -498,6 +509,8 @@ class Playback:
         if self.mode == "remux":
             body.update(copy=True, aac=bool(self.delivery.get("aac")),
                         preserve_dolby_vision=bool(self.delivery.get("preserve_dolby_vision")))
+            if self.hdr_base:
+                body["overrides"] = {"compatible_hdr_base": True}
         else:
             body["quality_auto"] = self.quality == "auto"
             if self.quality.isdigit():
@@ -610,6 +623,7 @@ class Playback:
             # Every session load (start, re-create, replacement or rollback)
             # binds that session's own render: its origin may differ.
             self.speaker_atmos.prepare_session(route, self.decision, self.audio, self.session)
+        self.apply_hdr_base()
         self.awaiting_file = True
         if self.mode == "direct" and self.title.edition_change:
             # Retry and speaker fallback can reopen before a cut is confirmed.
@@ -621,6 +635,36 @@ class Playback:
         # queued events for its predecessor, including an aborted open.
         self.awaiting_start = True
         self.entry_id = self.mpv.get("playlist/0/id")
+
+    def can_drop_dolby_vision(self):
+        """Whether this mpv can read a Dolby Vision file as its HDR10 base.
+
+        Asked once of the running renderer: the filter's option parser
+        refuses a suboption the build does not know.
+        """
+        if self.hdr_base_renderer is None:
+            try:
+                self.mpv.command("vf", "add", HDR_BASE_FILTER)
+                self.mpv.command("vf", "remove", "@plurx-hdr-base")
+                self.hdr_base_renderer = True
+            except MpvError:
+                self.hdr_base_renderer = False
+        return self.hdr_base_renderer
+
+    def apply_hdr_base(self):
+        """Render what the decision says: a direct play the server answered as
+        the HDR10 base of a Dolby Vision file is read without its Dolby Vision."""
+        source = (self.decision or {}).get("source")
+        wanted = (self.mode == "direct" and self.hdr_base
+                  and isinstance(source, dict) and source.get("hdr") == "dolby_vision"
+                  and self.decision.get("delivered_dynamic_range") == "hdr10")
+        if wanted == self.hdr_base_filter:
+            return
+        if wanted:
+            self.mpv.command("vf", "add", HDR_BASE_FILTER)
+        else:
+            self.mpv.command("vf", "remove", "@plurx-hdr-base")
+        self.hdr_base_filter = wanted
 
     def start(self):
         self.decide()
@@ -962,7 +1006,7 @@ class Playback:
         return True
 
     def replace_session(self, *, quality=None, caps=None, route_key=None, tracks=None, updates=None,
-                        reset_tracks=False):
+                        reset_tracks=False, hdr_base=None):
         """Admit a replacement at the current position while mpv keeps the incumbent.
 
         A quality change passes ``quality``; a route change passes the new
@@ -975,7 +1019,8 @@ class Playback:
         requested_position = self.position_ms() or 0
         saved = {key: getattr(self, key) for key in (
             "quality", "caps", "decision", "delivery", "mode", "method", "sidecar", "burn", "notice",
-            "audio", "requested_audio", "subtitle", "playback_id", "session", "origin_ms", "control_binding", "sequence")}
+            "audio", "requested_audio", "subtitle", "playback_id", "session", "origin_ms", "control_binding", "sequence",
+            "hdr_base")}
         self.changing, self.chrome_error = True, None
         self.publish_chrome()
         self.progress("seek")
@@ -987,6 +1032,8 @@ class Playback:
             self.subtitle = tracks.get("subtitle", self.subtitle)
         if caps is not None:
             self.caps = caps
+        if hdr_base is not None:
+            self.hdr_base = hdr_base
         replacement = None
         frozen = False
         # Provisional creation must never supersede the incumbent on admission
