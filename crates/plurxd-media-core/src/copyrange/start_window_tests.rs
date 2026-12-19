@@ -1,7 +1,7 @@
 //! The first window on the real copy engine, for the titles the
 //! shared-start qualifier must tell apart. Each test generates its own
 //! source with ffmpeg and runs the head census and the primary generation
-//! as a rehearsal: the same children, mux, normalizer and HEVC trace a
+//! as a rehearsal: the same children, mux, normalizer and HEVC tap a
 //! shared start runs, over the loopback Input bridge with the test byte
 //! budget. No store, session or range exists here.
 use super::*;
@@ -331,7 +331,8 @@ async fn a_title_shorter_than_the_window_starts_once_complete() {
 
 /// A Family Affair (shared-library file 7018, 2026-11-28, HDR10 copy for Chrome): its
 /// census recorded `Varying` (6 of 7 keyframes differ) and the copy's own
-/// HEVC trace then refused the start as `hevc_configuration_unsupported`.
+/// HEVC inspection then refused the start as `hevc_configuration_unsupported`,
+/// now from its source tap.
 /// The fixture is two HEVC encodes with different parameter sets joined
 /// into one title, copied with the retained-parameter-set recipe a
 /// `Varying` census selects.
