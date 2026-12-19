@@ -146,8 +146,10 @@ pub enum LocalDirectFailure {
     NotFound,
     LengthMismatch,
 }
-/// A refused direct read is logged with the refusal and every capacity
-/// dimension the node could not measure, so a 503 names its cause.
+/// A refused direct read is logged with the refusal, the dimension it was
+/// classified under (the same label and unknown flag the admission-refusal
+/// metric records), and every capacity dimension the node could not
+/// measure, so a 503 names its cause even when several are Unknown.
 fn admission_refused(
     runtime: &plurx_core::adaptive_resources::runtime::NodeResourceRuntime,
     stage: &'static str,
@@ -177,6 +179,8 @@ fn admission_refused(
         target: "plurxd::transcode",
         stage,
         refusal,
+        dimension = dimension.label(),
+        unknown_ceiling,
         unknown_capacity = %unknown,
         capacity_observation_age_ms = %observation_age_ms,
         "local direct read refused by resource admission"
