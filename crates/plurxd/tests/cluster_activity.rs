@@ -4339,12 +4339,27 @@ async fn node_a_forwards_intake_and_node_b_enters_and_leaves_maintenance() {
                 .iter()
                 .find(|node| node["node_id"] == b_id.as_str())
                 .map(|node| node["maintenance"].clone());
-            if maintenance == Some(json!(fenced)) {
+            // Node A's roster reads the replicated row; node B's own request
+            // gate follows its local projection, which B refreshes on its next
+            // heartbeat. Until then B still refuses with 503 and Retry-After,
+            // by design. So leaving maintenance has settled only once B's own
+            // /readyz answers ready, not when A's view does; the job control
+            // below writes through B.
+            let b_ready = client
+                .get(format!("{b_base}/readyz"))
+                .send()
+                .await
+                .expect("node B readiness")
+                .text()
+                .await
+                .unwrap_or_default();
+            let b_settled = fenced || b_ready == "ready\n";
+            if maintenance == Some(json!(fenced)) && b_settled {
                 break;
             }
             assert!(
                 Instant::now() < settled_by,
-                "node B maintenance never became {fenced}: {roster}\n{}",
+                "node B maintenance never became {fenced} (B's /readyz: {b_ready:?}): {roster}\n{}",
                 cluster.diagnostics()
             );
             tokio::time::sleep(Duration::from_millis(250)).await;
