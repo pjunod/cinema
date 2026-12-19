@@ -448,7 +448,31 @@ pub async fn worker_pass(
         .await?;
     for candidate in candidates.jobs {
         let source = candidate.supported_payload()?;
-        if shutdown.is_cancelled() || !authority.may_execute_job(source.kind()).await {
+        if shutdown.is_cancelled() {
+            continue;
+        }
+        if !authority.may_execute_job(source.kind()).await {
+            // A text model operation installs on the node it names, so only
+            // that node could run it; a learner, which runs no AI subtitle
+            // work (owner, 2026-12-19), settles its own. Translations stay
+            // queued: an administrator cancels and retries them on a voter.
+            if matches!(source, JobPayload::SubtitleTextModelOperation { .. })
+                && source.target_node_id() == Some(state.local.node_id)
+                && crate::subtitle_models::refuses_ai_subtitles_by_role(authority.as_ref()).await
+            {
+                tracing::info!(
+                    job_id = %candidate.id,
+                    "learner cancelled its own text model operation: learners run no AI subtitle work"
+                );
+                state
+                    .local
+                    .store
+                    .cancel_job(plurx_core::store::background_jobs::CancelJob {
+                        job_id: candidate.id.clone(),
+                        now_ms: crate::clock::clock_ms(),
+                    })
+                    .await?;
+            }
             continue;
         }
         let admission = if matches!(

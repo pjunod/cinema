@@ -1765,7 +1765,9 @@ async fn ai_audio_start_and_heartbeat_recover_a_removed_producer() {
 /// pulls an operation off a learner even while the learner answers as a
 /// fresh, accepting owner (an older binary that still claims the work). A
 /// fresh voter incumbent keeps it, so the two never trade it in steady
-/// state. A learner's own reconcile never takes an operation over.
+/// state. A learner's own reconcile never takes an operation over. The
+/// library sweep's finish recovery moves it the same way, and a failed
+/// roster read defers rather than guessing.
 #[tokio::test]
 async fn ai_audio_work_moves_off_a_learner_and_never_onto_one() {
     use crate::cluster::ClusterError;
@@ -1775,9 +1777,9 @@ async fn ai_audio_work_moves_off_a_learner_and_never_onto_one() {
     use plurx_core::cluster::coordination::ClusterJobAuthority;
 
     /// The incumbent always answers as fresh and accepting; only its
-    /// membership role differs.
+    /// membership role differs; `None` is a failed roster read.
     struct Roster {
-        incumbent_is_learner: bool,
+        incumbent_is_learner: Option<bool>,
     }
     #[async_trait::async_trait]
     impl TranslationOwners for Roster {
@@ -1791,7 +1793,7 @@ async fn ai_audio_work_moves_off_a_learner_and_never_onto_one() {
             }))
         }
         async fn learner(&self, _: &str) -> Result<bool, ClusterError> {
-            Ok(self.incumbent_is_learner)
+            self.incumbent_is_learner.ok_or_else(ClusterError::for_test)
         }
     }
     /// The execution authority a committed, ready learner has.
@@ -1806,7 +1808,15 @@ async fn ai_audio_work_moves_off_a_learner_and_never_onto_one() {
         }
     }
 
-    for (incumbent_is_learner, local_is_learner) in [(true, false), (false, false), (true, true)] {
+    // (incumbent is a learner, this node is a learner, sweep path, moves here)
+    for (incumbent_is_learner, local_is_learner, sweep, moves) in [
+        (Some(true), false, false, true),
+        (Some(false), false, false, false),
+        (Some(true), true, false, false),
+        (Some(true), false, true, true),
+        (None, false, false, false),
+        (None, false, true, false),
+    ] {
         let f = fixture().await;
         let profile = profile::default_profile();
         let verified = vec![
@@ -1856,12 +1866,19 @@ async fn ai_audio_work_moves_off_a_learner_and_never_onto_one() {
             worker,
             owners: &roster,
         };
-        TEST_WORKER_OBSERVATIONS
-            .scope(
-                verified,
-                manager::reconcile_after_demand(&inputs, operation_id, f.admin.id),
-            )
-            .await;
+        if sweep {
+            TEST_WORKER_OBSERVATIONS
+                .scope(verified, manager::reconcile_peer_finishes(&inputs))
+                .await
+                .expect("finish recovery pass");
+        } else {
+            TEST_WORKER_OBSERVATIONS
+                .scope(
+                    verified,
+                    manager::reconcile_after_demand(&inputs, operation_id, f.admin.id),
+                )
+                .await;
+        }
         let op = f
             .state
             .store
@@ -1876,14 +1893,14 @@ async fn ai_audio_work_moves_off_a_learner_and_never_onto_one() {
             .expect("read current producer")
             .pop()
             .expect("current producer exists");
-        let expected = if incumbent_is_learner && !local_is_learner {
+        let expected = if moves {
             f.state.node_id.as_str()
         } else {
             "peer-node"
         };
         assert_eq!(
             op["target_node_id"], expected,
-            "incumbent learner {incumbent_is_learner}, local learner {local_is_learner}"
+            "incumbent learner {incumbent_is_learner:?}, local learner {local_is_learner}, sweep {sweep}"
         );
     }
 }
