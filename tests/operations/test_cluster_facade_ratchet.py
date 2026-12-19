@@ -11,7 +11,9 @@ at the merge base and at HEAD and refuses anything that loosens it:
 * a `CEILING` above the base's;
 * a (file, class) pin that is new, or above its base value — moving a site
   from one file to another is a new reach-around in the second file;
-* an `EXEMPT` path the base did not exempt;
+* an `EXEMPT` path the base did not exempt, in a crate the base counted;
+* a daemon crate the base counted that HEAD does not (a crate added to
+  `UNCOUNTED`, or a fixed sibling list that leaves one out);
 * a name dropped from `TYPES`, `ROLE` or `ROSTER`, or one added to
   `NOT_CLUSTER`, either of which stops counting a spelling;
 * a name dropped from `BACKEND_ONLY`, the cluster mechanisms the facade's
@@ -33,6 +35,13 @@ merge that conflicts cannot land, and its resolution is judged in turn.
 Under CI (`CI` or `GITHUB_ACTIONS` set), or when a base was named, a base
 that cannot be resolved fails; a local checkout without one skips, saying so.
 A base without the census file (the pull request that adds it) has no baseline.
+
+Scope. The census counts every `plurxd*` crate but those `UNCOUNTED` names.
+Before that, a census in plurxd-http counted itself and a fixed
+`CENSUS_SIBLINGS` list, and the legacy census in `crates/plurxd` counted the
+whole daemon. A file can only gain an exemption by loosening if its crate was
+counted: making a file of a crate the base did not count exempt, while
+counting the rest of that crate, tightens the census.
 """
 
 from __future__ import annotations
@@ -55,12 +64,38 @@ STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
 PIN = re.compile(r'\(\s*"([^"]+)",\s*"([^"]+)",\s*(\d+)\s*,?\s*\)')
 
 
+HTTP_CRATE = "plurxd-http"
+
+
 @dataclass
 class Census:
     ceiling: int
     pins: dict[tuple[str, str], int]
     exempt: set[str]
     names: dict[str, set[str]]
+    # The fixed sibling list of an older census in plurxd-http; None when the
+    # census counts every daemon crate but the uncounted.
+    siblings: set[str] | None = None
+    uncounted: frozenset[str] = frozenset()
+
+    def counts(self, crate: str) -> bool:
+        if self.siblings is not None:
+            return crate == HTTP_CRATE or crate in self.siblings
+        return crate not in self.uncounted
+
+
+def crate_of(path: str) -> str:
+    """The crate a census key names: `<crate>/<path>`, else plurxd-http."""
+    first = path.split("/", 1)[0]
+    return first if "/" in path and first.startswith("plurxd") else HTTP_CRATE
+
+
+def daemon_crates() -> set[str]:
+    crates = ROOT / "crates"
+    if not crates.is_dir():
+        return set()
+    return {path.name for path in crates.iterdir()
+            if path.name.startswith("plurxd") and (path / "src").is_dir()}
 
 
 def ceiling(source: str) -> int:
@@ -89,7 +124,10 @@ def first_strings(body: str) -> set[str]:
     return set(STRING.findall(body))
 
 
-def parse(source: str, strict: bool = True) -> Census:
+def parse(source: str, strict: bool = True, legacy: bool = False) -> Census:
+    siblings = None
+    if not legacy and re.search(r"^const CENSUS_SIBLINGS:", source, re.MULTILINE):
+        siblings = set(STRING.findall(block(source, "CENSUS_SIBLINGS")))
     return Census(
         ceiling=ceiling(source),
         pins={(f, c): int(n) for f, c, n in PIN.findall(block(source, "REACH_AROUNDS"))},
@@ -98,6 +136,8 @@ def parse(source: str, strict: bool = True) -> Census:
             name: first_strings(block(source, name, strict))
             for name in ("TYPES", "ROLE", "ROSTER", "NOT_CLUSTER", "BACKEND_ONLY")
         },
+        siblings=siblings,
+        uncounted=frozenset(first_strings(block(source, "UNCOUNTED", strict=False))),
     )
 
 
@@ -115,7 +155,13 @@ def loosened(base: Census | None, head: Census) -> list[str]:
         elif count > before:
             found.append(f"{key[0]} [{key[1]}]: pin rose from {before} to {count}")
     for path in sorted(head.exempt - base.exempt):
-        found.append(f"EXEMPT gained {path}")
+        if base.counts(crate_of(path)):
+            found.append(f"EXEMPT gained {path}")
+    known = daemon_crates() | base.uncounted | head.uncounted | (base.siblings or set()) \
+        | (head.siblings or set()) | {crate_of(path) for path in base.exempt | head.exempt}
+    for crate in sorted(known):
+        if base.counts(crate) and not head.counts(crate):
+            found.append(f"the census stopped counting {crate}")
     for name in ("TYPES", "ROLE", "ROSTER", "BACKEND_ONLY"):
         for dropped in sorted(base.names[name] - head.names[name]):
             found.append(f"{name} dropped {dropped}")
@@ -173,7 +219,7 @@ def base_census(base: str) -> Census | None:
             source = _git("show", f"{base}:{path}")
         except subprocess.CalledProcessError:
             continue
-        return parse(source, strict=False)
+        return parse(source, strict=False, legacy=path == LEGACY_CENSUS)
     return None
 
 
@@ -259,6 +305,35 @@ class ClusterFacadeRatchetTest(unittest.TestCase):
         base = parse(SOURCE)
         grown = self.edited('("cluster.rs", "the facade itself"),', '("cluster.rs", "the facade itself"),\n    ("live_tv.rs", "x"),')
         self.assertEqual(loosened(base, grown), ["EXEMPT gained live_tv.rs"])
+
+    def test_an_exemption_in_a_crate_the_base_did_not_count_tightens(self) -> None:
+        listed = 'const CEILING: usize = 5;'
+        base = parse(SOURCE.replace(listed, 'const CENSUS_SIBLINGS: &[&str] = &["plurxd", "plurxd-app"];\n' + listed))
+        widened = self.edited('("cluster.rs", "the facade itself"),',
+                              '("cluster.rs", "the facade itself"),\n    ("plurxd-cluster/cluster.rs", "the facade"),')
+        self.assertEqual(loosened(base, widened), [])
+        grown = self.edited('("cluster.rs", "the facade itself"),',
+                            '("cluster.rs", "the facade itself"),\n    ("plurxd-app/state.rs", "x"),')
+        self.assertEqual(loosened(base, grown), ["EXEMPT gained plurxd-app/state.rs"])
+        self.assertEqual(loosened(parse(SOURCE), widened), ["EXEMPT gained plurxd-cluster/cluster.rs"],
+                         "once the base counts every crate, every gained exemption is refused")
+
+    def test_a_narrowed_scope_is_refused(self) -> None:
+        listed = 'const CEILING: usize = 5;'
+        crates = {"plurxd", "plurxd-cluster", "plurxd-http", "plurxd-media"}
+        with mock.patch(f"{__name__}.daemon_crates", return_value=crates):
+            base = parse(SOURCE)
+            uncounted = parse(SOURCE.replace(
+                listed, 'const UNCOUNTED: &[(&str, &str)] = &[("plurxd-media", "x")];\n' + listed))
+            self.assertEqual(loosened(base, uncounted), ["the census stopped counting plurxd-media"])
+            self.assertEqual(loosened(uncounted, base), [], "counting a crate again tightens")
+            fixed = parse(SOURCE.replace(
+                listed, 'const CENSUS_SIBLINGS: &[&str] = &["plurxd", "plurxd-media"];\n' + listed))
+            self.assertEqual(loosened(base, fixed), ["the census stopped counting plurxd-cluster"])
+            self.assertEqual(loosened(fixed, base), [], "discovery counts every crate a list named")
+            legacy = parse(SOURCE, legacy=True)
+            self.assertIsNone(legacy.siblings)
+            self.assertEqual(loosened(legacy, fixed), ["the census stopped counting plurxd-cluster"])
 
     def test_a_shrunk_name_list_is_refused(self) -> None:
         base = parse(SOURCE)
