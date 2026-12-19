@@ -41,6 +41,7 @@ fn media_file(path: PathBuf, codec: &str, profile: &str, duration_ms: i64) -> Me
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(1_000_000),
         audio_streams: vec![AudioStream {
             index: 0,

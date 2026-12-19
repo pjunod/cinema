@@ -3359,7 +3359,25 @@ pub(crate) fn session_hdr10plus_delivery(
             },
         },
     };
-    Some((plurx_core::playback::is_hdr10plus(file), delivery))
+    // A copy that keeps Dolby Vision is answered by its profile, not HDR10+.
+    let delivers_dolby_vision = match kind {
+        crate::transcode::SessionKind::Copy {
+            preserve_dolby_vision,
+            ..
+        } => {
+            plurx_core::playback::delivered_dynamic_range(
+                file,
+                plurx_core::playback::PlaybackMethod::Remux,
+                *preserve_dolby_vision,
+                OutputGrade::Sdr,
+            ) == "dolby_vision"
+        }
+        crate::transcode::SessionKind::Transcode { .. } => false,
+    };
+    Some((
+        plurx_core::playback::delivery_counts_hdr10plus(file, delivers_dolby_vision),
+        delivery,
+    ))
 }
 
 /// POST /api/v1/files/:id/hls/sessions — create a stream, or recover the one
@@ -10448,6 +10466,7 @@ mod source_copy_head_tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             dolby_vision: Default::default(),
             bitrate: None,
             audio_streams: vec![],

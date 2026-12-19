@@ -426,7 +426,7 @@ pub(crate) fn carries_hdr10plus(
             plurx_core::transcode::dv_processing::DvSelection::Selected(_)
         )
         && options.pipeline == plurx_core::transcode::Pipeline::Hdr10Passthrough
-        && file.hdr_format.as_deref() == Some("HDR10+")
+        && plurx_core::playback::is_hdr10plus(file)
         && plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec::from_scan(
             file.video_codec.as_deref(),
         )
@@ -455,7 +455,7 @@ pub(crate) fn generates_hdr10plus(
         && options.pipeline == plurx_core::transcode::Pipeline::Hdr10Passthrough
         && matches!(file.dolby_vision.profile, Some(7 | 8))
         && matches!(file.dolby_vision.bl_compat_id, Some(1 | 6))
-        && file.hdr_format.as_deref() != Some("HDR10+")
+        && !plurx_core::playback::is_hdr10plus(file)
         && file.video_codec.as_deref() == Some("hevc")
 }
 

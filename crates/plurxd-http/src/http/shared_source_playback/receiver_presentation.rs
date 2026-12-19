@@ -559,6 +559,7 @@ mod dolby_vision_relay_tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             bitrate: Some(20_000_000),
             audio_streams: vec![],
             subtitle_streams: vec![],

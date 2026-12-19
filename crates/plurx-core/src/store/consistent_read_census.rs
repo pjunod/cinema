@@ -591,6 +591,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("custody_retention_schema_version", STARTUP),
     ("fragment_publication_installed", STARTUP),
     ("hdr10plus_generated_shape", STARTUP),
+    ("hdr10plus_authored_shape", STARTUP),
     ("dispatch_turns_installed", STARTUP),
     ("committed_schema_version_unchecked", STARTUP),
     ("custody_migration_settled", STARTUP),

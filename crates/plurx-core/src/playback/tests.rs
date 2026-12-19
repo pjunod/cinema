@@ -25,6 +25,7 @@ fn file(container: &str, vcodec: &str, acodec: &str) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(8_000_000),
         audio_streams: vec![AudioStream {
             index: 0,
@@ -289,6 +290,51 @@ fn an_hdr10plus_title_copied_reports_hdr10plus_beside_the_hdr10_grade() {
     assert_eq!(
         decide(&plain, native, &RenderCaps::proven(true)).delivered_hdr10plus,
         None
+    );
+}
+
+// A Dolby Vision hybrid keeps its Dolby Vision label; its HDR10 base's own
+// HDR10+ is the separate authored fact. It counts as HDR10+ only for an
+// HDR10 delivery: a delivery that keeps Dolby Vision is answered by its
+// profile, so it reports none.
+#[test]
+fn a_dolby_vision_hybrid_reports_its_own_hdr10plus_only_when_delivered_as_hdr10() {
+    use super::hdr10plus_rows::Hdr10PlusDelivered;
+    let mut hybrid = file("mkv", "hevc", "aac");
+    hybrid.bit_depth = Some(10);
+    hybrid.hdr = Some("dolby_vision".to_owned());
+    hybrid.hdr_format = Some("Dolby Vision · Profile 8.1 (HDR10-compatible)".to_owned());
+    hybrid.dolby_vision.profile = Some(8);
+    hybrid.dolby_vision.bl_compat_id = Some(1);
+    assert!(!is_hdr10plus(&hybrid), "unobserved");
+    hybrid.hdr10plus_authored = Some(false);
+    assert!(!is_hdr10plus(&hybrid), "observed without HDR10+");
+    hybrid.hdr10plus_authored = Some(true);
+    assert!(is_hdr10plus(&hybrid));
+    for method in [PlaybackMethod::DirectPlay, PlaybackMethod::Remux] {
+        assert_eq!(
+            delivered_hdr10plus(&hybrid, method, "hdr10"),
+            Some(Hdr10PlusDelivered::Copied),
+            "{method:?}: the HDR10 base keeps the title's own messages"
+        );
+        assert_eq!(
+            delivered_hdr10plus(&hybrid, method, "dolby_vision"),
+            None,
+            "{method:?}: a Dolby Vision delivery is answered by its profile"
+        );
+    }
+    assert_eq!(delivered_hdr10plus(&hybrid, PlaybackMethod::Transcode, "hdr10"), None);
+    assert!(delivery_counts_hdr10plus(&hybrid, false));
+    assert!(!delivery_counts_hdr10plus(&hybrid, true));
+    // A plain HDR10+ title is never a Dolby Vision delivery; the label alone
+    // still decides it.
+    let mut plus = file("mkv", "hevc", "aac");
+    plus.hdr = Some("hdr10".to_owned());
+    plus.hdr_format = Some("HDR10+".to_owned());
+    assert!(is_hdr10plus(&plus));
+    assert_eq!(
+        delivered_hdr10plus(&plus, PlaybackMethod::Remux, "hdr10"),
+        Some(Hdr10PlusDelivered::Copied)
     );
 }
 

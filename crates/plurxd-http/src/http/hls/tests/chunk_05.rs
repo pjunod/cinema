@@ -2764,6 +2764,7 @@ fn hls_file(subtitle_streams: Vec<SubtitleStream>) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(40_000_000),
         audio_streams: vec![],
         subtitle_streams,

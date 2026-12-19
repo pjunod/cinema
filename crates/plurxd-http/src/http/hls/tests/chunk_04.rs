@@ -2557,6 +2557,7 @@ fn staged_source_file() -> plurx_core::domain::MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(18_183_000),
         audio_streams: vec![],
         subtitle_streams: vec![],

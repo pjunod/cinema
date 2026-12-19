@@ -694,6 +694,13 @@ pub struct MediaFile {
     /// `stream`, `frame`, or `none`; `none` is an observed absence, not a
     /// source-authored luminance value.
     pub luminance_source: Option<String>,
+    /// Whether a Dolby Vision title's HDR10 base layer carries HDR10+
+    /// (ST 2094-40) of its own, as its first frame showed for the file's
+    /// current identity (`store::hdr10plus_authored`). `None` until observed,
+    /// and for every title that is not Dolby Vision with an HDR10 base: a
+    /// plain HDR10+ title says so in [`MediaFile::hdr_format`]. Read through
+    /// [`crate::playback::is_hdr10plus`], never alone.
+    pub hdr10plus_authored: Option<bool>,
     /// The Dolby Vision configuration record's own facts, as columns. Empty
     /// for a non-DV file, and empty for a DV file whose row predates the
     /// backfill — `hdr_format` is the fallback for those.

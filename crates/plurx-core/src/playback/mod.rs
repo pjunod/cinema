@@ -1144,27 +1144,42 @@ pub fn delivered_dynamic_range(
     }
 }
 
-/// The scan found HDR10+ (SMPTE ST 2094-40) dynamic metadata in the title's
-/// pictures. The grade column says `"hdr10"` for such a title; the scan's
-/// label is the fact that separates the two.
+/// The title carries HDR10+ (SMPTE ST 2094-40) dynamic metadata of its own
+/// in its HDR10 pictures: a plain HDR10 title the scan labelled HDR10+, or a
+/// Dolby Vision title whose HDR10 base layer was observed to carry it
+/// ([`MediaFile::hdr10plus_authored`]; its label stays the Dolby Vision one).
+/// The grade column says `"hdr10"` for a plain one; this is the fact that
+/// separates the two. Every "has HDR10+ of its own" question asks this, so a
+/// hybrid's own metadata is carried, reported, and never generated over.
 pub fn is_hdr10plus(file: &MediaFile) -> bool {
-    file.hdr_format.as_deref() == Some("HDR10+")
+    file.hdr_format.as_deref() == Some("HDR10+") || file.hdr10plus_authored == Some(true)
+}
+
+/// Whether a delivery of `file` counts its own HDR10+: only an HDR10 one.
+/// HDR10+ is an attribute of an `hdr10` delivery; a delivery that keeps
+/// Dolby Vision is answered by its profile, even when its bytes still carry
+/// a hybrid's ST 2094-40 messages, so it reports no HDR10+.
+pub fn delivery_counts_hdr10plus(file: &MediaFile, delivers_dolby_vision: bool) -> bool {
+    is_hdr10plus(file) && !delivers_dolby_vision
 }
 
 /// The decision's `delivered_hdr10plus`: what a copy, remux or direct play
 /// does with the title's HDR10+, which is to keep it — the pictures go out
 /// unchanged. A transcode answers nothing here: whether its encoding carries
 /// or generates the metadata is a fact of the session it starts, whose start
-/// response answers it ([`hdr10plus_rows::delivered_hdr10plus`]).
+/// response answers it ([`hdr10plus_rows::delivered_hdr10plus`]). A
+/// delivery that keeps Dolby Vision (`delivered_dynamic_range` is
+/// `"dolby_vision"`) answers nothing either ([`delivery_counts_hdr10plus`]).
 pub fn delivered_hdr10plus(
     file: &MediaFile,
     method: PlaybackMethod,
+    delivered_dynamic_range: &str,
 ) -> Option<hdr10plus_rows::Hdr10PlusDelivered> {
     if method == PlaybackMethod::Transcode {
         return None;
     }
     hdr10plus_rows::delivered_hdr10plus(
-        is_hdr10plus(file),
+        delivery_counts_hdr10plus(file, delivered_dynamic_range == "dolby_vision"),
         hdr10plus_rows::Hdr10PlusDelivery::Copied,
     )
 }
@@ -1671,6 +1686,12 @@ pub fn decide(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> D
     // no copy pipe left to convert RPUs in and nothing to convert them for.
     let convert_dolby_vision = convert_dolby_vision && method != PlaybackMethod::Transcode;
     let audio = resolve_audio_for_method(file, profile, method);
+    let dynamic_range = delivered_dynamic_range(
+        file,
+        method,
+        preserve_dolby_vision && method != PlaybackMethod::Transcode,
+        transcode_grade,
+    );
     Decision {
         method,
         reasons,
@@ -1679,19 +1700,14 @@ pub fn decide(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> D
         preserve_dolby_vision: preserve_dolby_vision && method != PlaybackMethod::Transcode,
         convert_dolby_vision,
         container: "mp4",
-        delivered_dynamic_range: delivered_dynamic_range(
-            file,
-            method,
-            preserve_dolby_vision && method != PlaybackMethod::Transcode,
-            transcode_grade,
-        ),
+        delivered_dynamic_range: dynamic_range,
         delivered_dolby_vision_profile: delivered_dolby_vision_profile(
             file,
             method,
             preserve_dolby_vision && method != PlaybackMethod::Transcode,
             convert_dolby_vision,
         ),
-        delivered_hdr10plus: delivered_hdr10plus(file, method),
+        delivered_hdr10plus: delivered_hdr10plus(file, method, dynamic_range),
         transcode_grade,
     }
 }
@@ -1787,6 +1803,10 @@ pub fn decide_forced(
             let preserve_dolby_vision = convert_dolby_vision
                 || (is_dolby_vision(file) && profile.decodes_dolby_vision_as_copied(file));
             let audio = resolve_audio_for_method(file, profile, method);
+            // Original never re-encodes video, so there is no grade: the
+            // method is DirectPlay or Remux and the grade argument is inert.
+            let dynamic_range =
+                delivered_dynamic_range(file, method, preserve_dolby_vision, OutputGrade::Sdr);
             Decision {
                 method,
                 reasons,
@@ -1795,21 +1815,14 @@ pub fn decide_forced(
                 preserve_dolby_vision,
                 convert_dolby_vision,
                 container: "mp4",
-                // Original never re-encodes video, so there is no grade: the
-                // method is DirectPlay or Remux and this argument is inert.
-                delivered_dynamic_range: delivered_dynamic_range(
-                    file,
-                    method,
-                    preserve_dolby_vision,
-                    OutputGrade::Sdr,
-                ),
+                delivered_dynamic_range: dynamic_range,
                 delivered_dolby_vision_profile: delivered_dolby_vision_profile(
                     file,
                     method,
                     preserve_dolby_vision,
                     convert_dolby_vision,
                 ),
-                delivered_hdr10plus: delivered_hdr10plus(file, method),
+                delivered_hdr10plus: delivered_hdr10plus(file, method, dynamic_range),
                 transcode_grade: OutputGrade::Sdr,
             }
         }
