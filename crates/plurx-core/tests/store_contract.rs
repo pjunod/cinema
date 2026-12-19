@@ -48719,32 +48719,33 @@ async fn authored_hdr10plus_is_fenced_to_the_file_and_gates_generation() {
             })
             .await
             .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
-        let seed = |path: &'static str, codec: &'static str, profile: i64, compat: i64, size: i64| {
-            let store = Arc::clone(&store);
-            async move {
-                store
-                    .upsert_file(
-                        item,
-                        path,
-                        size,
-                        20,
-                        &ProbeResult {
-                            video_codec: Some(codec.into()),
-                            hdr: Some("dolby_vision".into()),
-                            hdr_format: Some("Dolby Vision".into()),
-                            dolby_vision: plurx_core::domain::DolbyVisionFacts {
-                                profile: Some(profile),
-                                bl_compat_id: Some(compat),
+        let seed =
+            |path: &'static str, codec: &'static str, profile: i64, compat: i64, size: i64| {
+                let store = Arc::clone(&store);
+                async move {
+                    store
+                        .upsert_file(
+                            item,
+                            path,
+                            size,
+                            20,
+                            &ProbeResult {
+                                video_codec: Some(codec.into()),
+                                hdr: Some("dolby_vision".into()),
+                                hdr_format: Some("Dolby Vision".into()),
+                                dolby_vision: plurx_core::domain::DolbyVisionFacts {
+                                    profile: Some(profile),
+                                    bl_compat_id: Some(compat),
+                                    ..Default::default()
+                                },
+                                raw_json: Some(format!("{{\"size\":{size}}}")),
                                 ..Default::default()
                             },
-                            raw_json: Some(format!("{{\"size\":{size}}}")),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"))
-            }
-        };
+                        )
+                        .await
+                        .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"))
+                }
+            };
         let hybrid = seed("/authored/hybrid.mkv", "hevc", 8, 1, 10).await;
         let p7 = seed("/authored/p7.mkv", "hevc", 7, 6, 10).await;
         seed("/authored/hlg.mkv", "hevc", 8, 4, 10).await;
@@ -48757,9 +48758,16 @@ async fn authored_hdr10plus_is_fenced_to_the_file_and_gates_generation() {
             .hdr10plus_authored_candidates(0, 16)
             .await
             .unwrap_or_else(|error| panic!("{backend}: candidates: {error}"));
-        assert_eq!(ids(&candidates), vec![hybrid, p7], "{backend}: HEVC DV with an HDR10 base");
         assert_eq!(
-            ids(&store.hdr10plus_authored_candidates(hybrid, 16).await.expect("page")),
+            ids(&candidates),
+            vec![hybrid, p7],
+            "{backend}: HEVC DV with an HDR10 base"
+        );
+        assert_eq!(
+            ids(&store
+                .hdr10plus_authored_candidates(hybrid, 16)
+                .await
+                .expect("page")),
             vec![p7],
             "{backend}: paged after the cursor"
         );
@@ -48767,23 +48775,47 @@ async fn authored_hdr10plus_is_fenced_to_the_file_and_gates_generation() {
             let store = Arc::clone(&store);
             async move { store.get_file(id).await.expect("read").expect("row") }
         };
-        assert_eq!(file(hybrid).await.hdr10plus_authored, None, "{backend}: unobserved");
+        assert_eq!(
+            file(hybrid).await.hdr10plus_authored,
+            None,
+            "{backend}: unobserved"
+        );
 
         // A write for a snapshot the row no longer has records nothing.
         let mut stale = candidates[0].clone();
         stale.probe_json = "{}".into();
         assert!(
-            !store.put_hdr10plus_authored(&stale, true, 1).await.expect("stale put"),
+            !store
+                .put_hdr10plus_authored(&stale, true, 1)
+                .await
+                .expect("stale put"),
             "{backend}: fenced to the probe snapshot"
         );
-        assert!(store.put_hdr10plus_authored(&candidates[0], true, 1).await.expect("put"));
-        assert!(store.put_hdr10plus_authored(&candidates[1], false, 1).await.expect("put"));
+        assert!(store
+            .put_hdr10plus_authored(&candidates[0], true, 1)
+            .await
+            .expect("put"));
+        assert!(store
+            .put_hdr10plus_authored(&candidates[1], false, 1)
+            .await
+            .expect("put"));
         let hybrid_file = file(hybrid).await;
-        assert_eq!(hybrid_file.hdr10plus_authored, Some(true), "{backend}: projected");
-        assert!(plurx_core::playback::is_hdr10plus(&hybrid_file), "{backend}");
+        assert_eq!(
+            hybrid_file.hdr10plus_authored,
+            Some(true),
+            "{backend}: projected"
+        );
+        assert!(
+            plurx_core::playback::is_hdr10plus(&hybrid_file),
+            "{backend}"
+        );
         assert_eq!(file(p7).await.hdr10plus_authored, Some(false), "{backend}");
         assert!(
-            store.hdr10plus_authored_candidates(0, 16).await.expect("candidates").is_empty(),
+            store
+                .hdr10plus_authored_candidates(0, 16)
+                .await
+                .expect("candidates")
+                .is_empty(),
             "{backend}: observed titles are not candidates"
         );
         assert_eq!(
@@ -48797,21 +48829,35 @@ async fn authored_hdr10plus_is_fenced_to_the_file_and_gates_generation() {
         // The listing reads of every file carry it too.
         let listed = store.files_for_item(item).await.expect("files");
         assert_eq!(
-            listed.iter().find(|row| row.id == hybrid).and_then(|row| row.hdr10plus_authored),
+            listed
+                .iter()
+                .find(|row| row.id == hybrid)
+                .and_then(|row| row.hdr10plus_authored),
             Some(true),
             "{backend}: item listing"
         );
 
         // A rescanned file's observation is stale: unread, and checked again.
         seed("/authored/hybrid.mkv", "hevc", 8, 1, 11).await;
-        assert_eq!(file(hybrid).await.hdr10plus_authored, None, "{backend}: stale");
         assert_eq!(
-            ids(&store.hdr10plus_authored_candidates(0, 16).await.expect("candidates")),
+            file(hybrid).await.hdr10plus_authored,
+            None,
+            "{backend}: stale"
+        );
+        assert_eq!(
+            ids(&store
+                .hdr10plus_authored_candidates(0, 16)
+                .await
+                .expect("candidates")),
             vec![hybrid],
             "{backend}: replaced file"
         );
         // An observation never holds its file back from removal.
-        assert_eq!(store.delete_files(&[p7]).await.expect("delete"), 1, "{backend}");
+        assert_eq!(
+            store.delete_files(&[p7]).await.expect("delete"),
+            1,
+            "{backend}"
+        );
         assert!(store.get_file(p7).await.expect("read").is_none());
     })
     .await;

@@ -536,10 +536,18 @@ async fn authored_hdr10plus_walk_records_each_dolby_vision_title_once() {
     };
     // The walk's node-local cursor is process-wide: start this test at the top.
     crate::job_manager::hdr10plus_authored_cursor().store(0, std::sync::atomic::Ordering::Relaxed);
-    fixture.jobs.observe_hdr10plus_authored_with(&read_frame).await;
+    fixture
+        .jobs
+        .observe_hdr10plus_authored_with(&read_frame)
+        .await;
     assert_eq!(
         *reads.lock().expect("reads"),
-        vec![hybrid.clone(), plain.clone(), unreadable.clone(), empty.clone()],
+        vec![
+            hybrid.clone(),
+            plain.clone(),
+            unreadable.clone(),
+            empty.clone()
+        ],
         "Dolby Vision titles with an HDR10 base, in id order"
     );
     let hybrid_row = fixture.file(hybrid_id).await;
@@ -564,11 +572,18 @@ async fn authored_hdr10plus_walk_records_each_dolby_vision_title_once() {
 
     // Observed titles are not read again; the unanswered ones are held back.
     reads.lock().expect("reads").clear();
-    fixture.jobs.observe_hdr10plus_authored_with(&read_frame).await;
+    fixture
+        .jobs
+        .observe_hdr10plus_authored_with(&read_frame)
+        .await;
     assert!(reads.lock().expect("reads").is_empty());
 
     // A replaced file is checked again.
-    std::fs::write(&plain, b"a different, longer stand-in for the replaced file").expect("replace");
+    std::fs::write(
+        &plain,
+        b"a different, longer stand-in for the replaced file",
+    )
+    .expect("replace");
     let (size, mtime) = scan::file_stat(&plain).await.expect("stat");
     let mut probe = ProbeResult {
         video_codec: Some("hevc".to_owned()),
@@ -581,12 +596,25 @@ async fn authored_hdr10plus_walk_records_each_dolby_vision_title_once() {
     probe.dolby_vision.bl_compat_id = Some(6);
     fixture
         .store
-        .upsert_file(fixture.item, plain.to_str().expect("utf8"), size, mtime, &probe)
+        .upsert_file(
+            fixture.item,
+            plain.to_str().expect("utf8"),
+            size,
+            mtime,
+            &probe,
+        )
         .await
         .expect("rescan");
-    assert_eq!(fixture.file(plain_id).await.hdr10plus_authored, None, "stale");
+    assert_eq!(
+        fixture.file(plain_id).await.hdr10plus_authored,
+        None,
+        "stale"
+    );
     assert!(generation_ids().await.is_empty());
-    fixture.jobs.observe_hdr10plus_authored_with(&read_frame).await;
+    fixture
+        .jobs
+        .observe_hdr10plus_authored_with(&read_frame)
+        .await;
     assert_eq!(*reads.lock().expect("reads"), vec![plain.clone()]);
     assert_eq!(fixture.file(plain_id).await.hdr10plus_authored, Some(false));
 }

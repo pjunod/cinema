@@ -3318,9 +3318,14 @@ pub(crate) fn session_hdr10plus(
     Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered>,
 ) {
     use plurx_core::playback::hdr10plus_rows::{delivered_hdr10plus, hdr10plus_rows};
-    let Some((title_is_hdr10plus, delivery)) =
-        session_hdr10plus_delivery(source, kind, grade, carried, generated, processed_dolby_vision)
-    else {
+    let Some((title_is_hdr10plus, delivery)) = session_hdr10plus_delivery(
+        source,
+        kind,
+        grade,
+        carried,
+        generated,
+        processed_dolby_vision,
+    ) else {
         return (None, None);
     };
     (

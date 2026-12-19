@@ -323,7 +323,10 @@ fn a_dolby_vision_hybrid_reports_its_own_hdr10plus_only_when_delivered_as_hdr10(
             "{method:?}: a Dolby Vision delivery is answered by its profile"
         );
     }
-    assert_eq!(delivered_hdr10plus(&hybrid, PlaybackMethod::Transcode, "hdr10"), None);
+    assert_eq!(
+        delivered_hdr10plus(&hybrid, PlaybackMethod::Transcode, "hdr10"),
+        None
+    );
     assert!(delivery_counts_hdr10plus(&hybrid, false));
     assert!(!delivery_counts_hdr10plus(&hybrid, true));
     // A plain HDR10+ title is never a Dolby Vision delivery; the label alone

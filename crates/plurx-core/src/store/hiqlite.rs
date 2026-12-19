@@ -4851,9 +4851,8 @@ impl HiqliteAuthStore {
         }
         let raced=format!("SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ({})) THEN 1 ELSE json('authored HDR10+ extension raced') END",super::hdr10plus_authored::object_name_list());
         let mut statements = vec![(raced, params!())];
-        statements.extend(
-            super::hdr10plus_authored::statements().map(|sql| (sql.to_owned(), params!())),
-        );
+        statements
+            .extend(super::hdr10plus_authored::statements().map(|sql| (sql.to_owned(), params!())));
         admit_schema_migration(admission)?;
         let attempt = self.schema_migration_transaction(statements).await;
         if self.hdr10plus_authored_shape().await? == Some(true) {

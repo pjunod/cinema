@@ -2106,7 +2106,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_first_frame_carries_hdr10plus_only_with_an_st_2094_40_record() {
-        assert_eq!(first_frame_carries_hdr10plus(&hdr10plus_first_frame()), Some(true));
+        assert_eq!(
+            first_frame_carries_hdr10plus(&hdr10plus_first_frame()),
+            Some(true)
+        );
         for side_data in [
             json!([{"side_data_type": "Mastering display metadata"}]),
             json!([{"side_data_type": "HDR Dynamic Metadata CUVA 005.1 2021 (Vivid)"}]),
@@ -2119,7 +2122,10 @@ pub(crate) mod tests {
                 "{side_data}"
             );
         }
-        assert_eq!(first_frame_carries_hdr10plus(&json!({"frames": [{}]})), Some(false));
+        assert_eq!(
+            first_frame_carries_hdr10plus(&json!({"frames": [{}]})),
+            Some(false)
+        );
         // No decoded frame is no answer.
         assert_eq!(first_frame_carries_hdr10plus(&json!({})), None);
         assert_eq!(first_frame_carries_hdr10plus(&json!({"frames": []})), None);

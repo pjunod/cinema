@@ -7422,20 +7422,22 @@ impl JobManager {
                 }
                 reads += 1;
                 let carries = match read_frame(path).await {
-                    Ok(frame) => match plurx_core::scan::probe::first_frame_carries_hdr10plus(&frame) {
-                        Some(carries) => carries,
-                        // A clean exit with no decoded frame is no answer:
-                        // recording "none" would let generation over it.
-                        None => {
-                            tracing::warn!(
+                    Ok(frame) => {
+                        match plurx_core::scan::probe::first_frame_carries_hdr10plus(&frame) {
+                            Some(carries) => carries,
+                            // A clean exit with no decoded frame is no answer:
+                            // recording "none" would let generation over it.
+                            None => {
+                                tracing::warn!(
                                 file_id = candidate.id,
                                 "authored HDR10+ check: no frame was decoded; holding the title back"
                             );
-                            hdr10plus_authored_back_off(authored_version(&candidate));
-                            skipped += 1;
-                            continue;
+                                hdr10plus_authored_back_off(authored_version(&candidate));
+                                skipped += 1;
+                                continue;
+                            }
                         }
-                    },
+                    }
                     Err(error) => {
                         tracing::warn!(
                             file_id = candidate.id,

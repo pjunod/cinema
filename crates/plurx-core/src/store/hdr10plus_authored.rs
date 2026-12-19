@@ -45,7 +45,8 @@ pub(crate) const CANDIDATES: &str =
 
 /// Record an observation, fenced to the exact file snapshot it was read for:
 /// a file replaced or rescanned since writes nothing.
-pub(crate) const UPSERT: &str = "INSERT INTO hdr10plus_authored_r1(file_id, size, mtime, authored, observed_at) \
+pub(crate) const UPSERT: &str =
+    "INSERT INTO hdr10plus_authored_r1(file_id, size, mtime, authored, observed_at) \
      SELECT f.id, f.size, f.mtime, $1, $2 FROM files f \
      WHERE f.id = $3 AND f.path = $4 AND f.size = $5 AND f.mtime = $6 \
        AND COALESCE(f.probe_json, '') = $7 \
@@ -163,9 +164,9 @@ mod tests {
     }
 
     fn upsert(conn: &rusqlite::Connection, id: i64, size: i64, authored: bool) -> usize {
-        let sql = (1..=7)
-            .rev()
-            .fold(UPSERT.to_owned(), |sql, n| sql.replace(&format!("${n}"), &format!("?{n}")));
+        let sql = (1..=7).rev().fold(UPSERT.to_owned(), |sql, n| {
+            sql.replace(&format!("${n}"), &format!("?{n}"))
+        });
         conn.execute(
             &sql,
             rusqlite::params![authored, 1, id, format!("/m/{id}.mkv"), size, 20, "{}"],
@@ -204,7 +205,8 @@ mod tests {
         assert_eq!(upsert(&conn, 1, 10, false), 1);
         assert_eq!(candidates(&conn), vec![2, 7]);
         // A replaced file is observed again.
-        conn.execute("UPDATE files SET size = 11 WHERE id = 1", []).expect("in-memory SQLite fixture");
+        conn.execute("UPDATE files SET size = 11 WHERE id = 1", [])
+            .expect("in-memory SQLite fixture");
         assert_eq!(candidates(&conn), vec![1, 2, 7]);
     }
 
@@ -220,16 +222,25 @@ mod tests {
         assert_eq!(upsert(&conn, 1, 11, true), 1);
         let projected: Option<i64> = conn
             .query_row(
-                concat!("SELECT ", hdr10plus_authored_projection!(), " FROM files WHERE id = 1"),
+                concat!(
+                    "SELECT ",
+                    hdr10plus_authored_projection!(),
+                    " FROM files WHERE id = 1"
+                ),
                 [],
                 |row| row.get(0),
             )
             .expect("in-memory SQLite fixture");
         assert_eq!(projected, Some(1));
-        conn.execute("UPDATE files SET mtime = 21 WHERE id = 1", []).expect("in-memory SQLite fixture");
+        conn.execute("UPDATE files SET mtime = 21 WHERE id = 1", [])
+            .expect("in-memory SQLite fixture");
         let projected: Option<i64> = conn
             .query_row(
-                concat!("SELECT ", hdr10plus_authored_projection!(), " FROM files WHERE id = 1"),
+                concat!(
+                    "SELECT ",
+                    hdr10plus_authored_projection!(),
+                    " FROM files WHERE id = 1"
+                ),
                 [],
                 |row| row.get(0),
             )
