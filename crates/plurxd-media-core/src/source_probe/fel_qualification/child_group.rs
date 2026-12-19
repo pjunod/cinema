@@ -366,6 +366,9 @@ mod tests {
     async fn a_dropped_group_keeps_its_task_keeper_until_the_reap() {
         let (keeper, probe) = holder();
         let held = Arc::downgrade(&keeper);
+        // The scope returns the reap receiver unawaited on purpose: the group
+        // is dropped first, and the test then awaits the detached reaper.
+        #[allow(clippy::async_yields_async)]
         let reaped = bounded::with_original_work_keeper(keeper, async {
             let mut group = start(&probe).await;
             assert!(group.keeper.is_some(), "captured from the task scope");
