@@ -40,10 +40,11 @@ pub(crate) struct CopyGapFill<'a> {
     pub(crate) runtime_cache: &'a Path,
     /// The phase's loss token. There is no deadline: a paused budget waits.
     pub(crate) stop: &'a CancellationToken,
-    /// Requested work wants this source's reader. Once the fill holds at least
-    /// one segment's rows it ends at the next segment boundary and returns
-    /// them, as a fill that reached an observed row does, so the rows it cut
-    /// stand and the remaining gap is filled later. Never a failure.
+    /// Requested work wants this source's reader. A fill still waiting for
+    /// copy memory gives it up at once ([`CopyGapFillError::Yielded`]). One
+    /// that has cut rows past the gap's start ends at the next segment
+    /// boundary and returns them, as a fill that reached an observed row
+    /// does, so the rows stand and the remaining gap is filled later.
     pub(crate) yield_turn: Option<&'a CancellationToken>,
     /// The node's copy memory pool; a gap fill is a copy, and counts.
     pub(crate) copy_memory: &'a Arc<crate::admission::CopyMemoryPool>,
@@ -55,6 +56,9 @@ pub(crate) enum CopyGapFillError {
     Failed(String),
     /// The source no longer produces what the held observations bind.
     Contradicted(String),
+    /// Requested work took the reader before this fill read anything: not an
+    /// attempt, and nothing is lost.
+    Yielded,
     /// This gap can never be filled by repeating the same generation: the
     /// answer is a property of the file, not of this attempt.
     Refused(String),
@@ -163,6 +167,15 @@ fn fill_start_ms(
     }
 }
 
+/// Whether the rows cut so far reach past the gap's start, so ending the fill
+/// now leaves a shorter gap. A seeked fill can land on the observed row
+/// before the gap; ending on that overlap alone would leave the gap open.
+fn progressed(gap: RangeGap, canonical_title_start: u64, rows: &[IndexRow]) -> bool {
+    let start = gap.start.unwrap_or(canonical_title_start);
+    rows.last()
+        .is_some_and(|row| row.dts.saturating_add(row.duration) > start)
+}
+
 fn reached(gap: RangeGap, rows: &[IndexRow]) -> bool {
     gap.end
         .is_some_and(|end| rows.last().is_some_and(|row| row.dts >= end))
@@ -203,6 +216,7 @@ where
             crate::admission::CopyMemoryRefusal::Busy => failed("copy_memory_unavailable".into()),
         })?),
         () = fill.stop.cancelled() => return Err(failed("copy_range_cancelled".into())),
+        () = turn_requested(fill.yield_turn) => return Err(CopyGapFillError::Yielded),
     };
     let census = run_source_census(
         open().await.map_err(failed)?,
@@ -292,10 +306,12 @@ where
                 .as_mut()
                 .ok_or("copy_output_readers_missing")?;
             // The batch holds only whole segments, so a yield between events
-            // returns a prefix that ends on a segment boundary.
+            // returns a prefix that ends on a segment boundary, and only once
+            // that prefix shortens the gap.
             let event = tokio::select! {biased;
                 ()=fill.stop.cancelled()=>return Err("copy_range_cancelled".to_owned()),
-                ()=turn_requested(fill.yield_turn), if !batch.rows.is_empty() => {
+                ()=turn_requested(fill.yield_turn),
+                    if progressed(fill.gap, fill.canonical_title_start, &batch.rows) => {
                     return Ok(FillEnd::Yielded);
                 }
                 event=pipes.next()=>event.ok_or("copy_output_readers_lost")?,
@@ -384,6 +400,40 @@ where
 
 #[cfg(test)]
 mod failure_tests {
+    use plurx_core::fmp4::CutClass;
+    use plurx_core::segplan::{ranges::RangeGap, IndexRow};
+
+    fn row(dts: u64, duration: u64) -> IndexRow {
+        IndexRow {
+            dts,
+            first_cto: None,
+            duration,
+            bytes: 0,
+            video_bytes: 0,
+            class: CutClass::CleanIdr,
+        }
+    }
+
+    /// A yield ends a fill only after it cut a row past the gap's start: the
+    /// observed row a seek lands on before the gap is not progress, and
+    /// ending on it alone would leave the same gap open and charge a retry.
+    #[test]
+    fn a_yield_waits_for_rows_past_the_gap_start() {
+        let gap = RangeGap {
+            start: Some(1000),
+            end: None,
+        };
+        assert!(!super::progressed(gap, 0, &[]));
+        assert!(!super::progressed(gap, 0, &[row(500, 500)]));
+        assert!(super::progressed(gap, 0, &[row(500, 500), row(1000, 500)]));
+        let title = RangeGap {
+            start: None,
+            end: None,
+        };
+        assert!(!super::progressed(title, 0, &[]));
+        assert!(super::progressed(title, 0, &[row(0, 500)]));
+    }
+
     /// A source whose fragments outgrow the pairing hold refuses every
     /// repeat of the same generation: a gap fill must not retry it each phase.
     #[test]

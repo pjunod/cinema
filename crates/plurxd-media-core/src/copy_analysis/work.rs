@@ -1492,6 +1492,8 @@ async fn fill_gaps(
         active.finish(&context.store).await;
         let rows = filled.map_err(|error| match error {
             CopyGapFillError::Failed(reason) => Attempt::Retry(reason),
+            // Requested audio took the reader before this fill read anything.
+            CopyGapFillError::Yielded => Attempt::Busy,
             CopyGapFillError::Contradicted(reason) | CopyGapFillError::Refused(reason) => {
                 Attempt::Discard(reason)
             }
