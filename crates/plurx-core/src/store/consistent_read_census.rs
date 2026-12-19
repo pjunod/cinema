@@ -79,7 +79,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // The terminal history sweep checks its shape and marker: two more.
     // Command family dispatch checks its committed shape and marker: two more.
     // DVR airing pagination checks the committed ordered index.
-    ("hiqlite.rs", 114),
+    // Fresh index files (E-D92D1C5E0C) check their shape and marker: two more.
+    ("hiqlite.rs", 116),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -111,7 +112,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Offload: two identity lookups and one authoritative leaf-count read.
     // HDR10+ (E-3EDECE2CA6): the first-frame walk's and the generation walk's
     // cursors, and the scan a session pins: three more.
-    ("hiqlite_media.rs", 79),
+    // Fresh index files (E-D92D1C5E0C): discovery's committed fresh list: one more.
+    ("hiqlite_media.rs", 80),
     // Handoff status, the redemption verdict, handoff-audience authentication
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.
@@ -590,6 +592,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("custody_retention_schema_version", STARTUP),
     ("fragment_publication_installed", STARTUP),
     ("hdr10plus_generated_shape", STARTUP),
+    ("fragment_index_fresh_shape", STARTUP),
     ("dispatch_turns_installed", STARTUP),
     ("committed_schema_version_unchecked", STARTUP),
     ("custody_migration_settled", STARTUP),

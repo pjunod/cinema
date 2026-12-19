@@ -3043,6 +3043,18 @@ impl HiqliteAuthStore {
             }
         }
 
+        // The files insert trigger noted every imported file as freshly
+        // published. An import publishes nothing: the discovery backlog walk
+        // covers these files, and a real scan after the import must not queue
+        // behind the whole library.
+        self.client()
+            .execute(
+                "import_sqlite_backup_inner",
+                "DELETE FROM fragment_index_fresh_r1 WHERE true",
+                params!(),
+            )
+            .await?;
+
         use super::adaptive_resource_attempts::dvr_capture_custody as custody;
         if metadata.empty_modern_dvr_custody {
             // The verified source proved zero outstanding grants. The incoming

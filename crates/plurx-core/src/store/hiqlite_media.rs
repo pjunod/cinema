@@ -4241,6 +4241,56 @@ impl MediaStore for HiqliteAuthStore {
             .transpose()
     }
 
+    async fn fragment_index_fresh(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<crate::store::fragment_index_fresh::FreshIndexFile>, StoreError> {
+        struct FreshRow {
+            file_id: i64,
+            revision: i64,
+        }
+        impl From<&mut Row<'_>> for FreshRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self {
+                    file_id: row.get("file_id"),
+                    revision: row.get("revision"),
+                }
+            }
+        }
+        Ok(self
+            .client()
+            // authority: discovery orders by the committed fresh list; a lagging replica would re-walk files a peer has just settled.
+            .query_consistent_map::<FreshRow, _>(
+                "fragment_index_fresh",
+                crate::store::fragment_index_fresh::OLDEST,
+                params!(limit.max(0)),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .map(|row| crate::store::fragment_index_fresh::FreshIndexFile {
+                file_id: row.file_id,
+                revision: row.revision,
+            })
+            .collect())
+    }
+
+    async fn settle_fragment_index_fresh(
+        &self,
+        fresh: crate::store::fragment_index_fresh::FreshIndexFile,
+    ) -> Result<bool, StoreError> {
+        let changed = self
+            .client()
+            .execute(
+                "settle_fragment_index_fresh",
+                crate::store::fragment_index_fresh::SETTLE,
+                params!(fresh.file_id, fresh.revision),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
+    }
+
     async fn set_file_frame_luminance(
         &self,
         candidate: &MissingVideoCodecTag,

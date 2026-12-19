@@ -1872,6 +1872,9 @@ impl SqliteStore {
         super::playback_device_caps::install_sqlite(&conn)?;
         // Generated HDR10+ per file, the same additive extension shape.
         super::hdr10plus_generated::install_sqlite(&conn)?;
+        // Files a scan published, ahead of index discovery's backlog: the
+        // same additive extension shape.
+        super::fragment_index_fresh::install_sqlite(&conn)?;
         Self::backfill_hdr_format(&conn)?;
         Ok(SqliteStore {
             lifecycle,
