@@ -83,7 +83,7 @@
         "table": "proposal \u00a74.1 queue protocol trait",
         "scope": "item",
         "item": "trait BackgroundJobStore",
-        "item_sha256": "589273d928431d58ffd45fde1ad58255d768468abfb1cebed9a5b408ec137aee"
+        "item_sha256": "750fb7321d7ce9597df72b0b86f075cec26c7a06d952ef4ec988c4030afcd383"
       },
       {
         "anchor": "pub struct JobToken {",

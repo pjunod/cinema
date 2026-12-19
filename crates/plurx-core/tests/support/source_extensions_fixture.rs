@@ -1923,7 +1923,10 @@ fn rewind_confirmed_bindings_to_v162(conn: &rusqlite::Connection) {
         "unconfirmed source bindings cannot be discarded"
     );
     conn.execute_batch(
-        "ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed;
+        "DROP INDEX subtitle_translation_segments_unproved;
+         ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_boot;
+         ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_node;
+         ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed;
          PRAGMA user_version=162;",
     )
     .expect("rewind unconfirmed source binding schema");

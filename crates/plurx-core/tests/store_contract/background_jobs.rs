@@ -7520,9 +7520,10 @@ async fn a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog
     .await;
 }
 
-/// A restarted boot binds a full-digest asset unconfirmed: a 'published' core
+/// A restarted boot binds a full-digest asset unconfirmed: an unproved core
 /// withholds every durable product until the background re-proof confirms,
-/// and another digest retires the asset into a new epoch. Same SQL on every
+/// another digest retires the asset into a new epoch, and a gone source
+/// discards only that boot's unproved cores. Same SQL on every
 /// backend, so the replicated store must agree with SQLite.
 #[tokio::test]
 async fn unconfirmed_bindings_confirm_or_retire_on_every_backend() {
@@ -7765,6 +7766,30 @@ async fn unconfirmed_bindings_confirm_or_retire_on_every_backend() {
         assert!(
             read(TranslationQuery::Asset { asset_id: asset.clone() }, 3300).await.is_empty(),
             "{backend}: retired"
+        );
+
+        // A gone source discards only what its boot published unconfirmed
+        // (nothing here) and drops the binding; the asset stays. A sweep by
+        // a later boot finds no unproved core to discard.
+        let key = "e".repeat(64);
+        let (operation, asset) = resumed(2, key.clone(), 4000).await;
+        assert!(confirm(&operation, &asset, &key, None, 4200).await, "{backend}");
+        let op = read(TranslationQuery::Operation { operation_id: operation.clone() }, 4300).await.remove(0);
+        assert_eq!(op["asset_id"], asset.as_str(), "{backend}: {op}");
+        store
+            .discard_provisional_translation_sources(
+                plurx_core::store::subtitle_translation_publication::DiscardProvisionalSources {
+                    node_id: "worker".into(),
+                    boot_id: uuid::Uuid::new_v4().to_string(),
+                    asset_id: None,
+                    now_ms: 4400,
+                },
+            )
+            .await
+            .expect("sweep");
+        assert!(
+            !read(TranslationQuery::Asset { asset_id: asset.clone() }, 4500).await.is_empty(),
+            "{backend}: the asset stays"
         );
     })
     .await;

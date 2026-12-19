@@ -644,9 +644,9 @@ async fn hold(
 }
 
 /// The attested object of one queued hash is gone. A provisional asset
-/// retires. An unconfirmed binding settles as gone: the store retires the
-/// asset if this boot published a core from that object, and otherwise only
-/// drops the binding.
+/// retires. An unconfirmed binding settles as gone: the store discards only
+/// the cores this boot published from that object and drops the binding;
+/// the asset and its proved cores stay.
 async fn retire(scope: Scope<'_>, target: &Target) {
     forget(scope.translation, &target.asset_id);
     let result = if target.reproof {

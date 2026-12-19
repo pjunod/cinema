@@ -3675,7 +3675,7 @@ pub trait BackgroundJobStore: Send + Sync {
         request: super::subtitle_translation_publication::PromoteTranslationSource,
     ) -> Result<bool, StoreError>;
     /// Retire this node's unpromoted provisional assets from earlier boots,
-    /// and every asset carrying unconfirmed cores no live boot can confirm.
+    /// and discard exactly the unconfirmed cores no live boot can confirm.
     async fn discard_provisional_translation_sources(
         &self,
         request: super::subtitle_translation_publication::DiscardProvisionalSources,

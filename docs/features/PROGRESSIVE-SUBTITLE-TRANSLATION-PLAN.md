@@ -312,37 +312,54 @@ leases do not protect them. A cluster import retires unpromoted local assets.
    returns; ranges publish at once under the same per-boot rules as a
    provisional proof. The same background lane then re-proves the recorded
    digest: the store lists the binding as promotable with that digest as
-   `expected_sha256`. A matching digest confirms the binding (and a complete
-   finish becomes a stored track in the same transaction); another digest,
-   or an attested object that is gone after this boot published from it,
-   retires the asset, deletes its cores and suspends the operation into a new
-   epoch. A gone object that published nothing only drops its binding. A
-   boot that already holds the digest binds it as before (`content_sha256`).
+   `expected_sha256`. A matching digest confirms the binding and the cores
+   this boot published under it (and a complete finish becomes a stored track
+   in the same transaction). Another digest retires the asset, deletes its
+   cores and suspends the operation into a new epoch: this node's source is
+   not the asset's bytes. An attested object that is gone discards only the
+   cores this boot published under the binding, then drops it. A boot that
+   already holds the digest binds it as before (`content_sha256`).
 
-   The durability rule lives in the store guards. The binding row's
-   `unconfirmed` column is NULL (confirmed: every row an older binary wrote,
-   and every full-hash or provisional binding), `'bound'`, or `'published'`
-   once a core was accepted under it (set in the publication's transaction).
-   No stored track is written and no Shared-caption read sees an asset while
-   any binding of its operation under its key, in any epoch and from any
-   node, is `'published'`. A `'bound'` row produced nothing and never blocks,
-   so a node that bound and left is inert. A `'published'` row resolves only
-   by its own boot's re-proof, by retirement, or by the boot-wide discard of a
-   later boot of that node, or of any removed node, which retires the asset.
-   Another boot, held object or key cannot take that binding over. Viewers'
-   live reads are unchanged: they already follow the per-node provisional
+   The durability rule lives in the store guards. Each accepted core whose
+   publisher's binding is unconfirmed records that node and boot
+   (`subtitle_translation_segments.unproved_node`/`unproved_boot`, set in the
+   publication's transaction; NULL for every core an older binary or a
+   confirmed binding wrote). No stored track is written and no Shared-caption
+   read sees an asset while it holds such a core. The binding row's
+   `unconfirmed` column is NULL (confirmed), `'bound'`, or `'published'` while
+   cores published under it are unproved; another boot, held object or key of
+   the same node cannot take a `'published'` binding over. A `'bound'` row
+   produced nothing and never blocks, so a node that bound and left is inert.
+   Viewers' live reads are unchanged: they follow the per-node provisional
    rules.
 
-   Consequences, accepted: a restart after an unconfirmed boot published but
-   before it confirmed retires the whole asset (its other cores included), as
-   for an unpromoted provisional asset; a node that stays down without being
-   removed keeps that asset out of stored tracks and Shared captions until it
-   returns or is removed. In a mixed-version cluster an older binary refuses
-   the new schema shape on restart (as for every migration), still writes
-   only confirmed bindings, and its finish and Shared-caption guards do not
-   read the column: an older node could materialize an asset carrying a newer
-   node's unconfirmed cores after a same-epoch retarget. That window closes
-   when the last old binary is upgraded.
+   A boot superseded before it confirms loses exactly its unproved cores; the
+   asset, its key, its recorded digest and every proved core stay. The
+   discard runs in one transaction: the current epoch's range rows of those
+   cores become `cancelled` (a new range revision), so a viewer or the finish
+   re-queues exactly them and a kept core is never re-cut; `accepted_bytes`
+   drops by their size and the manifest revision moves; viewer read leases
+   that could see them end, so readers re-lease the new manifest; a complete
+   operation becomes partial; the binding returns to `'bound'`. It is
+   triggered, fenced on boot liveness as for provisional proofs, by: the
+   boot-wide discard of a later boot of the same node; the bind of a later
+   boot of the same node (whoever prepares there first); any of these for a
+   removed node's cores; the gone-object re-proof; and a clustering import,
+   which never imports bindings.
+
+   Consequences, accepted: a node that stays down without being removed keeps
+   its unproved cores, and so their asset out of stored tracks and Shared
+   captions, until it returns (its next boot discards them at once) or is
+   removed. Another node cannot discard them sooner: the store records no
+   per-boot liveness for a node, so a partitioned boot that is still running
+   might yet confirm. Another node's preparation still binds and finishes
+   the remaining cores meanwhile. In a mixed-version cluster an older binary
+   refuses the new schema shape on restart (as for every migration), still
+   writes only confirmed bindings and proved cores, and its finish and
+   Shared-caption guards do not read the new columns: an older node could
+   materialize an asset carrying a newer node's unproved cores after a
+   same-epoch retarget. That window closes when the last old binary is
+   upgraded.
 Core/lead own the identity protocol and engine owns held-source enforcement.
 Test equal scanner metadata with different bytes on two nodes (refuse), same
 bytes/different inodes (allow after verification), replacement during hashing,

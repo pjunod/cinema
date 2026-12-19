@@ -57,10 +57,10 @@ pub struct PromoteTranslationSource {
 /// finished with `sha256`, or (`None`) the attested object is gone.
 ///
 /// The store compares the digest with the one the asset records. A match
-/// confirms the bindings, after which a complete finish becomes a stored
-/// track. A mismatch retires the asset and suspends its operation into a new
-/// epoch. A gone object retires the asset only when this boot published a
-/// core under the binding; otherwise it only drops the binding.
+/// confirms the bindings and the cores this boot published under them, after
+/// which a complete finish becomes a stored track. A mismatch retires the
+/// asset and suspends its operation into a new epoch. A gone object discards
+/// only the cores this boot published under the binding, then drops it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmTranslationSource {
@@ -92,17 +92,16 @@ const RECIPE_PROOF: &str = "COALESCE(json_extract($1,'$.recipe.source_proof'),'s
 // the promoted digest of a provisional one (NULL until promotion).
 const RECORDED_DIGEST: &str =
     "CASE a.source_proof_kind WHEN 'sha256' THEN a.source_sha256 ELSE a.promoted_sha256 END";
-// The durability rule. Asset `a` carries a core that some boot published
-// under a binding it has not yet confirmed when any binding of its operation
-// under its key, in any epoch and from any node, is 'published'. Such a core
-// was produced from bytes nobody proved, so no stored track and no
-// Shared-caption read of the asset may exist until that boot re-proves the
-// recorded digest (which clears the mark) or the asset retires (which deletes
-// its cores and clears the mark). A merely 'bound' binding produced nothing,
-// so it never blocks: a stale one of a node that left the operation is inert.
+// The durability rule. Each core accepted under an unconfirmed binding names
+// the node and boot that published it (`unproved_node`, `unproved_boot`)
+// until that boot re-proves the recorded digest. Such a core was produced
+// from bytes nobody proved, so no stored track and no Shared-caption read of
+// its asset `a` may exist while it does. A boot that is superseded first
+// loses exactly its own such cores; a digest mismatch retires the asset. A
+// binding that published nothing never blocks: a stale one is inert.
 macro_rules! no_unproved_cores {
     () => {
-        "NOT EXISTS(SELECT 1 FROM subtitle_translation_source_bindings unproved WHERE unproved.operation_id=a.operation_id AND unproved.source_sha256=a.source_sha256 AND unproved.unconfirmed='published')"
+        "NOT EXISTS(SELECT 1 FROM subtitle_translation_segments unproved WHERE unproved.asset_id=a.id AND unproved.unproved_boot IS NOT NULL)"
     };
 }
 pub(super) use no_unproved_cores;
@@ -325,15 +324,28 @@ pub(super) async fn bind<T: QueueSql>(
     let proved = format!("a.source_proof_kind={RECIPE_PROOF} AND CASE WHEN json_extract($1,'$.unconfirmed') THEN {RECORDED_DIGEST} IS NOT NULL ELSE (a.promoted_sha256 IS NULL OR a.promoted_sha256=json_extract($1,'$.content_sha256')) END");
     // Cores this node published under an unconfirmed binding of the epoch are
     // proved only by the boot and held object that produced them. Another
-    // boot or object cannot take that binding over; the discard of a dead
-    // boot, or this boot's own re-proof, retires the asset first.
+    // boot or object cannot take that binding over until those cores are
+    // confirmed or discarded (a superseded boot's below, in this transaction).
     let keeps_unproved = r#"NOT EXISTS(SELECT 1 FROM subtitle_translation_source_bindings unproved
  WHERE unproved.operation_id=json_extract($1,'$.recipe.operation_id') AND unproved.operation_epoch=json_extract($1,'$.recipe.operation_epoch')
  AND unproved.node_id=json_extract($1,'$.token.node_id') AND unproved.unconfirmed='published'
  AND (unproved.boot_id!=json_extract($1,'$.token.boot_id') OR unproved.local_identity!=json_extract($1,'$.local_identity')
   OR unproved.source_sha256!=json_extract($1,'$.recipe.source_sha256')))"#;
-    let guard=format!("EXISTS(SELECT 1 FROM background_jobs job WHERE {OWNS}) AND EXISTS(SELECT 1 FROM subtitle_translation_operations op WHERE {before} AND op.preparation_job_id=json_extract($1,'$.token.job_id') AND op.view_revision<9223372036854775807 AND (op.asset_id IS NULL OR op.asset_id=json_extract($1,'$.recipe.asset_id')) AND {mismatched}) AND {keeps_unproved}");
-    store.queue_transaction(vec![
+    let fenced=format!("EXISTS(SELECT 1 FROM background_jobs job WHERE {OWNS}) AND EXISTS(SELECT 1 FROM subtitle_translation_operations op WHERE {before} AND op.preparation_job_id=json_extract($1,'$.token.job_id') AND op.view_revision<9223372036854775807 AND (op.asset_id IS NULL OR op.asset_id=json_extract($1,'$.recipe.asset_id')) AND {mismatched})");
+    let guard = format!("{fenced} AND {keeps_unproved}");
+    // A preparation that binds the asset first discards the cores of a boot
+    // that can no longer confirm them: this node's earlier boots (this boot
+    // supersedes them) and removed nodes. Another node's boot may still be
+    // live and confirm, so its cores stay until it does, its own next boot
+    // sweeps them, or the node is removed.
+    let superseded = discard_unproved(&format!(
+        r#"s.asset_id=json_extract($1,'$.recipe.asset_id')
+ AND ((s.unproved_node=json_extract($1,'$.token.node_id') AND s.unproved_boot!=json_extract($1,'$.token.boot_id'))
+  OR EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||s.unproved_node)) AND {fenced}"#
+    ));
+    let mut statements = Vec::new();
+    statements.extend(superseded.into_iter().map(|sql| (sql, body.clone())));
+    statements.extend(vec![
  (format!(r#"UPDATE subtitle_translation_assets AS a SET retired_at_ms=json_extract($1,'$.now_ms'),manifest_revision=manifest_revision+1
  WHERE a.retired_at_ms IS NULL AND a.manifest_revision<9223372036854775807 AND EXISTS(SELECT 1 FROM subtitle_translation_operations op WHERE {owner} AND {stale})"#),body.clone()),
  (format!(r#"DELETE FROM subtitle_translation_source_bindings WHERE source_proof_kind='local' AND EXISTS(SELECT 1 FROM subtitle_translation_operations op JOIN subtitle_translation_assets a ON {stale}
@@ -355,7 +367,8 @@ pub(super) async fn bind<T: QueueSql>(
  WHERE {before} AND op.view_revision<9223372036854775807 AND (op.asset_id IS NULL OR op.asset_id=json_extract($1,'$.recipe.asset_id')) AND {mismatched} AND {keeps_unproved} AND op.preparation_job_id=json_extract($1,'$.token.job_id') AND EXISTS(SELECT 1 FROM subtitle_translation_assets a WHERE a.id=json_extract($1,'$.recipe.asset_id') AND a.operation_id=json_extract($1,'$.recipe.operation_id') AND a.retired_at_ms IS NULL AND {proved}) AND EXISTS(SELECT 1 FROM background_jobs job WHERE {OWNS})"#),body.clone()),
  (success_sql(),body.clone()),(SETTLE_WAITERS.into(),body.clone()),
  (super::subtitle_translation_tracks::store_inline(),body.clone()),
- (super::subtitle_translation_tracks::store_asset_reference(),body.clone())]).await?;
+ (super::subtitle_translation_tracks::store_asset_reference(),body.clone())]);
+    store.queue_transaction(statements).await?;
     settled(store, body).await
 }
 
@@ -404,7 +417,13 @@ pub(super) async fn publish<T: QueueSql>(
  WHERE id=json_extract($1,'$.recipe.asset_id') AND EXISTS(SELECT 1 FROM subtitle_translation_segments s WHERE s.asset_id=subtitle_translation_assets.id
  AND s.core_index=json_extract($1,'$.recipe.core_index') AND s.publication_id=json_extract($1,'$.publication_id') AND s.accepted_revision=subtitle_translation_assets.manifest_revision+1)"#.into(),body.clone()),
  // A core published under this boot's unconfirmed binding is unproved
- // until the re-proof: it keeps the asset out of every durable product.
+ // until the re-proof: it names its publisher and keeps the asset out of
+ // every durable product.
+ (r#"UPDATE subtitle_translation_segments SET unproved_node=json_extract($1,'$.token.node_id'),unproved_boot=json_extract($1,'$.token.boot_id')
+ WHERE asset_id=json_extract($1,'$.recipe.asset_id') AND core_index=json_extract($1,'$.recipe.core_index') AND publication_id=json_extract($1,'$.publication_id')
+ AND EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE b.operation_id=json_extract($1,'$.recipe.operation_id')
+  AND b.operation_epoch=json_extract($1,'$.recipe.operation_epoch') AND b.node_id=json_extract($1,'$.token.node_id')
+  AND b.boot_id=json_extract($1,'$.token.boot_id') AND b.unconfirmed IS NOT NULL)"#.into(),body.clone()),
  (r#"UPDATE subtitle_translation_source_bindings SET unconfirmed='published'
  WHERE operation_id=json_extract($1,'$.recipe.operation_id') AND operation_epoch=json_extract($1,'$.recipe.operation_epoch')
  AND node_id=json_extract($1,'$.token.node_id') AND boot_id=json_extract($1,'$.token.boot_id') AND unconfirmed='bound'
@@ -502,9 +521,9 @@ pub(super) async fn promote<T: QueueSql>(
 }
 
 /// Retire every live digest-holding asset `a` that `scope` selects because
-/// it carries cores no boot proved, and suspend its operation into a new
+/// its recorded digest is not this node's source, and suspend its operation into a new
 /// epoch so that no range row of the asset reaches its successor. The cores
-/// go with the asset and their 'published' marks clear in the same
+/// go with the asset and the 'published' marks clear in the same
 /// transaction, so a later bind of the same key cannot revive them: a
 /// revived asset starts empty, exactly as one maintenance retired.
 ///
@@ -531,6 +550,54 @@ fn retire_unproved(scope: &str) -> Vec<String> {
             r#"UPDATE subtitle_translation_source_bindings SET unconfirmed=NULL WHERE unconfirmed='published'
  AND EXISTS({retired} AND a.operation_id=subtitle_translation_source_bindings.operation_id AND a.source_sha256=subtitle_translation_source_bindings.source_sha256)"#
         ),
+    ]
+}
+
+/// Discard exactly the unproved cores `scope` selects: those a superseded or
+/// gone unconfirmed binding published. The asset, its key, its recorded
+/// digest and every proved core stay. For each affected asset, in one
+/// transaction:
+///
+/// - the current epoch's succeeded range rows of those cores become
+///   'cancelled' (a new range revision), so a viewer or the finish requeues
+///   exactly them and no core is both kept and re-cut;
+/// - accepted bytes drop by their stored size and the manifest revision moves,
+///   so readers see the change;
+/// - viewer read leases that could see them end, and the reader re-leases the
+///   new manifest (a Shared-caption lease never sees an unproved core);
+/// - a complete operation becomes partial again;
+/// - a 'published' binding left without unproved cores becomes 'bound'.
+///
+/// `scope` closes over the segment alias `s`.
+fn discard_unproved(scope: &str) -> Vec<String> {
+    let doomed = format!("s.unproved_boot IS NOT NULL AND {scope}");
+    vec![
+        format!(
+            r#"UPDATE subtitle_translation_ranges AS r SET state='cancelled',range_revision=range_revision+1,reason=NULL,retryable=0,
+ updated_at_ms=max(updated_at_ms,json_extract($1,'$.now_ms'))
+ WHERE r.state='succeeded' AND r.range_revision<9223372036854775807 AND EXISTS(SELECT 1 FROM subtitle_translation_operations op
+  JOIN subtitle_translation_segments s ON s.asset_id=op.asset_id AND s.core_index=r.core_index
+  WHERE op.id=r.operation_id AND op.operation_epoch=r.operation_epoch AND {doomed})"#
+        ),
+        format!(
+            r#"DELETE FROM subtitle_translation_read_leases WHERE EXISTS(SELECT 1 FROM subtitle_translation_segments s
+ WHERE s.asset_id=subtitle_translation_read_leases.asset_id AND s.accepted_revision<=subtitle_translation_read_leases.manifest_revision AND {doomed})"#
+        ),
+        format!(
+            r#"UPDATE subtitle_translation_operations AS op SET state=CASE WHEN state='complete' THEN 'partial' ELSE state END,
+ view_revision=view_revision+1,updated_at_ms=max(updated_at_ms,json_extract($1,'$.now_ms'))
+ WHERE op.view_revision<9223372036854775807 AND EXISTS(SELECT 1 FROM subtitle_translation_segments s WHERE s.asset_id=op.asset_id AND {doomed})"#
+        ),
+        format!(
+            r#"UPDATE subtitle_translation_assets AS a SET manifest_revision=manifest_revision+1,
+ accepted_bytes=max(0,accepted_bytes-(SELECT coalesce(sum(length(CAST(s.body AS BLOB))),0) FROM subtitle_translation_segments s WHERE s.asset_id=a.id AND {doomed}))
+ WHERE a.manifest_revision<9223372036854775807 AND EXISTS(SELECT 1 FROM subtitle_translation_segments s WHERE s.asset_id=a.id AND {doomed})"#
+        ),
+        format!("DELETE FROM subtitle_translation_segments AS s WHERE {doomed}"),
+        r#"UPDATE subtitle_translation_source_bindings AS b SET unconfirmed='bound' WHERE b.unconfirmed='published'
+ AND json_extract($1,'$.now_ms')>=0 AND NOT EXISTS(SELECT 1 FROM subtitle_translation_segments s JOIN subtitle_translation_assets a ON a.id=s.asset_id
+  WHERE s.unproved_node=b.node_id AND s.unproved_boot=b.boot_id AND a.operation_id=b.operation_id AND a.source_sha256=b.source_sha256)"#
+            .to_owned(),
     ]
 }
 
@@ -586,30 +653,41 @@ pub(super) async fn confirm<T: QueueSql>(
         "now_ms": input.now_ms,
     }))?;
     let bound = confirmable("b");
-    let mut statements = vec![
-        // The digest matches: every core this boot published from the held
-        // object is proved. The catalogue must still name the asset's revision.
-        format!(
-            r#"UPDATE subtitle_translation_source_bindings AS b SET unconfirmed=NULL
- WHERE {bound} AND {OWNER_PRESENT} AND EXISTS(SELECT 1 FROM subtitle_translation_assets a WHERE {CONFIRMED_ASSET}
+    // The digest matches and the catalogue still names the asset's revision.
+    let matched = format!(
+        r#"{OWNER_PRESENT} AND EXISTS(SELECT 1 FROM subtitle_translation_assets a WHERE {CONFIRMED_ASSET}
   AND a.retired_at_ms IS NULL AND {RECORDED_DIGEST}=json_extract($1,'$.sha256')
   AND EXISTS(SELECT 1 FROM files f WHERE f.id=a.file_id AND f.size=json_extract(a.source_json,'$.source_size')
    AND f.mtime=json_extract(a.source_json,'$.source_mtime') AND f.probe_json IS NOT NULL))"#
+    );
+    // This node and boot's unproved cores of the named asset.
+    const OWN_CORES: &str = r#"s.asset_id=json_extract($1,'$.asset_id') AND s.unproved_node=json_extract($1,'$.node_id')
+ AND s.unproved_boot=json_extract($1,'$.boot_id')"#;
+    let mut statements = vec![
+        // Every core this boot published from the held object is proved:
+        // the binding and its cores are confirmed together.
+        format!("UPDATE subtitle_translation_source_bindings AS b SET unconfirmed=NULL WHERE {bound} AND {matched}"),
+        format!(
+            r#"UPDATE subtitle_translation_segments AS s SET unproved_node=NULL,unproved_boot=NULL WHERE {OWN_CORES} AND {matched}
+ AND NOT EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE b.operation_id=json_extract($1,'$.operation_id')
+  AND b.node_id=s.unproved_node AND b.boot_id=s.unproved_boot AND b.source_sha256=json_extract($1,'$.revision_key')
+  AND b.unconfirmed='published')"#
         ),
         super::subtitle_translation_tracks::store_inline(),
         super::subtitle_translation_tracks::store_asset_reference(),
     ];
-    // Another digest: this node's source is not the asset's, so the operation
-    // re-proves in a new epoch. A gone object leaves unproved only what this
-    // boot published from it.
+    // Another digest: this node's source is not the asset's bytes, so nothing
+    // of the asset survives and the operation re-proves in a new epoch.
     statements.extend(retire_unproved(&format!(
-        r#"{CONFIRMED_ASSET} AND {OWNER_PRESENT} AND (
-  (json_extract($1,'$.sha256') IS NOT NULL AND {RECORDED_DIGEST}!=json_extract($1,'$.sha256')
-   AND EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE {bound}))
-  OR (json_extract($1,'$.sha256') IS NULL
-   AND EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE {bound} AND b.unconfirmed='published')))"#
+        r#"{CONFIRMED_ASSET} AND {OWNER_PRESENT} AND json_extract($1,'$.sha256') IS NOT NULL
+  AND {RECORDED_DIGEST}!=json_extract($1,'$.sha256')
+  AND EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE {bound})"#
     )));
-    // A gone object that published nothing only loses its binding.
+    // A gone object proves nothing more: only the cores this boot published
+    // from it go, and then its binding. The asset and every other core stay.
+    statements.extend(discard_unproved(&format!(
+        "json_extract($1,'$.sha256') IS NULL AND {OWNER_PRESENT} AND {OWN_CORES}"
+    )));
     statements.push(format!(
         r#"DELETE FROM subtitle_translation_source_bindings WHERE json_extract($1,'$.sha256') IS NULL AND {OWNER_PRESENT}
  AND {} AND unconfirmed='bound'"#,
@@ -670,6 +748,13 @@ pub(super) const RETIRE_IMPORTED_PROVISIONAL: &[&str] = &[
     suspend_retired_provisional!(""),
 ];
 
+/// Discard every core published under an unconfirmed binding. An imported
+/// cluster has no source bindings, so no boot can confirm such a core.
+#[cfg(feature = "hiqlite-store")]
+pub(super) fn discard_imported_unproved() -> Vec<String> {
+    discard_unproved("json_extract($1,'$.now_ms')>=0")
+}
+
 /// Retire this node's unpromoted provisional assets that another boot
 /// attested. Read leases do not protect them: no current boot can vouch for
 /// their source. Their operations restart the source check in a new epoch.
@@ -712,22 +797,21 @@ pub(super) async fn discard_provisional<T: QueueSql>(
   AND b.node_id=json_extract($1,'$.node_id') AND (json_extract($1,'$.asset_id') IS NOT NULL OR b.boot_id!=json_extract($1,'$.boot_id'))
   AND b.source_proof_kind='local' AND b.source_sha256=a.source_sha256)"#).into(), body.clone()),
     ];
-    // The sweep also retires every digest-holding asset that carries cores
-    // published under an unconfirmed binding no boot can confirm any more:
-    // this node's from an earlier boot, or any removed node's.
+    // The sweep also discards every core published under an unconfirmed
+    // binding no boot can confirm any more: this node's from an earlier
+    // boot, or any removed node's. Only those cores go; their assets, keys,
+    // recorded digests and proved cores stay.
     statements.extend(
-        retire_unproved(UNPROVABLE)
+        discard_unproved(UNPROVABLE)
             .into_iter()
             .map(|sql| (sql, body.clone())),
     );
     store.queue_transaction(statements).await
 }
 
-// An asset `a` whose unconfirmed cores no live boot can confirm: a
-// 'published' binding of this node's earlier boot or of a removed node. Only
-// the boot-wide sweep (no named asset) selects them.
+// A core `s` that no live boot can confirm: published unconfirmed by this
+// node's earlier boot or by a removed node. Only the boot-wide sweep (no
+// named asset) selects them.
 const UNPROVABLE: &str = r#"json_extract($1,'$.asset_id') IS NULL
- AND EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE b.operation_id=a.operation_id
-  AND b.source_sha256=a.source_sha256 AND b.unconfirmed='published'
-  AND ((b.node_id=json_extract($1,'$.node_id') AND b.boot_id!=json_extract($1,'$.boot_id'))
-   OR EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||b.node_id)))"#;
+ AND ((s.unproved_node=json_extract($1,'$.node_id') AND s.unproved_boot!=json_extract($1,'$.boot_id'))
+  OR EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||s.unproved_node))"#;

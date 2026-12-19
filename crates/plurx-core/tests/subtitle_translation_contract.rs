@@ -1495,6 +1495,16 @@ async fn range_for_consumer(
     now: i64,
     consumer_kind: &str,
 ) -> plurx_core::store::background_jobs::BackgroundJob {
+    range_on_boot(store, recipe, label, now, consumer_kind, DEFAULT_BOOT).await
+}
+async fn range_on_boot(
+    store: &SqliteStore,
+    recipe: &plurx_core::store::subtitle_translation::RangeRecipe,
+    label: &str,
+    now: i64,
+    consumer_kind: &str,
+    boot: &str,
+) -> plurx_core::store::background_jobs::BackgroundJob {
     use plurx_core::store::background_jobs::{EnqueueJob, EnqueueOutcome, JobPayload, JobRequest};
     let id = uuid::Uuid::new_v4().to_string();
     let operations = store.read_subtitle_translation(plurx_core::store::subtitle_translation_read::TranslationRead {
@@ -1534,7 +1544,7 @@ async fn range_for_consumer(
         .await
         .expect("range enqueue");
     assert!(matches!(outcome, EnqueueOutcome::Accepted { .. }));
-    claim(store, &id, JobKind::SubtitleTranslationRange, now + 1).await
+    claim_on_boot(store, &id, JobKind::SubtitleTranslationRange, now + 1, boot).await
 }
 fn draft(
     recipe: &plurx_core::store::subtitle_translation::RangeRecipe,
@@ -4886,6 +4896,22 @@ fn marks(conn: &rusqlite::Connection, operation_id: &str) -> Vec<(String, String
     rows
 }
 
+/// The asset's cores, in order, with the boot that published each one
+/// unconfirmed (`None` once proved).
+fn cores(conn: &rusqlite::Connection, asset_id: &str) -> Vec<(i64, Option<String>)> {
+    let mut statement = conn
+        .prepare(
+            "SELECT core_index,unproved_boot FROM subtitle_translation_segments WHERE asset_id=?1 ORDER BY core_index",
+        )
+        .expect("core query");
+    let rows = statement
+        .query_map([asset_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("core rows")
+        .collect::<Result<_, _>>()
+        .expect("cores");
+    rows
+}
+
 fn stored_tracks(conn: &rusqlite::Connection) -> i64 {
     conn.query_row(
         "SELECT count(*) FROM subtitle_translation_stored_tracks",
@@ -4904,17 +4930,30 @@ async fn publish_cores(
     label: &str,
     start: i64,
 ) {
+    publish_cores_on(store, recipe, cores, label, start, DEFAULT_BOOT).await;
+}
+
+/// Publish cores `cores` of `recipe` from ranges claimed on `boot`.
+async fn publish_cores_on(
+    store: &SqliteStore,
+    recipe: &plurx_core::store::subtitle_translation::RangeRecipe,
+    cores: std::ops::Range<i64>,
+    label: &str,
+    start: i64,
+    boot: &str,
+) {
     use plurx_core::store::subtitle_translation_publication::PublishTranslationSegment;
     let mut recipe = recipe.clone();
     for core_index in cores {
         let now = start + core_index * 10;
         recipe.core_index = core_index;
-        let job = range_for_consumer(
+        let job = range_on_boot(
             store,
             &recipe,
             &format!("{label}-{core_index}"),
             now,
             "subtitle_translation_range",
+            boot,
         )
         .await;
         assert!(store
@@ -4982,6 +5021,9 @@ async fn unconfirmed_bind_withholds_durable_products_until_the_re_proof_confirms
         marks(&conn, &recipe.operation_id)[0].2.as_deref(),
         Some("published")
     );
+    assert!(cores(&conn, &recipe.asset_id)
+        .iter()
+        .all(|(_, boot)| boot.as_deref() == Some(DEFAULT_BOOT)));
     assert_eq!(stored_tracks(&conn), 0, "no stored track while unconfirmed");
     assert_eq!(shared_asset(&store, &recipe.asset_id, 21_000).await, 0);
     assert!(store
@@ -5017,6 +5059,9 @@ async fn unconfirmed_bind_withholds_durable_products_until_the_re_proof_confirms
         .await
         .expect("confirmation"));
     assert_eq!(marks(&conn, &recipe.operation_id)[0].2, None);
+    assert!(cores(&conn, &recipe.asset_id)
+        .iter()
+        .all(|(_, boot)| boot.is_none()));
     let file = store
         .get_file(1)
         .await
@@ -5138,7 +5183,7 @@ async fn unconfirmed_bind_withholds_durable_products_until_the_re_proof_confirms
 }
 
 #[tokio::test]
-async fn re_proof_mismatch_or_a_gone_source_retires_only_assets_with_unproved_cores() {
+async fn re_proof_mismatch_retires_and_a_gone_source_discards_only_its_unproved_cores() {
     let (_dir, store, conn) = fixture();
     let full = SourceProofKind::Sha256;
     let segments = |asset: &str| -> i64 {
@@ -5206,29 +5251,41 @@ async fn re_proof_mismatch_or_a_gone_source_retires_only_assets_with_unproved_co
     let operation = operation_row(&store, &idle.operation_id, 4400).await;
     assert_eq!(operation["asset_id"], idle.asset_id.as_str());
 
-    // A gone source that published a core retires the asset.
-    let gone = start_bound(&store, 2, "worker", OLD_BOOT, full, &"6".repeat(64), 5000).await;
-    let job = reprepare(
+    // A gone source discards only the cores its boot published unconfirmed;
+    // the asset, its key and the cores another binding proved stay.
+    let gone = start_bound(
         &store,
-        &gone.operation_id,
+        2,
         "worker",
         DEFAULT_BOOT,
-        5100,
-        None,
+        full,
+        &"6".repeat(64),
+        5000,
     )
     .await;
+    publish_cores(&store, &gone, 0..1, "proved", 5050).await;
+    let job = reprepare(&store, &gone.operation_id, "worker", NEW_BOOT, 5100, None).await;
     assert!(bind_unconfirmed(&store, &job, full, &"6".repeat(64), "worker-held", 5200).await);
-    publish_cores(&store, &gone, 0..1, "gone", 5300).await;
+    publish_cores_on(&store, &gone, 1..2, "gone", 5300, NEW_BOOT).await;
+    assert_eq!(
+        cores(&conn, &gone.asset_id),
+        vec![(0, None), (1, Some(NEW_BOOT.into()))]
+    );
     assert!(store
-        .confirm_translation_source(confirmation(&gone, DEFAULT_BOOT, "worker-held", None, 5400))
+        .confirm_translation_source(confirmation(&gone, NEW_BOOT, "worker-held", None, 5400))
         .await
         .expect("gone"));
-    assert!(retired(&conn, &gone.asset_id));
-    assert_eq!(segments(&gone.asset_id), 0);
+    assert!(!retired(&conn, &gone.asset_id));
+    assert_eq!(cores(&conn, &gone.asset_id), vec![(0, None)]);
+    assert!(marks(&conn, &gone.operation_id).is_empty());
+    let operation = operation_row(&store, &gone.operation_id, 5500).await;
+    assert_eq!(operation["asset_id"], gone.asset_id.as_str());
+    assert_eq!(operation["operation_epoch"], "1");
 }
 
 #[tokio::test]
-async fn stale_unconfirmed_bindings_never_block_and_a_dead_boots_unproved_cores_retire() {
+async fn stale_unconfirmed_bindings_never_block_and_a_superseded_boot_loses_only_its_unproved_cores(
+) {
     use plurx_core::store::subtitle_translation_publication::DiscardProvisionalSources;
     let (_dir, store, conn) = fixture();
     let full = SourceProofKind::Sha256;
@@ -5270,47 +5327,161 @@ async fn stale_unconfirmed_bindings_never_block_and_a_dead_boots_unproved_cores_
     );
     assert_eq!(shared_asset(&store, &recipe.asset_id, 21_000).await, 1);
 
-    // The worker's boot published under an unconfirmed binding and died.
-    let other = start_bound(&store, 1, "worker", OLD_BOOT, full, &"5".repeat(64), 30_000).await;
-    let job = reprepare(
+    // Core 0 of another asset is published under a confirmed binding; the
+    // node restarts and its next boot publishes the rest unconfirmed.
+    let other = start_bound(
         &store,
-        &other.operation_id,
+        1,
         "worker",
         DEFAULT_BOOT,
-        30_100,
-        None,
+        full,
+        &"5".repeat(64),
+        30_000,
     )
     .await;
-    assert!(bind_unconfirmed(&store, &job, full, &"5".repeat(64), "worker-held", 30_200).await);
-    publish_cores(&store, &other, 0..1, "dead", 30_300).await;
-    // The next boot cannot take over the binding of those unproved cores,
-    // with or without a digest.
+    let count = other.core_count();
+    assert!(count >= 3, "the fixture needs several cores");
+    publish_cores(&store, &other, 0..1, "confirmed", 30_050).await;
     let job = reprepare(
         &store,
         &other.operation_id,
         "worker",
         NEW_BOOT,
-        31_000,
+        30_100,
         None,
     )
     .await;
-    assert!(!bind_unconfirmed(&store, &job, full, &"5".repeat(64), "worker-next", 31_100).await);
-    let (bound, _) = bind_proof(&store, &job, full, &"5".repeat(64), "worker-next", 31_200).await;
-    assert!(!bound);
-    assert!(!retired(&conn, &other.asset_id));
-    // Its boot-wide discard retires the asset; the finished one stays.
+    assert!(bind_unconfirmed(&store, &job, full, &"5".repeat(64), "worker-held", 30_200).await);
+    publish_cores_on(&store, &other, 1..count, "unproved", 30_300, NEW_BOOT).await;
+    let operation = operation_row(&store, &other.operation_id, 30_900).await;
+    assert_eq!(operation["state"], "complete");
+    let epoch = operation["operation_epoch"].clone();
+    let (revision, bytes): (i64, i64) = conn
+        .query_row(
+            "SELECT manifest_revision,accepted_bytes FROM subtitle_translation_assets WHERE id=?1",
+            [&other.asset_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("asset accounting");
+    let confirmed_bytes: i64 = conn
+        .query_row(
+            "SELECT length(CAST(body AS BLOB)) FROM subtitle_translation_segments WHERE asset_id=?1 AND core_index=0",
+            [&other.asset_id],
+            |row| row.get(0),
+        )
+        .expect("confirmed core size");
+    assert_eq!(shared_asset(&store, &other.asset_id, 31_000).await, 0);
+
+    // That boot is superseded before its re-proof confirms: the node's next
+    // boot sweeps it. Only the unproved cores go, and their ranges requeue.
+    const THIRD_BOOT: &str = "00000000-0000-4000-8000-000000000005";
     store
         .discard_provisional_translation_sources(DiscardProvisionalSources {
             node_id: "worker".into(),
-            boot_id: NEW_BOOT.into(),
+            boot_id: THIRD_BOOT.into(),
             asset_id: None,
             now_ms: 32_000,
         })
         .await
-        .expect("discard the dead boot's unproved cores");
-    assert!(retired(&conn, &other.asset_id));
+        .expect("discard the superseded boot's unproved cores");
+    assert!(!retired(&conn, &other.asset_id));
     assert!(!retired(&conn, &recipe.asset_id));
+    assert_eq!(cores(&conn, &other.asset_id), vec![(0, None)]);
+    let (after_revision, after_bytes): (i64, i64) = conn
+        .query_row(
+            "SELECT manifest_revision,accepted_bytes FROM subtitle_translation_assets WHERE id=?1",
+            [&other.asset_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("asset accounting");
+    assert!(after_revision > revision, "readers see the rollback");
+    assert!(after_bytes < bytes);
+    assert_eq!(after_bytes, confirmed_bytes);
     let operation = operation_row(&store, &other.operation_id, 32_100).await;
-    assert!(operation["asset_id"].is_null());
-    assert_eq!(operation["operation_epoch"], "2");
+    assert_eq!(operation["asset_id"], other.asset_id.as_str());
+    assert_eq!(
+        operation["operation_epoch"], epoch,
+        "the asset and its epoch stay"
+    );
+    assert_eq!(operation["state"], "partial");
+    let ranges: Vec<(i64, String)> = conn
+        .prepare("SELECT core_index,state FROM subtitle_translation_ranges WHERE operation_id=?1 AND operation_epoch=?2 ORDER BY core_index")
+        .expect("range query")
+        .query_map(
+            rusqlite::params![
+                other.operation_id,
+                epoch.as_str().expect("epoch").parse::<i64>().expect("number")
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("range rows")
+        .collect::<Result<_, _>>()
+        .expect("ranges");
+    assert_eq!(ranges[0], (0, "succeeded".into()));
+    assert!(
+        ranges[1..].iter().all(|(_, state)| state == "cancelled"),
+        "{ranges:?}"
+    );
+    assert_eq!(ranges.len() as i64, count);
+    assert_eq!(
+        marks(&conn, &other.operation_id),
+        vec![("worker".into(), NEW_BOOT.into(), Some("bound".into()))]
+    );
+    // The finish re-cuts exactly the discarded cores, never the kept one.
+    let next = store
+        .next_translation_finish_core(
+            &other.operation_id,
+            epoch.as_str().expect("epoch").parse().expect("number"),
+            32_200,
+        )
+        .await
+        .expect("next finish core");
+    assert_eq!(next.map(|(core, _)| core), Some(1));
+
+    // The next boot publishes core 1 unconfirmed and is superseded too, but
+    // this time the boot after it prepares before any sweep: its bind
+    // discards the superseded boot's core in the same transaction.
+    let job = reprepare(
+        &store,
+        &other.operation_id,
+        "worker",
+        THIRD_BOOT,
+        33_000,
+        None,
+    )
+    .await;
+    assert!(bind_unconfirmed(&store, &job, full, &"5".repeat(64), "worker-third", 33_100).await);
+    publish_cores_on(&store, &other, 1..2, "third", 33_200, THIRD_BOOT).await;
+    assert_eq!(
+        cores(&conn, &other.asset_id),
+        vec![(0, None), (1, Some(THIRD_BOOT.into()))]
+    );
+    let job = reprepare(
+        &store,
+        &other.operation_id,
+        "worker",
+        OLD_BOOT,
+        34_000,
+        None,
+    )
+    .await;
+    // Even a full-hash bind first discards the superseded boot's core.
+    let (bound, _) = bind_proof(&store, &job, full, &"5".repeat(64), "worker-fourth", 34_100).await;
+    assert!(bound);
+    assert_eq!(cores(&conn, &other.asset_id), vec![(0, None)]);
+    assert!(!retired(&conn, &other.asset_id));
+    assert_eq!(
+        marks(&conn, &other.operation_id),
+        vec![("worker".into(), OLD_BOOT.into(), None)]
+    );
+    // That boot finishes the asset under its proved binding: it is stored.
+    publish_cores_on(&store, &other, 1..count, "fourth", 35_000, OLD_BOOT).await;
+    assert_eq!(
+        operation_row(&store, &other.operation_id, 36_000).await["state"],
+        "complete"
+    );
+    assert!(cores(&conn, &other.asset_id)
+        .iter()
+        .all(|(_, boot)| boot.is_none()));
+    assert_eq!(shared_asset(&store, &other.asset_id, 36_000).await, 1);
 }

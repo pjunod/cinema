@@ -1752,10 +1752,13 @@ mod recording_page_tests {
         }).await.expect("seed independent ordering and state fixtures");
         store
             .with_conn(|connection| {
-                // The later unconfirmed binding column (v163) has no replay
-                // form, so the rewind drops it with the index.
+                // The later unconfirmed binding and core columns (v163) have no
+                // replay form, so the rewind drops them with the index.
                 connection.execute_batch(
-                    "ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed;
+                    "DROP INDEX subtitle_translation_segments_unproved;
+                     ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_boot;
+                     ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_node;
+                     ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed;
                      DROP INDEX dvr_recordings_airing_page; PRAGMA user_version=160;",
                 )?;
                 SqliteStore::migrate(connection)?;

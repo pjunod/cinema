@@ -275,6 +275,9 @@ async fn replicated_progressive_retarget_upgrade_preserves_owned_data_and_refuse
         .map(|sql| (sql, hiqlite::params!()))
         .collect();
     statements.extend([
+        ("DROP INDEX subtitle_translation_segments_unproved".to_owned(),hiqlite::params!()),
+        ("ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_boot".to_owned(),hiqlite::params!()),
+        ("ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_node".to_owned(),hiqlite::params!()),
         ("ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed".to_owned(),hiqlite::params!()),
         ("ALTER TABLE subtitle_translation_source_bindings DROP COLUMN source_proof_kind".to_owned(),hiqlite::params!()),
         ("ALTER TABLE subtitle_translation_assets DROP COLUMN promoted_sha256".to_owned(),hiqlite::params!()),
