@@ -40,7 +40,7 @@ pub(crate) struct CopyGapFill<'a> {
     pub(crate) runtime_cache: &'a Path,
     /// The phase's loss token. There is no deadline: a paused budget waits.
     pub(crate) stop: &'a CancellationToken,
-    /// Requested work wants this source's reader. A fill still waiting for
+    /// Requested work wants this source's reader. A fill that must wait for
     /// copy memory gives it up at once ([`CopyGapFillError::Yielded`]). One
     /// that has cut rows past the gap's start ends at the next segment
     /// boundary and returns them, as a fill that reached an observed row
@@ -205,7 +205,11 @@ where
         file.duration_ms,
         fill.recipe.tracks(file).audio_bits_per_second,
     );
+    // Biased: memory that is free now is taken even when a turn is already
+    // requested, so the fill cuts rows and yields at a segment boundary; only
+    // a fill that would actually wait for memory gives the reader up at once.
     let memory = tokio::select! {
+        biased;
         memory = fill.copy_memory.acquire(
             charge,
             crate::admission::CopyPriority::Background,
