@@ -1718,6 +1718,9 @@ mod vod_serve_split;
 #[path = "vod/finite_finalizer.rs"]
 mod finite_finalizer;
 #[cfg(target_os = "linux")]
+#[path = "vod/finite_indexed.rs"]
+mod finite_indexed;
+#[cfg(target_os = "linux")]
 #[path = "vod/finite_profile.rs"]
 mod finite_profile;
 #[cfg(target_os = "linux")]

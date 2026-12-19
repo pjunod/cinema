@@ -1,0 +1,144 @@
+# Indexed AVC copy routing
+
+**Status:** built · routing source and its unit tests are on the effort branch; the change merges into `main` only after the [rollback-floor release](../RELEASING.md#rollback-floor) · **Written:** 2026-12-18.
+
+Which copy builds the one-entry indexed AVC finite producer serves, and what
+every other copy build keeps. The delivery checklist this belongs to is the
+[delivery log](ADAPTIVE-PLAYBACK-DELIVERY.md).
+
+## Where the decision is made
+
+`Shared::build_rendition_with_storage` (`vod/shared.rs`), on Linux only. The
+encoded finite branch is tried first; a copy recipe then asks
+`finite_indexed::build` (`vod/finite_indexed.rs`) before the legacy copy
+`RenditionDir` code runs. macOS and every other target are unchanged: the
+module is not compiled there.
+
+The answer is one of three:
+
+- **Built** — the indexed rendition is published like any finite rendition.
+- **Legacy** — the request is not eligible, or the indexed build was refused
+  before any effect. The legacy copy runs in the same call, so the viewer
+  sees no difference beyond the producer.
+- **Failed** — the indexed build was refused after an effect (a reservation,
+  an installed owner). The request fails as any finite build does; nothing is
+  left half-owned for the legacy path to trip over.
+
+## The eligibility rule
+
+`finite_indexed::route` is a pure function of the request and of fixed node
+facts. It launches nothing, reserves nothing and creates no directory. A
+request routes indexed only when all of these hold:
+
+- the rendition key is not a Source key (`source-…`), and storage is neither
+  private nor ephemeral;
+- it is not a successor generation, and its first demand is in entry 0;
+- the recipe copies (`encoding: None`) with plain video options
+  (`CopyVideoOptions::new(false, false)`), and is not a split presentation's
+  shared video (`audio_excluded`);
+- the plan is exactly one entry;
+- the source is probed, h264, has no audio stream, no audio offset and no
+  Dolby Vision;
+- the index carries the sealed indexed AVC promotion
+  (`indexed_hdr10_metadata`), and the recipe carries its sealed v3 init
+  contract as 64 lowercase hex characters (core binds the ASCII text);
+- the recipe's source object version is an exact `s1:` identity
+  (`SourceIdentity::parse_s1`, the strict inverse of `render_s1`: a
+  non-canonical spelling such as `+1` or `007` is refused);
+- no continuous family reserved intervals of this key's legacy directory;
+- neither `base/<key>` nor `base/<key>.ix1` exists (anything but NotFound
+  from `symlink_metadata` keeps the legacy copy);
+- core compiles the one-entry command: `compile_indexed_one_entry` checks the
+  index, plan, contract and executable again and refuses a package-bound
+  (`linux_binding`) executable;
+- the complete compiled demand, metadata included, fits the admission
+  capacity and occupancy sampled at the compile epoch
+  (`ResourceCapacity::admits_occupied`, the capacity half of the ledger's
+  rule with the most permissive memory claim). A request the ledger would
+  refuse keeps the legacy copy before the build's cache reservation, which
+  may evict media, is asked.
+
+The production caller first asks whether the node has the contained finite
+producer root (`has_finite_native_root`); without it the legacy copy runs and
+nothing below is done. Then it adds the node facts: the copy executable and
+its loader closure are captured without an encoding
+(`EncodedExecutable::capture`, `EncodedEngine::capture`), the source fence
+proves the frozen version still names the live object, and the admission
+epoch, capacity and occupancy are read.
+
+## What an indexed build holds
+
+The request is compiled against the copy plan itself: the parser and landing
+partitions follow the plan's largest entry, the cut policy is the shipped
+copy policy and CPU is one core (never more than is unspent). Storage is one
+media file per planned segment at the largest entry's worst case (copy output
+has no rate control), plus the init file (bounded by the init partition), the
+identity file (bounded by the metadata partition) and the fixed per-object
+and directory charges, each charged as custody charges it. For a one-entry
+plan that is the title plus a few MiB, never a multiple of the title.
+
+The cache reservation may evict media. It is kept evicting because a full
+cache is the steady state: a reservation that could not evict would route
+nearly every request to the legacy copy. What is evicted for a request that
+is then refused before an effect is roughly what its legacy copy writes
+anyway, and the admission check above runs before the reservation.
+
+It holds **no encoder compatibility claim**. The shared finite tail takes the
+claim as optional: an encoded build always brings one, an indexed build
+brings none, so it takes no encoder pool share, never trials and binds no
+continuous entitlement. It is never a successor generation.
+
+Output is written to `<key>.ix1` under resource custody; core appends the
+suffix (`FiniteOutputKind`). The rendition metadata projection and the
+playback-cache reservation both name `<key>.ix1`, so the cache pin covers
+the directory actually written. Custody of `<key>.ix1` never protects or
+blocks `base/<key>`: protection compares whole path components.
+
+## Indexed output is rebuilt, not reattached
+
+A completed indexed output is never served again by a later rendition.
+Recovered-output reuse and retained capture apply to encoded recipes only,
+and a completed output's state check demands the encoded process marker.
+
+A retained or still-closing `<key>.ix1` from the same boot would make a
+fresh indexed owner's exclusive directory creation fail, and only after
+admission. The rule therefore routes that request to the legacy copy, which
+keeps the title playable; the retained output leaves through its ordinary
+eviction, or through [reboot disposal](ADAPTIVE-PLAYBACK-REBOOT-DISPOSAL.md)
+after a reboot.
+
+Cache pressure lists `<key>.ix1` as a candidate under its own name and maps
+it to its key (`cache_budget.rs`). Only the finite rendition that owns exactly
+that directory is asked to retire, through the same dormant purge as any
+finite rendition. An indexed directory without that owner is left to core
+custody; the legacy unlink path never sees it.
+
+## Rollback
+
+A release that routes indexed copies writes `<key>.ix1` under custody. Only
+releases with startup disposal know how to remove it, so a node that has run
+routing must not be rolled back below the
+[rollback floor](../RELEASING.md#rollback-floor).
+
+## Tests
+
+`vod/tests/finite_indexed.rs` drives `route` with a synthetic sealed index and
+fixed planner answers: an eligible request routes indexed with
+`recipe_source_binding == hex(binding)`; a pre-created `base/<key>`, a
+retained `base/<key>.ix1`, a two-entry plan, a malformed contract and a demand
+beyond the sampled capacity each keep the legacy copy, and none creates
+`base/<key>` or `base/<key>.ix1`. It also pins the storage reservation to one
+media file plus small fixed objects.
+
+The Linux cluster integration cases in `vod/tests/finite_software.rs` use the
+real runtime and playback cache. A request compiled at one admission epoch and
+refused by the tail's refresh is `before_effect` and releases its cache grant.
+Through `build_rendition_with_storage`, an eligible copy refused before any
+effect (by the zero operator cache budget in the tail on a node with a native
+root, by the root probe on the fixture's root-less runtime) and a request with
+a retained `<key>.ix1` each get a legacy copy in the same call.
+
+`cache_budget.rs` tests map `<64 hex>.ix1` to its key and show pressure never
+unlinks an indexed directory without its finite owner.
+`source_identity::tests` round-trips `parse_s1` and refuses non-canonical
+numbers that `parse_fields` still accepts.

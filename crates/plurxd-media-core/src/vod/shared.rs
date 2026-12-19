@@ -189,7 +189,7 @@ impl FiniteBuildSlot<'_> {
         mut self,
         owner: plurx_core::adaptive_resources::runtime::finite_vod::SoftwareVodOwner,
         cache_grant: crate::playback_cache::FiniteCacheReservation,
-        compatibility: crate::vodencode::FiniteSoftwareCompatibility,
+        compatibility: Option<crate::vodencode::FiniteSoftwareCompatibility>,
         trial: Option<super::finite_software::FiniteTrialRun>,
     ) -> RenditionDir {
         let mut dir = RenditionDir::from_finite_producer(owner, cache_grant, compatibility, trial);
@@ -2186,6 +2186,36 @@ impl Shared {
             return finite_software::build(self, key, index, recipe, plan, settings, admission)
                 .await;
         }
+        // An eligible copy recipe builds through the one-entry indexed AVC
+        // producer; anything else, or a refusal before an effect, builds the
+        // legacy copy below in this same call.
+        #[cfg(target_os = "linux")]
+        match super::finite_indexed::build(
+            self,
+            super::finite_indexed::Candidate {
+                key,
+                recipe: &recipe,
+                index: index.as_ref(),
+                plan: &plan,
+                private: private_storage.is_some(),
+                ephemeral: ephemeral_processing,
+                admission,
+            },
+            settings,
+        )
+        .await
+        {
+            super::finite_indexed::Outcome::Built(rendition) => return Ok(rendition),
+            super::finite_indexed::Outcome::Failed(error) => return Err(error),
+            super::finite_indexed::Outcome::Legacy(reason) => {
+                tracing::debug!(
+                    target: "plurxd::vodserve",
+                    rendition = %key,
+                    %reason,
+                    "copy rendition keeps the legacy copy producer"
+                );
+            }
+        }
         #[cfg(not(target_os = "linux"))]
         let _ = admission;
         let output_path = self.base.join(key);
@@ -2661,6 +2691,32 @@ impl Shared {
                 .await;
         }
         Some(false)
+    }
+
+    /// Pressure on `<key>.ix1`: only the finite rendition that owns exactly
+    /// that directory is asked to retire, through the same dormant purge as
+    /// any finite rendition. An unowned or foreign indexed directory is left
+    /// to core custody (startup disposal or its closing owner); it is never
+    /// unlinked here.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn pressure_evict_indexed_output(
+        self: &Arc<Shared>,
+        key: &str,
+        path: &Path,
+    ) -> bool {
+        let owned = self
+            .renditions
+            .lock()
+            .await
+            .get(key)
+            .is_some_and(|rendition| rendition.dir.is_finite() && rendition.dir.path() == path);
+        let closing = self.finite_closing.lock().await.contains_key(key);
+        if !owned && !closing {
+            return false;
+        }
+        self.pressure_evict_finite_rendition(key)
+            .await
+            .unwrap_or(false)
     }
 
     pub(super) async fn purge_if_dormant(self: &Arc<Shared>, key: &str, ttl: Duration) {

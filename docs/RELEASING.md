@@ -355,6 +355,21 @@ includes such text quoted in the release pull request's description), the
 forge could not be read, or the tag push could not happen. It is never a
 reason to move or overwrite an existing tag.
 
+### Rollback floor
+
+Indexed AVC routing ([indexed routing](performance/ADAPTIVE-PLAYBACK-INDEXED-ROUTING.md))
+writes `<key>.ix1` output under resource custody. Only a release with startup
+disposal can settle that output when it outlives its owner, so routing has a
+**rollback floor**: the first release after 2026-12-18 that contains PR #2685
+(the promotion of PR #2676, merge `f4d231b81b`, which added
+[reboot disposal](performance/ADAPTIVE-PLAYBACK-REBOOT-DISPOSAL.md)). Replace
+that phrase with the version number once the release is cut.
+
+- A node that has run a release with indexed routing must not be rolled back
+  below the floor. An older daemon would find custody it cannot dispose of.
+- The routing change merges into `main` only after the floor release is cut,
+  so every release that routes is above a floor that already exists.
+
 ## Checking what a build reports
 
 ```sh

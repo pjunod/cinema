@@ -197,7 +197,7 @@ impl RenditionDir {
     pub(crate) fn from_finite_producer(
         owner: plurx_core::adaptive_resources::runtime::finite_vod::SoftwareVodOwner,
         cache_grant: crate::playback_cache::FiniteCacheReservation,
-        compatibility: crate::vodencode::FiniteSoftwareCompatibility,
+        compatibility: Option<crate::vodencode::FiniteSoftwareCompatibility>,
         trial: Option<crate::vodserve::finite_software::FiniteTrialRun>,
     ) -> Self {
         let output = owner.output();
