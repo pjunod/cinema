@@ -584,7 +584,10 @@ mod tests {
             .with_object_render_input(&pcm);
         let mut targets: Vec<i32> = descriptors.inherited.iter().map(|&(_, t)| t).collect();
         targets.sort_unstable();
-        assert_eq!(targets, [6, 7, 8, plurx_core::transcode::OBJECT_RENDER_INPUT_FD]);
+        assert_eq!(
+            targets,
+            [6, 7, 8, plurx_core::transcode::OBJECT_RENDER_INPUT_FD]
+        );
         descriptors
             .prepare_inline(StdioFacts {
                 stdin: StdioMode::Inherited,
