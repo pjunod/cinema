@@ -300,9 +300,11 @@ provide the eviction order instead of unreliable directory mtimes.
 
 The pruner runs before work and through an `always()` finalizer after work. It
 rechecks both conditions after exhausting safe candidates and fails the job if
-the Cargo root is still over budget or the filesystem remains below its
-reserve. The stated limit is therefore a postcondition, not a best-effort
-preflight observation.
+the Cargo root is still over budget. The budget is therefore a postcondition,
+not a best-effort preflight observation. A filesystem still below its reserve
+once every Cargo byte the root may delete is gone is reported as a warning:
+the rest of the disk is held outside this cache, and `plurx-ci-janitor` restores
+the reserve ([RUNNER-DISK.md](RUNNER-DISK.md)).
 
 The initial Cargo ceiling is 30 GiB per eligible runner across all toolchain
 epochs. Exactly one runner service per physical builder is eligible for

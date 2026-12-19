@@ -771,12 +771,14 @@ class CiCacheContractCase(unittest.TestCase):
                 str(50 * 1024**3),
             )
             self.assertIn("--min-free-space", arguments)
+            # 20 % of this 1 TiB disk would be 205 GiB, more than a builder
+            # cache can free; capped at 40 GiB as `ci-cache-prune` caps it.
             self.assertEqual(
                 arguments[arguments.index("--min-free-space") + 1],
-                str(((1073741824 + 4) // 5) * 1024),
+                str(40 * 1024**3),
             )
             self.assertIn(
-                "filesystem floor: 214748365 KiB", summary.read_text()
+                "filesystem floor: 41943040 KiB", summary.read_text()
             )
 
             # A small host can lower the lane limit, and a larger setting

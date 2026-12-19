@@ -134,7 +134,9 @@ fi
 # Same number and rule as the janitor's `floor_kb_for`:
 # `PLURX_CI_REQUIRED_DISK_GB`, the `disk-gb` default of
 # `.github/actions/cargo-cache`, dropped on a filesystem too small to free it.
-# It sits under the 40 GiB ceiling, so the ceiling's argument is unchanged.
+# The default 25 sits under the 40 GiB ceiling, so the ceiling's argument is
+# unchanged. It is the host-wide number at both the setup and the finalize
+# prune: this keeps room for the next job, whatever this lane's `disk-gb` is.
 required_gb=${PLURX_CI_REQUIRED_DISK_GB:-25}
 [[ "$required_gb" =~ ^[1-9][0-9]*$ ]] || die "required space must be whole gigabytes"
 required_floor_kb=$((required_gb * 1024 * 1024))

@@ -545,7 +545,11 @@ fi
 #
 # Safe beside running work for the reason the orphaned job volumes are: Docker
 # refuses to remove a volume any container references, and a builder in use is
-# a container that mounts it. Oldest first, and only until the reserve is met.
+# a container that mounts it. Only until the reserve is met, in order of
+# `CreatedAt` -- when the volume was last made cold, not when it was last used,
+# so a long-warm builder can go before a younger one. There is one builder per
+# runner instance and one packaging runner on most hosts, so the order rarely
+# decides anything; a last-used time is not something Docker records.
 builder_states=0
 reclaim_idle_builder_state() {
   local root floor volume created

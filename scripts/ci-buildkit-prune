@@ -48,7 +48,9 @@ docker_root_raw=$(docker info --format '{{.DockerRootDir}}') \
 # be read is the reserve reported as unmeasured rather than guessed or fatal.
 builder_container="buildx_buildkit_${builder_name}0"
 builder_disk() {
-  docker exec "$builder_container" df -Pk /var/lib/buildkit 2>/dev/null \
+  local -a bounded=()
+  command -v timeout >/dev/null 2>&1 && bounded=(timeout 30)
+  "${bounded[@]+"${bounded[@]}"}" docker exec "$builder_container" df -Pk /var/lib/buildkit 2>/dev/null \
     | awk 'NR == 2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { print $2, $4 }'
 }
 filesystem_readable=true
@@ -128,7 +130,7 @@ read_builder_bytes() {
 }
 
 if [ "$filesystem_readable" = true ]; then
-  read -r filesystem_kb before_available_kb < <(read_disk)
+  read -r filesystem_kb before_available_kb < <(read_disk) || true
   [[ "$filesystem_kb" =~ ^[1-9][0-9]*$ ]] \
     || die "cannot determine the Docker filesystem size"
   [[ "$before_available_kb" =~ ^[0-9]+$ ]] \
@@ -162,6 +164,15 @@ floor_kb=$percent_floor_kb
 if [ "$minimum_floor_kb" -gt "$floor_kb" ]; then
   floor_kb=$minimum_floor_kb
 fi
+# ...capped where `ci-cache-prune` caps it, for the reason given there: a share
+# of a large, fairly full disk asks for more than this cache can free, and
+# would empty the builder after every packaging job to chase a figure about
+# the rest of the machine. Measured in the builder, that cap now matters on
+# every Linux runner, not only where the Docker root happened to be readable.
+ceiling_floor_kb=$((40 * 1024 * 1024))
+if [ "$floor_kb" -gt "$ceiling_floor_kb" ]; then
+  floor_kb=$ceiling_floor_kb
+fi
 # ...and never below what the next job is refused for not having.
 #
 # 20 % of the 117 GiB guest under `gha-lab1-plurx-heavy-01` is 23.4 GiB, and
@@ -193,7 +204,7 @@ fi
 
 after_bytes=$(read_builder_bytes)
 if [ "$filesystem_readable" = true ]; then
-  read -r _ after_available_kb < <(read_disk)
+  read -r _ after_available_kb < <(read_disk) || true
   [[ "$after_available_kb" =~ ^[0-9]+$ ]] \
     || die "cannot determine post-prune Docker filesystem free space"
 else
