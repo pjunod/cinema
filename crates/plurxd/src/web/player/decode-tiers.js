@@ -82,9 +82,16 @@ async function hlsHevcSampleEntries(claimedTiers, claimedPqTiers, injected){
     try{
       const ua=probe.userAgent===undefined?navigator.userAgent:probe.userAgent;
       const touchPoints=probe.maxTouchPoints===undefined?navigator.maxTouchPoints:probe.maxTouchPoints;
-      const qualified=/Macintosh/.test(ua)&&!(touchPoints>1)&&/Version\/27\.2(?:[. ]|$)/.test(ua)&&/Safari\//.test(ua);
-      // The qualified Safari build played the actual in-band HEVC HLS splice
-      // while reporting no support for standalone hev1 MP4.
+      // Safari 27.2 is the qualified floor: it played the actual in-band
+      // HEVC HLS splice while reporting no support for standalone hev1 MP4,
+      // so on native HLS neither canPlayType nor decodingInfo can authorize
+      // this claim and the observed release stands in for a probe. Later
+      // releases are claimed too. An exact pin silently withdrew HEVC HLS
+      // (and every processed Dolby Vision output) from each point update;
+      // a release that regresses the path now fails visibly instead.
+      const version=/Version\/(\d+)(?:\.(\d+))?/.exec(ua);
+      const major=version?parseInt(version[1],10):0, minor=version&&version[2]!==undefined?parseInt(version[2],10):0;
+      const qualified=/Macintosh/.test(ua)&&!(touchPoints>1)&&(major>27||(major===27&&minor>=2))&&/Safari\//.test(ua);
       const playable=video&&video.canPlayType("application/vnd.apple.mpegurl");
       return qualified&&summary.pq10&&playable?["hvc1","hev1"]:[];
     }catch(e){ return []; }
