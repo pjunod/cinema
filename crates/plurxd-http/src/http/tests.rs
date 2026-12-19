@@ -8940,6 +8940,19 @@ async fn failed_fragment_build(
     file: &plurx_core::domain::MediaFile,
     pipeline_digest: String,
 ) -> String {
+    failed_fragment_build_admitted_by(state, file, pipeline_digest, "internal:activity-test", None)
+        .await
+}
+
+/// [`failed_fragment_build`], admitted as `scope` records it: `analysis` with
+/// the analysis request's id, or `fragment-automatic:<node>`.
+async fn failed_fragment_build_admitted_by(
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    pipeline_digest: String,
+    scope: &str,
+    request_id: Option<&str>,
+) -> String {
     use plurx_core::store::background_jobs::{
         ClaimJob, ClaimOutcome, EnqueueJob, JobKind, JobPayload, JobRequest, JobSettlement,
         SettleJob,
@@ -8964,8 +8977,8 @@ async fn failed_fragment_build(
             not_before_ms: now_ms,
             now_ms,
             request: JobRequest {
-                scope: "internal:activity-test".into(),
-                request_id: id.clone(),
+                scope: scope.into(),
+                request_id: request_id.map_or_else(|| id.clone(), str::to_owned),
                 request_digest: "b".repeat(64),
                 consumer_kind: "analysis".into(),
                 consumer_ref: "analysis:test".into(),
@@ -9012,6 +9025,239 @@ async fn failed_fragment_build(
         .await
         .expect("fail"));
     id
+}
+
+/// The copy-video identity this test node builds for `file`, with its
+/// options, and the failed build an analysis request on `engine` targeting
+/// `target` admitted. The request itself is cancelled, as a retried one is.
+async fn failed_request_build(
+    app: &Router,
+    admin: &str,
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    engine: &str,
+    target: &str,
+) -> (String, String) {
+    let identities = crate::state::fragment_index_video_identity_options(
+        state.store.as_ref(),
+        file,
+        state.transcode.dv_strippable(),
+        state.transcode.dv_convert_enabled().await,
+    )
+    .await
+    .expect("identities");
+    let (video, identity) = identities[0].clone();
+    let now_ms = crate::state::clock_ms();
+    let original = state
+        .store
+        .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            component: "fragment_index".into(),
+            pipeline_version: engine.to_owned(),
+            video_identity: identity.clone(),
+            requested_generation: "generation-retry-test".into(),
+            priority: "normal".into(),
+            trigger: "admin".into(),
+            force_rebuild: false,
+            target_node_id: target.to_owned(),
+            not_before_ms: now_ms,
+            created_at_ms: now_ms,
+        })
+        .await
+        .expect("request");
+    let (status, body) = call(
+        app,
+        delete(
+            &format!("/api/v1/analysis/jobs/{}", original.request_id),
+            Some(admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let digest = crate::fragment_index_cluster::pipeline_digest(file, engine, video);
+    let failed = failed_fragment_build_admitted_by(
+        state,
+        file,
+        digest,
+        "analysis",
+        Some(&original.request_id),
+    )
+    .await;
+    (failed, identity)
+}
+
+/// The analysis request a fragment-build retry answered with.
+async fn retried_request(state: &AppState, body: &Value) -> plurx_core::store::AnalysisRequest {
+    state
+        .store
+        .analysis_request(body["analysis_request_id"].as_str().expect("successor id"))
+        .await
+        .expect("read successor")
+        .expect("successor")
+}
+
+/// AC-5: Retry of a failed analysis build reuses the request that admitted
+/// it (its engine, copy-video identity and live target) rather than
+/// re-deriving them on the serving node, and a repeat of the same click joins
+/// the first retry. When that request's target is no longer live, the retry
+/// goes to a live node running the engine that built the digest, never to a
+/// gone node where a forced row would sit unclaimed. Which node serves the
+/// page is covered with peers in `fragment_origin_tests`.
+#[tokio::test]
+async fn retry_of_an_analysis_build_reuses_its_request_on_a_live_target() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    assert!(
+        crate::ffmpeg::fragment_index_engine_is_current().await,
+        "this test needs the indexing engine (ffmpeg) to report this node's engine"
+    );
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let local = crate::ffmpeg::fragment_index_engine_digest().await;
+    let (failed, identity) =
+        failed_request_build(&app, &admin, &state, &file, &local, &state.node_id).await;
+    let click = uuid::Uuid::new_v4().to_string();
+    let retry = |job: &str, click: &str| {
+        post(
+            &format!("/api/v1/cluster/jobs/{job}/retry"),
+            Some(&admin),
+            json!({"request_id": click}),
+        )
+    };
+    let (status, body) = call(&app, retry(&failed, &click)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "accepted", "{body}");
+    let successor = retried_request(&state, &body).await;
+    assert_eq!(
+        (
+            successor.pipeline_version.as_str(),
+            successor.video_identity.as_str(),
+            successor.target_node_id.as_str(),
+            successor.force_rebuild,
+        ),
+        (
+            local.as_str(),
+            identity.as_str(),
+            state.node_id.as_str(),
+            true
+        ),
+        "the admitting request's pipeline and node: {successor:?}"
+    );
+    let (status, again) = call(&app, retry(&failed, &click)).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["outcome"], "existing", "{again}");
+    assert_eq!(again["analysis_request_id"], body["analysis_request_id"]);
+
+    // Cancel that retry so the forced slot is free, then retry a build whose
+    // request targeted a node that is gone.
+    let (status, cancelled) = call(
+        &app,
+        delete(
+            &format!(
+                "/api/v1/analysis/jobs/{}",
+                body["analysis_request_id"].as_str().expect("successor id")
+            ),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    let (orphaned, _) =
+        failed_request_build(&app, &admin, &state, &file, &local, "node-removed").await;
+    let (status, body) = call(&app, retry(&orphaned, &uuid::Uuid::new_v4().to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let successor = retried_request(&state, &body).await;
+    assert_eq!(
+        (
+            successor.pipeline_version.as_str(),
+            successor.target_node_id.as_str()
+        ),
+        (local.as_str(), state.node_id.as_str()),
+        "a live node, not the gone target: {successor:?}"
+    );
+}
+
+/// AC-5: an automatic build's retry keeps its recorded target and engine,
+/// and names the identity its digest was built for; a build whose pipeline no
+/// live engine produces is refused the same way on every node.
+#[tokio::test]
+async fn retry_of_an_automatic_build_keeps_its_target_and_refuses_a_retired_pipeline() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    assert!(
+        crate::ffmpeg::fragment_index_engine_is_current().await,
+        "this test needs the indexing engine (ffmpeg) to report this node's engine"
+    );
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let local = crate::ffmpeg::fragment_index_engine_digest().await;
+    let identities = crate::state::fragment_index_video_identity_options(
+        state.store.as_ref(),
+        &file,
+        state.transcode.dv_strippable(),
+        state.transcode.dv_convert_enabled().await,
+    )
+    .await
+    .expect("identities");
+    let (video, identity) = identities[0].clone();
+    let automatic = failed_fragment_build_admitted_by(
+        &state,
+        &file,
+        crate::fragment_index_cluster::pipeline_digest(&file, &local, video),
+        &format!("fragment-automatic:{}", state.node_id),
+        None,
+    )
+    .await;
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("/api/v1/cluster/jobs/{automatic}/retry"),
+            Some(&admin),
+            json!({"request_id": uuid::Uuid::new_v4().to_string()}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let successor = retried_request(&state, &body).await;
+    assert_eq!(
+        (
+            successor.pipeline_version.as_str(),
+            successor.video_identity.as_str(),
+            successor.target_node_id.as_str(),
+        ),
+        (local.as_str(), identity.as_str(), state.node_id.as_str()),
+        "{successor:?}"
+    );
+
+    let retired = failed_fragment_build(
+        &state,
+        &file,
+        crate::fragment_index_cluster::pipeline_digest(&file, &"f".repeat(64), video),
+    )
+    .await;
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("/api/v1/cluster/jobs/{retired}/retry"),
+            Some(&admin),
+            json!({"request_id": uuid::Uuid::new_v4().to_string()}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
 }
 
 fn overview_group<'a>(overview: &'a Value, id: &str) -> &'a Value {
