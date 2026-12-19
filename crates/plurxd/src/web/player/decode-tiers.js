@@ -1152,6 +1152,7 @@ async function decideForPlay(attempt){
     } else if(learned.action==='apply'){
       try{
         const ordinaryRange=decision.delivered_dynamic_range;
+        const ordinaryHdr10Plus=decision.delivered_hdr10plus??null;
         // Same selection: this replaces the decision above, so dropping it here
         // would hand the learned-limit transcode the policy default audio and
         // silently discard the viewer's choice on exactly the devices that need
@@ -1167,6 +1168,7 @@ async function decideForPlay(attempt){
         // The replaced decision was sessionless, so its range is the server's
         // answer for the source video that Original plays later.
         d2._sourceVideoRange=ordinaryRange||null;
+        d2._sourceVideoHdr10Plus=ordinaryHdr10Plus;
         decision=d2;
       }catch(e){
         if(!openIsCurrent()) return null;
@@ -1301,6 +1303,9 @@ function buildPlayer(attempt,decided,prepared){
     // grade, so otherwise the source's stays unknown.
     sourceVideoRange:decision._sourceVideoRange
       ??(decision.method!=='transcode'&&decision.delivered_dynamic_range||null),
+    // Its HDR10+ attribute comes from the same answer, so the two always agree.
+    sourceVideoHdr10Plus:decision._sourceVideoRange!=null?decision._sourceVideoHdr10Plus??null
+      :decision.method!=='transcode'?decision.delivered_hdr10plus??null:null,
     deliveredDvProfile:decision.delivered_dolby_vision_profile||null,
     deliveredHdr10Plus:decision.delivered_hdr10plus??null,
     playStartedAt:clickedAt, ttffMs:null, stalls:0, sessionId:null, streamId:null, health:null,
