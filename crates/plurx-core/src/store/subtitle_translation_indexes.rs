@@ -26,5 +26,6 @@ pub(crate) const LIVE_OPERATIONS_INDEX: &str = "CREATE INDEX live_subtitle_trans
 /// history. Other job kinds pay only the `WHERE` check on write.
 pub(crate) const JOB_OPERATION_INDEX: &str = "CREATE INDEX background_jobs_subtitle_operation ON background_jobs(COALESCE(json_extract(payload_json,'$.operation_id'),json_extract(payload_json,'$.recipe.operation_id')),state) WHERE kind IN ('subtitle_translation_prepare','subtitle_translation_range')";
 
-/// Both indexes, in migration order.
+/// Both indexes, in migration order, for the replicated install step.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const INDEXES: [&str; 2] = [LIVE_OPERATIONS_INDEX, JOB_OPERATION_INDEX];
