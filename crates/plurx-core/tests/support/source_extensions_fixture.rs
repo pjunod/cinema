@@ -1902,8 +1902,8 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 }
 
 /// Step v163 (unconfirmed AI subtitle source bindings) back to v162. Only a
-/// catalogue whose every binding is confirmed can rewind: an unconfirmed
-/// binding has no v162 form.
+/// catalogue whose every binding and core is confirmed can rewind: neither an
+/// unconfirmed binding nor an unproved core has a v162 form.
 fn rewind_confirmed_bindings_to_v162(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
@@ -1922,6 +1922,14 @@ fn rewind_confirmed_bindings_to_v162(conn: &rusqlite::Connection) {
         unconfirmed, 0,
         "unconfirmed source bindings cannot be discarded"
     );
+    let unproved: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM subtitle_translation_segments WHERE unproved_boot IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("unproved core rows");
+    assert_eq!(unproved, 0, "unproved cores cannot be discarded");
     conn.execute_batch(
         "DROP INDEX subtitle_translation_segments_unproved;
          ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_boot;

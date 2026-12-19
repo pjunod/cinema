@@ -360,7 +360,38 @@ pub(super) async fn bind<T: QueueSql>(
  (format!(r#"INSERT INTO subtitle_translation_source_bindings(operation_id,operation_epoch,node_id,boot_id,local_identity,source_sha256,source_proof_kind,verified_at_ms,unconfirmed)
  SELECT json_extract($1,'$.recipe.operation_id'),json_extract($1,'$.recipe.operation_epoch'),json_extract($1,'$.token.node_id'),json_extract($1,'$.token.boot_id'),json_extract($1,'$.local_identity'),json_extract($1,'$.recipe.source_sha256'),{RECIPE_PROOF},json_extract($1,'$.now_ms'),CASE WHEN json_extract($1,'$.unconfirmed') THEN 'bound' END WHERE {guard} AND EXISTS(SELECT 1 FROM subtitle_translation_assets a WHERE a.id=json_extract($1,'$.recipe.asset_id') AND a.operation_id=json_extract($1,'$.recipe.operation_id') AND a.retired_at_ms IS NULL AND a.source_sha256=json_extract($1,'$.recipe.source_sha256') AND {proved})
  ON CONFLICT(operation_id,operation_epoch,node_id) DO UPDATE SET boot_id=excluded.boot_id,local_identity=excluded.local_identity,source_sha256=excluded.source_sha256,source_proof_kind=excluded.source_proof_kind,verified_at_ms=excluded.verified_at_ms,
- unconfirmed=CASE WHEN excluded.unconfirmed IS NULL THEN NULL WHEN subtitle_translation_source_bindings.unconfirmed='published' THEN 'published' ELSE excluded.unconfirmed END"#),body.clone()),
+ unconfirmed=CASE WHEN excluded.unconfirmed IS NULL THEN NULL WHEN subtitle_translation_source_bindings.unconfirmed='published' THEN 'published'
+  WHEN subtitle_translation_source_bindings.unconfirmed IS NULL AND subtitle_translation_source_bindings.boot_id=excluded.boot_id
+   AND subtitle_translation_source_bindings.local_identity=excluded.local_identity AND subtitle_translation_source_bindings.source_sha256=excluded.source_sha256
+   AND subtitle_translation_source_bindings.source_proof_kind=excluded.source_proof_kind THEN NULL
+  ELSE excluded.unconfirmed END"#),body.clone()),
+ ]);
+    // A confirmed bind is this boot's own complete proof of the held object:
+    // it proves every core this boot published from that object unconfirmed,
+    // exactly as the background re-proof would.
+    let reproved = format!(
+        r#"s.asset_id=json_extract($1,'$.recipe.asset_id') AND s.unproved_node=json_extract($1,'$.token.node_id')
+ AND s.unproved_boot=json_extract($1,'$.token.boot_id') AND NOT json_extract($1,'$.unconfirmed') AND {guard}
+ AND EXISTS(SELECT 1 FROM subtitle_translation_source_bindings mine WHERE mine.operation_id=json_extract($1,'$.recipe.operation_id')
+  AND mine.operation_epoch=json_extract($1,'$.recipe.operation_epoch') AND mine.node_id=json_extract($1,'$.token.node_id')
+  AND mine.boot_id=json_extract($1,'$.token.boot_id') AND mine.local_identity=json_extract($1,'$.local_identity')
+  AND mine.source_sha256=json_extract($1,'$.recipe.source_sha256') AND mine.verified_at_ms=json_extract($1,'$.now_ms') AND mine.unconfirmed IS NULL)
+ AND NOT EXISTS(SELECT 1 FROM subtitle_translation_source_bindings other WHERE other.operation_id=json_extract($1,'$.recipe.operation_id')
+  AND other.node_id=json_extract($1,'$.token.node_id') AND other.boot_id=json_extract($1,'$.token.boot_id') AND other.unconfirmed IS NOT NULL
+  AND (other.local_identity!=json_extract($1,'$.local_identity') OR other.source_sha256!=json_extract($1,'$.recipe.source_sha256')))"#
+    );
+    statements.extend(
+        prove_cores(&reproved)
+            .into_iter()
+            .map(|sql| (sql, body.clone())),
+    );
+    statements.extend(vec![
+ // A binding never reads as confirmed while cores it published stay unproved.
+ (r#"UPDATE subtitle_translation_source_bindings SET unconfirmed='published'
+ WHERE operation_id=json_extract($1,'$.recipe.operation_id') AND operation_epoch=json_extract($1,'$.recipe.operation_epoch')
+ AND node_id=json_extract($1,'$.token.node_id') AND boot_id=json_extract($1,'$.token.boot_id') AND unconfirmed IS NULL
+ AND EXISTS(SELECT 1 FROM subtitle_translation_segments s WHERE s.asset_id=json_extract($1,'$.recipe.asset_id')
+  AND s.unproved_node=json_extract($1,'$.token.node_id') AND s.unproved_boot=json_extract($1,'$.token.boot_id'))"#.into(),body.clone()),
  (format!(r#"UPDATE subtitle_translation_operations AS op SET asset_id=json_extract($1,'$.recipe.asset_id'),
  profile_json=json(json_extract($1,'$.recipe.profile')),spoken_language=json_extract($1,'$.recipe.spoken_language'),
  {progress},view_revision=view_revision+1,updated_at_ms=json_extract($1,'$.now_ms')
@@ -553,6 +584,20 @@ fn retire_unproved(scope: &str) -> Vec<String> {
     ]
 }
 
+/// Prove the unproved cores `scope` selects (closing over the segment alias
+/// `s`): their marks clear and their asset's manifest revision moves, so a
+/// Shared reader, which never sees an unproved core, re-leases to see them.
+fn prove_cores(scope: &str) -> Vec<String> {
+    let proved = format!("s.unproved_boot IS NOT NULL AND {scope}");
+    vec![
+        format!(
+            r#"UPDATE subtitle_translation_assets AS a SET manifest_revision=manifest_revision+1
+ WHERE a.manifest_revision<9223372036854775807 AND EXISTS(SELECT 1 FROM subtitle_translation_segments s WHERE s.asset_id=a.id AND {proved})"#
+        ),
+        format!("UPDATE subtitle_translation_segments AS s SET unproved_node=NULL,unproved_boot=NULL WHERE {proved}"),
+    ]
+}
+
 /// Discard exactly the unproved cores `scope` selects: those a superseded or
 /// gone unconfirmed binding published. The asset, its key, its recorded
 /// digest and every proved core stay. For each affected asset, in one
@@ -667,15 +712,15 @@ pub(super) async fn confirm<T: QueueSql>(
         // Every core this boot published from the held object is proved:
         // the binding and its cores are confirmed together.
         format!("UPDATE subtitle_translation_source_bindings AS b SET unconfirmed=NULL WHERE {bound} AND {matched}"),
-        format!(
-            r#"UPDATE subtitle_translation_segments AS s SET unproved_node=NULL,unproved_boot=NULL WHERE {OWN_CORES} AND {matched}
+    ];
+    statements.extend(prove_cores(&format!(
+        r#"{OWN_CORES} AND {matched}
  AND NOT EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE b.operation_id=json_extract($1,'$.operation_id')
   AND b.node_id=s.unproved_node AND b.boot_id=s.unproved_boot AND b.source_sha256=json_extract($1,'$.revision_key')
   AND b.unconfirmed='published')"#
-        ),
-        super::subtitle_translation_tracks::store_inline(),
-        super::subtitle_translation_tracks::store_asset_reference(),
-    ];
+    )));
+    statements.push(super::subtitle_translation_tracks::store_inline());
+    statements.push(super::subtitle_translation_tracks::store_asset_reference());
     // Another digest: this node's source is not the asset's bytes, so nothing
     // of the asset survives and the operation re-proves in a new epoch.
     statements.extend(retire_unproved(&format!(

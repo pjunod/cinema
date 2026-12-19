@@ -3182,12 +3182,17 @@ impl HiqliteAuthStore {
                 .map_or(0, |elapsed| {
                     i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
                 });
+            // One transaction, so accounting, ranges and cores move together
+            // (a failed import is discarded with its incoming target anyway).
             let body = serde_json::json!({ "now_ms": now_ms }).to_string();
-            for sql in super::subtitle_translation_publication::discard_imported_unproved() {
-                self.client()
-                    .execute("import_sqlite_backup_inner", sql, params!(body.clone()))
-                    .await?;
-            }
+            super::background_jobs::QueueSql::queue_transaction(
+                self,
+                super::subtitle_translation_publication::discard_imported_unproved()
+                    .into_iter()
+                    .map(|sql| (sql, body.clone()))
+                    .collect(),
+            )
+            .await?;
         }
         if schema_version < super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
             // A read-only backup predates the SQLite migration that ended legacy

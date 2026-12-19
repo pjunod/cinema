@@ -176,6 +176,54 @@ async fn this_boot_bound(
     }))
 }
 
+/// Whether this boot's binding of the preparation's current epoch is a
+/// confirmed one for the held object `held` under `key`: the store keeps an
+/// unconfirmed bind onto that binding confirmed.
+async fn confirmed_here(
+    worker: &super::LocalWorker<'_>,
+    source: &JobPayload,
+    key: &str,
+    held: &runtime::VerifiedSource,
+) -> Result<bool, StoreError> {
+    let JobPayload::SubtitleTranslationPrepare {
+        operation_id,
+        operation_epoch,
+        ..
+    } = source
+    else {
+        return Ok(false);
+    };
+    let op = read(
+        worker.store.as_ref(),
+        TranslationQuery::Operation {
+            operation_id: operation_id.clone(),
+        },
+    )
+    .await?;
+    let Some(asset) = op.first().and_then(|op| op["asset_id"].as_str()) else {
+        return Ok(false);
+    };
+    let identity = artifacts::identity_key(held.identity());
+    let boot = worker.boot();
+    Ok(read(
+        worker.store.as_ref(),
+        TranslationQuery::SourceBinding {
+            asset_id: asset.into(),
+            node_id: boot.node_id.to_owned(),
+        },
+    )
+    .await?
+    .iter()
+    .any(|b| {
+        b["operation_id"] == operation_id.as_str()
+            && number(&b["operation_epoch"]) == Some(*operation_epoch)
+            && b["boot_id"] == boot.boot_id
+            && b["source_sha256"] == key
+            && b["local_identity"] == identity.as_str()
+            && b["unconfirmed"].is_null()
+    }))
+}
+
 /// Whether this node's current boot holds the source binding the store
 /// requires before it accepts this operation's published cues.
 async fn bound_this_boot(
@@ -939,8 +987,20 @@ pub(super) async fn execute(
                         // Ranges run at once under the asset's key; the
                         // re-proof confirms the binding or retires the asset.
                         worker.models.translation.adopt(&held, &key);
-                        enqueue_promotion(worker, &file, operation_id, &key, &held, Some(digest))
+                        // A fresh attestation of an object this boot already
+                        // proved (its cached proof missed the fence open's
+                        // deadline) stays confirmed: no second full hash.
+                        if !confirmed_here(worker, source, &key, &held).await? {
+                            enqueue_promotion(
+                                worker,
+                                &file,
+                                operation_id,
+                                &key,
+                                &held,
+                                Some(digest),
+                            )
                             .await?
+                        }
                     }
                     PrepareProof::Content | PrepareProof::Discarded => {}
                 }

@@ -480,7 +480,7 @@ pub(super) async fn pass(worker: &LocalWorker<'_>) -> Result<(), StoreError> {
     .filter_map(Promotable::parse)
     .collect();
     // A node binds one asset in several epochs; the rows of one asset are
-    // adjacent and one hash settles them all.
+    // adjacent, the current epoch's first, and one hash settles them all.
     let mut rows = rows;
     rows.dedup_by(|later, earlier| later.asset_id == earlier.asset_id);
     let now = Instant::now();

@@ -255,7 +255,7 @@ pub fn promotable_sql() -> String {
  AND op.stopped=0 AND op.state NOT IN ('failed','stopped') AND op.view_revision<9223372036854775807
  AND f.size=json_extract(a.source_json,'$.source_size') AND f.mtime=json_extract(a.source_json,'$.source_mtime') AND f.probe_json IS NOT NULL
  AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||json_extract($1,'$.node_id'))
- ORDER BY {demanded} DESC,a.id LIMIT 128"#
+ ORDER BY {demanded} DESC,a.id,op.operation_epoch=b.operation_epoch DESC LIMIT 128"#
     )
 }
 pub(super) async fn read<T: QueueSql>(

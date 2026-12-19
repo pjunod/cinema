@@ -5025,7 +5025,12 @@ async fn unconfirmed_bind_withholds_durable_products_until_the_re_proof_confirms
         .iter()
         .all(|(_, boot)| boot.as_deref() == Some(DEFAULT_BOOT)));
     assert_eq!(stored_tracks(&conn), 0, "no stored track while unconfirmed");
-    assert_eq!(shared_asset(&store, &recipe.asset_id, 21_000).await, 0);
+    let (state, _, starts) = shared_view(&store, &recipe.asset_id, 21_000).await;
+    assert_eq!(
+        state, "partial",
+        "an asset with unproved cores is never shared complete"
+    );
+    assert!(starts.is_empty(), "no unproved core is shared");
     assert!(store
         .get_file(1)
         .await
@@ -5370,7 +5375,10 @@ async fn stale_unconfirmed_bindings_never_block_and_a_superseded_boot_loses_only
             |row| row.get(0),
         )
         .expect("confirmed core size");
-    assert_eq!(shared_asset(&store, &other.asset_id, 31_000).await, 0);
+    // A grantee reads only the proved core and never a complete asset.
+    let (state, _, starts) = shared_view(&store, &other.asset_id, 31_000).await;
+    assert_eq!(state, "partial");
+    assert_eq!(starts, vec![0]);
 
     // That boot is superseded before its re-proof confirms: the node's next
     // boot sweeps it. Only the unproved cores go, and their ranges requeue.
@@ -5484,4 +5492,216 @@ async fn stale_unconfirmed_bindings_never_block_and_a_superseded_boot_loses_only
         .iter()
         .all(|(_, boot)| boot.is_none()));
     assert_eq!(shared_asset(&store, &other.asset_id, 36_000).await, 1);
+}
+
+/// What a Shared-caption grantee sees of `asset_id`: the asset's state and
+/// manifest revision, and the start of every core a fresh lease reads.
+async fn shared_view(store: &SqliteStore, asset_id: &str, now: i64) -> (String, String, Vec<i64>) {
+    use plurx_core::store::shared_caption_read::{
+        GrantCaptionPrincipal, GrantCaptionQuery, GrantCaptionRead,
+    };
+    let read = |query| GrantCaptionRead {
+        principal: GrantCaptionPrincipal {
+            grant_id: "00000000-0000-4000-8000-0000000000aa".into(),
+            binding_sha256: "9".repeat(64),
+            file_id: 1,
+        },
+        now_ms: now,
+        query,
+    };
+    let asset = store
+        .read_shared_captions(read(GrantCaptionQuery::Asset {
+            asset_id: asset_id.into(),
+        }))
+        .await
+        .expect("shared asset")
+        .remove(0);
+    let lease = store
+        .read_shared_captions(read(GrantCaptionQuery::AcquireLease {
+            asset_id: asset_id.into(),
+        }))
+        .await
+        .expect("shared lease")
+        .remove(0);
+    let window = store
+        .read_shared_captions(read(GrantCaptionQuery::Window {
+            asset_id: asset_id.into(),
+            lease_id: lease["lease_id"].as_str().expect("lease").into(),
+            position_ms: 0,
+        }))
+        .await
+        .expect("shared window");
+    for segment in &window {
+        // Every listed core's bytes are readable under the same lease.
+        assert_eq!(
+            store
+                .read_shared_captions(read(GrantCaptionQuery::Segment {
+                    asset_id: asset_id.into(),
+                    lease_id: lease["lease_id"].as_str().expect("lease").into(),
+                    segment_id: segment["segment_id"].as_str().expect("segment").into(),
+                }))
+                .await
+                .expect("shared segment")
+                .len(),
+            1
+        );
+    }
+    (
+        asset["state"].as_str().expect("state").to_owned(),
+        asset["manifest_revision"]
+            .as_str()
+            .expect("revision")
+            .to_owned(),
+        window
+            .iter()
+            .map(|segment| segment["start_ms"].as_i64().expect("start"))
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn unproved_cores_stay_private_and_this_boots_hashed_rebind_proves_them() {
+    use plurx_core::store::{subtitle_translation_read::TranslationQuery, MediaStore};
+    let (_dir, store, conn) = fixture();
+    let full = SourceProofKind::Sha256;
+    let key = "c".repeat(64);
+    let recipe = start_bound(&store, 0, "worker", DEFAULT_BOOT, full, &key, 1000).await;
+    let count = recipe.core_count();
+    assert!(count >= 3, "the fixture needs several cores");
+    let width = recipe.profile.core_ms as i64;
+    publish_cores(&store, &recipe, 0..1, "proved", 1100).await;
+    let job = reprepare(&store, &recipe.operation_id, "worker", NEW_BOOT, 2000, None).await;
+    assert!(bind_unconfirmed(&store, &job, full, &key, "worker-held", 2100).await);
+    publish_cores_on(&store, &recipe, 1..count - 1, "unproved", 2200, NEW_BOOT).await;
+    // A grantee reads the proved core only.
+    let (state, revision, starts) = shared_view(&store, &recipe.asset_id, 3000).await;
+    assert_eq!(state, "partial");
+    assert_eq!(starts, vec![0]);
+    let promotable = |now| {
+        read_as_service(
+            &store,
+            now,
+            TranslationQuery::Promotable {
+                node_id: "worker".into(),
+                boot_id: NEW_BOOT.into(),
+            },
+        )
+    };
+    assert_eq!(promotable(3000).await.len(), 1, "the re-proof is queued");
+
+    // A viewer re-opens on the same boot, whose cached proof already holds
+    // the digest: the confirmed rebind proves this boot's cores at once.
+    let job = reprepare(&store, &recipe.operation_id, "worker", NEW_BOOT, 4000, None).await;
+    let (bound, _) = bind_proof(&store, &job, full, &key, "worker-held", 4100).await;
+    assert!(bound);
+    assert_eq!(
+        marks(&conn, &recipe.operation_id),
+        vec![("worker".into(), NEW_BOOT.into(), None)]
+    );
+    assert!(cores(&conn, &recipe.asset_id)
+        .iter()
+        .all(|(_, boot)| boot.is_none()));
+    assert!(
+        promotable(4200).await.is_empty(),
+        "nothing left to re-prove"
+    );
+    let (_, after, starts) = shared_view(&store, &recipe.asset_id, 4200).await;
+    assert!(after.parse::<i64>().expect("revision") > revision.parse::<i64>().expect("revision"));
+    assert_eq!(
+        starts,
+        (0..count - 1).map(|core| core * width).collect::<Vec<_>>()
+    );
+
+    // A fresh attestation of the same held object on this boot (its cached
+    // proof missed a deadline) stays confirmed and queues no second hash.
+    let job = reprepare(&store, &recipe.operation_id, "worker", NEW_BOOT, 5000, None).await;
+    assert!(bind_unconfirmed(&store, &job, full, &key, "worker-held", 5100).await);
+    assert_eq!(
+        marks(&conn, &recipe.operation_id),
+        vec![("worker".into(), NEW_BOOT.into(), None)]
+    );
+    assert!(promotable(5200).await.is_empty());
+    // The finish under that binding is proved and stored.
+    publish_cores_on(&store, &recipe, count - 1..count, "last", 5300, NEW_BOOT).await;
+    assert_eq!(
+        operation_row(&store, &recipe.operation_id, 5400).await["state"],
+        "complete"
+    );
+    assert_eq!(
+        shared_view(&store, &recipe.asset_id, 5400).await.0,
+        "complete"
+    );
+    assert!(store
+        .get_file(1)
+        .await
+        .expect("file")
+        .expect("current file")
+        .downloaded_subtitle(0)
+        .is_some());
+}
+
+#[tokio::test]
+async fn a_removed_nodes_unproved_cores_go_by_sweep_or_bind_and_a_live_ones_stay() {
+    use plurx_core::store::subtitle_translation_publication::DiscardProvisionalSources;
+    let (_dir, store, conn) = fixture();
+    let full = SourceProofKind::Sha256;
+    let key = "5".repeat(64);
+    let recipe = start_bound(&store, 0, "worker", DEFAULT_BOOT, full, &key, 1000).await;
+    assert!(recipe.core_count() >= 3, "the fixture needs several cores");
+    publish_cores(&store, &recipe, 0..2, "proved", 1100).await;
+    // The peer published core 1 under its unconfirmed binding.
+    let peer_marks = |core: i64| {
+        conn.execute(
+            "UPDATE subtitle_translation_segments SET unproved_node='peer',unproved_boot=?2 WHERE asset_id=?1 AND core_index=?3",
+            rusqlite::params![recipe.asset_id, NEW_BOOT, core],
+        )
+        .expect("peer's unproved core")
+    };
+    peer_marks(1);
+    let sweep = |boot: &'static str, now| {
+        store.discard_provisional_translation_sources(DiscardProvisionalSources {
+            node_id: "worker".into(),
+            boot_id: boot.into(),
+            asset_id: None,
+            now_ms: now,
+        })
+    };
+    // The peer may still be running and confirm: nothing of it goes.
+    sweep(OLD_BOOT, 2000).await.expect("sweep");
+    let job = reprepare(&store, &recipe.operation_id, "worker", OLD_BOOT, 2100, None).await;
+    let (bound, _) = bind_proof(&store, &job, full, &key, "worker-old", 2200).await;
+    assert!(bound);
+    assert_eq!(
+        cores(&conn, &recipe.asset_id),
+        vec![(0, None), (1, Some(NEW_BOOT.into()))]
+    );
+
+    // Removed, it can never confirm: a boot-wide sweep discards its core.
+    conn.execute(
+        "INSERT INTO settings(key,value) VALUES('internal.cluster_job_owner_removed.peer','1')",
+        [],
+    )
+    .expect("peer removed");
+    sweep(OLD_BOOT, 3000).await.expect("sweep");
+    assert_eq!(cores(&conn, &recipe.asset_id), vec![(0, None)]);
+    assert!(!retired(&conn, &recipe.asset_id));
+    assert_eq!(
+        operation_row(&store, &recipe.operation_id, 3100).await["state"],
+        "partial"
+    );
+    // A preparation's bind discards a removed node's cores the same way.
+    peer_marks(0);
+    let job = reprepare(
+        &store,
+        &recipe.operation_id,
+        "worker",
+        DEFAULT_BOOT,
+        4000,
+        None,
+    )
+    .await;
+    let (bound, _) = bind_proof(&store, &job, full, &key, "worker-default", 4100).await;
+    assert!(bound);
+    assert!(cores(&conn, &recipe.asset_id).is_empty());
+    assert!(!retired(&conn, &recipe.asset_id));
 }
