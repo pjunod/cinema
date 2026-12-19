@@ -4733,21 +4733,47 @@ final class PlayerController: ObservableObject {
                     // on the refused claim. Exactly one retry, only for a bound
                     // attempt, and only for the status that means "that
                     // predecessor is not a thing I can step down from".
-                    guard let unbound = Self.unboundStallRetry(
-                        for: body,
-                        after: createError
-                    ) else { throw createError }
-                    // The unbound re-post is a create like any other, so it
-                    // gets the same "still building" ladder: a predecessor that
-                    // went away and a node that is still starting are two
-                    // different answers and the second one is worth waiting for.
-                    hls = try await createRetryingNotYet(
-                        model: model,
-                        file: requestedFile,
-                        body: unbound,
-                        lifecycle: lifecycle,
-                        generation: generation
-                    )
+                    if var stale = Self.staleCandidateRetry(for: body, after: createError,
+                                                             routeReopen: intent.isRouteReopen) {
+                        // The server no longer has the candidate this reopen
+                        // named (its build or catalog changed under the
+                        // playback). Ask once more as unnamed Auto, which the
+                        // server plans from the source: one retry, never a raw
+                        // 409. The client's Auto state changes only once that
+                        // create succeeds, so a failed retry restores exactly
+                        // what was there.
+                        let revision = min(autoRecipeRevision + 1, 9_007_199_254_740_991)
+                        stale.intent?.recipeRevision = revision
+                        hls = try await createRetryingNotYet(
+                            model: model,
+                            file: requestedFile,
+                            body: stale,
+                            lifecycle: lifecycle,
+                            generation: generation,
+                            recoveryLinkReceipt: recoveryCause?.receiptForRequest(
+                                previous: stale.previousSessionId, candidate: nil, cause: stale.reopenReason)
+                        )
+                        autoRecipeRevision = revision
+                        autoEnvelopeSelection = stale.intent?.selection
+                        autoActiveCandidateId = nil
+                        refreshAutoCatalogForViewerRecipe()
+                    } else {
+                        guard let unbound = Self.unboundStallRetry(
+                            for: body,
+                            after: createError
+                        ) else { throw createError }
+                        // The unbound re-post is a create like any other, so it
+                        // gets the same "still building" ladder: a predecessor that
+                        // went away and a node that is still starting are two
+                        // different answers and the second one is worth waiting for.
+                        hls = try await createRetryingNotYet(
+                            model: model,
+                            file: requestedFile,
+                            body: unbound,
+                            lifecycle: lifecycle,
+                            generation: generation
+                        )
+                    }
                 }
             } catch {
                 // A superseded attempt must not report its own failure over
@@ -6437,6 +6463,41 @@ final class PlayerController: ObservableObject {
         retry.reopenReason = nil
         // The refused claim consumed the old identity: replaying it returns
         // the same refusal rather than a session.
+        retry.requestId = UUID().uuidString
+        return retry
+    }
+
+    /// Refusals that mean "the candidate you named is not one I have", which a
+    /// server answers when its catalog changed under a playback (a new build,
+    /// or a node that restarted with different encoders).
+    nonisolated static let staleCandidateCodes: Set<String> = [
+        "candidate_identity_absent", "candidate_recipe_unavailable", "candidate_decoder_incompatible",
+    ]
+
+    /// The unnamed-Auto body to re-post when the server refuses a named Auto
+    /// candidate as stale, or `nil` when this failure is not that case. Only
+    /// a named Auto choice is replanned: Original and manual qualities are
+    /// the viewer's own and stay with the existing restore-and-surface path.
+    /// An Auto route switch is never replanned here either: its incumbent is
+    /// still playing, and swapping to a rung the Auto policy did not choose
+    /// would be a change of its own. Keeping the incumbent is the answer there.
+    /// The retry keeps any stall binding; a refused binding after it surfaces
+    /// through the existing path rather than chaining a second retry.
+    nonisolated static func staleCandidateRetry(
+        for body: CreateSessionRequest,
+        after error: Error,
+        routeReopen: Bool
+    ) -> CreateSessionRequest? {
+        guard !routeReopen,
+              case .autoCandidate? = body.intent?.selection.quality,
+              let failure = error as? APIError, failure.httpStatus == 409,
+              let code = failure.refusalCode, staleCandidateCodes.contains(code)
+        else { return nil }
+        var retry = body
+        retry.intent?.selection.quality = .auto
+        // The height came from the named candidate; unnamed Auto lets the
+        // server resolve it again from the source.
+        retry.height = nil
         retry.requestId = UUID().uuidString
         return retry
     }
