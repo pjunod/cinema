@@ -1247,8 +1247,11 @@ def run_shard_tests(plan, archive, index, count, threads, test_tmp):
         results[crate] = {"passed": sorted(t for t, o in mine.items() if o == "PASS"),
                           "failed": sorted(t for t, o in mine.items() if o == "FAIL"),
                           "skipped": sorted(t for t, o in mine.items() if o == "SKIP")}
+    # run_shard checked these bytes against the plan before any test ran; the receipt names the
+    # digest so the verdict can hold it to the plan it reads itself.
     receipt = {"schema": SCHEMA, "producer": "validation.rust_units", "run": plan["run"],
                "index": index, "shards": count, "head": plan["head"],
+               "archive": plan["archive"]["sha256"],
                "job": JOB_SHARD.format(index=index), "results": results}
     write_json(STATE / "shard" / "receipt.json", receipt)
     failed = sum(len(r["failed"]) for r in results.values())
@@ -1267,15 +1270,21 @@ def collect(plan, receipts):
 
     Complete means one receipt per shard and every planned test exactly once
     with a non-skipped outcome. Failed outcomes remain visible to the gate.
-    Integrity problems (a receipt from another plan, a test in two shards)
-    raise; a missing shard or test is returned so the passes that did run can
-    still be published.
+    Integrity problems (a receipt from another plan or archive, a test in two
+    shards) raise; a missing shard or test is returned so the passes that did
+    run can still be published.
     """
+    stated = plan.get("archive")
+    require(isinstance(stated, dict) and isinstance(stated.get("sha256"), str)
+            and HEX64.fullmatch(stated["sha256"]), "the plan does not state its archive's size and SHA-256")
     by_index = {}
     for receipt in receipts:
         require(receipt.get("schema") == SCHEMA and receipt.get("run") == plan["run"]
                 and receipt.get("shards") == plan["shards"] and receipt.get("head") == plan["head"],
                 "a shard receipt belongs to another plan")
+        require(receipt.get("archive") == stated["sha256"],
+                f"shard {receipt.get('index')} ran from archive {receipt.get('archive')}; "
+                f"the plan states {stated['sha256']}")
         index = receipt.get("index")
         require(index not in by_index, f"two receipts for shard {index}")
         by_index[index] = receipt

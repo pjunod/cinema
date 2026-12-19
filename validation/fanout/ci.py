@@ -124,6 +124,8 @@ def receipt(plan, outcomes):
                           "skipped": sorted(t for t, o in mine.items() if o == "SKIP")}
     return {"schema": rust_units.SCHEMA, "producer": "validation.fanout.ci", "run": plan["run"],
             "index": 1, "shards": plan["shards"], "head": plan["head"],
+            # Run.upload checked the archive against the plan before anything reached S3.
+            "archive": plan["archive"]["sha256"],
             "job": rust_units.JOB_SHARD.format(index=1), "results": results}
 
 

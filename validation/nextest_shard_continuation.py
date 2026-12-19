@@ -223,11 +223,14 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # rust_units.py and rust-units.yml re-reviewed for the archive statement
 # (docs/ci/RUST-UNIT-BURST.md section 1): `plan` takes the archive it listed and
 # writes its size and SHA-256 into plan.json, and a shard (and the fan-out job)
-# refuses an archive the plan does not state before it runs anything. The
+# refuses an archive the plan does not state before it runs anything. A shard
+# receipt names the digest it checked as `archive`, and the verdict's census
+# refuses a receipt whose digest is not the one its own plan states. The
 # workflow only passes `--archive` to the plan step (compile.yml's development
 # check does the same for `devcheck-plan`). No select, build, shard,
 # verdict or report command, image or bound changes, and the plan's other
-# fields are as before (`archive` is accepted beside `executor` below).
+# fields are as before (`archive` is accepted beside `executor` below, and in
+# a shard receipt beside its other fields).
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '0ca8eda8814be345abc1104d9cdcb8592edbea8928a3e031fbfc6e2047cfd08e',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
@@ -237,7 +240,7 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': 'c0a8e618ba9706c5a2a33b62dc42245ee8b8123fd7306ae4257f096365846617'}
+ 'validation/rust_units.py': '7e8d7c5dd269a8c351df76511385a02bdd075c1208e662cd13d048c6d4418c9b'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
@@ -757,7 +760,7 @@ def authenticate_observed(api, record, repository, prior, run_id, selected, *, c
         name = f'rust-units-shard-{run_id}-{index}'
         r.require(meta['run_id'] == run_id and meta['name'] == name, 'Foreign shard JSON artifact')
         shard = artifact(api, meta, 'receipt.json')
-        r.require(set(shard) == {'schema', 'producer', 'run', 'index', 'shards', 'head', 'job', 'results'},
+        r.require(set(shard) == {'schema', 'producer', 'run', 'index', 'shards', 'head', 'archive', 'job', 'results'},
                   'Unknown original nextest shard fields')
         job = auth.job(run_id, units.JOB_SHARD.format(index=index), {'success', 'failure'}, 'shard')
         r.require(shard['producer'] == 'validation.rust_units' and shard['job'] == units.JOB_SHARD.format(index=index)

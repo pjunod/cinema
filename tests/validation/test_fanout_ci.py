@@ -73,13 +73,15 @@ class EvidenceTest(unittest.TestCase):
 class ReceiptTest(unittest.TestCase):
     def plan(self):
         return {"schema": ru.SCHEMA, "run": 7, "head": "h" * 40, "base": "b" * 40, "shards": 1,
-                "executor": "fanout",
+                "executor": "fanout", "archive": {"bytes": 5, "sha256": "d" * 64},
                 "crates": {"app": {"remaining": [A, B], "serial": [], "adopted": []},
                            "core": {"remaining": [C], "serial": [], "adopted": []}}}
 
     def test_the_receipt_is_the_one_the_verdict_collects(self):
         plan = self.plan()
-        outcome, problems = ru.collect(plan, [ci.receipt(plan, {A: "PASS", B: "FAIL", C: "PASS"})])
+        made = ci.receipt(plan, {A: "PASS", B: "FAIL", C: "PASS"})
+        self.assertEqual(made["archive"], "d" * 64)
+        outcome, problems = ru.collect(plan, [made])
         self.assertEqual(problems, [])
         self.assertEqual(outcome, {A: "passed", B: "failed", C: "passed"})
 

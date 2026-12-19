@@ -681,7 +681,8 @@ class DevelopmentCheckPlanTests(unittest.TestCase):
         self.assertEqual(plan["crates"]["app"]["remaining"], ["app t::a"])
         self.assertEqual(plan["crates"]["app"]["serial"], [])
         self.assertEqual(plan["crates"]["app"]["listing"]["count"], 4)
-        receipt = {"schema": 1, "run": 9, "head": "a" * 40, "shards": 1, "index": 1,
+        plan["archive"] = {"bytes": 7, "sha256": "d" * 64}
+        receipt = {"schema": 1, "run": 9, "head": "a" * 40, "shards": 1, "index": 1, "archive": "d" * 64,
                    "results": {"app": {"passed": ["app t::a"], "failed": [], "skipped": []}}}
         outcome, problems = ru.collect(plan, [receipt])
         made = ru.crate_receipt(plan, "app", outcome, 9, ru.JOB_COMPILE, [ru.JOB_COMPILE])
@@ -873,7 +874,8 @@ class PlanTests(unittest.TestCase):
         required = plan["crates"]["app"]["remaining"] + plan["crates"]["app"]["serial"]
         self.assertNotIn("app other::ignored", required)
         self.assertIn("app slow::one", required)
-        receipt = {"schema": 1, "run": 5, "head": plan["head"], "shards": 1, "index": 1,
+        plan["archive"] = {"bytes": 7, "sha256": "d" * 64}
+        receipt = {"schema": 1, "run": 5, "head": plan["head"], "shards": 1, "index": 1, "archive": "d" * 64,
                    "results": {"app": {"passed": required, "failed": [], "skipped": []}}}
         outcome, problems = ru.collect(plan, [receipt])
         self.assertEqual(problems, [])
@@ -959,12 +961,13 @@ class PlanTests(unittest.TestCase):
 
 
 class VerdictTests(unittest.TestCase):
-    plan = {"run": 9, "shards": 2, "head": "a" * 40, "base": "b" * 40, "crates": {
+    plan = {"run": 9, "shards": 2, "head": "a" * 40, "base": "b" * 40,
+            "archive": {"bytes": 7, "sha256": "d" * 64}, "crates": {
         "app": {"key": "1" * 64, "listing": {"count": 3, "sha256": "2" * 64}, "adopted": [],
                 "remaining": ["app t::a", "app t::b"], "serial": ["app s::c"]}}}
 
     def receipt(self, index, passed=(), failed=()):
-        return {"schema": 1, "run": 9, "shards": 2, "head": "a" * 40, "index": index,
+        return {"schema": 1, "run": 9, "shards": 2, "head": "a" * 40, "index": index, "archive": "d" * 64,
                 "results": {"app": {"passed": list(passed), "failed": list(failed), "skipped": []}}}
 
     def test_complete_coverage_has_no_problems(self):
@@ -1001,6 +1004,21 @@ class VerdictTests(unittest.TestCase):
     def test_a_test_run_twice_is_an_integrity_failure(self):
         with self.assertRaises(ru.UnitsError):
             ru.collect(self.plan, [self.receipt(1, ["app t::a"]), self.receipt(2, ["app t::a"])])
+
+    def test_a_receipt_is_held_to_the_archive_the_verdicts_plan_states(self):
+        """A shard that ran another archive (a re-run archive job replaced it) is not this plan's."""
+        other = self.receipt(2, ["app t::b"])
+        for archive in ("e" * 64, None):
+            with self.subTest(archive=archive):
+                other["archive"] = archive
+                with self.assertRaisesRegex(ru.UnitsError, "ran from archive"):
+                    ru.collect(self.plan, [self.receipt(1, ["app t::a", "app s::c"]), other])
+        del other["archive"]
+        with self.assertRaisesRegex(ru.UnitsError, "ran from archive"):
+            ru.collect(self.plan, [self.receipt(1, ["app t::a", "app s::c"]), other])
+        unstated = {key: value for key, value in self.plan.items() if key != "archive"}
+        with self.assertRaisesRegex(ru.UnitsError, "does not state its archive"):
+            ru.collect(unstated, [self.receipt(1, ["app t::a", "app s::c"])])
 
     def shard_forge(self, logs, statuses=None, job="shard"):
         """The forge as the verdict sees its own run: shard jobs by index, and their logs."""
@@ -1834,6 +1852,7 @@ class TestDiskTests(unittest.TestCase):
 
     def test_shards_slice_the_plan_and_ask_nextest_for_its_event_stream(self):
         plan = {"run": 9, "head": "a" * 40, "filters": ["all()"], "serial_filters": ["test(=s::c)"],
+                "archive": {"bytes": 7, "sha256": "d" * 64},
                 "crates": {"app": {"remaining": ["app t::a"], "serial": ["app s::c"]}}}
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(ru, "STATE", Path(directory)), \
                 mock.patch.object(ru, "EXTRACT", Path(directory, "extract")), \
@@ -1841,6 +1860,9 @@ class TestDiskTests(unittest.TestCase):
                 mock.patch.object(ru, "run_nextest", return_value=(0, {})) as nextest, \
                 mock.patch("sys.stdout", io.StringIO()):
             ru.run_shard_tests(plan, "archive.tar.zst", 1, 3, 2, Path(directory))
+            receipt = json.loads(Path(directory, "shard", "receipt.json").read_text())
+        # The receipt names the digest run_shard checked, for the verdict to hold to its plan.
+        self.assertEqual(receipt["archive"], "d" * 64)
         partition, serial = [call.args[0] for call in nextest.call_args_list]
         self.assertEqual(partition[partition.index("--partition") + 1], "slice:1/3")
         self.assertNotIn("--partition", serial)
