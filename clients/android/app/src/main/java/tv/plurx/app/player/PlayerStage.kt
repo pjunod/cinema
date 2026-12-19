@@ -327,5 +327,20 @@ internal fun PlayerStage.transportScale(width: Dp, height: Dp): Float {
 }
 
 /** A skip button's size at [scale]: 48 dp at 1, 68 dp at [TransportMaxScale]. */
+/**
+ * The transport buttons' row as `TransportButtons` draws them: four skips,
+ * play and four gaps, or with [compact] only the ±10 s skips, play and two gaps.
+ */
+internal fun transportButtonsWidth(scale: Float, compact: Boolean = false): Dp =
+    if (compact) transportSkipSize(scale) * 2 + 56.dp * scale + 8.dp * scale * 2
+    else transportSkipSize(scale) * 4 + 56.dp * scale + 8.dp * scale * 4
+
+/**
+ * Whether a buttons row [width] wide must leave out the ±30 s skips: when the
+ * four skips, play and [sides] 48 dp options beside them do not fit across it.
+ */
+internal fun transportCompact(width: Dp, sides: Int): Boolean =
+    width < transportButtonsWidth(1f) + DockTarget * sides
+
 internal fun transportSkipSize(scale: Float): Dp =
     48.dp + 20.dp * ((scale - 1f) / (TransportMaxScale - 1f)).coerceIn(0f, 1f)

@@ -2864,6 +2864,13 @@
   content:""; display:block; width:5px; height:5px; margin:3px auto -6px;
   border-radius:50%; background:var(--accent)}
 [data-layout=theater] .th-top .spacer{flex:1}
+/* The status pill may shrink, as in the classic header: at its full text
+   width it took the search field's room and then pushed the account controls
+   off this fixed bar (a long title did so at any desktop width). The text
+   stays whole in the DOM; only its paint is ellipsized. The navigation is left
+   to wrap as before: holding it rigid overflowed the bar at tablet widths. */
+[data-layout=theater] .th-top .activity,[data-layout=meridian] .md-top .activity{min-width:0;overflow:hidden}
+[data-layout=theater] .th-top .activity .activitytext,[data-layout=meridian] .md-top .activity .activitytext{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 [data-layout=theater] .th-top .search{
   max-width:210px;
   background:color-mix(in srgb, var(--panel2) 72%, transparent);

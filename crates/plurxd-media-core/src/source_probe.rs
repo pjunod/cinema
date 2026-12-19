@@ -267,6 +267,49 @@ async fn prioritized_enhancement_page(
     Ok(jobs)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadTurn {
+    Levels,
+    Audio,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ReadTurn {
+    fn other(self) -> Self {
+        match self {
+            Self::Levels => Self::Audio,
+            Self::Audio => Self::Levels,
+        }
+    }
+
+    /// Both readers share one preemptible slot. A failed attempt leaves
+    /// the other reader a chance this tick. Only a start spends a turn.
+    fn attempts(self, busy: bool) -> impl Iterator<Item = Self> {
+        [self, self.other()]
+            .into_iter()
+            .take(if busy { 0 } else { 2 })
+    }
+
+    fn started<T, E: std::fmt::Display>(
+        &mut self,
+        reader: Self,
+        result: Result<Option<T>, E>,
+    ) -> Option<T> {
+        match result {
+            Ok(Some(task)) => {
+                *self = reader.other();
+                Some(task)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, ?reader, "maintenance read demand unavailable");
+                None
+            }
+        }
+    }
+}
+
 pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     #[cfg(target_os = "linux")]
     title_work::initialize_native_fel_backend(&state).await;
@@ -307,7 +350,9 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     let mut hdr10plus: Option<hdr10plus_work::Hdr10PlusTask> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut hdr10plus_after = 0;
-    // The audio equivalence pass shares that lane, after the levels pass.
+    // Start with DV levels, then give the other reader first refusal.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut read_turn = ReadTurn::Levels;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut equivalence_cursor = equivalence_work::Cursor::default();
     #[cfg(target_os = "linux")]
@@ -640,16 +685,19 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     Err(error) => tracing::warn!(%error, "F+ demand unavailable"),
                 }
             }
-            if title.is_none() && refit.is_none() && levels.is_none() {
-                match levels_work::LevelsTask::start(&state, &mut levels_after, &boot).await {
-                    Ok(work) => levels = work,
-                    Err(error) => tracing::warn!(%error, "DV levels demand unavailable"),
-                }
-            }
-            if title.is_none() && refit.is_none() && levels.is_none() {
-                match equivalence_work::start(&state, &mut equivalence_cursor, &boot).await {
-                    Ok(work) => levels = work,
-                    Err(error) => tracing::warn!(%error, "audio equivalence demand unavailable"),
+            let busy = title.is_some() || refit.is_some() || levels.is_some();
+            for reader in read_turn.attempts(busy) {
+                let result = match reader {
+                    ReadTurn::Levels => {
+                        levels_work::LevelsTask::start(&state, &mut levels_after, &boot).await
+                    }
+                    ReadTurn::Audio => {
+                        equivalence_work::start(&state, &mut equivalence_cursor, &boot).await
+                    }
+                };
+                if let Some(task) = read_turn.started(reader, result) {
+                    levels = Some(task);
+                    break;
                 }
             }
             if title.is_none() && refit.is_none() && levels.is_none() && hdr10plus.is_none() {
@@ -1671,6 +1719,50 @@ pub use title_work::tests as title_daemon_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn audio_and_levels_alternate_only_on_started_reads() {
+        use ReadTurn::{Audio, Levels};
+        let mut turn = Levels;
+        for expected in [Levels, Audio, Levels, Audio] {
+            let mut attempts = turn.attempts(false);
+            let first = attempts.next().expect("first reader");
+            assert_eq!(first, expected);
+            assert_eq!(
+                turn.started(first, Ok::<_, &str>(Some(first))),
+                Some(expected)
+            );
+        }
+        for blocked in [Levels, Audio] {
+            turn = blocked;
+            let order = turn.attempts(false).collect::<Vec<_>>();
+            assert_eq!(order, [blocked, blocked.other()]);
+            assert_eq!(turn.started::<u8, &str>(blocked, Ok(None)), None);
+            assert_eq!(turn.started::<u8, _>(blocked, Err("unavailable")), None);
+            assert_eq!(turn, blocked);
+            assert_eq!(turn.started(order[1], Ok::<_, &str>(Some(1))), Some(1));
+            assert_eq!(turn, blocked);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_busy_probe_lane_never_dispatches_or_spends_a_read_turn() {
+        for turn in [ReadTurn::Audio, ReadTurn::Levels] {
+            assert_eq!(turn.attempts(true).next(), None);
+            assert_eq!(turn.attempts(false).next(), Some(turn));
+        }
+    }
+
+    #[test]
+    fn probe_loop_can_be_spawned_by_the_http_server() {
+        fn spawnable<F: std::future::Future<Output = ()> + Send + 'static>(
+            _: impl FnOnce(ProbeDeps, CancellationToken) -> F,
+        ) {
+        }
+        spawnable(run);
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

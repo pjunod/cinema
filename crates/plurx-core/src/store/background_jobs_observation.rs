@@ -166,16 +166,31 @@ pub struct JobLabel {
     pub library: Option<String>,
 }
 
-pub(super) const LABELS_SQL: &str = r#"
+// The artifact table has a STRICT TEXT primary key. Slice the candidate
+// suffix as bytes in the database's encoding so the seek preserves NULs.
+// Keep the full URI match as the final condition.
+macro_rules! fragment_hydration_artifact_join {
+    () => {
+        r#"LEFT JOIN cluster_fragment_index_artifacts artifact ON job.kind = 'artifact_hydrate'
+    AND artifact.cache_key = CAST(substr(CAST(json_extract(job.payload_json, '$.artifact_key') AS BLOB),
+      length(CAST('fragment:' AS BLOB)) + 1) AS TEXT)
+    AND 'fragment:' || artifact.cache_key = json_extract(job.payload_json, '$.artifact_key')"#
+    };
+}
+
+pub(super) const LABELS_SQL: &str = concat!(
+    r#"
 SELECT json_object('id', job.id, 'title', item.title, 'library', library.name) AS result_json
 FROM json_each($1, '$.ids') requested JOIN background_jobs job ON job.id = requested.value
-LEFT JOIN cluster_fragment_index_artifacts artifact ON job.kind = 'artifact_hydrate'
-    AND 'fragment:' || artifact.cache_key = json_extract(job.payload_json, '$.artifact_key')
+"#,
+    fragment_hydration_artifact_join!(),
+    r#"
 LEFT JOIN files file ON file.id = COALESCE(json_extract(job.payload_json, '$.file_id'), artifact.file_id)
 LEFT JOIN items item ON item.id = file.item_id
 LEFT JOIN libraries library ON library.id = COALESCE(item.library_id, json_extract(job.payload_json, '$.library_id'))
 ORDER BY job.id
-"#;
+"#
+);
 
 /// Closed metric labels: persisted unknown kinds never become labels.
 pub const JOB_METRIC_KINDS: [&str; 27] = [
@@ -404,8 +419,10 @@ impl GroupState {
 /// True while new work of kind `$kind` is declined at admission: its group,
 /// or all background work, is draining. Over the admission body `$body`.
 /// Only an admission that would create a job asks (joining live work is not
-/// new work), and a request a viewer waits on (urgent priority, or a playback
-/// consumer) is never declined, as a pause never holds one up.
+/// new work), and a request a viewer waits on (urgent priority, a playback
+/// consumer, or an admission marked `viewer_waited` because a viewer asked
+/// for it and attaches its waiter after) is never declined, as a pause never
+/// holds one up.
 macro_rules! job_draining_sql {
     ($body:literal, $kind:literal) => {
         concat!(
@@ -1396,8 +1413,7 @@ pub(super) fn job_list_sql(state: Option<JobListState>, front: &str, run_filters
   SELECT job.*, {front} AS x_front, item.title AS x_title, library.name AS x_library, item.id AS x_item_id,
     {group} AS x_group, {REQUESTED_BY_SQL} AS x_by, {blocked} AS x_blocked, {WAITING_ON_SQL} AS x_waiting_on
   FROM background_jobs job
-  LEFT JOIN cluster_fragment_index_artifacts artifact ON job.kind = 'artifact_hydrate'
-    AND 'fragment:' || artifact.cache_key = json_extract(job.payload_json, '$.artifact_key')
+  {fragment_artifact_join}
   LEFT JOIN files file ON file.id = COALESCE(json_extract(job.payload_json, '$.file_id'), artifact.file_id)
   LEFT JOIN items item ON item.id = file.item_id
   LEFT JOIN libraries library ON library.id = COALESCE(item.library_id, json_extract(job.payload_json, '$.library_id'))
@@ -1429,7 +1445,8 @@ SELECT json_object('job', {job_json}, 'title', x_title, 'library', x_library, 'i
     'waiting_on', x_waiting_on, 'blocked', json(x_blocked), 'position', x_position, 'total', x_total,
     'retry', json(CASE WHEN x_retry_state IS NOT NULL
       THEN json_object('job_id', x_retry_job, 'state', x_retry_state) END)) AS result_json
-FROM paged ORDER BY {order}"#
+FROM paged ORDER BY {order}"#,
+        fragment_artifact_join = fragment_hydration_artifact_join!(),
     )
 }
 

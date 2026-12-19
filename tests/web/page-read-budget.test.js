@@ -1868,7 +1868,7 @@ test("A failed job lists the code every charged attempt ended with", () => {
       // The last helper of a file runs on into the next file's preamble; keep
       // only the declaration itself.
       .map((name) => shippedSource(name).split(/\n(?=const |let |"use strict")/)[0]).join("\n")}
-     function activityNodeName(id){return id;} function activityRequestedBy(){return "Library scan";}
+     function activityNodeName(id){return id;} function activityClustered(){return true;} function activityRequestedBy(){return "Library scan";}
      function activityJobProgressRow(){return null;} function activityJobWaitText(){return "";}
      function activityJobActions(){return "";} function fmtBytes(v){return String(v);}
      const ACTIVITY_REFUSAL_CODES=new Set(["node_local_refusal"]),ACTIVITY_YIELD_REASONS={};

@@ -1,11 +1,16 @@
 use crate::api_error::ApiError;
 use plurx_core::{domain::MediaFile, store::Store};
 use serde::{Deserialize, Serialize};
+
+mod external;
+
 pub const LIMIT_MS: i64 = 15_000;
 
 #[derive(Deserialize)]
 pub struct Track {
     track_id: String,
+    sync_audio_index: Option<i64>,
+    original_dialogue: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -39,6 +44,28 @@ pub async fn validate(
         return Err(ApiError::Conflict("The subtitle list changed".into()));
     }
     Ok(key(id, &current))
+}
+
+pub async fn get(
+    store: &dyn Store,
+    id: i64,
+    index: i64,
+    track: Track,
+) -> Result<serde_json::Value, ApiError> {
+    if let Some(audio_index) = track.sync_audio_index {
+        if track.original_dialogue != Some(true) {
+            return Err(ApiError::BadRequest(
+                "Confirm original dialogue before matching".into(),
+            ));
+        }
+        let file = store
+            .get_file(id)
+            .await?
+            .ok_or(ApiError::NotFound("file"))?;
+        return external::preview(file, index, track.track_id, audio_index).await;
+    }
+    let key = validate(store, id, index, track).await?;
+    Ok(serde_json::json!({"offset_ms": read(store, &key).await?}))
 }
 
 pub async fn read(store: &dyn Store, key: &str) -> Result<i64, ApiError> {

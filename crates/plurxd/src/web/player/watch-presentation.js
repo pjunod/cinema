@@ -226,6 +226,7 @@ function watchReturnBrowser(){
 function watchDetach(){
   const w=WATCH;if(!w)return null;
   WATCH=null;++WATCH_GENERATION;
+  w.cancelThumbs?.();
   if(WATCH_FULLSCREEN_REQUEST?.owner===w)WATCH_FULLSCREEN_REQUEST.allowed=false;
   w.observer?.disconnect();if(w.frame!=null)cancelAnimationFrame(w.frame);
   document.getElementById("watch-details")?.close();

@@ -6,6 +6,115 @@ Dated qualification entries moved out of
 [ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md](ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md)
 to keep that ledger within the doc size budget. Append new dated entries here.
 
+## 2026-12-17 Subtitle extraction flight admission
+
+Subtitle extraction on the request path (the sidecar route, offline
+packages and offline recovery, session-start burn sources, translation
+input and warm-up) all join one detached flight per cache key
+(`subtitles::ensure_vtt_at`), and that flight ran ffmpeg with no CPU
+admission. Each ffmpeg step of a flight now takes one software thread:
+
+- Only the step that spawns a child holds the thread
+  (`subtitles::on_flight_thread`, a task-local the flight's own task
+  scopes). A cluster wait, a store read, a downloaded track or a copied
+  stored burn track takes none. Before this rework the whole extractor held
+  it, which kept the local queue worker the cluster path waits on from
+  starting.
+- A caller's class is the class it gives its ffmpeg (`ChildWork::class`).
+  Realtime callers wait as foreground work: the sidecar route, offline
+  recovery (now realtime), session start and translation input (now
+  realtime). Background callers wait as companions and register no viewer
+  demand: warm-up and the offline package producer.
+- A viewer who joins a flight a background caller started raises it; the
+  wait re-reads that on every poll (`admit_escalating_helper`).
+- A step waits at most five seconds (`FLIGHT_ADMISSION_WAIT`). A refusal
+  answers pending, is never remembered as a failure, and every caller treats
+  it as retryable: 503 `subtitle_pending` with `Retry-After` on the sidecar,
+  offline recovery and translation routes (translation create and retry
+  included), `startup_timeout` for a start, a yielded offline package. A
+  refused cheap step (a cue-indexed conversion, a burn track derived from the
+  store, a sparse window) answers pending too, rather than falling back to the
+  source demux, which would need a thread of its own. The one child outside
+  admission is the cached `ffprobe` of a source's start time
+  (`source_start_seconds`), whose refusal would change the timeline.
+- The step's keeper is scoped around the child alone. A timed-out ffmpeg is
+  reaped by `BoundedDiagnosticChild` on a detached task that now carries the
+  spawning task's original-work keeper, so the thread comes back only after
+  the reap, and a failed reap is reported to it.
+- When work that will not yield fills the budget (live and speculative
+  usage plus companion work, such as a viewer's transcode and their track's
+  warm-up), a foreground helper takes one recorded thread of headroom
+  (`SwPool::take_helper_headroom`, `HELPER_HEADROOM_CAP` = 1). Admission
+  cannot tell whose presentation it serves, and a prepared successor is
+  overcommitted past rather than pre-empted. It is never taken past yielding
+  background ownership or a trial, it is counted in
+  `software_used`, and `PoolSnapshot::helper_headroom` reports it. The
+  interim rule is in plan section 6.3; ask A-2F71A0F6 records the choice.
+
+Playhead window extraction (`ensure_window_owned`) admits its two ffmpeg
+steps (the cue-indexed conversion and the span demux) the same way, as a
+viewer's foreground helper, inside the caller's task: a supersession cancels
+a step still waiting for its thread, and a refusal answers pending without
+suppressing the span. A panic in a whole-track flight's owner now settles the
+flight as pending instead of leaving its key registered until restart, and a
+child dropped off the runtime reports `RuntimeUnavailable` to its keeper.
+
+A peer's subtitle range request takes one companion thread on the serving
+node for at most one second (`internal_media.rs`), and a refusal is the same
+429 a busy worker gives, so the peer extracts its own window.
+
+Not covered: native HLS viewers reach the whole
+track only through the companion warm-up, which nothing escalates; their
+window extraction is foreground. The whole-budget maintenance gap that
+thumbnails have applies until S1b.
+
+## 2026-12-17 Request helper admission (chapter thumbnails)
+
+Chapter thumbnails ran ffmpeg on request with no CPU admission. (Artwork
+derivatives already run as admitted durable jobs; subtitle extraction is
+still unadmitted, see below.) A thumbnail now takes one software thread as
+companion work (`plurxd_admission::request_helpers::admit_companion_helper`):
+
+- It runs beside work that fits and counts in the background totals.
+- It is refused while a viewer waits for capacity or background work is
+  paused, and registers no viewer demand of its own.
+- A running extraction stops and gives its thread back when a live start
+  is waiting for capacity.
+- Placement does not count it as background a start must wait out
+  (`Admissions::preempting_background_is_active`).
+- The child is held to that one thread (`-threads 1 -filter_threads 1`).
+- The private two-at-a-time semaphore stays as the feature's fan-out cap.
+
+A refusal, or an extraction that yielded, answers 503 with
+`Retry-After: 5` and `no-store`. It writes no failure marker, so the next
+page view tries again. A request waits at most 10 s for a fan-out slot,
+then at most one further second for the CPU thread.
+
+The extraction runs in its own task that owns the thread and the fan-out
+slot, and it records its own outcome. A viewer who navigates away cannot
+release the thread while ffmpeg still runs. A timeout or a yield stops the
+child cooperatively (kill, then wait), so both are released only after the
+child is reaped.
+
+The foreground subtitle admission moved into the same module
+(`admit_foreground_helper`, with its permit keeper) for the subtitle slice
+to reuse.
+
+Known gap: thumbnails answer busy while the node's software budget is
+full. Two cases cause it:
+
+- a maintenance pass still charged the whole budget (the fragment index
+  pass and copy preparation), for the length of that pass;
+- playback that fills the budget, such as a software transcode on a small
+  node or a low thread setting.
+
+Before this change thumbnails ran unaccounted beside both. The maintenance
+case closes when those passes are measured and claim their real threads
+(S1b). Ask A-D366E524 records the choice.
+
+Subtitle extraction flights were not covered by this change; the entry
+above covers them.
+
 ## 2026-12-16 Bounded maintenance admission (incomplete adapter)
 
 Idle-node maintenance work (`TranscodeManager::admit_fragment`) used to claim

@@ -959,6 +959,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "refresh_output_job_catalog",
     // The verdict alone, for dv_title_scan before it binds (same test file).
     "claim_verdict",
+    "scans_behind_subtitles",
     "explain_job_claim",
     "claim_artifact_job",
     "resolve_claim",
@@ -23721,14 +23722,17 @@ fn contract_inventory_matches_every_store_method() {
     // `publish_audio_equivalence_job`, BACKGROUND_JOB_METHODS). Covered on
     // both backends by
     // dv_title_probe_provenance::audio_equivalence_jobs_page_claim_once_and_fence_publication.
-    // 693 -> 696: generated HDR10+ runs as a background job (E-A56426A5D2):
+    // 693 -> 694: scans_behind_subtitles is a replica-only scheduling hint.
+    // claim_local_verdict::subtitle_scan_hint_without_requests_is_empty_on_both_stores
+    // checks the deployed schemas. The scan_tests module covers contention.
+    // 694 -> 697: generated HDR10+ runs as a background job (E-A56426A5D2):
     // `active_hdr10plus_generation_job` finds a title identity's active job,
     // `hdr10plus_generation_counts` is the Activity tally, and
     // `publish_hdr10plus_generation_job` writes the row and completes the job
     // under its claim. Named in BACKGROUND_JOB_METHODS, covered on both
     // backends by hdr10plus_generation_jobs_count_and_publish_only_under_their_claim.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 696, "review the Store method count");
+    assert_eq!(declared.len(), 697, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
