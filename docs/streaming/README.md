@@ -65,7 +65,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [Heated Rivalry quorum build status](HEATED-RIVALRY-S1E5-QUORUM-STATUS.html) | Current implementation phase, review, validation, PR, decisions, cleanup for the quorum repair. | open |
 | [MEDIA-COMPATIBILITY-CATALOG.md](MEDIA-COMPATIBILITY-CATALOG.md) | Which 52 media-condition families have incident, reproduction or synthetic evidence, where their fixtures and regressions live, which samples and player checks are still missing? | open |
 | [STATUS-HISTORY.md](STATUS-HISTORY.md) | Status history: the `STATUS.md` sections for this folder's efforts, moved verbatim on 2026-09-24 and dated by when each was first recorded; `STATUS.md` keeps a one-line row per section pointing here. | done |
-| [PREPARATION-BUFFER-PRESSURE-RCA-AND-IMPLEMENTATION.md](PREPARATION-BUFFER-PRESSURE-RCA-AND-IMPLEMENTATION.md) | October 8 Apple TV freeze from full-title preparation; merged ownership repair and postmerge checks, deployment/device acceptance open. | open |
+| [Preparation buffer pressure](PREPARATION-BUFFER-PRESSURE-RCA-AND-IMPLEMENTATION.md) | October 8 Apple TV freeze from full-title preparation; merged ownership repair and postmerge checks, deployment/device acceptance open. | open |
 | [HONEST-MASTER-PLAYLIST.md](HONEST-MASTER-PLAYLIST.md) | M1/M2 landed; bounded M3/M4, retained VOD M5 and copy/encoded preparation implemented. M3/M4 review, unseen-tail publication and device acceptance remain open. | open |
 | [Mac video design](MACOS-VIDEO-PROCESSING-DESIGN.md) | Proposed native Mac acceleration: cost model, VideoToolbox/Metal processing, Jellyfin dependencies, P5 decode experiment, contracts and acceptance. | open |
 | [MACOS-VIDEO-PROCESSING-IMPLEMENTATION.md](MACOS-VIDEO-PROCESSING-IMPLEMENTATION.md) | Build handoff: package proof, milestone owners, regressions, rollout and independent codec extensions. | open |
@@ -86,7 +86,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [MACOS-VIDEO-PROCESSING-REVIEW.md](MACOS-VIDEO-PROCESSING-REVIEW.md) | Proposal and implementation review, findings and dispositions. | open |
 | [CODEC-AND-GPU-QUALIFICATION.md](CODEC-AND-GPU-QUALIFICATION.md) | Codec/GPU corpus, typed output contract, VUI/scoring, rolling-output census and separate graph/device acceptance. | open |
 | [S11-INTERNAL-ROLLING-CELLS-2026-10-02.md](S11-INTERNAL-ROLLING-CELLS-2026-10-02.md) | Sanitized source/digest ledger for 16 internal rolling cells, failed attempts and public/film/device qualification limits. | done |
-| [PROCESS-OUTPUT-CAPTURE-AND-SCAN-PROBE-BOUNDS.md](PROCESS-OUTPUT-CAPTURE-AND-SCAN-PROBE-BOUNDS.md) | DV Profile 5 refusal and dead media-origin probe; `output_job_owned` repair, caller audit and bounded library scan probe. | built |
+| [Process output and probe bounds](PROCESS-OUTPUT-CAPTURE-AND-SCAN-PROBE-BOUNDS.md) | DV Profile 5 refusal and dead media-origin probe; `output_job_owned` repair, caller audit and bounded library scan probe. | built |
 | [MEDIA-BODY-BUFFERS.md](MEDIA-BODY-BUFFERS.md) | Storage-read sizing and implemented HLS batch coordination with unchanged 4 KiB delivery proof; ownership, regression contracts and remaining throughput evidence. | open |
 | [MEDIA-WRITE-STALL-GUARD.md](MEDIA-WRITE-STALL-GUARD.md) | HLS pump timers free handles, not sockets; transport write-stall guard, disabled by default with Developer prerequisites. | open |
 | [DV-STRIP-TRIAL-PROBE.md](DV-STRIP-TRIAL-PROBE.md) | Two-second per-file `dovi_rpu=strip` trial, unit-type fallback for unreadable SEI and `probe_json` verdict consumed by argv builders. | open |
@@ -95,11 +95,12 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [FFMPEG-SPAWN-UNIFICATION.md](FFMPEG-SPAWN-UNIFICATION.md) | Unified HLS/VOD/remux spawn path and strict progress-line classifier. | open |
 | [ENCODER-RATE-CONTROL-DEFAULTS.md](ENCODER-RATE-CONTROL-DEFAULTS.md) | Per-encoder CRF/QVBR vs ABR evidence before default changes; HDR10 policy and VBV remain separate. | open |
 | [TONE-MAP-CENSUS.md](TONE-MAP-CENSUS.md) | Operator census of each GPU/encoder graph against the CPU chain on authored PQ signals; feeds ruling R2. | built |
-| [TONE-MAP-CHAIN-CORRECTIONS.md](TONE-MAP-CHAIN-CORRECTIONS.md) | 2026-09-20 review plan: the hardware-download metadata test first, then MaxCLL at scan, explicit `peak=`, gamut before curve, dither, with an image-comparison protocol. | open |
-| [INTERLACE-IN-THE-MEDIA-CONTRACT.md](INTERLACE-IN-THE-MEDIA-CONTRACT.md) | Field order contract, deinterlace/frame policy, Live TV field-rate bitrate fix and fixture acceptance. | open |
-| [AUDIO-RESOLVED-INDEPENDENTLY.md](AUDIO-RESOLVED-INDEPENDENTLY.md) | Independent audio negotiation through recipes, manifests and handoffs. | open |
+| [Tone-map corrections](TONE-MAP-CHAIN-CORRECTIONS.md) | 2026-09-20 review plan: the hardware-download metadata test first, then MaxCLL at scan, explicit `peak=`, gamut before curve, dither, with an image-comparison protocol. | open |
+| [Interlace contract](INTERLACE-IN-THE-MEDIA-CONTRACT.md) | Field order contract, deinterlace/frame policy, Live TV field-rate bitrate fix and fixture acceptance. | open |
+| [Independent audio](AUDIO-RESOLVED-INDEPENDENTLY.md) | Independent audio negotiation through recipes, manifests and handoffs. | open |
 | [Audio transport parity](AUDIO-TRANSPORT-PARITY-PLAN.md) | Copy when possible, else best quality, on every transport; [carriers](AUDIO-CARRIER-QUALIFICATION.md). | building |
-| [AUDIO-DOWNMIX-SYNTHETIC-QUALIFICATION.md](AUDIO-DOWNMIX-SYNTHETIC-QUALIFICATION.md) | Shipped Jellyfin 8.1.3 per-side synthetic downmix measurements, clipping and AAC limiter margin; no real-content, listening, device or output enablement claim. | open |
+| [Atmos without TrueHD](AUDIO-ATMOS-WITHOUT-TRUEHD.md) | E-AC-3 JOC and the 7.1.4 object render. | building |
+| [Synthetic downmix](AUDIO-DOWNMIX-SYNTHETIC-QUALIFICATION.md) | Shipped Jellyfin 8.1.3 per-side synthetic downmix measurements, clipping and AAC limiter margin; no real-content, listening, device or output enablement claim. | open |
 | [Downmix qualification](AUDIO-DOWNMIX-REAL-CONTENT-QUALIFICATION.md) | Stereo downmix on real content: the incumbent fold clipped and AC-3/E-AC-3 applied stored levels; shipped float matrix with a −4 dBFS limiter, its encoded-VOD join proof. | open |
 | [VOD-BFRAMES-TIMELINE-DESIGN.md](VOD-BFRAMES-TIMELINE-DESIGN.md) | Strict presentation-grid implementation and optional signed-offset software B-frames; no-reorder default, per-family/client qualification and remaining evidence. | open |
 | [DECODE-FACTS-GATE-AND-FALLBACK.md](DECODE-FACTS-GATE-AND-FALLBACK.md) | 2026-09-20 review plan: instrumenting the decode-fact gate, amortising immutable-image validation without losing tamper checks, classifying fallback reasons. | open |
@@ -129,7 +130,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [Seek scratch reservations receipt](../evidence/seek-scratch-reservations-receipt-2026-09-20.md) | Base/compiler, accounting and release proofs, regression mapping, failures and remaining acceptance. | open |
 | [FFmpeg HLS write boundary receipt](../evidence/ffmpeg-hls-write-boundary-receipt-2026-09-24.md) | The loopback muxer's per-piece reservation, hole repair and proofs. | open |
 | [FFMPEG-SCRATCH-SINK-IMPLEMENTATION.md](FFMPEG-SCRATCH-SINK-IMPLEMENTATION.md) | Historical design proposal for the owned FFmpeg write boundary; use the receipt above for the implemented mechanism and proof. | done |
-| [MKV-DURATION-AND-APPLE-SLIDING-HLS-RCA-AND-FIX.md](MKV-DURATION-AND-APPLE-SLIDING-HLS-RCA-AND-FIX.md) | Why one MKV was denied immutable VOD, why its rolling fallback missed AVFoundation's playlist-update deadline, and the repair contracts. | open |
+| [MKV duration and Apple sliding HLS](MKV-DURATION-AND-APPLE-SLIDING-HLS-RCA-AND-FIX.md) | Why one MKV was denied immutable VOD, why its rolling fallback missed AVFoundation's playlist-update deadline, and the repair contracts. | open |
 | [MKV-DURATION-AND-SLIDING-HLS-IMPLEMENTATION.md](MKV-DURATION-AND-SLIDING-HLS-IMPLEMENTATION.md) | Build contract for MKV admission, packet evidence, publication timing and acceptance. | open |
 | [MKV-DURATION-AND-SLIDING-HLS-STATUS.md](MKV-DURATION-AND-SLIDING-HLS-STATUS.md) | Live package, compiler, review, qualification, production-authorization ledger for the MKV-duration and sliding-HLS repair. | open |
 | [APPLE-TV-FORWARD-SKIPS-STATUS.md](APPLE-TV-FORWARD-SKIPS-STATUS.md) | Live implementation, review, focused-proof, fast-lane and merge ledger for cumulative rolling-publication pacing and Apple TV position continuity. | open |
