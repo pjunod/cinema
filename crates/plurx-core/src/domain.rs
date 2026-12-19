@@ -699,7 +699,9 @@ pub struct MediaFile {
     /// current identity (`store::hdr10plus_authored`). `None` until observed,
     /// and for every title that is not Dolby Vision with an HDR10 base: a
     /// plain HDR10+ title says so in [`MediaFile::hdr_format`]. Read through
-    /// [`crate::playback::is_hdr10plus`], never alone.
+    /// [`crate::playback::is_hdr10plus`], never alone. Omitted when `None`,
+    /// so an unobserved file serializes exactly as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hdr10plus_authored: Option<bool>,
     /// The Dolby Vision configuration record's own facts, as columns. Empty
     /// for a non-DV file, and empty for a DV file whose row predates the
