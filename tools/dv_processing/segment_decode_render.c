@@ -55,6 +55,13 @@ static bool vaapi_requested;
 static unsigned preroll, paired, preroll_cap;
 static FILE *stage_output;
 static int64_t stage_started_us;
+// Per-frame stage rows (frame_stages.tsv), diagnostic only like stages.tsv:
+// where each emitted frame's wall time went, so a slow window shows whether
+// decode, GPU submission, the GPU itself or the encoder pipe set its pace.
+// The writer thread writes the frame rows and the main thread the closing gpu
+// row after joining it. Nothing reads them back to decide anything.
+static FILE *frame_stage_output;
+static int64_t frame_stage_mark_us, frame_render_started_us;
 
 // The daemon reads these optional diagnostics even if the window is refused.
 // Flush each mark while its stage is still observable.
@@ -355,8 +362,26 @@ static struct {
   pl_buf buf;
   size_t bytes;
   int64_t pts, duration;
+  // The render thread's spans for this frame (frame_stages.tsv).
+  int frame;
+  int64_t between_us, submit_us, handoff_us;
   bool pending, busy, stop;
 } writer;
+// frame, pts ticks, then microseconds: decode, pairing and bookkeeping
+// since the previous frame's handoff (the first frame's starts at GPU
+// readiness); render-thread GPU submission up to the export handoff; waiting
+// for the writer to finish the frame before (encoder pipe backpressure);
+// then on the writer thread, waiting for this frame's download to complete
+// and the blocking NUT write into the encoder pipe.
+static void write_frame_stages(int frame, int64_t pts, int64_t between_us, int64_t submit_us,
+                               int64_t handoff_us, int64_t gpu_wait_us, int64_t write_us) {
+  if (!frame_stage_output)
+    return;
+  fprintf(frame_stage_output, "frame\t%d\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n", frame,
+          (long long)pts, (long long)between_us, (long long)submit_us, (long long)handoff_us,
+          (long long)gpu_wait_us, (long long)write_us);
+  fflush(frame_stage_output);
+}
 static void *writer_main(void *unused) {
   (void)unused;
   pthread_mutex_lock(&writer_lock);
@@ -369,11 +394,18 @@ static void *writer_main(void *unused) {
     pl_buf buf = writer.buf;
     size_t bytes = writer.bytes;
     int64_t pts = writer.pts, duration = writer.duration;
+    int frame = writer.frame;
+    int64_t between_us = writer.between_us, submit_us = writer.submit_us,
+            handoff_us = writer.handoff_us;
     writer.pending = false;
     writer.busy = true;
     pthread_mutex_unlock(&writer_lock);
+    int64_t waiting = av_gettime_relative();
     dv_yuv10_wait_buffer(buf);
+    int64_t writing = av_gettime_relative();
     write_frame(data, bytes, pts, duration);
+    write_frame_stages(frame, pts, between_us, submit_us, handoff_us, writing - waiting,
+                       av_gettime_relative() - writing);
     pthread_mutex_lock(&writer_lock);
     writer.busy = false;
     pthread_cond_broadcast(&writer_cond);
@@ -389,11 +421,18 @@ static void writer_wait_idle(void) {
 }
 static void write_rgb(const uint8_t *rgb, size_t bytes, void *unused) {
   (void)unused;
+  int64_t handing = av_gettime_relative();
   writer_wait_idle();
+  int64_t handed = av_gettime_relative();
   // The previous frame is written, so the GPU has finished reading its
   // decoded surfaces.
   release_held();
   pthread_mutex_lock(&writer_lock);
+  writer.frame = emitted;
+  writer.between_us = frame_render_started_us - frame_stage_mark_us;
+  writer.submit_us = handing - frame_render_started_us;
+  writer.handoff_us = handed - handing;
+  frame_stage_mark_us = handed;
   writer.data = rgb;
   writer.buf = EXPORT_YUV10 ? dv_yuv10_context.frame_buf : NULL;
   writer.bytes = bytes;
@@ -808,6 +847,7 @@ static void render_pairs(void) {
       else
         gpu_init(expected_w[0], expected_h[0], expected_w[1], expected_h[1]);
       mark_stage("gpu_ready");
+      frame_stage_mark_us = av_gettime_relative();
       initialized = true;
     }
     char pts[64], duration[64], bl_hash[65], el_hash[65], rpu_hash[65];
@@ -853,6 +893,7 @@ static void render_pairs(void) {
       printf(",\"el_width\":%d,\"el_height\":%d}\n", el->width, el->height);
     output_pts = bl->pts;
     output_duration = bl->duration;
+    frame_render_started_us = av_gettime_relative();
     if (base_only)
       base_gpu_render(bl, &base_mapped, emitted, pts, duration, write_rgb, diagnostic_hashes);
     else
@@ -1195,6 +1236,8 @@ int main(int argc, char **argv) {
   if (window_mode) {
     stage_started_us = av_gettime_relative();
     stage_output = fopen("stages.tsv", "wx");
+    frame_stage_output = fopen("frame_stages.tsv", "wx");
+    fel_compose_gpu.timing = frame_stage_output != NULL;
   }
   need(mkdir("rpus", 0700) == 0, "fresh accepted RPU directory");
   if (debug_frames)
@@ -1438,10 +1481,21 @@ int main(int argc, char **argv) {
   }
   need((!rgb_output || fclose(rgb_output) == 0) && fclose(timing_output) == 0,
        "close completed outputs");
-  if (base_only)
+  if (base_only) {
     base_gpu_close();
-  else
+  } else {
+    if (frame_stage_output && context.gpu) {
+      // Composition's GPU pass times over the window: v_luma, v_chroma, luma,
+      // chroma, each as total ns and answered queries.
+      fel_compose_timing_drain(context.gpu);
+      fprintf(frame_stage_output, "gpu");
+      for (int k = 0; k < 4; k++)
+        fprintf(frame_stage_output, "\t%llu\t%u", (unsigned long long)fel_compose_gpu.timing_ns[k],
+                fel_compose_gpu.timing_samples[k]);
+      fprintf(frame_stage_output, "\n");
+    }
     gpu_close();
+  }
   for (int k = 0; k < (base_only ? 1 : 2); k++) {
     for (int i = 0; i < layers[k].count; i++)
       av_frame_free(&layers[k].queue[i]);
@@ -1469,5 +1523,7 @@ int main(int argc, char **argv) {
   mark_stage("complete");
   if (stage_output)
     fclose(stage_output);
+  if (frame_stage_output)
+    fclose(frame_stage_output);
   return 0;
 }

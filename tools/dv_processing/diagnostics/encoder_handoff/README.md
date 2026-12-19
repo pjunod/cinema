@@ -36,6 +36,7 @@ The reconstructed recipe refuses a subtitle burn (`vod_completed_reconstructed_p
 | `handoff_model.py` | Routes and stages: the two production streaming routes, the finite route, two device-resident candidates and the burn route. Gives the logical payload and modelled copies per frame and per second |
 | `handoff_metrics.py` | Validates run records and computes Astra's metrics. `compare()` refuses arms whose controls differ and claims a gain only under the rule below |
 | `handoff_equivalence.py` | Frame-by-frame pixel equivalence. Either side may be yuv420p10le or p010le. Bit-exact by default, with per-frame SHA-256 and the first difference located. Also a CLI |
+| `handoff_stages.py` | Reads the window helper's `frame_stages.tsv` and says where each frame's wall time went: decode, GPU submission, GPU completion or the encoder pipe, with composition's GPU pass times. It names the stage that sets the pace |
 | `handoff_bench.py` | Offline measurement of the two host-side stages (pipe and `format=p010le` repack), each verified against an independent unpacking |
 | `results/host-stage-offline-20261212.json` | Historical 4K24 evidence with reference conversion inside the timer. Excluded from speed claims |
 
@@ -56,6 +57,20 @@ Use `plurx-encoder-handoff-run/2` records as described in `handoff_metrics.py`. 
 Call `compare(baseline_runs, candidate_runs, {"input": input_report, "output": output_report})`. Generate each report with `handoff_equivalence.compare_streams` on the respective baseline and candidate frames. Both reports must match the raster and complete frame count with zero tolerance and identical hashes at every index for every stream in every capture. Missing or partial evidence cannot establish a gain.
 
 Use one matched encoder pair at a time, either streaming NVENC against CUDA with `hevc_nvenc` or streaming VA-API against DMA-BUF with `hevc_vaapi`. Keep burn-only comparisons separate. Match the stream count, node, codec, encoder, grade, segment length, bitrate, raster, rate, source hash and window. Each metric requires at least three independent runs per arm and every candidate must beat every baseline on that metric. Check the metric name before interpreting a gain. A lower host RSS alone says nothing about total memory or speed.
+
+## Stage attribution on a node
+
+Every window the helper runs writes `frame_stages.tsv` next to `stages.tsv` in its private evidence directory. Like `stages.tsv`, it is diagnostic only and nothing reads it back to decide anything. Each `frame` row gives five wall-clock spans in microseconds:
+
+| Span | Thread | Meaning |
+|---|---|---|
+| `between` | render | Decode, pairing and bookkeeping since the previous frame's handoff. The first frame starts at GPU readiness |
+| `submit` | render | GPU submission up to the export handoff: map or upload, compose, render, export and the download request |
+| `handoff` | render | Waiting for the writer to finish the frame before. This is backpressure |
+| `gpu_wait` | writer | Waiting for this frame's download to complete |
+| `write` | writer | The blocking NUT write into the encoder's pipe. This is the encoder's consumption rate |
+
+A closing `gpu` row gives composition's four GPU pass totals and how many timer queries the GPU answered. The two threads overlap, so the slower one sets the pace. `handoff_stages.attribute()` excludes the first frame and reports each span's median, p95 and total. A render thread whose median handoff is at least 10% of its cycle is paced by the writer. The pacing stage is then the larger of `gpu_wait` and `write`; otherwise it is the larger of `between` and `submit`. These are spans inside one process. They do not measure bus traffic or encoder internals, and a large `write` says the encoder side (repack, upload, encode) is slower without saying which part.
 
 ## Historical host-stage runs
 
