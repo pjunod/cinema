@@ -1536,14 +1536,12 @@ Its subtitle worker loop still runs, to retire provisional sources an earlier
 boot attested. A voter's next reconciliation (a viewer start or heartbeat it
 handles, or its 60-second library sweep for a finish) moves an operation
 targeted at a learner to itself. A learner on an older binary may still take an
-operation over while every voter's observation is over 30 seconds old, as in a
-rolling restart; it holds it for about one heartbeat or sweep interval, and the
-retarget fences off what it started. In steady state it sees a fresh voter
-owner and leaves the operation alone, so the two do not trade it.
+operation over during a rolling restart (every voter observation over 30 s
+old); the next voter retarget fences off what it started.
 
 Caveats. A learner upgraded before the voters refuses the work while the old
 voters still see it accepting, so operations already on it wait for the voters
-to upgrade; in practice the learner lags rollouts. A voter takes an operation
+to upgrade; A voter takes an operation
 only when it may execute it (so not in maintenance), has the model verified and
 can read the source. When no voter qualifies the operation waits on the
 learner: the viewer's AI subtitles do not progress and Activity shows the
