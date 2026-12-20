@@ -922,7 +922,7 @@ jobs:
         with:
           name: windows-tests
           path: windows-tests
-      - name: Fetch the pinned FFmpeg
+      - name: Fetch the pinned FFmpeg and FFprobe
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -934,7 +934,10 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath $dir
           $ffmpeg = Get-ChildItem $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1
           if (-not $ffmpeg) { throw "no ffmpeg.exe in the archive" }
+          $ffprobe = Join-Path $ffmpeg.DirectoryName 'ffprobe.exe'
+          if (-not (Test-Path -LiteralPath $ffprobe -PathType Leaf)) { throw "no ffprobe.exe beside ffmpeg.exe" }
           "PLURX_FFMPEG=$($ffmpeg.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "PLURX_FFPROBE=$ffprobe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           & $ffmpeg.FullName -hide_banner -version | Select-Object -First 1
       - name: Run every test executable
         shell: pwsh

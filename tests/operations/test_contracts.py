@@ -6433,6 +6433,9 @@ assert.equal(context.ACT_TIMER, null);
                     grants = re.findall(r"(?m)^    permissions:(.*)\n((?:      .*\n)*)", block)
                     if grants:
                         self.assertFalse(qualification, f"{path}:{name} may not hold job permission overrides")
+                        if path == ".github/workflows/github-release.yml" and name == "windows_tests":
+                            self.assertEqual([(" {}", "")], grants, f"{path}:{name}")
+                            continue
                         self.assertEqual([("", "      contents: write\n")], grants, f"{path}:{name}")
                         writers.append(name)
                         # The writer runs nothing it was handed: no build, and
@@ -6474,6 +6477,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("    permissions: {}\n", run)
         self.assertRegex(run, r"(?m)^      FFMPEG_SHA256: [0-9a-f]{64}$")
         self.assertIn("if ($hash -ne $env:FFMPEG_SHA256) { throw", run)
+        self.assertIn('PLURX_FFPROBE=$ffprobe', run)
         self.assertIn("if ($failed) { throw", run)
         for name, block in jobs.items():
             needs = re.search(r"(?m)^    needs: \[?([^\]\n]+)\]?$", block)
