@@ -319,6 +319,7 @@ pub(crate) mod tests {
         pub(crate) secret: plurx_core::secrets::Secret,
         pub(crate) private: i64,
         pub(crate) item: i64,
+        pub(crate) file_id: i64,
         pub(crate) target: SourcePlaybackTarget,
     }
 
@@ -346,16 +347,24 @@ pub(crate) mod tests {
         pub(crate) async fn file(&self) -> plurx_core::domain::MediaFile {
             self.state
                 .store
-                .get_file(0)
+                .get_file(self.file_id)
                 .await
                 .expect("file read")
-                .expect("Source file zero")
+                .expect("Source file")
         }
     }
 
     /// A Source with one granted and one private library, one shared item
     /// whose file is numbered 0, a sealed revision key and an approved grant.
     pub(crate) async fn source_fixture() -> SourceFixture {
+        source_fixture_with(0, false).await
+    }
+
+    /// [`source_fixture`] with the file numbered `file_id` and, when
+    /// `dolby_vision`, a Profile 8 HEVC video with an RPU. The file row is
+    /// complete before the witness and revision are derived, so the target
+    /// names the file as stored.
+    pub(crate) async fn source_fixture_with(file_id: i64, dolby_vision: bool) -> SourceFixture {
         let directory = crate::test_tempdir().expect("Source fixture directory");
         let path = directory.path().join("source.sqlite");
         let store: Arc<dyn plurx_core::store::Store> =
@@ -474,7 +483,15 @@ pub(crate) mod tests {
             {"id":0,"start_time":"0.000000","end_time":"30.000000"},
             {"id":1,"start_time":"30.000000","end_time":"60.000000"}
         ]});
-        writer.execute("INSERT INTO files(id,item_id,path,size,mtime,duration_ms,container,video_codec,width,height,bit_depth,bitrate,subtitle_streams,downloaded_subtitles,probe_json) VALUES(0,?1,?2,15,1000,60000,'matroska','h264',1920,1080,8,1000000,?3,?4,?5)",rusqlite::params![item,media.to_str().expect("path"),embedded.to_string(),downloaded.to_string(),probe.to_string()]).expect("Source file zero");
+        writer.execute("INSERT INTO files(id,item_id,path,size,mtime,duration_ms,container,video_codec,width,height,bit_depth,bitrate,subtitle_streams,downloaded_subtitles,probe_json) VALUES(?6,?1,?2,15,1000,60000,'matroska','h264',1920,1080,8,1000000,?3,?4,?5)",rusqlite::params![item,media.to_str().expect("path"),embedded.to_string(),downloaded.to_string(),probe.to_string(),file_id]).expect("Source file");
+        if dolby_vision {
+            writer
+                .execute(
+                    "UPDATE files SET video_codec='hevc',bit_depth=10,dv_profile=8,dv_rpu_present=1 WHERE id=?1",
+                    [file_id],
+                )
+                .expect("a Dolby Vision source");
+        }
         drop(writer);
         let hash = secret_hash(SecretDomain::Grant, &secret);
         let plurx_core::store::sharing_catalogue_details::SourceDetailsRead::Authorized(witness) =
@@ -484,7 +501,7 @@ pub(crate) mod tests {
                     &hash,
                     grant,
                     SourceId::parse(&item.to_string()).expect("item"),
-                    SourceId::parse("0").expect("file"),
+                    SourceId::parse(&file_id.to_string()).expect("file"),
                 )
                 .await
                 .expect("witness")
@@ -496,7 +513,7 @@ pub(crate) mod tests {
             catalogue_epoch: identity.catalogue_epoch,
             library_id: SourceId::parse(&libraries[0].to_string()).expect("library"),
             item_id: SourceId::parse(&item.to_string()).expect("item"),
-            file_id: SourceId::parse("0").expect("file"),
+            file_id: SourceId::parse(&file_id.to_string()).expect("file"),
             revision: key.file_revision(&witness).expect("revision"),
         };
         SourceFixture {
@@ -506,6 +523,7 @@ pub(crate) mod tests {
             secret,
             private: libraries[1],
             item,
+            file_id,
             target,
         }
     }
@@ -936,13 +954,28 @@ pub(crate) mod tests {
         use plurx_core::scan::dv_active_area::{
             build, Frame, Level5, Picture, StoredKind, StoredOutcome, TimeBase,
         };
-        let fixture = source_fixture().await;
+        // Store and job validation take positive file ids only.
+        const FILE: i64 = 7;
+        // Not a Dolby Vision source: the same typed 404 as Local.
+        let plain = source_fixture_with(FILE, false).await;
+        let local = super::dv_active_area::timeline_for_file(&plain.state, &plain.file().await)
+            .await
+            .expect_err("a source the pass never reads");
+        assert_eq!(local.code(), Some("no_active_area"));
+        let response = call(&plain, &plain.headers(), "dv/active-area.json").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let refusal: serde_json::Value =
+            serde_json::from_slice(&body(response).await).expect("typed body");
+        assert_eq!(refusal["code"], "no_active_area");
+
+        let fixture = source_fixture_with(FILE, true).await;
         let record = |stored: &StoredOutcome| {
             fixture
                 .writer()
                 .execute(
-                    "INSERT OR REPLACE INTO dv_active_area VALUES(0,15,1000,?1,?2,?3)",
+                    "INSERT OR REPLACE INTO dv_active_area VALUES(?1,15,1000,?2,?3,?4)",
                     rusqlite::params![
+                        FILE,
                         plurx_core::scan::dv_levels::PARSER,
                         stored.outcome.as_str(),
                         stored.body
@@ -950,23 +983,23 @@ pub(crate) mod tests {
                 )
                 .expect("active-area row");
         };
-        // Not a Dolby Vision source: the same typed 404 as Local.
-        let response = call(&fixture, &fixture.headers(), "dv/active-area.json").await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let refusal: serde_json::Value =
-            serde_json::from_slice(&body(response).await).expect("typed body");
-        assert_eq!(refusal["code"], "no_active_area");
-
-        fixture
-            .writer()
-            .execute(
-                "UPDATE files SET video_codec='hevc',dv_profile=8,dv_rpu_present=1 WHERE id=0",
-                [],
-            )
-            .expect("a Dolby Vision source");
         // A miss asks for the levels job and waits, as Local does.
         let response = call(&fixture, &fixture.headers(), "dv/active-area.json").await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let jobs = || -> i64 {
+            fixture
+                .writer()
+                .query_row(
+                    "SELECT count(*) FROM background_jobs WHERE kind='dv_levels_scan'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("levels jobs")
+        };
+        assert_eq!(jobs(), 1, "the miss enqueued the Source's levels job");
+        let response = call(&fixture, &fixture.headers(), "dv/active-area.json").await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(jobs(), 1, "asking again finds it");
         let pictures: Vec<Picture> = (0..4)
             .map(|index| Picture {
                 pts: 120_000 + index * 3754,

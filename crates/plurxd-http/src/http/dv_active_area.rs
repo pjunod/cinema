@@ -65,17 +65,23 @@ pub(crate) async fn timeline_for_file(
     // A miss: a new or changed source, or a title scanned before the
     // backfill. The levels job is found or enqueued under its dedupe key,
     // so repeated requests share one job.
-    if plurxd_media_core::source_probe::dv_levels_job(state.store.as_ref(), file)
-        .await?
-        .is_none()
-    {
+    match plurxd_media_core::source_probe::dv_levels_job(state.store.as_ref(), file).await {
+        Ok(Some(_)) => {}
         // Declined (no demand yet: the source changed and has not been
         // probed again; or a full or draining queue). The walker reaches the
         // source once it is due; until then the answer is the same.
-        tracing::debug!(
+        Ok(None) => tracing::debug!(
             file_id = file.id,
             "DV active-area miss: the levels job is not enqueued yet"
-        );
+        ),
+        // The answer does not depend on the enqueue: the outcome is still
+        // unknown, the walker still reaches the source, and the client asks
+        // again on its next bind. A store fault is logged, not served.
+        Err(error) => tracing::warn!(
+            file_id = file.id,
+            error = %error,
+            "DV active-area miss: the levels job could not be enqueued"
+        ),
     }
     Ok(preparing_response())
 }

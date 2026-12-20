@@ -1663,8 +1663,20 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         ),
         (Method::GET, "/internal/media/subtitle-source/7/2/webvtt"),
         (Method::POST, crate::subtitle_ranges::PATH),
+        // The DV active-area timeline: a replica read, and a miss's levels
+        // enqueue is a store write the learner's client sends to the leader.
+        (Method::GET, "/api/v1/files/8/dv/active-area.json"),
     ] {
         assert!(learner_route_eligible(&method, path), "{method} {path}");
+    }
+    for (method, path) in [
+        (Method::POST, "/api/v1/files/8/dv/active-area.json"),
+        (Method::GET, "/api/v1/files/8/dv"),
+        (Method::GET, "/api/v1/files/8/dv/active-area"),
+        (Method::GET, "/api/v1/files/8/dv/active-area.json/extra"),
+        (Method::GET, "/api/v1/files/8/dv/levels.json"),
+    ] {
+        assert!(!learner_route_eligible(&method, path), "{method} {path}");
     }
     // Peer hydration of a v3 copy index uses the same learner-inclusive
     // directory, and admits exactly one source key and one blob digest.
