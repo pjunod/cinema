@@ -413,10 +413,13 @@ fn is_test_path(rel: &str) -> bool {
         || rel == "http/applied_route_inventory.rs"
 }
 
-/// Keep the settings and route inventories over the HTTP service, daemon,
-/// media core, and app. Existing HTTP pins keep their paths relative to src.
-/// Qualify the daemon and app paths, and media paths that share a source-relative
-/// name with either of the original daemon's parts.
+/// Keep the settings and route inventories over every daemon crate, as they
+/// covered the whole daemon before the crate split. Existing HTTP pins keep
+/// their paths relative to src. Qualify the daemon and app paths, media paths
+/// that share a source-relative name with either of the original daemon's
+/// parts, and every other `plurxd*` crate's paths by its crate directory.
+/// The other crates are found on disk, so a newly extracted crate is covered
+/// without editing this list.
 pub(super) fn sources() -> Vec<(String, String)> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut sources = sources_under(&manifest.join("src"));
@@ -446,7 +449,30 @@ pub(super) fn sources() -> Vec<(String, String)> {
                 .map(|(path, text)| (format!("{owner}/{path}"), text)),
         );
     }
+    for owner in lower_daemon_crates(crates) {
+        sources.extend(
+            sources_under(&crates.join(&owner).join("src"))
+                .into_iter()
+                .map(|(path, text)| (format!("{owner}/{path}"), text)),
+        );
+    }
     sources
+}
+
+/// The crates [`sources`] walks in full and qualifies by name.
+const NAMED_DAEMON_CRATES: [&str; 4] = ["plurxd-http", "plurxd", "plurxd-media-core", "plurxd-app"];
+
+/// Every other `plurxd*` workspace crate with a `src/`, sorted.
+fn lower_daemon_crates(crates: &Path) -> Vec<String> {
+    let mut owners: Vec<String> = std::fs::read_dir(crates)
+        .expect("read the workspace crates directory")
+        .map(|entry| entry.expect("a workspace crate entry").path())
+        .filter(|path| path.join("src").is_dir())
+        .filter_map(|path| Some(path.file_name()?.to_str()?.to_owned()))
+        .filter(|name| name.starts_with("plurxd") && !NAMED_DAEMON_CRATES.contains(&name.as_str()))
+        .collect();
+    owners.sort();
+    owners
 }
 
 /// Every production Rust file under `root`, masked by [`production`].
@@ -1234,28 +1260,98 @@ fn the_plan_slot_survives_cfg_gated_arguments() {
     );
 }
 
-/// Lower crates must stay independent of the daemon's applied view.
+/// The `plurxd*` crates the workspace manifest lists as members, read
+/// independently of the on-disk discovery so a narrowed discovery fails.
+fn workspace_daemon_members() -> Vec<String> {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let manifest: toml::Table = std::fs::read_to_string(&manifest)
+        .expect("read the workspace manifest")
+        .parse()
+        .expect("the workspace manifest parses");
+    let mut members: Vec<String> = manifest["workspace"]["members"]
+        .as_array()
+        .expect("workspace members")
+        .iter()
+        .filter_map(|member| member.as_str()?.strip_prefix("crates/"))
+        .filter(|name| name.starts_with("plurxd"))
+        .map(str::to_owned)
+        .collect();
+    members.sort();
+    members
+}
+
+/// The inventories cover every daemon crate, as they covered the whole daemon
+/// before the crate split, and the lower crates stay independent of the
+/// daemon's applied view.
 #[test]
-fn plurxd_cluster_never_reads_the_applied_settings_view() {
-    for (root, sentinel) in [
-        ("../plurxd-cluster/src", "serving_fence.rs"),
-        ("../plurxd-playback/src", "playback_control.rs"),
-        ("../plurxd-admission/src", "admission.rs"),
-        ("../plurxd-catalog-http/src", "lib.rs"),
-        ("../plurxd-media/src", "decoder_health.rs"),
-        ("../plurxd-telemetry/src", "telemetry.rs"),
+fn every_lower_daemon_crate_is_inventoried_and_never_reads_the_applied_settings_view() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace crates directory");
+    let lower = lower_daemon_crates(crates);
+    // The expectation comes from the workspace manifest, not from
+    // `lower_daemon_crates`, so a filter added to the discovery fails here.
+    let expected: Vec<String> = workspace_daemon_members()
+        .into_iter()
+        .filter(|name| !NAMED_DAEMON_CRATES.contains(&name.as_str()))
+        .collect();
+    assert_eq!(
+        lower, expected,
+        "every other workspace daemon crate is walked"
+    );
+    for owner in [
+        "plurxd-admission",
+        "plurxd-base",
+        "plurxd-catalog-http",
+        "plurxd-cluster",
+        "plurxd-media",
+        "plurxd-playback",
+        "plurxd-telemetry",
+        "plurxd-version",
     ] {
-        let sources = sources_under(&Path::new(env!("CARGO_MANIFEST_DIR")).join(root));
         assert!(
-            sources.iter().any(|(path, _)| path == sentinel),
-            "the {root} walk must see {sentinel}"
-        );
-        let reads = view_reads(&sources);
-        assert!(
-            reads.is_empty(),
-            "{root} reads the applied settings view: {reads:?}"
+            lower.iter().any(|name| name == owner),
+            "{owner} is a lower daemon crate"
         );
     }
+    let sources = sources();
+    for (owner, sentinel) in [
+        ("plurxd-cluster", "serving_fence.rs"),
+        ("plurxd-playback", "playback_control.rs"),
+        ("plurxd-admission", "admission.rs"),
+        ("plurxd-catalog-http", "lib.rs"),
+        ("plurxd-media", "decoder_health.rs"),
+        ("plurxd-telemetry", "telemetry.rs"),
+        ("plurxd-base", "lib.rs"),
+        ("plurxd-version", "lib.rs"),
+    ] {
+        let path = format!("{owner}/{sentinel}");
+        assert!(
+            sources.iter().any(|(found, _)| *found == path),
+            "the inventory walk must see {path}"
+        );
+    }
+    let lower_sources: Vec<_> = sources
+        .into_iter()
+        .filter(|(path, _)| {
+            lower
+                .iter()
+                .any(|owner| path.starts_with(&format!("{owner}/")))
+        })
+        .collect();
+    for owner in &lower {
+        assert!(
+            lower_sources
+                .iter()
+                .any(|(path, _)| path.starts_with(&format!("{owner}/"))),
+            "the inventory walk must see production files of {owner}"
+        );
+    }
+    let reads = view_reads(&lower_sources);
+    assert!(
+        reads.is_empty(),
+        "a lower daemon crate reads the applied settings view: {reads:?}"
+    );
 }
 
 #[test]
