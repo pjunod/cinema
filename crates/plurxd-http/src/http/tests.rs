@@ -1652,6 +1652,8 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         (Method::POST, crate::shared_cache::CANARY_PATH),
         (Method::POST, internal_auth_revocation::PATH),
         (Method::POST, internal_activity::SOURCE_STOP_PATH),
+        // A key holder answers its members whatever its own role.
+        (Method::POST, crate::sharing_handoff::PATH),
         // Peer hydration of a fragment index. `media_peers()` names
         // learners, so refusing this at the route matrix made the
         // directory point at a closed door.
@@ -1735,6 +1737,8 @@ fn maintenance_route_matrix_keeps_admin_and_existing_sessions_but_blocks_new_wor
         (Method::GET, internal_activity::PATH),
         (Method::POST, internal_auth_revocation::PATH),
         (Method::POST, internal_activity::SOURCE_STOP_PATH),
+        // A key holder answers its members whatever its own role.
+        (Method::POST, crate::sharing_handoff::PATH),
         (Method::POST, "/api/v1/auth/login"),
         (Method::POST, "/api/v1/auth/logout"),
         // Read beside /me so a client signed in to a node under
@@ -11848,6 +11852,9 @@ async fn activity_requires_auth_and_reports_idle() {
             // their keys are in the base payload rather than behind the
             // clustered branch.
             "dvr",
+            // The Work tab's HDR10+ generation tally, for an admin only; read
+            // from the store, so SQLite has it too.
+            "hdr10plus_generation",
             // Topology for an admin only; a household reader gets none.
             "leader_node_id",
             "live_tv",
@@ -13484,13 +13491,13 @@ async fn sharing_connection_probe_reports_failure_preserves_consent_and_does_not
     state.sharing = Arc::new(crate::sharing::SharingManager::new(
         state.sharing.key.clone(),
         crate::test_temp_path(format!("sharing-probe-{}", uuid::Uuid::new_v4())),
-        SharingNetworkConfig {
-            // Missing host custody must fail closed rather than using an
-            // ordinary network route, on every test host.
-            require_host_egress_guard: true,
-            ..Default::default()
-        },
+        SharingNetworkConfig::default(),
     ));
+    // An own node that is not ready must fail closed rather than using an
+    // ordinary network route, on every test host.
+    state
+        .sharing
+        .observe_own_node(crate::test_temp_path("sharing-probe-node.sock"));
     let app = router(state.clone());
     let admin = setup_admin(&app).await;
     let invitation = Invitation {
@@ -17643,6 +17650,7 @@ async fn processed_hdr10_setting_routes_a_non_dv_client_over_hls() {
             bl_compat_id: Some(1),
             el_present: Some(profile == 7),
             rpu_present: Some(true),
+            in_band_only: false,
         },
         bitrate: Some(2_000_000),
         audio_streams: vec![AudioStream {
@@ -17795,6 +17803,7 @@ async fn android_dv_delivery_http_boundaries_bind_conversion_to_hls_and_narrow_p
                     bl_compat_id: Some(1),
                     el_present: Some(true),
                     rpu_present: Some(true),
+                    in_band_only: false,
                 },
                 bitrate: Some(2_000_000),
                 audio_streams: vec![AudioStream {

@@ -17,7 +17,10 @@ use crate::domain::{
 };
 use crate::error::ProbeError;
 
+mod dv_sample;
 mod input;
+pub(crate) use dv_sample::file_in_band_projection;
+pub use dv_sample::PACKET_SAMPLE_FIELD;
 pub use input::{probe_input_provider, with_probe_inputs, ProbeInput, ProbeInputProvider};
 
 fn ffprobe_bin() -> String {
@@ -53,13 +56,15 @@ pub async fn self_check() -> bool {
 /// The version names what a probe *concludes*, not only which FFprobe ran:
 /// v2 classifies a stream whose transfer the container left unsignalled from
 /// its first decoded frame, so a v1 worker would publish an SDR verdict a v2
-/// scanner no longer reaches for the same bytes. Complete-title acquisition
+/// scanner no longer reaches for the same bytes. v3 promotes a stream with no
+/// Dolby Vision record but a verified RPU packet sample (`dv_sample`), so a
+/// v2 worker would publish HDR10 where v3 concludes Dolby Vision. Complete-title acquisition
 /// versions its own job/scanner contract and does not change these conclusions.
 pub async fn pipeline_digest() -> Option<String> {
     use sha2::{Digest, Sha256};
     let reporter = reporter_identity_of(&ffprobe_bin()).await?;
     Some(hex::encode(Sha256::digest(format!(
-        "leaf-probe-v2:{reporter}"
+        "leaf-probe-v3:{reporter}"
     ))))
 }
 
@@ -450,6 +455,7 @@ async fn probe_with_input(
                 apply_frame_luminance(&mut result, &frame);
             }
             apply_frame_hdr10plus(&mut result, &frame);
+            sample_dolby_vision(&mut json, &mut result, input_path, threads, &frame).await;
         }
     }
     // Container comes from the extension — the decision engine keys on it
@@ -460,6 +466,59 @@ async fn probe_with_input(
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase());
     Ok(result)
+}
+
+/// A first frame that carried an RPU on a stream with no Dolby Vision record
+/// earns a bounded packet sample ([`dv_sample`]). A verified sample is
+/// grafted onto the document and classified through the same
+/// [`apply_sampled_dolby_vision`] a reparse of the stored document uses. A
+/// failed or unverified read leaves the stream's own verdict in place.
+async fn sample_dolby_vision(
+    json: &mut Value,
+    result: &mut ProbeResult,
+    input_path: &Path,
+    threads: Option<usize>,
+    frame: &Value,
+) {
+    let Some(stream) = first_playable_video(json) else {
+        return;
+    };
+    if !dv_sample::sample_wanted(stream, frame) {
+        return;
+    }
+    let Ok(sample) = dv_sample::read_sample(ffprobe_bin(), input_path, threads).await else {
+        return;
+    };
+    let Some(graft) = dv_sample::verify(stream, &sample) else {
+        return;
+    };
+    let Some(fields) = json.as_object_mut() else {
+        return;
+    };
+    fields.insert(PACKET_SAMPLE_FIELD.to_owned(), graft);
+    result.raw_json = serde_json::to_string(json).ok();
+    apply_sampled_dolby_vision(result, json);
+}
+
+/// Classify the selected video Dolby Vision from its verified packet sample,
+/// when the stream itself declared none. The label carries the profile and,
+/// from the measured base-layer transfer, what a client without Dolby Vision
+/// sees; the facts carry only what the sample proved.
+fn apply_sampled_dolby_vision(result: &mut ProbeResult, document: &Value) {
+    if !result.dolby_vision.is_empty() {
+        return;
+    }
+    let Some(stream) = first_playable_video(document) else {
+        return;
+    };
+    let Some((facts, compatibility)) = dv_sample::sampled_facts(document, stream) else {
+        return;
+    };
+    let mut label = dolby_vision_label(&facts);
+    label.push_str(compatibility.unwrap_or(""));
+    result.dolby_vision = facts;
+    result.hdr = Some("dolby_vision".to_owned());
+    result.hdr_format = Some(label);
 }
 
 /// Peak luminance read from the first decoded frame's side data — the only
@@ -764,6 +823,7 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
     if result.field_order.is_none() {
         result.field_order = Some(crate::domain::FIELD_ORDER_UNKNOWN.to_owned());
     }
+    apply_sampled_dolby_vision(&mut result, json);
     result
 }
 
@@ -1126,6 +1186,7 @@ pub(crate) fn detect_dolby_vision(stream: &Value) -> DolbyVisionFacts {
                 .and_then(|v| v.as_i64()),
             el_present: flag("el_present_flag"),
             rpu_present: flag("rpu_present_flag"),
+            in_band_only: false,
         };
     }
     DolbyVisionFacts::default()

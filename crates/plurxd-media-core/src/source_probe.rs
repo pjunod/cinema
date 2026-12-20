@@ -8,6 +8,8 @@ mod equivalence_work;
 #[cfg(target_os = "linux")]
 pub(crate) mod fel_qualification;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod hdr10plus_work;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod levels_work;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod m7_candidate;
@@ -142,6 +144,11 @@ pub struct ProbeDeps {
     pub ffmpeg: String,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub renditions: &'static dyn rendition::RenditionFactory,
+    /// Where an interrupted HDR10+ scan keeps its finished spans, under the
+    /// node's data directory so they outlive a restart; `None` when the node
+    /// has no data directory (tests), and every scan starts from its first span.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub hdr10plus_progress_dir: Option<std::path::PathBuf>,
 }
 
 fn now_ms() -> i64 {
@@ -166,20 +173,39 @@ async fn snapshot(path: &Path) -> Option<(i64, i64)> {
     .ok()?;
     Some((size, mtime))
 }
-/// Keep the current lane owner polled while a higher-priority admission waits.
-/// Pressure retires that owner before the pending admission can acquire its lane.
+/// Keep the lane's lower occupants (an F+ fit, a DV levels or audio
+/// equivalence read, an HDR10+ generation scan) polled while a playback
+/// admission waits for the node's heavy permit one of them holds. Pressure
+/// retires them all before the pending admission can take the permit: they
+/// are futures only the lane polls, so a holder left unpolled would keep the
+/// permit until the admission gave up.
 #[cfg(target_os = "linux")]
 async fn drive_playback_admission<T>(
     admission: impl std::future::Future<Output = T>,
     pressure: impl std::future::Future<Output = ()>,
     refit: &mut Option<refit_work::RefitTask>,
+    levels: &mut Option<levels_work::LevelsTask>,
+    hdr10plus: &mut Option<hdr10plus_work::Hdr10PlusTask>,
     shutdown: &CancellationToken,
 ) -> Option<T> {
     tokio::pin!(admission, pressure);
+    let mut pressed = false;
     loop {
-        let has_refit = refit.is_some();
+        let occupied = refit.is_some() || levels.is_some() || hdr10plus.is_some();
         let fit = async {
             match refit.as_mut() {
+                Some(work) => work.work.as_mut().await,
+                None => std::future::pending().await,
+            }
+        };
+        let read = async {
+            match levels.as_mut() {
+                Some(work) => work.work.as_mut().await,
+                None => std::future::pending().await,
+            }
+        };
+        let generation = async {
+            match hdr10plus.as_mut() {
                 Some(work) => work.work.as_mut().await,
                 None => std::future::pending().await,
             }
@@ -187,14 +213,35 @@ async fn drive_playback_admission<T>(
         tokio::select! {
             result = &mut admission => return Some(result),
             _ = fit => { refit.take(); }
-            () = &mut pressure, if has_refit => {
-                if let Some(work) = refit.take() { work.stop().await; }
+            _ = read => { levels.take(); }
+            _ = generation => { hdr10plus.take(); }
+            () = &mut pressure, if occupied && !pressed => {
+                pressed = true;
+                retire_lower_occupants(refit, levels, hdr10plus).await;
             }
             () = shutdown.cancelled() => {
-                if let Some(work) = refit.take() { work.stop().await; }
+                retire_lower_occupants(refit, levels, hdr10plus).await;
                 return None;
             }
         }
+    }
+}
+
+/// Stop and reap every lower occupant of the lane.
+#[cfg(target_os = "linux")]
+async fn retire_lower_occupants(
+    refit: &mut Option<refit_work::RefitTask>,
+    levels: &mut Option<levels_work::LevelsTask>,
+    hdr10plus: &mut Option<hdr10plus_work::Hdr10PlusTask>,
+) {
+    if let Some(work) = refit.take() {
+        work.stop().await;
+    }
+    if let Some(work) = levels.take() {
+        work.stop().await;
+    }
+    if let Some(work) = hdr10plus.take() {
+        work.stop().await;
     }
 }
 
@@ -263,6 +310,39 @@ impl ReadTurn {
     }
 }
 
+/// Background turns at the maintenance boundary. The audio equivalence read
+/// feeds playback decisions, as title scans and F+ fits do, so it takes every
+/// other turn against that background work instead of waiting for the DV
+/// backlog to empty. Viewer, prepared and admin dispatches are not turns.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundTurn {
+    DecisionRead,
+    TitleWork,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl BackgroundTurn {
+    /// Whether this tick offers the decision read first. A title-work turn
+    /// is spent by reaching the boundary, whether or not a title starts, so
+    /// an empty DV queue cannot hold the decision read back.
+    fn offer_decision_read(&mut self) -> bool {
+        match self {
+            Self::DecisionRead => true,
+            Self::TitleWork => {
+                *self = Self::DecisionRead;
+                false
+            }
+        }
+    }
+
+    /// Only a started read spends the decision turn; a declined one lets
+    /// background title work start in the same tick.
+    fn decision_read_started(&mut self) {
+        *self = Self::TitleWork;
+    }
+}
+
 pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     #[cfg(target_os = "linux")]
     title_work::initialize_native_fel_backend(&state).await;
@@ -291,14 +371,25 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     let mut refit_after = 0;
     // The DV levels pass is the lowest-priority occupant of the same lane: it
     // starts only when neither a title scan nor an F+ fit does, and yields to
-    // all of them and to ordinary probes.
+    // all of them and to ordinary probes. The audio equivalence read runs in
+    // the same slot but feeds decisions: it takes `background_turn` against
+    // background title and F+ work and holds the lane against it.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut levels: Option<levels_work::LevelsTask> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut levels_after = 0;
+    // Generated HDR10+ is below even the levels pass: a scan reads and
+    // decodes a whole title, keeps its finished spans, and resumes after any
+    // occupant above it has taken the lane.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut hdr10plus: Option<hdr10plus_work::Hdr10PlusTask> = None;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut hdr10plus_after = 0;
     // Start with DV levels, then give the other reader first refusal.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut read_turn = ReadTurn::Levels;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut background_turn = BackgroundTurn::DecisionRead;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut equivalence_cursor = equivalence_work::Cursor::default();
     #[cfg(target_os = "linux")]
@@ -315,6 +406,10 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(work) = levels.take() {
+                work.stop().await;
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(work) = hdr10plus.take() {
                 work.stop().await;
             }
             return;
@@ -358,7 +453,16 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     title_work::TitleDispatch::Playback,
                 )
             });
-            match drive_playback_admission(admission, requested, &mut refit, &shutdown).await {
+            match drive_playback_admission(
+                admission,
+                requested,
+                &mut refit,
+                &mut levels,
+                &mut hdr10plus,
+                &shutdown,
+            )
+            .await
+            {
                 Some(Ok(work)) => title = work,
                 Some(Err(error)) => {
                     tracing::warn!(%error,"playback qualification demand unavailable")
@@ -398,6 +502,25 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                 yielded = true;
             }
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(work) = hdr10plus.as_mut() {
+            // Every other occupant of the lane, and any locally runnable
+            // ordinary probe, takes it from a generation scan.
+            let yield_now = title.is_some()
+                || refit.is_some()
+                || levels.is_some()
+                || work.should_yield(&state).await.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "HDR10+ generation priority observation unavailable");
+                    false
+                });
+            if yield_now {
+                if let Some(work) = hdr10plus.take() {
+                    work.stop().await;
+                }
+                cursor = None;
+                yielded = true;
+            }
+        }
         // The most recent native title uses the same ordinary admission but
         // must not wait for the general probe cursor to finish a library pass.
         #[cfg(target_os = "linux")]
@@ -422,6 +545,10 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
         // A viewer's Prepare request, read before any tool capture: one
         // targeted title under ordinary admission, ahead of the maintenance
         // walk and behind live viewers, yielding to them as maintenance does.
+        // A running levels or equivalence read holds that same single
+        // background admission, so the request is deferred until the bounded
+        // read ends. Stopping the read instead would let a request this node
+        // cannot start (another node owns the scan) end a read every backoff.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if title.is_none() && refit.is_none() && !yielded && !shutdown.is_cancelled() {
             match prepared.next(state.store.as_ref(), now_ms()).await {
@@ -449,7 +576,8 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
             }
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let ordinary_idle = title.is_none() && refit.is_none() && levels.is_none();
+        let ordinary_idle =
+            title.is_none() && refit.is_none() && levels.is_none() && hdr10plus.is_none();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let ordinary_idle = true;
         let published = if ordinary_idle {
@@ -466,7 +594,12 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         // A running DV levels read does not hold this block back: title scans
-        // and F+ fits feed decisions, the levels read only reports.
+        // and F+ fits feed decisions, the levels read only reports. (Every
+        // start below takes the same single background admission, so while
+        // any read runs they find none and wait for the next boundary.) A
+        // running audio equivalence read feeds decisions too: background
+        // starts are not even attempted against it, and admin priority waits
+        // for it to finish, as it already waits for a running title scan.
         if title.is_none()
             && refit.is_none()
             && cursor.is_none()
@@ -542,11 +675,32 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                 }
             }
             prefer_prioritized = title.is_none() && refit.is_none();
+            let mut decision_read = levels.as_ref().is_some_and(|work| work.feeds_decisions());
+            let mut decision_offered = false;
+            // Offered only on an empty slot: a running levels read keeps the
+            // single background admission until it finishes or playback
+            // qualification or an ordinary probe takes the lane.
+            if title.is_none()
+                && refit.is_none()
+                && levels.is_none()
+                && background_turn.offer_decision_read()
+            {
+                decision_offered = true;
+                match equivalence_work::start(&state, &mut equivalence_cursor, &boot).await {
+                    Ok(Some(task)) => {
+                        background_turn.decision_read_started();
+                        levels = Some(task);
+                        decision_read = true;
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, "audio equivalence demand unavailable"),
+                }
+            }
             // A stale-FEL title the stale pass listed: requested and claimed
             // in one turn, alternating with the maintenance walk so neither
             // starves the other. A turn that cannot start falls through.
             #[cfg(target_os = "linux")]
-            if title.is_none() && refit.is_none() {
+            if title.is_none() && refit.is_none() && !decision_read {
                 if !prefer_requalify {
                     prefer_requalify = true;
                 } else if let Some(file_id) = state.transcode.next_fel_requalification() {
@@ -575,7 +729,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     }
                 }
             }
-            if title.is_none() && refit.is_none() {
+            if title.is_none() && refit.is_none() && !decision_read {
                 match box_background_work(|| {
                     title_work::TitleTask::start(
                         &state,
@@ -592,14 +746,19 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     Err(error) => tracing::warn!(%error,"title demand unavailable"),
                 }
             }
-            if title.is_none() && refit.is_none() {
+            if title.is_none() && refit.is_none() && !decision_read {
                 match refit_work::RefitTask::start(&state, &boot, &mut refit_after).await {
                     Ok(work) => refit = work,
                     Err(error) => tracing::warn!(%error, "F+ demand unavailable"),
                 }
             }
             let busy = title.is_some() || refit.is_some() || levels.is_some();
-            for reader in read_turn.attempts(busy) {
+            // An equivalence start already offered this tick is not retried,
+            // and one started here spends the background turn too.
+            for reader in read_turn
+                .attempts(busy)
+                .filter(|reader| !(decision_offered && *reader == ReadTurn::Audio))
+            {
                 let result = match reader {
                     ReadTurn::Levels => {
                         levels_work::LevelsTask::start(&state, &mut levels_after, &boot).await
@@ -609,17 +768,35 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     }
                 };
                 if let Some(task) = read_turn.started(reader, result) {
+                    if reader == ReadTurn::Audio {
+                        background_turn.decision_read_started();
+                    }
                     levels = Some(task);
                     break;
                 }
             }
+            if title.is_none() && refit.is_none() && levels.is_none() && hdr10plus.is_none() {
+                match hdr10plus_work::Hdr10PlusTask::start(&state, &mut hdr10plus_after, &boot)
+                    .await
+                {
+                    Ok(work) => hdr10plus = work,
+                    Err(error) => tracing::warn!(%error, "HDR10+ generation demand unavailable"),
+                }
+            }
         }
-        // Any title scan or F+ fit that started this tick (maintenance, native
-        // prewarm or playback) takes the lane from a levels read at once, so
-        // the lane never runs two children.
+        // Any title scan or F+ fit that started this tick takes the lane from
+        // a levels read at once, so the lane never runs two children. With a
+        // read running, only playback qualification can start here: every
+        // other start needs the background admission the read holds.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if (title.is_some() || refit.is_some()) && levels.is_some() {
             if let Some(work) = levels.take() {
+                work.stop().await;
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if (title.is_some() || refit.is_some() || levels.is_some()) && hdr10plus.is_some() {
+            if let Some(work) = hdr10plus.take() {
                 work.stop().await;
             }
         }
@@ -643,6 +820,12 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     None => std::future::pending().await,
                 }
             };
+            let hdr10plus_poll = async {
+                match hdr10plus.as_mut() {
+                    Some(work) => work.work.as_mut().await,
+                    None => std::future::pending().await,
+                }
+            };
             // Viewer admission (and its wake hint) exists only on Linux.
             #[cfg(target_os = "linux")]
             let viewer_wake = state.jobs.title_viewer_wake();
@@ -654,6 +837,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                 _ = title_poll => { title = None; },
                 _ = refit_poll => { refit = None; },
                 _ = levels_poll => { levels = None; },
+                _ = hdr10plus_poll => { hdr10plus = None; },
                 () = tokio::time::sleep(idle.after_completion(published)) => {},
             }
         }
@@ -1647,6 +1831,95 @@ mod tests {
         }
     }
 
+    /// One maintenance-boundary tick as `run` takes it: the decision read is
+    /// offered first on its turn and holds the lane once started; otherwise
+    /// background title work starts if any is queued.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[derive(Debug, PartialEq, Eq)]
+    enum Started {
+        DecisionRead,
+        Title,
+        Nothing,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn boundary_tick(
+        turn: &mut BackgroundTurn,
+        decision_demand: bool,
+        title_demand: bool,
+    ) -> Started {
+        if turn.offer_decision_read() && decision_demand {
+            turn.decision_read_started();
+            return Started::DecisionRead;
+        }
+        if title_demand {
+            Started::Title
+        } else {
+            Started::Nothing
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_dv_title_backlog_cannot_starve_the_decision_read() {
+        // Every tick here is a free lane: the previous occupant finished.
+        let mut turn = BackgroundTurn::DecisionRead;
+        let ticks = (0..8)
+            .map(|_| boundary_tick(&mut turn, true, true))
+            .collect::<Vec<_>>();
+        use Started::{DecisionRead, Title};
+        assert_eq!(
+            ticks,
+            [
+                DecisionRead,
+                Title,
+                DecisionRead,
+                Title,
+                DecisionRead,
+                Title,
+                DecisionRead,
+                Title
+            ]
+        );
+        // Started behind a title: the very next free lane is the read's.
+        let mut turn = BackgroundTurn::TitleWork;
+        assert_eq!(boundary_tick(&mut turn, true, true), Title);
+        assert_eq!(boundary_tick(&mut turn, true, true), DecisionRead);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_declined_decision_read_spends_no_turn_and_lets_a_title_start() {
+        let mut turn = BackgroundTurn::DecisionRead;
+        for _ in 0..4 {
+            assert_eq!(boundary_tick(&mut turn, false, true), Started::Title);
+            assert_eq!(turn, BackgroundTurn::DecisionRead);
+        }
+        // Demand arriving later is served on the next free lane.
+        assert_eq!(boundary_tick(&mut turn, true, true), Started::DecisionRead);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_empty_title_queue_does_not_hold_the_decision_read_back() {
+        let mut turn = BackgroundTurn::DecisionRead;
+        assert_eq!(boundary_tick(&mut turn, true, false), Started::DecisionRead);
+        // The title turn passes even though no title starts.
+        assert_eq!(boundary_tick(&mut turn, true, false), Started::Nothing);
+        assert_eq!(boundary_tick(&mut turn, true, false), Started::DecisionRead);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_idle_lane_equivalence_read_spends_the_background_turn() {
+        // The idle filler (`ReadTurn::Audio`) started a read with no title
+        // demand; title demand arriving next gets the following boundary.
+        let mut turn = BackgroundTurn::DecisionRead;
+        turn.decision_read_started();
+        assert_eq!(boundary_tick(&mut turn, true, true), Started::Title);
+        assert_eq!(boundary_tick(&mut turn, true, true), Started::DecisionRead);
+    }
+
     #[test]
     fn probe_loop_can_be_spawned_by_the_http_server() {
         fn spawnable<F: std::future::Future<Output = ()> + Send + 'static>(
@@ -1687,7 +1960,9 @@ mod tests {
         let shutdown = CancellationToken::new();
         let admitted = tokio::time::timeout(
             Duration::from_secs(1),
-            drive_playback_admission(admission, requested, &mut refit, &shutdown),
+            drive_playback_admission(
+                admission, requested, &mut refit, &mut None, &mut None, &shutdown,
+            ),
         )
         .await
         .expect("admission cannot wait behind an unpolled fit")
@@ -1696,6 +1971,64 @@ mod tests {
             .await
             .expect("fit physically completed before successor");
         assert!(refit.is_none());
+        drop(admitted);
+    }
+
+    /// An HDR10+ generation scan holds the node's heavy permit for its turn.
+    /// A playback admission waiting for that permit retires the scan (its
+    /// progress is kept) instead of waiting out the turn behind a future
+    /// nobody polls.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn playback_admission_reaps_the_hdr10plus_scan_that_holds_the_permit() {
+        let heavy = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = Arc::clone(&heavy)
+            .acquire_owned()
+            .await
+            .expect("scan permit");
+        let cancel = CancellationToken::new();
+        let stopped = cancel.clone();
+        let (reaped, observed) = tokio::sync::oneshot::channel();
+        let scan = async move {
+            stopped.cancelled().await;
+            drop(held);
+            reaped.send(()).expect("reap observed");
+            true
+        };
+        let mut hdr10plus = Some(hdr10plus_work::Hdr10PlusTask::owned_lane_fixture(
+            Box::pin(scan),
+            cancel,
+        ));
+        let (waiters, mut pressure) = tokio::sync::watch::channel(0usize);
+        let admission = async {
+            waiters.send_replace(1);
+            heavy
+                .acquire_owned()
+                .await
+                .expect("qualified successor permit")
+        };
+        let requested = async {
+            pressure.wait_for(|n| *n > 0).await.expect("pressure");
+        };
+        let shutdown = CancellationToken::new();
+        let admitted = tokio::time::timeout(
+            Duration::from_secs(1),
+            drive_playback_admission(
+                admission,
+                requested,
+                &mut None,
+                &mut None,
+                &mut hdr10plus,
+                &shutdown,
+            ),
+        )
+        .await
+        .expect("admission cannot wait behind an unpolled scan")
+        .expect("not shut down");
+        observed
+            .await
+            .expect("scan physically completed before successor");
+        assert!(hdr10plus.is_none());
         drop(admitted);
     }
 

@@ -82,6 +82,23 @@ impl ResourceCapacity {
             .is_ok()
     }
 
+    /// The capacity half of the ledger's admission rule against `used`,
+    /// the occupancy a snapshot reported: whether adding `expansion` keeps
+    /// every known ceiling and has evidence for every dimension it adds to.
+    /// Memory is judged with the most permissive (serialized) claim, so a
+    /// refusal here is a refusal under every memory claim. Epoch, claim
+    /// serialization and the ledger's other rules are not judged here.
+    pub fn admits_occupied(
+        self,
+        used: ResourceVector,
+        expansion: ResourceVector,
+    ) -> Result<(), AdmissionRefusal> {
+        let total = used
+            .checked_add(expansion)
+            .ok_or(AdmissionRefusal::ArithmeticOverflow)?;
+        self.check(total, expansion, true)
+    }
+
     /// [`Self::unknown_measured`] as one log field, `memory=Inaccessible, …`,
     /// or `none`.
     pub fn describe_unknown(&self) -> String {

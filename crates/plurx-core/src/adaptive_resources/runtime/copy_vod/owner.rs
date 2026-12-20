@@ -3,7 +3,9 @@
 use super::*;
 use crate::adaptive_resources::physical_graph::copy_vod::copy_task_structural_bytes;
 use crate::adaptive_resources::physical_graph::copy_vod::CopyWork;
-use crate::adaptive_resources::runtime::finite_vod::{finite_directory_path, FiniteVodError};
+use crate::adaptive_resources::runtime::finite_vod::{
+    finite_directory_path, FiniteOutputKind, FiniteVodError,
+};
 use crate::adaptive_resources::runtime::finite_vod::{
     FiniteClientStateLease, FiniteMetadataLease, FiniteReader, FiniteResponseBuffer,
 };
@@ -854,7 +856,7 @@ impl NodeResourceRuntime {
             .as_ref()
             .and_then(|path| path.to_str())
             .ok_or_else(invalid)?;
-        let (_, path) = finite_directory_path(root, rendition_id)?;
+        let (_, path) = finite_directory_path(root, rendition_id, FiniteOutputKind::Encoded)?;
         Ok(path)
     }
 
@@ -869,7 +871,7 @@ impl NodeResourceRuntime {
             .as_ref()
             .and_then(|path| path.to_str())
             .ok_or_else(invalid)?;
-        let (_, directory) = finite_directory_path(root, rendition_id)?;
+        let (_, directory) = finite_directory_path(root, rendition_id, FiniteOutputKind::Encoded)?;
         Ok(directory.capacity())
     }
 
@@ -885,7 +887,8 @@ impl NodeResourceRuntime {
             .as_ref()
             .and_then(|path| path.to_str())
             .ok_or_else(invalid)?;
-        let (_, directory) = finite_directory_path(root, &request.rendition_id)?;
+        let (_, directory) =
+            finite_directory_path(root, &request.rendition_id, FiniteOutputKind::Encoded)?;
         let binary_path = request.command.executable().path().to_owned();
         known_copy_memory(self, request, directory.capacity(), binary_path.capacity())
             .map(|(_, total)| total)
@@ -926,7 +929,7 @@ impl NodeResourceRuntime {
             .and_then(|p| p.to_str())
             .ok_or_else(invalid_before_reservation)?;
         let (protected_child, selected_directory_path) =
-            finite_directory_path(root, &request.rendition_id)
+            finite_directory_path(root, &request.rendition_id, FiniteOutputKind::Encoded)
                 .map_err(|_| invalid_before_reservation())?;
         let components: Vec<String> = root
             .strip_prefix('/')

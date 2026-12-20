@@ -221,8 +221,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     WORKFLOWS = (".forgejo/workflows/ci.yml", ".forgejo/workflows/effort-ci.yml",
                  ".forgejo/workflows/main-fast-lane.yml")
     ROUTE = "[ci-nonvoter-heavy-amd64]"
-    # Publishing jobs run on the one fixed release host; its label promises
-    # the same bounds as the heavy pool.
+    # Publishing jobs run on the release pool; its label promises the same
+    # bounds as the heavy pool.
     RELEASE_ROUTE = "[ci-nonvoter-release-amd64]"
     # Jobs whose container the workflow bounds run on the two-carrier
     # compile pool; host-mode jobs stay on the heavy test pool.

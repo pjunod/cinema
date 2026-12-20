@@ -86,9 +86,6 @@ ignored: overlapping ordinary/adaptive protection, generic lease classification,
 actual paused Adopt and liveness handoff, and both refused-Adopt cleanup cases.
 The two-node and exact-head gate results are recorded in the task PR.
 
-The finite qualification above separates implemented fixtures from executed
-results. Their presence does not close the historical all-path checklist.
-
 The [production policy slice](ADAPTIVE-PLAYBACK-PRODUCTION-POLICY.md)
 connects typed speculative refusals and bounded growth observations to actual
 finite admission/materialization. Fourteen scoped cases pass. Unknown native
@@ -235,13 +232,13 @@ binding and actual prearmed namespace-root job/fd; `7b783effa` extends that SAME
 owner through real component/child/known-outcome composition. `735387e96` adds
 held-directory native publication input, not the ordinary journal/caller bridge.
 Next is that actual source/sink/readers bridge and conserving retirement; no production
-settlement or finite admission is claimed. These are source gaps, not test gates.
-Adaptive policy does NOT require a
-custom broker. Trusted owned-workload cleanup and crash accounting remain;
+settlement or finite admission is claimed. These are source gaps, not test gates. Trusted owned-workload cleanup and crash accounting remain;
 completed exact PID-namespace teardown can close its process domain, but a restart
 request/new namespace cannot. No service/security/configuration/deployment change.
 Same-host restart target means same-kernel-boot daemon restart with proven original
-object/owner continuity; reboot/rollback/foreign-domain recovery remains unsupported.
+object/owner continuity; reboot/rollback/foreign-domain recovery remains unsupported,
+except that [reboot disposal](ADAPTIVE-PLAYBACK-REBOOT-DISPOSAL.md) removes earlier-boot retained S.
+Copy recipes, legacy fallback and rebuilt `.ix1` output: [indexed routing](ADAPTIVE-PLAYBACK-INDEXED-ROUTING.md).
 
 ## Why Windows LIVE advanced before Linux/restart
 
