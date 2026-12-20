@@ -707,41 +707,74 @@ fn reserve_next_copy(
     )
 }
 
-/// F4: on a node without delegated containment a client DELETE kills and
-/// joins the copy within a second, but its unknown peak used to serialize
-/// every next producer until the retired presentation's grace ended and
-/// settlement ran. The matched original `CopyProcessClosure` now spends only
-/// the extinct-copy charge; the journal keeps full R until settlement.
+/// A real copy under the positive publication limits, run to its natural
+/// end and joined: `Entered { completed: true }`, its uncontained root
+/// launched through the filtered path. Returns the R charged before the join.
+async fn completed_copy(
+    root: &Path,
+    withhold_no_fork_filter: bool,
+) -> (
+    Arc<NodeResourceRuntime>,
+    CopyVodOwner,
+    OwnedPreparation,
+    ResourceVector,
+) {
+    let (runtime, request) = positive_publication_request(root).await;
+    let mut owner = bounded(runtime.prepare_copy_vod(request, deadline()))
+        .await
+        .expect("actual positive copy R");
+    let preparation = NodeResourceRuntime::fixture_copy_original_preparation(&owner);
+    preparation.state.lock().await.roles[0]
+        .copy_vod
+        .as_mut()
+        .expect("same copy")
+        .withhold_no_fork_filter = withhold_no_fork_filter;
+    bounded(owner.start(deadline()))
+        .await
+        .expect("real entered copy");
+    {
+        let bundle = preparation.state.lock().await;
+        let copy = bundle.roles[0].copy_vod.as_ref().expect("same copy");
+        assert!(copy.native_plan.is_none(), "an uncontained copy root");
+        assert_eq!(copy.root_process_creation_denied, !withhold_no_fork_filter);
+    }
+    let charge = runtime.accounting().expect("original R").used;
+    let result = bounded(owner.stop_producer(false))
+        .await
+        .expect("same original producer joined");
+    assert!(
+        result.completed && result.segments > 0,
+        "the copy ran to its natural end: {result:?}"
+    );
+    (runtime, owner, preparation, charge)
+}
+
+/// F4: on a node without delegated containment a finished copy's unknown
+/// peak used to serialize every next producer until the retired
+/// presentation's grace ended and settlement ran. A root launched with
+/// kernel-denied process creation, completed, waited and with an empty
+/// process group now spends only the extinct-copy charge; the journal keeps
+/// full R until settlement. Its FFmpeg ran its threads under the filter.
 #[tokio::test]
 async fn a_joined_copy_producer_stops_serializing_the_next_copy() {
     use crate::adaptive_resources::{MemoryClaim, TaskClaim};
     let root = crate::test_tempdir().expect("fixture root");
-    let (runtime, mut owner, preparation) = original(root.path()).await;
-    bounded(owner.start(deadline()))
-        .await
-        .expect("real entered copy");
-    let charge = runtime.accounting().expect("original R").used;
-    let durable = durable_copy_r(root.path());
     let unknown = (
         MemoryClaim::UnknownProducerPeak,
         TaskClaim::UnknownProducerPeak,
     );
-    {
-        let state = runtime.ledger.inner.lock().unwrap();
-        assert!(matches!(
-            state.memory_claims_fit(&[unknown]),
-            Err(AdmissionRefusal::InsufficientEvidence)
-        ));
-    }
-    // A DELETE: abort, kill, join the original root, parser, pipes and sources.
-    let result = bounded(owner.stop_producer(true))
-        .await
-        .expect("same original producer joined");
+    let (runtime, mut owner, preparation, charge) = completed_copy(root.path(), false).await;
+    let durable = durable_copy_r(root.path());
     {
         let bundle = preparation.state.lock().await;
         let copy = bundle.roles[0].copy_vod.as_ref().expect("same copy");
-        assert!(matches!(copy.terminal, Some(CopyTaskTerminal::Entered(_))));
-        assert!(copy.process_closure.is_some());
+        assert!(matches!(
+            copy.terminal,
+            Some(CopyTaskTerminal::Entered(summary)) if summary.completed
+        ));
+        let closure = copy.process_closure.as_ref().expect("original closure");
+        let group = closure.no_fork_group().expect("filtered root group");
+        assert!(crate::process::no_fork_root::process_group_absent(group));
         assert!(copy.permanent_hold.is_none() && copy.retryable_hold.is_none());
     }
     let extinct = extinct_copy_used(charge, durable);
@@ -751,15 +784,13 @@ async fn a_joined_copy_producer_stops_serializing_the_next_copy() {
     assert_eq!(accounting.unknown_peak_producers, 0);
     assert_eq!(accounting.unknown_task_peak_producers, 0);
     // Ledger-only: the durable record keeps full R and its unknown peak, so
-    // restart re-derives the extinct-copy charge or full R as before.
+    // restart derives its charge from its own proof as before.
     assert_eq!(durable_copy_r(root.path()), durable);
     // A re-entered join returns the same terminal and changes nothing.
-    assert_eq!(
-        bounded(owner.stop_producer(true))
-            .await
-            .expect("same cached terminal"),
-        result
-    );
+    let again = bounded(owner.stop_producer(false))
+        .await
+        .expect("same cached terminal");
+    assert!(again.completed);
     assert_eq!(runtime.accounting().unwrap().used, extinct);
     {
         let state = runtime.ledger.inner.lock().unwrap();
@@ -790,6 +821,86 @@ async fn a_joined_copy_producer_stops_serializing_the_next_copy() {
     ));
     drop(next.pop());
     assert_eq!(runtime.accounting().unwrap().used, extinct);
+}
+
+/// A root launched without the no-new-process filter (a kernel without
+/// seccomp errno filters) may have left descendants a root wait cannot see:
+/// even a completed, joined copy keeps full R.
+#[tokio::test]
+async fn a_completed_copy_without_the_no_fork_filter_keeps_full_r() {
+    let root = crate::test_tempdir().expect("fixture root");
+    let (runtime, _owner, preparation, charge) = completed_copy(root.path(), true).await;
+    {
+        let bundle = preparation.state.lock().await;
+        let copy = bundle.roles[0].copy_vod.as_ref().expect("same copy");
+        let closure = copy.process_closure.as_ref().expect("original closure");
+        assert_eq!(closure.no_fork_group(), None);
+        assert!(copy.permanent_hold.is_none() && copy.retryable_hold.is_none());
+    }
+    assert_eq!(runtime.accounting().expect("full R").used, charge);
+    assert_eq!(runtime.accounting().unwrap().unknown_peak_producers, 1);
+}
+
+/// A DELETE kills the copy: `Entered { completed: false }`. Its pipes were
+/// not read to EOF, so even a filtered root keeps full R until settlement.
+#[tokio::test]
+async fn a_killed_copy_keeps_full_r() {
+    let root = crate::test_tempdir().expect("fixture root");
+    let (runtime, mut owner, preparation) = original(root.path()).await;
+    bounded(owner.start(deadline()))
+        .await
+        .expect("real entered copy");
+    let charge = runtime.accounting().expect("original R").used;
+    let result = bounded(owner.stop_producer(true))
+        .await
+        .expect("same original producer joined");
+    assert!(!result.completed);
+    {
+        let bundle = preparation.state.lock().await;
+        let copy = bundle.roles[0].copy_vod.as_ref().expect("same copy");
+        assert!(matches!(
+            copy.terminal,
+            Some(CopyTaskTerminal::Entered(summary)) if !summary.completed
+        ));
+        let closure = copy.process_closure.as_ref().expect("original closure");
+        assert!(closure.no_fork_group().is_some(), "a filtered root");
+        assert!(copy.permanent_hold.is_none() && copy.retryable_hold.is_none());
+    }
+    assert_eq!(runtime.accounting().expect("killed copy").used, charge);
+    assert_eq!(runtime.accounting().unwrap().unknown_peak_producers, 1);
+}
+
+/// Every condition of the live extinction decision is required on its own.
+#[test]
+fn joined_copy_extinction_requires_every_fact() {
+    use crate::adaptive_resources::physical_graph::copy_vod::CopyTaskSummary;
+    let done = CopyTaskTerminal::Entered(CopyTaskSummary {
+        completed: true,
+        segments: 3,
+    });
+    let cut = CopyTaskTerminal::Entered(CopyTaskSummary {
+        completed: false,
+        segments: 3,
+    });
+    let absent = |_: u32| true;
+    assert!(super::joined_copy_extinct(done, Some(7), false, absent));
+    // A non-empty (or unobservable) process group.
+    assert!(!super::joined_copy_extinct(done, Some(7), false, |_| false));
+    // No filter, so no group was recorded; the probe is never consulted.
+    assert!(!super::joined_copy_extinct(
+        done,
+        None,
+        false,
+        |_: u32| -> bool { panic!("no group to probe") }
+    ));
+    assert!(!super::joined_copy_extinct(cut, Some(7), false, absent));
+    assert!(!super::joined_copy_extinct(
+        CopyTaskTerminal::NeverEntered,
+        Some(7),
+        false,
+        absent
+    ));
+    assert!(!super::joined_copy_extinct(done, Some(7), true, absent));
 }
 
 /// Any cleanup hold, retryable or permanent, keeps the joined copy's full R.

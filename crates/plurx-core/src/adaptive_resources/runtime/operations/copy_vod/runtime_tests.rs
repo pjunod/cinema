@@ -680,6 +680,11 @@ async fn retire_with_actual_alias_barriers(
     )
     .await;
 }
+/// Every caller drives the shared negative fixture (`original`), whose parser
+/// rejects the stream or is cut off by the retirement abort, so no copy here
+/// completes: each ticket keeps exactly full R (`joined_copy_extinct`
+/// requires a completed terminal). A completed copy's demotion is covered in
+/// `physical_tests`.
 async fn retire_with_retained_aliases<L>(
     runtime: Arc<NodeResourceRuntime>,
     mut owner: CopyVodOwner,
@@ -735,21 +740,9 @@ async fn retire_with_retained_aliases<L>(
             );
         }
     };
-    // A joined entered producer keeps only its extinct-copy charge (no
-    // process or CPU); every other closure keeps full R. Either stays until
-    // the aliases go and settlement refunds it.
+    // Full R stays until the aliases go and settlement refunds it.
     let charge = runtime.accounting().expect("ticket charge").used;
-    assert!(
-        charge == before
-            || (charge.processes + 1 == before.processes
-                && charge.cpu_ns_per_second < before.cpu_ns_per_second
-                && ResourceVector {
-                    cpu_ns_per_second: before.cpu_ns_per_second,
-                    processes: before.processes,
-                    ..charge
-                } == before),
-        "ticket kept full R or the extinct-copy charge: {before:?} -> {charge:?}"
-    );
+    assert_eq!(charge, before, "an incomplete copy's ticket keeps full R");
     let command = retained_native_close_operation(&preparation, task_acquired).await;
     drop(owner);
     assert!(
@@ -2725,17 +2718,14 @@ async fn copy_entered_parser_full_window_retirement_wakes_and_joins_before_deadl
     .expect("same original native/scratch closure");
     let operation = retained_native_close_operation(&preparation, true).await;
     assert!(!observation.is_nil());
-    // The matched closure leaves only the extinct-copy charge for admission;
-    // settlement still refunds it, and the journal keeps full R until then.
+    // The retirement abort cut the parser off at the full window: an
+    // incomplete terminal, so full R stays until settlement refunds it.
     assert_eq!(
         runtime
             .accounting()
-            .expect("native closure keeps the extinct-copy charge")
+            .expect("native closure is not refund")
             .used,
-        super::physical_tests::extinct_copy_used(
-            charge,
-            super::physical_tests::durable_copy_r(root.path())
-        )
+        charge
     );
     drop(owner);
     assert!(

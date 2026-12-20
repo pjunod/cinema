@@ -427,14 +427,19 @@ async fn selected_copy_named_arm_starts_same_root_replays_release_and_fully_join
         .fixture_copy_joined_identity(&owner.preparation, &original)
         .await
         .expect("actual CopyProcessClosure after original root/parser/pipes/source parent joins");
-    // The matched closure retires the process, CPU and unknown peak from
-    // admission. Memory, handles and scratch stay charged until settlement.
-    let charged = crate::resource_custody::extinct_rolling_copy_capacity(charged)
-        .expect("one-root rolling copy R has an extinct-copy charge");
+    // Only a completed copy whose filtered root's group is empty retires the
+    // process, CPU and unknown peak from admission; memory, handles and
+    // scratch stay charged until settlement. A media failure keeps full R.
+    let charged = if producer.completed {
+        crate::resource_custody::extinct_rolling_copy_capacity(charged)
+            .expect("one-root rolling copy R has an extinct-copy charge")
+    } else {
+        charged
+    };
     assert_eq!(
         runtime
             .accounting()
-            .expect("joined role keeps its extinct-copy charge")
+            .expect("joined role keeps its charge")
             .used,
         charged
     );

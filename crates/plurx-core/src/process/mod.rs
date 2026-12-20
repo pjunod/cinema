@@ -17,6 +17,8 @@ pub mod fixed_probe;
 pub mod inherited_descriptors;
 mod job_control;
 pub mod lifetime;
+#[cfg(target_os = "linux")]
+pub(crate) mod no_fork_root;
 pub mod observation;
 pub mod priority;
 pub mod reaped;

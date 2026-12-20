@@ -36,6 +36,14 @@ pub(super) struct CopyLaunch {
     pub(super) work: Option<CopyWork>,
     pub(super) entered: bool,
     pub(super) root_observed_committed: bool,
+    /// The uncontained root's command carries the no-new-process filter and
+    /// its own process group (`process::no_fork_root`). Set only where the
+    /// hook is registered; read once by the named root spawn.
+    pub(super) root_process_creation_denied: bool,
+    /// Fixture: launch the uncontained root without the filter, as on a
+    /// kernel that lacks seccomp errno filters.
+    #[cfg(test)]
+    pub(super) withhold_no_fork_filter: bool,
     pub(super) task: Option<GraphCopyTask>,
     pub(super) task_observation: Uuid,
     pub(super) settlement_operation_id: Uuid,
@@ -73,6 +81,34 @@ impl CopyLaunch {
         proof.native_setup_closed() == self.entered
             && (!self.entered || (self.native_plan.is_some() && root_armed))
     }
+}
+
+/// Whether a joined uncontained rolling copy's process tree is extinct live,
+/// so its role may spend only the extinct-copy charge. The caller already
+/// holds the matched original `CopyProcessClosure` (root waited with exit
+/// status and job, parser joined, both pipes closed) and every closed source
+/// fact. On top of that this requires:
+///
+/// - kernel-denied process creation: the root was launched with the
+///   `process::no_fork_root` seccomp filter, so it never had a descendant
+///   (`no_fork_group` is recorded only then);
+/// - a completed entered terminal: the parser read stdout to EOF and
+///   published `Completed`, stderr drained to EOF, and the root exited with
+///   success. A killed, failed or never-entered copy keeps full R;
+/// - the root's own process group observed empty (ESRCH) after the wait;
+/// - no cleanup hold.
+///
+/// Restart's projection of the same charge rests on a different proof (the
+/// PID-namespace `RollingCopyReadersExtinctV1`); this is not that proof.
+fn joined_copy_extinct(
+    terminal: CopyTaskTerminal,
+    no_fork_group: Option<u32>,
+    held: bool,
+    group_absent: impl FnOnce(u32) -> bool,
+) -> bool {
+    matches!(terminal, CopyTaskTerminal::Entered(summary) if summary.completed)
+        && !held
+        && no_fork_group.is_some_and(group_absent)
 }
 
 impl NodeResourceRuntime {
@@ -295,6 +331,9 @@ impl NodeResourceRuntime {
             work,
             entered: false,
             root_observed_committed: false,
+            root_process_creation_denied: false,
+            #[cfg(test)]
+            withhold_no_fork_filter: false,
             task: None,
             task_observation: Uuid::new_v4(),
             settlement_operation_id: Uuid::new_v4(),
@@ -643,6 +682,18 @@ impl NodeResourceRuntime {
                 &descriptors,
                 None,
             );
+            // An uncontained root has no namespace to prove its descendants
+            // gone, so it gets none: its last caller hook denies process
+            // creation in the kernel. A contained root is spawned by its
+            // native factory and never runs this command.
+            let copy = role.copy_vod.as_mut().ok_or(OperationError::State)?;
+            #[cfg(test)]
+            let withheld = copy.withhold_no_fork_filter;
+            #[cfg(not(test))]
+            let withheld = false;
+            copy.root_process_creation_denied = copy.native_plan.is_none()
+                && !withheld
+                && crate::process::no_fork_root::deny_process_creation(&mut command);
             // Native entry checks kernel task capacity against an observation
             // at most FRESH_FOR old. Source opens, ELF hashing and scratch
             // bootstrap can outlast that since preparation, so refresh here
@@ -1181,14 +1232,15 @@ impl NodeResourceRuntime {
         if copy.retryable_hold == Some(CopyCleanupHoldReason::FailedParserKill) {
             copy.retryable_hold = None;
         }
-        // The matched original closure plus every closed source fact is the
-        // copy's extinction proof, not a bare root wait. Admission now spends
-        // only its extinct-copy charge; the journal keeps full R until
-        // settlement. Any hold keeps full R.
-        if matches!(terminal, CopyTaskTerminal::Entered(_))
-            && copy.permanent_hold.is_none()
-            && copy.retryable_hold.is_none()
-        {
+        // Admission now spends only the extinct-copy charge when the copy's
+        // process tree is gone by construction, not by a bare root wait; the
+        // journal keeps full R until settlement. See `joined_copy_extinct`.
+        if joined_copy_extinct(
+            terminal,
+            closure.no_fork_group(),
+            copy.permanent_hold.is_some() || copy.retryable_hold.is_some(),
+            crate::process::no_fork_root::process_group_absent,
+        ) {
             self.ledger.demote_extinct_copy(role.binding);
         }
         copy.terminal = Some(terminal);
