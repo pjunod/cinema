@@ -147,7 +147,8 @@ fence and a `LiveTvLease`.
 The successor (`buildSuccessorPlayer` `:3991`) is `buildPipeline` with
 volume 0 and no surface, and it is never tunneled (`requestsTunneling`): a
 tunneled successor took the hardware A/V sync from the incumbent on the Google
-TV Streamer (2026-11-12).
+TV Streamer (2026-11-12). The finite player's request is withdrawn at runtime
+for a kind of sound whose tunnelled track cannot start (§3.3).
 
 ### 2.4 Startup and polling
 
@@ -266,7 +267,8 @@ internal fun audioSinkAction(
     routeChangedSinceSnapshot: Boolean,// caps snapshot route id != current route id
     sinkRetryUsed: Boolean,
     transcodeRescueAlreadyUsed: Boolean,
-): AudioSinkRecovery  // ReSnapshotAndRetry | TranscodeRescue | FailDisconnected | Fail
+    untunneledRetryAvailable: Boolean, // TunnelingRecovery.blamesSinkFailure
+): AudioSinkRecovery  // ReSnapshotAndRetry | UntunneledRetry | TranscodeRescue | FailDisconnected | Fail
 ```
 
 Policy, each rule with its reason:
@@ -288,6 +290,21 @@ Policy, each rule with its reason:
   new `/decision` with the new caps, re-attach at the current position. One
   per attach — the receiver that accepted E-AC-3 is now a TV speaker that
   does not, and the server can re-plan.
+- `untunneledRetryAvailable` with `InitFailed` / `WriteFailed` →
+  `UntunneledRetry` (added 2026-12-20): the track failed while tunnelling was
+  requested and this playback has not seen a tunnelled clock run for that kind
+  of sound (decoded, or passthrough). The selector's tunnelling is turned off
+  and the same media reopens at the same position, before any transcode. On a
+  Ugoos AM9 Pro the tunnelled output cannot open or clock sound the app
+  decodes, plays it untunnelled, and tunnels passthrough; a transcode would
+  replace sound the device can play. It cannot repeat: afterwards tunnelling
+  is off. `TunnelingRecovery` (`player/TunnelingRecovery.kt`) also answers the
+  other form of the fault in `onStall`: a tunnelled track that opened, whose
+  clock never started and whose playhead never moved, with 2 s of media in
+  hand. Once the untunnelled retry's clock starts, the kind of sound is
+  remembered for the device's current system build (`TunnelingMemory`) and
+  later playbacks drop tunnelling as soon as such a track opens. No device
+  name is read. Not yet verified on a device.
 - Otherwise `InitFailed` / `OffloadInitFailed` with `!transcodeRescueAlreadyUsed`
   → `TranscodeRescue`: the existing `compatibilityTranscodeUsed` budget, the
   existing path. `WriteFailed` after playback was established with the route
@@ -296,7 +313,7 @@ Policy, each rule with its reason:
 - Budget: `sinkRetryUsed` is per attach and reset in `attachRecipe`; the
   transcode rescue is the same one-shot flag the ladder already uses, so the
   total spend for an audio failure is at most one re-snapshot plus one
-  rescue plus Fail.
+  untunnelled retry plus one rescue plus Fail.
 
 Wiring: in `onPlayerError`, after failover and before `playbackErrorAction`,
 `if (audioSinkFailure(code) != None)` route through `audioSinkAction`;
