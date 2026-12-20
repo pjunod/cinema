@@ -908,12 +908,39 @@ fn a_selected_audio_track_never_remuxes_a_packaging_bound_codec() {
     };
 
     let mut ordinary = direct();
-    apply_unselectable_direct_audio(&mut ordinary, &file, Some(2), Some(1), false);
+    apply_unselectable_direct_audio(&mut ordinary, &file, Some(2), Some(1), None);
     assert_eq!(ordinary.method, playback::PlaybackMethod::Remux);
 
+    // The transcode is a whole decision of its own, so nothing a direct play
+    // said about the delivery survives into it.
+    let transcode = || {
+        let mut decision = planned(playback::PlaybackMethod::Transcode);
+        decision.preserve_dolby_vision = false;
+        decision.delivered_dynamic_range = "hdr10";
+        decision.transcode_grade = plurx_core::transcode::OutputGrade::Hdr10;
+        decision.reasons = vec![
+            "forced transcode (manual quality)".into(),
+            "from the transcode decision".into(),
+        ];
+        decision
+    };
     let mut bound = direct();
-    apply_unselectable_direct_audio(&mut bound, &file, Some(2), Some(1), true);
+    bound.reasons = vec!["kept".into()];
+    apply_unselectable_direct_audio(&mut bound, &file, Some(2), Some(1), Some(transcode()));
     assert_eq!(bound.method, playback::PlaybackMethod::Transcode);
+    assert_eq!(bound.delivered_dynamic_range, "hdr10");
+    assert_eq!(
+        bound.transcode_grade,
+        plurx_core::transcode::OutputGrade::Hdr10
+    );
+    assert_eq!(bound.reasons.first().map(String::as_str), Some("kept"));
+    assert!(bound
+        .reasons
+        .contains(&"from the transcode decision".to_owned()));
+    assert!(!bound
+        .reasons
+        .iter()
+        .any(|reason| reason.starts_with("forced transcode")));
     assert!(
         bound
             .reasons
@@ -926,7 +953,13 @@ fn a_selected_audio_track_never_remuxes_a_packaging_bound_codec() {
     // The container's own default, or no selection, is still direct play.
     for selected in [Some(1), None] {
         let mut untouched = direct();
-        apply_unselectable_direct_audio(&mut untouched, &file, selected, Some(1), true);
+        apply_unselectable_direct_audio(
+            &mut untouched,
+            &file,
+            selected,
+            Some(1),
+            Some(transcode()),
+        );
         assert_eq!(untouched.method, playback::PlaybackMethod::DirectPlay);
     }
 }

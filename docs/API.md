@@ -1853,12 +1853,15 @@ stores it (`mkv`, `mp4`, `mov`), compared without case; `track` is `native`
 
 - A file of that codec packaged any other way is transcoded. So is one whose
   Matroska row has no stored codec tag while the catalogue's tag backfill is
-  still running, because that row cannot say which mapping it is.
+  still running, or whose row has no stored probe (the backfill reads the
+  probe, so it never looked at that row), because the row cannot say which
+  mapping it is.
 - The claim covers whole files. Such a codec is delivered as the file itself
-  or re-encoded, never copied into a remux, whose fragmented MP4 no
-  `packaging` entry names. `force=original` is the exception: it never
-  re-encodes video, and the client's own error path answers a copy it cannot
-  show.
+  or re-encoded, never copied: not into a remux and not into a copy
+  rendition of an HLS session, whose fragmented MP4 no `packaging` entry
+  names. A file that direct-plays therefore lists no copy candidate in its
+  quality catalogue. `force=original` is the exception: it never re-encodes
+  video, and the client's own error path answers a copy it cannot show.
 - The list is exhaustive only when every `video[]` entry for the codec
   carries one. One entry without it leaves the codec to `containers[]`, as
   for any codec. At most 16 entries per `video[]` entry are read.

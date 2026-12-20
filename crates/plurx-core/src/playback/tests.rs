@@ -3337,6 +3337,14 @@ fn a_matroska_row_without_a_tag_is_native_only_once_every_tag_is_recorded() {
         decide(&untagged, &client, &tags_recorded()).method,
         PlaybackMethod::DirectPlay
     );
+    // The backfill reads a row's stored probe. A row without one was never
+    // looked at, so the stamp says nothing about its tag.
+    let mut never_probed = untagged.clone();
+    never_probed.probed = false;
+    assert_eq!(
+        decide(&never_probed, &client, &tags_recorded()).method,
+        PlaybackMethod::Transcode
+    );
     for (container, tag, expected) in [
         ("mp4", None, PlaybackMethod::DirectPlay),
         ("mp4", Some("mp4v"), PlaybackMethod::DirectPlay),
@@ -3390,6 +3398,20 @@ fn a_packaging_bound_codec_is_never_copied_into_a_remux() {
     );
     assert!(client.video_copy_needs_source_packaging(&foreign_audio));
     assert!(!client.video_copy_needs_source_packaging(&ordinary));
+
+    // A direct play is "not a transcode", which the HLS preparation and the
+    // candidate catalogue used to read as "the video may be copied". For a
+    // packaging-bound codec it may not, whatever the method.
+    let direct = packaged("mkv", "mpeg4", None);
+    let direct_decision = decide(&direct, &client, &rendered);
+    assert_eq!(direct_decision.method, PlaybackMethod::DirectPlay);
+    assert!(!client.admits_video_copy(&direct, &direct_decision));
+    let ordinary_decision = decide(&ordinary, &client, &rendered);
+    assert!(client.admits_video_copy(&ordinary, &ordinary_decision));
+    let direct_h264 = packaged("mkv", "h264", None);
+    assert!(client.admits_video_copy(&direct_h264, &decide(&direct_h264, &client, &rendered)));
+    let refused = packaged("mkv", "mpeg4", Some("xvid"));
+    assert!(!client.admits_video_copy(&refused, &decide(&refused, &client, &rendered)));
 }
 
 /// One entry that makes no statement leaves its codec to the containers
