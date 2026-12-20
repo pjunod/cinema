@@ -45,9 +45,14 @@ unchanged) takes the `units` branch instead of running a command:
 1. builds a nextest archive with one `--package` per named crate. The
    `workspace` scope instead builds the archive exactly as the lane does:
    the whole unit workspace with `--features plurxd/cluster` and the lane's
-   `RUST_MIN_STACK=16777216`. A targeted check builds only the named packages' own
-   features, so a crate whose tests need the cluster features needs the
-   workspace scope. Crate sources come from a fresh Cargo home and
+   `RUST_MIN_STACK=16777216`. A targeted check cannot name `plurxd/cluster`
+   unless plurxd is selected, so it gives each named package the features
+   of its own that the lane's build turns on: those `plurxd/cluster` reaches
+   and those the other members' dependency specs name
+   (`plurxd-media-core/cluster`, `plurx-core/hiqlite-store`,
+   `plurx-core/fixtures`, `test-support`; `rust_units devcheck-features`
+   walks the manifests from `LANE_FEATURES`). Only the workspace scope also
+   unifies them across crates the check does not name. Crate sources come from a fresh Cargo home and
    are checked against `Cargo.lock`. The build uses a runner-local Cargo
    target when it has space, and builds on workspace scratch when it does not.
    Every `compile.yml` job except a workspace-scope check also wraps rustc in

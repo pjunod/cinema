@@ -725,6 +725,7 @@ paths = [
   "crates/plurx-core/src/store/analysis_history_sweep_v2.sql",
   "crates/plurx-core/src/store/background_job_dispatch.rs",
   "crates/plurx-core/src/store/background_job_dispatch_expand.sql",
+  "crates/plurx-core/src/store/background_job_waiter_indexes.rs",
   "crates/plurxd/tests/cluster_activation.rs",
 ]
 checks = ["rust-gate", "rust-gate-ci", "database-upgrades", "cluster-auth"]
@@ -2316,6 +2317,7 @@ paths = [
   "crates/plurx-core/src/sharing_dns.rs",
   "crates/plurxd-http/src/sharing.rs",
   "crates/plurxd-http/src/sharing_diagnosis.rs",
+  "crates/plurxd-http/src/sharing_handoff.rs",
   "crates/plurxd-http/src/sharing_host.rs",
   "crates/plurxd-http/src/sharing_network.rs",
   "crates/plurxd-http/src/sharing_node.rs",
