@@ -63,7 +63,8 @@ unchanged) takes the `units` branch instead of running a command:
    compiler hit statistics;
 2. lists the archive exactly as the lane's plan step does, and once more with
    the filterset; `devcheck-plan` is the lane's `make_plan` of those crates
-   with nothing adopted, narrowed to the matching tests, in one shard;
+   with nothing adopted, narrowed to the matching tests, in one shard, and
+   states the archive's size and SHA-256 as the lane's plan does;
 3. runs it with `rust_units shard` in the lane shard's harness: the same image,
    pinned nextest, `--profile ci`, two test threads on at most three CPUs, an
    8 MiB stack, D-Bus, the FFmpeg action and frames with checkpoints. The
