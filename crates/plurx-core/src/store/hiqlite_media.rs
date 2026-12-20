@@ -469,7 +469,9 @@ const FILE_COLS: &str = concat!(
     ", ",
     super::downloaded_subtitles::file_track_projection!(),
     ", ",
-    crate::scan::probe::file_in_band_projection!()
+    crate::scan::probe::file_in_band_projection!(),
+    ", ",
+    super::hdr10plus_authored::hdr10plus_authored_projection!()
 );
 
 fn planning_snapshot_from_rows(
@@ -565,6 +567,7 @@ struct FileRow {
     luminance_source: Option<String>,
     audio_equivalence: Option<String>,
     dv_in_band_only: Option<i64>,
+    hdr10plus_authored: Option<i64>,
 }
 
 impl From<&mut Row<'_>> for FileRow {
@@ -604,6 +607,7 @@ impl From<&mut Row<'_>> for FileRow {
             luminance_source: row.get("luminance_source"),
             audio_equivalence: row.get("audio_equivalence"),
             dv_in_band_only: row.get("dv_in_band_only"),
+            hdr10plus_authored: row.get("hdr10plus_authored"),
         }
     }
 }
@@ -650,6 +654,7 @@ impl TryFrom<FileRow> for MediaFile {
             max_fall: row.max_fall,
             mastering_max_luminance: row.mastering_max_luminance,
             luminance_source: row.luminance_source,
+            hdr10plus_authored: row.hdr10plus_authored.map(|value| value != 0),
             audio_equivalence: Vec::new(),
         }
         .with_audio_equivalence(row.audio_equivalence.as_deref())
@@ -4123,6 +4128,77 @@ impl MediaStore for HiqliteAuthStore {
                   WHERE id = $1 AND path = $2 AND size = $3 AND mtime = $4 \
                     AND probe_json = $5 AND hdr = 'hdr10' AND hdr_format = 'HDR10'",
                 params!(
+                    candidate.id,
+                    candidate.path.as_str(),
+                    candidate.size,
+                    candidate.mtime,
+                    candidate.probe_json.as_str()
+                ),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
+    }
+
+    async fn hdr10plus_authored_candidates(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError> {
+        #[derive(Debug)]
+        struct CandidateRow {
+            id: i64,
+            path: String,
+            size: i64,
+            mtime: i64,
+            probe_json: String,
+        }
+        impl From<&mut Row<'_>> for CandidateRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self {
+                    id: row.get("id"),
+                    path: row.get("path"),
+                    size: row.get("size"),
+                    mtime: row.get("mtime"),
+                    probe_json: row.get("probe_json"),
+                }
+            }
+        }
+        Ok(self
+            .client()
+            // authority: the cursor never revisits an id it has passed.
+            .query_consistent_map::<CandidateRow, _>(
+                "hdr10plus_authored_candidates",
+                crate::store::hdr10plus_authored::CANDIDATES,
+                params!(after_id, limit.max(0)),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .map(|row| MissingVideoCodecTag {
+                id: row.id,
+                path: row.path,
+                size: row.size,
+                mtime: row.mtime,
+                probe_json: row.probe_json,
+            })
+            .collect())
+    }
+
+    async fn put_hdr10plus_authored(
+        &self,
+        candidate: &MissingVideoCodecTag,
+        authored: bool,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let changed = self
+            .client()
+            .execute(
+                "put_hdr10plus_authored",
+                crate::store::hdr10plus_authored::UPSERT,
+                params!(
+                    i64::from(authored),
+                    now,
                     candidate.id,
                     candidate.path.as_str(),
                     candidate.size,

@@ -746,6 +746,7 @@ macro_rules! marker_backfill {
 
 /// Columns, each with the name `pragma_table_info` reports for it, so the
 /// replicated install adds only what is missing.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const COLUMNS: [(&str, &str, &str); 9] = [
     (
         "watch_state",
@@ -796,6 +797,7 @@ pub(crate) const COLUMNS: [(&str, &str, &str); 9] = [
 ];
 
 /// Which of [`COLUMNS`] exist, by `table.column`.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const COLUMN_PRESENT_SQL: &str = "SELECT 'watch_state.' || name AS name \
      FROM pragma_table_info('watch_state') WHERE name LIKE 'signal_%' \
      UNION ALL SELECT 'watched_outbox.' || name AS name FROM pragma_table_info('watched_outbox') \
@@ -807,6 +809,7 @@ pub(crate) const COLUMN_PRESENT_SQL: &str = "SELECT 'watch_state.' || name AS na
 /// the binge-plan consent rule, the `holder` event and the user-delete
 /// `binge_leave` (SQLite v168). Version 3 queues a `holder` only for a
 /// regular episode, never a special Curator refuses (SQLite v171).
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const OBJECT_SET_VERSION: i64 = 3;
 macro_rules! object_set_version {
     () => {
@@ -857,27 +860,32 @@ macro_rules! version_guard {
 /// that chose the plan happened outside the transaction, so another node may
 /// have installed a newer set since; the guard then fails and the whole
 /// transaction rolls back, leaving the newer set and its marker alone.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const INSTALL_GUARD: [&str; 2] = [marker_table!(), version_guard!()];
 
 /// The installed object-set version, as `count` (read only when the marker
 /// table exists).
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const VERSION_SQL: &str =
     "SELECT version AS count FROM watch_signal_schema WHERE singleton = 1";
 
 /// The installed text of every object in [`OBJECTS`] and of the version
 /// marker, by name.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const SHAPE_SQL: &str = "SELECT name, sql FROM sqlite_master WHERE name IN \
      ('watched_seq', 'watched_outbox_head', 'watched_outbox_seq', 'watched_outbox_done', \
       'watch_signal_insert', 'watch_signal_update', 'watch_signal_user_delete', \
       'watched_outbox_purge', 'watch_signal_user_leave', 'watch_signal_schema')";
 
 /// The version marker's table name in [`SHAPE_SQL`].
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const MARKER_NAME: &str = "watch_signal_schema";
 
 /// The objects, in install order, after the columns, each with its name and
 /// kind. Each statement is idempotent. The v2 bodies read the binge tables
 /// and outbox columns (`binge.rs`), so both install paths install the binge
 /// set first.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const OBJECTS: [(&str, &str, &str); 9] = [
     ("watched_seq", "TABLE", counter_table!()),
     ("watched_outbox_head", "INDEX", head_index!()),
@@ -897,6 +905,7 @@ pub(crate) const OBJECTS: [(&str, &str, &str); 9] = [
 /// The watch-signal object set, installed and upgraded by the shared
 /// versioned-set rules (`object_set.rs`). The counter table holds state and
 /// is never replaced; a table of another shape is refused.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const SET: super::object_set::ObjectSet = super::object_set::ObjectSet {
     label: "watch signal",
     columns: &COLUMNS,
@@ -913,6 +922,7 @@ pub(crate) const SET: super::object_set::ObjectSet = super::object_set::ObjectSe
 
 /// Run once, in the transaction that adds the marker columns: what each
 /// existing row says now counts as already told.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const MARKER_BACKFILL: &str = marker_backfill!();
 
 /// The SQLite migration step that introduced the set (v166, object-set
@@ -1031,6 +1041,7 @@ pub(crate) const HINT_SQL: &str = concat!(
 /// fire the trigger for a row nobody just wrote. A source older than
 /// [`SQLITE_INTRODUCED_SCHEMA`] has none of the columns, so its markers say
 /// that what each row holds was already told, as the migration does.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) fn import_projection(
     table: &str,
     column: &str,

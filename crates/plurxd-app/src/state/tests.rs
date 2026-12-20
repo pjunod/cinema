@@ -779,6 +779,173 @@ async fn hdr10plus_backfill_relabels_plain_hdr10_rows_once_per_pipeline_digest()
     assert_eq!(*reads.lock().expect("reads"), vec![plain.clone()]);
 }
 
+impl LuminanceFixture {
+    /// A Dolby Vision row as the stream read catalogues it: the Dolby Vision
+    /// label, with the configuration record's profile and compatibility.
+    async fn dolby_vision_row(&self, name: &str, profile: i64, compat: i64) -> (i64, PathBuf) {
+        let path = self.root.join(name);
+        std::fs::write(&path, path.to_string_lossy().as_bytes()).expect("media stand-in");
+        let (size, mtime) = scan::file_stat(&path).await.expect("stat");
+        let id = self
+            .store
+            .upsert_file(
+                self.item,
+                path.to_str().expect("utf8 path"),
+                size,
+                mtime,
+                &ProbeResult {
+                    video_codec: Some("hevc".to_owned()),
+                    bit_depth: Some(10),
+                    hdr: Some("dolby_vision".to_owned()),
+                    hdr_format: Some(format!("Dolby Vision · Profile {profile}")),
+                    dolby_vision: plurx_core::domain::DolbyVisionFacts {
+                        profile: Some(profile),
+                        bl_compat_id: Some(compat),
+                        rpu_present: Some(true),
+                        ..Default::default()
+                    },
+                    raw_json: Some("{}".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("file");
+        (id, path)
+    }
+}
+
+/// A Dolby Vision hybrid's own HDR10+ is invisible to the scan's label, so
+/// this walk records it per file identity: once per file, positive and
+/// negative, and again after the file is replaced. Generation waits for it.
+#[tokio::test]
+async fn authored_hdr10plus_walk_records_each_dolby_vision_title_once() {
+    use plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION as VERSION;
+    let fixture = LuminanceFixture::new().await;
+    let (hybrid_id, hybrid) = fixture.dolby_vision_row("hybrid.mkv", 8, 1).await;
+    let (plain_id, plain) = fixture.dolby_vision_row("p7.mkv", 7, 6).await;
+    let (unreadable_id, unreadable) = fixture.dolby_vision_row("broken.mkv", 8, 1).await;
+    // ffprobe exits cleanly without a frame: no answer, never "no HDR10+".
+    let (empty_id, empty) = fixture.dolby_vision_row("empty.mkv", 7, 6).await;
+    // Profile 5 has no HDR10 base: never read.
+    let (p5_id, _) = fixture.dolby_vision_row("p5.mkv", 5, 0).await;
+    let generation_ids = || async {
+        fixture
+            .store
+            .hdr10plus_generation_candidates(0, VERSION, 16)
+            .await
+            .expect("generation candidates")
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        generation_ids().await.is_empty(),
+        "no title is scanned for generation before it is checked"
+    );
+
+    let reads = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+    let read_frame = {
+        let reads = Arc::clone(&reads);
+        let (hybrid, unreadable, empty) = (hybrid.clone(), unreadable.clone(), empty.clone());
+        move |path: PathBuf| {
+            reads.lock().expect("reads").push(path.clone());
+            let answer = if path == hybrid {
+                Ok(hdr10plus_frame())
+            } else if path == empty {
+                Ok(serde_json::json!({"frames": []}))
+            } else if path == unreadable {
+                Err(plurx_core::error::ProbeError::Parse("no frame".to_owned()))
+            } else {
+                Ok(frame_with_transfer("smpte2084"))
+            };
+            async move { answer }
+        }
+    };
+    // The walk's node-local cursor is process-wide: start this test at the top.
+    crate::job_manager::hdr10plus_authored_cursor().store(0, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .jobs
+        .observe_hdr10plus_authored_with(&read_frame)
+        .await;
+    assert_eq!(
+        *reads.lock().expect("reads"),
+        vec![
+            hybrid.clone(),
+            plain.clone(),
+            unreadable.clone(),
+            empty.clone()
+        ],
+        "Dolby Vision titles with an HDR10 base, in id order"
+    );
+    let hybrid_row = fixture.file(hybrid_id).await;
+    assert_eq!(hybrid_row.hdr10plus_authored, Some(true));
+    assert!(plurx_core::playback::is_hdr10plus(&hybrid_row));
+    assert_eq!(
+        hybrid_row.hdr_format.as_deref(),
+        Some("Dolby Vision · Profile 8"),
+        "the label stays the Dolby Vision one"
+    );
+    let plain_row = fixture.file(plain_id).await;
+    assert_eq!(plain_row.hdr10plus_authored, Some(false));
+    assert!(!plurx_core::playback::is_hdr10plus(&plain_row));
+    assert_eq!(fixture.file(unreadable_id).await.hdr10plus_authored, None);
+    assert_eq!(fixture.file(empty_id).await.hdr10plus_authored, None);
+    assert_eq!(fixture.file(p5_id).await.hdr10plus_authored, None);
+    assert_eq!(
+        generation_ids().await,
+        vec![plain_id],
+        "only a title checked and found without HDR10+ of its own is generated for"
+    );
+
+    // Observed titles are not read again; the unanswered ones are held back.
+    reads.lock().expect("reads").clear();
+    fixture
+        .jobs
+        .observe_hdr10plus_authored_with(&read_frame)
+        .await;
+    assert!(reads.lock().expect("reads").is_empty());
+
+    // A replaced file is checked again.
+    std::fs::write(
+        &plain,
+        b"a different, longer stand-in for the replaced file",
+    )
+    .expect("replace");
+    let (size, mtime) = scan::file_stat(&plain).await.expect("stat");
+    let mut probe = ProbeResult {
+        video_codec: Some("hevc".to_owned()),
+        hdr: Some("dolby_vision".to_owned()),
+        hdr_format: Some("Dolby Vision · Profile 7".to_owned()),
+        raw_json: Some("{}".to_owned()),
+        ..Default::default()
+    };
+    probe.dolby_vision.profile = Some(7);
+    probe.dolby_vision.bl_compat_id = Some(6);
+    fixture
+        .store
+        .upsert_file(
+            fixture.item,
+            plain.to_str().expect("utf8"),
+            size,
+            mtime,
+            &probe,
+        )
+        .await
+        .expect("rescan");
+    assert_eq!(
+        fixture.file(plain_id).await.hdr10plus_authored,
+        None,
+        "stale"
+    );
+    assert!(generation_ids().await.is_empty());
+    fixture
+        .jobs
+        .observe_hdr10plus_authored_with(&read_frame)
+        .await;
+    assert_eq!(*reads.lock().expect("reads"), vec![plain.clone()]);
+    assert_eq!(fixture.file(plain_id).await.hdr10plus_authored, Some(false));
+}
+
 fn frame_with_transfer(transfer: &str) -> serde_json::Value {
     serde_json::json!({"frames": [{
         "color_transfer": transfer,

@@ -308,6 +308,7 @@ macro_rules! user_start_leave_trigger {
 /// delivery, the default for every watch event so far), `member` (an active
 /// member's own show), `anonymous` (a `holder` row, which names no one) or
 /// `action` (the person's own plan action).
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const COLUMNS: [(&str, &str, &str); 2] = [
     (
         "watched_outbox",
@@ -322,6 +323,7 @@ pub(crate) const COLUMNS: [(&str, &str, &str); 2] = [
 ];
 
 /// Which of [`COLUMNS`] exist, by `table.column`.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const COLUMN_PRESENT_SQL: &str = "SELECT 'watched_outbox.' || name AS name \
      FROM pragma_table_info('watched_outbox') WHERE name IN ('plan_ref', 'consent')";
 
@@ -329,6 +331,7 @@ pub(crate) const COLUMN_PRESENT_SQL: &str = "SELECT 'watched_outbox.' || name AS
 /// raises it (and, for SQLite, ships a migration that installs the new set).
 /// Version 2 adds `binge_join_queued` (SQLite v169); version 3 the start
 /// intents (SQLite v170).
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const OBJECT_SET_VERSION: i64 = 3;
 macro_rules! object_set_version {
     () => {
@@ -370,13 +373,16 @@ macro_rules! version_guard {
 }
 
 /// The statements every install transaction starts with.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const INSTALL_GUARD: [&str; 2] = [marker_table!(), version_guard!()];
 
 /// The installed object-set version, as `count`.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const VERSION_SQL: &str =
     "SELECT version AS count FROM binge_schema WHERE singleton = 1";
 
 /// The installed text of every object in [`OBJECTS`] and of the marker.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const SHAPE_SQL: &str = "SELECT name, sql FROM sqlite_master WHERE name IN \
      ('binge_plan_show', 'binge_member', 'binge_invitation', 'binge_invitation_invitee', \
       'binge_skip', 'binge_holder_ref', 'binge_holder_sent', 'binge_user_delete', \
@@ -384,9 +390,11 @@ pub(crate) const SHAPE_SQL: &str = "SELECT name, sql FROM sqlite_master WHERE na
       'binge_start_settled', 'binge_start_failed', 'binge_user_start_leave', 'binge_schema')";
 
 /// The marker's table name in [`SHAPE_SQL`].
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const MARKER_NAME: &str = "binge_schema";
 
 /// The objects, in install order, after the columns.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const OBJECTS: [(&str, &str, &str); 15] = [
     ("binge_plan_show", "TABLE", plan_show_table!()),
     ("binge_member", "TABLE", member_table!()),
@@ -410,6 +418,7 @@ pub(crate) const OBJECTS: [(&str, &str, &str); 15] = [
 ];
 
 /// The binge object set, installed by the shared versioned-set rules.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) const SET: super::object_set::ObjectSet = super::object_set::ObjectSet {
     label: "binge",
     columns: &COLUMNS,
@@ -495,6 +504,7 @@ pub(crate) const SQLITE_V3_MIGRATION: &str = concat!(
 /// than [`SQLITE_INTRODUCED_SCHEMA`] does not have: no plan, and the
 /// server-wide setting as the reason, which is what every row queued before
 /// binge plans was sent under.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) fn import_projection(
     table: &str,
     column: &str,

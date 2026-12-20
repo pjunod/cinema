@@ -692,6 +692,19 @@ fn http_route_group(path: &str) -> usize {
         | "/photo/:/transcode"
         | "/:/timeline"
         | "/:/scrobble"
+        // Binge plans with Curator: shared watch state on a show.
+        | "/api/v1/binge"
+        | "/api/v1/binge/people"
+        | "/api/v1/binge/shows/{id}"
+        | "/api/v1/binge/shows/{id}/start"
+        | "/api/v1/binge/shows/{id}/join"
+        | "/api/v1/binge/shows/{id}/leave"
+        | "/api/v1/binge/shows/{id}/end"
+        | "/api/v1/binge/episodes/{id}/skip"
+        | "/api/v1/binge/invitations"
+        | "/api/v1/binge/invitations/{id}/accept"
+        | "/api/v1/binge/invitations/{id}/decline"
+        | "/api/v1/binge/invitations/{id}"
         | "/:/unscrobble" => 5,
 
         // Configuration, diagnostics, scans, public shell and maintenance.
