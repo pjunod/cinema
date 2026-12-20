@@ -797,9 +797,19 @@ class CompileWorkflowContractTests(unittest.TestCase):
         build = self.compile.split("      - name: Build the named crates' tests into one nextest archive", 1)[1]
         build = build.split("      - name:", 1)[0]
         self.assertIn('packages+=(--package "$crate")', build)
-        self.assertIn("workspace) packages=(--workspace --exclude plurx-cluster-check)", build)
-        self.assertIn('cargo nextest archive --locked "${packages[@]}"', build)
+        self.assertIn('RUST_MIN_STACK=16777216 cargo nextest archive --locked "${packages[@]}"', build)
         self.assertIn("-E \"$filter\"", build)
+
+    def test_workspace_checks_build_the_archive_the_lane_builds(self):
+        # A workspace receipt is adoptable, so its tests must be compiled as the lane compiles
+        # them: the same packages, Cargo features (plurxd/cluster) and compiler stack.
+        lane = re.search(r"\n\s*(RUST_MIN_STACK=\d+) cargo nextest archive --locked (--workspace[^\\\n]*?)\s*\\\n",
+                         self.lane)
+        stack, selector = lane.group(1), lane.group(2).split()
+        build = self.compile.split("      - name: Build the named crates' tests into one nextest archive", 1)[1]
+        build = build.split("      - name:", 1)[0]
+        self.assertIn(f"workspace) packages=({' '.join(selector)}) ;;", build)
+        self.assertIn(f'{stack} cargo nextest archive --locked "${{packages[@]}}"', build)
 
     def test_workspace_receipts_do_not_use_the_fallback_compiler_cache(self):
         step = self.compile.split("        id: compiler-cache\n", 1)[1].split("        run: |", 1)[0]
