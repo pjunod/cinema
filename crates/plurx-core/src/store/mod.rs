@@ -321,6 +321,7 @@ pub mod dv_refit_jobs;
 pub mod dv_title_jobs;
 mod dv_title_jobs_schema;
 mod fragment_publication;
+mod hdr10plus_generation_jobs;
 mod library_annotations_schema;
 mod library_curation_schema;
 pub mod offline_claim;
