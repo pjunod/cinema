@@ -476,6 +476,19 @@ pub(super) fn arm_test_preparation_foreground_watch(staged_incarnation_id: &str)
     );
 }
 
+/// Mark a registered test preparation as a verified FEL upgrade, the flag
+/// `stage_prepared_successor_with_delivery_as` sets for FEL into Profile 8.
+#[cfg(test)]
+pub(super) fn mark_test_preparation_verified_fel(staged_incarnation_id: &str) {
+    if let Some(active) = active_prepared_successors()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(staged_incarnation_id)
+    {
+        active.verified_fel_upgrade = true;
+    }
+}
+
 fn arm_preparation_foreground_watch(active: ActivePreparedSuccessor) {
     tokio::spawn(async move {
         let mut reported_cached_contention = false;
@@ -607,8 +620,9 @@ impl ActivePreparedSuccessor {
             && preparation.owner_node_id == route.owner_node_id
             && self.owner_epoch == route.owner_epoch
             && preparation.playback_id == route.playback_id
-            && preparation.recipe_json == route.recipe_json
-            && preparation.response_json == route.response_json
+            // A primed successor's capture seals before it is offered, which
+            // rewrites both values; the sealed row is still this stage's own.
+            && plurx_core::store::PreparedOutputSeal::reserved_json_matches(preparation, route)
     }
 }
 

@@ -46,11 +46,15 @@ pub(super) struct LevelsTask {
     cancel: CancellationToken,
     probe_pipeline: String,
     probe_after: Option<plurx_core::store::background_jobs::CandidateCursor>,
+    /// The read's record feeds playback decisions (audio equivalence), so
+    /// background title and F+ work may not take the lane from it.
+    feeds_decisions: bool,
 }
 
 impl LevelsTask {
-    /// Another lowest-priority read sharing this lane and its preemption
-    /// (the audio equivalence pass).
+    /// Another read sharing this lane, its single background admission and
+    /// its preemption by playback qualification and ordinary probes: the
+    /// audio equivalence pass, whose record feeds playback decisions.
     pub(super) fn from_work(
         work: Pin<Box<dyn Future<Output = bool> + Send>>,
         cancel: CancellationToken,
@@ -61,6 +65,7 @@ impl LevelsTask {
             cancel,
             probe_pipeline,
             probe_after: None,
+            feeds_decisions: true,
         }
     }
 
@@ -182,7 +187,13 @@ impl LevelsTask {
             cancel,
             probe_pipeline,
             probe_after: None,
+            feeds_decisions: false,
         }))
+    }
+
+    /// Whether background title and F+ starts must leave this read running.
+    pub(super) fn feeds_decisions(&self) -> bool {
+        self.feeds_decisions
     }
 
     /// An ordinary probe or loss of voter authority preempts a levels read.
@@ -668,6 +679,18 @@ pub async fn the_levels_read_is_admitted_and_releases_its_admission<A>(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// The audio equivalence read, built through `from_work`, holds the lane
+    /// against background title and F+ starts.
+    #[test]
+    fn the_equivalence_read_feeds_decisions() {
+        let read = LevelsTask::from_work(
+            Box::pin(async { true }),
+            CancellationToken::new(),
+            String::new(),
+        );
+        assert!(read.feeds_decisions());
+    }
 
     /// The pass's own command line, run by the real FFmpeg over a Profile 8
     /// fixture, folds to the levels its RPUs carry.

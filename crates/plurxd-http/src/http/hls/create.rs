@@ -4138,7 +4138,20 @@ async fn resolve_plan_for_principal_with_local_evidence(
                         "quality_candidate_authority_unavailable".to_owned(),
                     )
                 } else {
-                    ApiError::Conflict(format!("candidate_{reason}"))
+                    // Typed, so a client can tell a stale candidate (for
+                    // example after this server's build changed) from other
+                    // conflicts and plan again instead of failing playback.
+                    let code = match reason {
+                        "identity_absent" => "candidate_identity_absent",
+                        "decoder_incompatible" => "candidate_decoder_incompatible",
+                        "recipe_unavailable" => "candidate_recipe_unavailable",
+                        _ => "candidate_encode_route_unavailable",
+                    };
+                    ApiError::typed(
+                        StatusCode::CONFLICT,
+                        code,
+                        "the requested quality candidate is not available here",
+                    )
                 }
             })?;
             candidate_route = Some(candidate.route);

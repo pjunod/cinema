@@ -1507,6 +1507,67 @@ async fn the_activating_successor_is_kept_by_the_supersession_cancel() {
     let _ = take_active_preparation(&successor.incarnation_id);
 }
 
+/// A verified FEL upgrade is offered only after its primed successor's
+/// output capture is sealed, and sealing rewrites the reserved recipe and
+/// response. The stage must still recognize that sealed row as its own, or
+/// the prepare action carries no processed transition and the Apple client
+/// declines the FEL successor by design (iPhone and iPad, 2026-12-18).
+#[tokio::test]
+async fn a_verified_fel_stage_recognizes_its_successor_after_the_capture_seal() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback_id = unique_playback_id("verified-fel-sealed");
+    let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback_id).await;
+    let executor = preparation_executor(&fixture, &session_id, &route).await;
+    let mut preparation = preparation_row(&fixture, &route, &uuid::Uuid::new_v4().to_string());
+    // Reserved with pending capture, as a primed local successor is.
+    let mut recipe: serde_json::Value =
+        serde_json::from_str(&preparation.recipe_json).expect("recipe");
+    recipe["retained_output_receiver"] = serde_json::json!(1);
+    let mut response: serde_json::Value =
+        serde_json::from_str(&preparation.response_json).expect("response");
+    response["prepared_output_capture_pending"] = serde_json::json!(true);
+    preparation.recipe_json = recipe.to_string();
+    preparation.response_json = response.to_string();
+    let _cancelled = register_test_preparation(
+        fixture.state.clone(),
+        executor,
+        preparation.clone(),
+        PreparationPurpose::SelectionChange,
+    );
+    mark_test_preparation_verified_fel(&preparation.incarnation_id);
+    let stage = active_preparation(&preparation.incarnation_id).expect("registered stage");
+
+    let mut successor = route.clone();
+    successor.incarnation_id = preparation.incarnation_id.clone();
+    successor.session_id = preparation.session_id.clone();
+    successor.owner_node_id = preparation.owner_node_id.clone();
+    successor.owner_epoch = 1;
+    successor.recipe_json = preparation.recipe_json.clone();
+    successor.response_json = preparation.response_json.clone();
+    assert!(stage.matches_verified_fel_upgrade(&successor), "the reserved row is the stage's own");
+
+    // The seal: the recipe gains its retained output and the response
+    // completes its capture. Nothing else changes.
+    let mut sealed_recipe = recipe.clone();
+    sealed_recipe["retained_output"] = serde_json::Value::Null;
+    let mut sealed_response = response.clone();
+    let fields = sealed_response.as_object_mut().expect("response object");
+    fields.remove("prepared_output_capture_pending");
+    fields.insert("prepared_output_capture_complete".into(), serde_json::json!(true));
+    successor.recipe_json = sealed_recipe.to_string();
+    successor.response_json = sealed_response.to_string();
+    assert!(
+        stage.matches_verified_fel_upgrade(&successor),
+        "the sealed row must still carry the verified FEL transition",
+    );
+
+    // Any other change to the sealed row is not this stage's successor.
+    sealed_response["height"] = serde_json::json!(720);
+    successor.response_json = sealed_response.to_string();
+    assert!(!stage.matches_verified_fel_upgrade(&successor));
+    let _ = take_active_preparation(&preparation.incarnation_id);
+}
+
 /// A lifecycle check, not a guard mutation: nothing here is deleted to make
 /// it fail. It pins that the ordinary commit-then-retire sequence leaves the
 /// successor current and usable, which is the outcome every cancellation

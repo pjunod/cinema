@@ -442,7 +442,8 @@ function beginPlaybackMediaAttachment(p,{sourceVideo=false}={}){
   if(p.sharedDirect)releaseSharedDirect(p);
   const token={id:(p._mediaAttachmentOrdinal||0)+1,audioOrdinal:typeof selectedAudioIndex==="function"?selectedAudioIndex(p):p.audio?.[p.curAudio]?.index,captionPositionReady:false,captionPositionApplied:false,
     nativeSubtitles:(p.subs||[]).filter(track=>track.native===true),
-    qualityRange:sourceVideo?p.sourceVideoRange||null:null};
+    qualityRange:sourceVideo?p.sourceVideoRange||null:null,
+    qualityHdr10Plus:sourceVideo?p.sourceVideoHdr10Plus??null:null};
   p._mediaAttachmentOrdinal=token.id;
   (p.mediaAttachment||p.retainedCaptionAttachment)?.captionReadyCleanup?.();
   p.retainedCaptionAttachment=null;
