@@ -156,7 +156,7 @@ labels = ["ci-nonvoter-archive-amd64"]
 workflow = ".forgejo/workflows/rust-units.yml"
 job = "rust_units_archive"
 
-# CI Fleet label classes (noirr/ci-fleet docs/FIRECRACKER_LABEL_CLASSES.md):
+# CI Fleet label classes (FIRECRACKER_LABEL_CLASSES.md in the noirr/ci-fleet repository):
 # every job whose `runs-on` is exactly a class's label runs in a one-job
 # Firecracker VM no larger than the class's `max_profile`, which is set in the
 # ci-fleet controller config. ci-fleet refuses a job that needs more, and the
