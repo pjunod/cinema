@@ -447,8 +447,29 @@ enum Caps {
     /// polling is a stated non-goal. Read live rather than cached — an Apple TV
     /// whose output format changes in Settings changes this answer without the
     /// app relaunching.
+    ///
+    /// On iOS a captured screen (screen recording, mirroring, AirPlay screen
+    /// sharing, Xcode's UI-test video) counts as SDR. While captured, AVPlayer
+    /// refuses every `VIDEO-RANGE=PQ` variant with -11868
+    /// (`noCompatibleAlternatesForExternalDisplay`), yet
+    /// `eligibleForHDRPlayback` stays true. Claiming HDR then gets an HDR10 or
+    /// Dolby Vision copy that cannot start. Measured on an iPhone Air on
+    /// 2026-12-20: one build and the same masters played standalone and failed
+    /// under UI-test recording. Mirroring to an HDR TV also reads as captured;
+    /// SDR there is conservative but plays. tvOS is not gated: an Apple TV
+    /// under the same recording played HDR10, and tvOS answers -11868 with its
+    /// Match Content wait instead.
     static var displayIsHDR: Bool {
-        AVPlayer.eligibleForHDRPlayback
+        presentsHDR(eligible: AVPlayer.eligibleForHDRPlayback, captured: ScreenCapture.shared.isCaptured)
+    }
+
+    /// Pure half of `displayIsHDR`, so the platform split is testable.
+    nonisolated static func presentsHDR(eligible: Bool, captured: Bool) -> Bool {
+        #if os(iOS)
+        eligible && !captured
+        #else
+        eligible
+        #endif
     }
 
     /// The format-specific signal is the only public API that can distinguish
@@ -572,5 +593,47 @@ enum Caps {
 
     private static var dolbyVisionIsAvailable: Bool {
         return AVPlayer.availableHDRModes.contains(.dolbyVision)
+    }
+}
+
+/// Whether the foreground window scene's screen is being captured. The flag is
+/// kept by the main actor (UIKit state) and read under a lock, because
+/// `Caps.snapshot` also runs off the main actor. With no active scene it reads
+/// false, so the HDR claim falls back to plain eligibility.
+final class ScreenCapture: @unchecked Sendable {
+    static let shared = ScreenCapture()
+    private let lock = NSLock()
+    private var captured = false
+    private var observers: [NSObjectProtocol] = []
+
+    var isCaptured: Bool {
+        if Thread.isMainThread { MainActor.assumeIsolated { refresh() } }
+        lock.lock(); defer { lock.unlock() }
+        return captured
+    }
+
+    /// Starts following capture changes. Called once when the app's scene appears.
+    @MainActor func start() {
+        guard observers.isEmpty else { return }
+        refresh()
+        let center = NotificationCenter.default
+        let update: @Sendable (Notification) -> Void = { _ in
+            MainActor.assumeIsolated { ScreenCapture.shared.refresh() }
+        }
+        #if os(iOS)
+        observers.append(center.addObserver(forName: UIScreen.capturedDidChangeNotification, object: nil,
+                                            queue: .main, using: update))
+        #endif
+        observers.append(center.addObserver(forName: UIScene.didActivateNotification, object: nil,
+                                            queue: .main, using: update))
+    }
+
+    @MainActor private func refresh() {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .filter { $0.session.role == .windowApplication }
+        let active = scenes.first { $0.activationState == .foregroundActive }
+            ?? scenes.first { $0.activationState == .foregroundInactive }
+        let value = active?.screen.isCaptured ?? false
+        lock.lock(); captured = value; lock.unlock()
     }
 }
