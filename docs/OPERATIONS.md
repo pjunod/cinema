@@ -1540,6 +1540,7 @@ learner_route_ineligible` before its handler runs.
 | Plex catalogue | GET sections, section contents, and metadata shapes only, under the same bounded-read policy. |
 | Node-local media | Exact method-and-route shapes only: GET media bytes/status/playlists/images/subtitles and the content-addressed fragment-index blob (one key segment), POST the declared HLS/publication and authenticated internal session starts, activations, relays, aborts and controls, the media-pool offer and the shared-cache canary, and DELETE those node-local sessions. The serving fence and peer proof remain mandatory: the proof must be signed by a live, non-removed committed **member**, which is a learner as well as a voter. PUT audio offsets and every offline-package create/delete/lease/complete mutation are refused. |
 | Self leave | `POST /api/v1/cluster/leave`, with the body bound to this backend's `local_node_id`. |
+| Sharing key hand-off | `POST /internal/cluster/sharing/node/key`, so a learner holding the Tailscale API key still acts for members' own devices (also open in maintenance). See [SHARING-OWN-NODE.md](features/SHARING-OWN-NODE.md). |
 | Authority and mutations | Refused: settings, searches outside the bounded inventory, library/user/API-key mutations, providers, scans, Trakt, scheduler and repair jobs, protocol changes, token issuance, promotion, and remote-node removal. |
 
 A learner is a placement target as well as a placement origin: the media-pool
@@ -5090,9 +5091,11 @@ one member does not install that key on the other members.
 Linux Compose needs no host component: the container joins Tailscale as its
 own device while sharing is on ([own node](features/SHARING-OWN-NODE.md)).
 Save an API key under Private network and that device signs in by itself and
-has key expiry turned off. A cluster node without the saved key uses the
-sign-in link instead (sign in as the key's Tailscale user); its device key keeps
-Tailscale's expiry, shown in Settings, and an admin must sign it in again then.
+has key expiry turned off. In a cluster the key stays on the node it was saved
+on, and that node signs the other nodes' own devices in and turns their expiry
+off over the signed internal route. Only when no node in the cluster holds a
+usable key does a node show the sign-in link (sign in as the key's Tailscale
+user); its device key then keeps Tailscale's expiry, shown in Settings.
 `scripts/uninstall-sharing-host` removes an earlier release's host helper.
 **Advanced addresses** supports custom or older setups.
 
