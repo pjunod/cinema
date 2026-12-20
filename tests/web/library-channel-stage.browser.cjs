@@ -166,6 +166,36 @@ test("a Library channel play keeps a page stage that Smaller returns to",async()
       {initialMode:"slot",initialFull:false,name:"Harbour",sameStage:true,mode:"slot",followsSchedule:true},
       "a superseded tune leaves the pending replacement and its existing stage intact");
 
+    // Watch from Start takes ownership while an earlier Tune in is resolving.
+    const personalPlayback=await page.evaluate(async()=>{
+      const originalApi=api;
+      let resolveEntered,finishResolve;
+      const pending=new Promise(resolve=>{resolveEntered=resolve;});
+      const hold=new Promise(resolve=>{finishResolve=resolve;});
+      api=async(...args)=>{
+        if(args[0]==="/library-channels/lc-1/resolve"){
+          resolveEntered();
+          await hold;
+        }
+        return originalApi(...args);
+      };
+      try{
+        const tune=libraryChannelTune("lc-1");
+        await Promise.race([pending,tune.then(()=>{
+          throw new Error("the pending tune settled before its resolve");
+        })]);
+        await libraryChannelWatchFromStart();
+        finishResolve();
+        await tune;
+        return [WATCH?.channel?.name,WATCH?.channel?.following];
+      }finally{
+        finishResolve();
+        api=originalApi;
+      }
+    });
+    assert.deepEqual(personalPlayback,["Harbour",false],
+      "the late tune cannot replace personal playback");
+
     // A reopen of the same file with an item page still remembered from an
     // earlier visit must not turn the channel play into an item play.
     await page.evaluate(()=>{libraryChannelWatchProgramme("lc-1",120,20);});

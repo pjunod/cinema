@@ -1,0 +1,11 @@
+# Review of the Linux create ladder: one deadline per start, the viewer's
+# remaining start sent so the server's startup_timeout arrives before the
+# socket gives up, and the ladder confined to the opening create
+# (E-1632026A9A, finding F4).
+[[fixes]]
+id = "linux-player.create-ladder-one-start"
+commits = ["5fc2d7d78b1a7a6b2f7c0579014784165ed19ed1"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "class CreateLadder:"
+test = "clients/linux-player/tests/test_launcher.py"
+test_anchor = "def test_one_start_shares_one_deadline(self):"

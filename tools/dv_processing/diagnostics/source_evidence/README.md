@@ -73,6 +73,20 @@ the profile and RPU presence from that graft. Compatibility ID and EL
 presence stay unknown. The label's compatibility wording comes from the
 measured base transfer. The portable leaf probe identity is `leaf-probe-v3`.
 
+A scan is incremental on size and mtime, so titles catalogued before
+`leaf-probe-v3` would keep their HDR10 or HLG verdict. The catalogue walk
+`catalogue:dv-packet-sample` (`JobManager::backfill_dv_packet_sample`) gives
+each of them the scanner's reads, once per pipeline digest. It reads at most
+16 rows a tick. A promotion is stored with the frame's luminance, as a scan
+would store it. The graft is set beside the document's other grafts, and the
+write is fenced to the row's source identity and probe publication. That
+write is an ordinary probe publication, so the title pass picks the row up as
+it would after a rescan. A row that holds the graft is never read again.
+
+Unlike a scan, the walk stores nothing for a verified sample that earns no
+promotion, such as a Profile 8 SDR base. Those rows are re-read only when the
+pipeline digest changes.
+
 Dual-track seeks still need a two-track demux consumer with independently
 established layer associations, and proof of post-seek picture pairing.
 No hardware result is claimed.

@@ -96,26 +96,31 @@ struct Daemon {
     log: PathBuf,
 }
 
+enum SchedulerCadence {
+    Production,
+    Accelerated,
+}
+
 impl Daemon {
     fn spawn(config: &Path, log: PathBuf, hostname: &str) -> Self {
-        Self::spawn_with(config, log, hostname, |_| {})
+        Self::spawn_with(config, log, hostname, SchedulerCadence::Production, |_| {})
     }
 
     fn spawn_with(
         config: &Path,
         log: PathBuf,
         hostname: &str,
+        cadence: SchedulerCadence,
         configure: impl FnOnce(&mut Command),
     ) -> Self {
         let output = File::create(&log).expect("daemon log");
         let errors = output.try_clone().expect("clone daemon log");
         let mut command = Command::new(env!("CARGO_BIN_EXE_plurxd"));
         configure(&mut command);
-        let child = command
+        command
             .args(["--config", config.to_str().expect("config path"), "run"])
             // Keep process diagnostics readable when a test fails.
             .env("NO_COLOR", "1")
-            .env("PLURX_TEST_SCHEDULER_TICK_MS", "250")
             // Both daemons share one machine, so without this they would share
             // one machine name — and on a container runner they would have
             // none at all, because `short_hostname` rejects a Docker container
@@ -124,9 +129,15 @@ impl Daemon {
             .env("PLURX_NODE_HOSTNAME", hostname)
             .stdin(Stdio::null())
             .stdout(Stdio::from(output))
-            .stderr(Stdio::from(errors))
-            .spawn()
-            .expect("spawn plurxd");
+            .stderr(Stdio::from(errors));
+        // Membership cases need the ordinary background workload while voters
+        // join and probe their media runtime. Media cases that wait on scheduled
+        // work can opt into the shorter tick.
+        match cadence {
+            SchedulerCadence::Production => command.env_remove("PLURX_TEST_SCHEDULER_TICK_MS"),
+            SchedulerCadence::Accelerated => command.env("PLURX_TEST_SCHEDULER_TICK_MS", "250"),
+        };
+        let child = command.spawn().expect("spawn plurxd");
         Self { child, log }
     }
 
@@ -749,14 +760,38 @@ async fn prepare_fragment_index_on_voter(
     item_id: i64,
     file_id: i64,
 ) {
-    let request = client
-        .post(format!("{base}/api/v1/files/{file_id}/analysis"))
-        .bearer_auth(token)
-        .json(&json!({"components":["fragment_index"]}))
-        .send()
-        .await
-        .expect("request analysis on the playback voter");
-    assert_eq!(request.status(), StatusCode::ACCEPTED);
+    // The serving gate can refuse this setup request before it creates an
+    // analysis job. Wait for the voter to regain authority and keep every
+    // other rejection fatal.
+    let setup_deadline = Instant::now() + Duration::from_secs(30);
+    let retry_delay = Duration::from_secs(1);
+    let request = loop {
+        daemon.assert_running("requesting an index on the playback voter");
+        let response = client
+            .post(format!("{base}/api/v1/files/{file_id}/analysis"))
+            .bearer_auth(token)
+            .json(&json!({"components":["fragment_index"]}))
+            .timeout(setup_deadline.saturating_duration_since(Instant::now()))
+            .send()
+            .await
+            .expect("request analysis on the playback voter");
+        let status = response.status();
+        if status == StatusCode::ACCEPTED {
+            break response;
+        }
+        let gate_retry = positive_retry_after(response.headers()).is_some();
+        let body = response.text().await.expect("read analysis refusal");
+        let fenced = status == StatusCode::SERVICE_UNAVAILABLE
+            && gate_retry
+            && serde_json::from_str::<Value>(&body)
+                .is_ok_and(|error| error["code"] == "serving_fenced");
+        assert!(
+            fenced && setup_deadline.saturating_duration_since(Instant::now()) > retry_delay,
+            "fragment-index request on the playback voter returned {status}: {body}\n{}",
+            daemon.diagnostics(),
+        );
+        tokio::time::sleep(retry_delay).await;
+    };
     let request = request
         .json::<Value>()
         .await
@@ -4103,6 +4138,7 @@ async fn single_voter_create_publishes_its_local_route() {
         &config,
         root.path().join("node-a.log"),
         "plurx-node-a",
+        SchedulerCadence::Accelerated,
         |command| {
             if needs_whole_planner {
                 // Use a private path outside cgroupfs so startup cannot

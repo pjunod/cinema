@@ -3311,15 +3311,21 @@ pub(crate) fn session_hdr10plus(
     grade: plurx_core::transcode::OutputGrade,
     carried: Option<bool>,
     generated: Option<bool>,
+    processed_dolby_vision: bool,
     display: Option<bool>,
 ) -> (
     Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows>,
     Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered>,
 ) {
     use plurx_core::playback::hdr10plus_rows::{delivered_hdr10plus, hdr10plus_rows};
-    let Some((title_is_hdr10plus, delivery)) =
-        session_hdr10plus_delivery(source, kind, grade, carried, generated)
-    else {
+    let Some((title_is_hdr10plus, delivery)) = session_hdr10plus_delivery(
+        source,
+        kind,
+        grade,
+        carried,
+        generated,
+        processed_dolby_vision,
+    ) else {
         return (None, None);
     };
     (
@@ -3336,6 +3342,7 @@ pub(crate) fn session_hdr10plus_delivery(
     grade: plurx_core::transcode::OutputGrade,
     carried: Option<bool>,
     generated: Option<bool>,
+    processed_dolby_vision: bool,
 ) -> Option<(
     bool,
     plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivery,
@@ -3359,7 +3366,26 @@ pub(crate) fn session_hdr10plus_delivery(
             },
         },
     };
-    Some((plurx_core::playback::is_hdr10plus(file), delivery))
+    // A delivery that keeps Dolby Vision is answered by its profile, not
+    // HDR10+: a copy that preserves it, or a processed Profile 8.1 encode.
+    let delivers_dolby_vision = match kind {
+        crate::transcode::SessionKind::Copy {
+            preserve_dolby_vision,
+            ..
+        } => {
+            plurx_core::playback::delivered_dynamic_range(
+                file,
+                plurx_core::playback::PlaybackMethod::Remux,
+                *preserve_dolby_vision,
+                OutputGrade::Sdr,
+            ) == "dolby_vision"
+        }
+        crate::transcode::SessionKind::Transcode { .. } => processed_dolby_vision,
+    };
+    Some((
+        plurx_core::playback::delivery_counts_hdr10plus(file, delivers_dolby_vision),
+        delivery,
+    ))
 }
 
 /// POST /api/v1/files/:id/hls/sessions — create a stream, or recover the one
@@ -7657,6 +7683,7 @@ async fn create_with_purpose_attempt(
         info.grade,
         info.hdr10plus_carried,
         info.hdr10plus_generated,
+        info.processed_dv_profile.is_some(),
         hdr10plus_display,
     );
     let response = StartResponse {
@@ -10456,6 +10483,7 @@ mod source_copy_head_tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             dolby_vision: Default::default(),
             bitrate: None,
             audio_streams: vec![],

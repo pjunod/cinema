@@ -193,6 +193,17 @@ impl SoftwareVodRequest {
         }
     }
 
+    /// The child directory this request's output owns under the rendition
+    /// root: the canonical key for encoded output, its `.ix1` sibling for
+    /// indexed output. Callers that key caches or projections by the output
+    /// path use this name, never the bare rendition id.
+    pub fn output_directory_name(&self) -> String {
+        match FiniteOutputKind::of(&self.command) {
+            FiniteOutputKind::Encoded => self.rendition_id.clone(),
+            FiniteOutputKind::Indexed => format!("{}{INDEXED_OUTPUT_SUFFIX}", self.rendition_id),
+        }
+    }
+
     /// Requested capacity of the request's present planning graph. This is a
     /// heap projection, not native custody, admission, or a bound on future
     /// parser/output allocations.
@@ -1099,7 +1110,7 @@ fn software_owner_heap_bytes(
 /// Indexed output lives beside, never in, the legacy copy directory of the
 /// same canonical key, so one directory has exactly one possible owner kind.
 /// Indexed custody therefore never protects (or blocks) the legacy fallback.
-pub(super) const INDEXED_OUTPUT_SUFFIX: &str = ".ix1";
+pub const INDEXED_OUTPUT_SUFFIX: &str = ".ix1";
 
 /// Which producer kind owns the directory: legacy-compatible encoded output
 /// keeps the canonical key; indexed output takes the `.ix1` sibling.

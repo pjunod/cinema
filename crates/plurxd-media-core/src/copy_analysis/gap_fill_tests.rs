@@ -67,6 +67,7 @@ fn media_file(path: PathBuf, duration_ms: i64) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(1_000_000),
         // The private Matroska fixture independently encodes stereo AAC;
         // its selected video has an explicitly authored positive delay.

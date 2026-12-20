@@ -153,9 +153,68 @@ const UNSIGNALLED_TRANSFER_READS_PER_TICK: usize = 16;
 const HDR10PLUS_FRAME_PURPOSE: &str = "catalogue HDR10+ re-probe of titles catalogued plain HDR10";
 
 /// Frame reads one tick of that walk may start: each opens and decodes media.
-/// Candidate pages a generation tick reads past unreadable titles.
-const HDR10PLUS_GENERATION_PAGES_PER_TICK: usize = 8;
 const HDR10PLUS_FRAME_READS_PER_TICK: usize = 16;
+
+/// The Activity purpose of the authored-HDR10+ walk's frame reads.
+const HDR10PLUS_AUTHORED_PURPOSE: &str =
+    "catalogue HDR10+ check of Dolby Vision titles with an HDR10 base";
+
+/// Frame reads one tick of that walk may start: each opens and decodes media.
+const HDR10PLUS_AUTHORED_READS_PER_TICK: usize = 16;
+
+/// Candidate pages one tick of that walk reads past titles it cannot read.
+const HDR10PLUS_AUTHORED_PAGES_PER_TICK: usize = 8;
+
+/// How long this node leaves a title whose first frame it could not read.
+const HDR10PLUS_AUTHORED_BACK_OFF: Duration = Duration::from_secs(3600);
+
+/// A title version the authored-HDR10+ check holds back: its id and the
+/// size and mtime it was read at, so a replaced file is read again at once.
+type AuthoredVersion = (i64, i64, i64);
+
+fn hdr10plus_authored_back_offs() -> &'static std::sync::Mutex<HashMap<AuthoredVersion, Instant>> {
+    static BACK_OFFS: OnceLock<std::sync::Mutex<HashMap<AuthoredVersion, Instant>>> =
+        OnceLock::new();
+    BACK_OFFS.get_or_init(Default::default)
+}
+
+fn authored_version(candidate: &plurx_core::store::MissingVideoCodecTag) -> AuthoredVersion {
+    (candidate.id, candidate.size, candidate.mtime)
+}
+
+/// Hold a title back from the authored-HDR10+ check on this node.
+fn hdr10plus_authored_back_off(version: AuthoredVersion) {
+    let mut held = hdr10plus_authored_back_offs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    held.retain(|_, until| *until > now);
+    held.insert(version, now + HDR10PLUS_AUTHORED_BACK_OFF);
+}
+
+fn hdr10plus_authored_backing_off(version: AuthoredVersion) -> bool {
+    hdr10plus_authored_back_offs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&version)
+        .is_some_and(|until| *until > Instant::now())
+}
+
+/// Where this node's next authored-HDR10+ tick resumes listing candidates.
+/// Node-local and advisory: the store's candidate query is the truth, and a
+/// tick that reaches the end starts over from the first id.
+pub(crate) fn hdr10plus_authored_cursor() -> &'static std::sync::atomic::AtomicI64 {
+    static CURSOR: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    &CURSOR
+}
+
+/// The Activity purpose of the Dolby Vision packet-sample walk's reads.
+const DV_PACKET_SAMPLE_PURPOSE: &str = "catalogue Dolby Vision re-probe of record-less HEVC titles";
+
+/// Rows one tick of that walk may read: each opens and decodes a first frame
+/// and, when it carries an RPU, a bounded 16-packet sample. It also bounds the
+/// promotions a tick can hand the Dolby Vision title and levels passes.
+const DV_PACKET_SAMPLE_READS_PER_TICK: usize = 16;
 
 /// Where a first-frame walk's cursor ends after a page whose every attempted
 /// read was refused.
@@ -5921,7 +5980,11 @@ impl JobManager {
         }
         {
             let state = Arc::clone(self);
-            tokio::spawn(async move { state.scan_hdr10plus_generation().await });
+            tokio::spawn(async move { state.observe_hdr10plus_authored().await });
+        }
+        {
+            let state = Arc::clone(self);
+            tokio::spawn(async move { state.backfill_dv_packet_sample().await });
         }
         Ok(())
     }
@@ -7322,6 +7385,161 @@ impl JobManager {
         );
     }
 
+    async fn observe_hdr10plus_authored(self: Arc<Self>) {
+        self.observe_hdr10plus_authored_with(|path| async move {
+            plurx_core::scan::probe::first_frame_document(&path, HDR10PLUS_AUTHORED_PURPOSE).await
+        })
+        .await;
+    }
+
+    /// Record whether each Dolby Vision title with an HDR10 base carries
+    /// HDR10+ of its own, from the scanner's bounded first-frame read.
+    ///
+    /// A Dolby Vision file is labelled by its Dolby Vision record, so the
+    /// scan's HDR10+ relabel never reaches a hybrid: without this its HDR10
+    /// copies reported no HDR10+, its re-encodes dropped it, and generation
+    /// wrote plurx's own messages over it. Generation waits for this
+    /// observation (`hdr10plus_generated::CANDIDATES`), so every title is
+    /// checked before it could be scanned.
+    ///
+    /// One cluster lease (`catalogue:hdr10plus-authored`), at most
+    /// [`HDR10PLUS_AUTHORED_READS_PER_TICK`] reads and
+    /// [`HDR10PLUS_GENERATION_PAGES_PER_TICK`] pages a tick. The store's
+    /// candidate query skips every title observed for its current identity,
+    /// so no completion stamp is kept; a replaced file is a candidate again.
+    /// A title this node cannot read (changed and not yet rescanned, an
+    /// offline root, a read that fails or decodes no frame) records nothing
+    /// and is paged past, held back on this node for
+    /// [`HDR10PLUS_AUTHORED_BACK_OFF`] when the read itself gave no answer.
+    /// Each tick resumes where the last one stopped
+    /// ([`hdr10plus_authored_cursor`]) and wraps at the end, so any number
+    /// of unreadable titles only slows the titles behind them.
+    async fn observe_hdr10plus_authored_with<F, Fut>(&self, read_frame: F)
+    where
+        F: Fn(PathBuf) -> Fut,
+        Fut: std::future::Future<Output = Result<serde_json::Value, plurx_core::error::ProbeError>>,
+    {
+        const PAGE: i64 = 64;
+        let lease = match self
+            .acquire_job("catalogue:hdr10plus-authored".to_owned())
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "authored HDR10+ lease failed");
+                return;
+            }
+        };
+        let lost = lease.loss_token();
+        let cursor = hdr10plus_authored_cursor();
+        let start = cursor.load(std::sync::atomic::Ordering::Relaxed);
+        let mut after = start;
+        let mut wrapped = start == 0;
+        let mut reads = 0usize;
+        let (mut authored, mut plain, mut skipped) = (0usize, 0usize, 0usize);
+        // Pages past titles this tick cannot read, within a bounded tick.
+        'pages: for _ in 0..HDR10PLUS_AUTHORED_PAGES_PER_TICK {
+            let candidates = match self.store.hdr10plus_authored_candidates(after, PAGE).await {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    tracing::warn!(%error, "listing titles for the authored HDR10+ check");
+                    break;
+                }
+            };
+            if candidates.is_empty() {
+                after = 0;
+                if wrapped {
+                    break;
+                }
+                wrapped = true;
+                continue;
+            }
+            for candidate in candidates {
+                if lost.is_cancelled() || reads >= HDR10PLUS_AUTHORED_READS_PER_TICK {
+                    break 'pages;
+                }
+                // Back past the start after wrapping: every title was offered.
+                if wrapped && start > 0 && candidate.id > start {
+                    after = start;
+                    break 'pages;
+                }
+                after = candidate.id;
+                if hdr10plus_authored_backing_off(authored_version(&candidate)) {
+                    skipped += 1;
+                    continue;
+                }
+                let path = PathBuf::from(&candidate.path);
+                match scan::file_stat(&path).await {
+                    Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
+                    // Changed or unreachable: the next library scan settles it.
+                    _ => {
+                        skipped += 1;
+                        continue;
+                    }
+                }
+                reads += 1;
+                let carries = match read_frame(path).await {
+                    Ok(frame) => {
+                        match plurx_core::scan::probe::first_frame_carries_hdr10plus(&frame) {
+                            Some(carries) => carries,
+                            // A clean exit with no decoded frame is no answer:
+                            // recording "none" would let generation over it.
+                            None => {
+                                tracing::warn!(
+                                file_id = candidate.id,
+                                "authored HDR10+ check: no frame was decoded; holding the title back"
+                            );
+                                hdr10plus_authored_back_off(authored_version(&candidate));
+                                skipped += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            file_id = candidate.id,
+                            %error,
+                            verdict = error.is_file_verdict(),
+                            "authored HDR10+ check: the first frame could not be read; holding the title back"
+                        );
+                        hdr10plus_authored_back_off(authored_version(&candidate));
+                        skipped += 1;
+                        continue;
+                    }
+                };
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |at| at.as_millis() as i64);
+                match self
+                    .store
+                    .put_hdr10plus_authored(&candidate, carries, now)
+                    .await
+                {
+                    Ok(true) if carries => {
+                        authored += 1;
+                        tracing::info!(
+                            file_id = candidate.id,
+                            "authored HDR10+ check: the HDR10 base carries ST 2094-40 of its own"
+                        );
+                    }
+                    Ok(true) => plain += 1,
+                    // Rescanned since it was listed: the next pass reads it.
+                    Ok(false) => skipped += 1,
+                    Err(error) => {
+                        tracing::warn!(%error, file_id = candidate.id, "recording an authored HDR10+ check");
+                        break 'pages;
+                    }
+                }
+            }
+        }
+        cursor.store(after, std::sync::atomic::Ordering::Relaxed);
+        let _ = lease.release().await;
+        if authored + plain + skipped > 0 {
+            tracing::info!(authored, plain, skipped, "authored HDR10+ check: tick");
+        }
+    }
+
     /// Ask the first frame of every title catalogued plain HDR10 (HEVC or
     /// AV1) whether it carries HDR10+ (E-3EDECE2CA6).
     ///
@@ -7332,144 +7550,6 @@ impl JobManager {
     /// first-frame read, once per leaf probe pipeline digest. The child
     /// appears on the Activity page as "catalogue HDR10+ re-probe of titles
     /// catalogued plain HDR10", with a stop beside it.
-    /// Scan one Dolby Vision title a tick into generated HDR10+ (E-3EDECE2CA6
-    /// AC-4): its RPUs cut the shots, its base-layer pictures give each
-    /// shot's ST 2094-40 statistics (`crate::hdr10plus_generation`). One
-    /// cluster lease (`catalogue:hdr10plus-generation`); the store's
-    /// candidate query skips every title already scanned for its current
-    /// identity and scan version, so no cursor or completion stamp is kept.
-    /// A failed scan is recorded with its reason and not retried until the
-    /// file or the scan version changes. The child appears on the Activity
-    /// page as an HDR10+ generation scan, at background priority.
-    async fn scan_hdr10plus_generation(self: Arc<Self>) {
-        use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
-        use plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION as VERSION;
-        let lease = match self
-            .acquire_job("catalogue:hdr10plus-generation".to_owned())
-            .await
-        {
-            Ok(Some(lease)) => lease,
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(%error, "HDR10+ generation lease failed");
-                return;
-            }
-        };
-        let lost = lease.loss_token();
-        // Page past candidates this tick cannot read (an offline root, a
-        // file changed but not yet rescanned, one backing off after a
-        // transient fault), so they never hide the titles behind them.
-        let mut after = 0;
-        'pages: for _ in 0..HDR10PLUS_GENERATION_PAGES_PER_TICK {
-            let candidates = match self
-                .store
-                .hdr10plus_generation_candidates(after, VERSION, 16)
-                .await
-            {
-                Ok(candidates) => candidates,
-                Err(error) => {
-                    tracing::warn!(%error, "listing titles for HDR10+ generation");
-                    break;
-                }
-            };
-            if candidates.is_empty() {
-                break;
-            }
-            for candidate in candidates {
-                after = candidate.id;
-                if lost.is_cancelled() {
-                    break 'pages;
-                }
-                if crate::hdr10plus_generation::backing_off(candidate.id) {
-                    continue;
-                }
-                let path = PathBuf::from(&candidate.path);
-                match scan::file_stat(&path).await {
-                    Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
-                    // Changed or unreachable: the next library scan settles it.
-                    _ => continue,
-                }
-                let Ok(Some(file)) = self.store.get_file(candidate.id).await else {
-                    continue;
-                };
-                let started = std::time::Instant::now();
-                let outcome = crate::hdr10plus_generation::scan_title(
-                    std::path::Path::new(&crate::ffmpeg::ffmpeg_bin()),
-                    crate::hdr10plus_generation::ScanTitle::of(&file, &candidate.probe_json),
-                    // The runtime cache only places GPU driver caches, which the
-                    // scan's software decode never uses (and which are disabled).
-                    &std::env::temp_dir(),
-                    &lost,
-                )
-                .await;
-                if lost.is_cancelled() {
-                    break 'pages;
-                }
-                let generation = match outcome {
-                    Ok((time_base, shots)) => {
-                        tracing::info!(
-                            file_id = candidate.id,
-                            shots = shots.len(),
-                            seconds = started.elapsed().as_secs(),
-                            "HDR10+ generation: scanned"
-                        );
-                        Hdr10PlusGeneration::succeeded(
-                            candidate.id,
-                            candidate.size,
-                            candidate.mtime,
-                            VERSION,
-                            time_base,
-                            shots,
-                        )
-                    }
-                    Err(crate::hdr10plus_generation::ScanError::Title(why)) => {
-                        tracing::warn!(file_id = candidate.id, %why, "HDR10+ generation: no shots for this title");
-                        Hdr10PlusGeneration::failed(
-                            candidate.id,
-                            candidate.size,
-                            candidate.mtime,
-                            VERSION,
-                            &why,
-                        )
-                    }
-                    Err(crate::hdr10plus_generation::ScanError::Transient(why)) => {
-                        // Not a fact about the title: nothing is recorded, and
-                        // the title is tried again after a back-off.
-                        tracing::warn!(file_id = candidate.id, %why, "HDR10+ generation: scan interrupted");
-                        crate::hdr10plus_generation::back_off(candidate.id);
-                        break 'pages;
-                    }
-                };
-                // A scan can take hours: record it only for the bytes it read.
-                match scan::file_stat(&path).await {
-                    Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
-                    _ => {
-                        tracing::info!(
-                            file_id = candidate.id,
-                            "HDR10+ generation: the file changed during its scan"
-                        );
-                        break 'pages;
-                    }
-                }
-                if let Err(error) = self
-                    .store
-                    .put_hdr10plus_generation(
-                        &generation,
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |at| at.as_millis() as i64),
-                    )
-                    .await
-                {
-                    tracing::warn!(%error, file_id = candidate.id, "recording an HDR10+ generation scan");
-                }
-                // One title a tick: a scan decodes the whole title.
-                break 'pages;
-            }
-        }
-        let _ = lease.release().await;
-    }
-
     async fn backfill_hdr10plus_frames(self: Arc<Self>) {
         let Some(digest) = plurx_core::scan::probe::pipeline_digest().await else {
             return;
@@ -7693,6 +7773,275 @@ impl JobManager {
             ineligible = tally.ineligible,
             cursor = walked,
             "HDR10+ re-probe: read first frames"
+        );
+    }
+
+    /// Give catalogued record-less HEVC titles the scanner's Dolby Vision
+    /// packet sample (E-5738724726, following E-EFC7AF4022 / #2679).
+    ///
+    /// Leaf probe v3 promotes a stream with no Dolby Vision record when its
+    /// first frame carries an RPU and a bounded packet sample verifies one
+    /// profile. A scan is incremental on size and mtime, so titles catalogued
+    /// before v3 stay plain HDR10 or HLG until their file changes. This walk
+    /// gives each of them the same reads, once per leaf probe pipeline digest.
+    /// The child appears on the Activity page as "catalogue Dolby Vision
+    /// re-probe of record-less HEVC titles", with a stop beside it.
+    async fn backfill_dv_packet_sample(self: Arc<Self>) {
+        let Some(digest) = plurx_core::scan::probe::pipeline_digest().await else {
+            return;
+        };
+        self.backfill_dv_packet_sample_with(
+            &digest,
+            |path, probe_json| async move {
+                plurx_core::scan::probe::read_packet_sample(
+                    &path,
+                    &probe_json,
+                    DV_PACKET_SAMPLE_PURPOSE,
+                )
+                .await
+            },
+            plurx_core::scan::probe::self_check,
+        )
+        .await;
+    }
+
+    /// [`Self::backfill_dv_packet_sample`] with the pipeline digest and the
+    /// reads supplied, so the walk is testable without media.
+    ///
+    /// The same rules as [`Self::backfill_hdr10plus_frames_with`]: one
+    /// cluster lease (`catalogue:dv-packet-sample`), at most
+    /// [`DV_PACKET_SAMPLE_READS_PER_TICK`] reads per tick, a cursor that moves
+    /// past a row only on evidence about it, and a completion stamp holding
+    /// the digest it completed for. A verified sample that earns a promotion
+    /// grafts it beside the document's other grafts and writes the Dolby
+    /// Vision and first-frame columns a v3 scan would, fenced to the row's
+    /// source identity and probe publication and to the row still carrying
+    /// no Dolby Vision; any other outcome leaves the row as it is. The write
+    /// is an ordinary probe publication (`scanned_at`), so the title pass
+    /// sees the promoted row as it would after a rescan, at most this many
+    /// rows a tick. A row's `scanned_at` also moves it to the front of the
+    /// subtitle backfill's newest-first order, as a rescan would.
+    ///
+    /// A read this node could not finish holds the cursor, as in the sibling
+    /// walks, so a file whose reads always time out here is retried each
+    /// tick rather than skipped.
+    async fn backfill_dv_packet_sample_with<F, Fut, G, GFut>(
+        &self,
+        digest: &str,
+        read_graft: F,
+        self_check: G,
+    ) where
+        F: Fn(PathBuf, String) -> Fut,
+        Fut: std::future::Future<
+            Output = Result<
+                Option<plurx_core::scan::probe::PacketSampleRead>,
+                plurx_core::error::ProbeError,
+            >,
+        >,
+        G: FnOnce() -> GFut,
+        GFut: std::future::Future<Output = bool>,
+    {
+        const PAGE: i64 = 256;
+        match self
+            .store
+            .get_setting(keys::JOB_DV_PACKET_SAMPLE_BACKFILL_DONE)
+            .await
+        {
+            Ok(Some(done)) if done == digest => return,
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "reading the Dolby Vision packet-sample stamp");
+                return;
+            }
+        }
+        let lease = match self
+            .acquire_job("catalogue:dv-packet-sample".to_owned())
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "Dolby Vision packet-sample lease failed");
+                return;
+            }
+        };
+        let lost = lease.loss_token();
+        let cursor_key = self.local_job_key(keys::JOB_DV_PACKET_SAMPLE_BACKFILL_CURSOR);
+        let cursor = self
+            .store
+            .get_setting(&cursor_key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|value| {
+                let (for_digest, id) = value.trim().rsplit_once(':')?;
+                (for_digest == digest).then(|| id.parse::<i64>().ok())?
+            })
+            .unwrap_or(0);
+        let page = match self
+            .store
+            .files_awaiting_dv_packet_sample(cursor, PAGE)
+            .await
+        {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(%error, "listing files for the Dolby Vision packet sample");
+                let _ = lease.release().await;
+                return;
+            }
+        };
+        if page.is_empty() {
+            match self
+                .store
+                .put_setting(keys::JOB_DV_PACKET_SAMPLE_BACKFILL_DONE, digest)
+                .await
+            {
+                Ok(()) => tracing::info!(digest, "Dolby Vision packet sample: complete"),
+                Err(error) => {
+                    tracing::warn!(%error, "stamping the Dolby Vision packet sample complete");
+                }
+            }
+            let _ = lease.release().await;
+            return;
+        }
+        let roots: Vec<PathBuf> = match self.store.list_libraries().await {
+            Ok(libraries) => libraries
+                .into_iter()
+                .flat_map(|library| library.paths)
+                .collect(),
+            Err(error) => {
+                tracing::warn!(%error, "listing library roots for the Dolby Vision packet sample");
+                let _ = lease.release().await;
+                return;
+            }
+        };
+
+        let mut walked = cursor;
+        let mut tally = FrameBackfillTally::default();
+        let mut before_first_refusal = None;
+        let mut reads = 0usize;
+        for candidate in page {
+            if lost.is_cancelled() || reads >= DV_PACKET_SAMPLE_READS_PER_TICK {
+                break;
+            }
+            if !plurx_core::scan::probe::stored_document_may_carry_in_band_dolby_vision(
+                &candidate.probe_json,
+            ) {
+                tally.ineligible += 1;
+                walked = candidate.id;
+                continue;
+            }
+            let path = PathBuf::from(&candidate.path);
+            match scan::file_stat(&path).await {
+                Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
+                Ok(_) => {
+                    tally.changed += 1;
+                    walked = candidate.id;
+                    continue;
+                }
+                Err(error) => {
+                    let root = roots
+                        .iter()
+                        .filter(|root| path.starts_with(root))
+                        .max_by_key(|root| root.as_os_str().len());
+                    let root_available = match root {
+                        Some(root) => scan::library_root_available(root).await,
+                        None => true,
+                    };
+                    if root_available {
+                        tally.gone += 1;
+                        walked = candidate.id;
+                        continue;
+                    }
+                    tracing::info!(
+                        file_id = candidate.id,
+                        %error,
+                        "Dolby Vision packet sample: library root unavailable here; retrying next tick"
+                    );
+                    break;
+                }
+            }
+            reads += 1;
+            match read_graft(path, candidate.probe_json.clone()).await {
+                Ok(read) => match read.and_then(|read| {
+                    plurx_core::scan::probe::promote_from_packet_sample(
+                        &candidate.probe_json,
+                        &read,
+                    )
+                }) {
+                    Some(promotion) => match self
+                        .store
+                        .set_file_packet_sample_dolby_vision(&candidate, &promotion, now())
+                        .await
+                    {
+                        Ok(true) => {
+                            tally.observed += 1;
+                            tracing::info!(
+                                file_id = candidate.id,
+                                label = %promotion.hdr_format,
+                                "Dolby Vision packet sample: verified in-band Dolby Vision; recatalogued"
+                            );
+                        }
+                        Ok(false) => tally.fenced += 1,
+                        Err(error) => {
+                            tracing::warn!(
+                                file_id = candidate.id,
+                                %error,
+                                "writing the packet sample's Dolby Vision classification"
+                            );
+                            break;
+                        }
+                    },
+                    None => tally.absent += 1,
+                },
+                Err(error) if error.is_file_verdict() => {
+                    tally.refused += 1;
+                    before_first_refusal.get_or_insert(walked);
+                    tracing::warn!(
+                        file_id = candidate.id,
+                        %error,
+                        "ffprobe refused the Dolby Vision reads; the row keeps its stream verdict"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        file_id = candidate.id,
+                        %error,
+                        "Dolby Vision packet sample: ffprobe could not read here; retrying next tick"
+                    );
+                    break;
+                }
+            }
+            walked = candidate.id;
+        }
+        walked = settle_refused_page(
+            "Dolby Vision packet sample",
+            &tally,
+            walked,
+            before_first_refusal.unwrap_or(cursor),
+            self_check,
+        )
+        .await;
+        if walked > cursor {
+            if let Err(error) = self
+                .store
+                .put_setting(&cursor_key, &format!("{digest}:{walked}"))
+                .await
+            {
+                tracing::warn!(%error, "advancing the Dolby Vision packet-sample cursor");
+            }
+        }
+        let _ = lease.release().await;
+        tracing::info!(
+            recatalogued = tally.observed,
+            unchanged = tally.absent,
+            refused = tally.refused,
+            fenced = tally.fenced,
+            changed = tally.changed,
+            gone = tally.gone,
+            ineligible = tally.ineligible,
+            cursor = walked,
+            "Dolby Vision packet sample: read record-less HEVC titles"
         );
     }
 

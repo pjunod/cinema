@@ -2948,6 +2948,7 @@ pub(super) enum PreparationStageRefusal {
     RefitUnavailable,
     PrincipalUnsupported,
     RollingRemoteOwner,
+    ProcessedCapabilitiesChanged,
     RecipeSerialization,
     ResponseSerialization,
     PlanningCapsSerialization,
@@ -3323,6 +3324,33 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         staged_request.split_audio = false;
         staged_request.vod_copy_layout = None;
     }
+    // Early refusal of processed work the commit fence would retire anyway.
+    // Decoder constraints are compared without their revisions, which create
+    // and control number independently; the presentation target is compared
+    // whole, revision included, exactly as the commit fence compares it.
+    // Without an accepted snapshot the commit fence decides.
+    if processing.is_some() && candidate.candidate_context.is_some() {
+        let accepted = tokio::time::timeout(
+            PREPARATION_STORE_BUDGET,
+            gate.accepted_capabilities(route.incarnation_id.clone(), route.owner_epoch),
+        )
+        .await
+        .ok()
+        .flatten();
+        if let Some(accepted) = accepted.filter(|accepted| accepted.decoder_caps.is_some()) {
+            if accepted.presentation_target != predecessor.presentation_target
+                || !crate::playback_control::same_decoder_constraints(
+                    predecessor.decoder_caps.as_ref(),
+                    accepted.decoder_caps.as_ref(),
+                )
+            {
+                return PreparationStageOutcome::refused(
+                    session_id,
+                    PreparationStageRefusal::ProcessedCapabilitiesChanged,
+                );
+            }
+        }
+    }
     let staged_recipe = RemoteStartRequest {
         retained_output: None,
         retained_output_receiver: Some(1),
@@ -3485,6 +3513,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             grade,
             None,
             None,
+            false,
             staged_request
                 .candidate_context
                 .as_ref()

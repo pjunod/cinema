@@ -3783,7 +3783,18 @@ pub(super) fn rolling_sent_stream(
                             preserve_dolby_vision,
                             convert_dolby_vision,
                         ),
-                        rolling_sent_hdr10plus(id, s, file, None),
+                        rolling_sent_hdr10plus(
+                            id,
+                            s,
+                            file,
+                            None,
+                            plurx_core::playback::delivered_dynamic_range(
+                                file,
+                                plurx_core::playback::PlaybackMethod::Remux,
+                                preserve_dolby_vision,
+                                OutputGrade::Sdr,
+                            ) == "dolby_vision",
+                        ),
                     )
                 });
         }
@@ -3818,7 +3829,8 @@ pub(super) fn rolling_sent_stream(
                 dynamic_range: Some(Reading::planned(
                     s.grade.delivered_dynamic_range().to_owned(),
                 )),
-                hdr10plus: rolling_sent_hdr10plus(id, s, file, Some(s.grade)).map(Reading::planned),
+                hdr10plus: rolling_sent_hdr10plus(id, s, file, Some(s.grade), false)
+                    .map(Reading::planned),
                 ..SentVideo::action(Reading::planned(TrackAction::Encode))
             });
         }
@@ -3832,12 +3844,14 @@ pub(super) fn rolling_sent_stream(
 /// generating copy or a re-encode answers once its writer reports the first
 /// fragment ([`crate::hdr10plus_rolling::outcome`]), and nothing before.
 /// The last report is latched on the session, so the answer holds once the
-/// writer has finished or while a restarted one is pending.
+/// writer has finished or while a restarted one is pending. A copy that keeps
+/// Dolby Vision answers nothing (`delivers_dolby_vision`).
 fn rolling_sent_hdr10plus(
     id: &str,
     s: &Session,
     file: &plurx_core::domain::MediaFile,
     grade: Option<OutputGrade>,
+    delivers_dolby_vision: bool,
 ) -> Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered> {
     use plurx_core::playback::hdr10plus_rows::{delivered_hdr10plus, Hdr10PlusDelivery as D};
     let outcome = {
@@ -3859,7 +3873,10 @@ fn rolling_sent_hdr10plus(
         (Some(_), Some((false, _))) => D::ReEncodedNotCarried,
         (Some(_), None) => return None,
     };
-    delivered_hdr10plus(plurx_core::playback::is_hdr10plus(file), delivery)
+    delivered_hdr10plus(
+        plurx_core::playback::delivery_counts_hdr10plus(file, delivers_dolby_vision),
+        delivery,
+    )
 }
 
 fn rolling_sent_audio(

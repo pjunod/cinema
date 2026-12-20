@@ -17,6 +17,10 @@ since = "86335e8ec3f9b118d08566c41401c0c05e96a84a"  # main before the plurxd cra
 watch = ["crates/plurxd/**", "crates/plurxd-*/**"]
 
 [[moves]]
+from = "crates/plurxd/src/disk_io.rs"
+to = "crates/plurxd-http/src/disk_io.rs"
+
+[[moves]]
 from = "crates/plurxd/src/http/auth/state.rs"
 to = "crates/plurxd-app/src/auth_state.rs"
 
@@ -75,6 +79,10 @@ to = "crates/plurxd-base/src/rolling_output.rs"
 [[moves]]
 from = "crates/plurxd/src/schedule.rs"
 to = "crates/plurxd-base/src/schedule.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_probe/hdr10plus_work.rs"
+to = "crates/plurxd-media-core/src/source_probe/hdr10plus_work.rs"
 
 [[moves]]
 from = "crates/plurxd/src/store_result.rs"

@@ -1,0 +1,10 @@
+# A checkout run or explicit renderer below mpv 0.36 lacks user-data/ and
+# failed every play with "property not found" (E-1632026A9A, Linux start
+# probe finding F1).
+[[fixes]]
+id = "linux-player.mpv-older-than-036-refused-by-name"
+commits = ["6964f76fc68493d9037e55cb44aaa23effcac9ba"]
+source = "clients/linux-player/plurx_player/mpv.py"
+source_anchor = "if release is not None and release < MINIMUM_MPV:"
+test = "clients/linux-player/tests/test_launcher.py"
+test_anchor = "def test_an_mpv_older_than_036_is_refused_by_name_before_playback(self):"

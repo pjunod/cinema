@@ -255,9 +255,10 @@ Library intent and results use the same queue, with the existing catalogue
 lease bound to the exact attempt. Ready learners may execute immutable
 preparation, indexing and hydration through the artifact-only claim interface;
 scans, provider coordination, discovery and outbox admission remain voter work.
-Renewal and publication recheck live execution authority. Named library-root
-storage domains share two reader slots across aliases; unmapped work shares
-the global fallback. Provider requests use a replicated pacing/cooldown ledger
+Renewal and publication recheck live execution authority. Each configured
+library root admits two maintenance readers cluster-wide by default (plus one
+live-demand slot); a storage domain caps the roots mapped to it only when its
+own limit is set, and unmapped work shares the global fallback. Provider requests use a replicated pacing/cooldown ledger
 across library, artwork and genre maintenance. These records participate in
 backup import and the replicated-state digest.
 
