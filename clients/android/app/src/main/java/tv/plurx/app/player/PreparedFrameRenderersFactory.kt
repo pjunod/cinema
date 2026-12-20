@@ -76,12 +76,7 @@ internal class PreparedFrameRenderersFactory(
             private var offsetUs = C.TIME_UNSET
             private var audioOwner: Any? = null
             override fun setListener(listener: AudioSink.Listener) {
-                super.setListener(object : AudioSink.Listener by listener {
-                    override fun onAudioTrackReleased(config: AudioSink.AudioTrackConfig) {
-                        outputProvider.released()
-                        listener.onAudioTrackReleased(config)
-                    }
-                })
+                super.setListener(forwardingSinkListener(listener, released = outputProvider::released))
             }
             override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
                 super.setOutputStreamOffsetUs(outputStreamOffsetUs)
@@ -101,6 +96,42 @@ internal class PreparedFrameRenderersFactory(
         }
     }
 }
+
+/**
+ * Every notice of [listener] passed on, with [released] run before a released
+ * sound track is.
+ *
+ * Each one is written out. `object : AudioSink.Listener by listener` forwards
+ * only the interface's abstract members: Media3 declares the rest as Java
+ * default methods, and a delegating object answers those with the empty
+ * default. From 2026-10-02 to 2026-12-20 that dropped eight of the twelve on
+ * every player with continuous-output evidence, which is every serving
+ * player: a sound track opening, a sink error, the position starting to
+ * advance, a change in what the output can play. Nothing failed; the app
+ * never heard.
+ */
+internal fun forwardingSinkListener(listener: AudioSink.Listener, released: () -> Unit): AudioSink.Listener =
+    object : AudioSink.Listener {
+        override fun onPositionDiscontinuity() = listener.onPositionDiscontinuity()
+        override fun onPositionAdvancing(playoutStartSystemTimeMs: Long) =
+            listener.onPositionAdvancing(playoutStartSystemTimeMs)
+        override fun onUnderrun(bufferSize: Int, bufferSizeMs: Long, elapsedSinceLastFeedMs: Long) =
+            listener.onUnderrun(bufferSize, bufferSizeMs, elapsedSinceLastFeedMs)
+        override fun onSkipSilenceEnabledChanged(skipSilenceEnabled: Boolean) =
+            listener.onSkipSilenceEnabledChanged(skipSilenceEnabled)
+        override fun onOffloadBufferEmptying() = listener.onOffloadBufferEmptying()
+        override fun onOffloadBufferFull() = listener.onOffloadBufferFull()
+        override fun onAudioSinkError(audioSinkError: Exception) = listener.onAudioSinkError(audioSinkError)
+        override fun onAudioCapabilitiesChanged() = listener.onAudioCapabilitiesChanged()
+        override fun onAudioTrackInitialized(audioTrackConfig: AudioSink.AudioTrackConfig) =
+            listener.onAudioTrackInitialized(audioTrackConfig)
+        override fun onAudioTrackReleased(audioTrackConfig: AudioSink.AudioTrackConfig) {
+            released()
+            listener.onAudioTrackReleased(audioTrackConfig)
+        }
+        override fun onSilenceSkipped() = listener.onSilenceSkipped()
+        override fun onAudioSessionIdChanged(audioSessionId: Int) = listener.onAudioSessionIdChanged(audioSessionId)
+    }
 
 /** Media3's normal path already reports item-local PTS. Its tunneled path
  * reports codec timestamps through a different callback, before first render. */
