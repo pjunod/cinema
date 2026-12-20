@@ -198,6 +198,11 @@ const _: () = assert!(migration_is(
     SUBTITLE_JOB_OPERATION_INDEX_VERSION,
     super::subtitle_translation_indexes::JOB_OPERATION_INDEX
 ));
+const WAITER_CONSUMER_INDEX_VERSION: i64 = 165;
+const _: () = assert!(migration_is(
+    WAITER_CONSUMER_INDEX_VERSION,
+    super::background_job_waiter_indexes::CONSUMER_INDEX
+));
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
     super::source_leases::JOB_RESOURCES_MIGRATION
@@ -1526,7 +1531,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::subtitle_translation_indexes::LIVE_OPERATIONS_INDEX,
     // v164: subtitle job cancellation seeks the operation's own jobs.
     super::subtitle_translation_indexes::JOB_OPERATION_INDEX,
-    // v165: each Dolby Vision title's Level 5 active-area outcome, written
+    // v165: consumer-addressed waiter writes seek their consumer's waiters.
+    super::background_job_waiter_indexes::CONSUMER_INDEX,
+    // v166: each Dolby Vision title's Level 5 active-area outcome, written
     // with its levels record.
     super::dv_active_area::SCHEMA,
 ];

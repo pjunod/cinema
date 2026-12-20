@@ -359,6 +359,333 @@ impl LuminanceFixture {
     }
 }
 
+impl LuminanceFixture {
+    /// A row catalogued from a record-less stream read, as a pre-v3 scan
+    /// stored it: the stream's own HDR verdict and no packet-sample graft.
+    async fn record_less_row(&self, name: &str, stream: serde_json::Value) -> (i64, PathBuf) {
+        let path = self.root.join(name);
+        std::fs::write(&path, path.to_string_lossy().as_bytes()).expect("media stand-in");
+        let (size, mtime) = scan::file_stat(&path).await.expect("stat");
+        let mut video = serde_json::json!({
+            "index": 0, "codec_type": "video", "codec_name": "hevc",
+            "pix_fmt": "yuv420p10le", "color_range": "tv",
+            "color_transfer": "smpte2084", "color_primaries": "bt2020"
+        });
+        for (key, value) in stream.as_object().expect("stream fields") {
+            video[key] = value.clone();
+        }
+        let document = serde_json::json!({"streams": [video], "path": path.display().to_string()});
+        let mut classified = plurx_core::scan::probe::parse_probe_json(&document);
+        classified.raw_json = Some(document.to_string());
+        let id = self
+            .store
+            .upsert_file(
+                self.item,
+                path.to_str().expect("utf8 path"),
+                size,
+                mtime,
+                &classified,
+            )
+            .await
+            .expect("file");
+        (id, path)
+    }
+
+    async fn run_dv_sample<F, Fut>(&self, digest: &str, read_graft: F)
+    where
+        F: Fn(PathBuf, String) -> Fut,
+        Fut: std::future::Future<
+            Output = Result<
+                Option<plurx_core::scan::probe::PacketSampleRead>,
+                plurx_core::error::ProbeError,
+            >,
+        >,
+    {
+        self.jobs
+            .backfill_dv_packet_sample_with(digest, read_graft, || std::future::ready(true))
+            .await;
+    }
+
+    async fn dv_sample_cursor(&self) -> Option<String> {
+        let key = self
+            .jobs
+            .local_job_key(keys::JOB_DV_PACKET_SAMPLE_BACKFILL_CURSOR);
+        self.store.get_setting(&key).await.expect("cursor")
+    }
+
+    async fn dv_sample_done(&self) -> Option<String> {
+        self.store
+            .get_setting(keys::JOB_DV_PACKET_SAMPLE_BACKFILL_DONE)
+            .await
+            .expect("stamp")
+    }
+
+    fn title_demand(&self, id: i64) -> i64 {
+        rusqlite::Connection::open(&self.database)
+            .expect("connection")
+            .query_row(
+                "SELECT COUNT(*) FROM dv_title_jobs_demand WHERE file_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .expect("title demand")
+    }
+}
+
+/// What the reads saw: a first frame with no HDR10+ and, maybe, a graft.
+fn sample_read(
+    graft: Option<serde_json::Value>,
+) -> Option<plurx_core::scan::probe::PacketSampleRead> {
+    Some(plurx_core::scan::probe::PacketSampleRead {
+        frame: serde_json::json!({"frames": [{"color_transfer": "smpte2084"}]}),
+        graft,
+    })
+}
+
+/// A verified Profile 8 packet sample of stream 0, as `verify` grafts it.
+fn profile8_graft(base_transfer: &str) -> serde_json::Value {
+    serde_json::json!({
+        "origin": "source_packet_sample", "stream_index": 0,
+        "sampled_profile": 8, "packets": 16, "base_transfer": base_transfer
+    })
+}
+
+/// E-5738724726: record-less Dolby Vision titles catalogued before leaf probe
+/// v3 stay plain HDR10, HDR10+ or HLG, so this walk gives each the scanner's
+/// packet sample once per pipeline digest. A promoted row is never read
+/// again, it gets the title demand a rescan would give it, and a graft
+/// another pass writes meanwhile neither fences the promotion nor is lost.
+#[tokio::test]
+async fn dv_packet_sample_backfill_promotes_record_less_rows_once_per_pipeline_digest() {
+    let fixture = LuminanceFixture::new().await;
+    let (dv_id, dv) = fixture
+        .record_less_row("in-band.mkv", serde_json::json!({}))
+        .await;
+    let (plain_id, plain) = fixture
+        .record_less_row("plain.mkv", serde_json::json!({}))
+        .await;
+    let (hlg_id, hlg) = fixture
+        .record_less_row(
+            "hlg.mkv",
+            serde_json::json!({"color_transfer": "arib-std-b67"}),
+        )
+        .await;
+    // Relabelled HDR10+ by the HDR10+ walk; a scan's sample still wins.
+    let (plus_id, plus) = fixture
+        .record_less_row("plus.mkv", serde_json::json!({}))
+        .await;
+    rusqlite::Connection::open(&fixture.database)
+        .expect("connection")
+        .execute(
+            "UPDATE files SET hdr_format = 'HDR10+' WHERE id = ?1",
+            [plus_id],
+        )
+        .expect("HDR10+ label");
+    // Not candidates: a record already decides it, AV1, 8-bit SDR HEVC.
+    let (recorded_id, _) = fixture
+        .record_less_row(
+            "recorded.mkv",
+            serde_json::json!({"side_data_list": [{
+                "side_data_type": "DOVI configuration record",
+                "dv_profile": 8, "dv_level": 6, "rpu_present_flag": 1,
+                "el_present_flag": 0, "dv_bl_signal_compatibility_id": 1
+            }]}),
+        )
+        .await;
+    let (av1_id, _) = fixture
+        .record_less_row("pq.mp4", serde_json::json!({"codec_name": "av1"}))
+        .await;
+    let (sdr_id, _) = fixture
+        .record_less_row(
+            "sdr.mkv",
+            serde_json::json!({"pix_fmt": "yuv420p", "color_transfer": "bt709",
+                               "color_primaries": "bt709"}),
+        )
+        .await;
+    let untouched = [
+        fixture.file(recorded_id).await,
+        fixture.file(av1_id).await,
+        fixture.file(sdr_id).await,
+    ];
+    assert_eq!(fixture.file(dv_id).await.hdr.as_deref(), Some("hdr10"));
+    assert_eq!(fixture.title_demand(dv_id), 0);
+
+    let reads = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+    let read_graft = {
+        let reads = Arc::clone(&reads);
+        let (dv, hlg, plus) = (dv.clone(), hlg.clone(), plus.clone());
+        let database = fixture.database.clone();
+        move |path: PathBuf, _probe_json: String| {
+            reads.lock().expect("reads").push(path.clone());
+            if path == dv {
+                // Another pass grafts the document between the page read and
+                // the write.
+                rusqlite::Connection::open(&database)
+                    .expect("connection")
+                    .execute(
+                        "UPDATE files SET probe_json = json_set(probe_json, \
+                         '$.plurx_content_encoding', json('{\"witness\":1}')) WHERE path = ?1",
+                        [path.to_str().expect("utf8 path")],
+                    )
+                    .expect("concurrent graft");
+            }
+            let answer = if path == dv || path == plus {
+                Ok(sample_read(Some(profile8_graft("smpte2084"))))
+            } else if path == hlg {
+                // Verified, but a base this route cannot carry: no promotion.
+                Ok(sample_read(Some(profile8_graft("bt709"))))
+            } else {
+                Ok(sample_read(None))
+            };
+            async move { answer }
+        }
+    };
+
+    fixture.run_dv_sample("digest-one", &read_graft).await;
+    assert_eq!(
+        *reads.lock().expect("reads"),
+        vec![dv.clone(), plain.clone(), hlg.clone(), plus.clone()],
+        "only record-less HEVC rows a scan would frame-read are read, in id order"
+    );
+    let label = "Dolby Vision · Profile 8 (HDR10-compatible)";
+    let promoted = fixture.file(dv_id).await;
+    assert_eq!(promoted.hdr.as_deref(), Some("dolby_vision"));
+    assert_eq!(promoted.hdr_format.as_deref(), Some(label));
+    assert_eq!(promoted.dolby_vision.profile, Some(8));
+    assert_eq!(promoted.dolby_vision.rpu_present, Some(true));
+    assert_eq!(promoted.dolby_vision.bl_compat_id, None);
+    assert!(promoted.dolby_vision.in_band_only);
+    assert_eq!(fixture.title_demand(dv_id), 1, "a rescan's title demand");
+    let document: serde_json::Value = serde_json::from_str(
+        &fixture
+            .store
+            .get_file_probe_json(dv_id)
+            .await
+            .expect("probe")
+            .expect("probe"),
+    )
+    .expect("document");
+    assert_eq!(
+        document["plurx_content_encoding"]["witness"], 1,
+        "the graft written meanwhile survives the promotion"
+    );
+    assert_eq!(
+        fixture.file(plus_id).await.hdr_format.as_deref(),
+        Some(label),
+        "the sample replaces an HDR10+ label, as in a scan"
+    );
+    for id in [plain_id, hlg_id] {
+        let row = fixture.file(id).await;
+        assert_ne!(row.hdr.as_deref(), Some("dolby_vision"));
+        assert!(!row.dolby_vision.in_band_only);
+        assert_eq!(fixture.title_demand(id), 0);
+    }
+    for row in &untouched {
+        let now = fixture.file(row.id).await;
+        assert_eq!(
+            (now.hdr, now.hdr_format),
+            (row.hdr.clone(), row.hdr_format.clone())
+        );
+    }
+    assert_eq!(
+        fixture.dv_sample_cursor().await,
+        Some(format!("digest-one:{plus_id}"))
+    );
+    assert_eq!(fixture.dv_sample_done().await, None);
+
+    // The next tick finds an empty page and stamps the digest complete.
+    fixture.run_dv_sample("digest-one", &read_graft).await;
+    assert_eq!(
+        fixture.dv_sample_done().await.as_deref(),
+        Some("digest-one")
+    );
+    fixture.run_dv_sample("digest-one", &read_graft).await;
+    assert_eq!(
+        reads.lock().expect("reads").len(),
+        4,
+        "a completed digest never reads again"
+    );
+
+    // Another digest walks again, but never the promoted rows.
+    let promoted = serde_json::to_value(fixture.file(dv_id).await).expect("row");
+    reads.lock().expect("reads").clear();
+    fixture.run_dv_sample("digest-two", &read_graft).await;
+    assert_eq!(*reads.lock().expect("reads"), vec![plain, hlg]);
+    assert_eq!(
+        serde_json::to_value(fixture.file(dv_id).await).expect("row"),
+        promoted,
+        "the promoted row is never written again"
+    );
+}
+
+/// A tick reads at most `DV_PACKET_SAMPLE_READS_PER_TICK` rows, and a read
+/// this node could not finish holds the cursor so the next tick resumes there.
+#[tokio::test]
+async fn dv_packet_sample_backfill_is_bounded_per_tick_and_resumes() {
+    let fixture = LuminanceFixture::new().await;
+    let mut rows = Vec::new();
+    for index in 0..(DV_PACKET_SAMPLE_READS_PER_TICK + 4) {
+        rows.push(
+            fixture
+                .record_less_row(&format!("title-{index:02}.mkv"), serde_json::json!({}))
+                .await,
+        );
+    }
+    let reads = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+    let interrupted = rows[DV_PACKET_SAMPLE_READS_PER_TICK + 1].1.clone();
+    let interrupt = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let read_graft = {
+        let (reads, interrupt) = (Arc::clone(&reads), Arc::clone(&interrupt));
+        move |path: PathBuf, _probe_json: String| {
+            reads.lock().expect("reads").push(path.clone());
+            let answer = if path == interrupted && interrupt.swap(false, Ordering::Relaxed) {
+                Err(plurx_core::error::ProbeError::Transient {
+                    path: path.display().to_string(),
+                    reason: "timed out".to_owned(),
+                })
+            } else {
+                Ok(sample_read(None))
+            };
+            async move { answer }
+        }
+    };
+    let paths = |range: std::ops::Range<usize>| {
+        rows[range]
+            .iter()
+            .map(|(_, path)| path.clone())
+            .collect::<Vec<_>>()
+    };
+
+    fixture.run_dv_sample("digest", &read_graft).await;
+    assert_eq!(
+        *reads.lock().expect("reads"),
+        paths(0..DV_PACKET_SAMPLE_READS_PER_TICK)
+    );
+    let bound = rows[DV_PACKET_SAMPLE_READS_PER_TICK - 1].0;
+    assert_eq!(
+        fixture.dv_sample_cursor().await,
+        Some(format!("digest:{bound}"))
+    );
+
+    // The second tick reads one row, then a transient failure stops it with
+    // the cursor before the unfinished row.
+    reads.lock().expect("reads").clear();
+    fixture.run_dv_sample("digest", &read_graft).await;
+    let start = DV_PACKET_SAMPLE_READS_PER_TICK;
+    assert_eq!(*reads.lock().expect("reads"), paths(start..start + 2));
+    assert_eq!(
+        fixture.dv_sample_cursor().await,
+        Some(format!("digest:{}", rows[start].0))
+    );
+
+    // The third resumes at the unfinished row and finishes the page.
+    reads.lock().expect("reads").clear();
+    fixture.run_dv_sample("digest", &read_graft).await;
+    assert_eq!(*reads.lock().expect("reads"), paths(start + 1..rows.len()));
+    fixture.run_dv_sample("digest", &read_graft).await;
+    assert_eq!(fixture.dv_sample_done().await.as_deref(), Some("digest"));
+}
+
 fn hdr10plus_frame() -> serde_json::Value {
     serde_json::json!({"frames": [{
         "color_transfer": "smpte2084", "color_primaries": "bt2020",

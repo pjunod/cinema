@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-19, Cinema has 493 routes declared by the ordinary listener's
+As of 2026-12-19, Cinema has 494 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 493 routes across the registered routers.
+plurx has 494 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -2406,7 +2406,8 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   current, generation-matching `effective_processing` report; they clear with
   it on seek, fallback or replacement. Omitted for non-Dolby-Vision sources. A
   tone-mapped SDR play has no `active` badges, but its `details` still say what
-  the source carries and that none of it reaches an SDR picture.
+  the source carries and that none of it reaches an SDR picture; when processed
+  SDR was declined for the play, those rows also name the decline reason.
   `dv_metadata` (omitted for a non-DV source, and for a processed HDR10 or
   SDR delivery, whose rows ride `effective_processing`) is the Playback info
   `Dolby Vision metadata` row: `{in_file: {levels, cm_version, text},
@@ -4842,6 +4843,7 @@ streaming, and refuses a response signed for the wrong node or nonce.
 | GET | `/_internal/v1/clock` | — (empty exact request) | Signed `{node_id, received_unix_ms, sent_unix_ms}` for four-timestamp clock observation. Any exact committed member, including a learner; unchanged 30 s auth window. The prober captures the exact signed request timestamp and bounded-body receipt before verifying the response; 1 KiB response budget and 2 s peer deadline. The route itself only measures; since 2026-10-04 (#793) the observations it supplies feed the cluster clock guard, which refuses takeover, the expired-session scan, membership changes and readiness only while the Developer switch `cluster.clock_guard_enforced` is on (default off; see OPERATIONS.md). |
 | GET | `/api/v1/internal/cluster/operations-status` | — | This node's own operations status, for the aggregate |
 | GET | `/internal/v1/cluster/features/local` | — (signed exact member read) | This node's own cluster-feature cells and admission, for `/api/v1/cluster/features`. The response is signed; an older node without the route appears `reachable: false` |
+| POST | `/internal/cluster/sharing/node/key` | 1 KiB | Exact-request member-authenticated (401 unsigned otherwise); every other answer is signed. Open on learners and in maintenance. A malformed request is 400 `sharing_handoff_invalid_request` on every node; otherwise nodes without the key answer 404 `sharing_handoff_not_holder`, and each member may make each kind of request once per 20 s (429 `sharing_handoff_rate_limited`). The node holding the saved Tailscale API key acts for the requesting member's own device: `{"op":"join","public_key":<32-byte X25519, base64>}` deletes the member's earlier recorded device and returns `{public_key, sealed}` (a single-use auth key sealed to that key); `{"op":"keep"\|"remove","device":<id>}` disables key expiry for, or deletes, a non-external device named exactly `cinema-<server>-<member>` (409 `sharing_handoff_device_mismatch` otherwise). See [SHARING-OWN-NODE.md](features/SHARING-OWN-NODE.md) |
 | POST | `/api/v1/internal/auth/cache-revocation` | 256 B | Propagates one credential-revocation phase |
 | GET | `/internal/v1/media/snapshot` | — | This node's media-pool snapshot |
 | POST | `/internal/v1/media/offers` | 64 KiB | One placement bid; starts no work |

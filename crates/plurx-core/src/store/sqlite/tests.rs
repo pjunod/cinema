@@ -896,9 +896,10 @@ async fn v6_rebuild_preserves_everything() {
     // v162 records native storage identity and generation.
     // v163 indexes live subtitle operations for the finish slots.
     // v164 indexes subtitle jobs by operation for cancellation.
-    // v165 records each Dolby Vision title's Level 5 active-area outcome.
+    // v165 indexes waiters by consumer for consumer-addressed settlement.
+    // v166 records each Dolby Vision title's Level 5 active-area outcome.
     assert_eq!(
-        version, 165,
+        version, 166,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

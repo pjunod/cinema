@@ -80,8 +80,9 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Command family dispatch checks its committed shape and marker: two more.
     // DVR airing pagination checks the committed ordered index.
     // Subtitle scheduling indexes check both committed index statements.
+    // The waiter consumer index checks its committed statement.
     // The DV active-area table checks its committed shape.
-    ("hiqlite.rs", 116),
+    ("hiqlite.rs", 117),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -113,7 +114,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Offload: two identity lookups and one authoritative leaf-count read.
     // HDR10+ (E-3EDECE2CA6): the first-frame walk's and the generation walk's
     // cursors, and the scan a session pins: three more.
-    ("hiqlite_media.rs", 79),
+    // DV packet sample (E-5738724726): that walk's cursor page, one more.
+    ("hiqlite_media.rs", 80),
     // Handoff status, the redemption verdict, handoff-audience authentication
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.
@@ -602,6 +604,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("later_run_index_count", STARTUP),
     ("has_dvr_recording_airing_index", STARTUP),
     ("subtitle_translation_index_count", STARTUP),
+    ("has_waiter_consumer_index", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
     ("dv_active_area_schema", STARTUP),

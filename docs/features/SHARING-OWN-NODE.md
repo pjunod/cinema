@@ -37,7 +37,7 @@ Docker Cinema runs **its own Tailscale node** inside its own container:
    0600 in the node's private directory and is removed as soon as `up` returns.
    The key never appears in argv and is not otherwise stored.
 4. The node gets a stable per-node hostname (`cinema-<server>-<node>`), then plurxd disables
-   key expiry for **its own device ID only** (with the cluster follow-up: devices of this cluster's nodes)
+   key expiry for **its own device ID only** (in a cluster, the key holder does this for each member's own device; see Cluster)
    (`POST /api/v2/device/{id}/key {"keyExpiryDisabled": true}`), so the node keeps
    working after the user's API key (≤ 90 days) expires.
 5. Inbound: the existing managed-native code path configures Serve **on Cinema's
@@ -114,14 +114,58 @@ manifest holds up to four endpoints, `select_devices` requires exactly one
 non-external device per endpoint, and `issue_inner` creates one device invite per
 distinct FQDN. One shared node would need one node key in several processes,
 which Tailscale disconnects. The API key is sealed in one node's data
-directory (`sharing-network/authorization.json`). **Deferred to a follow-up:**
-that node mints a single-use auth key for another node on request over the
-authenticated cluster channel (never stored or replicated: the API key is a full
-user credential), and disables expiry and deletes devices for nodes whose name
-matches `cinema-<server>-<node>` for a current member. Until then a node
-without the key shows its own sign-in link (sign in as the key's Tailscale
-user), keeps Tailscale's default key expiry and must be signed in again when it
-lapses. All of the cluster's devices must belong to the key's user and tailnet,
+directory (`sharing-network/authorization.json`) and never leaves it: the API
+key is a full user credential, so it is not replicated or sent to other nodes.
+
+*Hand-off (`sharing_handoff.rs`).* A node without the key asks the other
+committed members over the signed internal peer route
+`POST /internal/cluster/sharing/node/key` (exact-request member
+authentication; every answer from the hand-off logic, refusals included, is
+signed, and only a request that fails peer authentication gets a bare 401). The
+route is open on learners and on nodes in maintenance, since the holder may be
+either. A malformed request is refused 400 before anything else, a node that
+does not hold the key answers 404, and each member may make each kind of
+request at most once per 20 s (429 `sharing_handoff_rate_limited`). The holder
+acts for the **requesting member's own device only**:
+
+| `op` | Holder does |
+|---|---|
+| `join` | Deletes the member's earlier recorded device, if any, then mints one single-use, 10-minute, preauthorized auth key and returns it sealed to the member |
+| `keep` | Disables key expiry for the member's device |
+| `remove` | Deletes the member's device; an already removed device counts as removed |
+
+The join key is sealed because the peer link may be cleartext on a trusted
+network: the member sends a one-time X25519 public key, the holder answers with
+its own one-time public key and the auth key encrypted with ChaCha20-Poly1305
+under HKDF-SHA256 of the shared secret, bound to both public keys and both node
+IDs. A key that opens for another node pair, or does not have the auth-key
+form, is refused. For `keep` and `remove` the holder looks the device up in the
+key user's devices by either Tailscale ID (the node reports its stable
+`nodeId`; the listing also carries the legacy `id`) and requires a
+non-external device whose name is exactly `cinema-<server>-<member>` (409
+`sharing_handoff_device_mismatch` otherwise). A renamed server's members get
+the 409 until they rejoin under the new name; removing such a node's own device
+then wipes its local node key and reports `device_removed: false`, as without a
+key. The whole request, including the key's 32-byte form and the device ID's
+form, is checked before the holder spends a Tailscale call on it.
+
+A member asks to `join` only when it has no working node: a reinstall, a lost
+data directory, or a node signed out. Its old device would otherwise still hold
+the name, Tailscale would give the new device a suffixed name
+(`cinema-<server>-<member>-1`) that the device check refuses, and the old
+device would never be deleted. So before minting, the holder deletes the
+member's earlier device, by the exact ID it recorded.
+
+The holder records which member owns which device
+(`sharing-network/member-devices.json`) on `keep`. With the share cleanup loop
+(every 30 s) it deletes the device of a recorded member that has been missing
+from the committed roster for ten minutes. It never acts on a roster it could
+not read, nor on an empty one: a holder outside any cluster (standalone,
+removed, or recovering) cannot tell who left. The records lock is never held
+across a Tailscale call, so a pass cannot hold up members' requests. Only with no holder in the cluster (no key saved, or the holder
+unreachable) does a node fall back to its own sign-in link (sign in as the
+key's Tailscale user); it then keeps Tailscale's default key expiry until the
+holder can act for it. All of the cluster's devices must belong to the key's user and tailnet,
 which `select_devices` requires; a mismatch fails closed with
 `sharing_network_device_mismatch`. Recipients accept one share per serving node.
 
@@ -201,11 +245,10 @@ new image.
 
 ## 7. Implementation slices
 
-Built in one PR. Two slice C items and the step 4 open item are deferred to a
-follow-up and are not in it: the cluster key hand-off (a node without the saved
-API key shows the sign-in link and keeps Tailscale's default key expiry) and
-the host-share re-issue with its cutover ordering. They only matter for a
-cluster or for a host that completed the old install; lab6 is neither. Slice D
+Built in one PR (noirr/plurx#2672). The cluster key hand-off followed in its
+own PR (effort E-6950CFD928). The host-share re-issue with its cutover ordering
+(the step 4 open item) is still deferred; it only matters for a host that
+completed the old install, which lab6 is not. Slice D
 resolves names with DNS over TCP to 100.100.100.100 through the node's SOCKS
 port instead of LocalAPI.
 
@@ -271,7 +314,9 @@ addressed above.
 | Direct path behind Docker NAT | Likely to fall back to DERP; asked whether a published UDP port is allowed. | Docker's masquerade is usually endpoint-independent, so direct paths are the common case. Acceptance asserts it rather than assuming, and the published `41641/udp` line is an optional, documented remedy, not a default. |
 | How peers learn the new endpoint | `merge_endpoint` replaces only on a matching FQDN or SPKI, so peers may be stuck on the old host endpoint. | The SPKI does match, because Cinema's TLS key is unchanged, so a refreshed manifest replaces the entry. The real gap is a peer refreshing after the old endpoint is gone; that is recorded as an open item, with cutover order as the interim rule. |
 
-## 9. Already fixed
+## 9. The original installer failure
 
-`install-sharing-host` now names each missing Compose input (and the label it
-came from) and refuses before creating its backup or request directory.
+The `install-sharing-host` failure that started this work ("An active Compose
+input is missing") was first fixed in place: the installer named each missing
+input and refused before writing. The same PR then deleted the installer (§6
+step 6), so no host installer remains for that failure to come from.

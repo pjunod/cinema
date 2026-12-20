@@ -18,12 +18,12 @@ use crate::mediafacts::{FactsRow, MediaFacts};
 use crate::store::{
     directory_family_identity, directory_family_path_bounds, directory_matches_movie_path,
     directory_matches_show_path, item_sort_order_by, normalized_directory, ArtworkInventoryItem,
-    ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, IdentityRepairBlocker, IdentityRepairFile,
-    IdentityRepairItem, IdentityRepairSnapshot, IdentityRepairWatch, MediaStore, MissingFieldOrder,
-    MissingVideoCodecTag, ReconcileOutcome, RootFingerprintStatus, RootRemovalOutcome,
-    SeriesHintOutcome, IDENTITY_REPAIR_EPISODES_MAX, IDENTITY_REPAIR_FILES_MAX,
-    IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX, IDENTITY_REPAIR_SHOWS_MIN,
-    IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
+    ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, DvPacketSampleCandidate,
+    IdentityRepairBlocker, IdentityRepairFile, IdentityRepairItem, IdentityRepairSnapshot,
+    IdentityRepairWatch, MediaStore, MissingFieldOrder, MissingVideoCodecTag, ReconcileOutcome,
+    RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, IDENTITY_REPAIR_EPISODES_MAX,
+    IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX,
+    IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
 };
 
 pub(super) fn identity_repair_snapshot(
@@ -2550,6 +2550,74 @@ impl MediaStore for SqliteStore {
                     candidate.size,
                     candidate.mtime,
                     candidate.probe_json
+                ],
+            )? == 1)
+        })
+        .await
+    }
+
+    async fn files_awaiting_dv_packet_sample(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<DvPacketSampleCandidate>, StoreError> {
+        self.with_conn(move |conn| {
+            let rows = conn
+                .prepare(
+                    "SELECT id, path, size, mtime, scanned_at, probe_json FROM files \
+          WHERE video_codec = 'hevc' AND (bit_depth IS NULL OR bit_depth >= 10) \
+            AND dv_profile IS NULL AND (hdr IS NULL OR hdr <> 'dolby_vision') \
+            AND probe_json IS NOT NULL \
+            AND instr(probe_json, 'plurx_dv_packet_sample_v1') = 0 \
+            AND id > ?1 \
+          ORDER BY id LIMIT ?2",
+                )?
+                .query_map(params![after_id, limit.max(0)], |row| {
+                    Ok(DvPacketSampleCandidate {
+                        id: row.get(0)?,
+                        path: row.get(1)?,
+                        size: row.get(2)?,
+                        mtime: row.get(3)?,
+                        scanned_at: row.get(4)?,
+                        probe_json: row.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn set_file_packet_sample_dolby_vision(
+        &self,
+        candidate: &DvPacketSampleCandidate,
+        promotion: &crate::scan::probe::PacketSamplePromotion,
+        scanned_at: i64,
+    ) -> Result<bool, StoreError> {
+        let candidate = candidate.clone();
+        let promotion = promotion.clone();
+        self.with_conn(move |conn| {
+            let facts = promotion.dolby_vision;
+            Ok(conn.execute(
+                "UPDATE files SET probe_json = json_set(probe_json, '$.plurx_dv_packet_sample_v1', json(?1)), hdr = 'dolby_vision', hdr_format = ?2, dv_profile = ?3, dv_level = ?4, dv_bl_compat_id = ?5, dv_el_present = ?6, dv_rpu_present = ?7, max_cll = ?8, max_fall = ?9, mastering_max_luminance = ?10, luminance_source = ?11, scanned_at = ?12 WHERE id = ?13 AND path = ?14 AND size = ?15 AND mtime = ?16 AND scanned_at = ?17 AND json_valid(probe_json) AND instr(probe_json, 'plurx_dv_packet_sample_v1') = 0 AND dv_profile IS NULL AND (hdr IS NULL OR hdr <> 'dolby_vision')",
+                params![
+                    promotion.graft,
+                    promotion.hdr_format,
+                    facts.profile,
+                    facts.level,
+                    facts.bl_compat_id,
+                    facts.el_present.map(i64::from),
+                    facts.rpu_present.map(i64::from),
+                    promotion.max_cll,
+                    promotion.max_fall,
+                    promotion.mastering_max_luminance,
+                    promotion.luminance_source,
+                    scanned_at,
+                    candidate.id,
+                    candidate.path,
+                    candidate.size,
+                    candidate.mtime,
+                    candidate.scanned_at,
                 ],
             )? == 1)
         })
