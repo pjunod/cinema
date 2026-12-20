@@ -3043,7 +3043,10 @@ final class AppleClientTests: XCTestCase {
         XCTAssertFalse(closeButtonBody.contains("PlayerInputRouting.route("), "the ✕ must not be routed as a key")
         XCTAssertFalse(closeButtonBody.contains("ContractInput.back"), "the ✕ must not be the back key")
         XCTAssertTrue(playerSource.contains("    let closePlayer: () -> Void\n"), "the chrome is handed the close control")
-        XCTAssertTrue(playerSource.contains("            closePlayer: closePlayer\n"), "…and it is PlayerView's closePlayer()")
+        XCTAssertTrue(
+            try makePlayerChromeBody(playerSource).contains("            closePlayer: closePlayer\n"),
+            "…and it is PlayerView's closePlayer()"
+        )
         XCTAssertTrue(playerSource.contains("Button(\"Close\") { closePlayer() }"))
         let closePlayer = try XCTUnwrap(
             playerSource.range(of: "private func closePlayer() {")
@@ -5035,9 +5038,10 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(adapterSource.contains("NativePlaybackRevealTarget"))
         XCTAssertTrue(playerSource.contains(".playerRemoteAdapter(\n            .timeline"))
         // The timeline is drawn by `PlayerChrome`; the state and the outcome
-        // it routes through are the player's own, not copies.
-        XCTAssertTrue(playerSource.contains("            inputState: inputState,\n"))
-        XCTAssertTrue(playerSource.contains("applyPlayerInputOutcome: { applyPlayerInputOutcome($0, input: $1) },"))
+        // it routes through are the player's own operations.
+        let chromeInputs = try makePlayerChromeBody(playerSource)
+        XCTAssertTrue(chromeInputs.contains("            inputState: inputState,\n"))
+        XCTAssertTrue(chromeInputs.contains("applyPlayerInputOutcome: { applyPlayerInputOutcome($0, input: $1) },"))
         let handlerSuffixes = ["MoveCommand", "ExitCommand", "PlayPauseCommand"]
         for token in handlerSuffixes.map({ ".on" + $0 }) {
             XCTAssertFalse(playerSource.contains(token), "PlayerView must not own \(token)")
@@ -5140,6 +5144,13 @@ final class AppleClientTests: XCTestCase {
             "the stall count is the Stalls row; the server status is server state"
         )
         XCTAssertEqual(PlaybackServerJobState.reading(producerState: "failed", suspended: nil, holdReason: nil)?.value, "Failed")
+    }
+
+    /// The body of `PlayerView.makePlayerChrome()`: where the chrome's inputs are wired.
+    private func makePlayerChromeBody(_ source: String) throws -> String {
+        let start = try XCTUnwrap(source.range(of: "private func makePlayerChrome() -> PlayerChrome {"))
+        let end = try XCTUnwrap(source.range(of: "\n    }\n", range: start.upperBound..<source.endIndex))
+        return String(source[start.upperBound..<end.lowerBound])
     }
 
     private func playerViewSource() throws -> String {

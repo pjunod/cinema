@@ -2977,11 +2977,12 @@ struct PlayerView: View {
 /// took ~280 KiB. Here the body holds one `PlayerChrome` value and SwiftUI
 /// evaluates the chrome's body on its own.
 ///
-/// Every input is explicit, and nothing here is a copy of `PlayerView`: a
-/// nested copy's `@State` and `@FocusState` would not be installed, so the
-/// chrome could read stale values. It observes the controller, the model and
-/// picture in picture itself; the player-owned state it changes arrives as
-/// bindings, and the player's own operations as closures.
+/// Every input is explicit, and no stored field is a `PlayerView`: a nested
+/// copy's `@State` and `@FocusState` would not be installed, so the chrome
+/// could read stale values. It observes the controller, the model and picture
+/// in picture itself; the player-owned state it changes arrives as bindings;
+/// the player's own operations arrive as closures over the installed player,
+/// whose state they read live.
 ///
 /// It is also kept address-only (`PassedByAddress`). With all those inputs it
 /// is a 440-byte loadable struct on iOS, and an unoptimised build copies a
@@ -3802,10 +3803,12 @@ private struct PlayerChrome: View {
 /// unoptimised build copies a loadable `self` into the frame of every
 /// `@ViewBuilder` closure that captures it; an address-only `self` is passed by
 /// pointer instead. It installs no dynamic property and implies no dependency.
-/// See `PlayerChrome`; `PlayerChromeStackTests` measures the effect.
+/// See `PlayerChrome` (iOS only); `PlayerChromeStackTests` measures the effect.
+#if os(iOS)
 private struct PassedByAddress {
     private let opaque: Any = ()
 }
+#endif
 
 /// The ±10 s, ±30 s and play/pause buttons of the player's transport.
 private struct PlayerTransportButton: View {
