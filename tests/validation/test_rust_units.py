@@ -1317,7 +1317,18 @@ class VerdictTests(unittest.TestCase):
         step = Path(".forgejo/workflows/rust-units.yml").read_text()
         self.assertNotIn("mapfile -t filters < <(", step)
         self.assertIn('> "$RUST_UNITS_TOOLS/merge-base-filters.txt"', step)
-        self.assertIn('if [ "${#args[@]}" -eq 0 ]; then', step)
+        self.assertIn('if [ "${#filters[@]}" -eq 0 ]; then', step)
+
+    def test_the_merge_base_lists_and_runs_with_the_same_features(self):
+        # Listing without plurxd/cluster cannot compile plurxd-http's tests, so every
+        # HTTP failure was refused as unclassifiable instead of checked at the merge-base.
+        step = Path(".forgejo/workflows/rust-units.yml").read_text()
+        step = step.split("      - name: Run the failing tests at the merge-base and classify them", 1)[1]
+        step = step.split("      - name:", 1)[0]
+        self.assertIn("features=(--features plurxd/cluster)", step)
+        self.assertIn('cargo nextest list --locked --workspace --exclude plurx-cluster-check "${features[@]}"', step)
+        self.assertIn('args=("${features[@]}")', step)
+        self.assertEqual(step.count("--features plurxd/cluster"), 1)
 
     def test_classification_names_a_binary_new_at_head(self):
         with tempfile.TemporaryDirectory() as directory:
