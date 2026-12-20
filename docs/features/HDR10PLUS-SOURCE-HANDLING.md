@@ -37,6 +37,42 @@ devices are not yet checked.**
   (`catalogue:hdr10plus-frames`). It is a sibling of the unsignalled-transfer
   walk, with the same lease, cursor, fence and per-digest completion stamp.
 
+## Built: authored HDR10+ in Dolby Vision hybrids (E-A5CB6B03B7 AC-3)
+
+A Dolby Vision file is labelled from its Dolby Vision record, so the HDR10+
+relabel above never reached a hybrid: a Profile 7, or 8 with compatibility 1
+or 6, whose HDR10 base also carries HDR10+ of its own. Such a title read as
+having no HDR10+, which had three effects. Its HDR10 copies reported none. Its
+re-encodes dropped the metadata. And generation (task 4) wrote plurx's own
+messages over the title's own.
+
+- **The fact:** `store::hdr10plus_authored` is an additive extension in the
+  `hdr10plus_generated` pattern. `hdr10plus_authored_r1` holds one row per
+  file, fenced to the `size` and `mtime` it was read for, with its own marker
+  and no schema version bump. File reads project the row for the file's
+  current identity as `MediaFile::hdr10plus_authored`. A replaced file reads
+  `None` until it is checked again. The Dolby Vision label is unchanged.
+- **The check:** a walk (`catalogue:hdr10plus-authored`) gives each Dolby
+  Vision title with an HDR10 base the scanner's bounded first-frame read. It
+  records positive and negative answers (`scan::probe::first_frame_carries_hdr10plus`,
+  the same ST 2094-40 test as the relabel). A title whose frame cannot be read
+  records nothing and is held back on that node for an hour.
+- **One question:** `playback::is_hdr10plus` answers "does the title carry
+  HDR10+ of its own" from the label or the authored fact, and every carriage,
+  generation and reporting rule asks it. A hybrid's HDR10 copies report
+  `copied`, its HDR10 re-encodes carry its messages, and it is never generated
+  for:
+  - `hdr10plus_copy_serving::eligible` and `vodencode::generates_hdr10plus`
+    refuse it;
+  - generation candidates require a negative check for the current identity,
+    so a title not yet checked waits.
+- **Dolby Vision deliveries:** HDR10+ stays an attribute of an `hdr10`
+  delivery (`playback::delivery_counts_hdr10plus`). A delivery that keeps
+  Dolby Vision reports no HDR10+, even though its bytes still carry the
+  hybrid's messages.
+- **Not covered:** shared (Source) titles. `SourcePlayableFile` is a frozen
+  wire vocabulary and does not carry the fact.
+
 ## Built: re-encode carriage (task 2)
 
 Design decision: plurx writes the metadata itself after the encoder (ask
