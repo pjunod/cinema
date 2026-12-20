@@ -945,6 +945,8 @@ struct PlayerView: View {
     #endif
     @State private var findingNext = false
     @State private var nextEpisodeTask: Task<Void, Never>?
+    /// The Up next card's episode, while the card is up.
+    @State private var upNext: UpNextTarget?
     @State private var isScrubbing = false
     @State private var scrubMs = 0.0
     @State private var pendingMs: Int?
@@ -1020,7 +1022,9 @@ struct PlayerView: View {
                 // had auto-hidden it sat in front of the retry buttons
                 // consuming every direction — `failed × up/down` is `ignore`,
                 // and only Menu got out.
-                if !controlsVisible && !controller.isPlaybackBlocked {
+                // Nor under the Up next card, whose buttons it would cover
+                // and whose focus it would take.
+                if !controlsVisible && !controller.isPlaybackBlocked && upNext == nil {
                     PlayerRevealSurface(state: inputState, apply: applyPlayerInputOutcome)
                 }
                 #endif
@@ -1111,6 +1115,22 @@ struct PlayerView: View {
                     .padding(18)
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+
+                if let upNext {
+                    UpNextCard(
+                        target: upNext, autoplay: model.autoplay, viewer: BingeViewer(id: model.userId),
+                        onPlay: { context in
+                            self.upNext = nil
+                            guard let onPlayNext else { finishPlayback(); return }
+                            finishPlayback(continuingPlayback: true) { onPlayNext(context) }
+                        },
+                        onClose: {
+                            self.upNext = nil
+                            finishPlayback()
+                        }
+                    )
+                    .id(upNext.item.id)
                 }
 
                 if let banner = playbackBannerSurface,
@@ -1298,7 +1318,6 @@ struct PlayerView: View {
                 )
                 : Self.naturalEndAction(
                     finished: finished,
-                    autoplay: model.autoplay,
                     offline: offlineItem != nil
                 )
             guard let action else { return }
@@ -1344,22 +1363,48 @@ struct PlayerView: View {
         action.perform(
             dismiss: { finishPlayback() },
             findNext: {
-                findingNext = true
                 nextEpisodeTask?.cancel()
-                nextEpisodeTask = Task {
-                    let next: PlayContext?
-                    if itemDurationMs != nil {
-                        next = await model.nextAudiobookPart(itemId: itemId, after: fileId)
-                    } else {
-                        next = await model.nextEpisode(after: itemId)
+                if itemDurationMs != nil {
+                    findingNext = true
+                    nextEpisodeTask = Task {
+                        let next = await model.nextAudiobookPart(itemId: itemId, after: fileId)
+                        guard !Task.isCancelled, !lifecycle.isTearingDown else { return }
+                        findingNext = false
+                        guard let next, let onPlayNext else {
+                            finishPlayback()
+                            return
+                        }
+                        finishPlayback(continuingPlayback: true) { onPlayNext(next) }
                     }
+                    return
+                }
+                // An episode raises the Up next card whatever the autoplay
+                // setting, which decides only whether its countdown runs. The
+                // lookup shows its spinner only to someone who asked for
+                // autoplay; anything with no next episode closes as before.
+                // In Picture in Picture the card cannot be seen, so with
+                // autoplay on and a playable next episode the player goes
+                // straight on, as it always did; otherwise the card waits
+                // over the ended player for the person's return.
+                findingNext = model.autoplay
+                nextEpisodeTask = Task {
+                    let next = onPlayNext == nil ? nil : await model.upNextTarget(after: itemId)
                     guard !Task.isCancelled, !lifecycle.isTearingDown else { return }
                     findingNext = false
-                    guard let next, let onPlayNext else {
+                    guard let next else {
                         finishPlayback()
                         return
                     }
-                    finishPlayback(continuingPlayback: true) { onPlayNext(next) }
+                    // Seeking back during the lookup made it play again.
+                    guard controller.finished else { return }
+                    if Self.upNextArrival(pictureInPicture: pictureInPicture.isActive, autoplay: model.autoplay,
+                                          playable: next.facts.playable) == .playNow,
+                       let context = next.context, let onPlayNext {
+                        finishPlayback(continuingPlayback: true) { onPlayNext(context) }
+                        return
+                    }
+                    hideControls()
+                    upNext = next
                 }
             }
         )
@@ -1509,6 +1554,7 @@ struct PlayerView: View {
                 || controller.isPlaybackBlocked
                 || controller.isChangingStream
                 || findingNext
+                || upNext != nil
                 // Every surface the presenter is drawing, not only the strip.
                 // `playbackBannerMessage` used to answer for the indicator too,
                 // by accident; now that it answers only for the banner, the
@@ -1562,13 +1608,26 @@ struct PlayerView: View {
             && !failed && !infoOpen && !previewPending && !tearingDown
     }
 
+    /// An online episode looks for what comes next and raises the Up next
+    /// card (whose countdown runs only with autoplay on); offline playback
+    /// has no next to fetch.
     static func naturalEndAction(
         finished: Bool,
-        autoplay: Bool,
         offline: Bool
     ) -> PlayerNaturalEndAction? {
         guard finished else { return nil }
-        return autoplay && !offline ? .findNext : .dismiss
+        return offline ? .dismiss : .findNext
+    }
+
+    enum UpNextArrival: Equatable { case playNow, showCard }
+
+    /// What an episode's end does once its next episode is found. In
+    /// Picture in Picture nobody can see the card, so autoplay with a
+    /// playable file plays it at once, as before the card existed. Every
+    /// other case raises the card: on screen, or waiting for the person's
+    /// return from PiP (autoplay off, or nothing playable yet).
+    static func upNextArrival(pictureInPicture: Bool, autoplay: Bool, playable: Bool) -> UpNextArrival {
+        pictureInPicture && autoplay && playable ? .playNow : .showCard
     }
 
     static func audiobookNaturalEndAction(
@@ -1609,6 +1668,7 @@ struct PlayerView: View {
         showStats = false
         stripPinned = false
         findingNext = false
+        upNext = nil
         isScrubbing = false
         pendingMs = nil
         #if os(iOS)
@@ -1671,7 +1731,7 @@ struct PlayerView: View {
         focusedControl = nil
         Task { @MainActor in
             await Task.yield()
-            if !controlsVisible { focusedControl = .reveal }
+            if !controlsVisible && upNext == nil { focusedControl = .reveal }
         }
         #endif
     }
@@ -1858,6 +1918,10 @@ struct PlayerView: View {
         // which covers the picture but asks the viewer nothing
         // (PLAYBACK-SURFACE-CONTRACT.md §4).
         if controller.isPlaybackBlocked { return .failed }
+        // The Up next card owns the screen: the chrome stays hidden under it,
+        // so Back leaves the player (the card's Close) and nothing reveals
+        // the transport behind it.
+        if upNext != nil { return .hidden }
         if remoteTrackMenu != nil { return .menu }
         // Contract §2.2 orders the precedence scrub → menu → info. A pending
         // position is the most local thing on screen: on the phone the slider
@@ -1895,6 +1959,12 @@ struct PlayerView: View {
             repeatCount = 0
         }
         #endif
+        // The Up next card owns the ended player: Back leaves it (as Close),
+        // and play/pause or a skip key never restarts the stream behind it.
+        if upNext != nil {
+            if outcome == .exit || outcome == .returnBrowser { finishPlayback() }
+            return true
+        }
         switch outcome {
         case .reveal:
             #if os(tvOS)
