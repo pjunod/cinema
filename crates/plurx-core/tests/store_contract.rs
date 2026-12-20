@@ -24335,6 +24335,19 @@ async fn in_band_only_dolby_vision_loads_from_the_probe_graft_on_every_backend()
         };
         assert!(read(sampled).await.dolby_vision.in_band_only, "{backend}");
         assert!(!read(plain).await.dolby_vision.in_band_only, "{backend}");
+        // The planning snapshot, which every Local and shared start plans
+        // from, carries the same fact.
+        for (id, expected) in [(sampled, true), (plain, false)] {
+            let planned = store
+                .playback_planning_snapshot(id, &[])
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: planning read: {error}"))
+                .unwrap_or_else(|| panic!("{backend}: planning snapshot"));
+            assert_eq!(
+                planned.file.dolby_vision.in_band_only, expected,
+                "{backend}: planning snapshot"
+            );
+        }
 
         store
             .set_file_dolby_vision(
