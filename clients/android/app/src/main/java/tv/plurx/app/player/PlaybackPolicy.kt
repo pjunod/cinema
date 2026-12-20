@@ -202,8 +202,10 @@ internal fun audioSinkFailure(errorCode: Int): AudioSinkFailure = when (errorCod
  * rescue are the whole budget.
  *
  * [untunneledRetryAvailable] is [TunnelingRecovery.blamesSinkFailure]: the
- * track failed to open or write while tunnelling was requested and has not
- * been shown to work. The same media untunnelled comes before a transcode,
+ * track failed to open or write while its selection ran tunnelled and
+ * tunnelling has not been shown to work for that kind of sound, or the open
+ * began tunnelled before a known refusal was applied. The same media
+ * untunnelled comes before a transcode,
  * which would replace sound the device can play. The retry turns tunnelling
  * off, so the failure that follows it takes the rest of the ladder; it can
  * come again only after a track of the other kind has turned tunnelling back

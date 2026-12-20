@@ -20,6 +20,35 @@ internal enum class AudioPathKind(val wire: String) {
 /** How a tunnelled start failed. A frozen clock is stronger evidence than a track that would not open. */
 internal enum class TunnelingEvidence(val wire: String) { Stall("stall"), SinkFailure("sink") }
 
+/** What a sound track that failed to open or write says about tunnelling. */
+internal enum class SinkBlame {
+    /** Not tunnelling's doing, as far as this playback can tell. */
+    None,
+
+    /** A tunnelled open failed: play untunnelled, and that playing is evidence. */
+    Tunneled,
+
+    /**
+     * The open that failed began tunnelled, before a refusal already known
+     * was applied to it. Open again; the refusal is in place and there is
+     * nothing to prove.
+     */
+    Overtaken,
+}
+
+/** One sound or picture renderer's selected tracks, as the track selector mapped them. */
+internal data class RendererTunneling(val sound: Boolean, val supported: Boolean)
+
+/**
+ * Whether Media3 runs a selection tunnelled when asked to. Its rule
+ * (`DefaultTrackSelector`): exactly one sound renderer and exactly one
+ * picture renderer have a selection whose every track supports tunnelling.
+ * A request alone is not tunnelling: a picture decoder without the feature
+ * leaves the whole playback untunnelled.
+ */
+internal fun tunnelingInEffect(selected: List<RendererTunneling>): Boolean =
+    selected.count { it.sound && it.supported } == 1 && selected.count { !it.sound && it.supported } == 1
+
 /**
  * A tunnelled sound track counts as stalled only with this much media already
  * buffered past the playhead: enough that sound should have started, so the
@@ -51,8 +80,8 @@ internal const val TUNNELED_START_PROGRESS_MS = 1_000L
  *
  * * a tunnelled sound track opened and the playhead never moved a second past
  *   that point, with media in hand ([blamesStall]); or
- * * the sound track failed to open or write while tunnelling was requested
- *   ([blamesSinkFailure]).
+ * * the sound track failed to open or write while its selection was running
+ *   tunnelled ([blamesSinkFailure]).
  *
  * Either is ignored for a kind of sound whose tunnelled playhead has already
  * moved in this playback: tunnelling worked, so the fault is something else
@@ -74,6 +103,8 @@ internal const val TUNNELED_START_PROGRESS_MS = 1_000L
 internal class TunnelingRecovery(
     private val remembered: () -> Set<AudioPathKind>,
     private val proved: (AudioPathKind, TunnelingEvidence) -> Unit,
+    /** A tunnelled playhead of this kind moved: tunnelling works for it here. */
+    private val worked: (AudioPathKind) -> Unit = {},
 ) {
     private class Track(
         val owner: Any,
@@ -88,6 +119,15 @@ internal class TunnelingRecovery(
     private var track: Track? = null
     private var awaitingProof: Pair<AudioPathKind, TunnelingEvidence>? = null
 
+    /** A player's current selection, and whether it runs tunnelled when asked to (null: not known). */
+    private var selection: Pair<Any, Boolean?>? = null
+
+    /** The player whose request was turned off at track selection and whose sound track has not opened since. */
+    private var withheldBeforeOpen: Any? = null
+
+    /** The kinds tunnelling was turned off for. It is turned back on only for another kind. */
+    private val withheldFor = mutableSetOf<AudioPathKind>()
+
     /** Whether this playback will not tunnel [kind]: refused here, or remembered for the device. */
     fun refuses(kind: AudioPathKind): Boolean = kind in refusedHere || kind in remembered()
 
@@ -101,8 +141,20 @@ internal class TunnelingRecovery(
      * device with a remembered refusal would fail and reopen on every title.
      * A wrong prediction is put right by [trackOpened].
      */
-    fun anticipates(kind: AudioPathKind, selectorTunneling: Boolean): Boolean =
-        selectorTunneling && refuses(kind)
+    fun anticipates(owner: Any, kind: AudioPathKind, selectorTunneling: Boolean): Boolean {
+        if (!selectorTunneling || !refuses(kind)) return false
+        withheldBeforeOpen = owner
+        withheldFor += kind
+        return true
+    }
+
+    /**
+     * [owner]'s tracks were selected. [tunneled] is [tunnelingInEffect] for
+     * them while tunnelling is requested, or null when that is not known.
+     */
+    fun tracksSelected(owner: Any, tunneled: Boolean?) {
+        selection = owner to tunneled
+    }
 
     /**
      * [owner] opened a sound track. Returns the tunnelling its track selector
@@ -111,7 +163,10 @@ internal class TunnelingRecovery(
      * [selectorTunneling] is what the selector requests now, and [withheld]
      * whether the controller turned it off on this player. Tunnelling is
      * turned back on only where it was turned off: a prepared successor is
-     * untunnelled by construction and must stay so.
+     * untunnelled by construction and must stay so. And only for a kind other
+     * than the ones it was turned off for: [remembered] is read per output
+     * route, and a route that reads differently for a moment (a cable being
+     * replugged) must not undo a refusal for the kind that is playing.
      */
     fun trackOpened(
         owner: Any,
@@ -122,9 +177,16 @@ internal class TunnelingRecovery(
         withheld: Boolean,
     ): Boolean? {
         track = Track(owner, kind, tunneled, positionMs)
+        if (withheldBeforeOpen === owner) withheldBeforeOpen = null
         return when {
-            selectorTunneling && refuses(kind) -> false
-            !selectorTunneling && withheld && !refuses(kind) -> true
+            selectorTunneling && refuses(kind) -> {
+                withheldFor += kind
+                false
+            }
+            !selectorTunneling && withheld && kind !in withheldFor && !refuses(kind) -> {
+                withheldFor.clear()
+                true
+            }
             else -> null
         }
     }
@@ -136,7 +198,7 @@ internal class TunnelingRecovery(
         if (positionMs - current.openedAtMs < TUNNELED_START_PROGRESS_MS) return
         current.moved = true
         if (current.tunneled) {
-            proven += current.kind
+            if (proven.add(current.kind)) worked(current.kind)
             return
         }
         val (kind, evidence) = awaitingProof ?: return
@@ -159,12 +221,28 @@ internal class TunnelingRecovery(
     }
 
     /**
-     * Whether a sound track that failed to open or write may be tunnelling's
-     * doing. [kind] is read from the failure. A failure that does not say is
-     * blamed only while no tunnelled playhead has moved at all.
+     * Whether [owner]'s sound track that failed to open or write may be
+     * tunnelling's doing. [kind] is read from the failure. A failure that
+     * does not say is blamed only while no tunnelled playhead has moved at
+     * all.
+     *
+     * A request is not enough: the failed open has to have been tunnelled
+     * ([tracksSelected]). Otherwise the untunnelled retry changes nothing,
+     * "cures" a passing fault by the time it takes, and that would be
+     * remembered as the device refusing.
+     *
+     * With tunnelling no longer requested, the failure is still tunnelling's
+     * when the request was turned off at track selection and no track has
+     * opened since: the open that failed was already under way.
      */
-    fun blamesSinkFailure(selectorTunneling: Boolean, kind: AudioPathKind?): Boolean =
-        selectorTunneling && if (kind == null) proven.isEmpty() else kind !in proven
+    fun blamesSinkFailure(owner: Any, selectorTunneling: Boolean, kind: AudioPathKind?): SinkBlame {
+        if (!selectorTunneling) {
+            return if (withheldBeforeOpen === owner) SinkBlame.Overtaken else SinkBlame.None
+        }
+        val tunneled = selection?.takeIf { it.first === owner }?.second ?: true
+        val unproven = if (kind == null) proven.isEmpty() else kind !in proven
+        return if (tunneled && unproven) SinkBlame.Tunneled else SinkBlame.None
+    }
 
     /**
      * Stop tunnelling [kind] for this playback; the caller turns the selector
@@ -180,16 +258,20 @@ internal class TunnelingRecovery(
             refusedHere += kind
             awaitingProof = kind to evidence
         }
+        withheldFor += kind?.let(::listOf) ?: AudioPathKind.entries
         track = null
     }
 
     /**
-     * The media was reopened. The old sound track is gone with its timeline.
-     * Any reopen but the untunnelled retry itself ends the wait for proof:
-     * what plays next (a transcode, another track) is not the same sound.
+     * A playback attempt began: the media was reopened, or the viewer moved
+     * the playhead. The old sound track is gone with its timeline. Any
+     * attempt but the untunnelled retry itself ends the wait for proof: what
+     * plays next (a transcode, a lower rung, another position) is not the
+     * retry playing.
      */
     fun reopened(untunneledRetry: Boolean) {
         track = null
+        withheldBeforeOpen = null
         if (!untunneledRetry) awaitingProof = null
     }
 
@@ -209,8 +291,10 @@ internal class TunnelingRecovery(
  *   (HDMI, Bluetooth, the device's own speaker).
  * * A frozen clock that the untunnelled retry cured is remembered at once. A
  *   track that would not open can be a passing fault (an output renegotiating
- *   after a display mode change), so that is remembered only the second time
- *   it is cured, on a later playback.
+ *   after a display mode change), which any reopen cures. That is remembered
+ *   only the second time it is cured, on a later playback, with no tunnelled
+ *   start of that kind of sound in between ([worked]): a device that tunnels
+ *   it between two failures does not refuse it.
  *
  * Reads come from memory: [load] fills it off the main thread.
  */
@@ -251,6 +335,14 @@ internal object TunnelingMemory {
             context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit().putString(entry, build).apply()
         }
         return remember
+    }
+
+    /** A tunnelled start of [kind] played on [route]: an earlier cured failure there was a passing fault. */
+    fun worked(context: Context, route: String, kind: AudioPathKind) {
+        val entry = key(SUSPECTED, kind, route)
+        if (entry !in entries) return
+        synchronized(this) { entries = entries - entry }
+        runCatching { context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit().remove(entry).apply() }
     }
 
     internal fun remembersAfter(evidence: TunnelingEvidence, suspectedBefore: Boolean): Boolean =

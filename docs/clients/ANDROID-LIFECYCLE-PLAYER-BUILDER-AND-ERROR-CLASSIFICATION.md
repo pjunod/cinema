@@ -291,28 +291,39 @@ Policy, each rule with its reason:
   per attach — the receiver that accepted E-AC-3 is now a TV speaker that
   does not, and the server can re-plan.
 - `untunneledRetryAvailable` with `InitFailed` / `WriteFailed` →
-  `UntunneledRetry` (added 2026-12-20): the track failed while tunnelling was
-  requested and no tunnelled playhead has moved in this playback for that kind
-  of sound (decoded, or passthrough). The selector's tunnelling is turned off
+  `UntunneledRetry` (added 2026-12-20): the track failed while its selection
+  was running tunnelled (requested, and Media3's own rule met: one sound and
+  one picture renderer that both support it) and no tunnelled playhead has
+  moved in this playback for that kind of sound (decoded, or passthrough). A
+  request alone is not blamed: an untunnelled retry of an open that was never
+  tunnelled changes nothing. The selector's tunnelling is turned off
   and the same media reopens at the same position, before any transcode. On a
   Ugoos AM9 Pro the tunnelled output cannot open or clock sound the app
   decodes, plays it untunnelled, and tunnels passthrough; a transcode would
   replace sound the device can play. The retry turns tunnelling off, so the
   failure that follows it takes the rest of this ladder. `TunnelingRecovery`
   (`player/TunnelingRecovery.kt`) holds the rules:
-  - The other form of the fault is answered in `onStall`: a tunnelled track
-    opened and the playhead never moved 1 s past that point, with 2 s of media
-    in hand. Media3's `onAudioPositionAdvancing` is not the evidence; it also
-    fires for a playhead that never moves.
+  - The other form of the fault is a tunnelled track that opened and whose
+    playhead never moved 1 s past that point, with 2 s of media in hand. It
+    is answered in `onStall`, and in `sampleTargetPresentationDeadline` for
+    an open that carries a destination (a seek, a track or quality change),
+    which the stall tracker does not watch; there the wait restarts without
+    spending the deadline's one recovery. Positions are read past a rolling
+    HLS window's offset. Media3's `onAudioPositionAdvancing` is not the
+    evidence; it also fires for a playhead that never moves.
   - A refusal lasts for the playback and is proved only when the untunnelled
-    reopen itself moves the playhead (not a transcode or another track opened
-    afterwards). A proved frozen clock is remembered at once; a track that
-    would not open is remembered the second time it is cured (`TunnelingMemory`,
+    reopen itself moves the playhead. Any other playback attempt in between
+    (`beginPlaybackAttempt`: a stall reopen, a lower rung, a seek, a
+    transcode) ends the wait for proof. A proved frozen clock is remembered
+    at once; a track that would not open is remembered the second time it is
+    cured, with no tunnelled start of that kind in between (`TunnelingMemory`,
     per system build and per audio route).
   - A remembered kind is withheld when the tracks are selected (predicted from
     the selected format and the output's passthrough support) and again when
-    the track opens (from the track). Tunnelling returns for the other kind,
-    so one retry per sound track is the bound, not one per playback; a re-plan
+    the track opens (from the track). A tunnelled open already under way
+    when it was withheld, and failing afterwards, is opened again once.
+    Tunnelling returns only for a kind other than the one withheld, so one
+    retry per sound track is the bound, not one per playback; a re-plan
     builds a new controller, which learns a not-yet-remembered refusal again.
   - No device name is read. Not yet verified on a device.
 - Otherwise `InitFailed` / `OffloadInitFailed` with `!transcodeRescueAlreadyUsed`

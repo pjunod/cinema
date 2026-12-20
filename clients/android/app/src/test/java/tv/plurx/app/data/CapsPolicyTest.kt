@@ -92,6 +92,16 @@ class CapsPolicyTest {
         // The largest rectangle is chosen by the same check, in the per-level
         // rule the probe hands its `supports` to.
         assertTrue(limits.contains("decoderLevelRectangles(sizes, ::supports, ::measuredRate)"))
+        // Asked for every level as it stands, straight after the helpers it
+        // is handed: a profile condition wrapped around the call (the fault
+        // this rule replaced) would sit between these lines.
+        assertTrue(limits.contains(
+            "                        // mapped profile.\n" +
+                "                        decoderLevelRectangles(sizes, ::supports, ::measuredRate)" +
+                ".forEachIndexed { index, (size, rate) ->\n" +
+                "                            add(limitFor(size, rate, faster = index > 0))\n" +
+                "                        }\n",
+        ))
         assertTrue(source.substringAfter("internal fun decoderLevelRectangles(").substringBefore("    internal fun ")
             .contains("supports(it, 30.0)"))
         assertTrue(limits.contains("admits(width, height, cadence)"))

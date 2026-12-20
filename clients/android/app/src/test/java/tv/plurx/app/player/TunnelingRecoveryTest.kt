@@ -16,7 +16,12 @@ class TunnelingRecoveryTest {
     private val proved = mutableListOf<Pair<AudioPathKind, TunnelingEvidence>>()
     private var remembered = emptySet<AudioPathKind>()
     private val player = Any()
-    private fun recovery() = TunnelingRecovery({ remembered }) { kind, evidence -> proved += kind to evidence }
+    private val worked = mutableListOf<AudioPathKind>()
+    private fun recovery() = TunnelingRecovery(
+        remembered = { remembered },
+        proved = { kind, evidence -> proved += kind to evidence },
+        worked = { worked += it },
+    )
 
     private fun TunnelingRecovery.opened(
         kind: AudioPathKind,
@@ -59,7 +64,7 @@ class TunnelingRecoveryTest {
     fun whatPlaysAfterAFailedRetryProvesNothing() {
         // The untunnelled retry fails too and a transcode is opened on the same player.
         val failedAgain = recovery()
-        assertTrue(failedAgain.blamesSinkFailure(selectorTunneling = true, kind = AudioPathKind.Decoded))
+        assertEquals(SinkBlame.Tunneled, failedAgain.blamesSinkFailure(player, true, AudioPathKind.Decoded))
         failedAgain.refuse(AudioPathKind.Decoded, TunnelingEvidence.SinkFailure)
         failedAgain.reopened(untunneledRetry = true)
         failedAgain.abandonProof()
@@ -112,7 +117,7 @@ class TunnelingRecoveryTest {
         tunneling.reopened(untunneledRetry = false)
         tunneling.opened(AudioPathKind.Passthrough, tunneled = true, at = 0)
         assertNull(tunneling.blamesStall(player, true, 0, 30_000))
-        assertFalse(tunneling.blamesSinkFailure(selectorTunneling = true, kind = AudioPathKind.Passthrough))
+        assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, true, AudioPathKind.Passthrough))
         assertTrue(proved.isEmpty())
     }
 
@@ -124,7 +129,7 @@ class TunnelingRecoveryTest {
         tunneling.reopened(untunneledRetry = false)
         assertNull(tunneling.blamesStall(player, true, 0, 30_000))
         tunneling.progress(player, 5_000, playing = true)
-        assertTrue(tunneling.blamesSinkFailure(selectorTunneling = true, kind = AudioPathKind.Decoded))
+        assertEquals(SinkBlame.Tunneled, tunneling.blamesSinkFailure(player, true, AudioPathKind.Decoded))
     }
 
     @Test
@@ -134,9 +139,9 @@ class TunnelingRecoveryTest {
         assertTrue(tunneling.refusesAny())
         // When the tracks are selected: a track that could never open tunnelled
         // (mono on the box) is not made to fail first.
-        assertTrue(tunneling.anticipates(AudioPathKind.Decoded, selectorTunneling = true))
-        assertFalse(tunneling.anticipates(AudioPathKind.Decoded, selectorTunneling = false))
-        assertFalse(tunneling.anticipates(AudioPathKind.Passthrough, selectorTunneling = true))
+        assertTrue(tunneling.anticipates(player, AudioPathKind.Decoded, selectorTunneling = true))
+        assertFalse(tunneling.anticipates(player, AudioPathKind.Decoded, selectorTunneling = false))
+        assertFalse(tunneling.anticipates(player, AudioPathKind.Passthrough, selectorTunneling = true))
         // When the track opens: passthrough is untouched; decoded sound that
         // was predicted wrongly and opened tunnelled is stopped.
         assertNull(tunneling.opened(AudioPathKind.Passthrough, tunneled = true))
@@ -154,16 +159,16 @@ class TunnelingRecoveryTest {
     fun aSoundTrackThatCannotOpenIsBlamedOnlyWhileTunnellingIsRequestedAndUnproven() {
         val tunneling = recovery()
         // Mono AAC on the box: the track never opened, so there is no track record.
-        assertTrue(tunneling.blamesSinkFailure(selectorTunneling = true, kind = AudioPathKind.Decoded))
-        assertFalse(tunneling.blamesSinkFailure(selectorTunneling = false, kind = AudioPathKind.Decoded))
+        assertEquals(SinkBlame.Tunneled, tunneling.blamesSinkFailure(player, true, AudioPathKind.Decoded))
+        assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, false, AudioPathKind.Decoded))
         // A failure that does not say what it carried is blamed while nothing has tunnelled.
-        assertTrue(tunneling.blamesSinkFailure(selectorTunneling = true, kind = null))
+        assertEquals(SinkBlame.Tunneled, tunneling.blamesSinkFailure(player, true, null))
         tunneling.opened(AudioPathKind.Passthrough, tunneled = true)
         tunneling.progress(player, 2_000, playing = true)
         // Passthrough has tunnelled: its failures, and unexplained ones, are not tunnelling's.
-        assertFalse(tunneling.blamesSinkFailure(selectorTunneling = true, kind = AudioPathKind.Passthrough))
-        assertFalse(tunneling.blamesSinkFailure(selectorTunneling = true, kind = null))
-        assertTrue(tunneling.blamesSinkFailure(selectorTunneling = true, kind = AudioPathKind.Decoded))
+        assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, true, AudioPathKind.Passthrough))
+        assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, true, null))
+        assertEquals(SinkBlame.Tunneled, tunneling.blamesSinkFailure(player, true, AudioPathKind.Decoded))
     }
 
     @Test
@@ -197,5 +202,112 @@ class TunnelingRecoveryTest {
         assertEquals("8-9", TunnelingMemory.routeKey(listOf(9, 8, 9)))
         assertEquals("unknown", TunnelingMemory.routeKey(null))
         assertEquals("unknown", TunnelingMemory.routeKey(emptyList()))
+    }
+
+    @Test
+    fun aFailedOpenIsBlamedOnTunnellingOnlyWhenItsSelectionRanTunnelled() {
+        // Media3 tunnels only when one sound and one picture renderer both
+        // can. A request alone is not tunnelling.
+        val sound = RendererTunneling(sound = true, supported = true)
+        val picture = RendererTunneling(sound = false, supported = true)
+        assertTrue(tunnelingInEffect(listOf(sound, picture)))
+        assertFalse(tunnelingInEffect(listOf(sound, picture.copy(supported = false))))
+        assertFalse(tunnelingInEffect(listOf(sound.copy(supported = false), picture)))
+        assertFalse(tunnelingInEffect(listOf(sound)))
+        assertFalse(tunnelingInEffect(listOf(sound, sound, picture)))
+        assertFalse(tunnelingInEffect(emptyList()))
+
+        val tunneling = recovery()
+        // A picture decoder without the feature: the open that failed was
+        // not tunnelled, so an untunnelled retry would change nothing and
+        // its "cure" would be remembered as this device refusing.
+        tunneling.tracksSelected(player, tunneled = false)
+        assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, true, AudioPathKind.Decoded))
+        assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, true, null))
+        tunneling.tracksSelected(player, tunneled = true)
+        assertEquals(SinkBlame.Tunneled, tunneling.blamesSinkFailure(player, true, AudioPathKind.Decoded))
+        // Not known, or known only for another player: the request is all there is to go by.
+        tunneling.tracksSelected(player, tunneled = null)
+        assertEquals(SinkBlame.Tunneled, tunneling.blamesSinkFailure(player, true, AudioPathKind.Decoded))
+        tunneling.tracksSelected(Any(), tunneled = false)
+        assertEquals(SinkBlame.Tunneled, tunneling.blamesSinkFailure(player, true, AudioPathKind.Decoded))
+    }
+
+    @Test
+    fun anOpenAlreadyUnderWayWhenAKnownRefusalWasAppliedIsOpenedAgainOnce() {
+        remembered = setOf(AudioPathKind.Decoded)
+        val tunneling = recovery()
+        assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, false, AudioPathKind.Decoded))
+        // The tracks are selected, the request is turned off, and the
+        // tunnelled open that had already begun fails afterwards.
+        assertTrue(tunneling.anticipates(player, AudioPathKind.Decoded, selectorTunneling = true))
+        assertEquals(SinkBlame.Overtaken, tunneling.blamesSinkFailure(player, false, AudioPathKind.Decoded))
+        assertEquals(SinkBlame.Overtaken, tunneling.blamesSinkFailure(player, false, null))
+        assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(Any(), false, AudioPathKind.Decoded))
+        // The reopen is untunnelled. Failing again is not tunnelling's doing.
+        tunneling.reopened(untunneledRetry = true)
+        assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, false, AudioPathKind.Decoded))
+        // Nor is a failure after a track did open untunnelled.
+        assertTrue(tunneling.anticipates(player, AudioPathKind.Decoded, selectorTunneling = true))
+        assertNull(tunneling.opened(AudioPathKind.Decoded, tunneled = false))
+        assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, false, AudioPathKind.Decoded))
+        assertTrue(proved.isEmpty())
+    }
+
+    @Test
+    fun tunnellingIsNotTurnedBackOnForTheKindItWasTurnedOffFor() {
+        remembered = setOf(AudioPathKind.Decoded)
+        val tunneling = recovery()
+        assertTrue(tunneling.anticipates(player, AudioPathKind.Decoded, selectorTunneling = true))
+        // The output route reads differently for a moment (a cable replugged),
+        // so nothing is remembered for it when the track opens.
+        remembered = emptySet()
+        assertNull(tunneling.opened(AudioPathKind.Decoded, tunneled = false))
+        // Another kind of sound is another matter.
+        assertEquals(true, tunneling.opened(AudioPathKind.Passthrough, tunneled = false, withheld = true))
+        // A kind this playback refused itself is held the same way.
+        val refusedHere = recovery()
+        refusedHere.refuse(AudioPathKind.Decoded, TunnelingEvidence.Stall)
+        refusedHere.reopened(untunneledRetry = true)
+        assertNull(refusedHere.opened(AudioPathKind.Decoded, tunneled = false))
+        assertEquals(true, refusedHere.opened(AudioPathKind.Passthrough, tunneled = false, withheld = true))
+    }
+
+    @Test
+    fun aTunnelledStartThatPlaysIsReportedOnceSoAnEarlierSuspicionCanBeDropped() {
+        val tunneling = recovery()
+        tunneling.opened(AudioPathKind.Passthrough, tunneled = true)
+        tunneling.progress(player, 500, playing = true)
+        assertTrue(worked.isEmpty())
+        tunneling.progress(player, 1_500, playing = true)
+        tunneling.reopened(untunneledRetry = false)
+        tunneling.opened(AudioPathKind.Passthrough, tunneled = true)
+        tunneling.progress(player, 5_000, playing = true)
+        assertEquals(listOf(AudioPathKind.Passthrough), worked)
+        // An untunnelled track playing says nothing about tunnelling.
+        tunneling.reopened(untunneledRetry = false)
+        tunneling.opened(AudioPathKind.Decoded, tunneled = false)
+        tunneling.progress(player, 9_000, playing = true)
+        assertEquals(listOf(AudioPathKind.Passthrough), worked)
+    }
+
+    @Test
+    fun theControllerAsksTheRuleWhereverAPlaybackAttemptBeginsOrADeadlineFires() {
+        val source = java.io.File("src/main/java/tv/plurx/app/player/Controller.kt").readText()
+        // Every open and seek begins an attempt, including the stream
+        // replacements that never reach `restartAt`.
+        val begin = source.substringAfter("private fun beginPlaybackAttempt(").substringBefore("\n    }\n")
+        assertTrue(begin.contains("tunneling.reopened(untunneledRetry = reason == UNTUNNELED_RETRY)"))
+        assertEquals(1, Regex("tunneling\\.reopened\\(").findAll(source).count())
+        // An open that carries a destination is watched by the presentation
+        // deadline, not the stall tracker; both ask.
+        val deadline = source.substringAfter("private fun sampleTargetPresentationDeadline()").substringBefore("\n    }\n")
+        assertTrue(deadline.contains("tunnelingBlamedForStall()"))
+        assertTrue(deadline.contains("targetPresentationDeadline.restartWait("))
+        assertTrue(source.substringAfter("private suspend fun onStall(").substringBefore("\n    }\n")
+            .contains("tunnelingBlamedForStall()"))
+        // Positions are read on one timeline, not a rolling window's.
+        assertFalse(source.contains("tunneling.progress(player, player.currentPosition"))
+        assertTrue(source.contains("tunneled = config.tunneling,\n            positionMs = tunnelingClockMs(),"))
     }
 }
