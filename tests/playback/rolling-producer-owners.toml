@@ -5176,6 +5176,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # removes the driver obligation; the test bounds it with its own deadline. It
 # decides nothing and owns no task, timer task or process.
 # chunk_01.rs 8 -> 18 (#2393 terminal producer verdict): deadlines and polling sleeps in the verdict tests. Test-only; no production timer.
+# Viewer AI subtitle quick wins (#2721): worker.rs extracts the existing loop wait into idle(), whose new wake test adds a test-only deadline (+1); subtitle_translation_tests.rs +1 test-only 5 ms sleep in the cue-lease reuse test. No production timer, task or process: http/subtitle_translation_tests.rs 1 -> 2, subtitle_translation_app/worker.rs 1 -> 2.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -5367,7 +5368,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd-http/src/http/stream.rs" = 2
 "crates/plurxd-http/src/http/stream/tests.rs" = 19
-"crates/plurxd-http/src/http/subtitle_translation_tests.rs" = 1
+"crates/plurxd-http/src/http/subtitle_translation_tests.rs" = 2
 "crates/plurxd-http/src/http/system.rs" = 1
 "crates/plurxd-http/src/http/system/tests.rs" = 2
 "crates/plurxd-http/src/http/tests.rs" = 38
@@ -5387,7 +5388,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/subtitle_downloads.rs" = 5
 "crates/plurxd-http/src/subtitle_translation/installer.rs" = 6
 "crates/plurxd-http/src/subtitle_translation_app/schedule.rs" = 1
-"crates/plurxd-http/src/subtitle_translation_app/worker.rs" = 1
+"crates/plurxd-http/src/subtitle_translation_app/worker.rs" = 2
 "crates/plurxd-http/src/subtitles/cluster_consumer_tests.rs" = 10
 "crates/plurxd-http/src/telemetry/tests.rs" = 3
 "crates/plurxd-media-core/src/availability.rs" = 2
