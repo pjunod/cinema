@@ -326,14 +326,17 @@ fn first_emitted_source_time(source: &std::path::Path, requested: f64, format_st
         .lines()
         .find_map(|line| line.strip_prefix("#tb 0:"))
         .and_then(|tb| tb.trim().split_once('/'))
-        .map(|(num, den)| (num.parse::<f64>().unwrap(), den.parse::<f64>().unwrap()))
         .expect("framecrc time base");
+    let num: f64 = num.parse().expect("framecrc time base numerator");
+    let den: f64 = den.parse().expect("framecrc time base denominator");
     let dts: f64 = stdout
         .lines()
         .find(|line| !line.starts_with('#'))
         .and_then(|row| row.split(',').nth(1))
-        .map(|dts| dts.trim().parse().unwrap())
-        .expect("a copied frame");
+        .expect("a copied frame")
+        .trim()
+        .parse()
+        .expect("framecrc decode timestamp");
     dts * num / den - format_start
 }
 
