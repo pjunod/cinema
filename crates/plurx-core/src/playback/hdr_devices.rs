@@ -25,12 +25,14 @@ use crate::store::playback_device_caps::MAX_STORED_DEVICE_CAPS_BYTES;
 /// learned limit keeps the identity it matches on and the time its retest
 /// clock runs from. The system-on-chip name is a diagnostic too, but it is
 /// fixed for the life of the device, so it stays and the device list can
-/// name the silicon.
+/// name the silicon. It is text a signed-in client chose and an operator's
+/// tool will show, so the record keeps a short printable form of it.
 pub fn stored_caps(caps: &DeviceCaps) -> DeviceCaps {
     let mut caps = caps.clone();
     if let Some(client) = caps.client.as_mut() {
         client.build.clear();
         client.ua.clear();
+        client.soc = stored_soc(&client.soc);
     }
     if let Some(display) = caps.display.as_mut() {
         display.max_nits = display.hdr10_target_bucket().map(i64::from);
@@ -45,6 +47,19 @@ pub fn stored_caps(caps: &DeviceCaps) -> DeviceCaps {
         };
     }
     caps
+}
+
+/// The longest chip name a device record keeps; real ones are a vendor and a
+/// part number.
+const MAX_STORED_SOC_CHARS: usize = 64;
+
+fn stored_soc(soc: &str) -> String {
+    let printable: String = soc
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_STORED_SOC_CHARS)
+        .collect();
+    printable.trim().to_owned()
 }
 
 /// The stored form of `caps`, or `None` when even that is larger than a
@@ -225,6 +240,35 @@ mod tests {
         // Profiles claimed by the decoder mean nothing on a panel without DV.
         let sdr_panel = device_hdr(&caps(&[5, 8], false, false, &[Transfer::Sdr]));
         assert!(!sdr_panel.dolby_vision && !sdr_panel.fel && !sdr_panel.hdr10);
+    }
+
+    #[test]
+    fn the_chip_name_is_kept_short_and_printable_and_only_when_named() {
+        let named = |soc: &str| {
+            let mut caps = caps(&[8], true, true, &[Transfer::Pq]);
+            caps.client = Some(crate::playback::caps::ClientInfo {
+                kind: "android".into(),
+                soc: soc.into(),
+                ..Default::default()
+            });
+            caps
+        };
+        let soc = |caps: &DeviceCaps| stored_caps(caps).client.expect("client").soc;
+        assert_eq!(soc(&named("Vendor X1")), "Vendor X1");
+        assert_eq!(
+            soc(&named(" Vendor\n\u{1b}[31m X1\u{7f} ")),
+            "Vendor[31m X1"
+        );
+        assert_eq!(soc(&named(&"x".repeat(5000))).chars().count(), 64);
+        // A client that names no chip sends no field and stores none, so a
+        // record written before the field existed is the same text.
+        let unnamed = stored_caps_json(&named("")).expect("stored");
+        assert!(!unnamed.contains("soc"), "{unnamed}");
+        assert_ne!(
+            stored_caps_json(&named("Vendor X1")),
+            stored_caps_json(&named("Vendor X2")),
+            "another chip is another record"
+        );
     }
 
     #[test]

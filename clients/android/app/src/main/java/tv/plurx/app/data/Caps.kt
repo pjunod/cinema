@@ -25,6 +25,8 @@ import tv.plurx.app.BuildConfig
 
 internal data class CapabilitySnapshot(
     val legacyQuery: Map<String, String>,
+    /** Probe evidence the server only logs; it rides every decision's query. */
+    val diagnostics: Map<String, String>,
     val document: DeviceCaps,
     val audioOutputRoute: AudioOutputRoute?,
 )
@@ -152,6 +154,7 @@ object Caps {
         )
         return CapabilitySnapshot(
             legacyQuery = result,
+            diagnostics = diagnostics,
             audioOutputRoute = audioOutputRoute(context),
             document = capsDocument(
                 video = video,
