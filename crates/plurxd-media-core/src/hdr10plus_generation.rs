@@ -171,9 +171,10 @@ pub(crate) fn device_backing_off(device: u64) -> bool {
 }
 
 /// A title file's identity as the walk fences it (size, mtime in seconds,
-/// as `scan::file_stat` reads them) and the device it is on.
+/// as `scan::file_stat` reads them) and the device it is on. Windows reports
+/// no stable device number through std, so there every title is on device 0:
+/// a saturated disk then holds back every title, never too few.
 pub(crate) async fn title_identity(path: &Path) -> std::io::Result<((i64, i64), u64)> {
-    use std::os::unix::fs::MetadataExt;
     let meta = tokio::fs::metadata(path).await?;
     let mtime = meta
         .modified()
@@ -181,7 +182,11 @@ pub(crate) async fn title_identity(path: &Path) -> std::io::Result<((i64, i64), 
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    Ok(((meta.len() as i64, mtime), meta.dev()))
+    #[cfg(unix)]
+    let device = std::os::unix::fs::MetadataExt::dev(&meta);
+    #[cfg(not(unix))]
+    let device = 0;
+    Ok(((meta.len() as i64, mtime), device))
 }
 
 /// A decode that delivers no frame for this long has stalled.
