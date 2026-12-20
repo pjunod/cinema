@@ -1886,7 +1886,38 @@ fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
     // the bootstrap list once and is never refreshed, so a coordinator that has
     // since admitted a peer still reads as a lone voter and would rebuild
     // one-node Raft metadata that silently ejects it.
-    let admitted_peers = admitted_peer_count(&active, identity.raft_id)?;
+    //
+    // A missing state machine says nothing about peers, and leaves nothing for
+    // this rebuild to preserve. Hiqlite's auto-heal deletes the database when
+    // it finds its own lock and a crash can land before the rebuild writes it
+    // back, so the next boot finds the lock and no database. Reading that as
+    // "no admitted peers" sent a voter of a live cluster down the sole-voter
+    // snapshot below, which cannot open the missing file and failed every boot.
+    // Hiqlite's own recovery for an absent database restores the latest local
+    // snapshot and catches up from the cluster; that is the only recovery
+    // there is, for a sole voter as much as for a voter with peers.
+    let Some(admitted_peers) = admitted_peer_count(&active, identity.raft_id)? else {
+        if address_changed {
+            return Err(StoreError::Migration(format!(
+                "cluster.advertise_host changed, but the state machine database {} is missing, \
+                 so there is no committed membership to carry to the new address; start once \
+                 with the previous advertise_host so the node recovers from its snapshot and \
+                 the cluster, then change the address",
+                active
+                    .join("state_machine")
+                    .join("db")
+                    .join(HIQLITE_DATABASE_FILENAME)
+                    .display()
+            )));
+        }
+        tracing::warn!(
+            "the state machine database is missing after an ungraceful shutdown; recovering \
+             from the latest local snapshot and catching up from the cluster; during the \
+             first rollout of this recovery fix, update every voter before restarting a \
+             crash-recovering majority because an old leader retains the old sender deadline"
+        );
+        return Ok(());
+    };
     if admitted_peers > 0 {
         if address_changed {
             return Err(StoreError::Migration(format!(
@@ -1991,14 +2022,17 @@ fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
 /// before answering the joining node, and `remove_voter` tombstones it with
 /// `removed_at`. A store activated before the membership schema existed has no
 /// such table, which means no peer was ever admitted.
+///
+/// `None` means the state machine database is absent: the count is unknown,
+/// not zero, and the caller must not treat the node as a sole voter.
 #[cfg(feature = "hiqlite-store")]
-fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<u64, StoreError> {
+fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<Option<u64>, StoreError> {
     let database = active
         .join("state_machine")
         .join("db")
         .join(HIQLITE_DATABASE_FILENAME);
     if !path_exists(&database)? {
-        return Ok(0);
+        return Ok(None);
     }
     let connection = Connection::open_with_flags(
         &database,
@@ -2020,7 +2054,7 @@ fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<u64, StoreError> {
             StoreError::Migration(format!("inspecting replicated membership schema: {error}"))
         })?;
     if table_exists == 0 {
-        return Ok(0);
+        return Ok(Some(0));
     }
     let peers = connection
         .query_row(
@@ -2031,7 +2065,7 @@ fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<u64, StoreError> {
         .map_err(|error| {
             StoreError::Migration(format!("reading replicated cluster node records: {error}"))
         })?;
-    Ok(peers.max(0) as u64)
+    Ok(Some(peers.max(0) as u64))
 }
 
 #[cfg(feature = "hiqlite-store")]
