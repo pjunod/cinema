@@ -311,6 +311,17 @@ Policy, each rule with its reason:
     spending the deadline's one recovery. Positions are read past a rolling
     HLS window's offset. Media3's `onAudioPositionAdvancing` is not the
     evidence; it also fires for a playhead that never moves.
+  - A failed open does not always become a failed playback. Media3 reports
+    it (`onAudioSinkError`), retries for about 0.1 s and then throws; on the
+    AM9 Pro that retry often never came and the player buffered for good. An
+    open still failing 500 ms after the report, with no track opened and no
+    attempt begun since (`openStillFailing`), is handed to this same ladder
+    as `ERROR_CODE_AUDIO_TRACK_INIT_FAILED`, tunnelled or not.
+  - None of this ran before 2026-12-20: the sink listener wrapper in
+    `PreparedFrameRenderersFactory` was a Kotlin `by` delegation, which
+    forwards only abstract members, and dropped the eight notices Media3
+    declares as Java default methods (track opened, sink error, position
+    advancing, …). `forwardingSinkListener` writes all twelve out.
   - A refusal lasts for the playback and is proved only when the untunnelled
     reopen itself moves the playhead. Any other playback attempt in between
     (`beginPlaybackAttempt`: a stall reopen, a lower rung, a seek, a

@@ -314,6 +314,10 @@ class Controller internal constructor(
                 audioTrackOutputs.released(pipeline, audioTrackConfig.output())
             }
 
+            override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) {
+                if (pipeline === player) noteSoundTrackOpenFailing(audioSinkError)
+            }
+
             override fun onPlayerReleased(eventTime: AnalyticsListener.EventTime) {
                 audioTrackOutputs.forget(pipeline)
             }
@@ -1025,6 +1029,33 @@ class Controller internal constructor(
             message = "Tunnelled playback requested again for this kind of sound.",
             detail = "action=restore kind=${kind.wire}",
         )
+    }
+
+    /**
+     * Media3 reported a sound track that would not open and is trying again.
+     * Its own outcome comes first: the retry opening the track, or the
+     * playback failing, which [handleAudioSinkFailure] answers. When neither
+     * has happened after [SOUND_OPEN_RETRY_GRACE_MS] the open is stuck as
+     * reported, and it is answered as the failed playback it would have
+     * become: untunnelled when tunnelling is to blame, otherwise the same
+     * route check, transcode rescue or stop.
+     */
+    private fun noteSoundTrackOpenFailing(error: Exception) {
+        val failed = error as? AudioSink.InitializationException ?: return
+        val owner = player
+        val ticket = tunneling.openFailing(owner)
+        scope.launch {
+            delay(SOUND_OPEN_RETRY_GRACE_MS)
+            if (owner !== player || !tunneling.openStillFailing(owner, ticket)) return@launch
+            handleAudioSinkFailure(
+                PlaybackException(
+                    "A sound track failed to open and was not tried again.",
+                    failed,
+                    PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+                ),
+                refusal = null,
+            )
+        }
     }
 
     /** The same media at the same position, without tunnelling: before any transcode. */

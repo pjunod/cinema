@@ -65,6 +65,16 @@ internal const val TUNNELED_START_MEDIA_IN_HAND_MS = 2_000L
 internal const val TUNNELED_START_PROGRESS_MS = 1_000L
 
 /**
+ * How long a sound track that failed to open is left to Media3 before the
+ * failure is taken as it stands. Media3 reports the first failed open, tries
+ * again for about a tenth of a second and then fails the playback, which the
+ * controller already handles. On a Ugoos AM9 Pro (2026-12-20) a tunnelled
+ * mono track failed to open and, two times in three, that second try never
+ * came: the player sat buffering with nothing to wait for.
+ */
+internal const val SOUND_OPEN_RETRY_GRACE_MS = 500L
+
+/**
  * Tunnelled playback that cannot start falls back to ordinary playback.
  *
  * In tunnelled playback the device's audio output is the clock the picture
@@ -81,7 +91,8 @@ internal const val TUNNELED_START_PROGRESS_MS = 1_000L
  * * a tunnelled sound track opened and the playhead never moved a second past
  *   that point, with media in hand ([blamesStall]); or
  * * the sound track failed to open or write while its selection was running
- *   tunnelled ([blamesSinkFailure]).
+ *   tunnelled ([blamesSinkFailure]): as a failed playback, or as a failed
+ *   open that Media3 reported and then left where it was ([openStillFailing]).
  *
  * Either is ignored for a kind of sound whose tunnelled playhead has already
  * moved in this playback: tunnelling worked, so the fault is something else
@@ -127,6 +138,25 @@ internal class TunnelingRecovery(
 
     /** The kinds tunnelling was turned off for. It is turned back on only for another kind. */
     private val withheldFor = mutableSetOf<AudioPathKind>()
+
+    /** The player whose sound track was reported as failing to open, and the ticket for that report. */
+    private var failingOpen: Pair<Any, Any>? = null
+
+    /**
+     * Media3 reported that [owner]'s sound track failed to open and is trying
+     * again. Returns the ticket to ask [openStillFailing] with once Media3 has
+     * had its time ([SOUND_OPEN_RETRY_GRACE_MS]).
+     */
+    fun openFailing(owner: Any): Any = Any().also { failingOpen = owner to it }
+
+    /**
+     * Whether the open reported under [ticket] is still where it was: no
+     * sound track has opened on [owner] and no playback attempt has begun
+     * since. Media3's own retry succeeding, its failing the playback, a
+     * reopen and a seek all answer no; the failure then belongs to them.
+     */
+    fun openStillFailing(owner: Any, ticket: Any): Boolean =
+        failingOpen?.let { it.first === owner && it.second === ticket } == true
 
     /** Whether this playback will not tunnel [kind]: refused here, or remembered for the device. */
     fun refuses(kind: AudioPathKind): Boolean = kind in refusedHere || kind in remembered()
@@ -177,6 +207,7 @@ internal class TunnelingRecovery(
         withheld: Boolean,
     ): Boolean? {
         track = Track(owner, kind, tunneled, positionMs)
+        failingOpen = null
         if (withheldBeforeOpen === owner) withheldBeforeOpen = null
         return when {
             selectorTunneling && refuses(kind) -> {
@@ -260,6 +291,7 @@ internal class TunnelingRecovery(
         }
         withheldFor += kind?.let(::listOf) ?: AudioPathKind.entries
         track = null
+        failingOpen = null
     }
 
     /**
@@ -271,6 +303,7 @@ internal class TunnelingRecovery(
      */
     fun reopened(untunneledRetry: Boolean) {
         track = null
+        failingOpen = null
         withheldBeforeOpen = null
         if (!untunneledRetry) awaitingProof = null
     }

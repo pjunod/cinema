@@ -10,7 +10,8 @@ import org.junit.Test
  * The cases are what a Ugoos AM9 Pro did on 2026-12-20: tunnelled playback
  * with sound the app decodes froze with the playhead at the start (stereo,
  * 5.1) or could not open its track (mono); untunnelled it played, and
- * tunnelled passthrough played.
+ * tunnelled passthrough played. A second sitting that evening added the
+ * mono track whose failed open Media3 reported once and never retried.
  */
 class TunnelingRecoveryTest {
     private val proved = mutableListOf<Pair<AudioPathKind, TunnelingEvidence>>()
@@ -293,6 +294,49 @@ class TunnelingRecoveryTest {
         tunneling.opened(AudioPathKind.Decoded, tunneled = false)
         tunneling.progress(player, 9_000, playing = true)
         assertEquals(listOf(AudioPathKind.Passthrough), worked)
+    }
+
+    @Test
+    fun aFailedOpenIsStillFailingUntilATrackOpensOrAnAttemptBegins() {
+        // What the box did with a mono track, two times in three: Media3
+        // reported the failed open once and never tried again.
+        val tunneling = recovery()
+        val ticket = tunneling.openFailing(player)
+        assertTrue(tunneling.openStillFailing(player, ticket))
+        assertFalse("another player's open", tunneling.openStillFailing(Any(), ticket))
+        // Media3's own retry opened the track: the failure was a passing one.
+        tunneling.opened(AudioPathKind.Decoded, tunneled = true)
+        assertFalse(tunneling.openStillFailing(player, ticket))
+        // A later report replaces an earlier one.
+        val earlier = tunneling.openFailing(player)
+        val later = tunneling.openFailing(player)
+        assertFalse(tunneling.openStillFailing(player, earlier))
+        assertTrue(tunneling.openStillFailing(player, later))
+        // A reopen or a seek begins another attempt; the failure was the old one's.
+        tunneling.reopened(untunneledRetry = false)
+        assertFalse(tunneling.openStillFailing(player, later))
+        // So does the failed playback Media3 raises itself, once it is answered.
+        val answered = tunneling.openFailing(player)
+        tunneling.refuse(AudioPathKind.Decoded, TunnelingEvidence.SinkFailure)
+        assertFalse(tunneling.openStillFailing(player, answered))
+    }
+
+    @Test
+    fun aFailedOpenLeftWhereItWasIsAnsweredAsTheFailedPlaybackItWouldHaveBecome() {
+        val source = java.io.File("src/main/java/tv/plurx/app/player/Controller.kt").readText()
+        // The notice arrives for the serving player only.
+        assertTrue(source.contains(
+            "override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) {\n" +
+                "                if (pipeline === player) noteSoundTrackOpenFailing(audioSinkError)"))
+        val note = source.substringAfter("private fun noteSoundTrackOpenFailing(").substringBefore("\n    }\n")
+        // Media3 has its time first, and its own outcome wins.
+        assertTrue(note.contains("delay(SOUND_OPEN_RETRY_GRACE_MS)"))
+        assertTrue(note.contains("if (owner !== player || !tunneling.openStillFailing(owner, ticket)) return@launch"))
+        // One handler decides, tunnelled or not: an untunnelled open that
+        // stays failed (TrueHD on the box) must reach the transcode rescue.
+        assertTrue(note.contains("handleAudioSinkFailure("))
+        assertTrue(note.contains("PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED"))
+        assertFalse(note.contains("retryUntunneled("))
     }
 
     @Test
