@@ -661,6 +661,8 @@ async fn operation_with_text_payload(
             "reason":reason, "track_index":track,
             "track_id":track.and_then(|index| file.downloaded_subtitle(index)).map(|caption| caption.stable_id()),
             "spoken_language":language,
+            // This node's own observation, when it produced the first cue.
+            "ttfc_ms": intent.producer_id.as_deref().and_then(|producer| state.subtitle_models.translation.ttfc.latest(producer)),
         }),
         text_payload,
     ))

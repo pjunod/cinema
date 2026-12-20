@@ -1,6 +1,7 @@
 //! One serial text-model/caption pass on the existing subtitle worker loop.
 use super::TextWorker;
 use super::{artifacts, config, engine, text, ADAPTER_CONTRACT, MODEL_ID};
+use crate::subtitle_translation::ttfc::{FirstJob, Kind};
 use crate::{
     background_jobs::{ActiveBackgroundJob, JobFence},
     fragment_admission::FragmentAdmission,
@@ -110,6 +111,7 @@ async fn current_source(
 }
 async fn execute(
     state: &TextWorker<'_>,
+    job_id: &str,
     source: &JobPayload,
     fence: &JobFence,
     admission: Option<Arc<FragmentAdmission>>,
@@ -303,6 +305,18 @@ async fn execute(
                     .iter()
                     .map(|index| cues[*index].clone())
                     .collect::<Vec<_>>();
+                // Only a traced viewer job still waiting for its first
+                // slice records these.
+                let ttfc = |stage| {
+                    state.local.models.translation.ttfc.stage(
+                        crate::subtitle_translation::ttfc::Kind::Text,
+                        job_id,
+                        0,
+                        stage,
+                        crate::clock::clock_ms(),
+                    )
+                };
+                ttfc(crate::subtitle_translation::ttfc::Stage::Decoded);
                 let output = infer(
                     state,
                     bundle,
@@ -313,6 +327,7 @@ async fn execute(
                     (translated.len(), cues.len()),
                 )
                 .await?;
+                ttfc(crate::subtitle_translation::ttfc::Stage::Inferred);
                 if output.len() != chunk.len()
                     || output.iter().zip(&chunk).any(|(translated, original)| {
                         translated.id != original.id
@@ -425,6 +440,29 @@ async fn execute(
         _ => Ok(false),
     }
 }
+/// Whether a viewer still waits on this text translation: a pending live
+/// request, not one whose player released it into a background finish
+/// (`IntentAccess::ReleaseTextViewer`).
+async fn viewer_waiting(state: &TextWorker<'_>, job_id: &str) -> Result<bool, StoreError> {
+    let now = crate::clock::clock_ms();
+    Ok(state
+        .local
+        .store
+        .job_waiters(plurx_core::store::background_jobs::WaiterQuery {
+            job_id: job_id.into(),
+            after: None,
+            limit: 16,
+        })
+        .await?
+        .waiters
+        .iter()
+        .any(|waiter| {
+            waiter.consumer_kind == "subtitle_text_translation"
+                && waiter.state == "pending"
+                && waiter.deadline_ms.is_none_or(|deadline| deadline > now)
+        }))
+}
+
 pub async fn worker_pass(
     state: &TextWorker<'_>,
     shutdown: &CancellationToken,
@@ -451,12 +489,29 @@ pub async fn worker_pass(
         if shutdown.is_cancelled() || !authority.may_execute_job(source.kind()).await {
             continue;
         }
-        let admission = if matches!(
-            source,
-            JobPayload::SubtitleTextTranslate { .. }
-                | JobPayload::SubtitleTextTranslateArtifact { .. }
-        ) {
-            match state.local.transcode.admit_speech().await {
+        let file_id = match &source {
+            JobPayload::SubtitleTextTranslate { file_id, .. }
+            | JobPayload::SubtitleTextTranslateArtifact { file_id, .. } => Some(*file_id),
+            _ => None,
+        };
+        let viewer = match file_id {
+            Some(_) => viewer_waiting(state, &candidate.id).await?,
+            None => false,
+        };
+        let ttfc = &state.local.models.translation.ttfc;
+        let admission = if file_id.is_some() {
+            let waited = std::time::Instant::now();
+            let admitted = state.local.transcode.admit_speech().await;
+            if viewer {
+                ttfc.permit_wait(
+                    Kind::Text,
+                    &candidate.id,
+                    0,
+                    waited.elapsed(),
+                    admitted.is_some(),
+                );
+            }
+            match admitted {
                 Some(admission) => Some(Arc::new(admission)),
                 None => continue,
             }
@@ -483,6 +538,25 @@ pub async fn worker_pass(
         else {
             continue;
         };
+        let claimed_at_ms = crate::clock::clock_ms();
+        // A viewer job with no slice yet starts its time-to-first-cue trace;
+        // one resumed from earlier slices has no first cue left to measure.
+        let fresh = candidate
+            .checkpoint
+            .as_ref()
+            .and_then(|checkpoint| checkpoint["completed_cues"].as_u64())
+            .unwrap_or(0)
+            == 0;
+        if let (true, true, Some(file_id)) = (viewer, fresh, file_id) {
+            ttfc.claimed(
+                Kind::Text,
+                &candidate.id,
+                0,
+                file_id,
+                candidate.created_at_ms,
+                claimed_at_ms,
+            );
+        }
         let active = ActiveBackgroundJob::start(
             state.local.store.clone(),
             authority.clone(),
@@ -497,12 +571,24 @@ pub async fn worker_pass(
         let cancel = fence.loss_token().child_token();
         let operation = plurx_core::process::bounded::cancellable(
             cancel.clone(),
-            execute(state, &source, &fence, admission, &cancel),
+            execute(state, &candidate.id, &source, &fence, admission, &cancel),
         );
         tokio::pin!(operation);
         let result = tokio::select! {result=&mut operation=>result,()=shutdown.cancelled()=>{cancel.cancel();operation.await}};
         match result {
-            Ok(true) => {}
+            Ok(true) => {
+                if let Some(report) = ttfc.published(
+                    Kind::Text,
+                    &candidate.id,
+                    0,
+                    FirstJob {
+                        claimed_at_ms,
+                        published_at_ms: crate::clock::clock_ms(),
+                    },
+                ) {
+                    crate::subtitle_translation::ttfc::log(&report, state.local.node_id);
+                }
+            }
             Ok(false) => {
                 let _ = fence
                     .settle(JobSettlement::Stop {

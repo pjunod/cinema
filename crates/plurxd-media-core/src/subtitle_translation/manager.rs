@@ -1103,16 +1103,29 @@ pub async fn worker_pass(
         };
         match demand {
             SpeechDemand::Viewer => {
-                let Some(admission) = state
+                let waited = std::time::Instant::now();
+                let admission = state
                     .worker
                     .transcode
                     .admit_progressive_speech(shutdown)
                     .await
-                    .filter(|a| state.worker.transcode.speech_capacity_available(a))
-                else {
+                    .filter(|a| state.worker.transcode.speech_capacity_available(a));
+                if let Some((operation_id, epoch, _)) = traced(&source) {
+                    state.worker.models.translation.ttfc.permit_wait(
+                        super::ttfc::Kind::Audio,
+                        operation_id,
+                        epoch,
+                        waited.elapsed(),
+                        admission.is_some(),
+                    );
+                }
+                let Some(admission) = admission else {
                     continue;
                 };
-                if run_admitted(state, shutdown, &authority, &candidate, &source, admission).await?
+                if run_admitted(
+                    state, shutdown, &authority, &candidate, &source, admission, true,
+                )
+                .await?
                 {
                     return Ok(true);
                 }
@@ -1269,7 +1282,26 @@ async fn finish_on_heavy_turn(
         return Ok(true);
     };
     tracing::info!(job_id = %job.id, "requested subtitle finish claimed its heavy turn");
-    run_admitted(state, shutdown, authority, &job, &source, *admission).await
+    run_admitted(state, shutdown, authority, &job, &source, *admission, false).await
+}
+
+/// The operation, epoch and file a speech job serves: the key its
+/// time-to-first-cue trace is kept under.
+fn traced(source: &JobPayload) -> Option<(&str, i64, i64)> {
+    match source {
+        JobPayload::SubtitleTranslationPrepare {
+            operation_id,
+            operation_epoch,
+            file_id,
+            ..
+        } => Some((operation_id, *operation_epoch, *file_id)),
+        JobPayload::SubtitleTranslationRange { recipe, .. } => Some((
+            &recipe.operation_id,
+            recipe.operation_epoch,
+            recipe.source.file_id,
+        )),
+        _ => None,
+    }
 }
 
 /// Validate one queued candidate for this node: retire it when its range or
@@ -1366,7 +1398,8 @@ async fn ready_candidate(
 }
 
 /// Claim an admitted candidate and run it to settlement. Returns false,
-/// releasing the admission, when the claim is refused.
+/// releasing the admission, when the claim is refused. `viewer` work feeds
+/// the operation's time-to-first-cue trace.
 async fn run_admitted(
     state: &Manager<'_>,
     shutdown: &CancellationToken,
@@ -1374,6 +1407,7 @@ async fn run_admitted(
     candidate: &plurx_core::store::background_jobs::BackgroundJob,
     source: &JobPayload,
     admission: crate::fragment_admission::FragmentAdmission,
+    viewer: bool,
 ) -> Result<bool, StoreError> {
     let admission = std::sync::Arc::new(admission);
     let now = crate::clock::clock_ms();
@@ -1397,6 +1431,21 @@ async fn run_admitted(
     else {
         return Ok(false);
     };
+    let claimed_at_ms = crate::clock::clock_ms();
+    let ttfc = &state.worker.models.translation.ttfc;
+    let trace = traced(source).filter(|_| viewer);
+    if let (Some((operation_id, epoch, file_id)), JobPayload::SubtitleTranslationPrepare { .. }) =
+        (trace, source)
+    {
+        ttfc.claimed(
+            super::ttfc::Kind::Audio,
+            operation_id,
+            epoch,
+            file_id,
+            candidate.created_at_ms,
+            claimed_at_ms,
+        );
+    }
     let active = ActiveBackgroundJob::start(
         Arc::clone(state.worker.store),
         authority.clone(),
@@ -1426,7 +1475,24 @@ async fn run_admitted(
         }
     };
     match result {
-        Ok(true) => {}
+        Ok(true) => {
+            if let Some((operation_id, epoch, _)) = trace {
+                let now = crate::clock::clock_ms();
+                if matches!(source, JobPayload::SubtitleTranslationPrepare { .. }) {
+                    ttfc.prepared(operation_id, epoch, now);
+                } else if let Some(report) = ttfc.published(
+                    super::ttfc::Kind::Audio,
+                    operation_id,
+                    epoch,
+                    super::ttfc::FirstJob {
+                        claimed_at_ms,
+                        published_at_ms: now,
+                    },
+                ) {
+                    super::ttfc::log(&report, state.worker.node_id);
+                }
+            }
+        }
         Ok(false) => {
             let _ = fence
                 .settle(JobSettlement::Stop {
