@@ -30,6 +30,9 @@ use crate::state::{AppState, IntegrationMetrics, ScanStatus, StoreMetricsCache, 
 
 #[derive(Serialize)]
 pub struct ServerInfo {
+    /// Additive capability-document features this server reads
+    /// ([`plurx_core::playback::CAPABILITY_FEATURES`]).
+    pub capability_features: &'static [&'static str],
     pub decoder_compaction_contract: &'static str,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_aware_auto_protocol: Option<String>,
@@ -93,6 +96,7 @@ pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInf
         .await?
         .is_some_and(|value| value.trim() == "1");
     Ok(Json(ServerInfo {
+        capability_features: plurx_core::playback::CAPABILITY_FEATURES,
         decoder_compaction_contract: plurx_core::playback::DECODER_COMPACTION_CONTRACT,
         display_aware_auto_protocol: Some("route-v1".to_owned()),
         name,

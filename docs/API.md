@@ -449,7 +449,11 @@ Fields: `name`, `version` (bare semver, which is what clients compare), `build`
 `display_mode_match` (the replicated Android-TV cadence switch; missing storage
 is `false`). Also `decoder_compaction_contract`, `display_aware_auto_protocol`
 (always `"route-v1"` on this build) and `playback_display_aware_auto` (always
-`true`) — see §7.4.
+`true`) — see §7.4. `capability_features` (added 2026-12-20) lists the
+additive `DeviceCaps` features this server reads, as versioned tokens
+(`video_packaging_v1`); a server that predates it sends no list, which a
+client reads as none. A token covers its field's vocabulary: a new value
+ships under a new token.
 
 `GET /api/v1/server/node` (signed in) names the machine: `hostname` (the
 answering node's short hostname, the name the cluster roster shows; absent
@@ -1826,15 +1830,39 @@ best-effort read. A client sending `v: 3` knows something the server does not,
 and reading its fields as if they meant what v2's mean is how a device is
 handed a stream it never claimed. Inside: `video[]` (per codec: `profiles`,
 `max_height`, `max_bitrate_bps`, `present[]` of `sdr`/`pq`/`hlg`,
-`dv_profiles`, and optionally `packaging[]` of `{container, track}` naming
-where the client reads that codec from; a file packaged any other way is
-transcoded), `audio[]`, `containers[]`, `transports[]`, `dv_transport`,
+`dv_profiles`, and optionally `packaging[]`), `audio[]`, `containers[]`,
+`transports[]`, `dv_transport`,
 `progressive_hevc_sample_entries`, `hls_hevc_sample_entries`,
 `display: {hdr, dolby_vision, max_nits}`,
 `learned_limits[]`, `max_height`.
 An unrecognized `present` value deserializes to `Unknown` and matches nothing
 rather than failing the whole document. Empty `containers` defaults to
 `mp4,webm,mov`; empty `audio` to `aac,mp3`.
+
+`video[].packaging` names the files a client reads that codec from, for a
+client whose decoder is not the limit (added 2026-12-20). A server that reads
+it lists `video_packaging_v1` in `capability_features` of `GET
+/api/v1/server`; a client claims such a codec only to a server that does,
+because an older server ignores the field and would read the codec as claimed
+for every container. Each entry is
+`{container, track}`: `container` is the file's extension as the catalogue
+stores it (`mkv`, `mp4`, `mov`), compared without case; `track` is `native`
+(the container's own mapping, the default) or `vfw` (a Matroska
+`V_MS/VFW/FOURCC` track, which is how a remux from AVI is written). Any other
+`track` value matches no file. The rules:
+
+- A file of that codec packaged any other way is transcoded. So is one whose
+  Matroska row has no stored codec tag while the catalogue's tag backfill is
+  still running, because that row cannot say which mapping it is.
+- The claim covers whole files. Such a codec is delivered as the file itself
+  or re-encoded, never copied into a remux, whose fragmented MP4 no
+  `packaging` entry names. `force=original` is the exception: it never
+  re-encodes video, and the client's own error path answers a copy it cannot
+  show.
+- The list is exhaustive only when every `video[]` entry for the codec
+  carries one. One entry without it leaves the codec to `containers[]`, as
+  for any codec. At most 16 entries per `video[]` entry are read.
+- It bounds on-demand files only. Live TV admission reads the codec list.
 
 `progressive_hevc_sample_entries` is an additive, bounded progressive
 packaging constraint. Missing or `null` preserves legacy behavior; `[]`
