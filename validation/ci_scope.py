@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -185,9 +187,10 @@ WEB_LAYOUT_PATHS = (
 )
 
 # The cargo gate cannot be affected by native-client sources: a Kotlin or
-# Swift diff compiles nothing under crates/. Everything else — scripts,
-# deploy, validation, vendor — keeps the Rust lane, because those trees feed
-# build, packaging, or selection behavior the workspace suite pins.
+# Swift diff compiles nothing under crates/. Validation and vendor keep the
+# Rust lane, because they feed build or selection behavior the workspace suite
+# pins. Helper scripts, deploy files and their Python operations tests do not
+# (HELPER_TREES below), except the few the cargo jobs read or run.
 #
 # Agent tooling is the other exemption: these files are read by people and
 # agents, or by the paperwork job, and nothing under crates/, vendor/ or the
@@ -208,6 +211,38 @@ RUST_EXEMPT_PATHS = (
     "scripts/ci-failures.fleet.example.json",
     # Lowering a doc's size ceiling is a docs change; it must not cost a cargo run.
     "tests/operations/doc-size-allowlist.txt",
+)
+
+# Helper trees: operator and CI scripts, deploy files and the Python operations
+# tests that pin them. Cargo compiles none of them. Two kinds of file inside
+# them still reach the Rust jobs and keep the lane:
+#
+# * files Rust code reads (`include_str!`, a CARGO_MANIFEST_DIR join such as
+#   scripts/mkpgs) — rust_read_paths() finds them in the Rust sources;
+# * RUST_GATE_TOOLING, the scripts the `rust`-gated jobs and the cargo
+#   wrappers they use execute. tests/validation/test_runner.py walks those
+#   jobs, their actions, Makefile targets and validation modules, and fails
+#   when they name a helper file this list (or a deliberate exemption) misses.
+#
+# Any doubt fails open: if the Rust sources cannot be scanned, nothing in the
+# helper trees is exempt.
+HELPER_TREES = (
+    "scripts/**",
+    "deploy/**",
+    "tests/operations/**",
+)
+
+RUST_GATE_TOOLING = (
+    "scripts/check-standalone-graph",
+    "scripts/ci-cache-prune",
+    "scripts/ci-cargo-cache-prepare",
+    "scripts/ci-cargo-cache-refresh",
+    "scripts/ci-cargo-jobs",
+    "scripts/ci-require-disk",
+    "scripts/ci-runner-cache-audit",
+    # Wraps cargo in unit-core and cluster-wal-check (`override CARGO := ...`).
+    "scripts/require-test-count",
+    "scripts/rust-gate-image",
 )
 
 # Device tests prove Android UI, focus, and packaging behavior. Server-only
@@ -314,6 +349,41 @@ def is_docs_only(paths: tuple[str, ...]) -> bool:
     )
 
 
+# A Rust string literal naming a helper file, optionally through `../` hops.
+_RUST_HELPER_REFERENCE = re.compile(
+    r'"(?:\.\./)*((?:scripts|deploy|tests/operations)/[A-Za-z0-9_.\-/]*[A-Za-z0-9_])"'
+)
+
+
+@functools.cache
+def rust_read_paths(repo_root: Path = REPO_ROOT) -> frozenset[str] | None:
+    """Helper-tree files Rust sources name, or None when they cannot be scanned."""
+
+    try:
+        listed = subprocess.run(
+            ["git", "ls-files", "-z", "--", "*.rs"],
+            cwd=repo_root,
+            check=True,
+            capture_output=True,
+        ).stdout.decode()
+        found: set[str] = set()
+        for name in filter(None, listed.split("\0")):
+            text = (repo_root / name).read_text(encoding="utf-8", errors="replace")
+            found.update(_RUST_HELPER_REFERENCE.findall(text))
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return frozenset(found)
+
+
+def _helper_path_skips_rust(path: str) -> bool:
+    if not matches(path, HELPER_TREES) or matches(path, RUST_GATE_TOOLING):
+        return False
+    read = rust_read_paths()
+    if read is None:
+        return False
+    return not any(path == item or path.startswith(item.rstrip("/") + "/") for item in read)
+
+
 def needs_rust_gate(paths: tuple[str, ...]) -> bool:
     """Fail open unless every changed path provably skips the cargo suite."""
 
@@ -321,6 +391,7 @@ def needs_rust_gate(paths: tuple[str, ...]) -> bool:
         return True
     return not all(
         matches(path, RUST_EXEMPT_PATHS)
+        or _helper_path_skips_rust(path)
         or (
             matches(path, DOCS_ONLY_PATHS)
             and not matches(path, SHIPPED_SOURCE_PATHS)
