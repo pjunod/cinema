@@ -5085,8 +5085,8 @@ pattern = "(?<![:.\\w])spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd-media-core/src/vod/processed_terminal.rs" = 1
 # The same drain task already owns the picture-clock descriptor.
 "crates/plurxd-media/src/copyseg/picture_clock.rs" = 1
-# Only the slot-reap fixture still calls the shared builder in the daemon.
-"crates/plurxd-media/src/producer_spawn.rs" = 8
+# The extra-output test fixture launches its child through the shared builder.
+"crates/plurxd-media/src/producer_spawn.rs" = 9
 "crates/plurxd-playback/src/playback_control.rs" = 1
 # Promotion union: final count is measured after architectural conflict resolution.
 
@@ -5665,7 +5665,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media/src/playback_cache.rs" = 29
 # Cluster feature visibility (#2198): the 15 s interval of the one
 # shutdown-cancelled admission refresh and counter sampling loop.
-"crates/plurxd-media/src/producer_spawn.rs" = 3
+"crates/plurxd-media/src/producer_spawn.rs" = 6
+# The Windows reader polls the child handle and bounds the connect wait after exit.
+"crates/plurxd-media/src/producer_spawn/extra_output.rs" = 2
 "crates/plurxd-playback/src/playback_control.rs" = 11
 "crates/plurxd-playback/src/playback_control/rolling_ingress.rs" = 1
 "crates/plurxd-playback/src/playback_control/rolling_lifetime.rs" = 2
@@ -9604,7 +9606,8 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd-media-core/src/vod/tests/finite_software.rs" = 3
 "crates/plurxd-media-core/src/vod/tests/source_lifetime.rs" = 2
 "crates/plurxd-media-core/src/vodgen.rs" = 2
-"crates/plurxd-media/src/producer_spawn.rs" = 4
+# The extra-output tests reap their two successful child processes.
+"crates/plurxd-media/src/producer_spawn.rs" = 6
 "crates/plurxd-playback/src/playback_control.rs" = 2
 "crates/plurxd-playback/src/playback_control/tests.rs" = 9
 "crates/plurxd/src/lib.rs" = 5
