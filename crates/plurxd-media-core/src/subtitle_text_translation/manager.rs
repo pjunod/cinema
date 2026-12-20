@@ -440,6 +440,19 @@ async fn execute(
         _ => Ok(false),
     }
 }
+/// How long a text translation a viewer waits on keeps the viewer's
+/// preempting admission, from the job's creation. A whole track translates
+/// in minutes at viewer priority; past this the job, though still watched,
+/// takes the heavy turn only when it is free, like background work, so one
+/// open player cannot hold the lane's preference indefinitely.
+const VIEWER_TEXT_PREEMPTS_FOR_MS: i64 = 10 * 60 * 1000;
+
+/// Whether this text translation takes the preempting viewer admission
+/// (asking background work to yield) instead of a single try at a free turn.
+fn viewer_text_preempts(viewer: bool, created_at_ms: i64, now_ms: i64) -> bool {
+    viewer && now_ms.saturating_sub(created_at_ms) < VIEWER_TEXT_PREEMPTS_FOR_MS
+}
+
 /// Whether a viewer still waits on this text translation: a pending live
 /// request, not one whose player released it into a background finish
 /// (`IntentAccess::ReleaseTextViewer`).
@@ -501,7 +514,19 @@ pub async fn worker_pass(
         let ttfc = &state.local.models.translation.ttfc;
         let admission = if file_id.is_some() {
             let waited = std::time::Instant::now();
-            let admitted = state.local.transcode.admit_speech().await;
+            let transcode = state.local.transcode;
+            let admitted = if viewer_text_preempts(
+                viewer,
+                candidate.created_at_ms,
+                crate::clock::clock_ms(),
+            ) {
+                transcode
+                    .admit_viewer_text(shutdown)
+                    .await
+                    .filter(|admission| transcode.speech_capacity_available(admission))
+            } else {
+                transcode.admit_speech().await
+            };
             if viewer {
                 ttfc.permit_wait(
                     Kind::Text,
@@ -655,4 +680,69 @@ pub(crate) fn safe_reason(message: &str) -> &'static str {
         }
     }
     "text_translation_failed"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A background producer holds the node's one heavy turn. The single
+    /// try a background text translation makes loses to it; a translation a
+    /// viewer waits on queues as a preempting viewer, takes the turn as soon
+    /// as the producer releases it, and reserves only the text engine's
+    /// threads. The preference lasts ten minutes from the job's creation.
+    #[tokio::test]
+    async fn a_viewer_text_translation_takes_the_heavy_turn_a_producer_releases() {
+        use crate::fragment_admission::SubtitleCapacity;
+        use plurx_core::transcode::{EncoderCaps, Pipeline};
+        use std::{future::Future, task::Poll};
+        let store: Arc<dyn plurx_core::store::Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let work = crate::test_tempdir().expect("work");
+        let manager = crate::transcode::TranscodeManager::new(
+            Arc::clone(&store),
+            work.path().to_path_buf(),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        let gate = manager.background_heavy_gate();
+        let shutdown = CancellationToken::new();
+        let title = Arc::clone(&gate)
+            .try_acquire_owned()
+            .expect("producer's current title");
+        assert!(
+            SubtitleCapacity::admit_speech(&manager).await.is_none(),
+            "a background text slice's single try loses to the held turn"
+        );
+        let mut viewer = Box::pin(SubtitleCapacity::admit_viewer_text(&manager, &shutdown));
+        std::future::poll_fn(|cx| {
+            assert!(viewer.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(title);
+        let admission = viewer
+            .await
+            .expect("the viewer's text slice takes the released turn");
+        assert_eq!(admission.cpu_threads(), engine::THREADS);
+        assert!(manager.speech_capacity_available(&admission));
+        assert!(
+            Arc::clone(&gate).try_acquire_owned().is_err(),
+            "the producer's next title waits behind the viewer"
+        );
+        drop(admission);
+
+        assert!(viewer_text_preempts(true, 1_000, 1_000));
+        assert!(viewer_text_preempts(
+            true,
+            1_000,
+            1_000 + VIEWER_TEXT_PREEMPTS_FOR_MS - 1
+        ));
+        assert!(!viewer_text_preempts(
+            true,
+            1_000,
+            1_000 + VIEWER_TEXT_PREEMPTS_FOR_MS
+        ));
+        assert!(!viewer_text_preempts(false, 1_000, 1_000));
+    }
 }

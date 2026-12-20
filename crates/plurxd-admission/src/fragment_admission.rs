@@ -37,6 +37,12 @@ pub trait SubtitleCapacity: FragmentWorker {
         &self,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Option<FragmentAdmission>;
+    /// The same preempting viewer admission for a text translation a viewer
+    /// waits on, sized to the text engine's thread pool.
+    async fn admit_viewer_text(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<FragmentAdmission>;
     /// Queue a requested finish (no viewer) for the next safe heavy turn.
     async fn admit_background_progressive_speech_queued(
         &self,
