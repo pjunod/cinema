@@ -205,11 +205,15 @@ class ToneMapSegmentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             receipt = {"commands": []}
-            runner = TOOL["Runner"](root, receipt, 0.1, 1024)
+            # The deadline leaves a loaded runner time to start Python and
+            # print, and the sleep outlasts it; the exit-7 command then gets a
+            # deadline it cannot reach, so only its own exit status ends it.
+            runner = TOOL["Runner"](root, receipt, 5, 1024)
             with self.assertRaises(RuntimeError):
-                runner.run([sys.executable, "-c", "import sys,time; print('started',file=sys.stderr,flush=True); time.sleep(10)"], "deadline")
+                runner.run([sys.executable, "-c", "import sys,time; print('started',file=sys.stderr,flush=True); time.sleep(120)"], "deadline")
             self.assertEqual(receipt["commands"][0]["failure"], "deadline exceeded")
             self.assertIn("started", (root / receipt["commands"][0]["stderr"]).read_text())
+            runner.timeout = 120
             with self.assertRaises(RuntimeError):
                 runner.run([sys.executable, "-c", "import sys; print('retained failure',file=sys.stderr); sys.exit(7)"], "failed")
             saved = json.loads((root / "receipt.json").read_text())
