@@ -11,6 +11,23 @@ Parent and independent engine reviewed R1–R9 design. Settings → Playback
 holds the permanent enable and model setup; it left Developer after the
 packaged acceptance in the [completion record](PROGRESSIVE-SUBTITLE-TRANSLATION-LEDGER.md).
 
+**Time to first cue (2026-12-19).** The producing node measures each
+viewer operation from the creation of the work the request queued (audio:
+the current preparation job; text: the translation job) to the first
+accepted viewer-window publication. Read it in the INFO line "first AI
+subtitle cue readable" (target `plurxd::subtitle_ttfc`: `ttfc_ms`,
+`demand_to_prepare_claim_ms`, `prepare_run_ms`, `queue_wait_ms`,
+`decode_ms`, `inference_ms`, `publish_ms`, `heavy_permit_wait_ms`; -1 when a
+step did not run), in `plurx_subtitle_ttfc_seconds{kind}` and
+`plurx_subtitle_viewer_permit_wait_seconds{kind,outcome}` on `/metrics`,
+and as `ttfc_ms` in `GET /api/v1/ai-subtitles/operations/{id}` when the
+answering node produced the cue. Quick wins inside this design: viewer
+progress wakes the worker loop at once, a viewer's heavy turn carries from
+preparation into its first range, viewer text translation preempts like
+speech (ten minutes per job), and cue polls reuse the held read lease until
+the manifest changes. The model identity was already cached per boot by
+file identity. A transient live session is a separate design change.
+
 Companion to [offline generation](SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md):
 that effort installs a model and publishes complete same-language captions.
 This plan answers a different question: how you watch foreign-language audio
