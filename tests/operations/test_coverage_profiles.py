@@ -40,6 +40,30 @@ class IgnoreRegexCase(unittest.TestCase):
         self.assertFalse(self.ignored(environ, "/cache/cargo-home/bin/cargo"))
         self.assertTrue(self.ignored(environ, "/work/plurx/crates/plurx-core/tests/store.rs"))
 
+    def test_an_empty_target_directory_adds_no_exclusion(self):
+        # The Store shard export clears CARGO_TARGET_DIR: an empty value must
+        # not become an anchor that hides every path.
+        environ = {"HOME": "/home/runner", "CARGO_TARGET_DIR": ""}
+        self.assertNotIn("|^($|/)", coverage_profiles.ignore_regex(self.root, environ))
+        self.assertFalse(self.ignored(environ, "/elsewhere/generated.rs"))
+
+
+class StoreShardExportHomesCase(unittest.TestCase):
+    """The shard export names the homes of the image that compiled its binary."""
+
+    def test_pinned_homes_follow_the_store_shard_build_image(self):
+        root = Path(__file__).resolve().parents[2]
+        dockerfile = (root / "Dockerfile.store-shard").read_text(encoding="utf-8")
+        workflow = (root / ".forgejo/workflows/store-shards.yml").read_text(encoding="utf-8")
+        # rust:<version> images set CARGO_HOME=/usr/local/cargo and
+        # RUSTUP_HOME=/usr/local/rustup; a different build base must update
+        # the export step's pins with it.
+        self.assertRegex(dockerfile, r"(?m)^FROM rust:[0-9.]+-bookworm AS store-contract-build$")
+        self.assertIn("target=/usr/local/cargo/registry", dockerfile)
+        step = workflow.split("- name: Export the Store shard's exact line data", 1)[1].split("- name:", 1)[0]
+        self.assertIn("CARGO_HOME: /usr/local/cargo\n", step)
+        self.assertIn("RUSTUP_HOME: /usr/local/rustup\n", step)
+
 
 if __name__ == "__main__":
     unittest.main()
