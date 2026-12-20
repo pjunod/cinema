@@ -23,7 +23,9 @@ from validation.python_unit_receipts import IntegrityError, atomic_json, bounded
 
 WORKFLOW = '.github/workflows/main-fast-lane.yml'
 JOB = 'fast web syntax gate'
-RUNS_ON = ['self-hosted', 'Linux', 'X64', 'lab', 'general']
+# The origin job's runs_on as Forgejo's jobs API reports it: web_compile runs on the
+# ci-fleet-plurx-light-v1 Firecracker class (a one-job VM), not the static `general` runners.
+RUNS_ON = ['ci-fleet-plurx-light-v1']
 COMMANDS = {
     'jsconfig-generated': ['node', 'tests/web/jsconfig-generated.test.js'],
     'player-typedef': ['node', 'tests/web/player-typedef.test.js'],
