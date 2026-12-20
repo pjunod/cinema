@@ -9,11 +9,11 @@ import argparse
 import hashlib
 import importlib.machinery
 import importlib.util
-import sys
 import json
 from pathlib import Path
 import struct
 import subprocess
+import sys
 
 FRAMES = 24
 WIDTH, HEIGHT, FPS = 3840, 2160, 24

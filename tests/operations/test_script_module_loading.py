@@ -1,11 +1,12 @@
 """Scripts that load a sibling script as a module must register it first.
 
-Python 3.14's dataclasses (and typing introspection) resolve string
-annotations through sys.modules[cls.__module__]. A module executed with
-loader.exec_module() without being in sys.modules makes any @dataclass in it
-fail with "'NoneType' object has no attribute '__dict__'", which broke
-`make docker-up` on Debian's Python 3.14 when plurxd-variant loaded
-validate-docker-startup-budget.
+dataclasses (and typing introspection) resolve string annotations through
+sys.modules[cls.__module__]. Depending on the Python version, a module run
+with exec_module() without being in sys.modules makes any @dataclass in it
+fail: paperwork hit it on 3.12, and `make docker-up` hit it on Debian's 3.14
+("'NoneType' object has no attribute '__dict__'") when plurxd-variant loaded
+validate-docker-startup-budget. The guard is static so it holds on every
+Python CI runs.
 """
 
 from __future__ import annotations
@@ -28,18 +29,18 @@ def python_scripts() -> list[Path]:
             if not path.is_file() or "__pycache__" in path.parts:
                 continue
             try:
-                text = path.read_text()
+                text = path.read_text(encoding="utf-8")
             except (UnicodeDecodeError, OSError):
                 continue
-            if path.suffix == ".py" or text.startswith("#!/usr/bin/env python3"):
+            if path.suffix == ".py" or (text.startswith("#!") and "python3" in text.split("\n", 1)[0]):
                 if "exec_module(" in text:
                     found.append(path)
     return found
 
 
 def unregistered_exec_modules(path: Path) -> list[int]:
-    """Line numbers of `loader.exec_module(name)` not preceded by sys.modules registration."""
-    tree = ast.parse(path.read_text(), filename=str(path))
+    """Line numbers of `<loader>.exec_module(module)` not directly preceded by `sys.modules[...] = module`."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     problems = []
     for node in ast.walk(tree):
         body = getattr(node, "body", None)
@@ -51,15 +52,17 @@ def unregistered_exec_modules(path: Path) -> list[int]:
                 and isinstance(statement.value, ast.Call)
                 and isinstance(statement.value.func, ast.Attribute)
                 and statement.value.func.attr == "exec_module"
-                and ast.unparse(statement.value.func.value).endswith("loader")
+                and len(statement.value.args) == 1
             ):
                 continue
+            module = ast.unparse(statement.value.args[0])
             previous = body[index - 1] if index else None
             registered = (
                 isinstance(previous, ast.Assign)
                 and len(previous.targets) == 1
                 and isinstance(previous.targets[0], ast.Subscript)
                 and ast.unparse(previous.targets[0].value) == "sys.modules"
+                and ast.unparse(previous.value) == module
             )
             if not registered:
                 problems.append(statement.lineno)
@@ -67,7 +70,7 @@ def unregistered_exec_modules(path: Path) -> list[int]:
 
 
 def imports_sys_at_module_scope(path: Path) -> bool:
-    tree = ast.parse(path.read_text(), filename=str(path))
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     return any(
         isinstance(node, ast.Import) and any(alias.name == "sys" and alias.asname is None for alias in node.names)
         for node in tree.body

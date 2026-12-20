@@ -9,7 +9,6 @@ import argparse
 import hashlib
 import importlib.machinery
 import importlib.util
-import sys
 import json
 import os
 from pathlib import Path
@@ -17,6 +16,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.request
 import urllib.parse
