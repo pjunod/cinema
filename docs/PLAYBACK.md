@@ -1576,8 +1576,10 @@ perf report are the same events server-side.
   and copy), the response reports `media_origin_ms`; clients that understand
   it calculate `media origin + player-local time` as the true position. That
   distinction is load-bearing for copied video: a request between keyframes
-  begins at the preceding keyframe after FFmpeg normalizes its timestamp to
-  zero. Apple seeks a newly attached growing item forward by that origin delta,
+  begins at a keyframe after FFmpeg normalizes its timestamp to zero, the
+  preceding one on most containers and the next one where an MPEG-TS seek lands
+  mid-GOP. The origin is on the source timeline (the container clock less its
+  format start), measured by running the copy's own input seek. Apple seeks a newly attached growing item forward by that origin delta,
   so a stall recovery resumes at the requested film position instead of
   replaying the preceding GOP. The progressive remux exposes the same value in
   `X-Plurx-Media-Origin-Ms`; direct play needs no offset because `currentTime`
