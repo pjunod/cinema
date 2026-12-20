@@ -79,18 +79,43 @@ def write_json(path, data):
 
 
 class Preferences:
-    """Autoplay stays global. A legacy quality has no safe viewer or output identity."""
+    """Autoplay and picture output stay global. A legacy quality has no safe
+    viewer or output identity."""
+    OUTPUTS = ("desktop", "tv")
+
     def __init__(self, directory):
         self.path = Path(directory) / "playback.json"
         self.autoplay_next = True
+        # "tv": low-latency Dolby Vision on a leased television output
+        # (tv_route.py), chosen in Cinema's settings; taken at the next start.
+        self.picture_output = "desktop"
+        self.tv_connector = None
         self.defaults = None
         try:
             value = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(value, dict) and type(value.get("autoplay_next")) is bool:
                 self.autoplay_next = value["autoplay_next"]
+            if isinstance(value, dict) and value.get("picture_output") in self.OUTPUTS:
+                self.picture_output = value["picture_output"]
+            if isinstance(value, dict) and isinstance(value.get("tv_connector"), str):
+                self.tv_connector = value["tv_connector"]
         except (OSError, ValueError):
             pass
 
+    def _save(self, **changes):
+        data = {"autoplay_next": self.autoplay_next, "picture_output": self.picture_output}
+        if self.tv_connector:
+            data["tv_connector"] = self.tv_connector
+        data.update(changes)
+        write_json(self.path, {k: v for k, v in data.items() if v is not None})
+
     def set_autoplay(self, enabled):
-        write_json(self.path, {"autoplay_next": enabled})
+        self._save(autoplay_next=enabled)
         self.autoplay_next = enabled
+
+    def set_picture_output(self, output, connector=None):
+        if output not in self.OUTPUTS:
+            raise ValueError(output)
+        connector = connector or self.tv_connector
+        self._save(picture_output=output, tv_connector=connector)
+        self.picture_output, self.tv_connector = output, connector

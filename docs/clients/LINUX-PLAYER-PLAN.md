@@ -539,9 +539,13 @@ whole delivery project.
 - **No browsing UI in the player.** The web app is the browser, and a second
   library UI would drift from it.
 - **No Dolby Vision bitstreaming over HDMI.** (Audio passthrough was added
-  on 2026-11-27 at the owner's request: §3.2.) The laptop
-  panel is the target, and compositor-managed HDR is the only correct
-  output path.
+  on 2026-11-27 at the owner's request: §3.2.) The player never forwards a
+  Dolby Vision bitstream for the television to decode. On 2026-12-20 the
+  owner chose Dolby Vision on a television over HDMI (effort E-90A3817DCA):
+  an opt-in picture output in which the player still maps Dolby Vision
+  itself and signals low-latency Dolby Vision to the television
+  ([README, Picture on the TV](../../clients/linux-player/README.md#picture-on-the-tv)).
+  The laptop panel stays the default target, with compositor-managed HDR.
 - **No PGS overlays.** Image subtitles use the server's existing burn route.
   Native PGS can follow, using mpv's own PGS renderer.
 - **No replacement of the system mpv.** The private build installs under

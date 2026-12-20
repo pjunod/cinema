@@ -749,6 +749,7 @@ fn android_dv_caps(transports: &[&str]) -> playback::DeviceCaps {
             max_nits: None,
             peak_source: None,
             presentation_target: None,
+            dolby_vision_mode: None,
         }),
         ..Default::default()
     }

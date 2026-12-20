@@ -213,8 +213,14 @@ def _float(text):
 
 class Playback:
     def __init__(self, http, mpv, handoff, caps, clock, sleep, timing=None, log=None, preferences=None,
-                 routes=None, caps_for=None, pipewire_output=False, audio_driver=""):
+                 routes=None, caps_for=None, pipewire_output=False, audio_driver="", picture=None):
         self.http = http
+        # Picture output for Cinema's settings: {"active": "desktop"|"tv",
+        # "connector": str|None, "reason": why the television route is not
+        # available (None when it is), "fallback": why a chosen television
+        # route was not used this time}. See tv_route.py.
+        self.picture = dict(picture or {"active": "desktop", "connector": None,
+                                        "reason": "Not checked", "fallback": None})
         self.mpv = mpv
         self.caps = caps
         self.routes = routes
@@ -925,8 +931,14 @@ class Playback:
                                     "live" if self.session else "none" if self.mode == "direct" else None},
             "tone_mapping": bool(self.session and self.session.get("session_id") == self.tone_mapping_session),
             "quality": {"selected": self.quality, "choices": quality_choices(self.decision or {})},
-            "autoplay_next": self.autoplay_next, "busy": self.changing, "error": self.stream_error or self.chrome_error,
+            "autoplay_next": self.autoplay_next, "picture_output": self.picture_chrome(), "busy": self.changing, "error": self.stream_error or self.chrome_error,
             "retryable": self.stream_error is not None, "revision": self.chrome_revision})
+
+    def picture_chrome(self):
+        chosen = self.preferences.picture_output if self.preferences else "desktop"
+        return {"chosen": chosen, "active": self.picture.get("active", "desktop"),
+                "connector": self.picture.get("connector"), "reason": self.picture.get("reason"),
+                "fallback": self.picture.get("fallback")}
 
     def change_quality(self, choice):
         if self.changing:
@@ -1173,6 +1185,17 @@ class Playback:
             self.next_episode()
         elif args[0] == "cinema-retry" and len(args) == 1:
             self.retry_playback()
+        elif args[0] == "cinema-output" and len(args) == 2 and args[1] in ("desktop", "tv"):
+            if args[1] == "tv" and self.picture.get("reason"):
+                self.chrome_error = self.picture["reason"]
+            else:
+                try:
+                    if self.preferences:
+                        self.preferences.set_picture_output(args[1], self.picture.get("connector"))
+                    self.chrome_error = None
+                except OSError:
+                    self.chrome_error = "Could not save the picture output"
+            self.publish_chrome()
         elif args[0] == "cinema-autoplay" and len(args) == 2 and args[1] in ("yes", "no"):
             try:
                 if self.preferences:

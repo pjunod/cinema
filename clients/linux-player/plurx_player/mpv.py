@@ -143,8 +143,13 @@ def resolve_renderer(explicit=None):
 
 
 class Mpv:
-    def __init__(self, binary, socket_path, title="plurx Player", config_dir=None, audio_driver=None):
+    def __init__(self, binary, socket_path, title="plurx Player", config_dir=None, audio_driver=None,
+                 tv_route=None):
         self.binary = binary
+        # A tv_route.TvRoute runs mpv under dv-hdmi-lease on the television;
+        # the process this object holds is then the lease helper, which
+        # stops mpv and restores the desktop when it is stopped.
+        self.tv_route = tv_route
         # mpv's first audio output (see audio_driver_for); playback follows
         # the route by setting the ao property afterwards. None or empty
         # lets mpv probe its own list.
@@ -170,10 +175,14 @@ class Mpv:
         # Keep the window alive at EOF: the launcher owns next-episode transitions.
         config = [f"--config-dir={self.config_dir}"] if self.config_dir else []
         audio = [f"--ao={self.audio_driver}"] if self.audio_driver else []
-        return [self.binary, *config, *audio, "--idle=yes", "--keep-open=yes", "--force-window=yes", "--no-terminal",
+        args = [self.binary, *config, *audio, "--idle=yes", "--keep-open=yes", "--force-window=yes", "--no-terminal",
                 f"--input-ipc-server={self.socket_path}", f"--title={self.title}",
                 *VIDEO_ARGS, *SEEK_ARGS, *SAFETY_ARGS,
                 "--osc=no", f"--script={CINEMA_SCRIPT}"]
+        if self.tv_route is not None:
+            from .tv_route import wrap
+            args = wrap(args, self.tv_route)
+        return args
 
     def start(self, connect_timeout=15.0):
         env = loader_environment()
@@ -306,7 +315,7 @@ class Mpv:
             except MpvError:
                 pass
         try:
-            self.proc.wait(timeout=timeout)
+            self.proc.wait(timeout=timeout + (15 if self.tv_route is not None else 0))
         except subprocess.TimeoutExpired:
             self.kill()
         self._close_socket()
@@ -315,7 +324,9 @@ class Mpv:
         if self.proc is not None and self.proc.poll() is None:
             self.proc.terminate()
             try:
-                self.proc.wait(timeout=3)
+                # The lease helper stops mpv (up to 3 s), clears the vendor
+                # InfoFrame and restores the desktop before it exits.
+                self.proc.wait(timeout=20 if self.tv_route is not None else 3)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()

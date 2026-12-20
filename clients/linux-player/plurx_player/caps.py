@@ -58,7 +58,7 @@ def control_capabilities(native_dovi=False):
             "dual_player_preparation": False}
 
 
-def device_caps(build, native_dovi=False, split_truehd=False, route=None):
+def device_caps(build, native_dovi=False, split_truehd=False, route=None, dolby_vision_mode=None):
     # Report only encoded formats advertised at the session's start.
     carrier_rates = route.encoded_rates if route else ()
     encoded_48k = {codec for codec, rate in carrier_rates
@@ -105,5 +105,10 @@ def device_caps(build, native_dovi=False, split_truehd=False, route=None):
         **muxed_audio,
         "subtitle_overlays": [],
         "dv_transport": "hls",
-        "display": {"hdr": True, "dolby_vision": native_dovi},
+        # "lldv": the player maps Dolby Vision itself for a television that
+        # takes low-latency Dolby Vision over HDMI (tv_route.py). Diagnostic
+        # for the server (caps.rs DisplayCaps); the claim is unchanged,
+        # because the player maps as it does on the desktop.
+        "display": {"hdr": True, "dolby_vision": native_dovi,
+                    **({"dolby_vision_mode": dolby_vision_mode} if native_dovi and dolby_vision_mode else {})},
     }
