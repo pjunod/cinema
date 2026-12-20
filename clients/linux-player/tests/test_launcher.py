@@ -16,6 +16,7 @@ from unittest import mock
 import support
 from support import CODE, FILE_ID, ITEM_ID, TOKEN, LauncherCase, transcode_decision
 from plurx_player import launcher as launcher_module
+from plurx_player import mpv as mpv_module
 from plurx_player.audio_route import Route
 from plurx_player import playback as playback_module
 from plurx_player.trust import TrustStore, zenity_confirm
@@ -250,6 +251,54 @@ class Seeking(LauncherCase):
         seek_beat = [r for r in self.server.calls("POST", f"/api/v1/items/{ITEM_ID}/progress") if 6 <= r["at"] < 8]
         self.assertEqual(len(seek_beat), 1, "one immediate progress report on seek")
         self.assertEqual(seek_beat[0]["body"]["position_ms"], 80_000, "progress on seek")
+
+    def seek_near_the_end_of_a_short_session(self, producer_state, local_seconds, produced_end_ms=None):
+        # An 8 s source is shorter than the native startup window, so its
+        # first snapshot is the whole title (producer complete, ENDLIST), and
+        # mpv reads that playlist's duration as 8 s.
+        self.server.published_end_ms = 8_000
+        self.server.produced_end_ms = produced_end_ms
+        self.server.producer_state = producer_state
+        real_loop = playback_module.Playback.loop
+
+        def loop(playback):
+            def seek():
+                self.mpv.props(time_pos=local_seconds, duration=8.0)
+                self.assertTrue(playback.on_event({"event": "seek"}))
+                self.assertTrue(playback.on_event({"event": "playback-restart"}))
+
+            self.clock.at(6, seek)
+            return real_loop(playback)
+
+        self.close_at(14)
+        with mock.patch.object(playback_module.Playback, "loop", loop):
+            self.run_launcher()
+        return self.server.calls("POST", f"/api/v1/files/{FILE_ID}/hls/sessions")
+
+    def test_a_complete_short_session_keeps_a_seek_to_its_last_frame(self):
+        # mpv's own end-of-file lands at the last frame: a finished producer
+        # leaves no encoder to wait on, so the session is kept, not re-created.
+        creates = self.seek_near_the_end_of_a_short_session("complete", 8.0)
+        self.assertEqual(len(creates), 1, "no second session for a seek within the title")
+        self.assertEqual(len(self.server.sessions), 1)
+
+    def test_a_complete_short_session_keeps_a_seek_inside_the_old_margin(self):
+        creates = self.seek_near_the_end_of_a_short_session("complete", 7.0)
+        self.assertEqual(len(creates), 1, "the margin only guards a growing session")
+
+    def test_a_growing_session_still_recreates_near_its_published_edge(self):
+        creates = self.seek_near_the_end_of_a_short_session("running", 7.0)
+        self.assertEqual(len(creates), 2, "mpv would wait on the encoder inside the margin")
+
+    def test_a_growing_session_keeps_a_seek_at_the_margin(self):
+        creates = self.seek_near_the_end_of_a_short_session("running", 6.0)
+        self.assertEqual(len(creates), 1, "the margin's own edge is still inside")
+
+    def test_a_finished_producer_still_publishing_its_tail_keeps_the_margin(self):
+        # A native-split session can report its producer complete while the
+        # tail it produced is not yet published: mpv would wait at that edge.
+        creates = self.seek_near_the_end_of_a_short_session("complete", 7.0, produced_end_ms=12_000)
+        self.assertEqual(len(creates), 2, "unpublished production is still a growing edge")
 
 
 class ServerStop(LauncherCase):
@@ -707,6 +756,34 @@ class SessionDisplay(LauncherCase):
         environ = {}
         launcher_module.adopt_session_display(environ, lambda: "DISPLAY=$'\\033:0'\nWAYLAND_DISPLAY=wayland-0\n")
         self.assertEqual(environ, {"WAYLAND_DISPLAY": "wayland-0"})
+
+
+class MpvRelease(LauncherCase):
+    def test_an_mpv_older_than_036_is_refused_by_name_before_playback(self):
+        # Debian 12 ships 0.35.1: without user-data/ properties every play
+        # used to end in "set_property: property not found".
+        self.mpv.props(mpv_version="mpv 0.35.1")
+        self.assertEqual(self.run_launcher(), launcher_module.EXIT_PLAYBACK)
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn("is mpv 0.35.1", self.errors[0])
+        self.assertIn("needs mpv 0.36 or newer", self.errors[0])
+        self.assertNotIn("jellyfin-runtime", self.errors[0], "the companion runs the system mpv")
+        self.assertFalse([c for c in self.mpv.commands()
+                          if c[:2] == ["set_property", "user-data/cinema"]])
+
+    def test_mpv_036_plays(self):
+        self.mpv.props(mpv_version="mpv 0.36.0")
+        self.close_at(4)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(self.errors, [])
+
+    def test_release_parsing(self):
+        release = mpv_module.mpv_release
+        self.assertEqual(release("mpv 0.35.1 Copyright"), (0, 35))
+        self.assertEqual(release("mpv v0.40.0-12-gabcdef"), (0, 40))
+        self.assertEqual(release("mpv 1.0.0"), (1, 0))
+        self.assertIsNone(release("mpv UNKNOWN"))
+        self.assertIsNone(release(None))
 
 
 class VideoWindow(LauncherCase):

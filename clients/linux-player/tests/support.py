@@ -96,6 +96,8 @@ class FakePlurx:
         self.origins = [60_000]
         self.vod = False
         self.published_end_ms = 30_000
+        # None: everything produced is published, as for most sessions.
+        self.produced_end_ms = None
         self.producer_state = "running"
         self.control_status = 200
         self.control_error = None
@@ -161,7 +163,9 @@ class FakePlurx:
             if known is None:
                 return 404, {"code": "session_gone", "message": "no such session"}
             if leaf == "status" and method == "GET":
-                return 200, {"producer_state": self.producer_state, "published_end_ms": self.published_end_ms}
+                produced = self.published_end_ms if self.produced_end_ms is None else self.produced_end_ms
+                return 200, {"producer_state": self.producer_state, "published_end_ms": self.published_end_ms,
+                             "produced_end_ms": produced}
             if leaf == "control" and method == "POST":
                 return self.control(known, body)
             return 405, {"error": "method"}
