@@ -386,6 +386,13 @@ test('el_pill_follows_the_native_composition_level',function()
     assert(watchers['native-dovi-target-state'],'the overlay follows the level')
     update('native-dovi-target-state',native_state(true))
     assert(has(overlay.data,'EL'),'a change of the level redraws the pills')
+    local reconstructed=native_state(true)
+    reconstructed['physical-mapped']=false
+    reconstructed['enhancement-layer-nlq-active']=true
+    update('native-dovi-target-state',reconstructed)
+    data=pills_case(dv,native)
+    assert(has(data,'FEL')); assert(not has(data,'DYN')); assert(has(data,'RPU'))
+    update('native-dovi-target-state',native_state(true))
     -- The level attests composition by itself, before any renderer line arrives
     -- and whatever the stream claims.
     data=pills_case(dv,nil,{hdr='dolby_vision',dv_profile=7});assert(has(data,'EL'))
@@ -511,7 +518,7 @@ assert(not shown:find('FEL: delivered',1,true))
 assert(shown:find('Dolby Vision enhancements: MEL · RPU · DYN',1,true))
 update('native-dovi-target-state',{active=true,generation=1,['enhancement-layer-composed']=true})
 timers[1]()
-assert(panel_run():find("mapping — a minimal enhancement layer (MEL), which adds no picture detail",1,true))
+assert(panel_run():find("rendered picture — a minimal enhancement layer (MEL), which adds no picture detail",1,true))
 -- With the renderer's kind the row names its source and the cross-check.
 update('native-dovi-target-state',{active=true,generation=1,['enhancement-layer-composed']=true,['enhancement-layer-nlq-active']=true})
 timers[1]()

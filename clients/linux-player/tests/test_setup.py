@@ -170,6 +170,14 @@ class Setup(unittest.TestCase):
         self.assertEqual(result.transmitted, "unmeasured")
         native["active"] = False
         self.assertNotIn("layer composed", checks.output(self.mpv, False))
+        native["physical-mapped"] = False
+        details = checks.output(self.mpv, False)
+        self.assertIn("physical mapping skipped", details)
+        self.assertIn("layer composed", details)
+        self.assertIn("residual enabled", details)
+        self.assertNotIn("native DV active", details)
+        self.props["video-params"] = {}
+        self.assertNotIn("layer composed", checks.output(self.mpv, False))
 
     def test_trace_is_opt_in_and_preview_export_uses_only_redacted_fields(self):
         self.props["current-ao"] = "private-backend"
