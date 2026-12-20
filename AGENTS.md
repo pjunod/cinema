@@ -275,10 +275,9 @@ Apply the test-reuse rule above when following either guide.
   updated branch and run the affected checks. Reuse applicable passing results.
 - On a leased VM (`ci-fleet compile submit`), run unit tests with
   `--units 'CRATE ...'`, never `--command`. Only a `--units` check has
-  cargo-nextest and the lane's harness; a `--command` job has neither. Use
-  `--units-scope workspace` when the crates' tests need the lane's
-  `plurxd/cluster` features, because the default targeted scope builds only the named
-  packages. Use `--command` for builds and clippy
+  cargo-nextest and the lane's harness; a `--command` job has neither. Both
+  scopes build the lane's `plurxd/cluster` features; use `--units-scope
+  workspace` when the lane should adopt the passes. Use `--command` for builds and clippy
   ([docs/ci/RUST-UNIT-DEV-CHECKS.md](docs/ci/RUST-UNIT-DEV-CHECKS.md)).
 - Verify `rustc --version` (pinned 1.97.1) rather than trusting the default
   `cargo`. Remove stale source extractions when disk gets tight.
