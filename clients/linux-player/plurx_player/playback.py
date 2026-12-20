@@ -1045,8 +1045,8 @@ class Playback:
         requested_position = at_ms if at_ms is not None else (self.position_ms() or 0)
         saved = {key: getattr(self, key) for key in (
             "quality", "caps", "decision", "delivery", "mode", "method", "sidecar", "burn", "notice",
-            "audio", "requested_audio", "subtitle", "playback_id", "session", "origin_ms", "control_binding", "sequence",
-            "hdr_base")}
+            "audio", "requested_audio", "subtitle", "playback_id", "session", "origin_ms", "control_binding", "sequence")}
+        saved["hdr_base"] = self.hdr_base
         self.changing, self.chrome_error = True, None
         self.publish_chrome()
         self.progress("seek")
