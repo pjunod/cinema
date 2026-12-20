@@ -1251,30 +1251,101 @@ fn only_a_sole_uncontained_unknown_peak_copy_is_demoted() {
         refused(&fenced, binding, vector(1, 8));
     }
 
-    // A role sharing its family with another entry keeps full R.
+    // The Video role of a real two-role family (the fixed planning pair, the
+    // one admitted shape with a second role) keeps full R.
     let shared = ledger(Metric::Known(100), Metric::Known(100));
-    let held =
-        reserve_single(&shared, FamilyRole::Video, demand(1, 1, 8), Some(unknown)).expect("copy");
-    let binding = held[0].0.custody_binding();
-    let sibling = reserve_single(
-        &shared,
-        FamilyRole::Companion,
-        processless_demand(1, 1, 4),
-        None,
-    )
-    .expect("processless sibling");
-    {
-        let mut state = shared.inner.lock().unwrap();
-        let family = state.entries[&binding.reservation].family_role;
-        let sibling = sibling[0].0.custody_binding().reservation;
-        state.entries.get_mut(&sibling).unwrap().family_role =
-            family.map(|(id, _)| (id, FamilyRole::Companion));
-    }
+    let metadata = WorkloadDemand {
+        resources: Metric::Known(ResourceVector {
+            peak_memory_bytes: 4,
+            ..ResourceVector::default()
+        }),
+        limit_epoch: 1,
+        trial: false,
+    };
+    let roles = [
+        FamilyRoleDemand {
+            role: FamilyRole::Video,
+            demand: demand(1, 1, 8),
+            retained: None,
+        },
+        FamilyRoleDemand {
+            role: FamilyRole::Companion,
+            demand: metadata,
+            retained: None,
+        },
+    ];
+    let family = [FamilyDemand {
+        identity: shared.new_family().expect("family identity"),
+        roles: &roles,
+    }];
+    let held = shared
+        .reserve_families_claiming(&family, Some(&[unknown, MemoryClaim::PlanningMetadata]))
+        .expect("two-role family");
+    let video = held
+        .iter()
+        .map(|(reservation, _)| reservation.custody_binding())
+        .find(|binding| {
+            shared.inner.lock().unwrap().entries[&binding.reservation]
+                .family_role
+                .is_some_and(|(_, role)| role == FamilyRole::Video)
+        })
+        .expect("the family's Video role");
     {
         let mut state = shared.inner.lock().unwrap();
         let before = state.used;
+        assert!(!state.demote_extinct_copy(video));
+        assert_eq!(state.used, before);
+        assert_eq!(state.entries[&video.reservation].memory_claim, unknown);
+    }
+
+    // A sole role that is not Video keeps full R.
+    let audio = fresh();
+    let held =
+        reserve_single(&audio, FamilyRole::Audio, demand(1, 1, 8), Some(unknown)).expect("audio");
+    refused(&audio, held[0].0.custody_binding(), vector(1, 8));
+
+    // A binding that names the reservation under another epoch or ledger
+    // is not this entry's binding.
+    let mismatched = fresh();
+    let held = reserve_single(
+        &mismatched,
+        FamilyRole::Video,
+        demand(1, 1, 8),
+        Some(unknown),
+    )
+    .expect("copy");
+    let binding = held[0].0.custody_binding();
+    for other in [
+        ReservationBinding {
+            allocation_epoch: binding.allocation_epoch + 1,
+            ..binding
+        },
+        ReservationBinding {
+            ledger: binding.ledger + 1,
+            ..binding
+        },
+    ] {
+        refused(&mismatched, other, vector(1, 8));
+    }
+
+    // A contained producer (a real contained admission: its enforced leaf
+    // bound and the known claim pair it earns) keeps full R.
+    let contained_ledger = ledger(Metric::Known(100), Metric::Known(100));
+    let held = reserve_contained(&contained_ledger, demand(1, 4, 8), contained(8, 4))
+        .expect("contained copy");
+    let binding = held[0].0.custody_binding();
+    assert!(
+        contained_ledger.inner.lock().unwrap().entries[&binding.reservation]
+            .contained
+            .is_some()
+    );
+    {
+        let mut state = contained_ledger.inner.lock().unwrap();
+        let before = state.used;
+        let claim = state.entries[&binding.reservation].memory_claim;
         assert!(!state.demote_extinct_copy(binding));
         assert_eq!(state.used, before);
+        assert_eq!(state.entries[&binding.reservation].memory_claim, claim);
     }
 
     // A known bounded producer is not an unknown-peak copy.
