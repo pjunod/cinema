@@ -213,11 +213,14 @@ object Caps {
                     if (!ma && profile.format != AudioFormat.ENCODING_DTS) continue
                     val encoding = if (ma) AudioSinkEncoding.DTS_HD else AudioSinkEncoding.DTS
                     for (mask in profile.channelMasks) {
-                        val layout = when (mask) {
-                            AudioFormat.CHANNEL_OUT_5POINT1 -> "5.1"
-                            AudioFormat.CHANNEL_OUT_7POINT1_SURROUND -> if (ma) "7.1" else continue
-                            else -> continue
-                        }
+                        val layouts = dtsPassthroughLayouts(
+                            when (mask) {
+                                AudioFormat.CHANNEL_OUT_5POINT1 -> 6
+                                AudioFormat.CHANNEL_OUT_7POINT1_SURROUND -> 8
+                                else -> continue
+                            },
+                            ma,
+                        )
                         for (rate in profile.sampleRates) {
                             if (rate !in listOf(32000, 44100, 48000, 88200, 96000, 176400, 192000)) continue
                             val format = Format.Builder()
@@ -225,11 +228,15 @@ object Caps {
                                 .setChannelCount(Integer.bitCount(mask)).setSampleRate(rate).build()
                             val selected = player.getEncodingAndChannelConfigForPassthrough(format, attributes)
                             if (selected?.first != encoding || selected.second != mask) continue
-                            add(AudioPath("passthrough", if (ma) "dts_hd_ma" else "dts_core", layout, rate, false))
+                            for (layout in layouts) {
+                                add(AudioPath("passthrough", if (ma) "dts_hd_ma" else "dts_core", layout, rate, false))
+                            }
                         }
                     }
                 }
-            }
+                // Two device profiles may list the same mask and rate; the
+                // server refuses a document with a repeated row.
+            }.distinct()
         } catch (_: Exception) {
             emptyList()
         }

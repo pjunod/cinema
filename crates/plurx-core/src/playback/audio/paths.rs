@@ -314,6 +314,31 @@ mod tests {
         );
     }
 
+    /// ffprobe names ordinary DTS 5.1 `5.1(side)`. A client that proves a
+    /// six-channel passthrough track claims it under both names; the single
+    /// `5.1` row of [`caps`] still refuses the side layout.
+    #[test]
+    fn a_six_channel_passthrough_claimed_under_both_names_copies_side_surrounds() {
+        let mut c = caps();
+        let side = source("DTS", "5.1(side)", 6, 48000);
+        check(&c, &side, None);
+        c.audio_sinks[0]
+            .limits
+            .as_mut()
+            .expect("DTS paths")
+            .paths
+            .push(AudioPath {
+                path: PathKind::Passthrough,
+                profile: SourceProfile::DtsCore,
+                layout: Layout::Side,
+                sample_rate_hz: 48000,
+                objects: false,
+            });
+        check(&c, &side, Some("receiver"));
+        check(&c, &source("DTS", "5.1", 6, 48000), Some("receiver"));
+        check(&c, &source("DTS-HD MA", "5.1(side)", 6, 48000), None);
+    }
+
     #[test]
     fn sealed_copy_requires_the_original_path_on_replay() {
         let s = source("DTS", "5.1", 6, 48000);
