@@ -1496,9 +1496,14 @@ async fn remove_own_node(
         None => true,
         Some(device) => match crate::sharing_handoff::remove_device(&state, &device).await {
             Ok(()) => true,
-            // Without a saved key here or on another cluster node, the device
-            // cannot be removed; the owner removes it in the admin console.
-            Err("sharing_network_authorization_required") => false,
+            // Without a saved key here or on another cluster node, or when
+            // the holder does not see this device as this node's own (its
+            // name changed with a server rename), the device cannot be removed
+            // from here; the owner removes it in the admin console. The local
+            // node key is wiped either way, so this copy cannot rejoin.
+            Err("sharing_network_authorization_required" | "sharing_handoff_device_mismatch") => {
+                false
+            }
             Err(code) => return Err(failure(StatusCode::BAD_GATEWAY, code)),
         },
     };

@@ -44,9 +44,11 @@ pub(crate) const MAX_REQUEST_BYTES: usize = 1024;
 const MAX_RESPONSE_BYTES: usize = 4096;
 /// The holder makes at most two Tailscale API calls of at most 15 s each.
 const TIMEOUT: Duration = Duration::from_secs(35);
-/// At most one join key per member in this interval. A member's own join
-/// backoff already spaces its attempts; this bounds a member stuck in a loop.
-const MINT_INTERVAL: Duration = Duration::from_secs(20);
+/// At most one request of each kind per member in this interval. A member's
+/// own join backoff and hourly expiry retry already space its requests; this
+/// bounds a member stuck in a loop, so it cannot spend the holder's Tailscale
+/// API budget that the holder's own sharing also needs.
+const REQUEST_INTERVAL: Duration = Duration::from_secs(20);
 /// A recorded member must be missing from the roster this long, across
 /// passes, before the holder deletes its device. A roster read during a
 /// restart or a brief removal and re-add costs nothing.
@@ -55,7 +57,7 @@ const INFO: &[u8] = b"plurx sharing own-node join key v1";
 const RECORDS: &str = "member-devices.json";
 const UNAUTHORIZED: &str = "sharing_network_authorization_required";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Op {
     Join,
@@ -94,18 +96,23 @@ fn record_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-fn mint_admitted(member: &str, now: Instant) -> bool {
-    static LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+fn admitted(op: Op, member: &str, now: Instant) -> bool {
+    static LAST: OnceLock<Mutex<HashMap<(Op, String), Instant>>> = OnceLock::new();
     let mut last = LAST
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    last.retain(|_, at| now.duration_since(*at) < MINT_INTERVAL);
-    if last.contains_key(member) {
+    last.retain(|_, at| now.duration_since(*at) < REQUEST_INTERVAL);
+    let key = (op, member.to_owned());
+    if last.contains_key(&key) {
         return false;
     }
-    last.insert(member.to_owned(), now);
+    last.insert(key, now);
     true
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(clock_ms()).unwrap_or(0)
 }
 
 // ---- Sealing a join key to the member's one-time key ----
@@ -120,7 +127,8 @@ fn derive(
     let salt_bytes = [member_public, holder_public].concat();
     let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt_bytes);
     let info = [INFO, member.as_bytes(), b"\0", holder.as_bytes()];
-    let okm = salt.extract(shared).expand(&info, &aead::CHACHA20_POLY1305)?;
+    let prk = salt.extract(shared);
+    let okm = prk.expand(&info, &aead::CHACHA20_POLY1305)?;
     Ok(aead::LessSafeKey::new(aead::UnboundKey::from(okm)))
 }
 
@@ -136,8 +144,8 @@ fn seal(key: &Secret, member_public: &[u8], member: &str, holder: &str) -> Resul
         return Err("sharing_handoff_invalid_request");
     }
     let rng = SystemRandom::new();
-    let private = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng)
-        .map_err(|_| FAILED)?;
+    let private =
+        agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng).map_err(|_| FAILED)?;
     let public = private.compute_public_key().map_err(|_| FAILED)?;
     let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, member_public);
     let sealing = agreement::agree_ephemeral(private, &peer, |shared| {
@@ -189,7 +197,7 @@ impl Opener {
         .map_err(|_| INVALID)?
         .map_err(|_| INVALID)?;
         let plain = opening
-            .open_in_place(nonce(), aead::Aad::from(INFO), &mut *buffer)
+            .open_in_place(nonce(), aead::Aad::from(INFO), &mut buffer)
             .map_err(|_| INVALID)?;
         let text = std::str::from_utf8(plain).map_err(|_| INVALID)?;
         crate::sharing_network::auth_key(text)
@@ -318,7 +326,9 @@ pub(crate) async fn remove_device(state: &AppState, device: &str) -> Result<()> 
 // ---- Holder side ----
 
 /// `POST /internal/cluster/sharing/node/key`: act for the requesting member's
-/// own device. Every answer is signed for that member.
+/// own device. Every answer from the holder logic, refusals included, is
+/// signed for that member; only a request that fails peer authentication, or a
+/// reply that cannot be signed, gets a bare status the member ignores.
 pub(crate) async fn receive(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -355,8 +365,14 @@ pub(crate) async fn receive(
     let mut response = (status, bytes).into_response();
     let headers = response.headers_mut();
     headers.insert(RESPONSE_SIGNATURE_HEADER, signature);
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
     response
 }
 
@@ -381,26 +397,32 @@ async fn act(state: &AppState, member: &str, body: &[u8]) -> (StatusCode, Value)
     if !crate::sharing_network::holds_authorization(state).await {
         return refusal(StatusCode::NOT_FOUND, "sharing_handoff_not_holder");
     }
+    if !admitted(request.op, member, Instant::now()) {
+        return refusal(
+            StatusCode::TOO_MANY_REQUESTS,
+            "sharing_handoff_rate_limited",
+        );
+    }
     let hostname = crate::sharing_node::hostname(&state.server_name, member);
     match request.op {
         Op::Join => {
-            let Some(public) = request
+            // `valid` checked the key decodes to 32 bytes.
+            let public = request
                 .public_key
                 .as_deref()
-                .and_then(|key| STANDARD.decode(key).ok())
-            else {
-                return refusal(StatusCode::BAD_REQUEST, "sharing_handoff_invalid_request");
-            };
-            if !mint_admitted(member, Instant::now()) {
-                return refusal(StatusCode::TOO_MANY_REQUESTS, "sharing_handoff_rate_limited");
-            }
+                .and_then(member_public_key)
+                .unwrap_or_default();
+            retire_recorded(state, member).await;
             let key = match crate::sharing_network::mint_join_key(state).await {
                 Ok(key) => key,
                 Err(code) => return refusal(failure_status(code), code),
             };
             match seal(&key, &public, member, &state.node_id) {
                 Ok(sealed) => {
-                    tracing::info!(member, "minted a Tailscale join key for a cluster member's own node");
+                    tracing::info!(
+                        member,
+                        "minted a Tailscale join key for a cluster member's own node"
+                    );
                     (StatusCode::OK, json!(sealed))
                 }
                 Err(code) => refusal(StatusCode::INTERNAL_SERVER_ERROR, code),
@@ -415,7 +437,10 @@ async fn act(state: &AppState, member: &str, body: &[u8]) -> (StatusCode, Value)
             };
             let result = match (request.op, found) {
                 (_, DeviceMatch::Other) => {
-                    tracing::warn!(member, "a cluster member asked about a device that is not its own; refused");
+                    tracing::warn!(
+                        member,
+                        "a cluster member asked about a device that is not its own; refused"
+                    );
                     return refusal(StatusCode::CONFLICT, "sharing_handoff_device_mismatch");
                 }
                 (Op::Keep, DeviceMatch::Absent) => {
@@ -425,10 +450,12 @@ async fn act(state: &AppState, member: &str, body: &[u8]) -> (StatusCode, Value)
                     crate::sharing_network::disable_key_expiry(state, &device).await
                 }
                 (_, DeviceMatch::Absent) => Ok(()),
-                (_, DeviceMatch::Named) => match crate::sharing_network::delete_device(state, &device).await {
-                    Err("sharing_network_not_found") => Ok(()),
-                    other => other,
-                },
+                (_, DeviceMatch::Named) => {
+                    match crate::sharing_network::delete_device(state, &device).await {
+                        Err("sharing_network_not_found") => Ok(()),
+                        other => other,
+                    }
+                }
             };
             if let Err(code) = result {
                 return refusal(failure_status(code), code);
@@ -436,26 +463,100 @@ async fn act(state: &AppState, member: &str, body: &[u8]) -> (StatusCode, Value)
             let _guard = record_lock().lock().await;
             let mut records = load(state);
             if request.op == Op::Keep {
-                records.insert(member.to_owned(), Record { device, absent_since_ms: None });
+                records.insert(
+                    member.to_owned(),
+                    Record {
+                        device,
+                        absent_since_ms: None,
+                    },
+                );
             } else {
                 records.remove(member);
             }
             if save(state, &records).is_err() {
-                tracing::warn!(member, "could not record a cluster member's Tailscale device");
+                tracing::warn!(
+                    member,
+                    "could not record a cluster member's Tailscale device"
+                );
             }
             (StatusCode::OK, json!({}))
         }
     }
 }
 
+/// A member's one-time X25519 public key, only in its exact 32-byte form.
+fn member_public_key(encoded: &str) -> Option<Vec<u8>> {
+    if encoded.len() > 64 {
+        return None;
+    }
+    STANDARD.decode(encoded).ok().filter(|key| key.len() == 32)
+}
+
 impl Request {
+    /// The whole request is checked before the holder spends anything on it,
+    /// so a malformed one never mints a key or uses the member's turn.
     fn valid(&self) -> bool {
         match self.op {
             Op::Join => {
                 self.device.is_none()
-                    && self.public_key.as_ref().is_some_and(|key| key.len() <= 64)
+                    && self
+                        .public_key
+                        .as_deref()
+                        .and_then(member_public_key)
+                        .is_some()
             }
-            Op::Keep | Op::Remove => self.public_key.is_none() && self.device.is_some(),
+            Op::Keep | Op::Remove => {
+                self.public_key.is_none()
+                    && self
+                        .device
+                        .as_deref()
+                        .is_some_and(crate::sharing_network::good_id)
+            }
+        }
+    }
+}
+
+/// A member asking to join has no working node: a reinstall or lost data
+/// directory, or a node signed out. The device it had before, recorded when
+/// its expiry was disabled, is deleted first, so the new node takes the plain
+/// `cinema-<server>-<node>` name instead of a suffixed one the device check
+/// would refuse. Only that recorded device ID is deleted.
+async fn retire_recorded(state: &AppState, member: &str) {
+    let device = {
+        let _guard = record_lock().lock().await;
+        load(state).get(member).map(|record| record.device.clone())
+    };
+    let Some(device) = device else {
+        return;
+    };
+    match crate::sharing_network::delete_device(state, &device).await {
+        Ok(()) | Err("sharing_network_not_found") => {
+            forget(state, member, &device).await;
+            tracing::info!(
+                member,
+                "deleted a cluster member's earlier Tailscale device before it joins again"
+            );
+        }
+        Err(code) => {
+            tracing::warn!(member, code, "could not delete a cluster member's earlier Tailscale device; its new device may take a suffixed name")
+        }
+    }
+}
+
+/// Drop a member's record if it still names `device`.
+async fn forget(state: &AppState, member: &str, device: &str) {
+    let _guard = record_lock().lock().await;
+    let mut records = load(state);
+    if records
+        .get(member)
+        .is_some_and(|record| record.device == device)
+    {
+        records.remove(member);
+        if save(state, &records).is_err() {
+            tracing::warn!(
+                member,
+                "could not record cluster members' Tailscale devices"
+            );
         }
     }
 }
@@ -485,7 +586,11 @@ fn save(state: &AppState, records: &Records) -> std::io::Result<()> {
 
 /// Mark which recorded members are missing from the roster and return the
 /// devices of those missing for at least the grace period.
-fn departed(records: &mut Records, members: &BTreeSet<String>, now_ms: u64) -> Vec<(String, String)> {
+fn departed(
+    records: &mut Records,
+    members: &BTreeSet<String>,
+    now_ms: u64,
+) -> Vec<(String, String)> {
     let mut gone = Vec::new();
     for (node, record) in records.iter_mut() {
         if members.contains(node) {
@@ -501,39 +606,52 @@ fn departed(records: &mut Records, members: &BTreeSet<String>, now_ms: u64) -> V
 }
 
 /// On the holder: delete the devices of members that have left the cluster.
-/// Runs with the share cleanup loop; does nothing without records, and never
-/// acts on a roster it could not read.
+/// Runs with the share cleanup loop; does nothing without records, never acts
+/// on a roster it could not read, and never on an empty one: a holder outside
+/// any cluster (standalone, removed, or recovering) cannot tell who left. The
+/// record lock is not held across Tailscale calls, so members' requests are
+/// never kept waiting behind a pass.
 pub(crate) async fn prune_departed(state: &AppState) {
-    let _guard = record_lock().lock().await;
-    let mut records = load(state);
-    if records.is_empty() {
-        return;
-    }
-    let Ok(peers) = state.cluster.directory().peers(Purpose::Operations).await else {
-        return;
+    let gone = {
+        let _guard = record_lock().lock().await;
+        let mut records = load(state);
+        if records.is_empty() {
+            return;
+        }
+        let Ok(peers) = state.cluster.directory().peers(Purpose::Operations).await else {
+            return;
+        };
+        if peers.all().is_empty() {
+            return;
+        }
+        let members: BTreeSet<String> = peers
+            .all()
+            .iter()
+            .map(|peer| peer.node_id.clone())
+            .chain(std::iter::once(state.node_id.clone()))
+            .collect();
+        let before = records.clone();
+        let gone = departed(&mut records, &members, now_ms());
+        if records != before && save(state, &records).is_err() {
+            tracing::warn!("could not record cluster members' Tailscale devices");
+        }
+        gone
     };
-    let members: BTreeSet<String> = peers
-        .all()
-        .iter()
-        .map(|peer| peer.node_id.clone())
-        .chain(std::iter::once(state.node_id.clone()))
-        .collect();
-    let before = records.clone();
-    for (node, device) in departed(&mut records, &members, clock_ms()) {
+    for (node, device) in gone {
         match crate::sharing_network::delete_device(state, &device).await {
             Ok(()) | Err("sharing_network_not_found") => {
-                tracing::info!(node, "deleted the Tailscale device of a node that left the cluster");
-                records.remove(&node);
+                forget(state, &node, &device).await;
+                tracing::info!(
+                    node,
+                    "deleted the Tailscale device of a node that left the cluster"
+                );
             }
             // No key any more: nothing here can act; the records wait for it.
-            Err(UNAUTHORIZED) => break,
+            Err(UNAUTHORIZED) if !crate::sharing_network::holds_authorization(state).await => break,
             Err(code) => {
                 tracing::warn!(node, code, "could not delete the Tailscale device of a node that left the cluster; retrying")
             }
         }
-    }
-    if records != before && save(state, &records).is_err() {
-        tracing::warn!("could not record cluster members' Tailscale devices");
     }
 }
 
@@ -560,7 +678,8 @@ mod tests {
     #[test]
     fn a_sealed_join_key_does_not_contain_the_key_and_refuses_tampering() {
         let opener = Opener::new().expect("opener");
-        let mut sealed = seal(&Secret::from_cleartext(KEY), &opener.public, "b", "a").expect("seal");
+        let mut sealed =
+            seal(&Secret::from_cleartext(KEY), &opener.public, "b", "a").expect("seal");
         let raw = STANDARD.decode(&sealed.sealed).expect("base64");
         assert!(!raw.windows(KEY.len()).any(|w| w == KEY.as_bytes()));
         let mut flipped = raw.clone();
@@ -572,47 +691,97 @@ mod tests {
     #[test]
     fn a_sealed_reply_must_carry_a_real_auth_key() {
         let opener = Opener::new().expect("opener");
-        let sealed = seal(&Secret::from_cleartext("tskey-api-not-a-join-key"), &opener.public, "b", "a")
-            .expect("seal");
+        let sealed = seal(
+            &Secret::from_cleartext("tskey-api-not-a-join-key"),
+            &opener.public,
+            "b",
+            "a",
+        )
+        .expect("seal");
         assert!(opener.open(&sealed, "b", "a").is_err());
         assert!(seal(&Secret::from_cleartext(KEY), &[0; 31], "b", "a").is_err());
     }
 
     #[test]
     fn requests_name_exactly_what_their_operation_needs() {
-        let parse = |raw: &str| serde_json::from_str::<Request>(raw).ok().filter(Request::valid);
-        assert!(parse(r#"{"op":"join","public_key":"AAAA"}"#).is_some());
-        assert!(parse(r#"{"op":"keep","device":"nABC"}"#).is_some());
-        assert!(parse(r#"{"op":"remove","device":"nABC"}"#).is_some());
-        assert!(parse(r#"{"op":"join","public_key":"AAAA","device":"nABC"}"#).is_none());
-        assert!(parse(r#"{"op":"keep","public_key":"AAAA","device":"nABC"}"#).is_none());
-        assert!(parse(r#"{"op":"keep"}"#).is_none());
-        assert!(parse(r#"{"op":"join"}"#).is_none());
-        assert!(parse(r#"{"op":"join","public_key":"AAAA","token":"x"}"#).is_none());
-        assert!(parse(r#"{"op":"mint","public_key":"AAAA"}"#).is_none());
+        let key = STANDARD.encode([7u8; 32]);
+        let parse = |raw: String| {
+            serde_json::from_str::<Request>(&raw)
+                .ok()
+                .filter(Request::valid)
+        };
+        assert!(parse(format!(r#"{{"op":"join","public_key":"{key}"}}"#)).is_some());
+        assert!(parse(r#"{"op":"keep","device":"nABC"}"#.into()).is_some());
+        assert!(parse(r#"{"op":"remove","device":"nABC"}"#.into()).is_some());
+        assert!(parse(format!(
+            r#"{{"op":"join","public_key":"{key}","device":"nABC"}}"#
+        ))
+        .is_none());
+        assert!(parse(format!(
+            r#"{{"op":"keep","public_key":"{key}","device":"nABC"}}"#
+        ))
+        .is_none());
+        assert!(parse(r#"{"op":"keep"}"#.into()).is_none());
+        assert!(parse(r#"{"op":"join"}"#.into()).is_none());
+        assert!(parse(format!(
+            r#"{{"op":"join","public_key":"{key}","token":"x"}}"#
+        ))
+        .is_none());
+        assert!(parse(format!(r#"{{"op":"mint","public_key":"{key}"}}"#)).is_none());
+        // Checked in full before anything is spent: a key of the wrong
+        // length, or a device ID Tailscale could never issue, is refused.
+        for short in [
+            STANDARD.encode([7u8; 31]),
+            STANDARD.encode([7u8; 48]),
+            "AAAA".to_owned(),
+        ] {
+            assert!(parse(format!(r#"{{"op":"join","public_key":"{short}"}}"#)).is_none());
+        }
+        assert!(parse(r#"{"op":"keep","device":"../n"}"#.into()).is_none());
+        assert!(parse(r#"{"op":"remove","device":""}"#.into()).is_none());
     }
 
     #[test]
     fn only_known_holder_codes_are_passed_on() {
-        assert_eq!(reply_code(br#"{"code":"sharing_handoff_rate_limited"}"#), "sharing_handoff_rate_limited");
-        assert_eq!(reply_code(br#"{"code":"made_up"}"#), "sharing_handoff_failed");
+        assert_eq!(
+            reply_code(br#"{"code":"sharing_handoff_rate_limited"}"#),
+            "sharing_handoff_rate_limited"
+        );
+        assert_eq!(
+            reply_code(br#"{"code":"made_up"}"#),
+            "sharing_handoff_failed"
+        );
         assert_eq!(reply_code(b"not json"), "sharing_handoff_failed");
     }
 
     #[test]
-    fn join_keys_are_minted_at_most_once_per_member_per_interval() {
+    fn each_kind_of_request_is_admitted_at_most_once_per_member_per_interval() {
         let now = Instant::now();
-        assert!(mint_admitted("rate-b", now));
-        assert!(!mint_admitted("rate-b", now + Duration::from_secs(1)));
-        assert!(mint_admitted("rate-c", now));
-        assert!(mint_admitted("rate-b", now + MINT_INTERVAL));
+        assert!(admitted(Op::Join, "rate-b", now));
+        assert!(!admitted(Op::Join, "rate-b", now + Duration::from_secs(1)));
+        assert!(admitted(Op::Keep, "rate-b", now + Duration::from_secs(1)));
+        assert!(!admitted(Op::Keep, "rate-b", now + Duration::from_secs(2)));
+        assert!(admitted(Op::Join, "rate-c", now));
+        assert!(admitted(Op::Join, "rate-b", now + REQUEST_INTERVAL));
     }
 
     #[test]
     fn a_member_device_is_deleted_only_after_it_stays_out_of_the_roster() {
         let mut records = Records::new();
-        records.insert("b".into(), Record { device: "nB".into(), absent_since_ms: None });
-        records.insert("c".into(), Record { device: "nC".into(), absent_since_ms: None });
+        records.insert(
+            "b".into(),
+            Record {
+                device: "nB".into(),
+                absent_since_ms: None,
+            },
+        );
+        records.insert(
+            "c".into(),
+            Record {
+                device: "nC".into(),
+                absent_since_ms: None,
+            },
+        );
         let members: BTreeSet<String> = ["a".to_owned(), "b".to_owned()].into();
         assert!(departed(&mut records, &members, 1_000).is_empty());
         assert_eq!(records["c"].absent_since_ms, Some(1_000));

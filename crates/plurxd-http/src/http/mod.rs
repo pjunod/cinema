@@ -2893,6 +2893,11 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
     if method == Method::POST && path == internal_auth_revocation::PATH {
         return true;
     }
+    // The sharing key holder answers members whatever its own role, so a
+    // member never falls back to a sign-in link while a holder is reachable.
+    if method == Method::POST && path == crate::sharing_handoff::PATH {
+        return true;
+    }
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
         return true;
     }
@@ -3054,6 +3059,11 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
         return true;
     }
     if method == Method::POST && path == internal_auth_revocation::PATH {
+        return true;
+    }
+    // The sharing key holder answers members whatever its own role, so a
+    // member never falls back to a sign-in link while a holder is reachable.
+    if method == Method::POST && path == crate::sharing_handoff::PATH {
         return true;
     }
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {

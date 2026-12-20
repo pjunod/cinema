@@ -120,13 +120,17 @@ key is a full user credential, so it is not replicated or sent to other nodes.
 *Hand-off (`sharing_handoff.rs`).* A node without the key asks the other
 committed members over the signed internal peer route
 `POST /internal/cluster/sharing/node/key` (exact-request member
-authentication; the holder signs every answer, including refusals). A node
-that does not hold the key answers 404; the holder acts for the **requesting
-member's own device only**:
+authentication; every answer from the hand-off logic, refusals included, is
+signed, and only a request that fails peer authentication gets a bare 401). The
+route is open on learners and on nodes in maintenance, since the holder may be
+either. A malformed request is refused 400 before anything else, a node that
+does not hold the key answers 404, and each member may make each kind of
+request at most once per 20 s (429 `sharing_handoff_rate_limited`). The holder
+acts for the **requesting member's own device only**:
 
 | `op` | Holder does |
 |---|---|
-| `join` | Mints one single-use, 10-minute, preauthorized auth key (at most one per member per 20 s) and returns it sealed to the member |
+| `join` | Deletes the member's earlier recorded device, if any, then mints one single-use, 10-minute, preauthorized auth key and returns it sealed to the member |
 | `keep` | Disables key expiry for the member's device |
 | `remove` | Deletes the member's device; an already removed device counts as removed |
 
@@ -140,13 +144,25 @@ key user's devices by either Tailscale ID (the node reports its stable
 `nodeId`; the listing also carries the legacy `id`) and requires a
 non-external device whose name is exactly `cinema-<server>-<member>` (409
 `sharing_handoff_device_mismatch` otherwise). A renamed server's members get
-the 409 until they rejoin under the new name.
+the 409 until they rejoin under the new name; removing such a node's own device
+then wipes its local node key and reports `device_removed: false`, as without a
+key. The whole request, including the key's 32-byte form and the device ID's
+form, is checked before the holder spends a Tailscale call on it.
+
+A member asks to `join` only when it has no working node: a reinstall, a lost
+data directory, or a node signed out. Its old device would otherwise still hold
+the name, Tailscale would give the new device a suffixed name
+(`cinema-<server>-<member>-1`) that the device check refuses, and the old
+device would never be deleted. So before minting, the holder deletes the
+member's earlier device, by the exact ID it recorded.
 
 The holder records which member owns which device
 (`sharing-network/member-devices.json`) on `keep`. With the share cleanup loop
 (every 30 s) it deletes the device of a recorded member that has been missing
-from the committed roster for ten minutes, and never acts on a roster it could
-not read. Only with no holder in the cluster (no key saved, or the holder
+from the committed roster for ten minutes. It never acts on a roster it could
+not read, nor on an empty one: a holder outside any cluster (standalone,
+removed, or recovering) cannot tell who left. The records lock is never held
+across a Tailscale call, so a pass cannot hold up members' requests. Only with no holder in the cluster (no key saved, or the holder
 unreachable) does a node fall back to its own sign-in link (sign in as the
 key's Tailscale user); it then keeps Tailscale's default key expiry until the
 holder can act for it. All of the cluster's devices must belong to the key's user and tailnet,

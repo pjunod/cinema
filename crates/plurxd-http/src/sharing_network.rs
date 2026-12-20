@@ -27,7 +27,7 @@ fn directory(state: &AppState) -> Result<PathBuf> {
     sharing_host::private_directory(&p).map_err(|_| "sharing_network_storage_unavailable")?;
     Ok(p)
 }
-fn good_id(value: &str) -> bool {
+pub(crate) fn good_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value
@@ -168,7 +168,11 @@ pub(crate) enum DeviceMatch {
 }
 /// Look `device` up among the API key's devices, by either ID, and check
 /// that it is a non-external device named `hostname`.
-pub(crate) async fn device_match(state: &AppState, device: &str, hostname: &str) -> Result<DeviceMatch> {
+pub(crate) async fn device_match(
+    state: &AppState,
+    device: &str,
+    hostname: &str,
+) -> Result<DeviceMatch> {
     if !good_id(device) {
         return Err("sharing_network_invalid_response");
     }
@@ -178,7 +182,9 @@ pub(crate) async fn device_match(state: &AppState, device: &str, hostname: &str)
 fn classify_device(rows: &[Device], device: &str, hostname: &str) -> DeviceMatch {
     match rows.iter().find(|d| d.id == device || d.node_id == device) {
         None => DeviceMatch::Absent,
-        Some(d) if !d.is_external && d.name.split('.').next() == Some(hostname) => DeviceMatch::Named,
+        Some(d) if !d.is_external && d.name.split('.').next() == Some(hostname) => {
+            DeviceMatch::Named
+        }
         Some(_) => DeviceMatch::Other,
     }
 }
@@ -1079,15 +1085,41 @@ mod tests {
             device("222", "nOther", "laptop.tail123.ts.net", false),
             device("333", "nShared", "cinema-home-c.tail123.ts.net", true),
         ];
-        assert_eq!(classify_device(&rows, "nMember", "cinema-home-b"), DeviceMatch::Named);
-        assert_eq!(classify_device(&rows, "111", "cinema-home-b"), DeviceMatch::Named);
-        assert_eq!(classify_device(&rows, "nMember", "cinema-home-c"), DeviceMatch::Other);
-        assert_eq!(classify_device(&rows, "nOther", "cinema-home-b"), DeviceMatch::Other);
-        assert_eq!(classify_device(&rows, "nShared", "cinema-home-c"), DeviceMatch::Other);
-        assert_eq!(classify_device(&rows, "nGone", "cinema-home-b"), DeviceMatch::Absent);
+        assert_eq!(
+            classify_device(&rows, "nMember", "cinema-home-b"),
+            DeviceMatch::Named
+        );
+        assert_eq!(
+            classify_device(&rows, "111", "cinema-home-b"),
+            DeviceMatch::Named
+        );
+        assert_eq!(
+            classify_device(&rows, "nMember", "cinema-home-c"),
+            DeviceMatch::Other
+        );
+        assert_eq!(
+            classify_device(&rows, "nOther", "cinema-home-b"),
+            DeviceMatch::Other
+        );
+        assert_eq!(
+            classify_device(&rows, "nShared", "cinema-home-c"),
+            DeviceMatch::Other
+        );
+        assert_eq!(
+            classify_device(&rows, "nGone", "cinema-home-b"),
+            DeviceMatch::Absent
+        );
         // A name that only starts with the member's name is someone else's.
-        let rows = vec![device("444", "nLonger", "cinema-home-b2.tail123.ts.net", false)];
-        assert_eq!(classify_device(&rows, "nLonger", "cinema-home-b"), DeviceMatch::Other);
+        let rows = vec![device(
+            "444",
+            "nLonger",
+            "cinema-home-b2.tail123.ts.net",
+            false,
+        )];
+        assert_eq!(
+            classify_device(&rows, "nLonger", "cinema-home-b"),
+            DeviceMatch::Other
+        );
     }
     #[test]
     fn external_invite_ids_cannot_escape_fixed_control_paths() {
