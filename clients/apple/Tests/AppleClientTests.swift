@@ -5149,8 +5149,14 @@ final class AppleClientTests: XCTestCase {
             playerSource.range(of: "private var autoplaySettingsButton", range: settingsStart.upperBound..<playerSource.endIndex)
         )
         let settings = String(playerSource[settingsStart.lowerBound..<settingsEnd.upperBound])
-        XCTAssertTrue(settings.contains("gearshape.fill"))
+        // The touch settings button is the gear menu; its panel folds autoplay
+        // and the reusable copy (PlayerOptionMenuControl, `.settings`).
+        XCTAssertTrue(settings.contains("optionMenu(.settings)"))
         XCTAssertTrue(settings.contains("autoplaySettingsButton"))
+        let menuStart = try XCTUnwrap(playerSource.range(of: "private struct PlayerOptionMenuControl"))
+        let menu = String(playerSource[menuStart.lowerBound...])
+        XCTAssertTrue(menu.contains("case .settings:\n            Image(systemName: \"gearshape.fill\")"))
+        XCTAssertTrue(menu.contains("optionMenuPanel(\"Playback settings\") {\n                PlayerAutoplaySettingButton"))
     }
 
     private func playerInputContractFixture() throws -> PlayerInputContractFixture {
