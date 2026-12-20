@@ -160,9 +160,11 @@ BUILD_SPECS = {
     # changes.
     # The HDR10+ delivered attribute adds its Node test to web-unit-check; no
     # native recipe changes.
+    # The standalone default build chooses the daemon variant in the docker
+    # and docker-up recipes; no native recipe changes.
     # Binge adds its three Node tests to web-unit-check and the separate
     # web-binge-browser-check target; no native recipe changes.
-    'Makefile': 'baa8766d7e863f4fb09e5d24693e75118658689468c278a05694b79a46a53c60',
+    'Makefile': '1367022ff24bc7992965d2d6d7349e597297c495837e3c3184cc1187b6365bbf',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

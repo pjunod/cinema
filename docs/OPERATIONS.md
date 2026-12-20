@@ -1291,6 +1291,7 @@ docker compose stop plurxd
 cp -a "$data_dir" "$data_dir.forensic-$stamp"
 
 # Run the inspector from the same image, with the evidence mounted read-only.
+# A voter runs a cluster image, which carries plurx-cluster-check.
 docker run --rm --read-only \
   --tmpfs /tmp:rw,noexec,nosuid,size=2g \
   -v "$data_dir.forensic-$stamp:/forensic:ro" \

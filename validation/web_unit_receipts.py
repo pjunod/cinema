@@ -67,10 +67,12 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # GRADLE_OPTS line); no web command changes.
 # The HDR10+ delivered attribute adds tests/web/hdr10plus-delivered.test.js to
 # web-unit-check.
+# The standalone default build chooses the daemon variant in the docker and
+# docker-up recipes; no web command changes.
 # Binge adds tests/web/binge-model.test.js, binge-strip.test.js and
 # up-next.test.js to web-unit-check (one node --test line) and the separate
 # web-binge-browser-check target.
-MAKEFILE_SHA256 = 'baa8766d7e863f4fb09e5d24693e75118658689468c278a05694b79a46a53c60'
+MAKEFILE_SHA256 = '1367022ff24bc7992965d2d6d7349e597297c495837e3c3184cc1187b6365bbf'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

@@ -67,6 +67,13 @@ services:
         # The commit time, so a rebuild of one commit stamps the same built_at
         # (crates/plurxd-version/build_support/source_date.rs). `make docker-up` sets it.
         SOURCE_DATE_EPOCH: ${SOURCE_DATE_EPOCH:-}
+        # Which daemon to build. Standalone is SQLite-only; cluster compiles in
+        # cluster support. `make docker-up` asks scripts/plurxd-variant, which
+        # picks cluster only for a configured cluster or existing cluster
+        # storage. Set PLURXD_VARIANT in .env to choose yourself; a bare
+        # `docker compose up --build` without it builds standalone, and a
+        # standalone daemon given cluster configuration refuses to start.
+        PLURXD_VARIANT: ${PLURXD_VARIANT:-standalone}
     image: ${PLURX_IMAGE:-plurx/plurxd:latest}
     container_name: plurxd
     # On a Raft voter plurxd must not be starved by another container

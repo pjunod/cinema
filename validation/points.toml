@@ -2119,6 +2119,7 @@ paths = [
   "tests/operations/test_ffmpeg_support_matrix.py",
   "crates/plurxd-media-core/src/ffmpeg_support.rs",
   "scripts/install-linux-source-runtime",
+  "scripts/plurxd-variant",
   "scripts/bootstrap-formal-toolchain",
   "scripts/check-formal",
   "verification/durable-jobs/**",
