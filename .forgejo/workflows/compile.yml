@@ -12,8 +12,8 @@ name: Compile
 # (`ci-fleet compile submit --units`): `units` names unit crates, and
 # `units_filter` optionally narrows them to a nextest filterset. A check runs
 # exactly those tests with the lane shard's harness and the lane's Cargo
-# features (`plurxd/cluster`). The workspace scope also matches the lane's
-# feature unification and publishes adoptable passes
+# features. The workspace scope also matches the lane's feature unification
+# across the whole workspace and publishes adoptable passes
 # (docs/ci/RUST-UNIT-FANOUT.md §4a). A units check never runs a command.
 # This file is a key input of every crate (rust-unit-inputs.toml).
 on:
@@ -261,37 +261,24 @@ jobs:
           set -euo pipefail
           mkdir -p target/rust-units
           filter="$(python3 -m validation.rust_units devcheck-filter --crates "$UNITS")"
-          # The lane's feature selection (rust-units.yml): `--features plurxd/cluster`
-          # over the workspace, on a tree whose plurxd has that feature.
-          lane_features=()
-          if grep -q '^cluster =' crates/plurxd/Cargo.toml; then
-            lane_features=(--features plurxd/cluster)
-          fi
           case "$UNITS_SCOPE" in
             targeted)
               read -r -a crates <<< "$UNITS"
               packages=()
               for crate in "${crates[@]}"; do packages+=(--package "$crate"); done
-              # Cargo takes plurxd/cluster only with plurxd selected: give each
-              # named package, and each workspace package it depends on directly,
-              # the features the lane's resolution enables in it.
-              if [ "${#lane_features[@]}" -gt 0 ]; then
-                cargo tree --locked --workspace --exclude plurx-cluster-check "${lane_features[@]}" \
-                  --edges normal,build,dev --prefix none --format '{p}|{f}' > target/rust-units/lane-features.txt
-                cargo metadata --locked --format-version 1 --no-deps > target/rust-units/members.json
-                features="$(python3 -m validation.rust_units devcheck-features --crates "$UNITS" \
-                  --tree target/rust-units/lane-features.txt --metadata target/rust-units/members.json)"
-                if [ -n "$features" ]; then packages+=(--features "$features"); fi
-              fi
+              # plurxd/cluster cannot be named unless plurxd is selected, so each crate
+              # gets its own features the lane's workspace build turns on: plurxd/cluster's
+              # and the other members' dependency specs' (plurxd-http/cluster,
+              # plurx-core/hiqlite-store, plurx-core/fixtures, ...).
+              features="$(python3 -m validation.rust_units devcheck-features --crates "$UNITS")"
+              for feature in $features; do packages+=(--features "$feature"); done
               ;;
-            workspace)
-              packages=(--workspace --exclude plurx-cluster-check)
-              packages+=("${lane_features[@]}")
-              ;;
+            # The lane archive's own selector and features (rust-units.yml; a test keeps them equal).
+            workspace) packages=(--workspace --exclude plurx-cluster-check --features plurxd/cluster) ;;
           esac
           echo "archive build scope: $UNITS_SCOPE (${packages[*]})"
           echo "archive filterset: $filter"
-          cargo nextest archive --locked "${packages[@]}" \
+          RUST_MIN_STACK=16777216 cargo nextest archive --locked "${packages[@]}" \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst
           list() {
             cargo-nextest nextest list --archive-file target/rust-units/archive.tar.zst \
@@ -304,7 +291,8 @@ jobs:
             matching=(--matching target/rust-units/matching.json)
           fi
           python3 -m validation.rust_units devcheck-plan --crates "$UNITS" \
-            --listing target/rust-units/listing.json "${matching[@]}"
+            --listing target/rust-units/listing.json --archive target/rust-units/archive.tar.zst \
+            "${matching[@]}"
       # Exits nonzero only when the tests could not run; failures go into the receipts.
       - name: Run the named tests
         id: units-run

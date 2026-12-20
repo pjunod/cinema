@@ -343,6 +343,18 @@ impl FixedPlanningProbeError {
             super::operations::OperationError::BeforeReservation(_)
         )
     }
+    /// Why the configured FFprobe cannot collect planning facts at all, when
+    /// its image is what was refused: a node-wide property of the media
+    /// tools, the same for every source, not a fault of this start.
+    pub fn probe_engine_refusal(&self) -> Option<&str> {
+        match &self.0 {
+            #[cfg(target_os = "linux")]
+            super::operations::OperationError::Planning(
+                crate::process::fixed_probe::DecodeFactError::ProbeImage(reason),
+            ) => Some(reason),
+            _ => None,
+        }
+    }
 }
 impl std::fmt::Display for FixedPlanningProbeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

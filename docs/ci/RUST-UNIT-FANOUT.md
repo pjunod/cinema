@@ -169,7 +169,7 @@ The stage is six jobs (names are part of receipt authentication):
    that already passed. If nothing is left, no other job does any work.
 2. **`Rust units: build archive`** (`ci-nonvoter-compile-amd64`, the bounded
    20 GiB/4 CPU container in the private `plurx-ci` image ci.yml's full Rust lane
-   uses; or its own AWS VM, §5c). Builds `cargo nextest archive --workspace --exclude plurx-cluster-check --features plurxd/cluster`
+   uses; or its own AWS VM, §5c). Builds `cargo nextest archive --workspace --exclude plurx-cluster-check`
    — the whole unit workspace, so feature unification is exactly `make unit`'s
    (plurx-core gets `hiqlite-store` from plurxd) — but archives only the due
    crates' test binaries. Unchanged crates are fresh in the persistent

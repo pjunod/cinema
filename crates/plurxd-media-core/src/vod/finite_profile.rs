@@ -331,15 +331,8 @@ pub(super) fn compile(
             scanner_mtime: recipe.file.mtime,
         });
     }
-    let handles = u32::try_from(source_count)
-        .ok()
-        .and_then(|count| count.checked_add(1))
-        .and_then(|count| count.checked_mul(3))
-        .and_then(|count| count.checked_add(LIVE_HANDLES))
-        .and_then(|count| count.checked_add(3))
-        // One registered engine-check worker can hold a package digest File.
-        .and_then(|count| count.checked_add(1))
-        .ok_or_else(|| "finite software handle demand overflows".to_owned())?;
+    // One registered engine-check worker can hold a package digest File.
+    let handles = finite_handles(source_count, native_handles)?;
     // This charges the selected bounded allocations. FFmpeg's additional
     // peak, parser metadata and framework/runtime overhead remain explicitly
     // unknown and are serialized by the core memory-claim policy.
@@ -349,9 +342,7 @@ pub(super) fn compile(
             peak_memory_bytes: known_memory
                 .checked_add(native_memory)
                 .ok_or("finite memory demand overflows")?,
-            handles: u64::from(handles)
-                .checked_add(native_handles)
-                .ok_or("finite handle demand overflows")?,
+            handles,
             processes: 1,
             hardware_slots: 0,
             tuner_slots: 0,
@@ -392,6 +383,19 @@ pub(super) fn compile(
     let (owner_heap, output_heap) = runtime
         .software_application_metadata_projection(&request)
         .map_err(|error| format!("projecting finite application metadata: {error}"))?;
+    charge_application_metadata(&mut request, key, owner_heap, output_heap)?;
+    Ok((request, software_threads))
+}
+
+/// Add the finite owner's application metadata (producer, output, closing
+/// owner and driver frames) to the request's metadata partition and memory
+/// demand. Both the encoded and the indexed compile charge exactly this.
+pub(super) fn charge_application_metadata(
+    request: &mut SoftwareVodRequest,
+    key: &str,
+    owner_heap: usize,
+    output_heap: usize,
+) -> Result<(), String> {
     let additional =
         super::finite_software::FiniteSoftwareProducer::projected_heap_bytes(owner_heap)
             .and_then(|bytes| bytes.checked_add(output_heap))
@@ -415,7 +419,163 @@ pub(super) fn compile(
         .peak_memory_bytes
         .checked_add(additional)
         .ok_or("finite requested memory component overflows")?;
-    Ok((request, software_threads))
+    Ok(())
+}
+
+/// The one-entry indexed copy writer's memory partitions. The parser and
+/// landing bounds follow the copy plan's own largest entry, which is the
+/// largest fragment the source's GOP can emit; nothing is guessed.
+pub(super) fn indexed_generation_limits(
+    plan: &SegmentPlan,
+    policy: &plurx_core::fmp4::CutPolicy,
+) -> Result<GenerationMemoryLimits, String> {
+    let parser = plurx_core::vod_generation::copy_parser_input_bytes(plan);
+    let bound =
+        plurx_core::vod_generation::OrdinaryGenerationMemoryBound::derive(parser, policy, false);
+    // Landing and pending can coexist during transfer: the retention
+    // partition covers both payloads and the fragment inventory.
+    let retained_fragment_memory_bytes = RETAINED_FRAGMENTS
+        .checked_mul(
+            2 * std::mem::size_of::<plurx_core::fmp4::Fragment>() + std::mem::size_of::<u32>(),
+        )
+        .and_then(|bytes| bytes.checked_add(bound.landing))
+        .and_then(|bytes| bytes.checked_add(bound.segment))
+        .ok_or("finite indexed retention partition overflows")?;
+    Ok(GenerationMemoryLimits {
+        reader: plurx_core::fmp4::FragmentReaderBounds {
+            buffer_bytes: parser,
+            unit_bytes: parser,
+            max_tracks: MAX_TRACKS,
+            max_runs: MAX_SAMPLES,
+            max_samples: MAX_SAMPLES,
+        },
+        read_chunk_bytes: READ_CHUNK_BYTES.min(parser),
+        retained_fragment_memory_bytes,
+        retained_fragments: RETAINED_FRAGMENTS,
+        init_memory_bytes: INIT_MEMORY_BYTES,
+        segmenter: plurx_core::fmp4::FiniteSegmenterLimits {
+            merge: plurx_core::fmp4::MergeMemoryLimits {
+                workspace_bytes: MERGE_WORKSPACE_BYTES,
+                output_bytes: MERGE_OUTPUT_BYTES,
+                max_tracks: MAX_TRACKS,
+                max_samples: MAX_SAMPLES,
+            },
+            prefix_memory_bytes: PREFIX_MEMORY_BYTES,
+            split_memory_bytes: SPLIT_MEMORY_BYTES,
+            published_batch_bytes: PUBLISHED_BATCH_BYTES,
+            retained_fragments: RETAINED_FRAGMENTS,
+        },
+    })
+}
+
+/// The indexed writer's fixed diagnostic and metadata partitions: the same
+/// bounds the encoded writer is planned with.
+pub(super) const INDEXED_DIAGNOSTIC_BYTES: usize = DIAGNOSTIC_BYTES;
+pub(super) const INDEXED_METADATA_BYTES: usize = METADATA_BYTES;
+
+/// The largest init file the indexed writer can publish. Core refuses a
+/// muxer init whose resident form (its bytes included) exceeds a quarter of
+/// the init partition, and promotion adds only a few colour boxes, so the
+/// served init stays within the whole partition.
+const INDEXED_INIT_FILE_BYTES: u64 = INIT_MEMORY_BYTES as u64;
+/// The identity metadata file is serialized into a buffer of exactly the
+/// writer's metadata partition.
+const INDEXED_IDENTITY_FILE_BYTES: u64 = METADATA_BYTES as u64;
+
+/// Output custody for the indexed copy. Each media segment is at most one
+/// file of the largest planned entry (never below the shipped copy segment
+/// ceiling); copy output has no rate control, so each is reserved at that
+/// worst case. The init and identity files are sized by their own small
+/// bounds rather than as media files: the storage reservation is the media
+/// plus fixed per-object and directory charges, never a multiple of the
+/// title. Every file is charged as core charges it (its logical end aligned
+/// to the allocation unit, plus the per-object reserve), so the reservation
+/// never under-covers what custody will charge.
+pub(super) fn indexed_output_limits(
+    plan: &SegmentPlan,
+    retained_metadata_bytes: u64,
+) -> Result<FiniteOutputLimits, String> {
+    let overflow = || "finite indexed output bound overflows".to_owned();
+    let segments =
+        u32::try_from(plan.len()).map_err(|_| "finite indexed segment count overflows")?;
+    let media_file =
+        (plurx_core::vod_generation::copy_parser_input_bytes(plan) as u64).max(FILE_BYTES as u64);
+    // One cap applies to every file; the media bound dominates both small
+    // objects (FILE_BYTES is far above either).
+    let one_file = media_file
+        .max(INDEXED_INIT_FILE_BYTES)
+        .max(INDEXED_IDENTITY_FILE_BYTES);
+    let one_file_bytes = usize::try_from(one_file).map_err(|_| overflow())?;
+    // Segments, init and identity. The third fixed slot is the object count
+    // an encoded writer spends on its process marker; the indexed writer
+    // publishes none, but the count stays a cap, charged here as a small one.
+    let resident_file_objects = segments
+        .checked_add(3)
+        .ok_or("finite indexed resident file count overflows")?;
+    let small_files = [
+        INDEXED_INIT_FILE_BYTES,
+        INDEXED_IDENTITY_FILE_BYTES,
+        INDEXED_IDENTITY_FILE_BYTES,
+    ];
+    let resident_logical_bytes = u64::from(segments)
+        .checked_mul(media_file)
+        .and_then(|bytes| {
+            small_files
+                .iter()
+                .try_fold(bytes, |total, file| total.checked_add(*file))
+        })
+        .ok_or_else(overflow)?;
+    let charged = |bytes: u64| {
+        align_up(bytes, ALLOCATION_UNIT_BYTES)?
+            .checked_add(PER_OBJECT_RESERVE_BYTES)
+            .ok_or_else(overflow)
+    };
+    let mut reserved_storage_bytes = charged(media_file)?
+        .checked_mul(u64::from(segments))
+        .and_then(|bytes| bytes.checked_add(CHILD_DIRECTORY_RESERVE_BYTES))
+        .and_then(|bytes| bytes.checked_add(PARENT_ENTRY_RESERVE_BYTES))
+        .ok_or_else(overflow)?;
+    for file in small_files {
+        reserved_storage_bytes = reserved_storage_bytes
+            .checked_add(charged(file)?)
+            .ok_or_else(overflow)?;
+    }
+    let response_memory_bytes = FiniteResponseBuffer::required_partition_bytes(one_file_bytes, 2)
+        .ok_or("finite indexed response-buffer partition overflows")?;
+    Ok(FiniteOutputLimits {
+        response_memory_bytes,
+        retained_metadata_bytes,
+        client_state_bytes: CLIENT_STATE_BYTES,
+        resident_file_objects,
+        resident_logical_bytes,
+        reserved_storage_bytes,
+        one_file_logical_bytes: one_file,
+        one_io_payload_bytes: one_file,
+        live_handles: LIVE_HANDLES,
+        reader_leases: READER_LEASES,
+        resident_memory_bytes: RESIDENT_MEMORY_BYTES,
+        allocation_unit_bytes: ALLOCATION_UNIT_BYTES,
+        per_object_reserve_bytes: PER_OBJECT_RESERVE_BYTES,
+        child_directory_reserve_bytes: CHILD_DIRECTORY_RESERVE_BYTES,
+        parent_entry_reserve_bytes: PARENT_ENTRY_RESERVE_BYTES,
+        bootstrap_memory_bytes: BOOTSTRAP_MEMORY_BYTES,
+    })
+}
+
+/// Descriptor demand of a finite producer with `sources` held inputs: each
+/// input and the output own three, plus the live reader handles, the three
+/// standard streams and one registered engine-check worker.
+pub(super) fn finite_handles(sources: usize, native_handles: u64) -> Result<u64, String> {
+    u32::try_from(sources)
+        .ok()
+        .and_then(|count| count.checked_add(1))
+        .and_then(|count| count.checked_mul(3))
+        .and_then(|count| count.checked_add(LIVE_HANDLES))
+        .and_then(|count| count.checked_add(3))
+        .and_then(|count| count.checked_add(1))
+        .map(u64::from)
+        .and_then(|count| count.checked_add(native_handles))
+        .ok_or_else(|| "finite software handle demand overflows".to_owned())
 }
 
 #[cfg(target_os = "linux")]

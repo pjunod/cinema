@@ -1127,6 +1127,7 @@ fn a_japanese_dub_does_not_change_session_audio_or_burn_subtitles() {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             bitrate: Some(8_000_000),
             audio_streams: vec![
                 plurx_core::domain::AudioStream {

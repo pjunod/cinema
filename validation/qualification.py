@@ -120,15 +120,35 @@ def api_document(environment: Mapping[str, str], path: str) -> dict[str, object]
     return result
 
 
-def resolve_manual_binding(environment: Mapping[str, str], repository: Path) -> dict[str, object]:
-    binding, _ = _resolve_manual_binding_and_pull(environment, repository)
+def resolve_manual_binding(environment: Mapping[str, str], repository: Path, *,
+                           main_may_move: bool = False) -> dict[str, object]:
+    binding, _ = _resolve_manual_binding_and_pull(environment, repository, main_may_move=main_may_move)
     return binding
 
 
+def is_ancestor(repository: Path, ancestor: str, descendant: str) -> bool:
+    """Whether commit `ancestor` is in `descendant`'s history in this checkout."""
+    if not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (ancestor, descendant)):
+        return False
+    return subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, descendant],
+                          cwd=repository, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=15).returncode == 0
+
+
 def _resolve_manual_binding_and_pull(
-    environment: Mapping[str, str], repository: Path,
+    environment: Mapping[str, str], repository: Path, *, main_may_move: bool = False,
 ) -> tuple[dict[str, object], dict[str, object]]:
-    """Read live PR/branch facts and prove current main is already in the head."""
+    """Read live PR/branch facts and prove the qualified main is already in the head.
+
+    At scope time (`main_may_move` false) live `main` must be exactly the
+    dispatched base. At the final receipt an `effort/` or
+    `integration/*-into-main` promotion (`main_may_move`) may find that `main`
+    moved during the run: it keeps the dispatched base as long as live `main`
+    still contains it (AGENTS.md, effort rules). The receipt binds the base the
+    run tested, never the later `main`; `scripts/land` lands it on a `main`
+    that contains that base, through a conflict-free merge. An ordinary
+    pull request's source-gate binding stays exact.
+    """
     number = environment.get("PLURX_PROMOTION_PR", "")
     if not number.isdecimal() or int(number) <= 0:
         raise QualificationError("promotion PR must be a positive integer")
@@ -139,12 +159,19 @@ def _resolve_manual_binding_and_pull(
             raise QualificationError("promotion branch route refused")
         head_tip = api_document(environment, "/branches/" + urllib.parse.quote(head_ref, safe=""))["commit"]["id"]
         base_tip = api_document(environment, "/branches/main")["commit"]["id"]
-        ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", base_tip, "HEAD"],
-                                  cwd=repository, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        expected_base = environment.get("PLURX_PROMOTION_BASE_SHA", "")
+        if main_may_move and promotion_ref(head_ref) and base_tip != expected_base:
+            if not is_ancestor(repository, expected_base, base_tip):
+                raise QualificationError(f"main {base_tip} does not contain the qualified base {expected_base}")
+            if pr["base"]["sha"] not in (base_tip, expected_base):
+                raise QualificationError("promotion PR base differs from live main")
+            pr = dict(pr, base=dict(pr["base"], sha=expected_base))
+            base_tip = expected_base
+        checkout = git_object(repository, "HEAD^{commit}")
+        ancestry = is_ancestor(repository, base_tip, checkout)
     except (KeyError, TypeError) as exc:
         raise QualificationError("promotion API facts are incomplete") from exc
-    binding = manual_binding(environment, pr, head_tip, base_tip,
-                             git_object(repository, "HEAD^{commit}"), ancestry.returncode == 0)
+    binding = manual_binding(environment, pr, head_tip, base_tip, checkout, ancestry)
     return binding, pr
 
 
@@ -487,7 +514,8 @@ def main(argv: list[str] | None = None) -> int:
             raise QualificationError("receipt output is required")
         environment = dict(os.environ)
         if environment.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-            live_binding, pull = _resolve_manual_binding_and_pull(environment, args.repository)
+            live_binding, pull = _resolve_manual_binding_and_pull(environment, args.repository,
+                                                                  main_may_move=True)
             if json.loads(environment.get("PLURX_PROMOTION_BINDING", "null")) != live_binding:
                 raise QualificationError("promotion metadata moved after qualification start")
             if live_binding['schema'] == 2:

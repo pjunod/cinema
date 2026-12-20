@@ -217,6 +217,14 @@ impl NodeResourceRuntime {
         Some(crate::adaptive_resources::ContainedProducerBound::for_fixed_planning(limits, parent))
     }
 
+    /// Whether this node has the contained finite producer root every
+    /// [`Self::finite_native_plan`] needs. Without it no finite command can
+    /// be planned here, so a caller can choose another producer before it
+    /// captures or compiles anything.
+    pub fn has_finite_native_root(&self) -> bool {
+        self.native_root.is_some()
+    }
+
     /// Pure structural projection from immutable startup metadata and the
     /// already-captured recipe. Repeated calls leave ledger and handles alone.
     pub fn finite_native_plan(

@@ -28,6 +28,7 @@ Two rounds of performance work, each with its plan, review, and response.
 | [ADAPTIVE-PLAYBACK-ATTEMPT-ROOT.md](ADAPTIVE-PLAYBACK-ATTEMPT-ROOT.md) | Paid pre-P attempt custody, response backing and 31 scoped passes; #1429 merged, full inventory remains open. | open |
 | [ADAPTIVE-PLAYBACK-CAPTURE-CUSTODY.md](ADAPTIVE-PLAYBACK-CAPTURE-CUSTODY.md) | Original local files, native jobs and writer fences; #1435 merged with 61 scoped passes, full inventory open. | open |
 | [ADAPTIVE-PLAYBACK-REBOOT-DISPOSAL.md](ADAPTIVE-PLAYBACK-REBOOT-DISPOSAL.md) | Startup disposal of retained S left by an earlier kernel boot: identity checks and what stays held. | done |
+| [ADAPTIVE-PLAYBACK-INDEXED-ROUTING.md](ADAPTIVE-PLAYBACK-INDEXED-ROUTING.md) | Which copy recipes build the one-entry indexed AVC producer, the legacy copy fallback and why indexed output is rebuilt, not reattached. | built |
 | [ADAPTIVE-PLAYBACK-CAPTURE-SQL-CUSTODY.md](ADAPTIVE-PLAYBACK-CAPTURE-SQL-CUSTODY.md) | Original late SQL claim/detach ownership and restart admission; 71 scoped passes, task gate pending. | open |
 | [ADAPTIVE-PLAYBACK-NATIVE-ENTRY.md](ADAPTIVE-PLAYBACK-NATIVE-ENTRY.md) | Restricted atomic launch and finite fd roles; native qualification active, production integration open. | open |
 | [ADAPTIVE-PLAYBACK-FINALIZATION-SUPPORT.md](ADAPTIVE-PLAYBACK-FINALIZATION-SUPPORT.md) | Proposed independent support custody; fixture-only hold and actual destruction/join boundary, production pool/frame audit and R/S closure still open. | open |

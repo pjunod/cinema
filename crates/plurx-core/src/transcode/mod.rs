@@ -2113,10 +2113,7 @@ fn hls_args_inner(
     } else {
         opts
     };
-    let suffix = opts
-        .pipeline
-        .encoder_upload(encoder)
-        .filter(|_| !vendor_gpu);
+    let suffix = opts.pipeline.encoder_handoff(encoder, !vendor_gpu);
     let mut vf = String::new();
     if let Some(prefix) = &hwdownload {
         vf.push_str(prefix);

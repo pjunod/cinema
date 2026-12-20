@@ -27,9 +27,13 @@ legacy roots. Also out of scope: physical extraction of cluster crates.
 
 ### Storage choices when upgrading
 
-Release packages and containers include cluster support. On an unconfigured
-installation, they open native SQLite unless existing storage has cluster
-admission. If the daemon identifies a legacy private voter, it logs the old
+Source installs build the SQLite-only daemon unless the installation is
+configured for a cluster or already holds cluster storage (§3 Cargo); pass
+`--variant cluster` to `deploy/install` (`-Variant cluster` on Windows) or set
+`PLURXD_VARIANT=cluster` to choose it yourself; `make docker-up` decides the
+same way for the container it builds. Release packages and published images
+include cluster support. On an unconfigured installation,
+they open native SQLite unless existing storage has cluster admission. If the daemon identifies a legacy private voter, it logs the old
 data path and the retirement path, and starts with an empty native library.
 Take a backup before upgrading if you need the existing library or its history.
 
@@ -111,12 +115,33 @@ and redoes the daemon wiring at the facade.
   backend selection through shutdown. The native backup provider uses the
   running SQLite Store, and the existing restore command recognizes native
   archives by their manifest.
-- **Cargo.** `cargo build --locked -p plurxd` builds standalone. Fleet
-  containers, existing Linux/macOS/Windows release packages, and source
-  installers select `--features cluster` so they can replace an existing
-  cluster member in place. These builds also choose native SQLite for
-  unconfigured roots without cluster admission. The effort and promotion
-  gates compile both daemon modes.
+- **Cargo.** `cargo build --locked -p plurxd` builds standalone, and that is
+  the default for every install path: cluster support is compiled in only for
+  an installation that is configured for a cluster (E-1E278B9432, owner
+  direction 2026-12-18). `scripts/plurxd-variant` decides, read-only and
+  before the build exists, from the same signals the daemon uses at startup:
+  the `PLURXD_VARIANT` override, `[cluster]` settings in plurx.toml or
+  `PLURX_CLUSTER_*` in the daemon's environment, and the data directory's
+  `storage-mode.json`. A data directory with legacy Hiqlite state and no
+  manifest, or one it cannot read, selects cluster, because only the daemon
+  can tell an admitted voter from a private single node it may retire. The
+  source installers (`deploy/install`, `deploy/install.ps1`,
+  `scripts/install-linux-source-runtime`, `scripts/build-macos-source-runtime`)
+  follow it, and so does `make docker-up` (`--compose`), which passes the
+  answer to the Dockerfile's `PLURXD_VARIANT` build argument. A standalone
+  image carries no `plurx-cluster-check`; the `tv.plurx.plurxd-variant`
+  label names the variant and `scripts/shared-image` keys shared builds by
+  it. The point is compile cost: builds that recur skip the cluster graph.
+  A release is compiled once per version, so fleet images
+  (`scripts/registry-push`) and Linux/macOS/Windows release packages
+  (`validation/release_dockerfile.py` `RELEASE_VARIANT`) stay one full
+  cluster-capable build that serves every installation and every in-app
+  update; a second release variant would double release compiles and split
+  the signed update cohort (owner decision 2026-12-18). Cluster builds also choose native SQLite for
+  unconfigured roots without cluster admission. A standalone build given
+  cluster configuration refuses to start (`CLUSTER_BUILD_REQUIRED`) rather
+  than opening the wrong store. The effort and promotion gates compile both
+  daemon modes.
   `make standalone-graph-check` checks the default normal and build edges
   of the daemon, controller and tray across all targets. Each graph must omit
   `hiqlite`, `hiqlite-wal` and `openraft`.

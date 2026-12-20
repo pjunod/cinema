@@ -42,18 +42,17 @@ The same `compile` job (same runner label, container, 90-minute limit and
 job name, so the ci-fleet background policy and its catalog profile are
 unchanged) takes the `units` branch instead of running a command:
 
-1. builds a nextest archive with one `--package` per named crate. Each named
-   crate, and each workspace crate it depends on directly (`dep/feature`), gets
-   the features the lane's selection (`--workspace --exclude
-   plurx-cluster-check --features plurxd/cluster`) enables in it, read from
-   `cargo tree` by `devcheck-features`; crates further down get what those
-   forward, as in the lane. Cargo accepts `plurxd/cluster` only while `plurxd`
-   is selected, and `cargo metadata` with features cannot leave out
-   `plurx-cluster-check`. For every unit crate this reproduces the lane's
-   features on each workspace crate the check builds. The `workspace` scope instead selects the
-   whole unit workspace with `--features plurxd/cluster`, exactly the lane's
-   feature unification. A tree whose `plurxd` has no `cluster` feature builds
-   without it, as the lane does. Crate sources come from a fresh Cargo home and
+1. builds a nextest archive with one `--package` per named crate. The
+   `workspace` scope instead builds the archive exactly as the lane does:
+   the whole unit workspace with `--features plurxd/cluster` and the lane's
+   `RUST_MIN_STACK=16777216`. A targeted check cannot name `plurxd/cluster`
+   unless plurxd is selected, so it gives each named package the features
+   of its own that the lane's build turns on: those `plurxd/cluster` reaches
+   and those the other members' dependency specs name
+   (`plurxd-media-core/cluster`, `plurx-core/hiqlite-store`,
+   `plurx-core/fixtures`, `test-support`; `rust_units devcheck-features`
+   walks the manifests from `LANE_FEATURES`). Only the workspace scope also
+   unifies them across crates the check does not name. Crate sources come from a fresh Cargo home and
    are checked against `Cargo.lock`. The build uses a runner-local Cargo
    target when it has space, and builds on workspace scratch when it does not.
    Every `compile.yml` job except a workspace-scope check also wraps rustc in
@@ -72,7 +71,8 @@ unchanged) takes the `units` branch instead of running a command:
    compiler hit statistics;
 2. lists the archive exactly as the lane's plan step does, and once more with
    the filterset; `devcheck-plan` is the lane's `make_plan` of those crates
-   with nothing adopted, narrowed to the matching tests, in one shard;
+   with nothing adopted, narrowed to the matching tests, in one shard, and
+   states the archive's size and SHA-256 as the lane's plan does;
 3. runs it with `rust_units shard` in the lane shard's harness: the same image,
    pinned nextest, `--profile ci`, two test threads on at most three CPUs, an
    8 MiB stack, D-Bus, the FFmpeg action and frames with checkpoints. The

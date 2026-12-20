@@ -595,10 +595,30 @@ COPY --from=build /plurxd /usr/local/bin/plurxd
         self.assertIn("FROM scratch AS release-binaries", exporter)
         self.assertIn("RUN rustc -Vv > /rustc-version", exporter)
         self.assertEqual(exporter.count("ARG PLURX_BUILD_SHA"), 1)
-        for name in BINARIES:
-            self.assertIn(f"COPY --from=build /{name} /{name}", exporter)
+        self.assertIn("COPY --from=build /plurxd /plurxd", exporter)
+        self.assertIn("COPY --from=build /cluster-tools/plurx-cluster-check /plurx-cluster-check", exporter)
+        # Release artifacts stay cluster builds until the update manifest
+        # carries the daemon variant; the exported build stage says so itself.
+        self.assertIn("ARG PLURXD_VARIANT=cluster", exporter)
+        self.assertNotIn("ARG PLURXD_VARIANT=standalone", exporter)
         self.assertNotIn("FROM debian:bookworm-slim", exporter)
         self.assertNotIn("dv-processing", exporter)
+
+    def test_generator_renders_the_sqlite_only_variant_without_cluster_tools(self):
+        source = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertEqual(required_binaries(source, "standalone"), ("plurxd",))
+        exporter = render_binary_export(source, "standalone")
+        self.assertIn("ARG PLURXD_VARIANT=standalone", exporter)
+        self.assertNotIn("cluster-check", exporter.split("AS release-binaries", 1)[1])
+        packaging = render(source, variant="standalone")
+        self.assertNotIn("plurx-cluster-check", packaging.split("FROM runtime-assets AS runtime", 1)[1])
+        self.assertIn('LABEL tv.plurx.plurxd-variant="${PLURXD_VARIANT}"', packaging)
+        self.assertIn("ARG PLURXD_VARIANT=standalone", packaging)
+        cluster = render(source)
+        self.assertIn("ARG PLURXD_VARIANT=cluster", cluster)
+        self.assertIn("COPY --chmod=0755 release-bin/plurx-cluster-check /usr/local/bin/plurx-cluster-check", cluster)
+        with self.assertRaisesRegex(ValueError, "variant"):
+            required_binaries(source, "raft")
 
     def test_trusted_helper_can_inspect_real_isolated_tag_checkouts(self):
         tagged_contracts = {
