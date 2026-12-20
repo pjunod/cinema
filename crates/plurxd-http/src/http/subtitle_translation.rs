@@ -1384,6 +1384,41 @@ async fn acquire_lease(state: &AppState, user_id: i64, asset_id: &str) -> Result
         })?;
     lease_value(value, asset_id)
 }
+/// The cue poll's lease: the one this node already holds for the account's
+/// read of the asset's current manifest revision, or a freshly acquired one.
+/// A viewer polls every few seconds; only a new published core (a new
+/// revision) or an aging lease costs a replicated write. `asset_row` has
+/// authorized the account and the asset's source for this read already,
+/// and every leased read is checked against the lease's account.
+async fn cue_lease(
+    state: &AppState,
+    user_id: i64,
+    asset: &AssetSummary,
+) -> Result<Lease, ApiError> {
+    let leases = &state.subtitle_models.translation.cue_leases;
+    if let Some(held) = leases.reusable(
+        user_id,
+        &asset.asset_id,
+        &asset.manifest_revision,
+        crate::clock::clock_ms(),
+    ) {
+        return Ok(Lease {
+            asset_id: held.asset_id,
+            id: held.lease_id,
+            revision: held.manifest_revision,
+            expires: held.expires_at_ms,
+        });
+    }
+    let lease = acquire_lease(state, user_id, &asset.asset_id).await?;
+    leases.remember(crate::subtitle_translation::cue_lease::CueLease {
+        user_id,
+        asset_id: lease.asset_id.clone(),
+        lease_id: lease.id.clone(),
+        manifest_revision: lease.revision.clone(),
+        expires_at_ms: lease.expires,
+    });
+    Ok(lease)
+}
 async fn read_lease(
     state: &AppState,
     user_id: i64,
@@ -1474,7 +1509,7 @@ pub(crate) async fn ai_cue_window(
     if end <= from || !(1_000..=30_000).contains(&core_ms) {
         return Ok((Vec::new(), None));
     }
-    let lease = acquire_lease(state, user_id, asset_id).await?;
+    let lease = cue_lease(state, user_id, &asset).await?;
     let (coverage, _) = coverage_page(state, user_id, &asset, &lease, -1, from, end).await?;
     let covering = coverage
         .iter()
