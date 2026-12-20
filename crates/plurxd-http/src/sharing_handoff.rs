@@ -215,9 +215,9 @@ async fn ask_holder(state: &AppState, request: &Request) -> Result<(String, Vec<
         let (true, Some(base)) = (peer.reachable, peer.http_base.as_deref()) else {
             continue;
         };
-        let answer = tokio::time::timeout_at(
-            deadline,
-            transport.request(
+        // The transport enforces the shared deadline across all peers.
+        let answer = transport
+            .request(
                 &peer.node_id,
                 base,
                 reqwest::Method::POST,
@@ -226,17 +226,16 @@ async fn ask_holder(state: &AppState, request: &Request) -> Result<(String, Vec<
                 deadline,
                 MAX_RESPONSE_BYTES,
                 PeerAuthMode::ExactRequestAndMemberResponse,
-            ),
-        )
-        .await;
+            )
+            .await;
         match answer {
-            Ok(Ok(response)) if response.status.is_success() => {
+            Ok(response) if response.status.is_success() => {
                 return Ok((peer.node_id, response.body))
             }
             // Not the holder, or a node from before the hand-off existed.
-            Ok(Ok(response)) if response.status == reqwest::StatusCode::NOT_FOUND => {}
-            Ok(Ok(response)) => failure = reply_code(&response.body),
-            Ok(Err(_)) | Err(_) => {}
+            Ok(response) if response.status == reqwest::StatusCode::NOT_FOUND => {}
+            Ok(response) => failure = reply_code(&response.body),
+            Err(_) => {}
         }
     }
     Err(failure)

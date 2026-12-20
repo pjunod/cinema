@@ -5090,9 +5090,11 @@ one member does not install that key on the other members.
 Linux Compose needs no host component: the container joins Tailscale as its
 own device while sharing is on ([own node](features/SHARING-OWN-NODE.md)).
 Save an API key under Private network and that device signs in by itself and
-has key expiry turned off. A cluster node without the saved key uses the
-sign-in link instead (sign in as the key's Tailscale user); its device key keeps
-Tailscale's expiry, shown in Settings, and an admin must sign it in again then.
+has key expiry turned off. In a cluster the key stays on the node it was saved
+on, and that node signs the other nodes' own devices in and turns their expiry
+off over the signed internal route. Only when no node in the cluster holds a
+usable key does a node show the sign-in link (sign in as the key's Tailscale
+user); its device key then keeps Tailscale's expiry, shown in Settings.
 `scripts/uninstall-sharing-host` removes an earlier release's host helper.
 **Advanced addresses** supports custom or older setups.
 
