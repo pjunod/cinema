@@ -4,7 +4,7 @@
 //! installed it yet plans the same rows the slow way instead of failing to
 //! prepare.
 
-/// Waiters by consumer kind, consumer reference and state. These replicated
+/// Waiters by consumer reference, consumer kind and state. These replicated
 /// writes find their waiters by the consumer, not the job:
 ///
 /// - exact FEL publication settles the `playback_qualification` waiters whose
@@ -16,7 +16,13 @@
 /// `background_job_waiters_retention`, so each apply grew with the open
 /// backlog of every other consumer. The hot-copy pressure read's artwork
 /// demand lookup scanned the whole table once per artwork location.
-pub(crate) const CONSUMER_INDEX: &str = "CREATE INDEX background_job_waiters_consumer ON background_job_waiters(consumer_kind,consumer_ref,state)";
+///
+/// The reference leads. Standalone SQLite plans without `sqlite_stat1`, and a
+/// leading `consumer_kind` (a handful of values) looked cheaper there than
+/// `background_job_waiters_job` to job-scoped probes that also name a kind and
+/// a state list, which then walked every waiter of that kind. Every statement
+/// this index serves binds the reference.
+pub(crate) const CONSUMER_INDEX: &str = "CREATE INDEX background_job_waiters_consumer ON background_job_waiters(consumer_ref,consumer_kind,state)";
 
 /// The index name, for the replicated installer's same-transaction replace.
 #[cfg(feature = "hiqlite-store")]
@@ -51,15 +57,15 @@ mod tests {
     #[test]
     fn consumer_addressed_waiter_statements_seek_the_consumer_index() {
         use crate::store::sqlite::SqliteStore;
-        // `sqlite_stat1` of the retained production copy for the waiter table,
-        // plus an ANALYZE-shaped row for the new index at that size.
+        // `sqlite_stat1` for the waiter table: ANALYZE of the retained
+        // production copy with this index built on it (15,268 waiters).
         const COPY_STATISTICS: &str = "ANALYZE;
             DELETE FROM sqlite_stat1;
             INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES
-                ('background_job_waiters', 'background_job_waiters_retention', '2554 503 1'),
-                ('background_job_waiters', 'background_job_waiters_job', '2554 1 1'),
-                ('background_job_waiters', 'sqlite_autoindex_background_job_waiters_1', '2554 202 1'),
-                ('background_job_waiters', 'background_job_waiters_consumer', '2554 160 2 1');
+                ('background_job_waiters', 'background_job_waiters_retention', '15268 3054 1'),
+                ('background_job_waiters', 'background_job_waiters_job', '15268 1 1'),
+                ('background_job_waiters', 'sqlite_autoindex_background_job_waiters_1', '15268 478 1'),
+                ('background_job_waiters', 'background_job_waiters_consumer', '15268 2 2 2');
             ANALYZE sqlite_master;";
         let fel = committed(
             include_str!("dv_title_jobs.rs"),
@@ -141,7 +147,7 @@ mod tests {
         let control_with = control();
         for control in [&control_without, &control_with] {
             assert!(
-                control.iter().all(|line| !line.contains("(consumer_kind=")),
+                control.iter().all(|line| !line.contains("(consumer_ref=")),
                 "the control must not seek by consumer: {control:?}"
             );
         }
@@ -149,15 +155,94 @@ mod tests {
             assert_eq!(plans.len(), 4);
             for (index, line) in plans.iter().enumerate() {
                 let keys = if index == 3 {
-                    "(consumer_kind=? AND consumer_ref=?)"
+                    "(consumer_ref=? AND consumer_kind=?)"
                 } else {
-                    "(consumer_kind=? AND consumer_ref=? AND state=?)"
+                    "(consumer_ref=? AND consumer_kind=? AND state=?)"
                 };
                 assert!(
                     line.contains("INDEX background_job_waiters_consumer ") && line.ends_with(keys),
                     "statement {index} must seek its consumer's waiters: {line}"
                 );
             }
+        }
+    }
+
+    /// v165 moves no other waiter plan on a database without statistics,
+    /// which is how standalone SQLite always plans. Every view over the
+    /// waiters and the M7 maintenance authority's job-scoped probes plan the
+    /// same with the index as without it. A leading `consumer_kind` failed
+    /// this: kind-and-state probes left `background_job_waiters_job` for a
+    /// walk over every waiter of the kind.
+    #[test]
+    fn consumer_index_moves_no_job_scoped_plan_without_statistics() {
+        use crate::store::sqlite::SqliteStore;
+        let directory = tempfile::tempdir().expect("owned plan fixture");
+        let path = directory.path().join("store.db");
+        drop(SqliteStore::open(&path).expect("current standalone schema"));
+        let conn = rusqlite::Connection::open(&path).expect("plan connection");
+        let stats: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name='sqlite_stat1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("statistics table probe");
+        assert_eq!(stats, 0, "this guard plans without statistics");
+        let mut statements: Vec<String> = conn
+            .prepare(
+                "SELECT 'SELECT * FROM ' || name FROM sqlite_master
+                 WHERE type='view' AND sql LIKE '%background_job_waiters%' ORDER BY name",
+            )
+            .expect("views over the waiters")
+            .query_map([], |row| row.get(0))
+            .expect("view rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("view names");
+        assert!(
+            statements.len() >= 3,
+            "views over the waiters moved: {statements:?}"
+        );
+        let authority = committed(
+            include_str!("dv_m7_receipts.rs"),
+            "WITH input AS (SELECT json($1) AS body), owned AS (",
+            "\n)\n\"#",
+        )
+        .replace("__TITLE_JOB_OWNS__", "1");
+        statements.push(format!("{authority}\n) SELECT id FROM owned"));
+        let plans = || -> Vec<Vec<String>> {
+            statements
+                .iter()
+                .map(|sql| {
+                    let mut statement = conn
+                        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                        .unwrap_or_else(|error| panic!("plan {sql}: {error}"));
+                    let count = statement.parameter_count();
+                    let values: [&dyn rusqlite::ToSql; 1] =
+                        [&r#"{"token":{"job_id":"j"},"now_ms":1}"#];
+                    statement
+                        .query_map(rusqlite::params_from_iter(&values[..count]), |row| {
+                            row.get::<_, String>(3)
+                        })
+                        .expect("plan rows")
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .expect("plan details")
+                })
+                .collect()
+        };
+        let with = plans();
+        conn.execute_batch("DROP INDEX background_job_waiters_consumer;")
+            .expect("plan without v165");
+        let without = plans();
+        assert!(
+            without
+                .last()
+                .expect("authority plan")
+                .iter()
+                .any(|line| line.contains("background_job_waiters_job")),
+            "the authority's probes seek by job: {without:?}"
+        );
+        for ((sql, with), without) in statements.iter().zip(&with).zip(&without) {
+            assert_eq!(with, without, "v165 moved the plan of {sql}");
         }
     }
 }
