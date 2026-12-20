@@ -415,6 +415,70 @@ async fn held_plan_fallback_reasons() {
     }
 }
 
+/// An iPhone whose screen is captured reports an SDR display, so an HDR10
+/// title starts as a tone-mapped Auto encode at a normalized candidate height.
+/// On a node whose FFprobe identity is unavailable (the QA Mac's startup parser
+/// compile overran its deadline) the VOD start refused that request with
+/// `candidate_geometry_unavailable: no bound FFprobe identity`, though the
+/// candidate catalog had planned and offered the same rendition from the
+/// stored probe. The start must resolve the plan the catalog advertised.
+#[tokio::test]
+async fn normalized_vod_plan_without_bound_probe_matches_the_catalog_plan() {
+    use plurx_core::store::SqliteStore;
+    use plurx_core::transcode::PlanSourceBinding;
+
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let file_id = seed_file(&store).await;
+    let mut file = store
+        .get_file(file_id)
+        .await
+        .expect("get file")
+        .expect("media file");
+    file.hdr = Some("hdr10".into());
+    let (manager, _work, _cache) = cached_manager(&store);
+    assert!(
+        manager.decode_probe_identity.is_none(),
+        "the node under test has no bound FFprobe"
+    );
+    let mut options = manager.options_for_tone_map(
+        Encoder::Software,
+        &file,
+        1080,
+        0.0,
+        None,
+        None,
+        Some(1),
+        ToneMap::Zscale,
+        OutputGrade::Sdr,
+    );
+    options.normalized_geometry = true;
+
+    // What the candidate catalog resolves for this rendition on such a node.
+    let stored = store
+        .get_file_probe_json(file.id)
+        .await
+        .expect("stored probe");
+    let facts = TranscodeManager::planning_facts(&file, stored.as_deref()).expect("stored facts");
+    let catalog = manager
+        .resolve_movie_plan_with_facts(
+            &file,
+            &options,
+            Encoder::Software,
+            &facts,
+            &AttemptRestrictions::none(),
+        )
+        .expect("the catalog offers the normalized rendition");
+    assert!(catalog.output_contract().normalized_geometry().is_some());
+
+    let held = Arc::new(std::fs::File::open(placeholder_source()).expect("open held source"));
+    let started = manager
+        .resolve_vod_movie_plan(&file, &options, Encoder::Software, held)
+        .await
+        .expect("the display-aware Auto start resolves without a bound probe");
+    assert_eq!(started, catalog, "the start runs the plan the catalog bound");
+    assert_eq!(started.source_binding(), PlanSourceBinding::CatalogRow);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn source_change_refuses_bound_plan() {

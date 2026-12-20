@@ -919,10 +919,19 @@ impl TranscodeManager {
         font_digest: Option<&str>,
         plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<ResolvedTranscode, String> {
+        // A node with no bound FFprobe (none configured, or discovery failed
+        // at startup) plans every title from its stored probe, the candidate
+        // catalog included: `quality_catalog_source_facts` returns the stored
+        // facts and the catalog resolves each normalized rendition through
+        // `resolve_movie_plan_with_facts` on them. The start therefore
+        // resolves the same plan the catalog advertised and bound, normalized
+        // geometry or not. Refusing it here made every uncached Auto encode
+        // on such a node a 500, because the catalog offers an unnormalized
+        // encode only when its bytes are already cached. A node that has a
+        // probe plans its renditions from bound facts, so one whose probe
+        // fell back still refuses normalized geometry below rather than mix
+        // stored and bound facts across the renditions of one session.
         let Some(probe) = self.decode_probe_identity.as_ref() else {
-            if options.normalized_geometry {
-                return Err("candidate_geometry_unavailable: no bound FFprobe identity".to_owned());
-            }
             return self
                 .resolve_movie_plan_with_processing_exclusion(
                     file,
