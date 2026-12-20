@@ -1328,6 +1328,7 @@ pub(super) async fn authorize_asset_source(
         runtime: &state.subtitle_models.translation,
         transcode: state.transcode.clone(),
         node_id: &state.node_id,
+        boot_id: &state.subtitle_models.boot_id,
         shutdown: &state.shutdown,
     };
     crate::subtitle_translation::authorize_asset_source(&services, asset_id).await

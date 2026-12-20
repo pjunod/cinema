@@ -162,6 +162,7 @@ async fn catalogued_text_source(store: &SqliteStore, source: &Path) -> MediaFile
         .await
         .expect("catalogue source");
     MediaFile {
+        audio_equivalence: Vec::new(),
         id,
         item_id: item,
         path: source.to_owned(),

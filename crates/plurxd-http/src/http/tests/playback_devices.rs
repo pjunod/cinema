@@ -333,6 +333,7 @@ async fn the_picture_row_reads_the_verdict_play_reaches_for_a_4k_profile_7_on_a_
                     bl_compat_id: Some(1),
                     el_present: Some(true),
                     rpu_present: Some(true),
+                    in_band_only: false,
                 },
                 bitrate: Some(60_000_000),
                 audio_streams: vec![AudioStream {

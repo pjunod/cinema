@@ -549,6 +549,7 @@ impl DeviceCaps {
                 .into_iter()
                 .flat_map(|max_channels| {
                     legacy.audio_codecs.iter().map(move |codec| AudioSink {
+                        limits: None,
                         evidence: None,
                         codec: codec.clone(),
                         max_channels,
@@ -664,6 +665,28 @@ impl DeviceCaps {
         Ok(())
     }
 
+    /// Older clients also listed receiver-only codecs in `audio`. For each
+    /// versioned sink the explicit evidence supersedes that flat list.
+    pub(super) fn audio_decoders(&self) -> std::collections::HashSet<String> {
+        let mut decoders: std::collections::HashSet<_> = self
+            .audio
+            .iter()
+            .map(|codec| codec.trim().to_ascii_lowercase())
+            .filter(|codec| !codec.is_empty())
+            .collect();
+        for sink in &self.audio_sinks {
+            if let Some(evidence) = sink.evidence {
+                let codec = sink.codec.trim().to_ascii_lowercase();
+                if evidence.decode || evidence.offload {
+                    decoders.insert(codec);
+                } else {
+                    decoders.remove(&codec);
+                }
+            }
+        }
+        decoders
+    }
+
     pub fn validate_hls_audio(&self) -> Result<(), &'static str> {
         let mut entries = BTreeSet::new();
         for entry in &self.hls_audio_sample_entries {
@@ -676,6 +699,7 @@ impl DeviceCaps {
                 || !sink.passthrough
                 || sink.sample_rates_hz.is_empty()
                 || sink.evidence.is_some()
+                || sink.limits.is_some()
         }) {
             return Err(
                 "hls_audio_sinks requires a supported passthrough codec and source sample rates",
@@ -714,6 +738,7 @@ impl DeviceCaps {
             Some(_) => return Err("audio_sink_version is not supported"),
         };
         for sink in &self.audio_sinks {
+            sink.validate_limits()?;
             let Some(evidence) = sink.evidence else {
                 if versioned {
                     return Err("audio_sinks entries require evidence under audio_sink_version");
@@ -806,12 +831,7 @@ impl DeviceProfile {
         } else {
             caps.audio.clone()
         };
-        let claimed_audio_decoders = caps
-            .audio
-            .iter()
-            .map(|codec| codec.trim().to_ascii_lowercase())
-            .filter(|codec| !codec.is_empty())
-            .collect();
+        let claimed_audio_decoders = caps.audio_decoders();
         let max_audio_channels = caps
             .audio_sinks
             .iter()

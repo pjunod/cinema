@@ -9,6 +9,8 @@ pub use super::finite_native::FiniteNativePlan;
 #[cfg(target_os = "linux")]
 pub use super::finite_policy::FiniteQualificationWindow;
 pub use super::operations::bootstrap::readers::{FiniteReadChunk, FiniteReader};
+#[cfg(target_os = "linux")]
+pub use command::IndexedAvcPlanInput;
 pub use command::{FiniteEngineSnapshot, SoftwareAvcCommand};
 pub use executable::SoftwareAvcExecutable;
 pub use pump::{
@@ -1094,23 +1096,71 @@ fn software_owner_heap_bytes(
     Some(bytes)
 }
 
+/// Indexed output lives beside, never in, the legacy copy directory of the
+/// same canonical key, so one directory has exactly one possible owner kind.
+/// Indexed custody therefore never protects (or blocks) the legacy fallback.
+pub(super) const INDEXED_OUTPUT_SUFFIX: &str = ".ix1";
+
+/// Which producer kind owns the directory: legacy-compatible encoded output
+/// keeps the canonical key; indexed output takes the `.ix1` sibling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FiniteOutputKind {
+    Encoded,
+    Indexed,
+}
+
+impl FiniteOutputKind {
+    pub(super) fn of(command: &SoftwareAvcCommand) -> Self {
+        if command.indexed_binding().is_some() {
+            Self::Indexed
+        } else {
+            Self::Encoded
+        }
+    }
+}
+
 pub(super) fn finite_directory_path(
     root: &str,
     rendition_id: &str,
+    kind: FiniteOutputKind,
 ) -> Result<(String, PathBuf), FiniteVodError> {
+    let suffix = match kind {
+        FiniteOutputKind::Encoded => "",
+        FiniteOutputKind::Indexed => INDEXED_OUTPUT_SUFFIX,
+    };
     if root.len() > 4096
         || !root.starts_with('/')
         || root == "/"
         || rendition_id.is_empty()
-        || rendition_id.len() > 255
+        || rendition_id.len() + suffix.len() > 255
         || rendition_id.contains(['/', '\\', '\0'])
         || matches!(rendition_id, "." | "..")
     {
         return Err(invalid());
     }
-    let protected_child = format!("{root}/{rendition_id}");
+    let protected_child = format!("{root}/{rendition_id}{suffix}");
     let path = PathBuf::from(&protected_child);
     Ok((protected_child, path))
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_output_never_shares_the_legacy_directory_of_its_key() {
+        let (encoded, _) =
+            finite_directory_path("/data/renditions", "key", FiniteOutputKind::Encoded).unwrap();
+        let (indexed, path) =
+            finite_directory_path("/data/renditions", "key", FiniteOutputKind::Indexed).unwrap();
+        assert_eq!(encoded, "/data/renditions/key");
+        assert_eq!(indexed, "/data/renditions/key.ix1");
+        assert_eq!(path, PathBuf::from("/data/renditions/key.ix1"));
+        // The suffix counts toward the one-component name limit.
+        let long = "k".repeat(252);
+        assert!(finite_directory_path("/r", &long, FiniteOutputKind::Encoded).is_ok());
+        assert!(finite_directory_path("/r", &long, FiniteOutputKind::Indexed).is_err());
+    }
 }
 
 impl FiniteOutput {
@@ -1947,7 +1997,11 @@ impl NodeResourceRuntime {
             .as_ref()
             .and_then(|path| path.to_str())
             .ok_or_else(invalid)?;
-        let (_, directory_path) = finite_directory_path(root, &request.rendition_id)?;
+        let (_, directory_path) = finite_directory_path(
+            root,
+            &request.rendition_id,
+            FiniteOutputKind::of(&request.command),
+        )?;
         let source_slots = request.sources.len().checked_add(1).ok_or_else(invalid)?;
         // The original executable path is cloned into the final source spec.
         // Measure that same owned clone, rather than its borrowed path length.
@@ -2207,6 +2261,41 @@ impl NodeResourceRuntime {
             )
             .into());
         }
+        let indexed = request.command.indexed_binding();
+        if let Some(binding) = indexed {
+            if collector.is_some_and(|slot| slot.key() != request.rendition_id) {
+                return Err(OperationError::BeforeReservation(
+                    super::operations::PreReservationRefusal::Admission(
+                        crate::adaptive_resources::AdmissionRefusal::InvalidBundle,
+                    ),
+                )
+                .into());
+            }
+            if request.recipe_source_binding != hex::encode(binding)
+                || request.generation_epoch != SoftwareVodRequest::INITIAL_GENERATION_EPOCH
+                || request.rebound.is_some()
+                || request.demand.trial
+                || static_artifact
+                || start_entry != 0
+                || request.segment_count != 1
+            {
+                return Err(invalid());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if request.native_plan.is_none() {
+                    return Err(invalid());
+                }
+                self.require_no_recovered_output_conflict(&request.rendition_id)
+                    .map_err(|_| {
+                        OperationError::BeforeReservation(
+                            super::operations::PreReservationRefusal::Admission(
+                                crate::adaptive_resources::AdmissionRefusal::InsufficientEvidence,
+                            ),
+                        )
+                    })?;
+            }
+        }
         if !cfg!(target_os = "linux")
             || request.sources.is_empty()
             || request.sources.len() > 2
@@ -2217,7 +2306,7 @@ impl NodeResourceRuntime {
             || matches!(request.rendition_id.as_str(), "." | "..")
             || request.recipe_source_binding.is_empty()
             || request.recipe_source_binding.len() > 4096
-            || !request.encoded_process_marker
+            || request.encoded_process_marker != indexed.is_none()
             || request.sources.len() != request.command.source_count()
             || !request.command.matches_producer(&request.producer)
             || request.producer.segment_count() != request.segment_count as usize
@@ -2356,8 +2445,11 @@ impl NodeResourceRuntime {
         let root_acquisition_id = id();
         let scratch_member = id();
         let asset = id();
-        let (protected_child, selected_directory_path) =
-            finite_directory_path(root, &request.rendition_id)?;
+        let (protected_child, selected_directory_path) = finite_directory_path(
+            root,
+            &request.rendition_id,
+            FiniteOutputKind::of(&request.command),
+        )?;
         let actual_output_heap = std::mem::size_of::<PathBuf>()
             .checked_add(2 * std::mem::size_of::<usize>())
             .and_then(|bytes| bytes.checked_add(selected_directory_path.capacity()))
@@ -2687,7 +2779,7 @@ impl NodeResourceRuntime {
                         encoded_process_marker: request.encoded_process_marker,
                         _app_guard: guard_for_output,
                     };
-                    let (pump, events) = pump::SoftwarePump::from_encoded_output(
+                    let (pump, events) = pump::SoftwarePump::from_validated_output(
                         output,
                         request.producer,
                         Arc::clone(&control_for_launch),

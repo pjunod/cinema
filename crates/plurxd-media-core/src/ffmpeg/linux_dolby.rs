@@ -271,8 +271,8 @@ async fn capture_package() -> Result<PackageCapture, &'static str> {
         serde_json::from_slice(&bytes).map_err(|_| "package_provenance_invalid")?;
     if manifest["schema_version"] != 1
         || manifest["source"]["archive_sha256"]
-            != "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140"
-        || manifest["source"]["commit"] != "253db2a7b0a8045c54ce68ce33d7f601229b1822"
+            != "f8fefe98e57cb02b884bc67b843712071b7c652822b86786fd64da7e015e4078"
+        || manifest["source"]["commit"] != "7250de8375a4959ac1c25c139ce9789fdac199fb"
         || manifest["source"]["local_patch_sha256"]
             != "467cecbbf0e70a406cb6bc47130ad49cdda2d81adcdf4d6d4e2d960c5e3b9fe8"
         || manifest["executables"]["ffmpeg_sha256"] != producer.digest

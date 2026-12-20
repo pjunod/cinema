@@ -274,12 +274,24 @@ internal fun StageList(steps: List<TimelineStep>, onViewJob: ((String) -> Unit)?
  * Tapping opens the stage timeline and the server's reason.
  */
 @Composable
-internal fun EnhancementPendingChip(status: EnhancementStatus, modifier: Modifier = Modifier, onViewJob: ((String) -> Unit)? = null) {
+internal fun EnhancementPendingChip(
+    status: EnhancementStatus,
+    modifier: Modifier = Modifier,
+    /** The ring alone, at full touch size, where a word does not fit. */
+    ringOnly: Boolean = false,
+    onViewJob: ((String) -> Unit)? = null,
+) {
     val word = status.chipWord ?: return
     var open by remember { mutableStateOf(false) }
     val color = EnhancementTeal
     Box(modifier) {
-        Row(
+        if (ringOnly) Box(
+            Modifier.size(48.dp).clip(CircleShape).clickable { open = true }
+                .clearAndSetSemantics { contentDescription = "Enhancement $word; show its stages" },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(Modifier.size(16.dp).border(2.5.dp, color, CircleShape))
+        } else Row(
             Modifier
                 .clip(CircleShape)
                 .tvFocusRing(CircleShape)

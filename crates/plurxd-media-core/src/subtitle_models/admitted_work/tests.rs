@@ -34,7 +34,7 @@ async fn admitted() -> (
     .with_serving_authority(serving.authority());
     let admission = Arc::new(
         manager
-            .admit_fragment()
+            .admit_fragment(1)
             .await
             .expect("same original admission"),
     );
@@ -122,7 +122,7 @@ async fn cancelled_hash_waiter_retains_original_admission_until_actual_file_work
         "original permits held by actual worker"
     );
     assert!(
-        manager.admit_fragment().await.is_none(),
+        manager.admit_fragment(1).await.is_none(),
         "cannot replace still-running admitted work"
     );
     drop(release);

@@ -14,8 +14,8 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 walkdir = "2"
 
+# The isolated spike uses the same patched Dolby Vision API as plurx-core.
 [patch.crates-io]
-# This standalone workspace needs the same RPU wire helpers as plurx-core.
 dolby_vision = { path = "../../vendor/dolby_vision" }
 
 # This is a validation-only workspace. Debug symbols multiply every worker's

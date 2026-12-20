@@ -230,6 +230,7 @@ mod tests {
 
     fn movie_file() -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 7,
             item_id: 42,

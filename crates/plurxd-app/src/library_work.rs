@@ -1452,7 +1452,7 @@ mod tests {
         assert!(job.token.is_none());
         assert_eq!(record.state, "pending");
         assert!(
-            transcode.admit_fragment().await.is_some(),
+            transcode.admit_fragment(1).await.is_some(),
             "physical capacity returned after contention"
         );
     }
@@ -1873,7 +1873,7 @@ mod tests {
         .await
         .expect("idle worker");
         let running = transcode
-            .admit_fragment()
+            .admit_fragment(1)
             .await
             .expect("running maintenance");
         assert!(!jobs.work_library_queue(&transcode, None).await);
@@ -2690,7 +2690,7 @@ mod tests {
         let jobs = JobManager::test_new(Arc::clone(&store), root.path().join("artwork"));
         let transcode = transcode_for(Arc::clone(&store), &root.path().join("transcode"));
         let mut held = Vec::new();
-        while let Some(admission) = transcode.admit_fragment().await {
+        while let Some(admission) = transcode.admit_fragment(1).await {
             held.push(admission);
         }
         assert!(!held.is_empty(), "the fixture holds the heavy lane");

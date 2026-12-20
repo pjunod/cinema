@@ -3,6 +3,7 @@ use crate::domain::{AudioStream, DolbyVisionFacts, MediaFile};
 
 fn file(container: &str, vcodec: &str, acodec: &str) -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -251,6 +252,44 @@ fn hdr_forces_transcode_on_sdr_profile() {
     let d = decide(&f, default_profile(), &RenderCaps::proven(true));
     assert_eq!(d.method, PlaybackMethod::Transcode);
     assert!(d.reasons.iter().any(|r| r.contains("HDR")));
+}
+
+// HDR10+ is an attribute of an "hdr10" delivery: a copy keeps the title's
+// metadata and says so beside the unchanged grade; a transcode answers only
+// once its session knows; a plain HDR10 title answers nothing.
+#[test]
+fn an_hdr10plus_title_copied_reports_hdr10plus_beside_the_hdr10_grade() {
+    use super::hdr10plus_rows::Hdr10PlusDelivered;
+    let mut plus = file("mkv", "hevc", "aac");
+    plus.bit_depth = Some(10);
+    plus.hdr = Some("hdr10".to_owned());
+    plus.hdr_format = Some("HDR10+".to_owned());
+    let native = profile("directplay-any").expect("profile");
+    let copied = decide(&plus, native, &RenderCaps::proven(true));
+    assert_ne!(copied.method, PlaybackMethod::Transcode);
+    assert_eq!(
+        copied.delivered_dynamic_range, "hdr10",
+        "the control token is unchanged"
+    );
+    assert_eq!(copied.delivered_hdr10plus, Some(Hdr10PlusDelivered::Copied));
+    let wire = serde_json::to_value(&copied).expect("decision");
+    assert_eq!(wire["delivered_dynamic_range"], "hdr10");
+    assert_eq!(wire["delivered_hdr10plus"], "copied");
+
+    let transcoded = decide(&plus, default_profile(), &RenderCaps::proven(true));
+    assert_eq!(transcoded.method, PlaybackMethod::Transcode);
+    assert_eq!(transcoded.delivered_hdr10plus, None);
+    assert!(serde_json::to_value(&transcoded)
+        .expect("decision")
+        .get("delivered_hdr10plus")
+        .is_none());
+
+    let mut plain = plus.clone();
+    plain.hdr_format = Some("HDR10".to_owned());
+    assert_eq!(
+        decide(&plain, native, &RenderCaps::proven(true)).delivered_hdr10plus,
+        None
+    );
 }
 
 // A browser that reports HEVC (e.g. Safari) turns a would-be transcode into
@@ -679,6 +718,93 @@ fn dolby_vision_is_not_handed_to_a_browser_that_cannot_decode_it() {
     );
 }
 
+/// Dolby Vision found only in the pictures (a verified packet sample, no
+/// configuration record) reaches every client as its base layer: a copy
+/// carries no signalling, so there is nothing to strip and nothing a DV
+/// decoder would act on.
+#[test]
+fn in_band_only_dolby_vision_is_routed_by_its_base_layer() {
+    let mut sampled = file("mkv", "hevc", "aac");
+    sampled.hdr = Some("dolby_vision".to_owned());
+    sampled.hdr_format = Some("Dolby Vision · Profile 8 (HDR10-compatible)".to_owned());
+    sampled.dolby_vision = DolbyVisionFacts {
+        profile: Some(8),
+        rpu_present: Some(true),
+        in_band_only: true,
+        ..DolbyVisionFacts::default()
+    };
+    let client = |dolby: bool| {
+        let mut profile = caps_profile(
+            vec!["mkv".into(), "mp4".into()],
+            vec!["hevc".into(), "h264".into()],
+            vec!["aac".into()],
+            None,
+            true,
+            dolby,
+        );
+        if dolby {
+            profile.dolby_vision_profiles = vec![8];
+        }
+        profile
+    };
+    assert!(dolby_vision_in_band_only(&sampled));
+
+    // Without Dolby Vision: the HDR10 base direct-plays, as it did before the
+    // scanner could see the RPUs. No strip remux for a record that is absent.
+    let chrome = decide(&sampled, &client(false), &RenderCaps::proven(true));
+    assert_eq!(chrome.method, PlaybackMethod::DirectPlay);
+    assert!(!chrome.preserve_dolby_vision);
+
+    // With Dolby Vision: the copy is not claimed as Dolby Vision, because it
+    // hands the decoder no configuration to act on.
+    let safari = client(true);
+    assert!(!safari.decodes_dolby_vision_as_copied(&sampled));
+    let safari = decide(&sampled, &safari, &RenderCaps::proven(true));
+    assert_eq!(safari.method, PlaybackMethod::DirectPlay);
+    assert!(!safari.preserve_dolby_vision);
+
+    // A client that normalizes Dolby Vision through a copy remux (Apple)
+    // has nothing to normalize: the HDR10 base direct-plays.
+    let mut apple = client(true);
+    apple.remux_dolby_vision = true;
+    let apple = decide(&sampled, &apple, &RenderCaps::proven(true));
+    assert_eq!(
+        apple.method,
+        PlaybackMethod::DirectPlay,
+        "{:?}",
+        apple.reasons
+    );
+    // And the base layer's own HDR still has to be presentable: a DV client
+    // whose display never proved HDR is not excused by a claim it cannot use.
+    let mut unproven = client(true);
+    unproven.supports_hdr = false;
+    assert!(!evaluate(&sampled, &unproven).0.hdr_ok);
+
+    // The same row from a declared record keeps its earlier routing.
+    let mut declared = sampled.clone();
+    declared.dolby_vision.in_band_only = false;
+    declared.dolby_vision.bl_compat_id = Some(1);
+    assert!(!dolby_vision_in_band_only(&declared));
+    assert!(decide(&declared, &client(true), &RenderCaps::proven(true)).preserve_dolby_vision);
+    assert_eq!(
+        decide(&declared, &client(false), &RenderCaps::proven(true)).method,
+        PlaybackMethod::Remux
+    );
+
+    // A sampled Profile 5 has no base any client can watch without its RPUs:
+    // it is never handed over as a copy, and it needs the RPU renderer.
+    let mut p5 = sampled.clone();
+    p5.hdr_format = Some("Dolby Vision · Profile 5".to_owned());
+    p5.dolby_vision.profile = Some(5);
+    let mut p5_client = client(true);
+    p5_client.dolby_vision_profiles = vec![5];
+    assert!(!p5_client.decodes_dolby_vision_as_copied(&p5));
+    assert!(dolby_vision_needs_rpu_render(&p5));
+    let p5_decision = decide(&p5, &p5_client, &RenderCaps::proven(true));
+    assert_eq!(p5_decision.method, PlaybackMethod::Transcode);
+    assert!(!p5_decision.preserve_dolby_vision);
+}
+
 /// "I do Dolby Vision" is a claim about the format. Dual-layer needs a
 /// claim about the *profile*.
 ///
@@ -703,6 +829,7 @@ fn a_blanket_dolby_vision_claim_is_not_a_claim_about_dual_layer() {
         bl_compat_id: Some(1),
         el_present: Some(true),
         rpu_present: Some(true),
+        in_band_only: false,
     };
     let client = |dolby: bool| {
         caps_profile(
@@ -803,6 +930,7 @@ fn a_blanket_dolby_vision_claim_is_not_a_claim_about_dual_layer() {
             // enhancement layer. The profile is the answer, not this.
             el_present: Some(true),
             rpu_present: Some(true),
+            in_band_only: false,
         };
         let decided = decide(&single, &client(true), &RenderCaps::proven(true));
         assert_eq!(decided.method, PlaybackMethod::DirectPlay, "{label}");
@@ -974,6 +1102,7 @@ fn dolby_vision_facts_come_from_the_columns_before_the_label() {
         bl_compat_id: Some(6),
         el_present: Some(true),
         rpu_present: Some(true),
+        in_band_only: false,
     };
     assert_eq!(dolby_vision_profile(&file), Some(7));
     assert!(has_compatible_dv_base(&file));

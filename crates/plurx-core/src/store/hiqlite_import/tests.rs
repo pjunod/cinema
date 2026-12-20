@@ -1,6 +1,49 @@
 use super::*;
 
 #[test]
+fn sqlite_import_projects_native_preview_v157_without_rewriting_the_backup() {
+    let provisional = crate::store::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA;
+    let current = crate::store::SqliteStore::open_migrated_through(SQLITE_SCHEMA_VERSION as usize)
+        .expect("current SQLite catalogue");
+    let identity_ddl: String = current
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='storage_identity'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("native identity schema");
+    let preview = crate::store::SqliteStore::open_migrated_through((provisional - 1) as usize)
+        .expect("pre-provisional SQLite catalogue");
+    preview
+        .execute_batch(&identity_ddl)
+        .expect("install empty preview identity");
+    preview
+        .execute(
+            "INSERT INTO settings(key,value,updated_at) VALUES (?1, 'instance-a', 1)",
+            [keys::INSTANCE_ID],
+        )
+        .expect("source instance");
+    preview
+        .pragma_update(None, "user_version", provisional)
+        .expect("stamp the native preview version");
+
+    let dir = tempfile::tempdir().expect("backup directory");
+    let path = dir.path().join("plurx.db");
+    preview
+        .execute("VACUUM INTO ?1", [path.to_str().expect("backup path")])
+        .expect("write immutable backup");
+    let checksum = sha256_file(&path).expect("backup checksum");
+    let (_, metadata) =
+        open_validated_source(&path, &checksum, provisional).expect("supported preview backup");
+    assert_eq!(metadata.schema_version, provisional);
+    assert_eq!(metadata.projection_schema_version, provisional - 1);
+    assert_eq!(
+        sha256_file(&path).expect("unchanged backup checksum"),
+        checksum
+    );
+}
+
+#[test]
 fn sqlite_import_requires_exact_close_of_a_source_only_trial_hold() {
     use crate::store::adaptive_resource_attempts::trial_domain;
 
@@ -187,8 +230,8 @@ fn v14_outbox_projection_supplies_unleased_claim_deadline() {
         .expect("watched_outbox plan");
     let v14 = value_projection(table, 14, false);
     let current = value_projection(table, SQLITE_SCHEMA_VERSION, false);
-    // v14 has no claim deadline and nothing from the v161 watch signals or
-    // the v162 binge plans.
+    // v14 has no claim deadline and nothing from the v165 watch signals or
+    // the v166 binge plans.
     assert!(v14.ends_with("updated_at, 0, 'watched', NULL, NULL, NULL, 0, NULL, 'setting', NULL"));
     assert!(current.ends_with(
         "updated_at, claim_until, event, user_ref, show_ref, seq, plan_show, plan_ref, consent, anon_user"
@@ -589,10 +632,10 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // cues, progress and receipts originated in v112 and v119. Finished
     // stored tracks, server finish demand and revision exclusions arrived in v147.
     // 130 with personal access tokens and API-key end dates (SQLite v152).
-    // 131 with the per-(user, show) watch signal counter (SQLite v161).
-    // 134 with binge members, invitations and skips (SQLite v162).
-    // 135 with the queued binge joins (SQLite v164), 136 with the binge
-    // start intents (SQLite v165).
+    // 131 with the per-(user, show) watch signal counter (SQLite v165).
+    // 134 with binge members, invitations and skips (SQLite v166).
+    // 135 with the queued binge joins (SQLite v168), 136 with the binge
+    // start intents (SQLite v169).
     assert_eq!(names.len(), 136, "review every imported durable table");
     assert!(names.contains(&"watched_seq"));
     // The watch-signal object-set marker is installed by the target itself.

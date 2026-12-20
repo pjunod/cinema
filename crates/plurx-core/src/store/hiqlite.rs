@@ -7,6 +7,11 @@
 
 mod dispatch_turns;
 
+#[cfg(test)]
+use super::AUTH_PROTOCOL_VERSION;
+use super::{
+    AUTH_PROTOCOL_MAX, AUTH_PROTOCOL_MIN, AUTH_SCHEMA_MIGRATION_SOURCE, AUTH_SCHEMA_VERSION,
+};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
@@ -198,7 +203,6 @@ const SHARING_INGRESS_SCHEMA_VERSION: i64 = 81;
 // installation identity remains71; current main's ordinal71 means copy output.
 
 pub const AUTH_SCHEMA_BASELINE_VERSION: i64 = SHARING_INGRESS_SCHEMA_VERSION;
-pub const AUTH_SCHEMA_VERSION: i64 = 82;
 // `store_contract.rs` rewinds a real cluster to marker 65 and replays the
 // offline-audio step from there; these are the composed ordinals it depends on.
 // A renumbering that moves either fails here, not in a contract lane no pull
@@ -221,8 +225,6 @@ const BRIDGED_LINEAGE_SCHEMA_VERSION: i64 = ENCODED_OUTPUT_SCHEMA_VERSION;
 /// lineage bridge's CAS uses; `settle_migration_attempt` then sees the marker
 /// already past the source and treats the step as completed elsewhere.
 const SCHEMA_STEP_SOURCE_GUARD: &str = "SELECT CASE WHEN (SELECT COUNT(*) FROM cluster_meta WHERE singleton=1 AND schema_version=$1)=1 THEN 1 ELSE json('schema migration source is stale') END";
-/// Oldest schema this binary can advance through the complete migration chain.
-pub const AUTH_SCHEMA_MIGRATION_SOURCE: i64 = 5;
 const READING_SCHEMA_VERSION: i64 = 6;
 const BOOK_SCHEMA_MIGRATION_SOURCE: i64 = READING_SCHEMA_VERSION;
 const LEASE_SCHEMA_MIGRATION_SOURCE: i64 = 7;
@@ -264,27 +266,6 @@ const VIDEO_CODEC_TAG_SCHEMA_MIGRATION_SOURCE: i64 = DVR_EVENT_SCHEMA_VERSION;
 const CONTENT_ANALYSIS_REPAIR_SCHEMA_MIGRATION_SOURCE: i64 = CLASSIFICATION_SCHEMA_VERSION;
 const FIELD_ORDER_SCHEMA_MIGRATION_SOURCE: i64 = CONTENT_ANALYSIS_REPAIR_SCHEMA_VERSION;
 const LUMINANCE_SCHEMA_MIGRATION_SOURCE: i64 = FIELD_ORDER_SCHEMA_VERSION;
-// Session routing and shared-cache identity are additive durable state and use
-// the existing Hiqlite transport contract. Protocol 4 stays supported so a
-// healthy v9/v10 cluster can authorize the daemon that advances its schema.
-//
-// P6 turns the single protocol number into a supported *range*. This binary
-// implements every protocol in `AUTH_PROTOCOL_MIN..=AUTH_PROTOCOL_MAX`, while
-// the cluster records the range its features actually depend on in
-// `cluster_meta.protocol_min..=protocol_max`. Installing this binary therefore
-// changes nothing by itself: the range widens on the binary side only, and
-// only an explicit activation narrows a cluster onto protocol 5.
-/// Oldest replicated protocol this binary can still participate in.
-pub const AUTH_PROTOCOL_MIN: i64 = 4;
-/// Newest replicated protocol this binary implements. Protocol 5 is the
-/// non-voting learner admission protocol; it stays inert until activated.
-pub const AUTH_PROTOCOL_MAX: i64 = 5;
-/// The single protocol scalar this binary still puts on the v1 join wire.
-///
-/// A peer that predates the range compares this field for exact equality, so
-/// it must keep naming the oldest protocol we support; otherwise every
-/// mixed-version join breaks before either side reads a range field.
-pub const AUTH_PROTOCOL_VERSION: i64 = AUTH_PROTOCOL_MIN;
 /// The protocol under which a cluster can admit a non-voting learner at all.
 ///
 /// Named separately from [`AUTH_PROTOCOL_MAX`] because the two mean different
@@ -2578,6 +2559,8 @@ impl HiqliteAuthStore {
         // step and the analysis source scope just installed.
         store.install_source_leases_schema(None, true).await?;
         store.install_background_job_dispatch(None).await?;
+        store.install_dvr_recording_airing_index(None).await?;
+        store.install_subtitle_translation_indexes(None).await?;
         // Binge first: the version-2 watch-signal triggers read its tables.
         store.install_binge_schema(None).await?;
         store.install_watch_signal_schema(None).await?;
@@ -2822,6 +2805,8 @@ impl HiqliteAuthStore {
                     self.install_later_run_indexes(admission).await?;
                     self.install_source_leases_schema(admission, false).await?;
                     self.install_background_job_dispatch(admission).await?;
+                    self.install_dvr_recording_airing_index(admission).await?;
+                    self.install_subtitle_translation_indexes(admission).await?;
                     // Binge first: the version-2 watch-signal triggers
                     // read its tables.
                     self.install_binge_schema(admission).await?;
@@ -5977,6 +5962,87 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "activity later-run index install did not settle".into(),
+        ))
+    }
+
+    async fn has_dvr_recording_airing_index(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the index must be installed.
+            .query_consistent_map::<CountRow, _>(
+                "has_dvr_recording_airing_index",
+                "SELECT count(*) AS count FROM sqlite_master WHERE type='index' AND sql=$1",
+                params!(crate::dvr::DVR_RECORDING_AIRING_INDEX),
+            )
+            .await?;
+        Ok(matches!(rows.as_slice(), [row] if row.count == 1))
+    }
+
+    async fn install_dvr_recording_airing_index(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_dvr_recording_airing_index().await? {
+            return Ok(());
+        }
+        let sql = crate::dvr::DVR_RECORDING_AIRING_INDEX;
+        validate_sql(sql)?;
+        admit_schema_migration(admission)?;
+        let installed = self.schema_migration_transaction([(sql, params!())]).await;
+        if self.has_dvr_recording_airing_index().await? {
+            return Ok(());
+        }
+        installed?;
+        Err(StoreError::Migration(
+            "DVR recording airing index install did not settle".into(),
+        ))
+    }
+
+    async fn subtitle_translation_index_count(&self) -> Result<i64, StoreError> {
+        let [live, jobs] = super::subtitle_translation_indexes::INDEXES;
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the indexes must be installed.
+            .query_consistent_map::<CountRow, _>(
+                "subtitle_translation_index_count",
+                "SELECT count(*) AS count FROM sqlite_master WHERE type='index' AND sql IN ($1,$2)",
+                params!(live, jobs),
+            )
+            .await?;
+        Ok(rows.first().map_or(0, |row| row.count))
+    }
+
+    /// The subtitle scheduling indexes standalone SQLite adds as v163 and
+    /// v164. Indexes change no rows and no query names them, so a voter that
+    /// has not installed them reads the same results, only more slowly.
+    async fn install_subtitle_translation_indexes(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        let wanted = super::subtitle_translation_indexes::INDEXES.len() as i64;
+        admit_schema_migration(admission)?;
+        if self.subtitle_translation_index_count().await? == wanted {
+            return Ok(());
+        }
+        // A half-installed pair, or an index of the same name with other text,
+        // is replaced in the same transaction.
+        let statements = [
+            "DROP INDEX IF EXISTS live_subtitle_translation_operations",
+            "DROP INDEX IF EXISTS background_jobs_subtitle_operation",
+        ]
+        .into_iter()
+        .chain(super::subtitle_translation_indexes::INDEXES)
+        .map(|sql| validate_sql(sql).map(|()| (sql, params!())))
+        .collect::<Result<Vec<_>, _>>()?;
+        admit_schema_migration(admission)?;
+        let installed = self.schema_migration_transaction(statements).await;
+        if self.subtitle_translation_index_count().await? == wanted {
+            return Ok(());
+        }
+        installed?;
+        Err(StoreError::Migration(
+            "subtitle translation indexes install did not settle".into(),
         ))
     }
 

@@ -77,7 +77,7 @@ struct PlurxApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView()
+            AppRootView()
                 .environmentObject(model)
                 .environmentObject(remoteNavigation)
                 .environmentObject(remotePlayback)

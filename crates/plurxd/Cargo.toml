@@ -33,7 +33,26 @@ doc = false
 # Separate-process daemon tests bind several loopback listeners, launch real
 # voters, and create media with ffmpeg. Keep them out of the ordinary unit lane;
 # validation targets enable them explicitly where those contracts belong.
-cluster-integration-tests = ["plurxd-http/cluster-integration-tests", "plurxd-app/cluster-integration-tests", "plurxd-playback/cluster-integration-tests", "plurxd-media-core/cluster-integration-tests"]
+cluster-integration-tests = ["cluster", "plurxd-http/cluster-integration-tests", "plurxd-app/cluster-integration-tests", "plurxd-playback/cluster-integration-tests", "plurxd-media-core/cluster-integration-tests"]
+
+# Select this for daemons that are deployed as cluster members. Standalone
+# builds use native SQLite without the Raft storage dependencies. Every split
+# daemon crate carries the same opt-in; keep this list complete so a
+# standalone build never unifies a replicated Store back in.
+cluster = [
+    "plurx-core/hiqlite-store",
+    "dep:hiqlite",
+    "dep:hiqlite-wal",
+    "plurxd-admission/cluster",
+    "plurxd-app/cluster",
+    "plurxd-base/cluster",
+    "plurxd-cluster/cluster",
+    "plurxd-http/cluster",
+    "plurxd-media-core/cluster",
+    "plurxd-playback/cluster",
+    "plurxd-telemetry/cluster",
+]
+default = []
 
 [dependencies]
 plurxd-http = { path = "../plurxd-http" }
@@ -72,10 +91,10 @@ hyper-util = { version = "0.1", features = [
     "service",
 ] }
 clap = { workspace = true }
-plurx-core = { path = "../plurx-core", features = ["hiqlite-store"] }
+plurx-core = { path = "../plurx-core" }
 plurx-worker-control = { path = "../plurx-worker-control" }
-hiqlite = { workspace = true }
-hiqlite-wal = { workspace = true }
+hiqlite = { workspace = true, optional = true }
+hiqlite-wal = { workspace = true, optional = true }
 plurx-compat-plex = { path = "../plurx-compat-plex" }
 plurx-compat-jellyfin = { path = "../plurx-compat-jellyfin" }
 serde_urlencoded = { workspace = true }
@@ -142,6 +161,7 @@ plurxd-telemetry = { path = "../plurxd-telemetry", features = ["test-support"] }
 # The cluster layer's cfg(test) helpers this crate's tests call
 # (ServingFence::validation_set_ready and friends). Dev-only.
 plurxd-cluster = { path = "../plurxd-cluster", features = ["test-support"] }
+plurxd-http = { path = "../plurxd-http", features = ["test-support"] }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
@@ -182,6 +202,10 @@ required-features = ["cluster-integration-tests"]
 [[test]]
 name = "live_tv_two_node"
 required-features = ["cluster-integration-tests"]
+
+[[test]]
+name = "sharing_daemon_restart"
+required-features = ["cluster"]
 
 [[test]]
 name = "adaptive_two_node"

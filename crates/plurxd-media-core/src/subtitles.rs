@@ -88,9 +88,10 @@ const MAX_NEGATIVE_ENTRIES: usize = 128;
 ///
 /// **Only the session start uses this.** The other callers of this module —
 /// offline restore, offline package production, and the subtitle VTT endpoint
-/// — have no deadline to protect and map any error to something terminal
-/// (410 Gone, a failed download, 500). For them a slow success must stay a
-/// success, so they keep [`SIDECAR_JOIN_UNBOUNDED`].
+/// — have no deadline to protect, so a slow extraction is joined to its end
+/// with [`SIDECAR_JOIN_UNBOUNDED`]. Every caller maps a pending answer (a step
+/// refused a CPU thread) to a retry: 503 `subtitle_pending`, a yielded offline
+/// package, or `startup_timeout` for a start.
 pub(crate) const SIDECAR_JOIN_BUDGET: Duration = Duration::from_secs(5);
 
 /// The budget of a caller with nothing to protect: long enough that it can
@@ -138,6 +139,8 @@ struct ExtractionLimits {
     /// In here with the others so a suite can shrink it. Defaults to
     /// [`SIDECAR_JOIN_UNBOUNDED`]; only the session start narrows it.
     join_budget: Duration,
+    /// How long each ffmpeg step of an admitted flight waits for its thread.
+    admission_wait: Duration,
 }
 
 impl Default for ExtractionLimits {
@@ -147,6 +150,7 @@ impl Default for ExtractionLimits {
             negative_ttl: NEGATIVE_TTL,
             max_sidecar_bytes: MAX_SIDECAR_BYTES,
             join_budget: SIDECAR_JOIN_UNBOUNDED,
+            admission_wait: FLIGHT_ADMISSION_WAIT,
         }
     }
 }
@@ -418,9 +422,12 @@ async fn valid_sidecar(cached: &Path, max_bytes: u64) -> bool {
     .is_some()
 }
 
-async fn enlist(cached: &Path, max_bytes: u64) -> Flight {
+async fn enlist(cached: &Path, max_bytes: u64, foreground: bool) -> Flight {
     let mut active = extractions().lock().await;
     if let Some(flight) = active.get(cached) {
+        if foreground {
+            flight.want_foreground();
+        }
         return Flight::Join(Arc::clone(flight));
     }
     if valid_sidecar(cached, max_bytes).await {
@@ -431,10 +438,7 @@ async fn enlist(cached: &Path, max_bytes: u64) -> Flight {
     if let Some(why) = remembered_failure(cached).await {
         return Flight::Remembered(why);
     }
-    let flight = Arc::new(Extraction {
-        result: tokio::sync::Mutex::new(None),
-        ready: tokio::sync::Notify::new(),
-    });
+    let flight = Arc::new(Extraction::new(foreground));
     active.insert(cached.to_owned(), Arc::clone(&flight));
     Flight::Own(flight)
 }
@@ -442,7 +446,8 @@ async fn enlist(cached: &Path, max_bytes: u64) -> Flight {
 /// Return a cached WebVTT sidecar, extracting it atomically on a miss.
 ///
 /// `work` is the caller's class and purpose for the extraction a miss starts.
-/// A flight already running keeps the class of the caller that started it.
+/// A flight already running keeps its starter's class unless a realtime caller
+/// joins it, which raises its CPU admission to foreground.
 #[cfg(test)]
 pub async fn ensure_vtt(
     dir: &Path,
@@ -450,7 +455,7 @@ pub async fn ensure_vtt(
     index: i64,
     work: crate::process_control::ChildWork,
 ) -> Result<PathBuf, String> {
-    ensure_vtt_with(dir, file, index, move |tmp, file, index| async move {
+    ensure_vtt_with(dir, file, index, None, move |tmp, file, index| async move {
         extract_vtt(&tmp, &file, index, work).await
     })
     .await
@@ -478,6 +483,8 @@ pub async fn ensure_vtt_with_store(
             file,
             index,
             ExtractionLimits::default(),
+            // Copies catalog bytes; runs no child, so takes no thread.
+            None,
             move |tmp, file, index| async move {
                 let bytes = read_completed_vtt(&file, index, &stored)
                     .await?
@@ -492,26 +499,33 @@ pub async fn ensure_vtt_with_store(
     if let Some(path) = try_store_vtt(dir, file, index, stored).await? {
         return Ok(path);
     }
+    let claim = FlightClaim::of(stored, work.class);
     let stored = stored.clone();
-    ensure_vtt_with(dir, file, index, move |tmp, file, index| async move {
-        let request = stored.foreground_source_request(&file, "subtitle-sidecar");
-        crate::source_custody::with_request(request, async {
-            // A cue-indexed track is read here in a few reads per subtitle,
-            // without waiting on a queued cluster job — the wait that left large
-            // remuxes without subtitles for the length of a source pass. It also
-            // answers on the same rebased timeline as the local demux, where a
-            // cluster-published track is on the source's raw one.
-            if extract_vtt_without_demux(&tmp, &file, index, work).await? {
-                return Ok(());
-            }
-            match cluster_vtt_into(&tmp, &file, index, &stored).await {
-                Ok(true) => Ok(()),
-                Ok(false) => extract_vtt_by_demux(&tmp, &file, index, work).await,
-                Err(reason) => Err(reason),
-            }
-        })
-        .await
-    })
+    ensure_vtt_with(
+        dir,
+        file,
+        index,
+        claim,
+        move |tmp, file, index| async move {
+            let request = stored.foreground_source_request(&file, "subtitle-sidecar");
+            crate::source_custody::with_request(request, async {
+                // A cue-indexed track is read here in a few reads per subtitle,
+                // without waiting on a queued cluster job — the wait that left large
+                // remuxes without subtitles for the length of a source pass. It also
+                // answers on the same rebased timeline as the local demux, where a
+                // cluster-published track is on the source's raw one.
+                if extract_vtt_without_demux(&tmp, &file, index, work).await? {
+                    return Ok(());
+                }
+                match cluster_vtt_into(&tmp, &file, index, &stored).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => extract_vtt_by_demux(&tmp, &file, index, work).await,
+                    Err(reason) => Err(reason),
+                }
+            })
+            .await
+        },
+    )
     .await
 }
 
@@ -1257,7 +1271,8 @@ pub(crate) async fn ensure_burn_file(
 ///
 /// `class` is the caller's: a session start that joins the flight for
 /// [`SIDECAR_JOIN_BUDGET`] passes realtime. A flight already running keeps
-/// the class of the caller that started it.
+/// its starter's ffmpeg class; a realtime joiner raises only its CPU
+/// admission to foreground.
 pub(crate) async fn ensure_burn_source(
     dir: &Path,
     file: &MediaFile,
@@ -1342,7 +1357,7 @@ async fn ensure_burn_source_with(
         .map(BurnSource::File);
     }
     let version = hex::encode(Sha256::digest(source.object_version().as_bytes()));
-    let cached = dir.join(format!("f{}-s{index}-{version}-burn-v2.mks", file.id));
+    let cached = dir.join(format!("f{}-s{index}-{version}-burn-v3.mks", file.id));
     // A sidecar already published for this exact object is served before any
     // store work at all — no setting read, no manifest, no `fstat` — and
     // without entering the flight machinery, whose first step is this same
@@ -1365,12 +1380,14 @@ async fn ensure_burn_source_with(
         let extractor_source = Arc::clone(&source);
         let cluster_access = stored.clone();
         let cached_for_empty = cached.clone();
+        let claim = FlightClaim::of(stored, class);
         let answer = ensure_vtt_at(
             cached,
             dir,
             file,
             index,
             limits,
+            claim,
             move |tmp, file, index| async move {
                 extractor_ran.store(true, std::sync::atomic::Ordering::Release);
                 let source = extractor_source;
@@ -1416,7 +1433,7 @@ async fn ensure_burn_source_with(
                             derivation,
                             class,
                         ))
-                        .await
+                        .await?
                         {
                             #[cfg(test)]
                             note_burn_route(file.id, "store");
@@ -1720,10 +1737,10 @@ async fn derive_burn_from_store(
     max_bytes: u64,
     derivation: Derivation,
     class: crate::process_control::ChildClass,
-) -> bool {
+) -> Result<bool, String> {
     use crate::subtitle_source::{record_fallback, Fallback};
     let Some(sup) = crate::subtitle_source::open_verified(kept).await else {
-        return false;
+        return Ok(false);
     };
     let run = Box::pin(run_burn_derivation(tmp, &sup, max_bytes, class));
     #[cfg(test)]
@@ -1734,7 +1751,13 @@ async fn derive_burn_from_store(
         run.await
     };
     let (why, reason) = match tokio::time::timeout(derivation.timeout, run).await {
-        Ok(Ok(())) => return true,
+        Ok(Ok(())) => return Ok(true),
+        // Refused a thread: the source read would need one too, so answer
+        // pending instead of falling back to it.
+        Ok(Err(why)) if is_sidecar_pending_error(&why) => {
+            let _ = tokio::fs::remove_file(tmp).await;
+            return Err(why);
+        }
         Ok(Err(why)) => {
             let over_bound = tokio::fs::metadata(tmp)
                 .await
@@ -1764,7 +1787,7 @@ async fn derive_burn_from_store(
     );
     // The source extraction creates this path afresh.
     let _ = tokio::fs::remove_file(tmp).await;
-    false
+    Ok(false)
 }
 
 async fn run_burn_derivation(
@@ -1784,14 +1807,17 @@ async fn run_burn_derivation(
         .stdin(std::process::Stdio::null());
     #[cfg(windows)]
     crate::ffmpeg::verify_windows_source_path(sup, &input)?;
-    let (status, diagnostics) = crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
-        &mut command,
-        crate::process_control::ChildWork::new(class, "burned-subtitle track derivation"),
-    )
-    .map_err(|error| format!("starting burn-track derivation: {error}"))?
-    .output_to_bounded_file(tmp, max_bytes)
-    .await
-    .map_err(|error| format!("waiting for burn-track derivation: {error}"))?;
+    let (status, diagnostics) = on_flight_thread(async {
+        crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
+            &mut command,
+            crate::process_control::ChildWork::new(class, "burned-subtitle track derivation"),
+        )
+        .map_err(|error| format!("starting burn-track derivation: {error}"))?
+        .output_to_bounded_file(tmp, max_bytes)
+        .await
+        .map_err(|error| format!("waiting for burn-track derivation: {error}"))
+    })
+    .await?;
     if !status.success() {
         return Err(format!(
             "burn-track derivation failed: {}",
@@ -1859,6 +1885,10 @@ async fn extract_burn_from_source(
             "copy",
             "-avoid_negative_ts",
             "disabled",
+            // The encoded rendition hashes the entire burn sidecar. Random
+            // Matroska UIDs would invalidate a seek after cache eviction.
+            "-fflags",
+            "+bitexact",
             "-f",
             "matroska",
             "-fs",
@@ -1870,15 +1900,18 @@ async fn extract_burn_from_source(
     if input_bridge.is_none() {
         crate::ffmpeg::verify_windows_source_path(&source.handle, &input)?;
     }
-    let (status, diagnostics) = crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
-        &mut command,
-        crate::process_control::ChildWork::new(class, "burned-subtitle track extraction"),
-    )
-    .map_err(|error| format!("starting burn-track extraction: {error}"))?
-    .with_source_input(input_bridge)
-    .output_to_bounded_file(tmp, MAX_BURN_BYTES)
-    .await
-    .map_err(|error| format!("waiting for burn-track extraction: {error}"))?;
+    let (status, diagnostics) = on_flight_thread(async {
+        crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
+            &mut command,
+            crate::process_control::ChildWork::new(class, "burned-subtitle track extraction"),
+        )
+        .map_err(|error| format!("starting burn-track extraction: {error}"))?
+        .with_source_input(input_bridge)
+        .output_to_bounded_file(tmp, MAX_BURN_BYTES)
+        .await
+        .map_err(|error| format!("waiting for burn-track extraction: {error}"))
+    })
+    .await?;
     if !status.success() {
         return Err(format!(
             "burn-track extraction failed: {}",
@@ -2515,21 +2548,28 @@ pub async fn warm_vtt_with_store(
     if matches!(try_store_vtt(dir, file, index, stored).await, Ok(Some(_))) {
         return;
     }
+    let claim = FlightClaim::of(stored, SUBTITLE_WARM_UP.class);
     let stored = stored.clone();
-    warm_vtt_with(dir, file, index, move |tmp, file, index| async move {
-        let request = stored.foreground_source_request(&file, "subtitle-warmup");
-        crate::source_custody::with_request(request, async {
-            if extract_vtt_without_demux(&tmp, &file, index, SUBTITLE_WARM_UP).await? {
-                return Ok(());
-            }
-            match cluster_vtt_into(&tmp, &file, index, &stored).await {
-                Ok(true) => Ok(()),
-                Ok(false) => extract_vtt_by_demux(&tmp, &file, index, SUBTITLE_WARM_UP).await,
-                Err(reason) => Err(reason),
-            }
-        })
-        .await
-    })
+    warm_vtt_with(
+        dir,
+        file,
+        index,
+        claim,
+        move |tmp, file, index| async move {
+            let request = stored.foreground_source_request(&file, "subtitle-warmup");
+            crate::source_custody::with_request(request, async {
+                if extract_vtt_without_demux(&tmp, &file, index, SUBTITLE_WARM_UP).await? {
+                    return Ok(());
+                }
+                match cluster_vtt_into(&tmp, &file, index, &stored).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => extract_vtt_by_demux(&tmp, &file, index, SUBTITLE_WARM_UP).await,
+                    Err(reason) => Err(reason),
+                }
+            })
+            .await
+        },
+    )
     .await;
 }
 
@@ -2542,8 +2582,13 @@ const SUBTITLE_WARM_UP: crate::process_control::ChildWork =
 /// The injected producer still runs behind the production warmup and
 /// extraction registries, so cancellation and single-flight semantics remain
 /// part of the exercised path.
-pub async fn warm_vtt_with<F, Fut>(dir: &Path, file: &MediaFile, index: i64, extract: F)
-where
+pub async fn warm_vtt_with<F, Fut>(
+    dir: &Path,
+    file: &MediaFile,
+    index: i64,
+    claim: Option<FlightClaim>,
+    extract: F,
+) where
     F: FnOnce(PathBuf, MediaFile, i64) -> Fut + Send + 'static,
     Fut: Future<Output = Result<(), String>> + Send + 'static,
 {
@@ -2558,7 +2603,7 @@ where
     let dir = dir.to_owned();
     let file = file.clone();
     tokio::spawn(async move {
-        let _ = ensure_vtt_with(&dir, &file, index, extract).await;
+        let _ = ensure_vtt_with(&dir, &file, index, claim, extract).await;
         warmups().lock().await.remove(&cached);
     });
 }
@@ -2568,19 +2613,31 @@ async fn ensure_vtt_with<F, Fut>(
     dir: &Path,
     file: &MediaFile,
     index: i64,
+    claim: Option<FlightClaim>,
     extract: F,
 ) -> Result<PathBuf, String>
 where
     F: FnOnce(PathBuf, MediaFile, i64) -> Fut + Send + 'static,
     Fut: Future<Output = Result<(), String>> + Send + 'static,
 {
-    ensure_vtt_bounded(dir, file, index, ExtractionLimits::default(), extract).await
+    let cached = vtt_path(dir, file, index);
+    ensure_vtt_at(
+        cached,
+        dir,
+        file,
+        index,
+        ExtractionLimits::default(),
+        claim,
+        extract,
+    )
+    .await
 }
 
 /// One extraction per cache key. The extraction itself lives in an owned
 /// task, rather than in the HTTP request awaiting it: if AVPlayer times out or
 /// a client cancels, ffmpeg still publishes the completed sidecar and every
 /// concurrent waiter observes that same result.
+#[cfg(test)]
 async fn ensure_vtt_bounded<F, Fut>(
     dir: &Path,
     file: &MediaFile,
@@ -2593,7 +2650,121 @@ where
     Fut: Future<Output = Result<(), String>> + Send + 'static,
 {
     let cached = vtt_path(dir, file, index);
-    ensure_vtt_at(cached, dir, file, index, limits, extract).await
+    ensure_vtt_at(cached, dir, file, index, limits, None, extract).await
+}
+
+/// What a caller brings to a flight it may start or join: where the
+/// producer takes its one CPU thread, and whether a viewer is waiting.
+///
+/// The class is the caller's [`ChildWork`](crate::process_control::ChildWork)
+/// class, which the caller already chose for the ffmpeg it would run: a
+/// realtime caller waits for capacity as foreground work; a background one
+/// (warm-up, an offline package) takes a thread only beside work that fits.
+#[derive(Clone)]
+pub struct FlightClaim {
+    admission: crate::subtitle_source::FlightAdmission,
+    foreground: bool,
+}
+
+impl FlightClaim {
+    /// The claim of a caller reading through `stored`, or none when the
+    /// access carries no admission (tests and tools run unadmitted).
+    pub(crate) fn of(
+        stored: &crate::subtitle_source::StoreAccess,
+        class: crate::process_control::ChildClass,
+    ) -> Option<Self> {
+        stored.flight_admission().map(|admission| Self {
+            admission: admission.clone(),
+            foreground: class == crate::process_control::ChildClass::Realtime,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        admission: crate::subtitle_source::FlightAdmission,
+        foreground: bool,
+    ) -> Self {
+        Self {
+            admission,
+            foreground,
+        }
+    }
+}
+
+/// How long one ffmpeg step of a flight waits for its CPU thread before the
+/// flight answers pending. About what a live start waits: a refused step is
+/// retried by the next request, so a long wait only holds viewer demand.
+const FLIGHT_ADMISSION_WAIT: Duration = Duration::from_secs(5);
+
+/// The admission a flight's ffmpeg steps take their thread from, scoped by
+/// the flight's own task around its extractor. Task-local because the
+/// extractor closures are the callers' own. Whole-track flights, playhead
+/// windows and [`with_companion_steps`] scope it; elsewhere (tests, tools)
+/// there is none and a step runs unadmitted.
+#[derive(Clone)]
+struct FlightThreads {
+    claim: FlightClaim,
+    flight: Arc<Extraction>,
+    wait: Duration,
+}
+
+tokio::task_local! {
+    static FLIGHT_THREADS: FlightThreads;
+}
+
+/// Run `work` with each of its ffmpeg steps admitted as spare-capacity work:
+/// one companion thread per step, held until that child is reaped, waiting at
+/// most `wait` and otherwise answering [`is_sidecar_pending_error`]. For a
+/// caller outside any flight, such as serving a peer's subtitle range, so
+/// that only the steps hold a thread and never a source open or a wait.
+pub async fn with_companion_steps<T>(
+    admission: crate::subtitle_source::FlightAdmission,
+    wait: Duration,
+    work: impl Future<Output = T>,
+) -> T {
+    let threads = FlightThreads {
+        claim: FlightClaim {
+            admission,
+            foreground: false,
+        },
+        flight: Arc::new(Extraction::new(false)),
+        wait,
+    };
+    FLIGHT_THREADS.scope(threads, work).await
+}
+
+/// Run one child-spawning step of a flight on one admitted CPU thread.
+///
+/// Only the step holds the thread: a cluster wait or a store read in the same
+/// extractor does not. The class is re-read from the flight, so a viewer who
+/// joined a background flight raises the wait. The permit's keeper is scoped
+/// around the step alone, so the child it spawns carries it to its reaper
+/// and the thread comes back only once that child is reaped. A refusal is a
+/// pending answer, never a failure to remember.
+async fn on_flight_thread<T>(step: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    let Ok(threads) = FLIGHT_THREADS.try_with(Clone::clone) else {
+        return step.await;
+    };
+    // One deadline bounds the budget read and the wait together.
+    let deadline = tokio::time::Instant::now() + threads.wait;
+    let budget = tokio::time::timeout_at(deadline, threads.claim.admission.budget())
+        .await
+        .unwrap_or_else(|_| crate::admission::software_budget());
+    let Some(permit) = plurxd_admission::request_helpers::admit_escalating_helper(
+        threads.claim.admission.admissions(),
+        budget,
+        deadline,
+        || threads.flight.foreground_wanted(),
+    )
+    .await
+    else {
+        return Err(sidecar_pending_error(
+            "waiting for a CPU thread for this track",
+        ));
+    };
+    let keeper: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =
+        plurxd_admission::request_helpers::HelperPermitKeeper::new(permit);
+    plurx_core::process::bounded::with_original_work_keeper(keeper, step).await
 }
 
 /// The same machinery against a caller-chosen cache key.
@@ -2609,6 +2780,7 @@ async fn ensure_vtt_at<F, Fut>(
     file: &MediaFile,
     index: i64,
     limits: ExtractionLimits,
+    claim: Option<FlightClaim>,
     extract: F,
 ) -> Result<PathBuf, String>
 where
@@ -2625,7 +2797,8 @@ where
     let directory = plurx_core::fs_secure::SecureDirectory::open(dir)
         .await
         .map_err(|error| format!("opening subtitle cache: {error}"))?;
-    let (flight, owner) = match enlist(&cached, limits.max_sidecar_bytes).await {
+    let foreground = claim.as_ref().is_some_and(|claim| claim.foreground);
+    let (flight, owner) = match enlist(&cached, limits.max_sidecar_bytes, foreground).await {
         Flight::Published => return Ok(cached),
         // An in-flight extraction outranks the memo; a remembered failure
         // outranks starting the scan over again.
@@ -2646,7 +2819,7 @@ where
                 index,
                 "extracting embedded text subtitle to the sidecar cache"
             );
-            let result = publish_extraction(
+            let publish = publish_extraction(
                 &directory,
                 &cached_for_task,
                 &tmp,
@@ -2654,8 +2827,41 @@ where
                 index,
                 limits,
                 extract,
-            )
-            .await;
+            );
+            let flight_for_work = Arc::clone(&flight_for_task);
+            let work = async move {
+                match claim {
+                    Some(claim) => {
+                        let threads = FlightThreads {
+                            claim,
+                            flight: flight_for_work,
+                            wait: limits.admission_wait,
+                        };
+                        FLIGHT_THREADS.scope(threads, publish).await
+                    }
+                    None => publish.await,
+                }
+            };
+            // A panic in the extractor or the publish must still settle the
+            // flight: otherwise the key stays registered and every later
+            // caller waits out its join budget until restart. The panic hook
+            // has already reported it; the flight answers pending, unmemoized,
+            // so the next request starts a fresh one.
+            let result =
+                match futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(work))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(_) => {
+                        tracing::warn!(
+                            file_id = file.id,
+                            index,
+                            "subtitle extraction panicked; the next request retries"
+                        );
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        Err(sidecar_pending_error("the extraction stopped unexpectedly"))
+                    }
+                };
             match &result {
                 Ok(_) => {
                     tracing::info!(
@@ -2667,6 +2873,17 @@ where
                     forget_failure(&cached_for_task).await;
                 }
                 Err(why) if why == EMPTY_BURN_RESULT => {}
+                // No CPU thread came free in time: not a property of the
+                // track, so nothing is remembered and the next request
+                // tries again.
+                Err(why) if is_sidecar_pending_error(why) => {
+                    tracing::info!(
+                        file_id = file.id,
+                        index,
+                        why,
+                        "subtitle extraction deferred; the next request retries"
+                    );
+                }
                 Err(why) => {
                     tracing::warn!(
                         file_id = file.id,
@@ -2746,12 +2963,14 @@ async fn prepare_window_cache(
 /// holds a stalled mount open. So this runs the extraction inside the caller's
 /// task, where dropping it reaches the ffmpeg child, and reports abortion as a
 /// different outcome from failure.
+#[allow(clippy::too_many_arguments)]
 async fn ensure_window_owned<F, Fut>(
     cached: PathBuf,
     dir: &Path,
     file: &MediaFile,
     index: i64,
     limits: ExtractionLimits,
+    claim: Option<FlightClaim>,
     mut cancel: tokio::sync::oneshot::Receiver<()>,
     extract: F,
 ) -> WindowExtractionOutcome
@@ -2774,7 +2993,8 @@ where
         Ok(None) => return WindowExtractionOutcome::Complete(Ok(cached)),
         Err(why) => return WindowExtractionOutcome::Complete(Err(why)),
     };
-    let (flight, owner) = match enlist(&cached, limits.max_sidecar_bytes).await {
+    let foreground = claim.as_ref().is_some_and(|claim| claim.foreground);
+    let (flight, owner) = match enlist(&cached, limits.max_sidecar_bytes, foreground).await {
         Flight::Published => return WindowExtractionOutcome::Complete(Ok(cached)),
         Flight::Remembered(why) => return WindowExtractionOutcome::Complete(Err(why)),
         Flight::Join(flight) => (flight, false),
@@ -2799,7 +3019,7 @@ where
         index,
         "extracting an embedded text subtitle window to the sidecar cache"
     );
-    let outcome = publish_extraction_with_cancel(
+    let publish = publish_extraction_with_cancel(
         &directory,
         &cached,
         &tmp,
@@ -2808,8 +3028,41 @@ where
         limits,
         Some(cancel),
         extract,
-    )
-    .await;
+    );
+    // Each ffmpeg step takes its thread as the whole-track flight's do, and a
+    // supersession cancels a step still waiting for one.
+    let flight_for_work = Arc::clone(&flight);
+    let work = async move {
+        match claim {
+            Some(claim) => {
+                let threads = FlightThreads {
+                    claim,
+                    flight: flight_for_work,
+                    wait: limits.admission_wait,
+                };
+                FLIGHT_THREADS.scope(threads, publish).await
+            }
+            None => publish.await,
+        }
+    };
+    // As for a whole-track flight: a panic must still settle the flight and
+    // let the caller release its warm-up slot, or both stay registered until
+    // restart. It answers pending, unmemoized.
+    let outcome =
+        match futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(work)).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                tracing::warn!(
+                    file_id = file.id,
+                    index,
+                    "subtitle window extraction panicked; the next request retries"
+                );
+                let _ = tokio::fs::remove_file(&tmp).await;
+                WindowExtractionOutcome::Complete(Err(sidecar_pending_error(
+                    "the extraction stopped unexpectedly",
+                )))
+            }
+        };
     match &outcome {
         WindowExtractionOutcome::Complete(Ok(_)) => {
             tracing::info!(
@@ -2819,6 +3072,16 @@ where
                 "windowed text subtitle sidecar cached"
             );
             forget_failure(&cached).await;
+        }
+        // No CPU thread came free in time: nothing about the span is
+        // remembered, and the next request for it tries again.
+        WindowExtractionOutcome::Complete(Err(why)) if is_sidecar_pending_error(why) => {
+            tracing::info!(
+                file_id = file.id,
+                index,
+                why,
+                "windowed subtitle extraction deferred; the next request retries"
+            );
         }
         WindowExtractionOutcome::Complete(Err(why)) => {
             tracing::warn!(
@@ -2907,6 +3170,10 @@ pub(crate) async fn extract_vtt_window(
                 note_vtt_route(file.id, "cue-index-window");
                 return Ok(());
             }
+            Err(why) if is_sidecar_pending_error(&why) => {
+                let _ = tokio::fs::remove_file(tmp).await;
+                return Err(why);
+            }
             Err(why) => {
                 plurx_core::process::bounded::check_cancellation()
                     .map_err(|error| error.to_string())?;
@@ -2940,15 +3207,18 @@ pub(crate) async fn extract_vtt_window(
     if input_bridge.is_none() {
         crate::ffmpeg::verify_windows_source_path(&source.handle, &input)?;
     }
-    let (status, diagnostics) = crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
-        &mut command,
-        crate::process_control::ChildWork::realtime("subtitle window for the playhead"),
-    )
-    .map_err(|error| format!("spawning subtitle window extraction: {error}"))?
-    .with_source_input(input_bridge)
-    .output_to_bounded_file(tmp, MAX_SIDECAR_BYTES)
-    .await
-    .map_err(|error| format!("reading subtitle window extraction: {error}"))?;
+    let (status, diagnostics) = on_flight_thread(async {
+        crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
+            &mut command,
+            crate::process_control::ChildWork::realtime("subtitle window for the playhead"),
+        )
+        .map_err(|error| format!("spawning subtitle window extraction: {error}"))?
+        .with_source_input(input_bridge)
+        .output_to_bounded_file(tmp, MAX_SIDECAR_BYTES)
+        .await
+        .map_err(|error| format!("reading subtitle window extraction: {error}"))
+    })
+    .await?;
     if !status.success() {
         return Err(format!(
             "subtitle window extraction failed: {}",
@@ -3010,14 +3280,17 @@ async fn extract_sparse_window(
     let mut command = held_sparse_window_command(&sparse.handle, &input, &sparse.input_args, index);
     #[cfg(windows)]
     crate::ffmpeg::verify_windows_source_path(&sparse.handle, &input)?;
-    let (status, diagnostics) = crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
-        &mut command,
-        crate::process_control::ChildWork::realtime("subtitle window for the playhead"),
-    )
-    .map_err(|error| format!("spawning subtitle window conversion: {error}"))?
-    .output_to_bounded_file(tmp, MAX_SIDECAR_BYTES)
-    .await
-    .map_err(|error| format!("reading subtitle window conversion: {error}"))?;
+    let (status, diagnostics) = on_flight_thread(async {
+        crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
+            &mut command,
+            crate::process_control::ChildWork::realtime("subtitle window for the playhead"),
+        )
+        .map_err(|error| format!("spawning subtitle window conversion: {error}"))?
+        .output_to_bounded_file(tmp, MAX_SIDECAR_BYTES)
+        .await
+        .map_err(|error| format!("reading subtitle window conversion: {error}"))
+    })
+    .await?;
     if !status.success() || !diagnostics.trim().is_empty() {
         return Err(format!(
             "subtitle window conversion failed: {}",
@@ -3075,6 +3348,8 @@ pub async fn warm_vtt_window(
 ) -> bool {
     let access = access.clone();
     let dir_owned = dir.to_owned();
+    // A window is wanted for a playhead: a viewer is waiting on it.
+    let claim = FlightClaim::of(&access, crate::process_control::ChildClass::Realtime);
     warm_vtt_window_with(
         session,
         sequence,
@@ -3083,6 +3358,7 @@ pub async fn warm_vtt_window(
         index,
         anchor_seconds,
         window_seconds,
+        claim,
         move |tmp, file, index, anchor_seconds, window_seconds| async move {
             let request = access.foreground_source_request(&file, "subtitle-window");
             crate::source_custody::with_request(
@@ -3117,6 +3393,7 @@ pub async fn warm_vtt_window_with<F, Fut>(
     index: i64,
     anchor_seconds: i64,
     window_seconds: i64,
+    claim: Option<FlightClaim>,
     extract: F,
 ) -> bool
 where
@@ -3178,6 +3455,7 @@ where
             &file_owned,
             index,
             ExtractionLimits::default(),
+            claim,
             cancel_rx,
             move |tmp, file, index| async move {
                 extract(tmp, file, index, anchor_seconds, window).await
@@ -3263,6 +3541,12 @@ async fn extract_vtt_without_demux(
             note_vtt_route(file.id, "cue-index");
             Ok(true)
         }
+        // No thread for the cheap conversion means none for the whole-source
+        // demux either: answer pending rather than start the costlier route.
+        Err(why) if is_sidecar_pending_error(&why) => {
+            let _ = tokio::fs::remove_file(tmp).await;
+            Err(why)
+        }
         Err(why) => {
             plurx_core::process::bounded::check_cancellation()
                 .map_err(|error| error.to_string())?;
@@ -3331,12 +3615,15 @@ async fn run_vtt_extraction(
     if input_bridge.is_none() {
         crate::ffmpeg::verify_windows_source_path(handle, &input)?;
     }
-    let (status, diagnostics) = crate::ffmpeg::BoundedDiagnosticChild::spawn(&mut command, work)
-        .map_err(|error| format!("spawning subtitle extraction: {error}"))?
-        .with_source_input(input_bridge)
-        .output()
-        .await
-        .map_err(|error| format!("reading subtitle extraction: {error}"))?;
+    let (status, diagnostics) = on_flight_thread(async {
+        crate::ffmpeg::BoundedDiagnosticChild::spawn(&mut command, work)
+            .map_err(|error| format!("spawning subtitle extraction: {error}"))?
+            .with_source_input(input_bridge)
+            .output()
+            .await
+            .map_err(|error| format!("reading subtitle extraction: {error}"))
+    })
+    .await?;
     if !status.success() {
         return Err(format!(
             "subtitle extraction failed: {}",

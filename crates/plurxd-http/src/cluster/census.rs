@@ -25,7 +25,10 @@
 //! counts). An item, statement or block under `#[cfg(test)]` or
 //! `#[cfg(all(test, ..))]` is skipped; `any(test, ..)` is counted.
 //!
-//! What it reads: this crate's production `src/`, and the `pub` fields,
+//! What it counts: the production `src/` of this crate and of every other
+//! `plurxd*` workspace crate except those [`UNCOUNTED`] names (none), as it
+//! counted the whole daemon before the crate split. Another crate's files are
+//! keyed `<crate>/<path>`. What it reads besides: the `pub` fields,
 //! aliases and functions of every other workspace and vendored crate's
 //! `src/` (each must parse). A crate this one's manifest does not name (as
 //! OpenRaft, reached only through Hiqlite) cannot have its type parameters
@@ -40,6 +43,10 @@
 //! enum's same-named variant is not the raw type, and a role or roster name
 //! counts while plurx-core exposes the manager's inherent method of that
 //! name.
+//!
+//! The facade itself has two backends (`Local` and, in a `cluster` build,
+//! `Raft`). [`BACKEND_ONLY`] names the mechanisms only the Raft backend may
+//! reach; a second scan holds `cluster.rs`'s ungated code to that.
 //!
 //! [`REACH_AROUNDS`] is empty and [`CEILING`] is 0 (slice 7d): the census is a
 //! ban. Any site in any production file fails, naming its file and class.
@@ -159,6 +166,41 @@ const TYPES: &[&str] = &[
     "PassiveRaftMetrics",
     "PassiveMembershipMetrics",
     "LocalDbRaftMetrics",
+    "ClockProtocol",
+    "RevocationExclusion",
+    "ActiveVoterAuthority",
+    "ServingProof",
+];
+
+/// Cluster mechanisms the facade's standalone backend must never reach: a
+/// build without the `cluster` feature has none of them. In `cluster.rs`
+/// every spelling of one (a path segment for the lowercase module names, any
+/// identifier for a type) sits under `cfg(feature = "cluster")` or
+/// `cfg(test)`, or in the `raft(..)` arm of `by_backend!`
+/// ([`the_standalone_backend_reaches_no_cluster_mechanism`]).
+const BACKEND_ONLY: &[&str] = &[
+    "hiqlite",
+    "membership",
+    "migration",
+    "MembershipManager",
+    "ClusterAccess",
+    "ReplicationMonitor",
+    "PassiveRaftMetrics",
+    "PassiveMembershipMetrics",
+    "LocalDbRaftMetrics",
+    "RosterDirectory",
+    "RosterSnapshot",
+    "ClockProtocol",
+    "RevocationExclusion",
+    "JobControl",
+    "LocalNode",
+    "ClockChanges",
+    "AppliedStanding",
+    "DirectoryReadCounts",
+    "SelectedStore",
+    "SelectedBackend",
+    "AppliedMarkHandle",
+    "AppliedWatch",
 ];
 
 /// The membership manager's local-role answers (build plan §2).
@@ -286,11 +328,19 @@ fn manager_declared_fns(include_scoped: bool) -> Vec<String> {
     names
 }
 
-/// Files that own the raw parts, relative to `src/`.
-const EXEMPT: &[(&str, &str)] = &[(
-    "http/peer_transport.rs",
-    "the signed peer transport `call` (A5/B5) will wrap",
-)];
+/// Files that own the raw parts, keyed as the census keys them: relative to
+/// this crate's `src/`, or `<crate>/<path under src>` for another crate.
+const EXEMPT: &[(&str, &str)] = &[
+    ("plurxd-cluster/cluster.rs", "the facade itself"),
+    (
+        "plurxd-cluster/serving_fence.rs",
+        "the serving fence is a wrapped mechanism the facade exposes",
+    ),
+    (
+        "http/peer_transport.rs",
+        "the signed peer transport `call` (A5/B5) will wrap",
+    ),
+];
 
 /// Reach-arounds per production file and class, pinned exactly. How the
 /// numbers moved, slice by slice, is recorded in
@@ -1104,15 +1154,45 @@ fn census_with(
     counter.counts
 }
 
-/// The census checks code in each of these siblings as well as this crate.
-const CENSUS_SIBLINGS: &[&str] = &["plurxd", "plurxd-app", "plurxd-media-core"];
+/// Daemon crates the census does not count, each with its reason. The census
+/// counts every other `plurxd*` workspace crate, as it counted the whole
+/// daemon before the crate split; a newly extracted crate is counted without
+/// editing anything. `tests/operations/test_cluster_facade_ratchet.py` fails
+/// a change that adds a crate here.
+const UNCOUNTED: &[(&str, &str)] = &[];
+
+/// Every `plurxd*` workspace crate other than this one that the census
+/// counts, sorted. Their files are keyed `<crate>/<path under src>`.
+fn census_siblings() -> Vec<String> {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace crates directory");
+    let mut siblings: Vec<String> = daemon_crates(crates)
+        .into_iter()
+        .filter(|name| name != env!("CARGO_PKG_NAME"))
+        .filter(|name| !UNCOUNTED.iter().any(|(uncounted, _)| uncounted == name))
+        .collect();
+    siblings.sort();
+    siblings
+}
+
+/// Every `plurxd*` workspace crate directory with a `src/`.
+fn daemon_crates(crates: &Path) -> Vec<String> {
+    std::fs::read_dir(crates)
+        .expect("read the workspace crates directory")
+        .map(|entry| entry.expect("a workspace crate entry").path())
+        .filter(|path| path.join("src").is_dir())
+        .filter_map(|path| Some(path.file_name()?.to_str()?.to_owned()))
+        .filter(|name| name.starts_with("plurxd"))
+        .collect()
+}
 
 /// A dependency is nameable if any audited crate names it in [dependencies]
 /// or [target.*.dependencies]. Dev-only dependencies do not count.
 fn nameable_packages() -> BTreeSet<String> {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut names = production_dependencies(here);
-    for sibling in CENSUS_SIBLINGS {
+    for sibling in census_siblings() {
         names.extend(production_dependencies(&here.join("..").join(sibling)));
     }
     names
@@ -1225,15 +1305,30 @@ fn src_root() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
 }
 
+/// The file a census key names: `<crate>/<path>` for a counted sibling,
+/// else a path under this crate's `src/`.
+fn census_path(key: &str) -> std::path::PathBuf {
+    if let Some((owner, rest)) = key.split_once('/') {
+        if census_siblings().iter().any(|sibling| sibling == owner) {
+            return Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join(owner)
+                .join("src")
+                .join(rest);
+        }
+    }
+    src_root().join(key)
+}
+
 /// Every production file's reach-arounds.
 fn census() -> Census {
-    // Only the local HTTP transport can claim its exemption.
+    // A sibling's file claims an exemption only by its crate-qualified key.
     let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("workspace crates directory");
-    let siblings = CENSUS_SIBLINGS.iter().map(|name| {
+    let siblings = census_siblings().into_iter().map(|name| {
         let root = crates
-            .join(name)
+            .join(&name)
             .join("src")
             .canonicalize()
             .expect("sibling source directory");
@@ -1343,17 +1438,84 @@ fn the_ceiling_is_the_table_sum_with_no_headroom() {
 
 #[test]
 fn every_exemption_names_a_real_path_and_a_reason() {
-    let root = src_root();
     for (path, reason) in EXEMPT {
         assert!(!reason.is_empty(), "{path}: an exemption states its reason");
         assert!(
-            root.join(path).is_file(),
+            census_path(path).is_file(),
             "{path}: an exemption names a path that exists"
         );
     }
     for (file, _, _) in REACH_AROUNDS {
         assert!(!exempt(file), "{file}: an exempt file has no pin");
     }
+}
+
+/// The census counts every daemon crate except those [`UNCOUNTED`] names,
+/// so splitting the daemon further cannot narrow it.
+#[test]
+fn the_census_counts_every_daemon_crate_but_the_uncounted() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace crates directory");
+    let discovered = daemon_crates(crates);
+    for (name, reason) in UNCOUNTED {
+        assert!(
+            !reason.is_empty(),
+            "{name}: an uncounted crate states its reason"
+        );
+        assert!(
+            discovered.iter().any(|found| found == name),
+            "{name}: an uncounted crate exists"
+        );
+    }
+    // The expectation comes from the workspace manifest, not from
+    // `daemon_crates`, so a filter added to the discovery fails here.
+    let mut expected: Vec<String> = workspace_daemon_members()
+        .into_iter()
+        .filter(|name| name != env!("CARGO_PKG_NAME"))
+        .filter(|name| !UNCOUNTED.iter().any(|(uncounted, _)| uncounted == name))
+        .collect();
+    expected.sort();
+    let counted = census_siblings();
+    assert_eq!(counted, expected);
+    for owner in [
+        "plurxd",
+        "plurxd-admission",
+        "plurxd-app",
+        "plurxd-base",
+        "plurxd-catalog-http",
+        "plurxd-cluster",
+        "plurxd-media",
+        "plurxd-media-core",
+        "plurxd-playback",
+        "plurxd-telemetry",
+        "plurxd-version",
+    ] {
+        assert!(
+            counted.iter().any(|name| name == owner),
+            "{owner} is counted"
+        );
+    }
+}
+
+/// The `plurxd*` crates the workspace manifest lists as members, read
+/// independently of the on-disk discovery so a narrowed discovery fails.
+fn workspace_daemon_members() -> Vec<String> {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let manifest: toml::Table = std::fs::read_to_string(&manifest)
+        .expect("read the workspace manifest")
+        .parse()
+        .expect("the workspace manifest parses");
+    let mut members: Vec<String> = manifest["workspace"]["members"]
+        .as_array()
+        .expect("workspace members")
+        .iter()
+        .filter_map(|member| member.as_str()?.strip_prefix("crates/"))
+        .filter(|name| name.starts_with("plurxd"))
+        .map(str::to_owned)
+        .collect();
+    members.sort();
+    members
 }
 
 /// Synthetic controls: each spelling a new reach-around could take is
@@ -1808,4 +1970,261 @@ fn every_named_method_is_a_real_manager_method() {
         .iter()
         .any(|method| method == "promote_learner"));
     assert!(!manager_methods().iter().any(|method| method == "status"));
+}
+
+/// Whether a `cfg` predicate holds only in a `cluster` build or under test:
+/// `feature = "cluster"`, `test`, an `all(..)` with one of them among its
+/// terms, or an `any(..)` all of whose terms are. `not(..)` never is.
+fn cfg_is_raft_or_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::NameValue(pair) => {
+            pair.path.is_ident("feature")
+                && matches!(
+                    &pair.value,
+                    syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(name), .. })
+                        if name.value() == "cluster"
+                )
+        }
+        syn::Meta::List(list) => {
+            let Ok(terms) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return false;
+            };
+            if list.path.is_ident("all") {
+                terms.iter().any(cfg_is_raft_or_test)
+            } else if list.path.is_ident("any") {
+                !terms.is_empty() && terms.iter().all(cfg_is_raft_or_test)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn raft_or_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Meta>()
+                .is_ok_and(|meta| cfg_is_raft_or_test(&meta))
+    })
+}
+
+/// Every [`BACKEND_ONLY`] spelling in `source` that a build without
+/// `cluster` would compile.
+fn backend_reach(source: &str) -> Vec<String> {
+    struct Scan(Vec<String>);
+
+    impl Scan {
+        fn segment(&mut self, name: &str) {
+            if BACKEND_ONLY.contains(&name) {
+                self.0.push(name.to_owned());
+            }
+        }
+
+        /// A type name counts wherever it appears; a module name only beside
+        /// a `::`, so a field called `membership` is not a path.
+        fn tokens(&mut self, tokens: TokenStream) {
+            let tokens = tokens.into_iter().collect::<Vec<_>>();
+            for (index, token) in tokens.iter().enumerate() {
+                match token {
+                    TokenTree::Group(group) => self.tokens(group.stream()),
+                    TokenTree::Ident(ident) => {
+                        let name = ident.to_string();
+                        let lowercase = name.starts_with(|c: char| c.is_ascii_lowercase());
+                        let colons = |at: Option<&TokenTree>| matches!(at, Some(TokenTree::Punct(punct)) if punct.as_char() == ':');
+                        let pathed = colons(tokens.get(index + 1))
+                            || index
+                                .checked_sub(1)
+                                .is_some_and(|before| colons(tokens.get(before)));
+                        if !lowercase || pathed {
+                            self.segment(&name);
+                        }
+                    }
+                    TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+                }
+            }
+        }
+
+        /// `by_backend!(backend, raft(..) => answer, local(..) => answer)`:
+        /// the `raft` arm is compiled only in a `cluster` build.
+        fn by_backend(&mut self, tokens: TokenStream) {
+            let mut arm = TokenStream::new();
+            let mut arms = Vec::new();
+            for token in tokens {
+                if matches!(&token, TokenTree::Punct(punct) if punct.as_char() == ',') {
+                    arms.push(std::mem::take(&mut arm));
+                } else {
+                    arm.extend([token]);
+                }
+            }
+            arms.push(arm);
+            for arm in arms {
+                let raft = matches!(
+                    arm.clone().into_iter().next(),
+                    Some(TokenTree::Ident(ident)) if ident == "raft"
+                );
+                if !raft {
+                    self.tokens(arm);
+                }
+            }
+        }
+    }
+
+    impl<'ast> Visit<'ast> for Scan {
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            let attrs = match item {
+                syn::Item::Const(item) => &item.attrs,
+                syn::Item::Enum(item) => &item.attrs,
+                syn::Item::Fn(item) => &item.attrs,
+                syn::Item::Impl(item) => &item.attrs,
+                syn::Item::Mod(item) => &item.attrs,
+                syn::Item::Static(item) => &item.attrs,
+                syn::Item::Struct(item) => &item.attrs,
+                syn::Item::Trait(item) => &item.attrs,
+                syn::Item::Type(item) => &item.attrs,
+                syn::Item::Use(item) => &item.attrs,
+                // The macro's own definition is checked where it expands.
+                syn::Item::Macro(item) if item.mac.path.is_ident("macro_rules") => return,
+                syn::Item::Macro(item) => &item.attrs,
+                _ => return syn::visit::visit_item(self, item),
+            };
+            if !raft_or_test(attrs) {
+                syn::visit::visit_item(self, item);
+            }
+        }
+        fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+            let attrs = match item {
+                syn::ImplItem::Const(item) => &item.attrs,
+                syn::ImplItem::Fn(item) => &item.attrs,
+                syn::ImplItem::Type(item) => &item.attrs,
+                syn::ImplItem::Macro(item) => &item.attrs,
+                _ => return syn::visit::visit_impl_item(self, item),
+            };
+            if !raft_or_test(attrs) {
+                syn::visit::visit_impl_item(self, item);
+            }
+        }
+        fn visit_field(&mut self, field: &'ast syn::Field) {
+            if !raft_or_test(&field.attrs) {
+                syn::visit::visit_field(self, field);
+            }
+        }
+        fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+            if !raft_or_test(&variant.attrs) {
+                syn::visit::visit_variant(self, variant);
+            }
+        }
+        fn visit_field_value(&mut self, field: &'ast syn::FieldValue) {
+            if !raft_or_test(&field.attrs) {
+                syn::visit::visit_field_value(self, field);
+            }
+        }
+        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+            if !raft_or_test(&arm.attrs) {
+                syn::visit::visit_arm(self, arm);
+            }
+        }
+        fn visit_local(&mut self, local: &'ast syn::Local) {
+            if !raft_or_test(&local.attrs) {
+                syn::visit::visit_local(self, local);
+            }
+        }
+        fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+            let gated = match stmt {
+                syn::Stmt::Expr(expr, _) => raft_or_test(expr_attrs(expr)),
+                syn::Stmt::Macro(mac) => raft_or_test(&mac.attrs),
+                _ => false,
+            };
+            if !gated {
+                syn::visit::visit_stmt(self, stmt);
+            }
+        }
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            for segment in &path.segments {
+                self.segment(&segment.ident.to_string());
+            }
+            syn::visit::visit_path(self, path);
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if mac.path.is_ident("by_backend") {
+                self.by_backend(mac.tokens.clone());
+            } else {
+                self.tokens(mac.tokens.clone());
+            }
+        }
+    }
+
+    let file = syn::parse_file(source).expect("the facade parses");
+    let mut scan = Scan(Vec::new());
+    scan.visit_file(&file);
+    scan.0
+}
+
+#[test]
+fn the_standalone_backend_reaches_no_cluster_mechanism() {
+    // The split moved the facade into plurxd-cluster; scan the file the
+    // facade's exemption names.
+    let facade = census_path(
+        EXEMPT
+            .iter()
+            .find(|(_, reason)| *reason == "the facade itself")
+            .expect("the facade is exempt")
+            .0,
+    );
+    let source = std::fs::read_to_string(facade).expect("read the facade");
+    let found = backend_reach(&source);
+    assert!(
+        found.is_empty(),
+        "cluster.rs names a cluster mechanism outside `cfg(feature = \"cluster\")` and \
+         the `raft(..)` arm of `by_backend!`; a standalone build would not compile it, \
+         and a standalone node must not reach it: {found:?}"
+    );
+}
+
+#[test]
+fn the_backend_scan_sees_what_a_standalone_build_compiles() {
+    assert_eq!(
+        backend_reach("fn f() { let _ = hiqlite::Client::new(); }"),
+        ["hiqlite"]
+    );
+    assert_eq!(
+        backend_reach("struct S { manager: MembershipManager }"),
+        ["MembershipManager"]
+    );
+    assert!(backend_reach(
+        "#[cfg(feature = \"cluster\")] fn f() { let _: MembershipManager; }\n\
+         #[cfg(all(test, feature = \"cluster\"))] mod t { use hiqlite::Client; }\n\
+         struct S { #[cfg(feature = \"cluster\")] inner: Option<RosterDirectory> }"
+    )
+    .is_empty());
+    assert_eq!(
+        backend_reach("#[cfg(not(feature = \"cluster\"))] fn f() { let _: JobControl; }"),
+        ["JobControl"]
+    );
+    assert!(backend_reach(
+        "fn f(c: &C) -> R { by_backend!(&c.backend, \
+         raft(raft) => plurx_core::cluster::membership::Deployment::Replicated, unavailable) }"
+    )
+    .is_empty());
+    assert!(backend_reach(
+        "fn f() -> plurx_core::cluster::membership_types::PeerDirectoryReadCounts { Default::default() }"
+    )
+    .is_empty());
+    assert_eq!(
+        backend_reach(
+            "fn f(c: &C) -> R { by_backend!(&c.backend, raft(raft) => raft.membership.x(), \
+             local(_) => ReplicationMonitor::sqlite()) }"
+        ),
+        ["ReplicationMonitor"]
+    );
+    assert_eq!(
+        backend_reach(
+            "fn f() { tracing::info!(\"{}\", plurx_core::cluster::migration::X); \
+             let membership = 1; let _ = cluster.membership_types; }"
+        ),
+        ["migration"]
+    );
 }

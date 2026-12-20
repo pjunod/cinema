@@ -222,6 +222,7 @@ fn device_caps(v: &plurx_core::playback::DeviceCaps) -> Option<usize> {
         for sink in sinks {
             n = add(n, sink.codec.capacity())?;
             n = add(n, vec_bytes(&sink.sample_rates_hz)?)?;
+            n = add(n, sink.limits_heap_bytes()?)?;
         }
     }
     for values in [&v.containers, &v.transports, &v.subtitle_overlays] {
@@ -279,6 +280,7 @@ fn start_response(v: &StartResponse) -> Option<usize> {
         prior_kbps: _,
         delivered_dynamic_range: _,
         delivered_dolby_vision_profile: _,
+        delivered_hdr10plus: _,
         control: _,
         plan_notes: _,
         hdr10plus: _,

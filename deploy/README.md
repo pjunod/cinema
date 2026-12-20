@@ -26,6 +26,14 @@ accepted, each iPhone, iPad, and Apple TV installs that build through
 TestFlight. “Deploy to all Apple devices” therefore includes that explicit
 on-device install/update step.
 
+## Upgrading a standalone server
+
+Back up an existing standalone installation before upgrading. An unconfigured
+server opens native SQLite. If it recognizes a legacy private one-voter store,
+it logs where it moved the old storage and starts with an empty library. For
+how existing cluster admission, resource custody, and explicit cluster
+settings affect an upgrade, see the [storage upgrade guide](../docs/cluster/STANDALONE-SQLITE-PORT.md#storage-choices-when-upgrading).
+
 ## Raspberry Pi 5 — automated setup
 
 On 64-bit Raspberry Pi OS Trixie Desktop, run setup from the cloned repository as your normal
@@ -165,58 +173,32 @@ named the same way — every node of one logical server reports the same
 apart. A node with neither falls back to the first twelve characters of its
 node id, which is the only case where a picker shows a UUID.
 
-### Sharing uses an explicit Linux bridge profile
+### Sharing joins Tailscale as Cinema's own device
 
-For automatic enable/disable on a supported rootful Linux Compose checkout,
-upgrade the server to a build with `plurxd sharing host-capabilities`, then run
-`python3 scripts/install-sharing-host` once from the repository root. This is
-an explicit local administrator installation. It preserves the current image,
-proves the current Compose service hash before replacement, prepares the private
-bridge/configuration and installs the host worker. The saved sharing switch then
-drives private forwarding and address discovery. Root-running, privileged,
-extra-capability and user-namespace-remapped containers are outside this managed
-profile. See [host setup and qualification](../docs/features/SHARING-HOST-SETUP.md).
-The recipe below remains the manual deployment path.
+Docker Cinema needs nothing on its host to share: no host Tailscale, helper,
+bridge or published port. While Settings → Sharing is on, the container runs
+its own Tailscale node (userspace networking, the container's own user, no
+added capability) with its state under the data directory's `sharing-node/`.
+Save a Tailscale API key under Settings → Sharing → Private network and Cinema
+signs that device in by itself, as `cinema-<server>-<node>`, and keeps it signed
+in; without a key, Settings shows a sign-in link instead. Sharing off takes the
+device offline; **Remove Cinema's Tailscale device** deletes it from the
+tailnet. See [the design](../docs/features/SHARING-OWN-NODE.md).
 
-The ordinary Compose service stays on Docker networking. Shared libraries use
-a separate TLS listener; the default node-local `host_loopback` profile binds
-only loopback. To make that listener reachable through Docker's loopback-only
-host publication, select `docker_bridge` explicitly in a node-local TOML file.
-The hosting profile does not change the saved Settings → Developer → Sharing
-switch or make readiness a condition of saving it.
+If a host shows a direct connection is not possible (Settings reports a relayed
+path), publishing the node's UDP port `41641/udp` in your Compose override lets
+peers connect directly. That is optional.
 
-Start from [the opt-in Compose recipe](docker-compose.sharing.example.yml) and
-[the matching node-local config](sharing-bridge.example.toml). Choose a free
-RFC1918 bridge subnet and keep its static container address identical to
-`sharing.egress.address`. Preserve any existing server, storage and cluster
-sections when preparing the config file.
+A host where an earlier release's sharing helper was installed keeps working
+on the new image, and Settings → Sharing reports the leftover helper. Remove it
+once, as an administrator, from the Cinema checkout:
 
 ```sh
-cp deploy/docker-compose.sharing.example.yml deploy/docker-compose.sharing.yml
-cp deploy/sharing-bridge.example.toml deploy/sharing-bridge.toml
-$EDITOR deploy/sharing-bridge.toml deploy/docker-compose.sharing.yml
-export COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:docker-compose.sharing.yml
-make docker-startup-budget-check  # renders Compose and checks the chosen bridge recipe
+python3 scripts/uninstall-sharing-host
 ```
 
-The recipe binds the process to `0.0.0.0:32444` inside its namespace and
-publishes exactly `127.0.0.1:32444:32444/tcp` on the host. It mounts the TOML
-file read-only at `/etc/plurx/plurx.toml`, keeps the ordinary app network,
-and adds an explicit bridge with a static IPv4 address. Its `gw_priority: 1`
-selects that bridge as the default gateway; any other attached network must
-have a lower gateway priority. Use Compose 2.33.1 or newer (the recipe was
-rendered with 2.40.3). Do not publish the
-sharing port on a host wildcard or host Tailscale address. Do not move
-`plurxd` to host networking or mount the tailscaled socket.
-
-The existing `make docker-up` and `make docker-image-up` preflight checks
-readable node-local `docker_bridge` config against the rendered publication,
-static address, explicit default-gateway selection, bridge declaration and
-read-only config mount. A failure
-refuses that deployment before replacement. This is configuration evidence:
-it cannot prove the running host's port isolation, firewall, Tailscale route,
-or no-WAN behavior. An opaque config baked into an image or supplied through
-an unreadable mount is outside this recipe's evidence.
+It removes only what that installer added and prints how to recreate Cinema
+without the old sharing bridge.
 
 Provision a node-only TLS identity in the existing data directory before
 starting Sharing. The CLI refuses to overwrite existing identity files:
@@ -294,7 +276,7 @@ test artifacts before enabling conversion.
 
 Every *media* mount this stack ships is read-only, which is the right default.
 The one writable bind it does ship is the data volume,
-`${PLURX_DATA:-/srv/plurx}:/var/lib/plurx`, and nothing in the code stops you
+`${PLURX_DATA:-/srv/plurx}` at `/var/lib/plurx`, and nothing in the code stops you
 pointing `dvr.root` inside it — on a single-node install that will record
 today. Do not. That volume holds the database, and it is node-local: captures
 would compete with the database for space, a full disk there takes the server
@@ -486,14 +468,35 @@ The authoritative database, identity, secrets, and compatibility cache layout
 live in one directory, bind-mounted from the host:
 
 ```yaml
-- ${PLURX_DATA:-/srv/plurx}:/var/lib/plurx
+- type: bind
+  source: ${PLURX_DATA:-/srv/plurx}
+  target: /var/lib/plurx
+  bind:
+    create_host_path: false
 ```
 
-Create it before the first run, owned by the uid the container runs as:
+Create it before the first run, owned by the uid the container runs as
+(`PUID`:`PGID` in `.env`):
 
 ```sh
 sudo install -d -o $(id -u) -g $(id -g) /srv/plurx
 ```
+
+Compose refuses to start when the directory is missing instead of letting
+Docker create it. A directory Docker creates is owned by root, the container
+cannot write it, and plurxd would crash-loop on its first `mkdir` (for example
+`creating configured artwork cache directory /var/lib/plurx/artwork:
+Permission denied`). The preflight that `make docker-up` and
+`make docker-image-up` run checks the directory first, and the cache and
+scratch roots too when `PLURX_CACHE_DIR` or `PLURX_TRANSCODE_DIR` is set and
+bind-mounted. Each must exist, be a directory, and be writable by
+`PUID`:`PGID`. If not, the preflight stops before anything is built or
+restarted and prints the command that fixes it. It judges ownership only on a
+local, rootful native-Linux engine, the one place where the host's view of the
+directory is the container's. Under a remote engine, Docker Desktop, rootless
+Docker or userns-remap, the daemon's own refusal of a missing source is the
+check. A directory with a POSIX ACL, or a `group_add` given by name, is checked
+only for existence.
 
 To isolate heavy I/O, retain that state mount and add two host-specific
 override mounts:
@@ -672,8 +675,10 @@ on macOS. `--dry-run` prints the plan. `--binary <path>` supplies an exact-sourc
 prebuilt daemon; desktop companions still require their host build tools.
 Custom `--prefix` is available on the explicit server-only path. Package-managed
 Linux removal uses apt/dnf; the legacy uninstall refuses a native record before
-changing files. The macOS legacy uninstall likewise refuses native runtime
-removal rather than deleting an unrelated prefix binary.
+changing files. On macOS, `make uninstall` hands a native install to its own
+`plurx-control uninstall --confirm-interruption`, which stops the server through
+the clean-stop journal and removes the launchd job, app and runtime while keeping
+the library, config and log.
 
 Permanent Dolby Vision Profile 7 → 8.1 conversion additionally needs
 `dovi_tool` and `mkvmerge` 68 or newer. The Docker image includes pinned builds;
@@ -924,9 +929,9 @@ make install          # or: make install-macos
 ```
 
 It builds `plurxd` from this checkout, installs the pinned **Jellyfin FFmpeg
-8.1.3-1** portable build (checksum-verified, into
-`<prefix>/libexec/plurx/jellyfin-ffmpeg-8.1.3-1/`; Homebrew's ffmpeg is never
-used — see the [macOS guide](MACOS.md#the-media-engine-jellyfin-ffmpeg-813-1)),
+8.1.3-2** portable build (checksum-verified, into
+`<prefix>/libexec/plurx/jellyfin-ffmpeg-8.1.3-2/`; Homebrew's ffmpeg is never
+used — see the [macOS guide](MACOS.md#the-media-engine-jellyfin-ffmpeg-813-2)),
 puts the binary in the Homebrew prefix (no sudo on Apple Silicon;
 `--prefix` in `INSTALL_FLAGS` chooses another), renders the agent plist with
 your home directory and the real `plurxd`/`ffmpeg`/`ffprobe` paths, bootstraps
@@ -961,13 +966,12 @@ user-session hardware policy cannot be inferred safely.
 By hand, the same install is:
 
 ```sh
-# 1. Install the binary + Jellyfin FFmpeg 8.1.3-1 (macarm64 on Apple Silicon,
-#    mac64 on Intel; check the SHA-256 against deploy/MACOS.md)
+# 1. Install the binary and verified Jellyfin FFmpeg 8.1.3-2 on Apple Silicon.
 sudo install -m755 plurxd /usr/local/bin/plurxd     # /opt/homebrew/bin on Apple Silicon
-JF=/usr/local/libexec/plurx/jellyfin-ffmpeg-8.1.3-1
-curl -fLO https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-1/jellyfin-ffmpeg_8.1.3-1_portable_macarm64-gpl.tar.xz
-shasum -a 256 jellyfin-ffmpeg_8.1.3-1_portable_macarm64-gpl.tar.xz
-sudo mkdir -p "$JF" && sudo tar -xJf jellyfin-ffmpeg_8.1.3-1_portable_macarm64-gpl.tar.xz -C "$JF"
+JF=/usr/local/libexec/plurx/jellyfin-ffmpeg-8.1.3-2
+curl -fLO https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-2/jellyfin-ffmpeg_8.1.3-2_portable_macarm64-gpl.tar.xz
+echo "d898cc819e7c4e9219d6410ddbdaada0838f14bec6ff89e283639915394cb43f  jellyfin-ffmpeg_8.1.3-2_portable_macarm64-gpl.tar.xz" | shasum -a 256 -c - || exit 1
+sudo mkdir -p "$JF" && sudo tar -xJf jellyfin-ffmpeg_8.1.3-2_portable_macarm64-gpl.tar.xz -C "$JF"
 
 # 2. Fill in your username + real binary paths, drop the agent into place
 mkdir -p ~/Library/LaunchAgents "$HOME/Library/Application Support/plurx"

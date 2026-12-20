@@ -114,42 +114,17 @@ test("embedded watch controls preserve the native video backing", () => {
   assert.match(css, /\.modal\.watch-host:not\(\.watch-full\)\s+:is\(\.pbtn,\s*\.pskip button\)\s*\{\s*backdrop-filter:\s*none\s*;?\s*\}/);
 });
 
-// Execute the production presentation functions: a cached VOD stream must
-// keep unknown player dimensions distinct from a known original picture.
-const infoStart = source.indexOf("function playbackInfoOverview(");
-const infoEnd = source.indexOf("function patchPlaybackInfoRows(", infoStart);
-const info = new Function("esc", source.slice(infoStart, infoEnd) + "\nreturn {playbackInfoOverview, playbackInfoMarkup};")(
-  value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"),
-);
-const missingPicture = info.playbackInfoOverview({
-  method: "Transcode · cached", player_state: "Playing", decode_resolution: "Unavailable",
-  source_resolution: "3840×2160", stream_frame: "Unavailable", client_loaded: "12.0 s", stalls: "0",
-});
-assert.match(missingPicture, /pi-picture[^]*?Source frame[^]*?<strong>3840×2160<\/strong>/);
-assert.match(missingPicture, /Stream frame[^]*?<strong>Unavailable<\/strong>/);
-assert.match(missingPicture, /Player display size[^]*?<strong>Unavailable<\/strong>/);
-const infoFields = require("../playback/playback-info-fields.json").fields;
-const diagnosticMarkup = info.playbackInfoMarkup("debug", infoFields.map(f => ({...f, value: "observation"})), "", "");
-for (const field of infoFields) assert.equal(diagnosticMarkup.split(`data-stats-id="${field.id}"`).length - 1, 1, `${field.id} remains reachable exactly once`);
-assert.match(diagnosticMarkup, /<summary>Picture &amp; sound<\/summary>/);
-assert.match(diagnosticMarkup, /<summary>Session &amp; history<\/summary>/);
-process.stdout.write("PASS playback information keeps unknown picture size and complete diagnostics\n");
-
-test("overview groups dropped and total frames with buffer and interruptions", () => {
-  for (const [frames, expected] of [["2 / 1234 frames", "2 / 1234 frames"], ["0 / 0 frames", "0 / 0 frames"], [null, "Not reported"]]) {
-    const markup = info.playbackInfoOverview({client_loaded: "12.0 s", stalls: "1", frames});
-    const metrics = markup.slice(markup.indexOf('<div class="pi-metrics">'));
-    assert.match(metrics, /Buffered on this device[^]*?<strong>12.0 s<\/strong>/);
-    assert.match(metrics, /Buffering interruptions[^]*?<strong>1<\/strong>/);
-    assert.ok(metrics.includes(`Frame drops / total</span><strong>${expected}</strong>`));
-    assert.equal((metrics.match(/class="pi-fact"/g) || []).length, 3);
-  }
-});
-
-const originalAudio = info.playbackInfoOverview({method: "Transcode", source_audio: "DTS · 5.1"});
-assert.match(originalAudio, /Stream audio track[^]*?<strong>Not reported<\/strong>/);
-assert.match(originalAudio, /Original audio track[^]*?<strong>DTS · 5.1<\/strong>/);
-assert.match(source, /client_loaded:clientLoadedSeconds==null\?"Not reported"/);
+// Playback info is a non-modal dialog inside the player, with its stats
+// strip beside it; the page model behind both is exercised in
+// tests/web/playback-info-panel.test.js.
+const infoPanel = playerLine.match(/<div class="pi-panel" id="statsov"[^>]*>/)?.[0] || "";
+assert.match(infoPanel, /role="dialog"/);
+assert.match(infoPanel, /aria-modal="false"/);
+assert.match(infoPanel, /aria-label="Playback info"/);
+assert.match(playerLine, /<div class="pi-strip" id="pistrip" role="group" aria-label="Playback stats" hidden><\/div>/);
+assert.doesNotMatch(playerLine, /data-stats-mode|statshd|statsbody/);
+assert.match(playerLine, /id="statsbtn"[^>]*aria-haspopup="dialog"[^>]*aria-expanded="false"/);
+process.stdout.write("PASS playback information is a labelled non-modal dialog with its strip\n");
 
 // ---------------------------------------------------------------------------
 // F-web-13: the two transports that are not a keyboard.
@@ -258,7 +233,8 @@ test("quality controls describe presented frames and announce only completed qua
   const surface={surface:{kind:"none"}};
   const update=new Function("PLAYER","document","performance","playQuality","playbackOwnsAttachedMedia","PLAYBACK_SURFACE",
     [bodyScript.match(/const STANDARD_QUALITY_FRAMES=\[.*?\];/s)[0],bodyScript.match(/const QUALITY_CROP_TOLERANCE=.*?;/)[0],
-      shipped("qualityCapLabel"),shipped("statsStreamFormat"),shipped("playbackQualityResolution"),shipped("updatePlaybackQualityChrome"),
+      shipped("qualityCapLabel"),shipped("statsStreamFormat"),shipped("playbackQualityResolution"),shipped("playbackQualitySentHdr10Plus"),
+      shipped("updatePlaybackQualityChrome"),
       "return updatePlaybackQualityChrome;"].join("\n"))(
       p,{getElementById:id=>id==="video"?video:nodes[id]}, {now:()=>now},()=>mode,()=>owns,surface);
   const present=()=>{p.presentationAdvancedAt=(p.presentationAdvancedAt||0)+1;
@@ -342,6 +318,53 @@ test("quality controls describe presented frames and announce only completed qua
     "a raster change inside one tier is still announced");
 });
 
+test("the quality control names HDR10+ from the grade and the attribute bound to its own evidence",()=>{
+  const nodes=Object.fromEntries(["pbqualitymode","pbqualitycurrent","pqualitynotice","pbquality"]
+    .map(id=>[id,{textContent:"",hidden:true,setAttribute(name,value){this[name]=value;}}]));
+  const v={videoWidth:3840,videoHeight:2160,seeking:false};
+  let now=0;
+  const p={mediaAttachment:{id:1,qualityRange:"hdr10",qualityHdr10Plus:"copied"},deliveredRange:"hdr10",
+    deliveredHdr10Plus:"copied",qualityCandidateId:"original"};
+  const update=new Function("PLAYER","document","performance","playQuality","playbackOwnsAttachedMedia","PLAYBACK_SURFACE",
+    [bodyScript.match(/const STANDARD_QUALITY_FRAMES=\[.*?\];/s)[0],bodyScript.match(/const QUALITY_CROP_TOLERANCE=.*?;/)[0],
+      shipped("qualityCapLabel"),shipped("statsStreamFormat"),shipped("playbackQualityResolution"),
+      shipped("hdr10PlusAttribute"),shipped("hdr10PlusLabelRange"),shipped("playbackInfoPlayingRendition"),shipped("playbackQualitySentHdr10Plus"),
+      shipped("updatePlaybackQualityChrome"),"return updatePlaybackQualityChrome;"].join("\n"))(
+      p,{getElementById:id=>id==="video"?v:nodes[id]},{now:()=>now},()=>"auto",()=>true,{surface:{kind:"none"}});
+  const present=()=>{p.presentationAdvancedAt=(p.presentationAdvancedAt||0)+1;
+    p.transportPresentation={attachment:p.mediaAttachment,element:v};update(v,p);};
+  present();
+  assert.equal(nodes.pbquality["aria-label"],"Playback quality: Auto · 4K (3840×2160) · HDR10+",
+    "a copied HDR10+ stream is not called HDR10");
+  p.mediaAttachment={id:2,qualityRange:"hdr10",qualityHdr10Plus:"not_carried"};present();
+  assert.match(nodes.pbquality.title,/· HDR10$/,"a re-encode that dropped the metadata is HDR10");
+  assert.equal(nodes.pqualitynotice.hidden,true,"the attribute alone is not a quality change");
+  p.mediaAttachment={id:3,qualityRange:"hdr10"};present();
+  assert.match(nodes.pbquality.title,/· HDR10$/,"no answer is never promoted from the decision's hint");
+  p.sessionId="s1";
+  p.health={id:"s1",stream_format:{dynamic_range:"hdr10"},
+    sent_stream:{session:{kind:"hls",id:"s1"},video:{hdr10plus:{value:"carried",basis:"planned"}}}};
+  present();
+  assert.match(nodes.pbquality.title,/· HDR10\+$/,"the session's own sent stream answers beside its stream report");
+  p.health.sent_stream.video.hdr10plus.basis="unknown";present();
+  assert.match(nodes.pbquality.title,/· HDR10$/,"an unsampled, unplanned reading is no answer");
+  p.health.sent_stream.video.hdr10plus.basis="sampled";p.health.sent_stream.rendition="b".repeat(64);
+  p.hls={currentLevel:0,levels:[{url:`/api/v1/hls/s1/video/${"a".repeat(64)}/index.m3u8`}]};present();
+  assert.match(nodes.pbquality.title,/· HDR10$/,"another rendition's description cannot name the playing one");
+  p.health.sent_stream.rendition="a".repeat(64);present();
+  assert.match(nodes.pbquality.title,/· HDR10\+$/,"the playing rendition's own description answers");
+  delete p.hls;delete p.health.sent_stream.rendition;
+  p.health.sent_stream.session.id="retired";present();
+  assert.match(nodes.pbquality.title,/· HDR10$/,"another session's description cannot supply the attribute");
+  p.mediaAttachment.qualityHdr10Plus="copied";present();
+  assert.match(nodes.pbquality.title,/· HDR10$/,
+    "a stream report's grade takes its attribute from the same report, never the attachment");
+  p.health={id:"s1",stream_format:{dynamic_range:"sdr"},
+    sent_stream:{session:{kind:"hls",id:"s1"},video:{hdr10plus:{value:"copied",basis:"planned"}}}};
+  present();
+  assert.match(nodes.pbquality.title,/· SDR$/,"HDR10+ is only ever an attribute of an HDR10 picture");
+});
+
 test("quality tiers name crops and height-scaled wide encodes, and nothing else",()=>{
   const resolution=new Function([bodyScript.match(/const STANDARD_QUALITY_FRAMES=\[.*?\];/s)[0],
     bodyScript.match(/const QUALITY_CROP_TOLERANCE=.*?;/)[0],shipped("qualityCapLabel"),shipped("playbackQualityResolution"),"return playbackQualityResolution;"].join("\n"))();
@@ -406,13 +429,13 @@ function mediaSessionHarness(navigatorStub, { state = "transport", autoNext = tr
       "function nudge(d){log.push(d);}",
       "function autoNextOn(){return world.autoNext;}",
       "function playNextEpisode(){log.push('next');}",
-      shipped("playerInputSurface"), shipped("watchRouteInput"), shipped("playerWantsPlayback"),
+      shipped("playerInputSurface"), shipped("playerPanelOutcome"), shipped("watchRouteInput"), shipped("playerWantsPlayback"),
       shipped("setPlayerMediaAction"), shipped("playerMediaPlayPause"), shipped("playerMediaSkip"),
       shipped("playerNextTrackOffered"), shipped("syncPlayerNextTrack"),
       shipped("installPlayerMediaSession"), shipped("clearPlayerMediaSession"),
       "return {installPlayerMediaSession, clearPlayerMediaSession, syncPlayerNextTrack};",
     ].join("\n"),
-  )(navigatorStub, { getElementById: () => video }, PlaybackPolicy, PLAYER, world, log);
+  )(navigatorStub, { getElementById: (id) => (id === "statsov" ? null : video) }, PlaybackPolicy, PLAYER, world, log);
   return { run, log, world, video, PLAYER };
 }
 function recordingNavigator({ refuse = [] } = {}) {

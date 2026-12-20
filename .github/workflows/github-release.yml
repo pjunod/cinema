@@ -88,6 +88,7 @@ jobs:
       build_ref: ${{ steps.release.outputs.build_ref }}
       source_date_epoch: ${{ steps.release.outputs.source_date_epoch }}
       expect_version: ${{ steps.release.outputs.expect_version }}
+      plurxd_features: ${{ steps.release.outputs.plurxd_features }}
       publish_updates: ${{ steps.update_qualification.outputs.enabled }}
     steps:
       - name: Validate the release tag and read its source
@@ -165,8 +166,12 @@ jobs:
               exit 1
             }
           fi
+          # Keep existing update artifacts usable by cluster members. Tags
+          # predating the optional feature already include cluster support.
+          plurxd_features=$(python3 -c 'import tomllib; print("plurxd/cluster" if "cluster" in tomllib.load(open("crates/plurxd/Cargo.toml", "rb")).get("features", {}) else "")')
           {
             echo "mode=$mode"
+            echo "plurxd_features=$plurxd_features"
             echo "tag=$tag"
             echo "version=$version"
             echo "commit=$commit"
@@ -253,12 +258,13 @@ jobs:
           RUSTUP_TRIPLE: ${{ matrix.rustup_triple }}
           RUSTUP_SHA256: ${{ matrix.rustup_sha256 }}
           CARGO_BUILD_JOBS: "1"
+          PLURXD_FEATURES: ${{ needs.resolve.outputs.plurxd_features }}
         run: |
           set -euo pipefail
           docker run --rm \
             --volume "$PWD/release-source:/src" --workdir /src \
             --env PLURX_BUILD_REF --env PLURX_BUILD_SHA --env SOURCE_DATE_EPOCH \
-            --env CARGO_BUILD_JOBS \
+            --env CARGO_BUILD_JOBS --env PLURXD_FEATURES \
             --env CARGO_TERM_COLOR --env RUSTUP_VERSION --env RUSTUP_TRIPLE --env RUSTUP_SHA256 \
             --env HOST_UID="$(id -u)" --env HOST_GID="$(id -g)" \
             "$BUILD_IMAGE" bash -euo pipefail -c '
@@ -272,7 +278,9 @@ jobs:
               rustup toolchain install "$(sed -n "s/^channel = \"\(.*\)\"/\1/p" rust-toolchain.toml)" \
                 --profile minimal
               git config --global --add safe.directory /src
-              cargo build --locked --release -p plurxd -p plurx-desktop-control --bins
+              features=()
+              if [ -n "$PLURXD_FEATURES" ]; then features=(--features "$PLURXD_FEATURES"); fi
+              cargo build --locked --release -p plurxd -p plurx-desktop-control --bins "${features[@]}"
               chown -R "$HOST_UID:$HOST_GID" target
             '
       - name: Check the binary's identity and glibc floor
@@ -542,11 +550,14 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
+          PLURXD_FEATURES: ${{ needs.resolve.outputs.plurxd_features }}
         run: |
           set -euo pipefail
           toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
           rustup toolchain install "$toolchain" --profile minimal --target "$TARGET"
-          cargo build --locked --release -p plurxd -p plurx-desktop-control --bins --target "$TARGET"
+          features=()
+          if [ -n "$PLURXD_FEATURES" ]; then features=(--features "$PLURXD_FEATURES"); fi
+          cargo build --locked --release -p plurxd -p plurx-desktop-control --bins --target "$TARGET" "${features[@]}"
           binary="target/$TARGET/release/plurxd"
           test "$(lipo -archs "$binary")" = "$ARCH"
           test "$("$binary" --version)" = "$EXPECT_VERSION"
@@ -777,7 +788,12 @@ jobs:
         working-directory: release-source
         env:
           CARGO_BUILD_JOBS: "1"
-        run: cargo xwin build -p plurxd --release --locked --target x86_64-pc-windows-msvc
+          PLURXD_FEATURES: ${{ needs.resolve.outputs.plurxd_features }}
+        run: |
+          set -euo pipefail
+          features=()
+          if [ -n "$PLURXD_FEATURES" ]; then features=(--features "$PLURXD_FEATURES"); fi
+          cargo xwin build -p plurxd --release --locked --target x86_64-pc-windows-msvc "${features[@]}"
       - name: Assemble the Windows archive
         run: |
           set -euo pipefail

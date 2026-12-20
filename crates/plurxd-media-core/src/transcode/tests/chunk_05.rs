@@ -4173,7 +4173,7 @@ async fn a_retry_that_keeps_its_encoder_keeps_its_slot_and_pays_for_its_decode()
 }
 
 fn execution_file_for_retry() -> plurx_core::domain::MediaFile {
-    plurx_core::domain::MediaFile {
+    plurx_core::domain::MediaFile { audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 91,
         item_id: 3,
@@ -4203,6 +4203,63 @@ fn execution_file_for_retry() -> plurx_core::domain::MediaFile {
         probed: true,
         dolby_vision: Default::default(),
     }
+}
+
+/// The HLS master advertises the frame size the session sends, never the
+/// source's: a 4K title encoded at 1080 says 1920x1080 on both the rolling
+/// and the encoded-VOD paths, and an unprobed source says nothing rather than
+/// a guess (playback info §6 item 10).
+#[test]
+fn hls_master_advertises_the_output_frame_size_or_omits_it() {
+    let context = HlsContext {
+        codec_facts: None,
+        bandwidth: None,
+        file_id: 91,
+        start_seconds: 0.0,
+        media_origin_seconds: 0.0,
+        codecs: "avc1.640028,mp4a.40.2".into(),
+        supplemental_codecs: None,
+        frame_rate: None,
+    };
+    let master = |file: &plurx_core::domain::MediaFile, context: &HlsContext| {
+        String::from_utf8(crate::transcode::playlist_text::source_native_master(
+            file,
+            None,
+            context,
+            &Default::default(),
+        ))
+        .expect("UTF-8 master")
+    };
+    let encode = SessionKind::Transcode { height: 1080 };
+
+    let rolling = FrozenHlsPresentation::new(execution_file_for_retry(), context.clone(), &encode);
+    let text = master(&rolling.file, &rolling.context);
+    assert!(text.contains(",RESOLUTION=1920x1080,"), "{text}");
+    assert!(!text.contains("3840x2160"), "{text}");
+
+    let vod = encoded_vod_presentation_file(
+        execution_file_for_retry(),
+        1080,
+        plurx_core::transcode::OutputGrade::Sdr,
+        None,
+    );
+    let text = master(&vod, &context);
+    assert!(text.contains(",RESOLUTION=1920x1080,"), "{text}");
+    assert!(!text.contains("3840x2160"), "{text}");
+
+    let mut unprobed = execution_file_for_retry();
+    unprobed.width = None;
+    let rolling = FrozenHlsPresentation::new(unprobed.clone(), context.clone(), &encode);
+    let text = master(&rolling.file, &rolling.context);
+    assert!(!text.contains("RESOLUTION="), "{text}");
+    let vod = encoded_vod_presentation_file(
+        unprobed,
+        1080,
+        plurx_core::transcode::OutputGrade::Sdr,
+        None,
+    );
+    let text = master(&vod, &context);
+    assert!(!text.contains("RESOLUTION="), "{text}");
 }
 
 fn execution_options_for_retry() -> TranscodeOptions {
@@ -4429,6 +4486,7 @@ async fn the_software_decode_alternate_is_a_distinct_artifact_that_keeps_its_enc
         &file,
         prepared,
         &alternate,
+        delivered.output_contract().output_codec(),
         Pacing::unpaced(),
         &dir.to_string_lossy(),
         "presentation-m5c2b",
@@ -4591,6 +4649,7 @@ async fn automatic_decode_recovery_does_not_require_a_qualified_pair() {
         &file,
         prepared,
         &software,
+        delivered.output_contract().output_codec(),
         Pacing::unpaced(),
         &dir.to_string_lossy(),
         "presentation-m7b-pair",
@@ -4697,6 +4756,7 @@ async fn the_executor_installs_the_recipe_the_actor_named() {
         .expect("a legal alternate")
         .expect("an alternate exists"),
         &alternate_plan,
+        delivered.output_contract().output_codec(),
         Pacing::unpaced(),
         &dir.to_string_lossy(),
         "presentation-m5c2d-exec",
@@ -5020,6 +5080,7 @@ async fn request_decode_software_encode_has_one_frozen_software_startup_successo
         &file,
         prepared,
         &alternate,
+        delivered.output_contract().output_codec(),
         Pacing::unpaced(),
         "/fixture/out",
         "presentation",

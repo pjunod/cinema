@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{stream, StreamExt};
-use plurx_core::cluster::membership::ActivityPeer;
 #[cfg(test)]
 use plurx_core::cluster::membership::MembershipManager;
+use plurx_core::cluster::membership_types::ActivityPeer;
 use plurx_core::domain::MediaFile;
 use plurx_core::store::background_jobs_resources::SourcePlacementPressure;
 pub use plurxd_media::planning::{FiniteServiceRequest, PlanningBinding};
@@ -62,7 +62,12 @@ pub const OFFERS_PATH: &str = "/internal/v1/media/offers";
 /// CandidateCatalogContext. Protocol 9 added resolved audio facts. Exact-version
 /// placement excludes older workers, so rolling upgrades retain an eligible
 /// owner in each cohort and drain old ingress/sessions before the last old node.
-pub const PROTOCOL_VERSION: i64 = 24;
+/// Protocol 25 binds profile-specific audio paths and encoded VOD companion identities.
+/// Protocol 26 verifies programme substitution independently of the paired AAC selection.
+/// Protocol 27 keeps placement and replay on workers that rank measured
+/// JOC ahead of a channel bed for a verified object-capable renderer.
+/// Protocol 28 preserves sub-threshold audio in the last muxed copy segment.
+pub const PROTOCOL_VERSION: i64 = 28;
 /// The offer contract of every placement except a predicted split copy.
 pub(crate) const OFFER_MUXED: &str = "hls-mpegts-v1";
 /// A predicted split copy: one shared video-only rendition, with every
@@ -4912,6 +4917,7 @@ mod tests {
 
     fn media_file_with_tracks() -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,

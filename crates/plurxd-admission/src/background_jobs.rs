@@ -1703,6 +1703,8 @@ impl JobFence {
         &self,
         source: plurx_core::store::background_jobs::JobPayload,
         source_sha256: String,
+        proof: plurx_core::store::subtitle_translation::SourceProofKind,
+        content_sha256: Option<String>,
         local_identity: String,
         resolved_language: Option<String>,
     ) -> Result<bool, StoreError> {
@@ -1718,8 +1720,8 @@ impl JobFence {
                 token,
                 source,
                 source_sha256,
-                proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
-                content_sha256: None,
+                proof,
+                content_sha256,
                 local_identity,
                 resolved_language,
                 now_ms: unix_ms()?,
@@ -1954,6 +1956,30 @@ impl JobFence {
             .0
             .store
             .publish_dv_levels_job(token.clone(), record, unix_ms()?)
+            .await?;
+        if published {
+            state.logical_closed |= original_claim_binding(&token) == self.0.claim_binding;
+            state.token = None;
+        }
+        Ok(published)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub async fn publish_audio_equivalence(
+        &self,
+        record: &plurx_core::scan::audio_equivalence::AudioEquivalenceRecord,
+    ) -> Result<bool, StoreError> {
+        let mut state = self.0.state.lock().await;
+        if !self.may_publish() || !self.0.authority.may_execute_job(self.0.kind).await {
+            return Ok(false);
+        }
+        let Some(token) = state.token.clone() else {
+            return Ok(false);
+        };
+        let published = self
+            .0
+            .store
+            .publish_audio_equivalence_job(token.clone(), record, unix_ms()?)
             .await?;
         if published {
             state.logical_closed |= original_claim_binding(&token) == self.0.claim_binding;
@@ -2220,7 +2246,7 @@ impl JobFence {
     }
 
     #[cfg(unix)]
-    pub async fn publish_split_truehd(
+    pub async fn publish_soundtrack(
         &self,
         source_object_version: &str,
         demand_key: &str,
@@ -2229,10 +2255,13 @@ impl JobFence {
         use plurx_core::store::background_jobs::JobKind;
         let mut state = self.0.state.lock().await;
         let kind = self.0.kind;
-        if kind != JobKind::SplitTrueHdPrepare
-            || !self.0.authority.may_execute_job(kind).await
-            || !self.may_publish()
-        {
+        use plurx_core::store::background_jobs::SoundtrackProof;
+        let proof = match kind {
+            JobKind::SplitTrueHdPrepare => SoundtrackProof::TrueHd,
+            JobKind::AudioPacketPrepare => SoundtrackProof::Packets,
+            _ => return Ok(false),
+        };
+        if !self.0.authority.may_execute_job(kind).await || !self.may_publish() {
             metrics::event(kind, Event::FencedPublication);
             return Ok(false);
         }
@@ -2242,7 +2271,8 @@ impl JobFence {
         let publish = || async {
             self.0
                 .store
-                .publish_split_truehd(
+                .publish_soundtrack(
+                    proof,
                     &token,
                     source_object_version,
                     demand_key,
@@ -2554,6 +2584,24 @@ impl JobFence {
     }
 }
 
+/// CPU threads each idle-node maintenance class is bounded to. The
+/// admission claims exactly this, so the software pool shows what the
+/// children really use. See `TranscodeManager::admit_fragment`.
+///
+/// A copy-output preparation runs the VOD copy recipe
+/// (`copy_pipe_args_with_audio_delivery`), whose audio decode, filter and
+/// encode carry no thread bound, beside fragment hashing; it stays charged
+/// the whole budget until that argv is bounded and measured.
+const COPY_PREPARATION_THREADS: usize = crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS;
+/// A fragment index pass runs the shared index argv with subtitle
+/// ride-along outputs, and for HEVC scans the source tap in process. Its
+/// cost is unmeasured and the argv is part of every cluster cache key, so it
+/// stays charged the whole budget. The same claim covers artifact hydrates.
+const FRAGMENT_JOB_THREADS: usize = crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS;
+/// A library scan probes one file at a time with single-threaded ffprobe
+/// children (plurx-core `scan::probe_with_outcome`).
+const LIBRARY_SCAN_THREADS: usize = 1;
+
 /// Physical capacity stays with the worker. Durable jobs hold the original
 /// permit across claim resolution and return its fence to that same worker.
 #[allow(
@@ -2580,7 +2628,10 @@ pub trait BackgroundAdmission: Sync {
     fn admit_encoded_preparation(
         &self,
     ) -> Option<crate::fragment_admission::EncodedPreparationAdmission>;
-    async fn admit_fragment(&self) -> Option<crate::fragment_admission::FragmentAdmission>;
+    async fn admit_fragment(
+        &self,
+        threads: usize,
+    ) -> Option<crate::fragment_admission::FragmentAdmission>;
     async fn admit_interactive_library(
         &self,
     ) -> Option<crate::fragment_admission::FragmentAdmission>;
@@ -2786,7 +2837,8 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                 {
                     continue;
                 }
-                let Some(admission) = transcode.admit_fragment().await else {
+                let Some(admission) = transcode.admit_fragment(COPY_PREPARATION_THREADS).await
+                else {
                     return Ok(None);
                 };
                 let now_ms = unix_ms()?;
@@ -3027,7 +3079,7 @@ pub async fn claim_fragment(
             if excluded.contains(&key) {
                 continue;
             }
-            let Some(admission) = transcode.admit_fragment().await else {
+            let Some(admission) = transcode.admit_fragment(FRAGMENT_JOB_THREADS).await else {
                 return Ok(None);
             };
             let now_ms = unix_ms()?;
@@ -3617,7 +3669,7 @@ pub async fn claim_library(
                 .ok()
                 .flatten()
             } else {
-                transcode.admit_fragment().await
+                transcode.admit_fragment(LIBRARY_SCAN_THREADS).await
             };
             let Some(admission) = admission else {
                 return Ok(None);

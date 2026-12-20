@@ -1348,6 +1348,16 @@ async fn gdm_answers_a_search_and_ignores_everything_else() {
     responder.abort();
 }
 
+/// The local identity the daemon's clustered startup hands the HTTP state.
+fn application_identity(
+    identity: &plurx_core::cluster::ClusterIdentity,
+) -> plurx_core::storage::LocalIdentity {
+    plurx_core::storage::LocalIdentity {
+        instance_id: identity.cluster_id.clone(),
+        node_id: identity.node_id.clone(),
+    }
+}
+
 /// Everything a request needs, assembled the way `run` assembles it.
 fn booted_state(dir: &std::path::Path) -> AppState {
     let config = config_in(dir);
@@ -1408,7 +1418,7 @@ async fn https_prepared_socket_is_released_when_later_http_boot_binding_fails() 
                 plurx_core::cluster::migration::status::ReplicationMonitor::sqlite(),
                 plurx_core::cluster::membership::MembershipManager::unavailable(),
             ),
-            identity: handle.identity,
+            identity: application_identity(&handle.identity),
             credential_key: handle.credential_key,
             backup_source: None,
             dirs: create_dirs(root.path()).expect("dirs"),
@@ -1909,10 +1919,9 @@ fn startup_names_the_server_and_the_node_separately() {
     let tmp = crate::test_tempdir().expect("tempdir");
     log_startup(
         &config_in(tmp.path()),
-        &plurx_core::cluster::ClusterIdentity {
-            cluster_id: "instance-1".to_owned(),
+        &plurx_core::storage::LocalIdentity {
+            instance_id: "instance-1".to_owned(),
             node_id: "node-2".to_owned(),
-            raft_id: 1,
         },
     );
 }
@@ -2123,7 +2132,7 @@ async fn boot_serve_and_drain_in_runtime(
                 plurx_core::cluster::migration::status::ReplicationMonitor::sqlite(),
                 plurx_core::cluster::membership::MembershipManager::unavailable(),
             ),
-            identity: handle.identity,
+            identity: application_identity(&handle.identity),
             credential_key: handle.credential_key,
             backup_source: None,
             dirs: create_dirs(root).expect("dirs"),
@@ -2399,6 +2408,17 @@ async fn the_gdm_responder_binds_its_port_and_joins_the_search_group() {
         taken.is_err(),
         "two responders on one port would answer each other's searches"
     );
+
+    // Leaving a group that was never joined must fail on Linux.
+    #[cfg(target_os = "linux")]
+    socket
+        .leave_multicast_v4(
+            plurx_compat_plex::gdm::GDM_MULTICAST_ADDR
+                .parse()
+                .expect("valid GDM multicast address"),
+            std::net::Ipv4Addr::LOCALHOST,
+        )
+        .expect("the responder joined the search group on loopback");
 }
 
 /// A free UDP port, released before it is handed back. Racy in principle
@@ -2713,10 +2733,9 @@ async fn a_gdm_port_that_cannot_be_bound_is_a_warning_not_a_failure() {
 fn the_startup_line_names_both_identities_and_the_data_dir() {
     let tmp = crate::test_tempdir().expect("tempdir");
     let config = config_in(tmp.path());
-    let identity = plurx_core::cluster::ClusterIdentity {
-        cluster_id: "cluster-abc".to_owned(),
+    let identity = plurx_core::storage::LocalIdentity {
+        instance_id: "cluster-abc".to_owned(),
         node_id: "node-2".to_owned(),
-        raft_id: 1,
     };
 
     let logs = captured(|| log_startup(&config, &identity));
@@ -3283,7 +3302,7 @@ fn the_signal_path_hands_leadership_off_before_any_listener_stops() {
         clone < router,
         "take the facade operations before the router takes the state"
     );
-    // The facade's two drain delegates reach the original mechanisms.
+    // Clustered shutdown hands off leadership and both backends drain locally.
     let facade: String = include_str!("../../plurxd-cluster/src/cluster.rs")
         .split_whitespace()
         .collect();
@@ -3295,8 +3314,12 @@ fn the_signal_path_hands_leadership_off_before_any_listener_stops() {
         .expect("the handoff delegate ends")
         .0;
     assert!(
-        handoff.contains("self.cluster.membership.handoff_for_shutdown().await"),
+        handoff.contains("raft.membership.handoff_for_shutdown().await"),
         "the drain's handoff is the manager's one bounded handoff"
+    );
+    assert!(
+        handoff.contains("local(_)=>ShutdownHandoff::NotReplicated"),
+        "the standalone drain has no leadership to hand off"
     );
     let fence = facade
         .split_once("pubasyncfnprepare_restart_fence(")

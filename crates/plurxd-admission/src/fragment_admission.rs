@@ -27,7 +27,7 @@ pub trait FragmentWorker: Sync {
 /// Translation, transcription and model installation use the same live capacity pool.
 #[async_trait::async_trait]
 pub trait SubtitleCapacity: FragmentWorker {
-    async fn admit_fragment(&self) -> Option<FragmentAdmission>;
+    async fn admit_fragment(&self, threads: usize) -> Option<FragmentAdmission>;
     async fn admit_speech(&self) -> Option<FragmentAdmission>;
     async fn admit_speech_queued(
         &self,
@@ -37,7 +37,11 @@ pub trait SubtitleCapacity: FragmentWorker {
         &self,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Option<FragmentAdmission>;
-    async fn admit_background_progressive_speech(&self) -> Option<FragmentAdmission>;
+    /// Queue a requested finish (no viewer) for the next safe heavy turn.
+    async fn admit_background_progressive_speech_queued(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<FragmentAdmission>;
     async fn speech_capacity_observation(&self) -> (usize, usize, bool);
 }
 
@@ -50,6 +54,11 @@ pub trait ReadCapacity: Send + Sync {
         limits: (usize, usize),
     ) -> Option<crate::admission::TranscodePermit>;
 }
+/// The demand of idle-node maintenance whose children have no thread bound,
+/// or whose bound has not been measured: the whole software budget, so the
+/// uncertain cost stays charged (`TranscodeManager::admit_fragment` clamps
+/// a demand to the budget).
+pub const UNBOUNDED_MAINTENANCE_THREADS: usize = usize::MAX;
 
 pub struct FragmentAdmission {
     /// Bounded qualification for an active playback successor, not maintenance.
@@ -197,6 +206,14 @@ impl FragmentAdmission {
     }
 
     /// A batch shares the already-reserved CPU budget and heavy permit.
+    /// Whether this admission holds the background share of the pool
+    /// exclusively (idle-node maintenance); false while parked.
+    pub fn holds_background_exclusively(&self) -> bool {
+        locked(&self._permit)
+            .as_ref()
+            .is_some_and(crate::admission::TranscodePermit::holds_background_exclusively)
+    }
+
     pub fn probe_parallelism(&self) -> usize {
         self.threads.clamp(1, 2)
     }

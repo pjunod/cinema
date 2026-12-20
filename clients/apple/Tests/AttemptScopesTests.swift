@@ -143,6 +143,9 @@ final class AttemptScopesTests: XCTestCase {
         .progressiveAssetAfterSubtitleRemoval: [.viewerAction],
         .translatedCaptionDecision: [.viewerAction],
         .translatedCaptionFailure: [.viewerAction],
+        .directAudioDecision: [.open, .viewerAction],
+        .directAudioRefusal: [.viewerAction],
+        .directAudioCreate: [.viewerAction],
     ]
 
     func testEachMigratedFenceComparesExactlyTheFieldsItsConjunctionDid() {
@@ -259,6 +262,9 @@ final class AttemptScopesTests: XCTestCase {
             .progressiveAssetAfterSubtitleRemoval: .viewerAction,
             .translatedCaptionDecision: .viewerAction,
             .translatedCaptionFailure: .viewerAction,
+            .directAudioDecision: .open,
+            .directAudioRefusal: .viewerAction,
+            .directAudioCreate: .viewerAction,
         ]
         for fence in AttemptFence.allCases {
             // The intent fences are intentionally scoped to the seek and

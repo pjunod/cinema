@@ -14,6 +14,7 @@ use crate::domain::{
     MEDIA_SESSION_PUBLICATION_BLOCKED,
 };
 use crate::error::StoreError;
+use crate::playback_principal::PlaybackPrincipal;
 use crate::store::MediaSessionStore;
 
 use crate::store::adaptive_resource_attempts::{
@@ -941,14 +942,7 @@ fn preparation_route_matches(
         && route.request_fingerprint == preparation.request_fingerprint
         && route.owner_node_id == preparation.owner_node_id
         && route.owner_epoch == 1
-        && ((route.recipe_json == preparation.recipe_json
-            && route.response_json == preparation.response_json)
-            || crate::store::prepared_output::sealed_reservation_matches(
-                &preparation.recipe_json,
-                &preparation.response_json,
-                &route.recipe_json,
-                &route.response_json,
-            ))
+        && crate::store::PreparedOutputSeal::reserved_json_matches(preparation, route)
         && route.media_origin_ms == preparation.media_origin_ms
         && route.state == "active"
         && route.publication_ready_at_ms == MEDIA_SESSION_PUBLICATION_BLOCKED
@@ -4641,6 +4635,7 @@ impl MediaSessionStore for SqliteStore {
             ));
         }
         let end = end.clone();
+        let native_source = self.source_authority.get().cloned();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             let rebuilt = route_projection(&tx)? == PRINCIPAL_ROUTE_COLS;
@@ -4663,6 +4658,15 @@ impl MediaSessionStore for SqliteStore {
                 tx.commit()?;
                 return Ok(None);
             };
+            if let (Some(authority), PlaybackPrincipal::Sharing { .. }) =
+                (&native_source, &current_route.principal)
+            {
+                let guard = authority.literal_predicate();
+                let current: bool = tx.query_row(&format!("SELECT {guard}"), [], |row| row.get(0))?;
+                if !current {
+                    return Ok(None);
+                }
+            }
             if current_route.state != "ended" {
                 let changed = tx.execute(
                     "UPDATE media_sessions SET state = 'ended', terminal_reason = ?2, lease_expires_at_ms = ?1,

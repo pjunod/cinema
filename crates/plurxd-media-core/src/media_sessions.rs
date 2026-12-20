@@ -95,6 +95,9 @@ pub const MAX_CONTROL_REQUEST_BYTES: usize = 96 * 1024;
 pub use plurxd_media::planning::MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES;
 pub const MAX_ACTIVATION_REQUEST_BYTES: usize = 128 * 1024;
 pub const REMOTE_START_OWNERSHIP_HEADER: &str = "x-plurx-start-ownership";
+const SOURCE_LOCATE_PATH: &str = "/internal/cluster/sharing/source/locate";
+pub const SOURCE_LOCATE_FILESYSTEM_HEADER: &str = "x-plurx-source-locate";
+pub const SOURCE_LOCATE_FILESYSTEM_V1: &str = "filesystem-v1";
 pub const REMOTE_START_OWNERSHIP_V1: &str = "created-v1";
 pub use plurxd_cluster::cluster::calls::REMOTE_START_HDR10PLUS_HEADER;
 /// Durable marker carried by a prepared successor's persisted start response.
@@ -195,8 +198,7 @@ const MAX_MEDIA_MILLIS: i64 = 366 * 24 * 60 * 60 * 1_000;
 /// How long the route cache holds a fact it observed directly (a row this
 /// process committed, or a quorum read) while this replica is not proven to
 /// contain it: the serving proof's own lease, and no other clock (§4.4).
-const OBSERVED_ROUTE_LEASE: Duration =
-    plurx_core::cluster::migration::status::QUORUM_WATERMARK_LEASE;
+const OBSERVED_ROUTE_LEASE: Duration = plurx_core::cluster::timing::serving::QUORUM_WATERMARK_LEASE;
 const MAX_ROUTE_CACHE_ENTRIES: usize = 4_096;
 const MAX_CONTROL_RATE_ENTRIES: usize = 4_096;
 const CONTROL_RATE_WINDOW: Duration = Duration::from_secs(1);
@@ -2127,6 +2129,7 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
         bytes = bytes.checked_add(requested_vec_bytes(sinks)?)?;
         for sink in sinks {
             let plurx_core::playback::AudioSink {
+                limits: _,
                 codec,
                 max_channels: _,
                 passthrough: _,
@@ -2135,7 +2138,8 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
             } = sink;
             bytes = bytes
                 .checked_add(codec.capacity())?
-                .checked_add(requested_vec_bytes(sample_rates_hz)?)?;
+                .checked_add(requested_vec_bytes(sample_rates_hz)?)?
+                .checked_add(sink.limits_heap_bytes()?)?;
         }
     }
     for values in [containers, transports, subtitle_overlays] {
@@ -4052,7 +4056,7 @@ impl ControlAdmission {
 
 impl MediaSessionCoordinator {
     /// A coordinator whose route view is the store itself, as on SQLite.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(all(any(test, feature = "test-support"), feature = "cluster"))]
     pub fn new(peers: impl Into<crate::cluster::TestPeers>, store: Arc<dyn Store>) -> Arc<Self> {
         let applied = AppliedView::authority(Arc::clone(&store));
         Self::with_applied_view(peers, store, Arc::new(applied))
@@ -4060,7 +4064,7 @@ impl MediaSessionCoordinator {
 
     /// A coordinator over its own peer directory, for a test that wires one
     /// membership by hand.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(all(any(test, feature = "test-support"), feature = "cluster"))]
     pub fn with_applied_view(
         peers: impl Into<crate::cluster::TestPeers>,
         store: Arc<dyn Store>,
@@ -5320,7 +5324,7 @@ impl MediaSessionCoordinator {
         if body.len() > 1024 * 1024
             || !matches!(
                 path,
-                "/internal/cluster/sharing/source/locate"
+                SOURCE_LOCATE_PATH
                     | "/internal/cluster/sharing/source/prepare"
                     | "/internal/cluster/sharing/source/control"
                     | "/internal/cluster/sharing/source/register"
@@ -5330,6 +5334,23 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::InvalidResponse);
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
+        let auth = PeerAuthMode::ExactRequestAndMemberResponse;
+        if path == SOURCE_LOCATE_PATH {
+            return self
+                .transport
+                .request_with_static_header(
+                    owner_node_id,
+                    &base,
+                    reqwest::Method::POST,
+                    path,
+                    body,
+                    deadline,
+                    64 * 1024,
+                    auth,
+                    (SOURCE_LOCATE_FILESYSTEM_HEADER, SOURCE_LOCATE_FILESYSTEM_V1),
+                )
+                .await;
+        }
         self.transport
             .request(
                 owner_node_id,
@@ -5339,7 +5360,7 @@ impl MediaSessionCoordinator {
                 body,
                 deadline,
                 64 * 1024,
-                PeerAuthMode::ExactRequestAndMemberResponse,
+                auth,
             )
             .await
     }

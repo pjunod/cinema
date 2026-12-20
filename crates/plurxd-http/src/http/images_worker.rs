@@ -650,7 +650,10 @@ async fn pass(
         *cursor = page.next;
         return Ok(false);
     }
-    let Some(admission) = state.transcode.admit_fragment().await else {
+    // One job at a time; a derivative's ffmpeg is bounded to one thread
+    // (`images::derivative_command`), and hydrate and verify only move and
+    // hash bytes.
+    let Some(admission) = state.transcode.admit_fragment(1).await else {
         return Ok(false);
     };
     let Some(_derive) = state.artwork_fetch.derive_permit().await else {

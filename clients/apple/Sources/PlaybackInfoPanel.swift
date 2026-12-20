@@ -1,306 +1,415 @@
 import SwiftUI
 
-/// A player observation keeps its value, provenance and explanation together.
-/// Finite and live players adapt their existing telemetry into this presentation.
-struct PlaybackInfoFact: Identifiable {
-    let id: String
-    let label: String
-    let value: String
-    var note: String? = nil
-    var group: String = "Picture & sound"
-    var diagnosticOnly = false
-    /// Neutral secondary lines, each shown on its own line under the value
-    /// (the Dolby Vision enhancement row's per-enhancement explanations).
-    var lines: [String] = []
+// The playback info panel (docs/clients/PLAYBACK-INFO-DESIGN.md §2–§4): one
+// view of a `PlaybackInfoDocument`, drawn in whichever container the surface
+// uses. Flat sections separated by hairline rules; no boxed cards.
+
+/// The container a surface puts the panel in (design §3).
+enum PlaybackInfoSurface: Equatable {
+    /// iPad, regular width: a 440 pt inspector docked on the trailing edge,
+    /// with the tab row.
+    case docked
+    /// iPhone portrait and compact iPad: a bottom sheet below the picture.
+    case sheet
+    /// iPhone short landscape: a 364 pt side sheet.
+    case sideSheet
+    /// Apple TV: a trailing panel at 40% of the screen.
+    case television
+
+    var showsTabs: Bool { self == .docked }
+}
+
+/// Type, spacing and colour by role (design §3.1). Three levels and two
+/// weights; values use tabular figures; spacing on the 4-pt scale.
+enum PlaybackInfoStyle {
+    static let space4: CGFloat = 4
+    static let space8: CGFloat = 8
+    static let space12: CGFloat = 12
+    static let space16: CGFloat = 16
+    static let space24: CGFloat = 24
+    static let space32: CGFloat = 32
+    static let radius: CGFloat = 8
+
+    #if os(tvOS)
+    static let title = Font.system(size: 38, weight: .semibold)
+    static let body = Font.system(size: 29)
+    static let bodyStrong = Font.system(size: 29, weight: .semibold)
+    static let secondary = Font.system(size: 23)
+    static let secondaryStrong = Font.system(size: 23, weight: .semibold)
+    static let target: CGFloat = 66
+    #else
+    static let title = Font.title2.weight(.semibold)
+    static let body = Font.body
+    static let bodyStrong = Font.body.weight(.semibold)
+    static let secondary = Font.footnote
+    static let secondaryStrong = Font.footnote.weight(.semibold)
+    static let target: CGFloat = 44
+    #endif
+
+    // Colour roles, mapped onto the palette the app already has, so the
+    // default and Marquee palettes both apply. The panel is drawn dark.
+    static var bg: Color { Palette.bg }
+    static var border: Color { Palette.outline }
+    static var text: Color { Palette.onBg }
+    static var text2: Color { Palette.muted }
+    static var accent: Color { Palette.accent }
+
+    static func color(_ tone: PlaybackInfoTone) -> Color {
+        switch tone {
+        case .neutral: return Palette.onBg
+        case .ok: return StatusPalette.color(.ok)
+        case .info: return StatusPalette.color(.info)
+        case .warn: return StatusPalette.color(.warn)
+        case .danger: return StatusPalette.color(.danger)
+        }
+    }
+}
+
+/// Where the viewer is inside the panel.
+struct PlaybackInfoNavigation: Equatable {
+    var page: PlaybackInfoPage = .overview
+    /// The Overview row last opened, so returning puts focus back on it.
+    var returnTopic: String?
+    /// A group to open the page on (the Subtitles row opens Subtitles).
+    var group: String?
 }
 
 struct PlaybackInfoPanel: View {
-    static let compactFields: [(id: String, label: String)] = [
-        ("decode_resolution", "Player display size"),
-        ("stream_frame", "Stream frame"),
-        ("player_state", "Player state"),
-        ("client_loaded", "Buffered on device"),
-    ]
-    let title: String
-    let facts: [PlaybackInfoFact]
-    @Binding var mode: PlaybackStatsMode
-    var isLive = false
+    let document: PlaybackInfoDocument
+    @Binding var navigation: PlaybackInfoNavigation
+    let surface: PlaybackInfoSurface
+    var stripPinned = false
+    /// Pins the stats strip; nil where the surface has no strip (Live TV).
+    var onTogglePin: (() -> Void)? = nil
     let onClose: () -> Void
-    @State private var expanded: Set<String> = ["Picture & sound"]
-    #if os(tvOS)
-    @FocusState private var closeFocused: Bool
-    private let bodySize: CGFloat = 22
-    private let labelSize: CGFloat = 18
-    private let pictureSize: CGFloat = 48
-    #else
-    private let bodySize: CGFloat = 16
-    private let labelSize: CGFloat = 13
-    private let pictureSize: CGFloat = 36
-    #endif
-    private let groups = ["Picture & sound", "Buffer & delivery", "Live stream & reception", "Server work", "Session & history"]
-    private let muted = Color.white.opacity(0.7)
-
-    private func fact(_ id: String) -> PlaybackInfoFact? { facts.first { $0.id == id } }
-    private func value(_ id: String) -> String { fact(id)?.value ?? "Not reported" }
-    private var reason: String {
-        if let reason = fact("reason") { return reason.value }
-        let method = value("method").lowercased()
-        if method.contains("cache") { return "Playing a prepared copy. Original and player picture sizes are reported separately." }
-        if method.contains("direct") { return "Original media is delivered without server conversion." }
-        if method.contains("remux") { return "Media is repackaged for this player; video is not re-encoded." }
-        return "The server selected this delivery method. No further reason was reported."
-    }
 
     var body: some View {
-        Group {
-            if mode == .mini { compactBody } else { expandedBody }
-        }
-        .font(.system(size: bodySize))
-        .foregroundStyle(.white)
-        .background(Palette.playerChrome.opacity(0.97), in: RoundedRectangle(cornerRadius: 20))
-        .overlay(RoundedRectangle(cornerRadius: 20).stroke(.white.opacity(0.15)))
-        .clipShape(RoundedRectangle(cornerRadius: 20))
-        .buttonStyle(PlaybackInfoButtonStyle())
+        content
+            .foregroundStyle(PlaybackInfoStyle.text)
+            .background(PlaybackInfoStyle.bg)
+            .environment(\.colorScheme, .dark)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Playback info")
+            .onChange(of: document.pages) { _, pages in
+                // A page that loses its last reading is left for Overview.
+                if !pages.contains(navigation.page) { navigation.page = .overview }
+            }
+    }
+
+    @ViewBuilder private var content: some View {
         #if os(tvOS)
-        .onAppear { Task { @MainActor in await Task.yield(); closeFocused = true } }
+        PlaybackInfoTelevisionPanel(document: document, navigation: $navigation,
+                                    stripPinned: stripPinned, onTogglePin: onTogglePin)
+        #else
+        PlaybackInfoTouchPanel(document: document, navigation: $navigation, surface: surface,
+                               stripPinned: stripPinned, onTogglePin: onTogglePin, onClose: onClose)
         #endif
     }
+}
 
-    private var compactBody: some View {
-        HStack(alignment: .top, spacing: 12) {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 16, alignment: .topLeading)], alignment: .leading, spacing: 12) {
-                ForEach(Self.compactFields.indices, id: \.self) { index in
-                    let field = Self.compactFields[index]
-                    summary(field.label, value(field.id), note: fact(field.id)?.note, size: bodySize + 1)
-                }
+// MARK: - Shared pieces
+
+/// The state line: glyph and word, then the title (design §2.1).
+struct PlaybackInfoStateLine: View {
+    let state: PlaybackInfoState
+    var title: String? = nil
+
+    var body: some View {
+        // The word never breaks; at large text sizes the title moves under it.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: PlaybackInfoStyle.space8) {
+                word
+                titleText(separated: true).fixedSize()
             }
-            VStack(spacing: 4) {
-                Button { mode = .standard } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right").frame(minWidth: 44, minHeight: 44)
-                }.accessibilityLabel("Expand playback info")
-                closeButton
+            VStack(alignment: .leading, spacing: PlaybackInfoStyle.space4) {
+                word
+                titleText(separated: false).fixedSize(horizontal: false, vertical: true)
             }
-        }.padding(16)
+        }
+        .accessibilityElement(children: .combine)
     }
 
-    private var expandedBody: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Playback info").font(.system(size: bodySize + 6, weight: .semibold))
-                    Text(title).font(.system(size: labelSize)).foregroundStyle(muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-                Button { mode = mode == .mini ? .standard : .mini } label: {
-                    Image(systemName: mode == .mini ? "arrow.up.left.and.arrow.down.right" : "minus")
-                        .frame(minWidth: 44, minHeight: 44)
-                }.accessibilityLabel(mode == .mini ? "Expand playback info" : "Compact playback info")
-                closeButton
-            }.padding(20)
-            if mode != .mini {
-                ViewThatFits(in: .horizontal) {
-                    tabs(horizontal: true)
-                    tabs(horizontal: false)
-                }.padding(.horizontal, 16).padding(.bottom, 12)
-                Divider().overlay(.white.opacity(0.12))
+    private var word: some View {
+        Label(state.word, systemImage: state.symbol)
+            .font(PlaybackInfoStyle.secondaryStrong)
+            .foregroundStyle(state.tone == .neutral ? PlaybackInfoStyle.text2 : PlaybackInfoStyle.color(state.tone))
+            .monospacedDigit()
+            .fixedSize()
+    }
+
+    @ViewBuilder private func titleText(separated: Bool) -> some View {
+        if let title {
+            Text(separated ? "· \(title)" : title)
+                .font(PlaybackInfoStyle.secondary)
+                .foregroundStyle(PlaybackInfoStyle.text2)
+        }
+    }
+}
+
+/// The method drawn as the playback-method badge's word and glyph, at the
+/// title level, with its reason sentence (design §2.1, §3.1).
+struct PlaybackInfoMethodBlock: View {
+    let document: PlaybackInfoDocument
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: PlaybackInfoStyle.space8) {
+            HStack(spacing: PlaybackInfoStyle.space8) {
+                Image(systemName: document.method.symbol)
+                    .foregroundStyle(PlaybackInfoStyle.color(document.method.tone))
+                Text(document.method.shortLabel)
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    if mode == .standard {
-                        overview
+            .font(PlaybackInfoStyle.title)
+            if let sentence = reasonSentence {
+                Text(sentence)
+                    .font(PlaybackInfoStyle.body)
+                    .foregroundStyle(PlaybackInfoStyle.text2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let waiting = document.waiting {
+                Text(waiting)
+                    .font(PlaybackInfoStyle.secondary)
+                    .foregroundStyle(PlaybackInfoStyle.text2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(PlaybackInfoSpeech.methodPhrase(document))
+    }
+
+    private var reasonSentence: String? { document.reasonSentence }
+}
+
+/// A plain label and value row. Values are body size with tabular figures.
+struct PlaybackInfoValueRow: View {
+    let row: PlaybackInfoRow
+    var compactLabels = false
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: PlaybackInfoStyle.space4) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: PlaybackInfoStyle.space16) {
+                    label
+                    Spacer(minLength: PlaybackInfoStyle.space8)
+                    value.multilineTextAlignment(.trailing)
+                }
+                VStack(alignment: .leading, spacing: PlaybackInfoStyle.space4) {
+                    label
+                    value.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            ForEach(Array(row.lines.enumerated()), id: \.offset) { _, line in
+                Text(line).font(PlaybackInfoStyle.secondary).foregroundStyle(PlaybackInfoStyle.text2)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            if let note = row.note, !note.isEmpty {
+                Text(note).font(PlaybackInfoStyle.secondary).foregroundStyle(PlaybackInfoStyle.text2)
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+        .padding(.vertical, PlaybackInfoStyle.space8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(row.spokenPhrase)
+    }
+
+    private var label: some View {
+        Text(row.label)
+            .font(compactLabels ? PlaybackInfoStyle.secondary : PlaybackInfoStyle.body)
+            .foregroundStyle(PlaybackInfoStyle.text2)
+    }
+
+    private var value: some View {
+        HStack(spacing: PlaybackInfoStyle.space4) {
+            if let symbol = row.symbol {
+                Image(systemName: symbol).foregroundStyle(PlaybackInfoStyle.color(row.tone))
+            }
+            Text(row.value)
+                .foregroundStyle(row.tone == .neutral ? PlaybackInfoStyle.text : PlaybackInfoStyle.color(row.tone))
+        }
+        .font(PlaybackInfoStyle.body)
+        .monospacedDigit()
+    }
+}
+
+/// The Source and Sent comparison (design §2.2): a changed value carries an
+/// arrow and the `info` colour, an unchanged one is dimmed. A row stacks when
+/// its cells would clip, or at accessibility text sizes.
+struct PlaybackInfoComparisonView: View {
+    let comparison: PlaybackComparison
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var single: Bool { comparison.provenance.singleColumn }
+    #if os(tvOS)
+    private let labelWidth: CGFloat = 140
+    #else
+    private let labelWidth: CGFloat = 92
+    #endif
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !typeSize.isAccessibilitySize { header }
+            ForEach(comparison.rows) { row in
+                hairline
+                Group {
+                    if typeSize.isAccessibilitySize {
+                        stacked(row)
                     } else {
-                        Text("Source, stream and player observations are separate. Unavailable is not zero.")
-                            .font(.system(size: labelSize)).foregroundStyle(muted)
-                        ForEach(groups, id: \.self) { group in
-                            let rows = facts.filter { $0.group == group && (mode == .debug || !$0.diagnosticOnly) }
-                            if !rows.isEmpty { disclosure(group, rows: rows) }
+                        ViewThatFits(in: .horizontal) {
+                            sideBySide(row)
+                            stacked(row)
                         }
                     }
-                }.padding(20)
+                }
+                .padding(.vertical, PlaybackInfoStyle.space8)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(PlaybackInfoSpeech.comparisonPhrase(row, provenance: comparison.provenance))
+            }
+            if let line = comparison.provenance.line {
+                Text(line)
+                    .font(PlaybackInfoStyle.secondary)
+                    .foregroundStyle(PlaybackInfoStyle.text2)
+                    .padding(.top, PlaybackInfoStyle.space8)
             }
         }
     }
 
-    private var closeButton: some View {
-        Button(action: onClose) {
-            Image(systemName: "xmark").frame(minWidth: 44, minHeight: 44)
+    private var hairline: some View { Rectangle().fill(PlaybackInfoStyle.border).frame(height: 1) }
+
+    private var header: some View {
+        HStack(spacing: PlaybackInfoStyle.space8) {
+            Color.clear.frame(width: labelWidth, height: 1)
+            Text(single ? comparison.provenance.columnTitle.uppercased() : "SOURCE")
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if !single {
+                Text(comparison.originalTrack ? "SENT" : comparison.provenance.columnTitle.uppercased())
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
-        .accessibilityLabel("Close playback info")
+        .font(PlaybackInfoStyle.secondaryStrong)
+        .foregroundStyle(PlaybackInfoStyle.text2)
+        .padding(.bottom, PlaybackInfoStyle.space8)
+        .accessibilityHidden(true)
+    }
+
+    private func sideBySide(_ row: PlaybackComparisonRow) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: PlaybackInfoStyle.space8) {
+            Text(row.label)
+                .font(labelFont).foregroundStyle(PlaybackInfoStyle.text2)
+                .frame(width: labelWidth, alignment: .leading)
+            sourceText(row).frame(maxWidth: .infinity, alignment: .leading)
+            if !single { sentText(row).frame(maxWidth: .infinity, alignment: .leading) }
+        }
+    }
+
+    private func stacked(_ row: PlaybackComparisonRow) -> some View {
+        VStack(alignment: .leading, spacing: PlaybackInfoStyle.space4) {
+            Text(row.label).font(PlaybackInfoStyle.bodyStrong)
+            HStack(alignment: .firstTextBaseline, spacing: PlaybackInfoStyle.space8) {
+                Text(comparison.provenance == .fileUnchanged ? "File" : "Source").font(PlaybackInfoStyle.secondary).foregroundStyle(PlaybackInfoStyle.text2)
+                sourceText(row)
+            }
+            if !single {
+                HStack(alignment: .firstTextBaseline, spacing: PlaybackInfoStyle.space8) {
+                    Text(comparison.provenance.columnTitle).font(PlaybackInfoStyle.secondary).foregroundStyle(PlaybackInfoStyle.text2)
+                    sentText(row)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var labelFont: Font {
         #if os(tvOS)
-        .focused($closeFocused)
+        PlaybackInfoStyle.secondary
+        #else
+        PlaybackInfoStyle.body
         #endif
     }
 
-    private func tabs(horizontal: Bool) -> some View {
-        let layout = horizontal ? AnyLayout(HStackLayout(spacing: 6)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
-        return layout {
-            ForEach([PlaybackStatsMode.standard, .details, .debug]) { candidate in
-                Button { mode = candidate } label: {
-                    Text(candidate.label)
-                        .font(.system(size: labelSize + 1, weight: .semibold))
-                        .padding(.horizontal, 12).frame(minHeight: 44)
-                        .foregroundStyle(mode == candidate ? Palette.accent : muted)
-                        .background(mode == candidate ? Palette.accent.opacity(0.16) : .clear, in: RoundedRectangle(cornerRadius: 9))
-                }
-                .accessibilityAddTraits(mode == candidate ? .isSelected : [])
-            }
+    private func sourceText(_ row: PlaybackComparisonRow) -> some View {
+        Text(row.source ?? "")
+            .font(PlaybackInfoStyle.body).monospacedDigit()
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private func sentText(_ row: PlaybackComparisonRow) -> some View {
+        if comparison.originalTrack && !row.changed && row.sent != nil {
+            Text(row.sent ?? "").font(PlaybackInfoStyle.body).monospacedDigit()
+                .foregroundStyle(PlaybackInfoStyle.text2)
+        } else if row.changed {
+            Text("→ \(row.sent ?? "")")
+                .font(PlaybackInfoStyle.body).monospacedDigit()
+                .foregroundStyle(PlaybackInfoStyle.color(.info))
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Text(row.sent ?? "")
+                .font(PlaybackInfoStyle.body).monospacedDigit()
+                .foregroundStyle(PlaybackInfoStyle.text2)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
+}
 
-    private var overview: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Text(value("player_state") + (isLive ? " · Live TV" : ""))
-                .font(.system(size: bodySize, weight: .semibold)).foregroundStyle(Palette.accent)
-            adaptiveFacts {
-                summary("Source frame", value("source_resolution"), note: fact("source_resolution")?.note, size: pictureSize)
-                summary("Stream frame", value("stream_frame"), note: fact("stream_frame")?.note, size: pictureSize)
-            }
-            summary("Player display size", value("decode_resolution"), note: fact("decode_resolution")?.note)
-            if let comparison = fact("frame_comparison"), comparison.value != "Unavailable" {
-                summary("Frame comparison", comparison.value)
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                Text(value("method")).fontWeight(.semibold)
-                Text(reason).font(.system(size: labelSize + 1)).foregroundStyle(muted)
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
-                .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
-            adaptiveFacts {
-                VStack(alignment: .leading, spacing: 12) {
-                    summary("Stream audio track", value("decode_audio"), note: "Track metadata, not the device output.")
-                    if let delivered = fact("delivered_audio") {
-                        summary("Delivered audio", delivered.value, note: delivered.note)
-                    }
-                    if let device = fact("device_audio") {
-                        summary("Device audio output", device.value, note: device.note)
-                    }
-                    if fact("decode_audio") == nil, let original = fact("source_audio") {
-                        summary("Original audio track", original.value)
-                    }
-                }
-                summary("Subtitles", value("subtitles"), note: fact("subtitles")?.note)
-            }
-            Divider().overlay(.white.opacity(0.12))
-            adaptiveFacts {
-                summary("Buffered on this device", value("client_loaded"), note: "Contiguous media loaded ahead of your position.")
-                summary(isLive ? "Behind stream live edge" : "Buffering interruptions", value(isLive ? "live_edge" : "stalls"), note: isLive ? "Behind the latest available media; not broadcast delay." : "Player-reported interruptions; intentional pauses excluded.")
-            }
-            if isLive { summary("Tuner reception", value("reception")) }
-        }
-    }
+/// One group: its heading, a comparison or rows, and any warning line.
+struct PlaybackInfoGroupView: View {
+    let group: PlaybackInfoGroup
+    var compactLabels = false
 
-    private func adaptiveFacts<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        // A phone stacks; tablet and TV keep a clear source/player comparison.
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 24, alignment: .topLeading)], alignment: .leading, spacing: 18, content: content)
-    }
-
-    private func summary(_ label: String, _ text: String, note: String? = nil, size: CGFloat? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label).font(.system(size: labelSize)).foregroundStyle(muted)
-            Text(text).font(.system(size: size ?? bodySize + 3, weight: .semibold)).monospacedDigit()
-            if let note, !note.isEmpty { Text(note).font(.system(size: labelSize)).foregroundStyle(muted) }
-        }.frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-            .accessibilityElement(children: .combine)
-            #if os(tvOS)
-            .focusable()
-            #endif
-    }
-
-    private func disclosure(_ title: String, rows: [PlaybackInfoFact]) -> some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                if expanded.contains(title) { expanded.remove(title) } else { expanded.insert(title) }
-            } label: {
-                HStack {
-                    Text(title).fontWeight(.semibold)
-                    Spacer()
-                    Image(systemName: expanded.contains(title) ? "chevron.up" : "chevron.down")
-                }.frame(minHeight: 48)
-            }.accessibilityValue(expanded.contains(title) ? "Expanded" : "Collapsed")
-            if expanded.contains(title) {
-                ForEach(rows) { row in
-                    VStack(alignment: .leading, spacing: 8) {
-                        Divider().overlay(.white.opacity(0.12))
-                        ViewThatFits(in: .horizontal) {
-                            HStack(alignment: .top, spacing: 24) {
-                                Text(row.label).foregroundStyle(muted)
-                                Spacer(minLength: 16)
-                                Text(row.value).monospacedDigit().multilineTextAlignment(.trailing)
-                            }
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(row.label).foregroundStyle(muted)
-                                Text(row.value).monospacedDigit()
-                            }
-                        }
-                        ForEach(Array(row.lines.enumerated()), id: \.offset) { _, line in
-                            Text(line).font(.system(size: labelSize)).foregroundStyle(muted)
-                        }
-                        if let note = row.note, !note.isEmpty {
-                            Text(note).font(.system(size: labelSize)).foregroundStyle(muted)
-                        }
-                    }.padding(.vertical, 10).fixedSize(horizontal: false, vertical: true)
-                        .accessibilityElement(children: .combine)
-                        #if os(tvOS)
-                        .focusable()
-                        #endif
-                }
+            if let title = group.title {
+                Text(title.uppercased())
+                    .font(PlaybackInfoStyle.secondaryStrong)
+                    .foregroundStyle(PlaybackInfoStyle.text2)
+                    .padding(.bottom, PlaybackInfoStyle.space8)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityLabel(title)
+            }
+            if let comparison = group.comparison {
+                PlaybackInfoComparisonView(comparison: comparison)
+            }
+            ForEach(group.rows) { row in
+                Rectangle().fill(PlaybackInfoStyle.border).frame(height: 1)
+                PlaybackInfoValueRow(row: row, compactLabels: compactLabels)
+            }
+            if let warning = group.warning {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .font(PlaybackInfoStyle.secondary)
+                    .foregroundStyle(PlaybackInfoStyle.color(.warn))
+                    .padding(.top, PlaybackInfoStyle.space8)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
     }
 }
 
-func playbackInfoGroup(_ section: String) -> String {
-    switch section {
-    case "SOURCE", "NOW DECODING": return "Picture & sound"
-    case "BUFFERING / DELIVERY", "NETWORK": return "Buffer & delivery"
-    case "SERVER": return "Server work"
-    default: return "Session & history"
-    }
-}
+/// The topic row's text: title, its reading, and what changed.
+struct PlaybackInfoTopicText: View {
+    let topic: PlaybackInfoTopic
 
-func playbackInfoExplanation(_ id: String) -> String? {
-    switch id {
-    case "dv_refit": return "Held-out squared code error removed by the served mapping, relative to identity curves. A display may ignore this mapping."
-    case "decode_resolution": return "Player presentation dimensions; not encoded frame dimensions."
-    case "source_resolution": return "Source frame metadata or probe."
-    case "stream_frame": return "Planned output or eligible stream sample; see provenance."
-    case "decode_audio": return "Selected stream track; not the device's audio output."
-    case "device_audio": return "The platform's current audio route: port, channels, and Spatial only when the route reports it."
-    case "client_loaded": return "Contiguous media loaded ahead on this device."
-    case "server_ready": return "Complete media ahead on the server; separate from the device buffer."
-    case "delivery_rate": return "Server-completed responses; not confirmed client receipt."
-    case "observed_rate": return "Player measurement during transfers; bursty by design."
-    case "stream_rate": return "Stream bitrate; not connection speed."
-    case "delivered": return "Server-completed response bytes, not proof of playback."
-    case "stalls": return "Player interruptions for this playback; intentional pauses excluded."
-    case "status": return "Server work state; separate from whether the picture is playing."
-    case "status_age": return "Age of the latest server status response."
-    case "http_wait": return "Server responses waiting for publication; not player stalls."
-    case "production_actual": return "Encoder progress ahead of demand; not loaded video."
-    case "production_target": return "Pacing policy, not a measurement."
-    default: return nil
-    }
-}
-
-func playbackInfoResolution(_ size: CGSize?) -> String {
-    guard let size, size.width.isFinite, size.height.isFinite,
-          size.width > 0, size.height > 0 else { return "Not reported" }
-    return "\(Int(size.width))×\(Int(size.height))"
-}
-
-private struct PlaybackInfoButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        StyledLabel(configuration: configuration)
-    }
-    private struct StyledLabel: View {
-        let configuration: ButtonStyle.Configuration
-        @Environment(\.isFocused) private var focused
-        var body: some View {
-            configuration.label
-                .foregroundStyle(.white)
-                .background(.white.opacity(focused || configuration.isPressed ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).stroke(focused ? Palette.accent : .clear, lineWidth: 3))
-                .remoteNativeFocus(focused)
+    var body: some View {
+        VStack(alignment: .leading, spacing: PlaybackInfoStyle.space4) {
+            Text(topic.title).font(PlaybackInfoStyle.bodyStrong)
+            if let line = topic.line {
+                HStack(spacing: PlaybackInfoStyle.space4) {
+                    if let symbol = topic.symbol {
+                        Image(systemName: symbol).foregroundStyle(PlaybackInfoStyle.color(topic.tone))
+                    }
+                    Text(line)
+                        .foregroundStyle(topic.tone == .neutral ? PlaybackInfoStyle.text : PlaybackInfoStyle.color(topic.tone))
+                }
+                .font(PlaybackInfoStyle.secondary).monospacedDigit()
+            }
+            if let changed = topic.changed {
+                Text(changed)
+                    .font(PlaybackInfoStyle.secondary).monospacedDigit()
+                    .foregroundStyle(PlaybackInfoStyle.color(.info))
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .multilineTextAlignment(.leading)
     }
 }

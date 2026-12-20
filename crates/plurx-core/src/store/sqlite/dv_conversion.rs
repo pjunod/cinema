@@ -1003,6 +1003,7 @@ mod tests {
                         bl_compat_id: Some(compat_id),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
@@ -1816,8 +1817,7 @@ mod tests {
             // v151 adds the Prepare column and its index to the title demand
             // table. The guarded title rewind removes the entire v4 extension.
             "ADD COLUMN prepare_until_ms",
-            // v152 adds the access token extension; the source-tail rewind
-            // removes it while it is empty.
+            // The source-tail rewind removes empty access-token tables.
             "CREATE TABLE IF NOT EXISTS access_tokens_schema",
             // v153 replaces background_job_required_resources with the per-job
             // view. The source-tail rewind steps its ordinal back and the lease
@@ -1844,22 +1844,31 @@ mod tests {
             // v160 installs command dispatch. Both historical fixtures use
             // the shared rewind to remove its exact empty catalogue first.
             "CREATE TABLE job_dispatch_schema",
-            // v161 installs the watch signals. The shared dispatch rewind
-            // removes their triggers, indexes, empty counter and columns first.
+            // v161 adds only the DVR paging index; the fixture drops it before v160.
+            "CREATE INDEX dvr_recordings_airing_page",
+            // v162 adds the empty native identity table.
+            "CREATE TABLE storage_identity",
+            // v163 and v164 add only subtitle scheduling indexes; the
+            // fixture rewind drops both before the native identity table.
+            "CREATE INDEX live_subtitle_translation_operations",
+            "CREATE INDEX background_jobs_subtitle_operation",
+            // v165 installs the watch signals. The shared subtitle-index
+            // rewind removes their triggers, indexes, empty counter and
+            // columns first.
             "CREATE TABLE IF NOT EXISTS watched_seq",
-            // v162 adds the binge-plan tables. The shared watch-signal rewind
+            // v166 adds the binge-plan tables. The shared watch-signal rewind
             // removes them, their trigger and the outbox columns first.
             "CREATE TABLE IF NOT EXISTS binge_plan_show",
-            // v163 replaces three watch-signal triggers and adds the
+            // v167 replaces three watch-signal triggers and adds the
             // user-delete leave. The shared binge rewind steps it back first.
             "CREATE TRIGGER IF NOT EXISTS watch_signal_user_leave",
-            // v164 adds the queued-join table. The shared watch-signal v2
+            // v168 adds the queued-join table. The shared watch-signal v2
             // rewind steps it back first.
             "CREATE TABLE IF NOT EXISTS binge_join_queued",
-            // v165 adds the start intents. The shared binge v2 rewind steps
+            // v169 adds the start intents. The shared binge v2 rewind steps
             // it back first.
             "CREATE TABLE IF NOT EXISTS binge_start_intent",
-            // v166 replaces two watch-signal triggers. The shared binge v3
+            // v170 replaces two watch-signal triggers. The shared binge v3
             // rewind steps it back first.
             "INSERT INTO watch_signal_schema(singleton, version) VALUES (1, 3)",
         ];

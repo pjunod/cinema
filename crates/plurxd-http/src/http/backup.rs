@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 
 use axum::{extract::State, Json};
-use plurx_core::cluster::migration::ClusterBackupManifest;
 
 use super::error::ApiError;
 use super::extract::AdminUser;
+use crate::backup::BackupManifest;
 use crate::state::AppState;
 
 #[derive(serde::Deserialize)]
@@ -21,7 +21,7 @@ pub(super) struct BackupResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    manifest: Option<ClusterBackupManifest>,
+    manifest: Option<BackupManifest>,
 }
 
 pub(super) async fn create(

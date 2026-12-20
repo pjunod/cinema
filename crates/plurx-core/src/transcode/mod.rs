@@ -12,6 +12,7 @@
 //! graphs that keeps frames on the GPU. Which a node uses is decided by probe,
 //! not by version (PERF-PLAN §5).
 
+pub mod audio_packets;
 mod avc_qualification;
 mod decode;
 pub mod decoder_inventory;
@@ -2537,6 +2538,18 @@ pub fn keyframe_probe_args(source_path: &str, start_seconds: f64) -> Vec<String>
     ]
 }
 
+/// Shared canonical index recipe, before codec-specific output transforms.
+pub fn indexed_copy_video_args(source: &MediaFile, options: CopyVideoOptions) -> Vec<String> {
+    let mut args = copy_video_args(source, options);
+    if options.dolby_vision_refit().is_none() && options.hdr10plus_generated().is_none() {
+        args.push(format!(
+            "--plurx-copy-landing-clock={}",
+            crate::segplan::COPY_LANDING_CLOCK_REVISION
+        ));
+    }
+    args
+}
+
 /// The arguments that decide the **video** bytes of a copy pipe.
 ///
 /// Extracted so the index pipe and the production pipe cannot drift: an index
@@ -2772,7 +2785,8 @@ pub fn push_audio_delivery_args(
             sample_rate,
         } => {
             args.extend(["-c:a".into(), codec.clone()]);
-            if !legacy_copy_conversion {
+            let lossless = matches!(codec.as_str(), "flac" | "alac");
+            if lossless || !legacy_copy_conversion {
                 args.extend(["-ac".into(), channels.to_string()]);
                 if let Some(layout) = layout {
                     args.extend(["-channel_layout:a".into(), layout.clone()]);
@@ -2780,10 +2794,12 @@ pub fn push_audio_delivery_args(
             }
             // A lossless encoder has no target rate; its bitrate is only a
             // planning budget.
-            if !matches!(codec.as_str(), "flac" | "alac") {
+            if lossless {
+                args.extend(["-bits_per_raw_sample:a".into(), "24".into()]);
+            } else {
                 args.extend(["-b:a".into(), format!("{bitrate_kbps}k")]);
             }
-            if legacy_copy_conversion {
+            if legacy_copy_conversion && !lossless {
                 if let Some(layout) = layout {
                     args.extend(["-channel_layout:a".into(), layout.clone()]);
                 }
@@ -3030,22 +3046,58 @@ pub fn copy_index_pipe_args_with_input(
     copy_index_shared_args_with_input(source, input, &[video])
 }
 
+/// How an index pass proves an HEVC source's decoder configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HevcProofReader {
+    /// `hevc_configuration::Scan` over the source tap
+    /// ([`hevc_source_tap_args`]) on an inherited pipe.
+    SourceTap,
+    /// `hevc_configuration::Trace` over `trace_headers` on stderr, prepended
+    /// to the lead block's filters. A platform with no extra-output transport
+    /// keeps it; its pass has one output and no subtitle ride-along, so no
+    /// other muxer writes into the log the trace is read from
+    /// (`docs/streaming/HEVC-PACKET-CONFIGURATION-PROOF.md` §6).
+    Trace,
+}
+
+impl HevcProofReader {
+    /// This build's reader: the tap where the index pass can inherit pipes.
+    pub const NATIVE: Self = if cfg!(unix) {
+        Self::SourceTap
+    } else {
+        Self::Trace
+    };
+}
+
 /// One index pass that writes several copy identities from one read of the
 /// input: the global options and `-i` once, then one output block per
-/// identity. `videos[0]` writes to `pipe:1` and carries the HEVC header trace;
-/// `videos[i]` writes to `pipe:{3 + i}` — fds 4, 5, … — and carries none.
+/// identity. `videos[0]` writes to `pipe:1`; `videos[i]` writes to
+/// `pipe:{3 + i}` — fds 4, 5, …
 ///
 /// Every option after `-i` is an output option, so each block is byte for
 /// byte what the one-identity argv emits after `-i`, with only its URL
-/// changed and, on every block but the first, no `trace_headers`. The trace
-/// reads the packets before any other filter in the chain, so it describes
-/// the source's parameter sets, which every identity of the file shares; one
-/// trace on stderr is one proof. A trace per block would interleave N traces
-/// into one parser.
+/// changed. With [`HevcProofReader::SourceTap`] no block traces its headers:
+/// the proof reads the source's packets from [`hevc_source_tap_args`], an
+/// output the pass appends after these blocks. HEVC keeps `-loglevel info`
+/// so the damaged-read scan (`hevc_configuration::SourceFaults`) sees what it
+/// did.
 pub fn copy_index_shared_args_with_input(
     source: &MediaFile,
     input: &str,
     videos: &[CopyVideoOptions],
+) -> Vec<String> {
+    copy_index_shared_args_with_reader(source, input, videos, HevcProofReader::NATIVE)
+}
+
+/// [`copy_index_shared_args_with_input`] for an explicit proof reader. With
+/// [`HevcProofReader::Trace`] the lead block alone carries `trace_headers`,
+/// before any other filter, so it sees the source's parameter sets; a trace
+/// per block would interleave N traces into one parser.
+pub fn copy_index_shared_args_with_reader(
+    source: &MediaFile,
+    input: &str,
+    videos: &[CopyVideoOptions],
+    reader: HevcProofReader,
 ) -> Vec<String> {
     let hevc = matches!(source.video_codec.as_deref(), Some("hevc" | "h265"));
     let mut args: Vec<String> = vec![
@@ -3065,10 +3117,81 @@ pub fn copy_index_shared_args_with_input(
         } else {
             format!("pipe:{}", 3 + at)
         };
-        args.extend(copy_index_output_args(source, *video, &url, at == 0));
+        let trace = at == 0 && reader == HevcProofReader::Trace;
+        args.extend(copy_index_output_args(source, *video, &url, trace));
     }
     args
 }
+
+/// The index pass's source tap: the source's video copied, as fragmented
+/// MP4 to `url`, for `hevc_configuration::Scan`.
+///
+/// The proof is about the source's own decoder configuration, so it reads
+/// the packets before any copy filter: most recipes delete in-band parameter
+/// sets (`filter_units=remove_types=32-34`), and a promoting one rebuilds
+/// `hvcC`, either of which would hide what the proof must see. The tap's one
+/// filter, `hevc_mp4toannexb`, only adds: it writes the record's sets in
+/// band before each keyframe, and when a demuxer switches sample
+/// description mid-stream (MP4 `stsd`, delivered as new-extradata side
+/// data that the MOV muxer drops) it writes the new record's sets, so the
+/// switch reaches the scan as a parameter-set change. It never deletes a
+/// unit and passes Annex B sources through. `hev1` keeps the MOV muxer from
+/// filtering parameter sets out of the samples (it does that only for
+/// `hvc1`), and the record it writes is rebuilt from the source's
+/// extradata sets. `frag_duration` bounds a fragment when a source has a
+/// single keyframe, because nothing else in the pass bounds this output.
+/// Its packets are framed, so plurx reads them with the index's own
+/// `fmp4::BoundedFragmentReader` and reads nothing from FFmpeg's log. See
+/// `docs/streaming/HEVC-PACKET-CONFIGURATION-PROOF.md`.
+///
+/// Appended outside `copy_index_pipe_args*`, like the subtitle ride-along:
+/// it is evidence about the output, not part of what the output is.
+pub fn hevc_source_tap_args(url: &str) -> Vec<String> {
+    source_tap_args(url, "frag_keyframe+empty_moov+default_base_moof+delay_moov")
+}
+
+/// The source tap of a live copy's range child: [`hevc_source_tap_args`]
+/// with one packet per fragment (`frag_every_frame`), so each packet's
+/// inspection reaches the copy as the packet does and the copy holds at most
+/// one unframed packet of it, never a two-second fragment.
+/// `hevc_configuration::RangeTap` reads it.
+pub fn hevc_range_source_tap_args(url: &str) -> Vec<String> {
+    source_tap_args(
+        url,
+        "frag_every_frame+empty_moov+default_base_moof+delay_moov",
+    )
+}
+
+fn source_tap_args(url: &str, movflags: &str) -> Vec<String> {
+    [
+        "-map",
+        "0:v:0",
+        "-c:v",
+        "copy",
+        "-bsf:v",
+        "hevc_mp4toannexb",
+        "-tag:v",
+        "hev1",
+        "-an",
+        "-sn",
+        "-dn",
+        "-map_chapters",
+        "-1",
+        "-frag_duration",
+        HEVC_SOURCE_TAP_FRAGMENT_MICROSECONDS,
+        "-movflags",
+        movflags,
+        "-f",
+        "mp4",
+        url,
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect()
+}
+
+/// Two seconds: a tap fragment of a 100 Mbit/s source stays near 25 MB.
+const HEVC_SOURCE_TAP_FRAGMENT_MICROSECONDS: &str = "2000000";
 
 #[derive(Clone, Copy)]
 enum CopyMp4Timeline {
@@ -3079,8 +3202,9 @@ enum CopyMp4Timeline {
 }
 
 /// One identity's output block of the index pipe, writing to `url`. `trace`
-/// prepends `trace_headers` to an HEVC block's bitstream filters; see
-/// [`copy_index_shared_args_with_input`] for why only one block carries it.
+/// prepends `trace_headers` to an HEVC block's bitstream filters. The live
+/// copy's measurement output asks for it, and the index pass where its
+/// [`HevcProofReader`] is the trace.
 pub fn copy_index_output_args(
     source: &MediaFile,
     video: CopyVideoOptions,
@@ -3353,7 +3477,10 @@ fn inherited_copy_pipe_descriptor(url: &str) -> Option<i32> {
 /// One production playback output plus canonical video-only measurement,
 /// sharing the input and selected video recipe. The caller must inherit and
 /// concurrently drain `measurement_url` (a `pipe:N` descriptor with N >= 3).
-/// HEVC tracing belongs only to the measurement output and requires info logs.
+/// An HEVC source logs at `info`, so `hevc_configuration::SourceFaults` sees
+/// FFmpeg's warnings of a damaged read; its configuration is inspected from
+/// a source tap ([`copy_pipe_args_with_index_packet_clock_and_source_tap`]),
+/// never from that log.
 ///
 /// Copied audio offsets use a distinct one-input packet-timestamp recipe;
 /// legacy playback APIs retain their second offset input unchanged. This argv
@@ -3414,9 +3541,10 @@ fn copy_pipe_args_with_index_measurement_timeline(
     if args.iter().filter(|arg| arg.as_str() == "-i").count() != 1 {
         return Err("index measurement requires a single production input");
     }
-    if matches!(source.video_codec.as_deref(), Some("hevc" | "h265")) {
+    if copy_inspects_hevc(source) {
         // This is a global option; change the existing option before the
         // input rather than appending another loglevel between outputs.
+        // `corrupt input packet` and its kind are warnings.
         if let Some(level) = args.iter().position(|arg| arg == "-loglevel") {
             args[level + 1] = "info".to_owned();
         }
@@ -3425,9 +3553,61 @@ fn copy_pipe_args_with_index_measurement_timeline(
         source,
         video,
         measurement_url,
-        true,
+        false,
         timeline,
     ));
+    Ok(args)
+}
+
+/// Whether a copy of `source` inspects its HEVC: its range child writes a
+/// source tap and its mux reads one. One predicate for both, so a tap is
+/// never written that nothing reads, or awaited that nothing writes.
+pub fn copy_inspects_hevc(source: &MediaFile) -> bool {
+    matches!(source.video_codec.as_deref(), Some("hevc" | "h265"))
+}
+
+/// [`copy_pipe_args_with_index_and_packet_clock`] and, for an HEVC source,
+/// one more output: the source tap ([`hevc_range_source_tap_args`]) on
+/// `tap_url`, from which the copy inspects every packet's decoder
+/// configuration. It is the source's own packets before any filter of the
+/// recipe, 1:1 with the canonical and clock outputs' packets: the scan
+/// refuses a packet with no slice, the only kind the recipe's filters drop.
+/// Without HEVC the argv has no tap and `tap_url` is not written.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_pipe_args_with_index_packet_clock_and_source_tap(
+    source: &MediaFile,
+    start_seconds: f64,
+    audio_index: Option<i64>,
+    transcode_audio: bool,
+    pacing: Pacing,
+    video: CopyVideoOptions,
+    audio: Option<&crate::playback::audio::AudioDelivery>,
+    measurement_url: &str,
+    clock_url: &str,
+    tap_url: &str,
+) -> Result<Vec<String>, &'static str> {
+    let tap_descriptor = inherited_copy_pipe_descriptor(tap_url)
+        .ok_or("source tap requires an inherited pipe descriptor >= 3")?;
+    if [measurement_url, clock_url]
+        .into_iter()
+        .any(|url| inherited_copy_pipe_descriptor(url) == Some(tap_descriptor))
+    {
+        return Err("source tap requires its own descriptor");
+    }
+    let mut args = copy_pipe_args_with_index_and_packet_clock(
+        source,
+        start_seconds,
+        audio_index,
+        transcode_audio,
+        pacing,
+        video,
+        audio,
+        measurement_url,
+        clock_url,
+    )?;
+    if copy_inspects_hevc(source) {
+        args.extend(hevc_range_source_tap_args(tap_url));
+    }
     Ok(args)
 }
 

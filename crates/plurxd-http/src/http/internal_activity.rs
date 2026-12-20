@@ -16,7 +16,7 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{stream, StreamExt};
-use plurx_core::cluster::membership::ActivityPeer;
+use plurx_core::cluster::membership_types::ActivityPeer;
 use serde::{Deserialize, Serialize};
 
 use super::peer_transport::{deadline_after, PeerAuthMode, PeerTransport, PeerTransportError};
@@ -654,7 +654,9 @@ async fn local_workers_with_details(state: &AppState, detailed: bool) -> Activit
         accepting_work,
         hardware_used: runtime.hardware_slots_used,
         hardware_limit: runtime.hardware_slots_max,
-        software_used: runtime.software_threads_used,
+        // The threads actually reserved, not the placement figure, which
+        // counts the whole budget busy while maintenance runs.
+        software_used: state.transcode.admissions().software_in_use(),
         software_limit: runtime.software_threads_max,
         copy_memory_used: Some(runtime.copy_memory_used),
         copy_memory_limit: Some(runtime.copy_memory_max),
@@ -1507,7 +1509,7 @@ pub async fn stop_source_processed(
 
 pub(super) fn signed_activity_response(
     state: &AppState,
-    auth: &plurx_core::cluster::membership::InternalPeerAuth,
+    auth: &plurx_core::cluster::membership_types::InternalPeerAuth,
     path: &str,
     status: StatusCode,
     body: Vec<u8>,

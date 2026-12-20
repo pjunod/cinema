@@ -1,6 +1,6 @@
 # Validation — make cascading change impact explicit
 
-Companion to [FEATURES.md](FEATURES.md) (what plurx does) and
+Companion to [FEATURES.md](FEATURES.md) (what Cinema does) and
 [ARCHITECTURE.md](ARCHITECTURE.md) (how it is built) — this is how a behavior
 becomes a named contract with an automatic test obligation.
 [DEVELOPMENT_PIPELINE.md](DEVELOPMENT_PIPELINE.md) owns the separate question
@@ -239,8 +239,8 @@ their normal build flags.
 The coverage job retains its line report and receipt as Forgejo artifacts.
 After merge, [coverage.yml](../.forgejo/workflows/coverage.yml) checks the
 qualification run, the artifact's originating job and the landed Git tree.
-Only a complete matching report updates Forgejo's dated badge. Both READMEs
-use the mirrored GitHub SVG. A merge without matching evidence keeps the
+Only a complete matching report updates Forgejo's dated badge. The
+[build status page](ci/BUILD-STATUS.md) uses the mirrored GitHub SVG. A merge without matching evidence keeps the
 previous measurement date. Manually dispatch `coverage.yml` on current
 `main` to retry publication without running Rust tests.
 [CI_TEST_OVERHAUL_PLAN.md](ci/CI_TEST_OVERHAUL_PLAN.md)
@@ -341,7 +341,7 @@ teaches a workflow to ask for it.
 
 The roster also carries two invariants the same check enforces. `ci-store` and
 `ci-topology` each select a three-voter hiqlite test, so at most one runner per
-physical host may carry either, and neither may sit on a production plurx
+physical host may carry either, and neither may sit on a production Cinema
 voter. Two heavy replicated-cluster runs on one loaded host is the quorum flake
 that produced the artwork-fence failures.
 
@@ -350,10 +350,12 @@ Today that means three `ci-store` slots — `gha-lab1-general-01` on `lab1`,
 one `ci-topology` slot on `gha-lab5-general-01`.
 
 The Store shards no longer need a slot each: `store-shards.yml` builds the
-test binary once on a `ci-nonvoter-store` slot and runs its shards on the
-bounded nonvoter compile pool, which has one runner per host and none on a
-voter. `make operations-check` rejects a shard selector that a voter, or two
-runners on one host, could answer. The worked example below is from when the
+test binary once on a `ci-nonvoter-store` slot and runs each shard in a fresh
+one-job CI Fleet Firecracker VM (2 vCPU / 5 GiB; the container gets 2 CPUs and
+3 GiB, and two whole CPUs is the floor below which a three-voter startup times
+out) on a non-voter slot that the fleet's Store policy lists. The slot's
+budget is what keeps several shards on one machine from oversubscribing it.
+The worked example below is from when the
 shard count was bounded by the slots.
 
 #### A runner is not a slot until the lane passes on it
@@ -455,10 +457,12 @@ qualification evidence, and `Main promotion gate` depends directly on the
 complete matrix.
 
 At least one `ci-arm64` VM must therefore remain online for self-hosted
-qualification. The ARM package row shares the `plurx-apple-silicon-heavy`
-concurrency group with Apple tests so laptop capacity is not oversubscribed;
-`queue: max` preserves every pending required job instead of replacing an
-older pending candidate.
+qualification. The ARM package row and the Apple tests run on the same laptop
+and are not serialized: Forgejo enforces a concurrency group on a run, not on
+a job, so the job-level group they used to name never held one back
+([RUST-TOOLCHAIN-IMAGE.md](ci/RUST-TOOLCHAIN-IMAGE.md)). The package build
+takes its Rust toolchain from a digest-pinned image in the fleet registry
+and downloads no compiler.
 
 Persistent lab runners verify their pinned ffmpeg, Playwright, XcodeGen, KVM,
 and cross-compiler dependencies but do not mutate themselves; Ansible remains
@@ -468,7 +472,7 @@ the source of truth for installed toolchains.
 
 The ready-PR fast Rust gate retains **ffmpeg 6** in its Ubuntu 24.04 job
 container. It runs `make unit`, including the live session test in
-`crates/plurxd/src/transcode/tests/chunk_05.rs`: the ahead-window and
+`crates/plurxd-media-core/src/transcode/tests/chunk_05.rs`: the ahead-window and
 suspend-resume assertions run on a build that honours
 `-readrate_initial_burst`, rather than being skipped on ffmpeg 8. The nightly
 deep-validation lane also remains on its `ffmpeg-6` runner label.
@@ -757,7 +761,7 @@ current UI structure    ──▶ target/ui-baseline/structure.txt
                     same ── pass ◀────┴────▶ different ── fail + readable diff
 ```
 
-In plurx, the committed golden is **not a screenshot**. For every supported
+In Cinema, the committed golden is **not a screenshot**. For every supported
 layout, route, and viewport, it records portable structural facts:
 
 - which DOM shapes and accessibility states exist, and how many;

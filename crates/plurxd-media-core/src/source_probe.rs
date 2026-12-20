@@ -3,6 +3,8 @@
 mod dv_refit;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod dv_title;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod equivalence_work;
 #[cfg(target_os = "linux")]
 pub(crate) mod fel_qualification;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -218,6 +220,82 @@ async fn prioritized_enhancement_page(
     Ok(jobs)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadTurn {
+    Levels,
+    Audio,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ReadTurn {
+    fn other(self) -> Self {
+        match self {
+            Self::Levels => Self::Audio,
+            Self::Audio => Self::Levels,
+        }
+    }
+
+    /// Both readers share one preemptible slot. A failed attempt leaves
+    /// the other reader a chance this tick. Only a start spends a turn.
+    fn attempts(self, busy: bool) -> impl Iterator<Item = Self> {
+        [self, self.other()]
+            .into_iter()
+            .take(if busy { 0 } else { 2 })
+    }
+
+    fn started<T, E: std::fmt::Display>(
+        &mut self,
+        reader: Self,
+        result: Result<Option<T>, E>,
+    ) -> Option<T> {
+        match result {
+            Ok(Some(task)) => {
+                *self = reader.other();
+                Some(task)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, ?reader, "maintenance read demand unavailable");
+                None
+            }
+        }
+    }
+}
+
+/// Background turns at the maintenance boundary. The audio equivalence read
+/// feeds playback decisions, as title scans and F+ fits do, so it takes every
+/// other turn against that background work instead of waiting for the DV
+/// backlog to empty. Viewer, prepared and admin dispatches are not turns.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundTurn {
+    DecisionRead,
+    TitleWork,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl BackgroundTurn {
+    /// Whether this tick offers the decision read first. A title-work turn
+    /// is spent by reaching the boundary, whether or not a title starts, so
+    /// an empty DV queue cannot hold the decision read back.
+    fn offer_decision_read(&mut self) -> bool {
+        match self {
+            Self::DecisionRead => true,
+            Self::TitleWork => {
+                *self = Self::DecisionRead;
+                false
+            }
+        }
+    }
+
+    /// Only a started read spends the decision turn; a declined one lets
+    /// background title work start in the same tick.
+    fn decision_read_started(&mut self) {
+        *self = Self::TitleWork;
+    }
+}
+
 pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     #[cfg(target_os = "linux")]
     title_work::initialize_native_fel_backend(&state).await;
@@ -246,11 +324,20 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     let mut refit_after = 0;
     // The DV levels pass is the lowest-priority occupant of the same lane: it
     // starts only when neither a title scan nor an F+ fit does, and yields to
-    // all of them and to ordinary probes.
+    // all of them and to ordinary probes. The audio equivalence read runs in
+    // the same slot but feeds decisions: it takes `background_turn` against
+    // background title and F+ work and holds the lane against it.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut levels: Option<levels_work::LevelsTask> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut levels_after = 0;
+    // Start with DV levels, then give the other reader first refusal.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut read_turn = ReadTurn::Levels;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut background_turn = BackgroundTurn::DecisionRead;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut equivalence_cursor = equivalence_work::Cursor::default();
     #[cfg(target_os = "linux")]
     let mut live_title_after = 0;
     loop {
@@ -372,6 +459,10 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
         // A viewer's Prepare request, read before any tool capture: one
         // targeted title under ordinary admission, ahead of the maintenance
         // walk and behind live viewers, yielding to them as maintenance does.
+        // A running levels or equivalence read holds that same single
+        // background admission, so the request is deferred until the bounded
+        // read ends. Stopping the read instead would let a request this node
+        // cannot start (another node owns the scan) end a read every backoff.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if title.is_none() && refit.is_none() && !yielded && !shutdown.is_cancelled() {
             match prepared.next(state.store.as_ref(), now_ms()).await {
@@ -416,7 +507,12 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         // A running DV levels read does not hold this block back: title scans
-        // and F+ fits feed decisions, the levels read only reports.
+        // and F+ fits feed decisions, the levels read only reports. (Every
+        // start below takes the same single background admission, so while
+        // any read runs they find none and wait for the next boundary.) A
+        // running audio equivalence read feeds decisions too: background
+        // starts are not even attempted against it, and admin priority waits
+        // for it to finish, as it already waits for a running title scan.
         if title.is_none()
             && refit.is_none()
             && cursor.is_none()
@@ -492,11 +588,32 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                 }
             }
             prefer_prioritized = title.is_none() && refit.is_none();
+            let mut decision_read = levels.as_ref().is_some_and(|work| work.feeds_decisions());
+            let mut decision_offered = false;
+            // Offered only on an empty slot: a running levels read keeps the
+            // single background admission until it finishes or playback
+            // qualification or an ordinary probe takes the lane.
+            if title.is_none()
+                && refit.is_none()
+                && levels.is_none()
+                && background_turn.offer_decision_read()
+            {
+                decision_offered = true;
+                match equivalence_work::start(&state, &mut equivalence_cursor, &boot).await {
+                    Ok(Some(task)) => {
+                        background_turn.decision_read_started();
+                        levels = Some(task);
+                        decision_read = true;
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, "audio equivalence demand unavailable"),
+                }
+            }
             // A stale-FEL title the stale pass listed: requested and claimed
             // in one turn, alternating with the maintenance walk so neither
             // starves the other. A turn that cannot start falls through.
             #[cfg(target_os = "linux")]
-            if title.is_none() && refit.is_none() {
+            if title.is_none() && refit.is_none() && !decision_read {
                 if !prefer_requalify {
                     prefer_requalify = true;
                 } else if let Some(file_id) = state.transcode.next_fel_requalification() {
@@ -525,7 +642,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     }
                 }
             }
-            if title.is_none() && refit.is_none() {
+            if title.is_none() && refit.is_none() && !decision_read {
                 match box_background_work(|| {
                     title_work::TitleTask::start(
                         &state,
@@ -542,22 +659,40 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     Err(error) => tracing::warn!(%error,"title demand unavailable"),
                 }
             }
-            if title.is_none() && refit.is_none() {
+            if title.is_none() && refit.is_none() && !decision_read {
                 match refit_work::RefitTask::start(&state, &boot, &mut refit_after).await {
                     Ok(work) => refit = work,
                     Err(error) => tracing::warn!(%error, "F+ demand unavailable"),
                 }
             }
-            if title.is_none() && refit.is_none() && levels.is_none() {
-                match levels_work::LevelsTask::start(&state, &mut levels_after, &boot).await {
-                    Ok(work) => levels = work,
-                    Err(error) => tracing::warn!(%error, "DV levels demand unavailable"),
+            let busy = title.is_some() || refit.is_some() || levels.is_some();
+            // An equivalence start already offered this tick is not retried,
+            // and one started here spends the background turn too.
+            for reader in read_turn
+                .attempts(busy)
+                .filter(|reader| !(decision_offered && *reader == ReadTurn::Audio))
+            {
+                let result = match reader {
+                    ReadTurn::Levels => {
+                        levels_work::LevelsTask::start(&state, &mut levels_after, &boot).await
+                    }
+                    ReadTurn::Audio => {
+                        equivalence_work::start(&state, &mut equivalence_cursor, &boot).await
+                    }
+                };
+                if let Some(task) = read_turn.started(reader, result) {
+                    if reader == ReadTurn::Audio {
+                        background_turn.decision_read_started();
+                    }
+                    levels = Some(task);
+                    break;
                 }
             }
         }
-        // Any title scan or F+ fit that started this tick (maintenance, native
-        // prewarm or playback) takes the lane from a levels read at once, so
-        // the lane never runs two children.
+        // Any title scan or F+ fit that started this tick takes the lane from
+        // a levels read at once, so the lane never runs two children. With a
+        // read running, only playback qualification can start here: every
+        // other start needs the background admission the read holds.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if (title.is_some() || refit.is_some()) && levels.is_some() {
             if let Some(work) = levels.take() {
@@ -635,8 +770,9 @@ async fn pass(
     }
     #[cfg(target_os = "linux")]
     let admission = state.transcode.admit_leaf_media_probe().await;
+    // Two single-threaded probes at a time (`probe_parallelism`).
     #[cfg(not(target_os = "linux"))]
-    let admission = state.transcode.admit_fragment().await;
+    let admission = state.transcode.admit_fragment(2).await;
     let Some(admission) = admission.map(Arc::new) else {
         return Ok(false); // Keep the incoming cursor on physical contention.
     };
@@ -1113,21 +1249,25 @@ const PARK_STOP_GRACE: Duration = Duration::from_secs(5);
     clippy::too_many_arguments,
     reason = "owned scan retains both physical and durable controls plus source/tool identity validation"
 )]
-pub async fn run_source_admitted_probe<F, T, E, V, VF>(
-    transcode: &dyn crate::fragment_admission::FragmentWorker,
-    admission: &Arc<crate::fragment_admission::FragmentAdmission>,
-    cancel: &CancellationToken,
-    shutdown: &CancellationToken,
-    progress: Option<&dyn AnalysisProgressSink>,
-    fence: &crate::background_jobs::JobFence,
+pub fn run_source_admitted_probe<'a, F, T, E, V, VF>(
+    transcode: &'a dyn crate::fragment_admission::FragmentWorker,
+    admission: &'a Arc<crate::fragment_admission::FragmentAdmission>,
+    cancel: &'a CancellationToken,
+    shutdown: &'a CancellationToken,
+    progress: Option<&'a dyn AnalysisProgressSink>,
+    fence: &'a crate::background_jobs::JobFence,
     validate_resume: V,
     work: F,
-) -> Result<T, E>
+) -> impl std::future::Future<Output = Result<T, E>> + 'a
 where
-    F: std::future::Future<Output = Result<T, E>>,
-    V: Fn() -> VF,
-    VF: std::future::Future<Output = bool>,
+    F: std::future::Future<Output = Result<T, E>> + 'a,
+    V: Fn() -> VF + 'a,
+    VF: std::future::Future<Output = bool> + 'a,
+    T: 'a,
+    E: 'a,
 {
+    // A plain fn, not an async one: an async wrapper would hold the work a
+    // second time beside the future it forwards to (rust-lang/rust#62958).
     run_source_admitted(
         transcode,
         admission,
@@ -1139,7 +1279,6 @@ where
         work,
         CapacityPolicy::Cancel,
     )
-    .await
 }
 
 /// [`run_source_admitted_probe`], except that foreground CPU demand parks the
@@ -1151,21 +1290,25 @@ where
     clippy::too_many_arguments,
     reason = "owned scan retains both physical and durable controls plus source/tool identity validation"
 )]
-pub(crate) async fn run_source_admitted_parkable<F, T, E, V, VF>(
-    transcode: &dyn crate::fragment_admission::FragmentWorker,
-    admission: &Arc<crate::fragment_admission::FragmentAdmission>,
-    cancel: &CancellationToken,
-    shutdown: &CancellationToken,
-    progress: Option<&dyn AnalysisProgressSink>,
-    fence: &crate::background_jobs::JobFence,
+pub(crate) fn run_source_admitted_parkable<'a, F, T, E, V, VF>(
+    transcode: &'a dyn crate::fragment_admission::FragmentWorker,
+    admission: &'a Arc<crate::fragment_admission::FragmentAdmission>,
+    cancel: &'a CancellationToken,
+    shutdown: &'a CancellationToken,
+    progress: Option<&'a dyn AnalysisProgressSink>,
+    fence: &'a crate::background_jobs::JobFence,
     validate_resume: V,
     work: F,
-) -> Result<T, E>
+) -> impl std::future::Future<Output = Result<T, E>> + 'a
 where
-    F: std::future::Future<Output = Result<T, E>>,
-    V: Fn() -> VF,
-    VF: std::future::Future<Output = bool>,
+    F: std::future::Future<Output = Result<T, E>> + 'a,
+    V: Fn() -> VF + 'a,
+    VF: std::future::Future<Output = bool> + 'a,
+    T: 'a,
+    E: 'a,
 {
+    // A plain fn, not an async one: an async wrapper would hold the work a
+    // second time beside the future it forwards to (rust-lang/rust#62958).
     run_source_admitted(
         transcode,
         admission,
@@ -1177,7 +1320,6 @@ where
         work,
         CapacityPolicy::Park,
     )
-    .await
 }
 
 #[expect(
@@ -1201,7 +1343,16 @@ where
     VF: std::future::Future<Output = bool>,
 {
     let source_budget = fence.source_budget();
-    let work = crate::background_jobs::budgeted(Arc::clone(&source_budget), work);
+    // Box the budgeted work before the adapters below. Each of them
+    // (cancellable, pausable, the work keeper, the select loop) takes its
+    // future by value, and an async fn keeps the moved argument beside the
+    // wrapped copy (rust-lang/rust#62958). Held inline, the work multiplied
+    // through this stack into a 939 KiB title future and a 1.3 MiB poll
+    // frame, which overflowed 2 MiB daemon workers.
+    let work = Box::pin(crate::background_jobs::budgeted(
+        Arc::clone(&source_budget),
+        work,
+    ));
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (fence, validate_resume, capacity);
@@ -1537,6 +1688,139 @@ pub use title_work::tests as title_daemon_tests;
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn audio_and_levels_alternate_only_on_started_reads() {
+        use ReadTurn::{Audio, Levels};
+        let mut turn = Levels;
+        for expected in [Levels, Audio, Levels, Audio] {
+            let mut attempts = turn.attempts(false);
+            let first = attempts.next().expect("first reader");
+            assert_eq!(first, expected);
+            assert_eq!(
+                turn.started(first, Ok::<_, &str>(Some(first))),
+                Some(expected)
+            );
+        }
+        for blocked in [Levels, Audio] {
+            turn = blocked;
+            let order = turn.attempts(false).collect::<Vec<_>>();
+            assert_eq!(order, [blocked, blocked.other()]);
+            assert_eq!(turn.started::<u8, &str>(blocked, Ok(None)), None);
+            assert_eq!(turn.started::<u8, _>(blocked, Err("unavailable")), None);
+            assert_eq!(turn, blocked);
+            assert_eq!(turn.started(order[1], Ok::<_, &str>(Some(1))), Some(1));
+            assert_eq!(turn, blocked);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_busy_probe_lane_never_dispatches_or_spends_a_read_turn() {
+        for turn in [ReadTurn::Audio, ReadTurn::Levels] {
+            assert_eq!(turn.attempts(true).next(), None);
+            assert_eq!(turn.attempts(false).next(), Some(turn));
+        }
+    }
+
+    /// One maintenance-boundary tick as `run` takes it: the decision read is
+    /// offered first on its turn and holds the lane once started; otherwise
+    /// background title work starts if any is queued.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[derive(Debug, PartialEq, Eq)]
+    enum Started {
+        DecisionRead,
+        Title,
+        Nothing,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn boundary_tick(
+        turn: &mut BackgroundTurn,
+        decision_demand: bool,
+        title_demand: bool,
+    ) -> Started {
+        if turn.offer_decision_read() && decision_demand {
+            turn.decision_read_started();
+            return Started::DecisionRead;
+        }
+        if title_demand {
+            Started::Title
+        } else {
+            Started::Nothing
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_dv_title_backlog_cannot_starve_the_decision_read() {
+        // Every tick here is a free lane: the previous occupant finished.
+        let mut turn = BackgroundTurn::DecisionRead;
+        let ticks = (0..8)
+            .map(|_| boundary_tick(&mut turn, true, true))
+            .collect::<Vec<_>>();
+        use Started::{DecisionRead, Title};
+        assert_eq!(
+            ticks,
+            [
+                DecisionRead,
+                Title,
+                DecisionRead,
+                Title,
+                DecisionRead,
+                Title,
+                DecisionRead,
+                Title
+            ]
+        );
+        // Started behind a title: the very next free lane is the read's.
+        let mut turn = BackgroundTurn::TitleWork;
+        assert_eq!(boundary_tick(&mut turn, true, true), Title);
+        assert_eq!(boundary_tick(&mut turn, true, true), DecisionRead);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_declined_decision_read_spends_no_turn_and_lets_a_title_start() {
+        let mut turn = BackgroundTurn::DecisionRead;
+        for _ in 0..4 {
+            assert_eq!(boundary_tick(&mut turn, false, true), Started::Title);
+            assert_eq!(turn, BackgroundTurn::DecisionRead);
+        }
+        // Demand arriving later is served on the next free lane.
+        assert_eq!(boundary_tick(&mut turn, true, true), Started::DecisionRead);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_empty_title_queue_does_not_hold_the_decision_read_back() {
+        let mut turn = BackgroundTurn::DecisionRead;
+        assert_eq!(boundary_tick(&mut turn, true, false), Started::DecisionRead);
+        // The title turn passes even though no title starts.
+        assert_eq!(boundary_tick(&mut turn, true, false), Started::Nothing);
+        assert_eq!(boundary_tick(&mut turn, true, false), Started::DecisionRead);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_idle_lane_equivalence_read_spends_the_background_turn() {
+        // The idle filler (`ReadTurn::Audio`) started a read with no title
+        // demand; title demand arriving next gets the following boundary.
+        let mut turn = BackgroundTurn::DecisionRead;
+        turn.decision_read_started();
+        assert_eq!(boundary_tick(&mut turn, true, true), Started::Title);
+        assert_eq!(boundary_tick(&mut turn, true, true), Started::DecisionRead);
+    }
+
+    #[test]
+    fn probe_loop_can_be_spawned_by_the_http_server() {
+        fn spawnable<F: std::future::Future<Output = ()> + Send + 'static>(
+            _: impl FnOnce(ProbeDeps, CancellationToken) -> F,
+        ) {
+        }
+        spawnable(run);
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn playback_admission_reaps_the_fit_that_owns_its_lane() {
@@ -1603,7 +1887,7 @@ mod tests {
             )
             .with_serving_authority(serving.authority()),
         );
-        let admission = Arc::new(manager.admit_fragment().await.expect("original admission"));
+        let admission = Arc::new(manager.admit_fragment(1).await.expect("original admission"));
         let weak = Arc::downgrade(&admission);
         let marker = dir.path().join("original-probe.pid");
         let original = {
@@ -1691,7 +1975,7 @@ mod tests {
         // and admitting and releasing it never clears the uncertainty.
         assert!(!status.new_admissions_blocked);
         let replacement = manager
-            .admit_fragment()
+            .admit_fragment(1)
             .await
             .expect("open intake admits through its own resource checks");
         drop(replacement);
@@ -1793,7 +2077,8 @@ mod tests {
             EncoderCaps::default(),
             Pipeline::Cpu,
         ));
-        let admission = Arc::new(manager.admit_fragment().await.expect("batch"));
+        // The non-Linux probe batch claims two single-threaded probes.
+        let admission = Arc::new(manager.admit_fragment(2).await.expect("batch"));
         assert_eq!(admission.probe_parallelism(), 2);
         let mut tasks = Vec::new();
         let mut cancellations = Vec::new();
@@ -1845,7 +2130,7 @@ mod tests {
         .await
         .expect("both children overlap");
         assert!(
-            manager.admit_fragment().await.is_none(),
+            manager.admit_fragment(1).await.is_none(),
             "no third heavy worker"
         );
         cancellations[0].cancel(); // Same signal propagated by a lost durable lease.
@@ -1859,7 +2144,7 @@ mod tests {
             manager.background_worker_in_use(),
             "sibling still owns physical capacity"
         );
-        assert!(manager.admit_fragment().await.is_none());
+        assert!(manager.admit_fragment(1).await.is_none());
         let playback = manager.test_mark_live_waiting();
         assert!(
             tokio::time::timeout(Duration::from_secs(5), tasks.remove(0))
@@ -1881,10 +2166,10 @@ mod tests {
             assert!(!status.success(), "child was physically reaped");
         }
         assert!(
-            manager.admit_fragment().await.is_none(),
+            manager.admit_fragment(1).await.is_none(),
             "playback still has priority"
         );
         drop(playback);
-        assert!(manager.admit_fragment().await.is_some());
+        assert!(manager.admit_fragment(1).await.is_some());
     }
 }

@@ -30,7 +30,7 @@ pub struct StartResponse {
     pub enhancement: Option<plurx_core::playback::enhancement::PlaybackEnhancement>,
     /// The Playback info `HDR10+ metadata` row of an HDR10+ title: whether
     /// its dynamic metadata reached this stream, and whether the display says
-    /// it uses it. Relayed under the same gate as `enhancement`.
+    /// it uses it. Shared Start omits this local reporting row.
     #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
     pub hdr10plus: Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows>,
     #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
@@ -91,6 +91,23 @@ pub struct StartResponse {
     /// session the decision never promised.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivered_dolby_vision_profile: Option<u8>,
+    /// Whether *this session's* bytes carry HDR10+ dynamic metadata: copied,
+    /// carried into a re-encode, generated from a Dolby Vision title, or not
+    /// carried. The attribute beside `delivered_dynamic_range` that the
+    /// profile above is for `"dolby_vision"`: HDR10+ is an `"hdr10"` delivery
+    /// with dynamic metadata, and a client composes its label from the two.
+    /// It overrides the decision's answer for the same reason the range does,
+    /// and it is derived with the `hdr10plus` row above, so the two agree.
+    ///
+    /// Absent means no answer — no HDR10+ involved, or a re-encode owned by
+    /// another node, whose carriage this one cannot know — never "not
+    /// carried". Shared Start omits it, as it omits that row, because an
+    /// older receiver round-trips the Start strictly. Unlike the row it is a
+    /// fact of the plan, not a live reading or an authority, so a durable
+    /// replay and a staged successor's `Prepare` action read it back from the
+    /// persisted response, as they read the range beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_hdr10plus: Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered>,
     /// Optional behavior-neutral v1 control capability. It is persisted with
     /// the idempotent create result so a setting change cannot mutate the wire
     /// contract of an already-open session.
@@ -309,6 +326,11 @@ pub struct DecisionResponse {
     pub play_url: String,
     /// What to actually do about the verdict — see [`DeliveryPlan`].
     pub delivery: DeliveryPlan,
+    /// What the server sends, present only when [`DeliveryPlan::Direct`]
+    /// sends the original file unchanged. A remux or transcode is described
+    /// by its session's status, because no session exists yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_stream: Option<plurx_core::playback::sent_stream::SentStream>,
     /// Source video/container facts for the stats overlay.
     pub source: SourceSummary,
     /// Selectable audio tracks (for the player's audio-language menu).

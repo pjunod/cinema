@@ -2137,6 +2137,7 @@ async fn resolving_one_identity_queues_every_sibling_beside_it() {
             bl_compat_id: Some(6),
             el_present: Some(true),
             rpu_present: Some(true),
+            in_band_only: false,
         },
         ..Default::default()
     };
@@ -2260,6 +2261,14 @@ async fn enable_subtitle_backfill(store: &SqliteStore) {
     }
 }
 
+/// How long the busy-workers test's background holder waits to see foreground
+/// pressure before calling it a hang. It is not the admission queue's budget:
+/// the holder starts watching before the foreground request is even written,
+/// so on a loaded runner the Store writes ahead of the claim alone can outlast
+/// `admission::QUEUE_WAIT`. The production budget still applies where it
+/// belongs, to the foreground waiter once it registers.
+const BUSY_WORKERS_TEST_HANG_GUARD: Duration = Duration::from_secs(60);
+
 #[tokio::test]
 async fn busy_workers_allow_one_foreground_self_claim_and_one_subtitle_producer() {
     use crate::subtitle_ride_along::testing::{fixture, Sub};
@@ -2323,13 +2332,13 @@ async fn busy_workers_allow_one_foreground_self_claim_and_one_subtitle_producer(
         .expect("bounded CPU pool");
     jobs.share_subtitle_admissions(transcode.admissions());
     let background = transcode
-        .admit_fragment()
+        .admit_fragment(1)
         .await
         .expect("real background CPU permit");
     assert!(transcode.fragment_worker_idle(&background));
     let background_manager = Arc::clone(&transcode);
     let yielding = tokio::spawn(async move {
-        tokio::time::timeout(crate::admission::QUEUE_WAIT, async {
+        tokio::time::timeout(BUSY_WORKERS_TEST_HANG_GUARD, async {
             while background_manager.fragment_worker_idle(&background) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

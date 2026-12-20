@@ -90,10 +90,34 @@ struct AudioRouteReopenState: Equatable {
     }
 }
 
-/// The bound half of a route reopen: the session the claim changed under and
-/// the claim the successor carries.
+/// A direct item has no server predecessor. Its identity lives entirely on
+/// the client, including the refusal key. A later attachment can retry.
+struct DirectAudioRouteState {
+    private var installed: [AudioSinkClaim]?
+    private var refused: [AudioSinkClaim]?
+    private(set) var inFlight: [AudioSinkClaim]?
+
+    mutating func install(_ claim: [AudioSinkClaim]?) {
+        installed = claim
+        refused = nil
+        inFlight = nil
+    }
+
+    mutating func begin(_ claim: [AudioSinkClaim]) -> Bool {
+        guard let installed, installed != claim, refused != claim, inFlight == nil else { return false }
+        inFlight = claim
+        return true
+    }
+
+    mutating func finish(refusal: Bool) {
+        if refusal { refused = inFlight }
+        inFlight = nil
+    }
+}
+
+/// Only a server-backed predecessor can bind the route request on the wire.
 struct RouteReopenTicket: Equatable {
-    let previousSessionId: String
+    let previousSessionId: String?
     let requestId: String
     let claim: [AudioSinkClaim]
 }

@@ -58,7 +58,7 @@
 //! must write `signal_source` as `NULL`, as the import does, or the insert
 //! trigger takes the copied row for a new watch.
 //!
-//! **Binge plans (object-set version 2, SQLite v163).** Who may be named is
+//! **Binge plans (object-set version 2, SQLite v167).** Who may be named is
 //! decided per row, from Cinema's own `binge_member` (never from Curator):
 //!
 //! - A named event is written when the setting is on, or when the watcher is
@@ -77,13 +77,13 @@
 //!   is sent. `binge_holder_sent` records when it was queued. A holder who
 //!   starts and then unmarks sends nothing more; the hold lasts until
 //!   Curator's 21-day lapse.
-//! - **Object-set version 3 (SQLite v166)** sends a `holder` only for a
+//! - **Object-set version 3 (SQLite v170)** sends a `holder` only for a
 //!   regular episode (season and episode both 1 or later). Curator refuses
 //!   a holder for a special (season 0) or an unnumbered episode with a 400,
 //!   since specials never enter a plan, so version 2's rows for them only
 //!   ever failed. Only the insert and update trigger bodies change.
 //! - A holder row's `user_ref` is `NULL` and the person is in `anon_user`
-//!   (v163), which only version 2 reads: the claim's lane is
+//!   (v167), which only version 2 reads: the claim's lane is
 //!   `COALESCE(user_ref, anon_user)` and show, and the user-delete cleanup
 //!   deletes by either. After a rollback a version-1 drain, which adds a wire
 //!   id to any row with a `user_ref`, cannot name a holder; it may send one
@@ -105,7 +105,7 @@
 //! (an allocation is a random id, which replicated SQL cannot make).
 
 /// The SQLite migration that introduces the signal schema.
-pub(crate) const SQLITE_INTRODUCED_SCHEMA: i64 = 161;
+pub(crate) const SQLITE_INTRODUCED_SCHEMA: i64 = 165;
 
 /// The start threshold for the row named by the prefix: 2 minutes, or 5% of a
 /// known runtime when that is earlier.
@@ -295,7 +295,7 @@ pub(crate) const NEXT_SEQ_FOR_PARAMS: &str = next_seq_for!("$1", "$2");
 /// insert written outside the trigger.
 pub(crate) const COUNTER_CATCH_UP_FOR_PARAM: &str = counter_catch_up!("$1");
 
-/// Version 1, as v161 published it (its text never changes; version 2 is
+/// Version 1, as v165 published it (its text never changes; version 2 is
 /// below). One event: the outbox row (only with consent and an id Curator
 /// can match), then the counter catch-up, then the marker step. `$event` is
 /// the wire name, `$source` an SQL expression for `source` (or `NULL`), `$due`
@@ -483,7 +483,7 @@ macro_rules! holder_rows {
         )
     };
 }
-/// Version 2's holder rows, as v163 published them (its text never changes):
+/// Version 2's holder rows, as v167 published them (its text never changes):
 /// a special or an episode with no number was queued too, and Curator
 /// refused it.
 macro_rules! holder_rows_v2 {
@@ -570,7 +570,7 @@ macro_rules! signal_body {
 
 /// The triggers since v2 keep v1's `WHEN` exactly: a playback beat in the
 /// middle of a watch-through still runs no body. With no argument, the
-/// current version; `insert_trigger_v2!` is v163's published text.
+/// current version; `insert_trigger_v2!` is v167's published text.
 macro_rules! insert_trigger {
     () => {
         insert_trigger!(holder_rows!())
@@ -787,7 +787,7 @@ pub(crate) const COLUMNS: [(&str, &str, &str); 9] = [
         "plan_show",
         "ALTER TABLE watched_outbox ADD COLUMN plan_show INTEGER NOT NULL DEFAULT 0 CHECK (plan_show IN (0, 1))",
     ),
-    // v2 (v163): the user a `holder` row is about, read only by v2.
+    // v2 (v167): the user a `holder` row is about, read only by v2.
     (
         "watched_outbox",
         "anon_user",
@@ -805,8 +805,8 @@ pub(crate) const COLUMN_PRESENT_SQL: &str = "SELECT 'watch_state.' || name AS na
 /// counter as one unit. A release that changes any of them raises it (and,
 /// for SQLite, ships a migration that installs the new set). Version 2 adds
 /// the binge-plan consent rule, the `holder` event and the user-delete
-/// `binge_leave` (SQLite v163). Version 3 queues a `holder` only for a
-/// regular episode, never a special Curator refuses (SQLite v166).
+/// `binge_leave` (SQLite v167). Version 3 queues a `holder` only for a
+/// regular episode, never a special Curator refuses (SQLite v170).
 pub(crate) const OBJECT_SET_VERSION: i64 = 3;
 macro_rules! object_set_version {
     () => {
@@ -915,7 +915,7 @@ pub(crate) const SET: super::object_set::ObjectSet = super::object_set::ObjectSe
 /// existing row says now counts as already told.
 pub(crate) const MARKER_BACKFILL: &str = marker_backfill!();
 
-/// The SQLite migration step that introduced the set (v161, object-set
+/// The SQLite migration step that introduced the set (v165, object-set
 /// version 1). Published: its text never changes.
 pub(crate) const SQLITE_MIGRATION: &str = concat!(
     "ALTER TABLE watch_state ADD COLUMN signal_phase INTEGER NOT NULL DEFAULT 0 CHECK (signal_phase IN (0, 1, 2));\n",
@@ -951,9 +951,9 @@ pub(crate) const SQLITE_MIGRATION: &str = concat!(
 );
 
 /// The SQLite migration that installs object-set version 2 over version 1.
-pub(crate) const SQLITE_V2_SCHEMA: i64 = 163;
+pub(crate) const SQLITE_V2_SCHEMA: i64 = 167;
 
-/// The v163 step: `anon_user` added, the lane index and the three changed
+/// The v167 step: `anon_user` added, the lane index and the three changed
 /// triggers replaced, the user-delete `binge_leave` trigger added, the
 /// marker raised. Published: its text never changes.
 pub(crate) const SQLITE_V2_MIGRATION: &str = concat!(
@@ -977,9 +977,9 @@ pub(crate) const SQLITE_V2_MIGRATION: &str = concat!(
 );
 
 /// The SQLite migration that installs object-set version 3 over version 2.
-pub(crate) const SQLITE_V3_SCHEMA: i64 = 166;
+pub(crate) const SQLITE_V3_SCHEMA: i64 = 170;
 
-/// The v166 step: the insert and update triggers replaced, so a `holder` is
+/// The v170 step: the insert and update triggers replaced, so a `holder` is
 /// queued only for a regular episode, and the marker raised. Only these two
 /// trigger bodies change: no column, index, table or other trigger.
 pub(crate) const SQLITE_V3_MIGRATION: &str = concat!(
@@ -1077,9 +1077,9 @@ mod tests {
         }
     }
 
-    /// v161 installed the columns and version 1; v166 carries every object
-    /// version 3 changed, v163 every other object version 2 changed or
-    /// added, and v161 every other one.
+    /// v165 installed the columns and version 1; v170 carries every object
+    /// version 3 changed, v167 every other object version 2 changed or
+    /// added, and v165 every other one.
     #[test]
     fn the_sqlite_migrations_carry_every_column_and_object() {
         for (_, name, column) in super::COLUMNS {
@@ -1134,7 +1134,7 @@ mod tests {
         assert_eq!(super::HOLDER_EPISODE_SQL, holder_episode!());
     }
 
-    /// Version 2 as v163 published it, as an older binary plans it.
+    /// Version 2 as v167 published it, as an older binary plans it.
     const V2_OBJECTS: [(&str, &str, &str); 9] = [
         ("watched_seq", "TABLE", counter_table!()),
         ("watched_outbox_head", "INDEX", head_index!()),
@@ -1167,7 +1167,7 @@ mod tests {
 
     /// A rolling upgrade from version 2: the version-3 install replaces the
     /// insert and update triggers and raises the marker, ending exactly
-    /// where v166 does; a version-2 binary that restarts afterwards plans
+    /// where v170 does; a version-2 binary that restarts afterwards plans
     /// nothing, and its guard refuses a stale plan.
     #[test]
     fn the_version_three_set_replaces_version_two_and_never_the_reverse() {
@@ -1178,12 +1178,12 @@ mod tests {
         let conn = crate::store::sqlite::SqliteStore::open_migrated_through(
             (super::SQLITE_V3_SCHEMA - 1) as usize,
         )
-        .expect("v165 catalogue");
+        .expect("v169 catalogue");
         assert_eq!(version(&conn), 2);
         assert_eq!(
             V2_SET.plan(&installed(&conn), 2).expect("v2 plan"),
             Some(vec![]),
-            "v163 installed the published version 2"
+            "v167 installed the published version 2"
         );
         let plan = super::SET
             .plan(&installed(&conn), version(&conn))
@@ -1246,7 +1246,7 @@ mod tests {
         );
     }
 
-    /// Version 1 as v161 published it, as an older binary plans it.
+    /// Version 1 as v165 published it, as an older binary plans it.
     const V1_OBJECTS: [(&str, &str, &str); 8] = [
         ("watched_seq", "TABLE", counter_table!()),
         ("watched_outbox_head", "INDEX", head_index_v1!()),
@@ -1289,12 +1289,12 @@ mod tests {
         let conn = crate::store::sqlite::SqliteStore::open_migrated_through(
             (super::SQLITE_V2_SCHEMA - 1) as usize,
         )
-        .expect("v162 catalogue");
+        .expect("v166 catalogue");
         assert_eq!(version(&conn), 1);
         assert_eq!(
             V1_SET.plan(&installed(&conn), 1).expect("v1 plan"),
             Some(vec![]),
-            "v161 installed the published version 1"
+            "v165 installed the published version 1"
         );
         let plan = super::SET
             .plan(&installed(&conn), version(&conn))

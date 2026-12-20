@@ -56,6 +56,13 @@ async fn claimed(store: &SqliteStore, request: ClaimJob) -> BackgroundJob {
 
 #[tokio::test]
 async fn split_truehd_publication_commits_only_the_matching_live_attempt() {
+    check_soundtrack_publication(SoundtrackProof::TrueHd).await;
+}
+#[tokio::test]
+async fn audio_packet_publication_commits_only_the_matching_live_attempt() {
+    check_soundtrack_publication(SoundtrackProof::Packets).await;
+}
+async fn check_soundtrack_publication(proof: SoundtrackProof) {
     let dir = tempfile::tempdir().expect("owned database directory");
     let path = dir.path().join("jobs.db");
     let store = SqliteStore::open(&path).expect("store");
@@ -78,34 +85,58 @@ async fn split_truehd_publication_commits_only_the_matching_live_attempt() {
         demand_key: key.clone(),
         target_node_id: "node-a".into(),
     };
+    if proof == SoundtrackProof::Packets {
+        request.payload = JobPayload::AudioPacketPrepare {
+            file_id: 1,
+            source_size: 100,
+            source_mtime: 1,
+            source_object_version: "object-v1".into(),
+            demand_key: key.clone(),
+            target_node_id: "node-a".into(),
+            contract: "sample".into(),
+        };
+    }
     request.request.target_node_id = Some("node-a".into());
-    request.dedupe_key = split_truehd_job_key(&key, "node-a");
+    request.dedupe_key = proof.key(&key, "node-a");
     let id = request.id.clone();
     store.enqueue_job(request).await.expect("enqueue");
     let mut admission = claim(&id, 0, 1001);
-    admission.kind = JobKind::SplitTrueHdPrepare;
+    admission.kind = if proof == SoundtrackProof::Packets {
+        JobKind::AudioPacketPrepare
+    } else {
+        JobKind::SplitTrueHdPrepare
+    };
     let token = claimed(&store, admission).await.token.expect("owned job");
 
+    let other = if proof == SoundtrackProof::Packets {
+        SoundtrackProof::TrueHd
+    } else {
+        SoundtrackProof::Packets
+    };
     assert!(!store
-        .publish_split_truehd(&token, "object-v2", &key, &witness, 1002)
+        .publish_soundtrack(other, &token, "object-v1", &key, &witness, 1002)
+        .await
+        .expect("wrong proof rejected"));
+    assert!(!store
+        .publish_soundtrack(proof, &token, "object-v2", &key, &witness, 1002)
         .await
         .expect("unrelated source must be refused"));
     let mut stale = token.clone();
     stale.revision += 1;
     assert!(!store
-        .publish_split_truehd(&stale, "object-v1", &key, &witness, 1002)
+        .publish_soundtrack(proof, &stale, "object-v1", &key, &witness, 1002)
         .await
         .expect("unrelated revision must be refused"));
     assert!(store
-        .publish_split_truehd(&token, "object-v1", &key, &witness, 1002)
+        .publish_soundtrack(proof, &token, "object-v1", &key, &witness, 1002)
         .await
         .expect("exact publication"));
     assert!(store
-        .publish_split_truehd(&token, "object-v1", &key, &witness, 1003)
+        .publish_soundtrack(proof, &token, "object-v1", &key, &witness, 1003)
         .await
         .expect("lost acknowledgement can be resolved"));
     assert!(!store
-        .publish_split_truehd(&token, "object-v1", &key, &"c".repeat(64), 1003)
+        .publish_soundtrack(proof, &token, "object-v1", &key, &"c".repeat(64), 1003)
         .await
         .expect("succeeded attempt cannot change its witness"));
     let job = store
@@ -115,7 +146,7 @@ async fn split_truehd_publication_commits_only_the_matching_live_attempt() {
         .expect("job");
     assert_eq!(
         store
-            .latest_split_truehd_job(&key, "node-a")
+            .latest_soundtrack_job(proof, &key, "node-a")
             .await
             .expect("placement lookup")
             .expect("node soundtrack")
@@ -123,12 +154,22 @@ async fn split_truehd_publication_commits_only_the_matching_live_attempt() {
         id,
     );
     assert!(store
-        .latest_split_truehd_job(&key, "node-b")
+        .latest_soundtrack_job(proof, &key, "node-b")
         .await
         .expect("other placement")
         .is_none());
     assert_eq!(job.state, JobState::Succeeded);
-    assert_eq!(job.result_ref, Some(format!("thd1:{key}:{witness}")));
+    assert_eq!(
+        job.result_ref,
+        Some(format!(
+            "{}:{key}:{witness}",
+            if proof == SoundtrackProof::Packets {
+                "pkt1"
+            } else {
+                "thd1"
+            }
+        ))
+    );
     let (state, result): (String, Option<String>) = db
         .query_row(
             "SELECT state,result_ref FROM background_job_waiters WHERE job_id=?1",
@@ -2817,6 +2858,21 @@ async fn a_waiting_viewer_attaches_and_renews_its_demand_on_the_title_scan() {
         )
         .expect("unchanged terminal");
     assert_eq!(terminal, 1, "read-only live discovery never reopens demand");
+    // Draining declines new background work, never a waiting viewer: the
+    // viewer's attach queues the title scan even while dv work drains.
+    let scans: i64 = db
+        .query_row(
+            "SELECT count(*) FROM background_jobs WHERE kind='dv_title_scan'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("scan count");
+    assert_eq!(scans, 0, "the viewer's attach is what queues the scan");
+    db.execute(
+        "INSERT INTO settings(key,value) VALUES('jobs.draining.dv','true')",
+        [],
+    )
+    .expect("dv drains");
     assert!(store
         .attach_dv_title_viewer(viewer(60_000, 1_000))
         .await
@@ -2939,6 +2995,7 @@ async fn retiring_pre_v4_fel_state_keeps_only_v4_entries_on_fel_titles() {
         ("unknown-kind", 7),
         ("fel-scanned", 7),
         ("mel-clean", 7),
+        ("malformed-kind", 7),
     ] {
         let item = store
             .insert_item(&NewItem {
@@ -2984,6 +3041,7 @@ async fn retiring_pre_v4_fel_state_keeps_only_v4_entries_on_fel_titles() {
         r#"{"plurx_dv_title_v1":{"complete":1,"el_kind":{"state":"unknown"}},"plurx_dv_fel_variants_v3":{"v4":{"encoder":{}}}}"#,
         r#"{"plurx_dv_title_v1":{"complete":1,"el_kind":{"state":"consistent","value":"fel"}},"plurx_dv_fel_variants_v3":{"v4":{"encoder":{}}},"plurx_dv_fel_requests_v3":{"new":{"recipe_version":4}}}"#,
         r#"{"plurx_dv_title_v1":{"complete":1,"el_kind":{"state":"consistent","value":"mel"}}}"#,
+        r#"{"plurx_dv_title_v1":{"complete":1,"el_kind":{"state":"consistent"}},"plurx_dv_fel_variants_v3":{"v4":{"encoder":{}}}}"#,
     ];
     for (file, document) in files.iter().zip(documents) {
         db.execute(
@@ -3003,6 +3061,11 @@ async fn retiring_pre_v4_fel_state_keeps_only_v4_entries_on_fel_titles() {
             .expect("probe");
         serde_json::from_str(&text).expect("json")
     };
+    assert_eq!(
+        document(files[9]),
+        serde_json::from_str::<serde_json::Value>(documents[9]).expect("malformed scan fixture"),
+        "a malformed layer record keeps current FEL qualification data"
+    );
     assert_eq!(
         document(files[0]),
         serde_json::json!({"plurx_dv_fel_requests_v3":{"new":{"recipe_version":4}}}),
@@ -3048,6 +3111,8 @@ fn the_sql_fel_rule_out_matches_the_rust_rule_for_every_record() {
         r#"{"plurx_dv_title_v1":{"el_kind":{"state":"inconsistent"}}}"#,
         r#"{"plurx_dv_title_v1":{"el_kind":{"state":"unknown"}}}"#,
         r#"{"plurx_dv_title_v1":{"el_kind":"garbage"}}"#,
+        r#"{"plurx_dv_title_v1":{"el_kind":{"state":"consistent"}}}"#,
+        r#"{"plurx_dv_title_v1":{"el_kind":{"state":"consistent","value":"bogus"}}}"#,
         r#"{"plurx_dv_title_v1":{"complete":1}}"#,
         r#"{}"#,
     ] {

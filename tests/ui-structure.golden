@@ -113,7 +113,6 @@ catalog|activity@1280x860|dom|div.px-user > div.px-pop|1
 catalog|activity@1280x860|dom|div.v[text] > span.act-dot.good|1
 catalog|activity@1280x860|dom|div.what > div.d[text]|1
 catalog|activity@1280x860|dom|div.what > div.t[text]|1
-catalog|activity@1280x860|dom|div.where > div.act-node[text]|1
 catalog|activity@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 catalog|activity@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 catalog|activity@1280x860|dom|main#main > div#activity-root|1
@@ -242,7 +241,6 @@ catalog|activity@390x780|dom|div.px-user > div.px-pop|1
 catalog|activity@390x780|dom|div.v[text] > span.act-dot.good|1
 catalog|activity@390x780|dom|div.what > div.d[text]|1
 catalog|activity@390x780|dom|div.what > div.t[text]|1
-catalog|activity@390x780|dom|div.where > div.act-node[text]|1
 catalog|activity@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 catalog|activity@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 catalog|activity@390x780|dom|main#main > div#activity-root|1
@@ -2626,6 +2624,7 @@ catalog|player@1280x860|dom|div#pindicator.pindicator[role=status aria-live=poli
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#pbar.pbar|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#pindicator.pindicator[role=status aria-live=polite]|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#pinfo.pinfo|1
+catalog|player@1280x860|dom|div#player.player.watch-compact > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#ploading.on.ploading|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#pmenu.pmenu[role=menu]|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -2633,7 +2632,7 @@ catalog|player@1280x860|dom|div#player.player.watch-compact > div#pskip.pskip|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#psurface.psurface[role=status aria-live=polite]|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#ptimeline.ptimeline|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > div#ptransport.ptransport|1
-catalog|player@1280x860|dom|div#player.player.watch-compact > div#statsov.statsov|1
+catalog|player@1280x860|dom|div#player.player.watch-compact > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 catalog|player@1280x860|dom|div#player.player.watch-compact > video#video|1
 catalog|player@1280x860|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 catalog|player@1280x860|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -2670,8 +2669,6 @@ catalog|player@1280x860|dom|div#pxnav.px-scroll > nav.px-nav[aria-label=*]|2
 catalog|player@1280x860|dom|div#pxshell.px-shell > aside.px-side|1
 catalog|player@1280x860|dom|div#pxshell.px-shell > main#main|1
 catalog|player@1280x860|dom|div#pxshell.px-shell > nav.px-tabs[aria-label=*]|1
-catalog|player@1280x860|dom|div#statsov.statsov > div#statsbody.statsbody|1
-catalog|player@1280x860|dom|div#statsov.statsov > div.statshd|1
 catalog|player@1280x860|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 catalog|player@1280x860|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 catalog|player@1280x860|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -2710,10 +2707,6 @@ catalog|player@1280x860|dom|div.row > button#apbtn.pbtn[text]|1
 catalog|player@1280x860|dom|div.row > button#pbclose.pbtn[text]|1
 catalog|player@1280x860|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 catalog|player@1280x860|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-catalog|player@1280x860|dom|div.statshd > button.statsx[aria-label=* text]|1
-catalog|player@1280x860|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-catalog|player@1280x860|dom|div.statshd > span#statstitle[text]|1
-catalog|player@1280x860|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 catalog|player@1280x860|dom|div.vbadges > span.audio.vbadge[text]|2
 catalog|player@1280x860|dom|div.vbadges > span.res.vbadge[text]|2
 catalog|player@1280x860|dom|div.watch-picture > div#watch-slot.watch-slot[aria-label=*]|1
@@ -2819,6 +2812,7 @@ catalog|player@390x780|dom|div#pindicator.pindicator[role=status aria-live=polit
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pbar.pbar|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pindicator.pindicator[role=status aria-live=polite]|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pinfo.pinfo|1
+catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ploading.on.ploading|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pmenu.pmenu[role=menu]|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -2826,7 +2820,7 @@ catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ps
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#psurface.psurface[role=status aria-live=polite]|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptimeline.ptimeline|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptransport.ptransport|1
-catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.statsov|1
+catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 catalog|player@390x780|dom|div#player.player.watch-compact.watch-inline > video#video|1
 catalog|player@390x780|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 catalog|player@390x780|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -2862,8 +2856,6 @@ catalog|player@390x780|dom|div#pxnav.px-scroll > nav.px-nav[aria-label=*]|2
 catalog|player@390x780|dom|div#pxshell.px-shell > aside.px-side|1
 catalog|player@390x780|dom|div#pxshell.px-shell > main#main|1
 catalog|player@390x780|dom|div#pxshell.px-shell > nav.px-tabs[aria-label=*]|1
-catalog|player@390x780|dom|div#statsov.statsov > div#statsbody.statsbody|1
-catalog|player@390x780|dom|div#statsov.statsov > div.statshd|1
 catalog|player@390x780|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 catalog|player@390x780|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 catalog|player@390x780|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -2902,10 +2894,6 @@ catalog|player@390x780|dom|div.row > button#apbtn.pbtn[text]|1
 catalog|player@390x780|dom|div.row > button#pbclose.pbtn[text]|1
 catalog|player@390x780|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 catalog|player@390x780|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-catalog|player@390x780|dom|div.statshd > button.statsx[aria-label=* text]|1
-catalog|player@390x780|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-catalog|player@390x780|dom|div.statshd > span#statstitle[text]|1
-catalog|player@390x780|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 catalog|player@390x780|dom|div.vbadges > span.audio.vbadge[text]|2
 catalog|player@390x780|dom|div.vbadges > span.res.vbadge[text]|2
 catalog|player@390x780|dom|div.watch-picture > div#watch-slot.watch-slot[aria-label=*]|1
@@ -3880,7 +3868,6 @@ classic|activity@1280x860|dom|div.topctl > div|2
 classic|activity@1280x860|dom|div.v[text] > span.act-dot.good|1
 classic|activity@1280x860|dom|div.what > div.d[text]|1
 classic|activity@1280x860|dom|div.what > div.t[text]|1
-classic|activity@1280x860|dom|div.where > div.act-node[text]|1
 classic|activity@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 classic|activity@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 classic|activity@1280x860|dom|header.top > a.logo[text]|1
@@ -3979,7 +3966,6 @@ classic|activity@390x780|dom|div.topctl > div|2
 classic|activity@390x780|dom|div.v[text] > span.act-dot.good|1
 classic|activity@390x780|dom|div.what > div.d[text]|1
 classic|activity@390x780|dom|div.what > div.t[text]|1
-classic|activity@390x780|dom|div.where > div.act-node[text]|1
 classic|activity@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 classic|activity@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 classic|activity@390x780|dom|header.top > a.logo[text]|1
@@ -5989,6 +5975,7 @@ classic|player@1280x860|dom|div#pindicator.pindicator[role=status aria-live=poli
 classic|player@1280x860|dom|div#player.player.watch-compact > div#pbar.pbar|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#pindicator.pindicator[role=status aria-live=polite]|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#pinfo.pinfo|1
+classic|player@1280x860|dom|div#player.player.watch-compact > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#ploading.on.ploading|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#pmenu.pmenu[role=menu]|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -5996,7 +5983,7 @@ classic|player@1280x860|dom|div#player.player.watch-compact > div#pskip.pskip|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#psurface.psurface[role=status aria-live=polite]|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#ptimeline.ptimeline|1
 classic|player@1280x860|dom|div#player.player.watch-compact > div#ptransport.ptransport|1
-classic|player@1280x860|dom|div#player.player.watch-compact > div#statsov.statsov|1
+classic|player@1280x860|dom|div#player.player.watch-compact > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 classic|player@1280x860|dom|div#player.player.watch-compact > video#video|1
 classic|player@1280x860|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 classic|player@1280x860|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -6024,8 +6011,6 @@ classic|player@1280x860|dom|div#ptransport.ptransport > button#pbquality.picon[a
 classic|player@1280x860|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 classic|player@1280x860|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 classic|player@1280x860|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-classic|player@1280x860|dom|div#statsov.statsov > div#statsbody.statsbody|1
-classic|player@1280x860|dom|div#statsov.statsov > div.statshd|1
 classic|player@1280x860|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 classic|player@1280x860|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 classic|player@1280x860|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -6053,10 +6038,6 @@ classic|player@1280x860|dom|div.row > button#apbtn.pbtn[text]|1
 classic|player@1280x860|dom|div.row > button#pbclose.pbtn[text]|1
 classic|player@1280x860|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 classic|player@1280x860|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-classic|player@1280x860|dom|div.statshd > button.statsx[aria-label=* text]|1
-classic|player@1280x860|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-classic|player@1280x860|dom|div.statshd > span#statstitle[text]|1
-classic|player@1280x860|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 classic|player@1280x860|dom|div.topctl > button.ghost.mobile-search.sm[aria-expanded=false aria-controls=* aria-label=* text]|1
 classic|player@1280x860|dom|div.topctl > div|2
 classic|player@1280x860|dom|div.vbadges > span.audio.vbadge[text]|2
@@ -6160,6 +6141,7 @@ classic|player@390x780|dom|div#pindicator.pindicator[role=status aria-live=polit
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pbar.pbar|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pindicator.pindicator[role=status aria-live=polite]|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pinfo.pinfo|1
+classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ploading.on.ploading|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pmenu.pmenu[role=menu]|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -6167,7 +6149,7 @@ classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ps
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#psurface.psurface[role=status aria-live=polite]|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptimeline.ptimeline|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptransport.ptransport|1
-classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.statsov|1
+classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 classic|player@390x780|dom|div#player.player.watch-compact.watch-inline > video#video|1
 classic|player@390x780|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 classic|player@390x780|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -6194,8 +6176,6 @@ classic|player@390x780|dom|div#ptransport.ptransport > button#pbquality.picon[ar
 classic|player@390x780|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 classic|player@390x780|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 classic|player@390x780|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-classic|player@390x780|dom|div#statsov.statsov > div#statsbody.statsbody|1
-classic|player@390x780|dom|div#statsov.statsov > div.statshd|1
 classic|player@390x780|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 classic|player@390x780|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 classic|player@390x780|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -6223,10 +6203,6 @@ classic|player@390x780|dom|div.row > button#apbtn.pbtn[text]|1
 classic|player@390x780|dom|div.row > button#pbclose.pbtn[text]|1
 classic|player@390x780|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 classic|player@390x780|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-classic|player@390x780|dom|div.statshd > button.statsx[aria-label=* text]|1
-classic|player@390x780|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-classic|player@390x780|dom|div.statshd > span#statstitle[text]|1
-classic|player@390x780|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 classic|player@390x780|dom|div.topctl > button.ghost.mobile-search.sm[aria-expanded=false aria-controls=* aria-label=* text]|1
 classic|player@390x780|dom|div.topctl > div|2
 classic|player@390x780|dom|div.vbadges > span.audio.vbadge[text]|2
@@ -7114,7 +7090,6 @@ marquee|activity@1280x860|dom|div.mq-top-lead > a.mq-brand.mq-top-brand|1
 marquee|activity@1280x860|dom|div.v[text] > span.act-dot.good|1
 marquee|activity@1280x860|dom|div.what > div.d[text]|1
 marquee|activity@1280x860|dom|div.what > div.t[text]|1
-marquee|activity@1280x860|dom|div.where > div.act-node[text]|1
 marquee|activity@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 marquee|activity@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 marquee|activity@1280x860|dom|header.mq-top > div.mq-ctl|1
@@ -7257,7 +7232,6 @@ marquee|activity@390x780|dom|div.mq-top-lead > a.mq-brand.mq-top-brand|1
 marquee|activity@390x780|dom|div.v[text] > span.act-dot.good|1
 marquee|activity@390x780|dom|div.what > div.d[text]|1
 marquee|activity@390x780|dom|div.what > div.t[text]|1
-marquee|activity@390x780|dom|div.where > div.act-node[text]|1
 marquee|activity@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 marquee|activity@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 marquee|activity@390x780|dom|header.mq-top > div.mq-ctl|1
@@ -9870,6 +9844,7 @@ marquee|player@1280x860|dom|button.mq-link.mq-tab[type=button] > span.mq-label[t
 marquee|player@1280x860|dom|button.mq-link.mq-tab[type=button] > svg.px-ico[aria-hidden=true]|1
 marquee|player@1280x860|dom|button.mq-link[type=button] > span.mq-label[text]|1
 marquee|player@1280x860|dom|button.mq-link[type=button] > svg.px-ico[aria-hidden=true]|1
+marquee|player@1280x860|dom|button.mq-method.mq-ok[aria-haspopup=dialog aria-label=* type=button text] > span[aria-hidden=true text]|1
 marquee|player@1280x860|dom|dd > div.watch-trks|4
 marquee|player@1280x860|dom|dd > span.ai-caption-item|2
 marquee|player@1280x860|dom|dd > span.mode-chip[text]|2
@@ -9880,7 +9855,7 @@ marquee|player@1280x860|dom|div#app > div.mq-shell|1
 marquee|player@1280x860|dom|div#marquee-libs.mq-libs > div#marquee-libs-label.mq-section[text]|1
 marquee|player@1280x860|dom|div#marquee-libs.mq-libs > nav.mq-nav[aria-labelledby=*]|1
 marquee|player@1280x860|dom|div#modal.modal.open.watch-host[role=region aria-label=*] > div#player.player.watch-compact|1
-marquee|player@1280x860|dom|div#mq-pfacts.mq-pfacts > span.mq-method.mq-ok[text]|1
+marquee|player@1280x860|dom|div#mq-pfacts.mq-pfacts > button.mq-method.mq-ok[aria-haspopup=dialog aria-label=* type=button text]|1
 marquee|player@1280x860|dom|div#mq-pfacts.mq-pfacts > span.vbadges|1
 marquee|player@1280x860|dom|div#pbar.pbar > div#mq-pfacts.mq-pfacts|1
 marquee|player@1280x860|dom|div#pbar.pbar > div#playTitle.ptitle[text]|1
@@ -9890,6 +9865,7 @@ marquee|player@1280x860|dom|div#pindicator.pindicator[role=status aria-live=poli
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#pbar.pbar|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#pindicator.pindicator[role=status aria-live=polite]|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#pinfo.pinfo|1
+marquee|player@1280x860|dom|div#player.player.watch-compact > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#ploading.on.ploading|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#pmenu.pmenu[role=menu]|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -9897,7 +9873,7 @@ marquee|player@1280x860|dom|div#player.player.watch-compact > div#pskip.pskip|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#psurface.psurface[role=status aria-live=polite]|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#ptimeline.ptimeline|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > div#ptransport.ptransport|1
-marquee|player@1280x860|dom|div#player.player.watch-compact > div#statsov.statsov|1
+marquee|player@1280x860|dom|div#player.player.watch-compact > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 marquee|player@1280x860|dom|div#player.player.watch-compact > video#video|1
 marquee|player@1280x860|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 marquee|player@1280x860|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -9925,8 +9901,6 @@ marquee|player@1280x860|dom|div#ptransport.ptransport > button#pbquality.picon[a
 marquee|player@1280x860|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 marquee|player@1280x860|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 marquee|player@1280x860|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-marquee|player@1280x860|dom|div#statsov.statsov > div#statsbody.statsbody|1
-marquee|player@1280x860|dom|div#statsov.statsov > div.statshd|1
 marquee|player@1280x860|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 marquee|player@1280x860|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 marquee|player@1280x860|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -9969,10 +9943,6 @@ marquee|player@1280x860|dom|div.row > button#apbtn.pbtn[text]|1
 marquee|player@1280x860|dom|div.row > button#pbclose.pbtn[text]|1
 marquee|player@1280x860|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 marquee|player@1280x860|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-marquee|player@1280x860|dom|div.statshd > button.statsx[aria-label=* text]|1
-marquee|player@1280x860|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-marquee|player@1280x860|dom|div.statshd > span#statstitle[text]|1
-marquee|player@1280x860|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 marquee|player@1280x860|dom|div.vbadges > span.audio.vbadge[text]|2
 marquee|player@1280x860|dom|div.vbadges > span.res.vbadge[text]|2
 marquee|player@1280x860|dom|div.watch-picture > div#watch-slot.watch-slot[aria-label=*]|1
@@ -10016,7 +9986,6 @@ marquee|player@1280x860|dom|span.ai-caption-item > button.ghost.sm[type=button t
 marquee|player@1280x860|dom|span.ai-caption-item > span[role=status]|2
 marquee|player@1280x860|dom|span.ai-caption-item > span|2
 marquee|player@1280x860|dom|span.audio.vbadge[text] > svg.material-icon[aria-hidden=true]|3
-marquee|player@1280x860|dom|span.mq-method.mq-ok[text] > span[aria-hidden=true text]|1
 marquee|player@1280x860|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|3
 marquee|player@1280x860|dom|span.vbadges > span.audio.vbadge[text]|1
 marquee|player@1280x860|dom|span.vbadges > span.res.vbadge[text]|1
@@ -10094,6 +10063,7 @@ marquee|player@390x780|dom|button.mq-link.mq-tab[type=button] > span.mq-label[te
 marquee|player@390x780|dom|button.mq-link.mq-tab[type=button] > svg.px-ico[aria-hidden=true]|1
 marquee|player@390x780|dom|button.mq-link[type=button] > span.mq-label[text]|1
 marquee|player@390x780|dom|button.mq-link[type=button] > svg.px-ico[aria-hidden=true]|1
+marquee|player@390x780|dom|button.mq-method.mq-ok[aria-haspopup=dialog aria-label=* type=button text] > span[aria-hidden=true text]|1
 marquee|player@390x780|dom|dd > div.watch-trks|4
 marquee|player@390x780|dom|dd > span.ai-caption-item|2
 marquee|player@390x780|dom|dd > span.mode-chip[text]|2
@@ -10104,7 +10074,7 @@ marquee|player@390x780|dom|div#app > div.mq-shell|1
 marquee|player@390x780|dom|div#marquee-libs.mq-libs > div#marquee-libs-label.mq-section[text]|1
 marquee|player@390x780|dom|div#marquee-libs.mq-libs > nav.mq-nav[aria-labelledby=*]|1
 marquee|player@390x780|dom|div#modal.modal.open.watch-host[role=region aria-label=*] > div#player.player.watch-compact.watch-inline|1
-marquee|player@390x780|dom|div#mq-pfacts.mq-pfacts > span.mq-method.mq-ok[text]|1
+marquee|player@390x780|dom|div#mq-pfacts.mq-pfacts > button.mq-method.mq-ok[aria-haspopup=dialog aria-label=* type=button text]|1
 marquee|player@390x780|dom|div#mq-pfacts.mq-pfacts > span.vbadges|1
 marquee|player@390x780|dom|div#pbar.pbar > div#mq-pfacts.mq-pfacts|1
 marquee|player@390x780|dom|div#pbar.pbar > div#playTitle.ptitle[text]|1
@@ -10114,6 +10084,7 @@ marquee|player@390x780|dom|div#pindicator.pindicator[role=status aria-live=polit
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pbar.pbar|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pindicator.pindicator[role=status aria-live=polite]|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pinfo.pinfo|1
+marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ploading.on.ploading|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pmenu.pmenu[role=menu]|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -10121,7 +10092,7 @@ marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ps
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#psurface.psurface[role=status aria-live=polite]|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptimeline.ptimeline|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptransport.ptransport|1
-marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.statsov|1
+marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 marquee|player@390x780|dom|div#player.player.watch-compact.watch-inline > video#video|1
 marquee|player@390x780|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 marquee|player@390x780|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -10148,8 +10119,6 @@ marquee|player@390x780|dom|div#ptransport.ptransport > button#pbquality.picon[ar
 marquee|player@390x780|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 marquee|player@390x780|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 marquee|player@390x780|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-marquee|player@390x780|dom|div#statsov.statsov > div#statsbody.statsbody|1
-marquee|player@390x780|dom|div#statsov.statsov > div.statshd|1
 marquee|player@390x780|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 marquee|player@390x780|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 marquee|player@390x780|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -10192,10 +10161,6 @@ marquee|player@390x780|dom|div.row > button#apbtn.pbtn[text]|1
 marquee|player@390x780|dom|div.row > button#pbclose.pbtn[text]|1
 marquee|player@390x780|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 marquee|player@390x780|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-marquee|player@390x780|dom|div.statshd > button.statsx[aria-label=* text]|1
-marquee|player@390x780|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-marquee|player@390x780|dom|div.statshd > span#statstitle[text]|1
-marquee|player@390x780|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 marquee|player@390x780|dom|div.vbadges > span.audio.vbadge[text]|2
 marquee|player@390x780|dom|div.vbadges > span.res.vbadge[text]|2
 marquee|player@390x780|dom|div.watch-picture > div#watch-slot.watch-slot[aria-label=*]|1
@@ -10239,7 +10204,6 @@ marquee|player@390x780|dom|span.ai-caption-item > button.ghost.sm[type=button te
 marquee|player@390x780|dom|span.ai-caption-item > span[role=status]|2
 marquee|player@390x780|dom|span.ai-caption-item > span|2
 marquee|player@390x780|dom|span.audio.vbadge[text] > svg.material-icon[aria-hidden=true]|3
-marquee|player@390x780|dom|span.mq-method.mq-ok[text] > span[aria-hidden=true text]|1
 marquee|player@390x780|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|3
 marquee|player@390x780|dom|span.vbadges > span.audio.vbadge[text]|1
 marquee|player@390x780|dom|span.vbadges > span.res.vbadge[text]|1
@@ -11279,7 +11243,6 @@ meridian|activity@1280x860|dom|div.mid > div.d|1
 meridian|activity@1280x860|dom|div.v[text] > span.act-dot.good|1
 meridian|activity@1280x860|dom|div.what > div.d[text]|1
 meridian|activity@1280x860|dom|div.what > div.t[text]|1
-meridian|activity@1280x860|dom|div.where > div.act-node[text]|1
 meridian|activity@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 meridian|activity@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 meridian|activity@1280x860|dom|header.md-top > a.logo.md-mobile-brand[text]|1
@@ -11396,7 +11359,6 @@ meridian|activity@390x780|dom|div.mid > div.d|1
 meridian|activity@390x780|dom|div.v[text] > span.act-dot.good|1
 meridian|activity@390x780|dom|div.what > div.d[text]|1
 meridian|activity@390x780|dom|div.what > div.t[text]|1
-meridian|activity@390x780|dom|div.where > div.act-node[text]|1
 meridian|activity@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 meridian|activity@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 meridian|activity@390x780|dom|header.md-top > a.logo.md-mobile-brand[text]|1
@@ -13681,6 +13643,7 @@ meridian|player@1280x860|dom|div#pindicator.pindicator[role=status aria-live=pol
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#pbar.pbar|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#pindicator.pindicator[role=status aria-live=polite]|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#pinfo.pinfo|1
+meridian|player@1280x860|dom|div#player.player.watch-compact > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#ploading.on.ploading|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#pmenu.pmenu[role=menu]|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -13688,7 +13651,7 @@ meridian|player@1280x860|dom|div#player.player.watch-compact > div#pskip.pskip|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#psurface.psurface[role=status aria-live=polite]|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#ptimeline.ptimeline|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > div#ptransport.ptransport|1
-meridian|player@1280x860|dom|div#player.player.watch-compact > div#statsov.statsov|1
+meridian|player@1280x860|dom|div#player.player.watch-compact > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 meridian|player@1280x860|dom|div#player.player.watch-compact > video#video|1
 meridian|player@1280x860|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 meridian|player@1280x860|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -13716,8 +13679,6 @@ meridian|player@1280x860|dom|div#ptransport.ptransport > button#pbquality.picon[
 meridian|player@1280x860|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 meridian|player@1280x860|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 meridian|player@1280x860|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-meridian|player@1280x860|dom|div#statsov.statsov > div#statsbody.statsbody|1
-meridian|player@1280x860|dom|div#statsov.statsov > div.statshd|1
 meridian|player@1280x860|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 meridian|player@1280x860|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 meridian|player@1280x860|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -13751,10 +13712,6 @@ meridian|player@1280x860|dom|div.row > button#apbtn.pbtn[text]|1
 meridian|player@1280x860|dom|div.row > button#pbclose.pbtn[text]|1
 meridian|player@1280x860|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 meridian|player@1280x860|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-meridian|player@1280x860|dom|div.statshd > button.statsx[aria-label=* text]|1
-meridian|player@1280x860|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-meridian|player@1280x860|dom|div.statshd > span#statstitle[text]|1
-meridian|player@1280x860|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 meridian|player@1280x860|dom|div.vbadges > span.audio.vbadge[text]|2
 meridian|player@1280x860|dom|div.vbadges > span.res.vbadge[text]|2
 meridian|player@1280x860|dom|div.watch-picture > div#watch-slot.watch-slot[aria-label=*]|1
@@ -13870,6 +13827,7 @@ meridian|player@390x780|dom|div#pindicator.pindicator[role=status aria-live=poli
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pbar.pbar|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pindicator.pindicator[role=status aria-live=polite]|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pinfo.pinfo|1
+meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ploading.on.ploading|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pmenu.pmenu[role=menu]|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -13877,7 +13835,7 @@ meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#p
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#psurface.psurface[role=status aria-live=polite]|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptimeline.ptimeline|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptransport.ptransport|1
-meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.statsov|1
+meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 meridian|player@390x780|dom|div#player.player.watch-compact.watch-inline > video#video|1
 meridian|player@390x780|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 meridian|player@390x780|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -13904,8 +13862,6 @@ meridian|player@390x780|dom|div#ptransport.ptransport > button#pbquality.picon[a
 meridian|player@390x780|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 meridian|player@390x780|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 meridian|player@390x780|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-meridian|player@390x780|dom|div#statsov.statsov > div#statsbody.statsbody|1
-meridian|player@390x780|dom|div#statsov.statsov > div.statshd|1
 meridian|player@390x780|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 meridian|player@390x780|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 meridian|player@390x780|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -13939,10 +13895,6 @@ meridian|player@390x780|dom|div.row > button#apbtn.pbtn[text]|1
 meridian|player@390x780|dom|div.row > button#pbclose.pbtn[text]|1
 meridian|player@390x780|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 meridian|player@390x780|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-meridian|player@390x780|dom|div.statshd > button.statsx[aria-label=* text]|1
-meridian|player@390x780|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-meridian|player@390x780|dom|div.statshd > span#statstitle[text]|1
-meridian|player@390x780|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 meridian|player@390x780|dom|div.vbadges > span.audio.vbadge[text]|2
 meridian|player@390x780|dom|div.vbadges > span.res.vbadge[text]|2
 meridian|player@390x780|dom|div.watch-picture > div#watch-slot.watch-slot[aria-label=*]|1
@@ -14879,7 +14831,6 @@ theater|activity@1280x860|dom|div.th-pop > div#profilemenu.amenu|1
 theater|activity@1280x860|dom|div.v[text] > span.act-dot.good|1
 theater|activity@1280x860|dom|div.what > div.d[text]|1
 theater|activity@1280x860|dom|div.what > div.t[text]|1
-theater|activity@1280x860|dom|div.where > div.act-node[text]|1
 theater|activity@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 theater|activity@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 theater|activity@1280x860|dom|header.th-top > a.logo[text]|1
@@ -14979,7 +14930,6 @@ theater|activity@390x780|dom|div.th-pop > div#profilemenu.amenu|1
 theater|activity@390x780|dom|div.v[text] > span.act-dot.good|1
 theater|activity@390x780|dom|div.what > div.d[text]|1
 theater|activity@390x780|dom|div.what > div.t[text]|1
-theater|activity@390x780|dom|div.where > div.act-node[text]|1
 theater|activity@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 theater|activity@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
 theater|activity@390x780|dom|header.th-top > a.logo[text]|1
@@ -17038,6 +16988,7 @@ theater|player@1280x860|dom|div#pindicator.pindicator[role=status aria-live=poli
 theater|player@1280x860|dom|div#player.player.watch-compact > div#pbar.pbar|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#pindicator.pindicator[role=status aria-live=polite]|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#pinfo.pinfo|1
+theater|player@1280x860|dom|div#player.player.watch-compact > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#ploading.on.ploading|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#pmenu.pmenu[role=menu]|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -17045,7 +16996,7 @@ theater|player@1280x860|dom|div#player.player.watch-compact > div#pskip.pskip|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#psurface.psurface[role=status aria-live=polite]|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#ptimeline.ptimeline|1
 theater|player@1280x860|dom|div#player.player.watch-compact > div#ptransport.ptransport|1
-theater|player@1280x860|dom|div#player.player.watch-compact > div#statsov.statsov|1
+theater|player@1280x860|dom|div#player.player.watch-compact > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 theater|player@1280x860|dom|div#player.player.watch-compact > video#video|1
 theater|player@1280x860|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 theater|player@1280x860|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -17073,8 +17024,6 @@ theater|player@1280x860|dom|div#ptransport.ptransport > button#pbquality.picon[a
 theater|player@1280x860|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 theater|player@1280x860|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 theater|player@1280x860|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-theater|player@1280x860|dom|div#statsov.statsov > div#statsbody.statsbody|1
-theater|player@1280x860|dom|div#statsov.statsov > div.statshd|1
 theater|player@1280x860|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 theater|player@1280x860|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 theater|player@1280x860|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -17103,10 +17052,6 @@ theater|player@1280x860|dom|div.row > button#apbtn.pbtn[text]|1
 theater|player@1280x860|dom|div.row > button#pbclose.pbtn[text]|1
 theater|player@1280x860|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 theater|player@1280x860|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-theater|player@1280x860|dom|div.statshd > button.statsx[aria-label=* text]|1
-theater|player@1280x860|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-theater|player@1280x860|dom|div.statshd > span#statstitle[text]|1
-theater|player@1280x860|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 theater|player@1280x860|dom|div.th-ctl > div.th-pop|2
 theater|player@1280x860|dom|div.th-pop > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
 theater|player@1280x860|dom|div.th-pop > button.ghost.profile.sm|1
@@ -17209,6 +17154,7 @@ theater|player@390x780|dom|div#pindicator.pindicator[role=status aria-live=polit
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pbar.pbar|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pindicator.pindicator[role=status aria-live=polite]|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pinfo.pinfo|1
+theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pistrip.pi-strip[role=group aria-label=* hidden]|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ploading.on.ploading|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pmenu.pmenu[role=menu]|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#pqualitynotice.pquality-notice[role=status aria-live=polite aria-atomic=* hidden]|1
@@ -17216,7 +17162,7 @@ theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ps
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#psurface.psurface[role=status aria-live=polite]|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptimeline.ptimeline|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#ptransport.ptransport|1
-theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.statsov|1
+theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > div#statsov.pi-panel[role=dialog aria-hidden=true aria-modal=false aria-label=*]|1
 theater|player@390x780|dom|div#player.player.watch-compact.watch-inline > video#video|1
 theater|player@390x780|dom|div#ploading.on.ploading > div#ploadAct.ploadAct|1
 theater|player@390x780|dom|div#ploading.on.ploading > div#ploadSub.ploadSub[text]|1
@@ -17243,8 +17189,6 @@ theater|player@390x780|dom|div#ptransport.ptransport > button#pbquality.picon[ar
 theater|player@390x780|dom|div#ptransport.ptransport > button#pbsettings.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 theater|player@390x780|dom|div#ptransport.ptransport > button#pbsubs.pcc.picon[aria-expanded=false aria-haspopup=menu aria-label=* text]|1
 theater|player@390x780|dom|div#ptransport.ptransport > span.ptransport-spacer[aria-hidden=true]|1
-theater|player@390x780|dom|div#statsov.statsov > div#statsbody.statsbody|1
-theater|player@390x780|dom|div#statsov.statsov > div.statshd|1
 theater|player@390x780|dom|div#watch-band-ledger.watch-ledger-host > dl.watch-ledger|1
 theater|player@390x780|dom|div#watch-band-title.watch-band-title > div.vbadges|1
 theater|player@390x780|dom|div#watch-band-title.watch-band-title > h2[text]|1
@@ -17273,10 +17217,6 @@ theater|player@390x780|dom|div.row > button#apbtn.pbtn[text]|1
 theater|player@390x780|dom|div.row > button#pbclose.pbtn[text]|1
 theater|player@390x780|dom|div.row > button#pbdiagnostics.pbtn[text]|1
 theater|player@390x780|dom|div.row > button#statsbtn.pbtn[aria-expanded=false aria-haspopup=dialog text]|1
-theater|player@390x780|dom|div.statshd > button.statsx[aria-label=* text]|1
-theater|player@390x780|dom|div.statshd > div.statsmodes[role=radiogroup aria-label=*]|1
-theater|player@390x780|dom|div.statshd > span#statstitle[text]|1
-theater|player@390x780|dom|div.statsmodes[role=radiogroup aria-label=*] > button[role=radio type=button text]|4
 theater|player@390x780|dom|div.th-ctl > div.th-pop|2
 theater|player@390x780|dom|div.th-pop > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
 theater|player@390x780|dom|div.th-pop > button.ghost.profile.sm|1

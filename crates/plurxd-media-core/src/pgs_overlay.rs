@@ -1421,6 +1421,7 @@ mod tests {
 
     fn file(path: PathBuf) -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 7,
             item_id: 1,
@@ -2332,6 +2333,7 @@ mod stored_source_tests {
     fn media(id: i64, path: PathBuf) -> MediaFile {
         let metadata = std::fs::metadata(&path).expect("source metadata");
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id,
             item_id: 1,

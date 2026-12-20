@@ -10,7 +10,7 @@ where docs/clients/LINUX-PLAYER-PLAN.md section 3.2 says otherwise:
 * ``display`` carries no ``max_nits``: on the preserved route the player maps
   locally at the compositor's target, so the server never display-targets
   this client, and a guessed peak would be an over-claim.
-* Audio decoders describe mpv. Scoped Cinema also snapshots the active
+* Audio decoders describe mpv. Every renderer snapshots the active
   PipeWire output route when it requests a playback session, and replaces
   the session when a new route changes this document (playback.py
   ``route_reopen_action``).
@@ -30,14 +30,15 @@ PRESENT = ["sdr", "pq", "hlg"]
 AUDIO_CODECS = ["aac", "ac3", "eac3", "alac", "mp3", "opus", "flac", "vorbis", "truehd", "dts"]
 # Rates mpv's decoder and resampler reproduce on any PipeWire sink.
 SAMPLE_RATES_HZ = [32000, 44100, 48000, 88200, 96000, 176400, 192000]
-# Layouts up to 7.1 are what mpv decodes and folds to the output for every
-# listed codec (TrueHD, DTS-HD MA and FLAC end there).
-DECODE_MAX_CHANNELS = 8
+# mpv can fold 7.1 to stereo. A larger PCM device or an IEC carrier
+# cannot make MP3 or AC-3 carry more than stereo or 5.1 respectively.
+CODEC_CHANNEL_LIMITS = {"mp3": 2, "ac3": 6}
 MUXED_AUDIO_ENTRIES = {"truehd": "mlpa", "dts": "mp4a.A9"}
 # mpv ad_spdif sends these 48 kHz sources over 192 kHz IEC carriers.
 # PipeWire advertises the carrier rate, while the server needs the source rate.
 IEC_RATE_FOR_48K = {"eac3": 192000, "truehd": 192000, "dts-hd": 192000}
-MUXED_AUDIO_CARRIERS = (("truehd", "truehd"), ("dts", "dts"), ("dts-hd-ma", "dts-hd"))
+# PipeWire's generic DTS-HD carrier does not establish the MA profile.
+MUXED_AUDIO_CARRIERS = ("truehd", "dts")
 # caps.rs `DeviceCaps::AUDIO_SINK_EVIDENCE_VERSION`.
 AUDIO_SINK_VERSION = 2
 CONTAINERS = ["mkv", "mp4", "webm", "mov", "m4v", "ts", "m4a", "m4b", "mp3", "aac",
@@ -60,21 +61,19 @@ def control_capabilities(native_dovi=False):
 def device_caps(build, native_dovi=False, split_truehd=False, route=None):
     # Report only encoded formats advertised at the session's start.
     carrier_rates = route.encoded_rates if route else ()
-    required_rates = IEC_RATE_FOR_48K if split_truehd else {}
     encoded_48k = {codec for codec, rate in carrier_rates
-                   if rate == required_rates.get(codec, 48000)}
-    pcm_channels = 8
+                   if rate == IEC_RATE_FOR_48K.get(codec, 48000)}
+    pcm_channels = min(16, route.pcm_channels or 2) if route else 2
     transports = ["progressive", "hls", "hls-split-av-v1"]
     muxed_audio = {}
     if split_truehd:
-        pcm_channels = min(16, route.pcm_channels or 2) if route else 2
         muxed_audio = {
             "hls_audio_sample_entries": list(MUXED_AUDIO_ENTRIES.values()),
             "hls_audio_sinks": [
                 {"codec": source, "max_channels": min(8, route.pcm_channels),
                  "passthrough": True, "sample_rates_hz": [48000]}
-                for source, carrier in MUXED_AUDIO_CARRIERS
-                if route and route.pcm_channels and carrier in encoded_48k
+                for source in MUXED_AUDIO_CARRIERS
+                if route and route.pcm_channels and source in encoded_48k
             ],
         }
     return {
@@ -89,11 +88,12 @@ def device_caps(build, native_dovi=False, split_truehd=False, route=None):
         ],
         "audio": list(AUDIO_CODECS),
         "audio_sinks": [
-            {"codec": codec, "max_channels": 8 if codec in encoded_48k else pcm_channels,
+            {"codec": codec, "max_channels": min(CODEC_CHANNEL_LIMITS.get(codec, 16),
+                                                  8 if codec in encoded_48k else pcm_channels),
              "passthrough": codec in encoded_48k,
              "sample_rates_hz": [48000] if codec in encoded_48k else list(SAMPLE_RATES_HZ),
              "evidence": {"decode": True, "offload": False, "passthrough": codec in encoded_48k,
-                          "objects": False, "decode_max_channels": DECODE_MAX_CHANNELS}}
+                          "objects": False, "decode_max_channels": CODEC_CHANNEL_LIMITS.get(codec, 8)}}
             for codec in AUDIO_CODECS
         ],
         "audio_sink_version": AUDIO_SINK_VERSION,

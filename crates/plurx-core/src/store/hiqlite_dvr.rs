@@ -809,22 +809,27 @@ fn recording_page_statement(
     let (after_start, after_id) = after
         .and_then(crate::dvr::parse_recording_cursor)
         .unwrap_or((i64::MAX, ""));
-    // The tie arm binds the same instant a second time rather than reusing the
-    // first placeholder. hiqlite takes its parameters positionally, in the
-    // order the statement introduces them, so a repeated `$1` would leave every
-    // later value bound one position early — the page limit would arrive as the
-    // row id, and a cluster's schedule page would answer with the wrong rows or
-    // refuse outright. `every_assembled_statement_introduces_its_placeholders_in_order`
-    // is the check that says so.
+    // Bind the instant twice because hiqlite uses first placeholder
+    // occurrences in order. The upper bound lets default pages seek the
+    // airing index. Other requests keep their state or cutoff access path.
     let start = binder.bind(after_start);
-    let start_tie = binder.bind(after_start);
+    let same_start = binder.bind(after_start);
     let id = binder.bind(after_id);
-    let mut predicate =
-        format!("(airing_start < {start} OR (airing_start = {start_tie} AND id > {id}))");
+    let default_page = filter.states.is_empty()
+        && !filter.include_deleted
+        && filter.before_capture_start.is_none();
+    let mut predicate = if default_page {
+        let state = crate::dvr::DVR_DEFAULT_RECORDING_PAGE_STATE;
+        format!(
+            "airing_start <= {start} AND (airing_start < {same_start} OR id > {id}) AND {state}"
+        )
+    } else {
+        format!("(airing_start < {start} OR (airing_start = {same_start} AND id > {id}))")
+    };
     if filter.states.is_empty() {
         // Deleted rows are history rather than schedule. They come back only
         // when the caller asks for them, by flag or by name.
-        if !filter.include_deleted {
+        if !filter.include_deleted && !default_page {
             predicate.push_str(" AND state <> 'deleted'");
         }
     } else {
@@ -2350,6 +2355,34 @@ mod schema_tests {
         pending_state_literals, recording_page_statement, transition_statement, validate_sql,
         DvrAttentionSection, DvrRecordingFilter, DvrState, DvrStatePatch,
     };
+
+    #[test]
+    fn recording_page_seeks_airing_index_with_distinct_positional_binds() {
+        let connection = rusqlite::Connection::open_in_memory().expect("DVR plan fixture");
+        connection
+            .execute_batch(crate::dvr::DVR_SCHEMA)
+            .expect("DVR catalogue schema");
+        connection
+            .execute_batch(crate::dvr::DVR_RECORDING_AIRING_INDEX)
+            .expect("ordered DVR index");
+        let (sql, _) = recording_page_statement(&DvrRecordingFilter::default(), Some("300:a"), 100);
+        let mut statement = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("replicated page query prepares");
+        let plan = statement
+            .query_map(rusqlite::params![300_i64, 300_i64, "a", 100_i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("replicated plan rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("replicated plan details")
+            .join("\n");
+        assert!(
+            plan.contains("SEARCH dvr_recordings USING INDEX dvr_recordings_airing_page")
+                && !plan.contains("TEMP B-TREE"),
+            "{plan}"
+        );
+    }
 
     #[test]
     fn the_migration_creates_every_dvr_table_and_index() {

@@ -15,7 +15,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{stream, StreamExt};
-use plurx_core::cluster::membership::ArtworkPeerAuth;
+use plurx_core::cluster::membership_types::ArtworkPeerAuth;
 use plurx_core::domain::Item;
 use plurx_core::error::StoreError;
 use plurx_core::store::ArtworkInventoryItem;
@@ -1071,10 +1071,25 @@ fn derivative_command(
     extension: &str,
     codec: &str,
 ) -> tokio::process::Command {
+    // One thread for the decoder, the scale filter and the encoder: the
+    // background admission that runs this child (`images_worker`) claims
+    // exactly one, and FFmpeg's default would use every core.
     let mut command = tokio::process::Command::new(ffmpeg_bin);
-    command.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"]);
+    command.args([
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-filter_threads",
+        "1",
+        "-threads",
+        "1",
+        "-i",
+    ]);
     command.arg(source_path);
     command.args([
+        "-threads",
+        "1",
         "-vf",
         &format!(
             "scale='min({},iw)':-2:flags=lanczos",
@@ -2904,7 +2919,7 @@ fn artwork_tick(view: ArtworkMembershipView) -> ArtworkTick {
 /// Read the three answers, asking only as many questions as the tick needs.
 async fn observe_artwork_membership(
     cluster: &crate::cluster::Cluster,
-) -> Result<ArtworkMembershipView, plurx_core::cluster::membership::MembershipError> {
+) -> Result<ArtworkMembershipView, plurx_core::cluster::membership_types::MembershipError> {
     if cluster.confirm_active_voter().await? {
         return Ok(ArtworkMembershipView {
             active_voter: true,

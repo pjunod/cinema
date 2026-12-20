@@ -96,6 +96,180 @@ mod landing_failure_tests {
     }
 }
 
+/// What a range has produced, on the film's timeline: its origin (the film
+/// time a player puts at its own time zero, [`super::CopyClockCensus::range_origin_ms`])
+/// and the media committed after it. A seeked range's origin is its landing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ProducedRange {
+    pub(crate) origin_ms: i64,
+    /// Committed segments' durations, summed, in milliseconds.
+    pub(crate) produced_ms: f64,
+    pub(crate) segments: usize,
+    pub(crate) complete: bool,
+}
+impl ProducedRange {
+    /// `None` until the range has an origin.
+    pub(crate) fn of(files: &CopyRangeFiles) -> Option<Self> {
+        Some(Self {
+            origin_ms: files.media_origin_ms()?,
+            produced_ms: files
+                .segments()
+                .iter()
+                .map(|segment| segment.seconds * 1000.0)
+                .sum(),
+            segments: files.segments().len(),
+            complete: files.complete(),
+        })
+    }
+    /// The film time up to which media is produced. The read bank's lead,
+    /// the stall judgement's produced end, the segment log and Start's
+    /// eligibility all read this one figure.
+    pub(crate) fn end_ms(&self) -> f64 {
+        self.origin_ms as f64 + self.produced_ms
+    }
+    /// The produced range a viewer's position may be inside, as whole
+    /// milliseconds clamped at zero, for Status and control: `None` when
+    /// either bound is outside the wire's safe integers.
+    pub(crate) fn bounds_ms(&self) -> Option<(i64, i64)> {
+        const MAX_SAFE: i64 = 9_007_199_254_740_991;
+        if !(-MAX_SAFE..=MAX_SAFE).contains(&self.origin_ms)
+            || !self.produced_ms.is_finite()
+            || self.produced_ms < 0.0
+        {
+            return None;
+        }
+        let produced = self.produced_ms.floor();
+        if produced > MAX_SAFE as f64 {
+            return None;
+        }
+        let end = self
+            .origin_ms
+            .checked_add(produced as i64)
+            .filter(|end| *end <= MAX_SAFE)?;
+        Some((self.origin_ms.max(0), end.max(0)))
+    }
+}
+
+/// Whether a range can answer a Start that asked to begin at a film time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartWindow {
+    /// The request is inside the range, with the window ahead of it
+    /// produced, or the range is complete past it.
+    Eligible,
+    /// Not yet: more production may make it eligible.
+    NotYet,
+    /// The range ended before the requested time.
+    PastEnd,
+    /// A negative request or an empty window.
+    Invalid,
+}
+
+/// The Start rule: eligible once a committed segment exists, the produced
+/// end is past `requested_ms`, and `forward_ms` of media is produced beyond
+/// it, or the range is complete (a short tail needs no invented media).
+/// Pure: the same answer for the same facts, wherever they come from.
+pub(crate) fn start_window(
+    range: Option<ProducedRange>,
+    requested_ms: i64,
+    forward_ms: u64,
+) -> StartWindow {
+    if requested_ms < 0 || forward_ms == 0 {
+        return StartWindow::Invalid;
+    }
+    let Some(range) = range else {
+        return StartWindow::NotYet;
+    };
+    let end = range.end_ms();
+    if !end.is_finite() {
+        return StartWindow::NotYet;
+    }
+    let request = requested_ms as f64;
+    if range.segments != 0
+        && end > request
+        && (end - request >= forward_ms as f64 || range.complete)
+    {
+        return StartWindow::Eligible;
+    }
+    if range.complete {
+        StartWindow::PastEnd
+    } else {
+        StartWindow::NotYet
+    }
+}
+
+#[cfg(test)]
+mod start_window_tests {
+    use super::{start_window, ProducedRange, StartWindow};
+    fn range(origin_ms: i64, produced_ms: f64, complete: bool) -> Option<ProducedRange> {
+        Some(ProducedRange {
+            origin_ms,
+            produced_ms,
+            segments: usize::from(produced_ms > 0.0),
+            complete,
+        })
+    }
+    /// A resume at one hour lands up to 16 s before it; Start needs the
+    /// native window (48 s) past the resume, so 48 to 64 s of media
+    /// measured from the landing, never the hour itself.
+    #[test]
+    fn a_deep_resume_needs_its_window_from_the_landing() {
+        let (landing, resume, window) = (3_584_000, 3_600_000, 48_000);
+        assert_eq!(
+            start_window(range(landing, 63_999.0, false), resume, window),
+            StartWindow::NotYet
+        );
+        assert_eq!(
+            start_window(range(landing, 64_000.0, false), resume, window),
+            StartWindow::Eligible
+        );
+        // Measured from the head instead, the same media is never enough.
+        assert_eq!(
+            start_window(range(0, 64_000.0, false), resume, window),
+            StartWindow::NotYet
+        );
+    }
+    #[test]
+    fn a_complete_range_answers_its_tail_and_refuses_past_its_end() {
+        assert_eq!(
+            start_window(range(1_917, 2_083.0, true), 2_500, 48_000),
+            StartWindow::Eligible
+        );
+        assert_eq!(
+            start_window(range(1_917, 2_083.0, true), 4_000, 48_000),
+            StartWindow::PastEnd
+        );
+        assert_eq!(
+            start_window(range(1_917, 0.0, true), 1_917, 48_000),
+            StartWindow::PastEnd
+        );
+    }
+    #[test]
+    fn no_origin_no_segment_or_a_bad_request_is_never_eligible() {
+        assert_eq!(start_window(None, 0, 16_000), StartWindow::NotYet);
+        assert_eq!(
+            start_window(range(0, 0.0, false), 0, 16_000),
+            StartWindow::NotYet
+        );
+        assert_eq!(
+            start_window(range(0, f64::NAN, false), 0, 16_000),
+            StartWindow::NotYet
+        );
+        assert_eq!(
+            start_window(range(0, 20_000.0, false), -1, 16_000),
+            StartWindow::Invalid
+        );
+        assert_eq!(
+            start_window(range(0, 20_000.0, false), 0, 0),
+            StartWindow::Invalid
+        );
+        // A B-frame head's negative origin still starts at zero.
+        assert_eq!(
+            start_window(range(-83, 16_083.0, false), 0, 16_000),
+            StartWindow::Eligible
+        );
+    }
+}
+
 /// Whether a pipe event is the producer's progress: media its child
 /// delivered on the AV or canonical pipe. The clock pipe follows the media,
 /// stderr (the diagnostic pipe) carries warnings a stuck child can loop on,
@@ -187,6 +361,10 @@ pub(crate) struct CopyRangeProduction {
     stall: ProductionStall,
     seek_bootstrap: crate::source_input::SourceSeekBootstrap,
     wanted_ms: i64,
+    /// The playback output's decode clock at the playlist's start (its first
+    /// fragment's earliest decode time, as ticks and timescale), set with the
+    /// origin. A player places captions against this clock.
+    output_zero: std::sync::OnceLock<(u64, u32)>,
     /// The most this copy was charged. The charge itself belongs to the mux
     /// alone, so it returns to the pool the moment the mux is dropped, when
     /// `run` ends however it ends; the production only reads its peak.
@@ -234,6 +412,7 @@ impl CopyRangeProduction {
             outcome: Mutex::new(None),
             seek_bootstrap,
             wanted_ms: initial_anchor_ms,
+            output_zero: std::sync::OnceLock::new(),
             bank: AsyncMutex::new(ReadBank {
                 observer,
                 anchor_ms: initial_anchor_ms,
@@ -297,13 +476,8 @@ impl CopyRangeProduction {
                 && demand.render_state == crate::playback_control::RenderState::Rendering
         });
         let files = self.files.lock().await;
-        let lead = files.media_origin_ms().map(|origin| {
-            let milliseconds = files
-                .segments()
-                .iter()
-                .map(|segment| segment.seconds * 1000.0)
-                .sum::<f64>();
-            ((origin as f64 + milliseconds - position as f64)
+        let lead = ProducedRange::of(&files).map(|range| {
+            ((range.end_ms() - position as f64)
                 .floor()
                 .max(0.0)
                 .min(u64::MAX as f64)) as u64
@@ -345,20 +519,20 @@ impl CopyRangeProduction {
         bank.held = hold;
         Ok(())
     }
+    /// [`Self::output_zero`] in 90 kHz ticks, the clock a WebVTT
+    /// `X-TIMESTAMP-MAP` is written in; `None` until the origin is known.
+    pub(crate) fn output_zero_90khz(&self) -> Option<u64> {
+        let &(ticks, timescale) = self.output_zero.get()?;
+        let scaled = u128::from(ticks) * 90_000 / u128::from(timescale);
+        u64::try_from(scaled).ok()
+    }
     pub(crate) fn is_live(&self) -> bool {
         !self.stop.is_cancelled() && self.failed().is_none()
     }
     /// Mirror what `files` has committed for the stall judgement.
     fn record(&self, files: &CopyRangeFiles) {
         let committed = files.segments().len() + usize::from(files.canonical_init().is_some());
-        let produced_end_ms = files.media_origin_ms().map(|origin| {
-            let produced = files
-                .segments()
-                .iter()
-                .map(|segment| segment.seconds * 1000.0)
-                .sum::<f64>();
-            (origin as f64 + produced).floor() as i64
-        });
+        let produced_end_ms = ProducedRange::of(files).map(|range| range.end_ms().floor() as i64);
         self.stall
             .record(committed, files.complete(), produced_end_ms);
     }
@@ -449,42 +623,27 @@ impl CopyRangeProduction {
         Ok(result)
     }
     /// `forward_ms` comes from the existing transport/rate policy. The title
-    /// request is measured from the container format start, independently of
-    /// the signed AV presentation origin. A short EOF needs no invented media.
+    /// request is a film time from the container format start, as the
+    /// range's origin is ([`start_window`]). Returns the origin.
     pub(crate) async fn wait_eligible(
         &self,
         requested_ms: i64,
         forward_ms: u64,
         deadline: Instant,
     ) -> Result<i64, String> {
-        if requested_ms < 0 || forward_ms == 0 {
-            return Err("copy_range_start_invalid".into());
-        }
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             {
-                let files = self.files.lock().await;
-                if let Some(origin) = files.media_origin_ms() {
-                    let duration = files
-                        .segments()
-                        .iter()
-                        .map(|segment| segment.seconds)
-                        .sum::<f64>();
-                    if duration.is_finite() {
-                        let end = origin as f64 + duration * 1000.0;
-                        let request = requested_ms as f64;
-                        if !files.segments().is_empty()
-                            && end > request
-                            && (end - request >= forward_ms as f64 || files.complete())
-                        {
-                            return Ok(origin);
-                        }
-                        if files.complete() {
-                            return Err("copy_range_seek_past_end".into());
-                        }
+                let range = ProducedRange::of(&*self.files.lock().await);
+                match start_window(range, requested_ms, forward_ms) {
+                    StartWindow::Eligible => {
+                        return Ok(range.expect("an eligible range has an origin").origin_ms)
                     }
+                    StartWindow::PastEnd => return Err("copy_range_seek_past_end".into()),
+                    StartWindow::Invalid => return Err("copy_range_start_invalid".into()),
+                    StartWindow::NotYet => {}
                 }
             }
             if let Some(error) = self.failed() {
@@ -515,26 +674,27 @@ impl CopyRangeProduction {
                     canonical_dts,
                     av_dts,
                     timescale,
+                    av_start,
                 } => {
                     census.verify_seek_landing(first_packet, self.wanted_ms)?;
-                    files.set_origin(census.media_origin_ms(
+                    files.set_origin(census.range_origin_ms(
                         canonical_dts,
                         canonical_title_start,
                         av_dts,
                         timescale,
+                        av_start,
                     )?)?;
+                    if self.output_zero.set(av_start).is_err() {
+                        return Err("copy_init_contract_changed".into());
+                    }
                     self.seek_bootstrap.verified_landing();
                 }
                 CopyMuxEvent::Segment(output) => {
                     let index = output.segment.output_index;
                     let seconds = output.segment.seconds;
                     let bytes = output.segment.media.bytes.len() as u64;
-                    let media_start_ms = files.media_origin_ms().unwrap_or(0) as f64
-                        + files
-                            .segments()
-                            .iter()
-                            .map(|segment| segment.seconds * 1000.0)
-                            .sum::<f64>();
+                    let media_start_ms =
+                        ProducedRange::of(&files).map_or(0.0, |range| range.end_ms());
                     files.commit_segment(output, &self.stop).await?;
                     published = Some((
                         index,

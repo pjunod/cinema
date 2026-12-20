@@ -578,6 +578,18 @@ pub struct DolbyVisionFacts {
     /// Is there an RPU? Without one there is no Dolby Vision to preserve,
     /// whatever the container says.
     pub rpu_present: Option<bool>,
+    /// Were these RPUs found only in the stream's own pictures, with no
+    /// configuration record beside them?
+    ///
+    /// True only for a stream promoted from a verified packet sample
+    /// (`plurx_dv_packet_sample_v1` in its probe document, which both stores
+    /// project at load). A copy of such a stream hands a client no Dolby
+    /// Vision signalling at all, so routing must not count on one: a DV
+    /// decoder would read the base layer, and a non-DV decoder has no
+    /// configuration to reject. Not a column: the graft is the verified
+    /// observation, and it travels with the probe document.
+    #[serde(default)]
+    pub in_band_only: bool,
 }
 
 impl DolbyVisionFacts {
@@ -704,6 +716,11 @@ pub struct MediaFile {
     /// permissions keeps its size and mtime when the permissions are fixed, so
     /// nothing else would ever mark it as worth looking at again.
     pub probed: bool,
+    /// Measured same-program siblings among `audio_streams`, from the probe
+    /// document's equivalence graft, checked against these very streams
+    /// when the row was read. Empty proves nothing. Not public metadata.
+    #[serde(skip)]
+    pub audio_equivalence: Vec<crate::scan::audio_equivalence::AudioEquivalence>,
 }
 
 /// A provider subtitle belongs to one exact catalog source revision.
@@ -854,6 +871,14 @@ impl MediaFile {
     }
 
     /// Called once by storage decoders. Embedded ordinals remain unchanged.
+    /// Fills [`Self::audio_equivalence`] from the projected graft, against
+    /// the streams already read. A malformed or stale graft proves nothing.
+    pub(crate) fn with_audio_equivalence(mut self, graft: Option<&str>) -> Self {
+        self.audio_equivalence =
+            crate::scan::audio_equivalence::deliverable_from_graft(graft, &self.audio_streams);
+        self
+    }
+
     pub(crate) fn with_downloaded_subtitles(
         mut self,
         raw: &str,

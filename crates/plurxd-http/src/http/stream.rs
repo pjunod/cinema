@@ -10,8 +10,8 @@ use axum::Json;
 use plurx_core::domain::{ItemKind, MediaFile};
 use plurx_core::playback::{self, Decision};
 use plurx_core::tracks::{
-    is_bitmap_subtitle, is_native_text_subtitle, is_pgs_subtitle, is_text_subtitle,
-    prefers_original_audio, subtitle_kind, SubtitleKind,
+    is_bitmap_subtitle, is_native_text_subtitle, is_pgs_subtitle, is_text_subtitle, subtitle_kind,
+    SubtitleKind,
 };
 use serde::Deserialize;
 use std::path::Path;
@@ -575,13 +575,8 @@ fn apply_processed_hdr10(
 /// The audio track the server's language policy plays when the viewer chose
 /// none.
 fn policy_audio_index(file: &MediaFile, prefs: &plurx_core::tracks::LangPrefs) -> Option<i64> {
-    plurx_core::tracks::select_tracks(
-        &file.audio_streams,
-        &file.subtitle_streams,
-        prefers_original_audio(&file.audio_streams),
-        prefs,
-    )
-    .audio_index
+    plurx_core::tracks::select_tracks(&file.audio_streams, &file.subtitle_streams, prefs)
+        .audio_index
 }
 
 /// Whether a capability document limits decoder width or cadence, so the
@@ -642,6 +637,8 @@ fn capability_verdict(
         decision.convert_dolby_vision = false;
         decision.delivered_dynamic_range = "sdr";
         decision.delivered_dolby_vision_profile = None;
+        // A transcode answers HDR10+ carriage only once its session knows.
+        decision.delivered_hdr10plus = None;
         decision.reasons.push(
             "the coded profile, frame size or cadence is outside the current decoder claims"
                 .to_owned(),
@@ -1092,6 +1089,7 @@ fn apply_selected_subtitle(
     decision.transcode_audio = true;
     decision.preserve_dolby_vision = false;
     decision.delivered_dynamic_range = "sdr";
+    decision.delivered_hdr10plus = None;
     decision
         .reasons
         .push(format!("selected subtitle codec {codec} requires burn-in"));
@@ -1481,7 +1479,6 @@ async fn decision_for_file(
         user,
     )
     .await;
-    let prefer_original = prefers_original_audio(&file.audio_streams);
     let policy_audio = policy_audio_index(&file, &prefs);
     let selected_audio = effective_audio_selection(&file, q.audio, policy_audio)?;
     let selection_requested = q.audio.is_some() || q.subtitle.is_some();
@@ -1539,7 +1536,6 @@ async fn decision_for_file(
     let policy_subtitle = plurx_core::tracks::select_tracks_with(
         &container_audio_streams,
         &file.subtitle_streams,
-        prefer_original,
         &prefs,
         |track| {
             plurx_core::tracks::deliverable_as_default(
@@ -1681,6 +1677,7 @@ async fn decision_for_file(
         {
             decision.delivered_audio = plurx_core::playback::audio::resolve_program_audio(
                 &file.audio_streams,
+                &file.audio_equivalence,
                 selected_audio
                     .and_then(|index| {
                         file.audio_streams
@@ -1962,6 +1959,7 @@ async fn decision_for_file(
         file_id: id,
         vod_indexed,
         source: source_summary(&file, probe_json.as_deref()),
+        sent_stream: direct_sent_stream(id, &delivery),
         decision,
         play_url,
         delivery,
@@ -1981,6 +1979,16 @@ async fn decision_for_file(
         prior_kbps: candidate_prior.and_then(|prior| prior.sustained_kbps),
         prefer_segmented,
     })
+}
+
+/// Direct play's description: the original file, sent unchanged. Every other
+/// delivery waits for the session that will describe it.
+pub(crate) fn direct_sent_stream(
+    file_id: i64,
+    delivery: &DeliveryPlan,
+) -> Option<plurx_core::playback::sent_stream::SentStream> {
+    matches!(delivery, DeliveryPlan::Direct { .. })
+        .then(|| plurx_core::playback::sent_stream::SentStream::direct_file(file_id))
 }
 
 /// The container's own per-stream start-time story: audio start minus video
@@ -2161,6 +2169,15 @@ pub(crate) async fn subtitle_vtt_for_file_revision(
     )
     .await
     .map_err(|why| {
+        // No CPU thread came free in time: the track is fine, ask again.
+        if crate::subtitles::is_sidecar_pending_error(&why) {
+            return ApiError::TypedRetry {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "subtitle_pending",
+                message: why,
+                retry_after_seconds: super::hls::SIDECAR_PENDING_RETRY_AFTER_SECS,
+            };
+        }
         // Keep the endpoint's existing diagnostic while sharing the
         // extraction/cache implementation with text subtitle burns.
         tracing::warn!(file_id = id, index, "subtitle extraction failed: {why}");
@@ -2501,7 +2518,7 @@ fn remux_audio_index(
     if let Some(index) = audio_override.filter(|index| *index >= 0) {
         return index;
     }
-    plurx_core::tracks::select_tracks(audio, &[], prefers_original_audio(audio), prefs)
+    plurx_core::tracks::select_tracks(audio, &[], prefs)
         .audio_index
         .unwrap_or(0)
         .max(0)
@@ -2733,6 +2750,26 @@ async fn serve_stream_mp4(
         file.item_id,
         readrate,
     ));
+    let audio_delivery = (caps.achannels.is_some()
+        || caps
+            .caps_v2
+            .as_ref()
+            .is_some_and(|caps| !caps.audio_sinks.is_empty()))
+    .then_some(&served.delivered_audio);
+    if let Some((stream, _)) = tracked.as_ref() {
+        stream.describe(progressive_sent_stream(
+            &sid,
+            &file,
+            (
+                served.delivered_dynamic_range,
+                served.delivered_dolby_vision_profile,
+                served.delivered_hdr10plus,
+            ),
+            audio_delivery,
+            served.transcode_audio,
+            audio,
+        ));
+    }
     #[cfg(windows)]
     let source = crate::fragment_index_cluster::open_source_fence(&file, None)
         .await
@@ -2749,12 +2786,7 @@ async fn serve_stream_mp4(
             uuid::Uuid::new_v4(),
             plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Transfer,
         ),
-        audio_delivery: (caps.achannels.is_some()
-            || caps
-                .caps_v2
-                .as_ref()
-                .is_some_and(|caps| !caps.audio_sinks.is_empty()))
-        .then_some(&served.delivered_audio),
+        audio_delivery,
         path: &remux_path,
         #[cfg(windows)]
         source: &source.handle,
@@ -4022,6 +4054,86 @@ fn progressive_audio_args(transcode_audio: bool) -> &'static [&'static str] {
     } else {
         &["-c:a", "copy"]
     }
+}
+
+/// The untyped AAC fallback [`progressive_audio_args`] encodes, as the plan
+/// reports it.
+const PROGRESSIVE_AAC_CHANNELS: u32 = 2;
+const PROGRESSIVE_AAC_BITRATE_BPS: u64 = 256_000;
+
+/// What a progressive remux sends, decided by the same inputs as its ffmpeg
+/// arguments in [`remux`]: the video is always copied, and the audio follows
+/// the typed delivery when there is one, else the AAC fallback or a copy.
+///
+/// `video_signalling` is the decision's `delivered_dynamic_range`,
+/// `delivered_dolby_vision_profile` and `delivered_hdr10plus`: the copy's
+/// bitstream filter keeps, strips or converts Dolby Vision on that decision,
+/// and keeps the title's HDR10+, so the copy reports them.
+fn progressive_sent_stream(
+    stream_id: &str,
+    media: &MediaFile,
+    video_signalling: (
+        &str,
+        Option<u8>,
+        Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered>,
+    ),
+    audio_delivery: Option<&plurx_core::playback::audio::AudioDelivery>,
+    transcode_audio: bool,
+    audio_index: i64,
+) -> plurx_core::playback::sent_stream::SentStream {
+    use plurx_core::playback::sent_stream::{
+        Packaging, Reading, SentAudio, SentContainer, SentSessionKind, SentStream, SentVideo,
+        TrackAction,
+    };
+    let mut sent = SentStream::new(
+        SentSessionKind::Progressive,
+        stream_id,
+        Packaging::Progressive,
+    );
+    sent.container = Some(Reading::planned(SentContainer::Fmp4));
+    sent.video = media
+        .video_codec
+        .as_ref()
+        .filter(|codec| !codec.is_empty())
+        .map(|_| {
+            let (range, profile, hdr10plus) = video_signalling;
+            SentVideo::planned_copy(range, profile, hdr10plus)
+        });
+    let language_of = |index: i64| {
+        media
+            .audio_streams
+            .iter()
+            .find(|stream| stream.index == index)
+            .and_then(|stream| stream.language.clone())
+    };
+    // The remux maps `a:N?`: a stream the file does not have maps nothing,
+    // and ffmpeg sends no audio at all.
+    let mapped = audio_delivery
+        .and_then(|delivery| delivery.source_index)
+        .unwrap_or(audio_index);
+    sent.audio = if !media
+        .audio_streams
+        .iter()
+        .any(|stream| stream.index == mapped)
+    {
+        None
+    } else if let Some(delivery) = audio_delivery {
+        SentAudio::planned_from_delivery(delivery, Some(audio_index), language_of)
+    } else {
+        let mut audio = if transcode_audio {
+            SentAudio {
+                codec: Some(Reading::planned("aac".to_owned())),
+                channels: Some(Reading::planned(PROGRESSIVE_AAC_CHANNELS)),
+                bitrate_bps: Some(Reading::planned(PROGRESSIVE_AAC_BITRATE_BPS)),
+                ..SentAudio::action(Reading::planned(TrackAction::Encode))
+            }
+        } else {
+            SentAudio::action(Reading::planned(TrackAction::Copy))
+        };
+        audio.set_track(Some(audio_index), language_of);
+        Some(audio)
+    };
+    sent
 }
 
 /// The candidate `/decision` names for Auto. A transcode takes the shared

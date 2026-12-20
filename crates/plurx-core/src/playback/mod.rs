@@ -26,6 +26,8 @@ pub mod hdr10plus_rows;
 pub mod hdr_devices;
 pub mod intent;
 pub mod picture;
+pub mod sent_stream;
+pub mod subtitle_timing;
 use crate::transcode::OutputGrade;
 pub use audio::{resolve_audio, AudioAction, AudioDelivery, AudioRoute, AudioSink, DownmixMatrix};
 pub use caps::{
@@ -277,13 +279,17 @@ impl DeviceProfile {
         };
         // A sink that lists no rates is the flat `achannels` ceiling: no
         // decoder or route evidence beyond a channel count.
-        if sink.sample_rates_hz.is_empty() {
+        if sink.limits.is_some() {
+            return sink.source_path(stream).is_some();
+        }
+        if sink.evidence.is_none() && sink.sample_rates_hz.is_empty() {
             return self.allows_audio(&stream.codec) && channels <= sink.max_channels;
         }
         if self.claimed_audio_decoders.contains(&codec) && sink.decoder_takes(channels) {
             return true;
         }
         sink.passthrough
+            && sink.generic_receiver_accepts(stream)
             && channels <= sink.max_channels
             && stream.sample_rate.is_some_and(|rate| {
                 u32::try_from(rate)
@@ -413,7 +419,15 @@ impl DeviceProfile {
     /// asked for; everything else is routed by `dv_handling` to the conversion
     /// where this node can build one, and to the compatible base layer or a
     /// re-encode where it cannot — all of which decode.
+    ///
+    /// A source whose RPUs were found only in its pictures, with no
+    /// configuration record, is never decoded *as Dolby Vision* by a copy:
+    /// the copy carries no signalling for a decoder to act on, and a Profile 5
+    /// base read without its RPUs is the wrong picture.
     pub fn decodes_dolby_vision_as_copied(&self, file: &MediaFile) -> bool {
+        if dolby_vision_in_band_only(file) {
+            return false;
+        }
         if dolby_vision_is_dual_layer(file) {
             return self.enumerates_dolby_vision_profile(file);
         }
@@ -788,6 +802,14 @@ pub struct Decision {
     /// carries no Dolby Vision at all, which is not the same as unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_dolby_vision_profile: Option<u8>,
+    /// Whether the delivered bytes carry HDR10+ dynamic metadata — see
+    /// [`delivered_hdr10plus`]. The sibling of the profile above: HDR10+ is
+    /// an attribute of an `"hdr10"` delivery, not a grade of its own, so the
+    /// grade stays the control token every client branches on and this says
+    /// what a label adds to it. Absent when no HDR10+ is involved or a
+    /// re-encode's carriage is not known until its session starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_hdr10plus: Option<hdr10plus_rows::Hdr10PlusDelivered>,
     /// The grade a re-encode would target. Meaningless for direct play and
     /// remux, where nothing is encoded — [`OutputGrade::Sdr`] there, which is
     /// what every method answered before M5.
@@ -874,7 +896,13 @@ fn evaluate(file: &MediaFile, profile: &DeviceProfile) -> (Checks, Vec<String>) 
     // negotiated is excused. Plain HDR10/HLG still needs `supports_hdr`, and
     // a client that never claimed DV (or claimed other profiles) still
     // tone-maps, so an SDR-only client cannot be handed HDR by this.
-    let dolby_vision_claimed = is_dolby_vision(file) && profile.allows_dolby_vision(file);
+    //
+    // An in-band-only source is not claimed by anyone: a copy of it is its
+    // base layer, so the base layer's own HDR has to be presentable, and the
+    // DV copy-remux normalization has nothing to normalize.
+    let dolby_vision_claimed = is_dolby_vision(file)
+        && !dolby_vision_in_band_only(file)
+        && profile.allows_dolby_vision(file);
     let hdr_ok = file.hdr.is_none() || profile.supports_hdr || dolby_vision_claimed;
     if !hdr_ok {
         reasons.push(format!(
@@ -911,7 +939,15 @@ fn evaluate(file: &MediaFile, profile: &DeviceProfile) -> (Checks, Vec<String>) 
         let codec = audio_stream
             .map(|stream| stream.codec.as_str())
             .unwrap_or("unknown");
-        reasons.push(if profile.allows_audio(codec) {
+        let rejection = audio_stream.and_then(|stream| {
+            profile
+                .audio_sink_claims
+                .get(&codec.to_ascii_lowercase())?
+                .rejection(stream)
+        });
+        reasons.push(if let Some(reason) = rejection {
+            format!("audio {codec}: {reason}")
+        } else if profile.allows_audio(codec) {
             format!("audio layout for {codec} exceeds the current sink")
         } else {
             // Keep the established reason byte-for-byte for existing clients
@@ -950,6 +986,7 @@ pub fn resolve_audio_for_method(
     }
     audio::resolve_program_audio(
         &file.audio_streams,
+        &file.audio_equivalence,
         selected,
         profile,
         if method == PlaybackMethod::Transcode {
@@ -995,8 +1032,9 @@ fn progressive_hevc_normalization_reason(file: &MediaFile) -> String {
     }
 }
 
-/// Is this source Dolby Vision — i.e. does it carry a DV configuration a
-/// player either understands or chokes on?
+/// Is this source Dolby Vision — i.e. does it carry Dolby Vision RPUs,
+/// declared by a configuration record a player either understands or chokes
+/// on, or found in its own pictures ([`dolby_vision_in_band_only`])?
 pub fn is_dolby_vision(file: &MediaFile) -> bool {
     file.hdr.as_deref() == Some("dolby_vision")
 }
@@ -1100,10 +1138,35 @@ pub fn delivered_dynamic_range(
         }
         Some("hdr10") => "hdr10",
         Some("hlg") => "hlg",
-        // An SDR source, an HDR flavour nothing downstream distinguishes
-        // (HDR10+ probes as "hdr10"), or a file nobody ever probed.
+        // An SDR source, or a file nobody ever probed. (HDR10+ probes as
+        // "hdr10": its dynamic metadata is `delivered_hdr10plus`, not a grade.)
         _ => "sdr",
     }
+}
+
+/// The scan found HDR10+ (SMPTE ST 2094-40) dynamic metadata in the title's
+/// pictures. The grade column says `"hdr10"` for such a title; the scan's
+/// label is the fact that separates the two.
+pub fn is_hdr10plus(file: &MediaFile) -> bool {
+    file.hdr_format.as_deref() == Some("HDR10+")
+}
+
+/// The decision's `delivered_hdr10plus`: what a copy, remux or direct play
+/// does with the title's HDR10+, which is to keep it — the pictures go out
+/// unchanged. A transcode answers nothing here: whether its encoding carries
+/// or generates the metadata is a fact of the session it starts, whose start
+/// response answers it ([`hdr10plus_rows::delivered_hdr10plus`]).
+pub fn delivered_hdr10plus(
+    file: &MediaFile,
+    method: PlaybackMethod,
+) -> Option<hdr10plus_rows::Hdr10PlusDelivered> {
+    if method == PlaybackMethod::Transcode {
+        return None;
+    }
+    hdr10plus_rows::delivered_hdr10plus(
+        is_hdr10plus(file),
+        hdr10plus_rows::Hdr10PlusDelivery::Copied,
+    )
 }
 
 /// The Dolby Vision profile the delivered *bytes* carry, when they carry any.
@@ -1225,6 +1288,17 @@ pub fn dolby_vision_is_dual_layer(file: &MediaFile) -> bool {
 /// to; SDR and none are not — which is exactly what the label's
 /// "(HDR10-compatible)" and "(HLG-compatible)" markers were derived from, so
 /// the column and the fallback answer the same question from the same fact.
+/// Was this source's Dolby Vision found only in its pictures, with no
+/// configuration record for a copy to hand over?
+///
+/// Such a stream reaches every client as its base layer: a decoder without
+/// Dolby Vision ignores the RPU NAL units and has no configuration to
+/// reject, and one with Dolby Vision is told nothing that would make it read
+/// them.
+pub fn dolby_vision_in_band_only(file: &MediaFile) -> bool {
+    is_dolby_vision(file) && file.dolby_vision.in_band_only
+}
+
 fn has_compatible_dv_base(file: &MediaFile) -> bool {
     if let Some(compat) = file.dolby_vision.bl_compat_id {
         return matches!(compat, 1 | 4 | 6);
@@ -1374,7 +1448,11 @@ fn dv_handling(
     node: &RenderCaps,
     target: OutputGrade,
 ) -> DvHandling {
-    if !is_dolby_vision(file) || profile.decodes_dolby_vision_as_copied(file) {
+    if !is_dolby_vision(file)
+        || profile.decodes_dolby_vision_as_copied(file)
+        // Nothing to strip: the compatible base is what every client decodes.
+        || (dolby_vision_in_band_only(file) && has_compatible_dv_base(file))
+    {
         DvHandling::None
     } else if dolby_vision_converts_to_p81(file, profile, node) {
         DvHandling::Convert
@@ -1613,6 +1691,7 @@ pub fn decide(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> D
             preserve_dolby_vision && method != PlaybackMethod::Transcode,
             convert_dolby_vision,
         ),
+        delivered_hdr10plus: delivered_hdr10plus(file, method),
         transcode_grade,
     }
 }
@@ -1658,6 +1737,7 @@ pub fn decide_forced(
                     grade,
                 ),
                 delivered_dolby_vision_profile: None,
+                delivered_hdr10plus: None,
                 transcode_grade: grade,
             }
         }
@@ -1729,6 +1809,7 @@ pub fn decide_forced(
                     preserve_dolby_vision,
                     convert_dolby_vision,
                 ),
+                delivered_hdr10plus: delivered_hdr10plus(file, method),
                 transcode_grade: OutputGrade::Sdr,
             }
         }

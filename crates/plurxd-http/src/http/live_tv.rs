@@ -2122,7 +2122,8 @@ fn sanitize_public_error(message: &str) -> String {
 /// starts here (cluster facade, `Purpose::Voters`).
 async fn voters(
     state: &AppState,
-) -> Result<Vec<plurx_core::cluster::membership::ActivityPeer>, crate::cluster::ClusterError> {
+) -> Result<Vec<plurx_core::cluster::membership_types::ActivityPeer>, crate::cluster::ClusterError>
+{
     Ok(state
         .cluster
         .peers(crate::cluster::Purpose::Voters)
@@ -2159,7 +2160,9 @@ async fn owner_from_roster(
 /// with an HTTP base — the rule `relay_guide` resolves the owner by, so a
 /// voter with no HTTP row cannot spend one of the three attempts. (The
 /// directory never names this node, so no self filter is needed.)
-fn guide_relay_candidates(peers: &[plurx_core::cluster::membership::ActivityPeer]) -> Vec<String> {
+fn guide_relay_candidates(
+    peers: &[plurx_core::cluster::membership_types::ActivityPeer],
+) -> Vec<String> {
     peers
         .iter()
         .filter(|peer| peer.reachable && peer.http_base.is_some())
@@ -2170,7 +2173,7 @@ fn guide_relay_candidates(peers: &[plurx_core::cluster::membership::ActivityPeer
 
 /// Channel-worker candidates after this node: reachable with an HTTP base,
 /// by node id.
-fn worker_candidates(peers: &[plurx_core::cluster::membership::ActivityPeer]) -> Vec<String> {
+fn worker_candidates(peers: &[plurx_core::cluster::membership_types::ActivityPeer]) -> Vec<String> {
     let mut nodes = peers
         .iter()
         .filter(|peer| peer.reachable && peer.http_base.is_some())
@@ -2182,7 +2185,9 @@ fn worker_candidates(peers: &[plurx_core::cluster::membership::ActivityPeer]) ->
 
 /// Tuner-snapshot candidates after this node: reachable with an HTTP base,
 /// in Raft order.
-fn snapshot_candidates(peers: &[plurx_core::cluster::membership::ActivityPeer]) -> Vec<String> {
+fn snapshot_candidates(
+    peers: &[plurx_core::cluster::membership_types::ActivityPeer],
+) -> Vec<String> {
     peers
         .iter()
         .filter(|peer| peer.reachable && peer.http_base.is_some())
@@ -2192,7 +2197,7 @@ fn snapshot_candidates(peers: &[plurx_core::cluster::membership::ActivityPeer]) 
 
 #[cfg(test)]
 mod tests {
-    use plurx_core::cluster::membership::ActivityPeer;
+    use plurx_core::cluster::membership_types::ActivityPeer;
 
     /// A fixed voter roster in Raft order, as the directory returns it:
     /// every state a Live TV filter distinguishes.
@@ -2540,7 +2545,7 @@ mod tests {
             let answer = owner_from_roster("owner-a", async {
                 lookups.fetch_add(1, Ordering::Relaxed);
                 Ok(crate::cluster::Peers::for_test(vec![
-                    plurx_core::cluster::membership::ActivityPeer {
+                    plurx_core::cluster::membership_types::ActivityPeer {
                         node_id: "owner-a".into(),
                         raft_id: 1,
                         reachable: true,
@@ -2558,7 +2563,7 @@ mod tests {
     #[tokio::test]
     async fn owner_lookup_observes_removal_and_reachability_and_never_another_identity() {
         let row = |id: &str, reachable, base: Option<&str>| {
-            plurx_core::cluster::membership::ActivityPeer {
+            plurx_core::cluster::membership_types::ActivityPeer {
                 node_id: id.into(),
                 raft_id: 1,
                 reachable,
@@ -2609,7 +2614,7 @@ mod tests {
         .is_err());
         let answer = owner_from_roster("owner-a", async {
             Ok(crate::cluster::Peers::for_test(vec![
-                plurx_core::cluster::membership::ActivityPeer {
+                plurx_core::cluster::membership_types::ActivityPeer {
                     node_id: "owner-a".into(),
                     raft_id: 1,
                     reachable: true,

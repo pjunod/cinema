@@ -15,6 +15,12 @@ pub const RECEIVER_HEADER_VALUE: &str = "bounded-range-v1";
 /// Start it would refuse.
 pub const DOLBY_VISION_RECEIVER_HEADER: &str = "x-plurx-receiver-dynamic-range";
 pub const DOLBY_VISION_RECEIVER_HEADER_VALUE: &str = "dolby-vision-v1";
+/// A receiver that reads the failing `stage` of a typed Start refusal says
+/// so with this header. Today's receivers decode a refusal body strictly
+/// (`code` and `message` only), so a Source adds `stage` only for a receiver
+/// that affirms it; an older receiver never sends it.
+pub const START_REFUSAL_RECEIVER_HEADER: &str = "x-plurx-receiver-start-refusal";
+pub const START_REFUSAL_RECEIVER_HEADER_VALUE: &str = "stage-v1";
 pub const SPLIT_RECEIVER_HEADER: &str = "x-plurx-receiver-hls";
 pub const SPLIT_RECEIVER_HEADER_VALUE: &str = plurx_core::playback::HLS_SPLIT_AV_TRANSPORT;
 

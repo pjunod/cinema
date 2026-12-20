@@ -12,15 +12,14 @@ use super::hiqlite::{
 };
 use super::offload::MARK_KEPT_PREDICATE;
 use super::{
-    directory_matches_movie_path, directory_matches_show_path, directory_path_bounds,
-    item_sort_order_by, normalized_directory, show_directory_identity, show_directory_path_bounds,
-    ArtworkInventoryItem, ArtworkRepairFence, BoundedPlaybackPlanningSnapshot,
-    IdentityRepairBlocker, IdentityRepairFile, IdentityRepairItem, IdentityRepairSnapshot,
-    IdentityRepairWatch, MediaStore, MissingFieldOrder, MissingVideoCodecTag, ProgressRails,
-    ReconcileOutcome, RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, WatchStore,
-    WatchSummary, IDENTITY_REPAIR_EPISODES_MAX, IDENTITY_REPAIR_FILES_MAX,
-    IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX, IDENTITY_REPAIR_SHOWS_MIN,
-    IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
+    directory_family_identity, directory_family_path_bounds, directory_matches_movie_path,
+    directory_matches_show_path, item_sort_order_by, normalized_directory, ArtworkInventoryItem,
+    ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, IdentityRepairBlocker, IdentityRepairFile,
+    IdentityRepairItem, IdentityRepairSnapshot, IdentityRepairWatch, MediaStore, MissingFieldOrder,
+    MissingVideoCodecTag, ProgressRails, ReconcileOutcome, RootFingerprintStatus,
+    RootRemovalOutcome, SeriesHintOutcome, WatchStore, WatchSummary, IDENTITY_REPAIR_EPISODES_MAX,
+    IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX,
+    IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
 };
 use crate::domain::DolbyVisionFacts;
 use crate::domain::{
@@ -465,7 +464,11 @@ const FILE_COLS: &str = concat!(
      dv_profile, dv_level, dv_bl_compat_id, dv_el_present, dv_rpu_present, \
      (probe_json IS NOT NULL) AS probed, video_codec_tag, field_order, \
      max_cll, max_fall, mastering_max_luminance, luminance_source, ",
-    super::downloaded_subtitles::file_track_projection!()
+    crate::scan::audio_equivalence::file_graft_projection!(),
+    ", ",
+    super::downloaded_subtitles::file_track_projection!(),
+    ", ",
+    crate::scan::probe::file_in_band_projection!()
 );
 
 fn planning_snapshot_from_rows(
@@ -559,6 +562,8 @@ struct FileRow {
     max_fall: Option<i64>,
     mastering_max_luminance: Option<i64>,
     luminance_source: Option<String>,
+    audio_equivalence: Option<String>,
+    dv_in_band_only: Option<i64>,
 }
 
 impl From<&mut Row<'_>> for FileRow {
@@ -596,6 +601,8 @@ impl From<&mut Row<'_>> for FileRow {
             max_fall: row.get("max_fall"),
             mastering_max_luminance: row.get("mastering_max_luminance"),
             luminance_source: row.get("luminance_source"),
+            audio_equivalence: row.get("audio_equivalence"),
+            dv_in_band_only: row.get("dv_in_band_only"),
         }
     }
 }
@@ -636,12 +643,15 @@ impl TryFrom<FileRow> for MediaFile {
                 bl_compat_id: row.dv_bl_compat_id,
                 el_present: row.dv_el_present.map(|value| value != 0),
                 rpu_present: row.dv_rpu_present.map(|value| value != 0),
+                in_band_only: row.dv_in_band_only.unwrap_or(0) != 0,
             },
             max_cll: row.max_cll,
             max_fall: row.max_fall,
             mastering_max_luminance: row.mastering_max_luminance,
             luminance_source: row.luminance_source,
+            audio_equivalence: Vec::new(),
         }
+        .with_audio_equivalence(row.audio_equivalence.as_deref())
         .with_downloaded_subtitles(&row.downloaded_subtitles)
         .map_err(database_error)
     }
@@ -1814,7 +1824,7 @@ impl MediaStore for HiqliteAuthStore {
                     })
                     .ok()
                     .and_then(|parsed| parsed.source_directory)
-                    .map(|path| show_directory_identity(&path.to_string_lossy()))
+                    .map(|path| directory_family_identity(&path.to_string_lossy()))
             })
             .collect::<Vec<_>>();
         directories.sort();
@@ -1822,7 +1832,7 @@ impl MediaStore for HiqliteAuthStore {
         let mut directory_owner_ids = Vec::new();
         let mut directory_guard_rows = Vec::new();
         for directory in &directories {
-            let (lower, upper) = show_directory_path_bounds(directory)?;
+            let (lower, upper) = directory_family_path_bounds(directory)?;
             let owners = self
                 .client()
                 .query_consistent_map::<IdentityRepairOwnerRow, _>("identity_repair_snapshot", 
@@ -2197,8 +2207,9 @@ impl MediaStore for HiqliteAuthStore {
         library_id: i64,
         directory: &str,
     ) -> Result<Vec<Item>, StoreError> {
-        let directory = normalized_directory(directory)?;
-        let (lower, upper) = directory_path_bounds(directory)?;
+        let directory = directory_family_identity(normalized_directory(directory)?);
+        let directory = directory.as_str();
+        let (lower, upper) = directory_family_path_bounds(directory)?;
         let item_columns = item_cols("movie");
         let rows = self
             .client()
@@ -2284,7 +2295,7 @@ impl MediaStore for HiqliteAuthStore {
         season_number: i32,
     ) -> Result<Vec<Item>, StoreError> {
         let directory = normalized_directory(directory)?;
-        let (lower, upper) = show_directory_path_bounds(directory)?;
+        let (lower, upper) = directory_family_path_bounds(directory)?;
         let item_columns = item_cols("show");
         let rows = self
             .client()
@@ -4464,6 +4475,34 @@ impl MediaStore for HiqliteAuthStore {
             .await
             .map_err(database_error)?;
         Ok(changed == 1)
+    }
+
+    async fn files_missing_audio_equivalence(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaFile>, StoreError> {
+        // A local replica read: it only picks candidates. The publication is
+        // fenced on the source and on the record still being needed.
+        files(
+            self.client()
+                .query_map::<FileRow, _>(
+                    "files_missing_audio_equivalence",
+                    format!(
+                        "SELECT {FILE_COLS} FROM files \
+                          WHERE probe_json IS NOT NULL AND {needs} \
+                            AND id > $1 \
+                          ORDER BY id LIMIT $2",
+                        needs = crate::scan::audio_equivalence::needs_measure_sql!(
+                            "probe_json",
+                            "audio_streams"
+                        ),
+                    ),
+                    params!(after_id, limit.max(0)),
+                )
+                .await
+                .map_err(database_error)?,
+        )
     }
 
     async fn files_missing_dv_levels(

@@ -467,6 +467,19 @@ pub(super) fn register_test_preparation(
     cancelled
 }
 
+/// Mark a registered test preparation as a verified FEL upgrade, the flag
+/// `stage_prepared_successor_with_delivery_as` sets for FEL into Profile 8.
+#[cfg(test)]
+pub(super) fn mark_test_preparation_verified_fel(staged_incarnation_id: &str) {
+    if let Some(active) = active_prepared_successors()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(staged_incarnation_id)
+    {
+        active.verified_fel_upgrade = true;
+    }
+}
+
 fn arm_preparation_foreground_watch(active: ActivePreparedSuccessor) {
     tokio::spawn(async move {
         let mut reported_cached_contention = false;
@@ -583,8 +596,9 @@ impl ActivePreparedSuccessor {
             && preparation.owner_node_id == route.owner_node_id
             && self.owner_epoch == route.owner_epoch
             && preparation.playback_id == route.playback_id
-            && preparation.recipe_json == route.recipe_json
-            && preparation.response_json == route.response_json
+            // A primed successor's capture seals before it is offered, which
+            // rewrites both values; the sealed row is still this stage's own.
+            && plurx_core::store::PreparedOutputSeal::reserved_json_matches(preparation, route)
     }
 }
 
@@ -1434,6 +1448,7 @@ pub(super) fn preserve_prepared_audio(
             .or_else(|| source.audio_streams.first());
         candidate.audio_delivery = Some(plurx_core::playback::audio::resolve_program_audio(
             &source.audio_streams,
+            &source.audio_equivalence,
             selected,
             &claim.profile(),
             if full_encode {
@@ -1448,24 +1463,19 @@ pub(super) fn preserve_prepared_audio(
             candidate.audio_offset_ms,
         ));
     }
-    // Compare what the incumbent's playlist told the client's audio decoder,
-    // not the encoder's bytes. A full-encode VOD successor can never copy
-    // audio, so a byte comparison refused every Original→rung switch from a
-    // copy session even when both deliver stereo AAC. The splice is a
-    // discontinuity; only a codec or channel-count change is unsafe there.
-    if candidate
-        .audio_delivery
-        .as_ref()
-        .and_then(|audio| audio.presentation_identity())
-        != predecessor
-            .audio_delivery
-            .as_ref()
-            .and_then(|audio| audio.presentation_identity())
-    {
+    // An encoded parent can project a separately indexed source copy.
+    // Compare the reserved presentation and keep the paired producer intact.
+    if !plurx_core::playback::audio::AudioDelivery::splice_compatible(
+        predecessor.audio_delivery.as_ref(),
+        predecessor.audio_index,
+        candidate.prepared_audio_delivery(source).as_ref(),
+        candidate.audio_index,
+        &source.audio_streams,
+    ) {
         return Err(ApiError::typed(
             StatusCode::UNPROCESSABLE_ENTITY,
             "prepared_output_unsupported",
-            "the audio codec or channel count changed; reopen instead of switching a prepared successor",
+            "the audio decoder configuration changed; reopen instead of switching a prepared successor",
         ));
     }
     if let (crate::transcode::SessionKind::Copy { aac, .. }, Some(audio)) =
@@ -2910,6 +2920,7 @@ pub(super) enum PreparationStageRefusal {
     RelocationSuperseded,
     NoLocalWorkerGate,
     SourceUnavailable,
+    AudioConfigurationChanged,
     RefitUnavailable,
     PrincipalUnsupported,
     RollingRemoteOwner,
@@ -3270,6 +3281,21 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             .as_ref()
             .is_some_and(crate::transcode::VodCopyLayout::pending)
     {
+        if matches!(
+            staged_request.vod_copy_layout,
+            Some(crate::transcode::VodCopyLayout::PendingEncodedV1)
+        ) && !plurx_core::playback::audio::AudioDelivery::splice_compatible(
+            predecessor.request.audio_delivery.as_ref(),
+            predecessor.request.audio_index,
+            staged_request.audio_delivery.as_ref(),
+            staged_request.audio_index,
+            &source.audio_streams,
+        ) {
+            return PreparationStageOutcome::refused(
+                session_id,
+                PreparationStageRefusal::AudioConfigurationChanged,
+            );
+        }
         staged_request.split_audio = false;
         staged_request.vod_copy_layout = None;
     }
@@ -3428,8 +3454,8 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
     };
     // A staged copy keeps the file's HDR10+; a staged re-encode's encoding is
     // not built yet, so whether it carries it is unknown and it has no row.
-    let hdr10plus = grade.and_then(|grade| {
-        super::create::session_hdr10plus_rows(
+    let (hdr10plus, delivered_hdr10plus) = grade.map_or((None, None), |grade| {
+        super::create::session_hdr10plus(
             Some(source),
             &staged_request.kind,
             grade,
@@ -3449,7 +3475,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         enhancement,
         effective_processing: None,
         measured_candidate_outputs: None,
-        delivered_audio: staged_request.audio_delivery.clone(),
+        delivered_audio: staged_request.prepared_audio_delivery(source),
         quality_catalog_status: candidate.quality_catalog.as_ref().map(
             |catalog| serde_json::json!({"complete": catalog.complete, "causes": catalog.causes}),
         ),
@@ -3510,6 +3536,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         prior_kbps: None,
         delivered_dynamic_range: delivered_dynamic_range.map(str::to_owned),
         delivered_dolby_vision_profile,
+        delivered_hdr10plus,
         control: crate::playback_control::ControlBootstrap::new(
             &staged_session_id,
             &staged_incarnation_id,
@@ -3560,6 +3587,28 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         );
     }
     if captures_output {
+        // The independent copy can fail packet verification or admission.
+        // Reserve the exact paired answer as an alternative only when its
+        // decoder configuration also matches the incumbent.
+        if matches!(
+            staged_request.vod_copy_layout,
+            Some(crate::transcode::VodCopyLayout::PendingEncodedV1)
+        ) && staged_request
+            .audio_delivery
+            .as_ref()
+            .is_some_and(|audio| audio.transcodes())
+            && response_value["delivered_audio"]["action"]["kind"] == "copy"
+            && plurx_core::playback::audio::AudioDelivery::splice_compatible(
+                predecessor.request.audio_delivery.as_ref(),
+                predecessor.request.audio_index,
+                staged_request.audio_delivery.as_ref(),
+                staged_request.audio_index,
+                &source.audio_streams,
+            )
+        {
+            response_value["prepared_paired_audio"] =
+                serde_json::json!(staged_request.audio_delivery);
+        }
         response_value
             .as_object_mut()
             .expect("StartResponse object")
@@ -3873,39 +3922,58 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             && single_variant
             && processing.is_some_and(|delivery| delivery.may_wait_for_private_runway)
         {
-            let runway = async {
+            use super::processed_upgrade::{
+                android_fel_minimum_runway, android_fel_offer_interval, SUCCESSOR_MAX_HEAD_START_MS,
+            };
+
+            let runway = tokio::select! {
+                biased;
+                () = active.cancelled.cancelled() => return PreparationStageOutcome::cancelled(
+                    session_id, PreparationStageCancellation::PrimeReadiness),
+                runway = tokio::time::timeout_at(
+                    prime_deadline.into(),
+                    state.transcode.prepared_vod_runway(&preparation),
+                ) => runway.ok().flatten(),
+            };
+            let Some(runway) = runway else {
+                return PreparationStageOutcome::refused(
+                    session_id,
+                    PreparationStageRefusal::AndroidFelRunwayUnavailable,
+                );
+            };
+            let fill = async {
                 loop {
-                    if let Some(viewer_ms) = state
+                    let viewer = state
                         .transcode
                         .session_playhead_estimate_ms(session_id)
-                        .await
-                    {
-                        if viewer_ms
-                            > resume_ms.saturating_add(
-                                super::processed_upgrade::SUCCESSOR_MAX_HEAD_START_MS,
-                            )
-                        {
-                            return false;
-                        }
-                        if let Some(interval) = super::processed_upgrade::android_fel_offer_interval(
-                            viewer_ms, resume_ms,
-                        ) {
-                            if state
-                                .transcode
-                                .prepared_vod_interval_is_ready(&preparation, interval)
-                                .await
-                            {
-                                return true;
-                            }
-                        }
+                        .await;
+                    if viewer.is_some_and(|ms| {
+                        ms > resume_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS)
+                    }) {
+                        return false;
+                    }
+                    let offer = viewer.and_then(|ms| android_fel_offer_interval(ms, resume_ms));
+                    let in_offer_window = offer.is_some();
+                    let interval = offer.unwrap_or_else(|| android_fel_minimum_runway(resume_ms));
+                    if runway.prepare(interval).await && in_offer_window {
+                        return true;
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             };
             let ready = tokio::select! {
                 biased;
-                () = active.cancelled.cancelled() => return PreparationStageOutcome::cancelled(session_id, PreparationStageCancellation::PrimeReadiness),
-                ready = tokio::time::timeout_at(prime_deadline.into(), runway) => ready.unwrap_or(false),
+                () = active.cancelled.cancelled() => None,
+                ready = tokio::time::timeout_at(prime_deadline.into(), fill) => Some(ready.unwrap_or(false)),
+            };
+            // Readiness retires the frontier. On failure or cancellation the
+            // reservation guard shuts down this exact owner. Keep that cleanup
+            // outside the request's bounded wait.
+            let Some(ready) = ready else {
+                return PreparationStageOutcome::cancelled(
+                    session_id,
+                    PreparationStageCancellation::PrimeReadiness,
+                );
             };
             if !ready {
                 return PreparationStageOutcome::refused(

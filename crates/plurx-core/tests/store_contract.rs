@@ -115,6 +115,8 @@ mod applied_view;
 mod background_jobs;
 #[path = "store_contract/binge.rs"]
 mod binge;
+#[path = "store_contract/channel_subject_prune.rs"]
+mod channel_subject_prune;
 #[path = "store_contract/claim_selection.rs"]
 mod claim_selection;
 #[path = "store_contract/delegation.rs"]
@@ -632,6 +634,7 @@ const MEDIA_METHODS: &[&str] = &[
     "merge_file_probe_hevc_scan",
     "merge_file_probe_content_encoding",
     "merge_file_probe_dv_levels",
+    "files_missing_audio_equivalence",
     "files_missing_dv_levels",
     "files_missing_probe",
     "library_file_paths",
@@ -762,8 +765,8 @@ const SHARED_CACHE_METHODS: &[&str] = &[
 const BACKGROUND_JOB_METHODS: &[&str] = &[
     // The split soundtrack publication test checks source and job fencing
     // and resolves the result only on the placement that prepared it.
-    "latest_split_truehd_job",
-    "publish_split_truehd",
+    "latest_soundtrack_job",
+    "publish_soundtrack",
     "ai_subtitle_active_work",
     "ai_subtitle_intent",
     "ai_subtitle_viewer",
@@ -811,6 +814,8 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "probe_can_preempt_title",
     "active_dv_levels_job",
     "publish_dv_levels_job",
+    "active_audio_equivalence_job",
+    "publish_audio_equivalence_job",
     // F+ curve fits: demand, the one-write fenced publication, the current
     // and digest-addressed curve tables, the generation rebind, retention
     // and the Developer card's counts, on every backend in
@@ -951,6 +956,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "refresh_output_job_catalog",
     // The verdict alone, for dv_title_scan before it binds (same test file).
     "claim_verdict",
+    "scans_behind_subtitles",
     "explain_job_claim",
     "claim_artifact_job",
     "resolve_claim",
@@ -14602,6 +14608,164 @@ async fn replicated_strict_open_requires_voter_installed_dispatch() {
         .expect("strict open after voter migration");
 }
 
+/// A voter adds the subtitle scheduling indexes (standalone v163 and v164)
+/// to a catalog that predates them, settles a half-installed pair, and
+/// reopening leaves exactly the committed statements.
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicated_subtitle_indexes_install_and_reopen() {
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let client = Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("subtitle index client");
+    let telemetry = cluster._root.path().join("subtitle-indexes.db");
+    let indexes = || async {
+        let rows: Vec<I64Value> = client
+            .query_consistent_map(
+                "SELECT COUNT(*) AS value FROM sqlite_master WHERE type='index' AND sql IN (\
+                 'CREATE INDEX live_subtitle_translation_operations ON subtitle_translation_operations(created_at_ms,id,stopped,state) WHERE stopped=0 AND state NOT IN (''failed'',''complete'')',\
+                 'CREATE INDEX background_jobs_subtitle_operation ON background_jobs(COALESCE(json_extract(payload_json,''$.operation_id''),json_extract(payload_json,''$.recipe.operation_id'')),state) WHERE kind IN (''subtitle_translation_prepare'',''subtitle_translation_range'')')",
+                hiqlite::params!(),
+            )
+            .await
+            .expect("read the subtitle indexes");
+        rows[0].value
+    };
+    let store = HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
+        .await
+        .expect("bootstrap with the subtitle indexes");
+    drop(store);
+    assert_eq!(indexes().await, 2, "bootstrap installs both indexes");
+
+    for drops in [
+        &[
+            "DROP INDEX live_subtitle_translation_operations",
+            "DROP INDEX background_jobs_subtitle_operation",
+        ][..],
+        &["DROP INDEX background_jobs_subtitle_operation"][..],
+    ] {
+        client
+            .txn(drops.iter().map(|sql| (*sql, hiqlite::params!())))
+            .await
+            .expect("remove the subtitle indexes")
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("commit the older catalog");
+        drop(
+            HiqliteAuthStore::open(client.clone(), &telemetry)
+                .await
+                .expect("strict open reads a catalog without the indexes"),
+        );
+        assert_eq!(indexes().await, 2 - drops.len() as i64);
+        for _ in 0..2 {
+            drop(
+                HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+                    .await
+                    .expect("voter installs the subtitle indexes"),
+            );
+            assert_eq!(indexes().await, 2);
+        }
+    }
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicated_dvr_airing_page_migration_keeps_populated_cursor() {
+    use plurx_core::store::DvrStore;
+
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let client = Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("DVR migration client");
+    let telemetry = cluster._root.path().join("dvr-airing-paging.db");
+    let store = HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
+        .await
+        .expect("bootstrap with the DVR paging index");
+    drop(store);
+    client
+        .txn([
+            ("DROP INDEX dvr_recordings_airing_page", hiqlite::params!()),
+            (
+                "INSERT INTO dvr_recordings(id,origin,channel_id,guide_number,channel_name,airing_start,airing_end,capture_start,capture_end,title,state,created_at_ms,updated_at_ms) VALUES
+                 ('a','manual','a','1','Channel A',300,320,290,320,'Newest A','scheduled',1,1),
+                 ('b','manual','b','2','Channel B',300,320,280,320,'Newest B','done',1,1),
+                 ('c','manual','c','3','Channel C',200,220,190,220,'Older C','deleted',1,1),
+                 ('d','manual','d','4','Channel D',100,120,90,120,'Older D','scheduled',1,1)",
+                hiqlite::params!(),
+            ),
+        ])
+        .await
+        .expect("construct populated pre-index DVR catalog")
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("commit populated pre-index rows");
+
+    let before = HiqliteAuthStore::open(client.clone(), &telemetry)
+        .await
+        .expect("strict open can read old DVR layout");
+    let filter = plurx_core::dvr::DvrRecordingFilter::default();
+    let first = before
+        .list_dvr_recordings(&filter, None, 1)
+        .await
+        .expect("read the pre-index first page");
+    assert_eq!(first[0].id, "a");
+    let cursor = plurx_core::dvr::recording_cursor(&first[0]);
+    let expected = before
+        .list_dvr_recordings(&filter, Some(&cursor), 10)
+        .await
+        .expect("read the pre-index continuation");
+    assert_eq!(
+        expected
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["b", "d"]
+    );
+    drop(before);
+
+    let upgraded = HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+        .await
+        .expect("voter adds the DVR index without changing recordings");
+    drop(upgraded);
+    let reopened = HiqliteAuthStore::open_or_migrate(client, &telemetry)
+        .await
+        .expect("DVR index migration is safe to reopen");
+    let page = reopened
+        .list_dvr_recordings(&filter, Some(&cursor), 10)
+        .await
+        .expect("read the upgraded continuation");
+    let titles = |rows: &[plurx_core::dvr::DvrRecording]| {
+        rows.iter()
+            .map(|row| (row.id.clone(), row.title.clone(), row.airing_start))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(titles(&page), titles(&expected));
+}
+
+/// Indexes the current Store adds on subtitle tables outside any extension
+/// shape (standalone v163 and v164).
+#[cfg(feature = "hiqlite-contract-tests")]
+const SUBTITLE_SCHEDULING_INDEXES: [&str; 2] = [
+    "live_subtitle_translation_operations",
+    "background_jobs_subtitle_operation",
+];
+
 /// Plan removal of an exact, empty replicated fixture extension before an
 /// older migration reconstructs its dependencies.
 /// A historical queue fixture cannot retain half of the independent managed
@@ -14771,9 +14935,13 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
             )
             .await
             .expect("translation fixture shape");
+        // The subtitle scheduling indexes (standalone v163 and v164) sit on
+        // the extension's tables but are not part of it. They hold no data and
+        // are dropped in the same transaction below.
         objects
             .iter_mut()
             .map(|row| (row.get::<String>("name"), row.get::<String>("sql")))
+            .filter(|(name, _)| !SUBTITLE_SCHEDULING_INDEXES.contains(&name.as_str()))
             .collect::<Vec<_>>()
     };
     assert_eq!(
@@ -14818,6 +14986,12 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         )
         .map(|sql| (sql, hiqlite::params!()))
         .collect();
+    statements.splice(
+        0..0,
+        SUBTITLE_SCHEDULING_INDEXES
+            .iter()
+            .map(|name| (format!("DROP INDEX IF EXISTS {name}"), hiqlite::params!())),
+    );
     statements.insert(
         0,
         (
@@ -17439,6 +17613,7 @@ async fn replicated_v24_store_migrates_recovery_guards_and_rejects_malformed_sha
                     bl_compat_id: Some(6),
                     el_present: Some(true),
                     rpu_present: Some(true),
+                    in_band_only: false,
                 },
                 raw_json: Some("{}".to_owned()),
                 ..Default::default()
@@ -23631,7 +23806,16 @@ fn contract_inventory_matches_every_store_method() {
     // stale-verdict sweep reopens once it can no longer measure (upkeep ends
     // a removed node's). Exercised on both backends by
     // stale_sweep_reopen_waits_for_its_node_without_lapsing.
-    assert_eq!(declared.len(), 690, "review the Store method count");
+    // 690 -> 693: the audio equivalence pass pages its sources
+    // (`files_missing_audio_equivalence`, MEDIA_METHODS) and reads and
+    // publishes its job under the claim (`active_audio_equivalence_job`,
+    // `publish_audio_equivalence_job`, BACKGROUND_JOB_METHODS). Covered on
+    // both backends by
+    // dv_title_probe_provenance::audio_equivalence_jobs_page_claim_once_and_fence_publication.
+    // 693 -> 694: scans_behind_subtitles is a replica-only scheduling hint.
+    // claim_local_verdict::subtitle_scan_hint_without_requests_is_empty_on_both_stores
+    // checks the deployed schemas. The scan_tests module covers contention.
+    assert_eq!(declared.len(), 694, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -24082,6 +24266,93 @@ async fn every_planning_key_write_moves_the_playback_input_generation() {
     .await;
 }
 
+/// Dolby Vision found only in a stream's pictures is not a column: both
+/// backends project it from the verified packet-sample graft in the stored
+/// probe document, so it loads with the row and a later facts write (the
+/// level or refit backfills) cannot clear it.
+#[tokio::test]
+async fn in_band_only_dolby_vision_loads_from_the_probe_graft_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "In-band DV".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/inband".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Elementary Stream".to_owned(),
+                year: Some(2024),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let probe = |graft: bool| ProbeResult {
+            container: Some("mkv".into()),
+            video_codec: Some("hevc".into()),
+            hdr: Some(if graft { "dolby_vision" } else { "hdr10" }.into()),
+            dolby_vision: DolbyVisionFacts {
+                profile: graft.then_some(8),
+                rpu_present: graft.then_some(true),
+                in_band_only: graft,
+                ..Default::default()
+            },
+            raw_json: Some(if graft {
+                r#"{"streams":[],"plurx_dv_packet_sample_v1":{"origin":"source_packet_sample","stream_index":0,"sampled_profile":8,"packets":16,"base_transfer":"smpte2084"}}"#.into()
+            } else {
+                r#"{"streams":[]}"#.into()
+            }),
+            ..Default::default()
+        };
+        let sampled = store
+            .upsert_file(item, "/inband/sampled.mkv", 1_000, 10, &probe(true))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: sampled file: {error}"));
+        let plain = store
+            .upsert_file(item, "/inband/plain.mkv", 1_000, 10, &probe(false))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: plain file: {error}"));
+        let read = |id| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .get_file(id)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: the file it just wrote"))
+            }
+        };
+        assert!(read(sampled).await.dolby_vision.in_band_only, "{backend}");
+        assert!(!read(plain).await.dolby_vision.in_band_only, "{backend}");
+
+        store
+            .set_file_dolby_vision(
+                sampled,
+                DolbyVisionFacts {
+                    profile: Some(8),
+                    level: Some(6),
+                    rpu_present: Some(true),
+                    ..Default::default()
+                },
+                Some("Dolby Vision · Profile 8 (HDR10-compatible)"),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: facts write: {error}"));
+        assert!(
+            read(sampled).await.dolby_vision.in_band_only,
+            "{backend}: a facts write does not clear the graft-backed fact"
+        );
+    })
+    .await;
+}
+
 /// The Dolby Vision columns round-trip, and the backfill can find the rows it
 /// exists for.
 ///
@@ -24133,6 +24404,7 @@ async fn dolby_vision_facts_round_trip_and_the_backfill_finds_what_it_needs() {
                         bl_compat_id: Some(6),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".into()),
                     ..Default::default()
@@ -34546,6 +34818,100 @@ async fn scan_identity_directory_contract() {
             vec![movie],
             "{backend}: a contradictory filename cannot lend collection-folder ownership"
         );
+        // Curator's generated copy folder belongs to the movie's directory in
+        // both directions, and so does a file spelling the title with other
+        // punctuation than its folder.
+        let family = store
+            .insert_item(&NewItem {
+                library_id: movies.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Ash Crown: The Long Road".into(),
+                year: Some(2001),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("family movie");
+        store
+            .upsert_file(
+                family,
+                "/contract/movies/Ash Crown The Long Road (2001)/Ash Crown - The Long Road (2001) [Bluray].mkv",
+                1,
+                1,
+                &ProbeResult::default(),
+            )
+            .await
+            .expect("family movie file");
+        // The upgrade kept in the generated copy folder is evidence for the
+        // same movie, found from either folder through the widened range.
+        store
+            .upsert_file(
+                family,
+                "/contract/movies/Ash Crown The Long Road (2001) (Manual copy 82714fcad8)/Ash Crown - The Long Road (2001) [Bluray 2160p].mkv",
+                1,
+                1,
+                &ProbeResult::default(),
+            )
+            .await
+            .expect("family copy file");
+        let copy_only = store
+            .insert_item(&NewItem {
+                library_id: movies.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Copper Road: Restored".into(),
+                year: Some(2024),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("copy-only movie");
+        store
+            .upsert_file(
+                copy_only,
+                "/contract/movies/Copper Road (2024) (Manual copy 0123456789)/Copper Road (2024).mkv",
+                1,
+                1,
+                &ProbeResult::default(),
+            )
+            .await
+            .expect("copy-only file");
+        assert_eq!(
+            store
+                .find_movies_by_directory(movies.id, "/contract/movies/Copper Road (2024)")
+                .await
+                .expect("copy-only family")
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![copy_only],
+            "{backend}: a movie held only in a copy folder owns its base directory"
+        );
+        for directory in [
+            "/contract/movies/Ash Crown The Long Road (2001)",
+            "/contract/movies/Ash Crown The Long Road (2001) (Manual copy 82714fcad8)",
+        ] {
+            let ids = store
+                .find_movies_by_directory(movies.id, directory)
+                .await
+                .expect("family movies")
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>();
+            assert_eq!(ids, vec![family], "{backend}: {directory}");
+        }
+        assert!(
+            store
+                .find_movies_by_directory(
+                    movies.id,
+                    "/contract/movies/Ash Crown The Long Road (2001) (Extended)"
+                )
+                .await
+                .expect("edition movies")
+                .is_empty(),
+            "{backend}: an edition folder is not a generated copy"
+        );
     })
     .await;
 }
@@ -36249,6 +36615,7 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
                         bl_compat_id: Some(6),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
@@ -36270,6 +36637,7 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
                         bl_compat_id: Some(4),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
@@ -36291,6 +36659,7 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
                         bl_compat_id: Some(6),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
@@ -36312,6 +36681,7 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
                         bl_compat_id: Some(1),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
@@ -36333,6 +36703,7 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
                         bl_compat_id: Some(6),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
@@ -36539,6 +36910,7 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
                             bl_compat_id: Some(6),
                             el_present: Some(false),
                             rpu_present: Some(true),
+                            in_band_only: false,
                         },
                         raw_json: Some("{}".to_owned()),
                         ..Default::default()
@@ -36571,6 +36943,7 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
                             bl_compat_id: Some(6),
                             el_present: Some(true),
                             rpu_present: Some(true),
+                            in_band_only: false,
                         },
                         raw_json: Some("{}".to_owned()),
                         ..Default::default()
@@ -36924,6 +37297,7 @@ async fn hiqlite_dv_queue_outcome_is_bound_to_the_atomic_admission_snapshot() {
             bl_compat_id: Some(1),
             el_present: Some(true),
             rpu_present: Some(true),
+            in_band_only: false,
         },
         raw_json: Some("{}".to_owned()),
         ..Default::default()
@@ -36955,6 +37329,7 @@ async fn hiqlite_dv_queue_outcome_is_bound_to_the_atomic_admission_snapshot() {
             bl_compat_id: Some(1),
             el_present: Some(false),
             rpu_present: Some(true),
+            in_band_only: false,
         },
         raw_json: Some("{}".to_owned()),
         ..Default::default()
@@ -37059,6 +37434,7 @@ async fn dv_recovery_guard_fenced_contract_runs_through_dyn_store() {
                         bl_compat_id: Some(6),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     ..Default::default()
                 },
@@ -37223,6 +37599,7 @@ async fn dv_conversion_retry_batch_does_not_starve_never_queued_files() {
                             bl_compat_id: Some(6),
                             el_present: Some(true),
                             rpu_present: Some(true),
+                            in_band_only: false,
                         },
                         raw_json: Some("{}".to_owned()),
                         ..Default::default()
@@ -45904,6 +46281,17 @@ async fn replicated_v47_store_migrates_the_read_indexes_on_daemon_open() {
         "a fresh cluster is created with them"
     );
 
+    let live_tv_rows: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT (SELECT COUNT(*) FROM live_tv_resource_records)
+                  + (SELECT COUNT(*) FROM dvr_capture_custody_grants)
+                  + (SELECT COUNT(*) FROM dvr_capture_custody_transports) AS value",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("check that later Live TV tables are empty");
+    assert_eq!(live_tv_rows[0].value, 0);
+
     rewind_non_idempotent_columns(&client).await;
     let mut rewind = ITEM_READ_INDEXES
         .iter()
@@ -45912,8 +46300,7 @@ async fn replicated_v47_store_migrates_the_read_indexes_on_daemon_open() {
     for sql in [
         "DROP TRIGGER live_tv_capture_revision_update",
         "DROP TRIGGER live_tv_capture_revision_delete",
-        // Drops both custody triggers. Remove their tables in the same
-        // transaction so the daemon can reinstall the complete extension.
+        // Dropping the base table also removes the two attached custody triggers.
         "DROP TABLE live_tv_resource_records",
         "DROP TABLE dvr_capture_custody_grants",
         "DROP TABLE dvr_capture_custody_transports",
@@ -45960,6 +46347,7 @@ async fn replicated_v47_store_migrates_the_read_indexes_on_daemon_open() {
         )])
         .await
         .expect("rewind the marker under the migrated shape");
+    assert_eq!(replicated_schema_marker(&client).await, 47);
     let reopened = HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
         .await
         .expect("an idempotent step forgives a repeated attempt");

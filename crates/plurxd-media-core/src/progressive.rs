@@ -77,6 +77,9 @@ pub struct Stream {
     pub readrate: f64,
     /// ffmpeg's `-progress` telemetry: encode speed and produced content.
     pub progress: Arc<Progress>,
+    /// What this remux sends, set once its plan is known; see
+    /// [`plurx_core::playback::sent_stream`].
+    sent_stream: std::sync::OnceLock<plurx_core::playback::sent_stream::SentStream>,
     /// Bytes actually written to the HTTP response.
     pub delivery: Meter,
     /// Unix seconds, for the same "started at" the HLS sessions report.
@@ -110,9 +113,19 @@ pub struct StreamInfo {
     /// The configured pace, so a client can say "at its limit" rather than
     /// implying the machine is the constraint.
     pub readrate: f64,
+    /// What this remux sends, keyed to its `stream=` id. Absent until the
+    /// remux's plan is recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_stream: Option<plurx_core::playback::sent_stream::SentStream>,
 }
 
 impl Stream {
+    /// Record this remux's plan. The first record stands: one registration
+    /// is one remux, and its plan does not change while it runs.
+    pub fn describe(&self, sent: plurx_core::playback::sent_stream::SentStream) {
+        let _ = self.sent_stream.set(sent);
+    }
+
     fn info(&self) -> StreamInfo {
         StreamInfo {
             file_id: self.file_id,
@@ -124,6 +137,7 @@ impl Stream {
             delivered_bps: self.delivery.recent_bps().map(|b| b * 8),
             delivered_idle_ms: self.delivery.idle_for_ms(),
             readrate: self.readrate,
+            sent_stream: self.sent_stream.get().cloned(),
         }
     }
 }
@@ -173,6 +187,7 @@ impl Streams {
             item_id,
             readrate,
             progress: Arc::new(Progress::new()),
+            sent_stream: std::sync::OnceLock::new(),
             // A progressive stream copies the video; it is the remux path.
             delivery: Meter::for_method("remux"),
             started_unix: now_unix(),

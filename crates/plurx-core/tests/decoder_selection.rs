@@ -1101,6 +1101,7 @@ fn resolve_with_options(
 
 fn execution_file(path: &str) -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 7,
         item_id: 11,
@@ -2796,6 +2797,7 @@ fn catalog_hdr_and_dolby_facts_are_merged_and_contradictions_refused() {
         bl_compat_id: Some(1),
         el_present: Some(false),
         rpu_present: Some(true),
+        in_band_only: false,
     };
     let catalog = DecodeCatalogMetadata::new(
         Some("dolby_vision"),
@@ -2859,6 +2861,7 @@ fn pq_probe_is_refined_by_hdr10plus_and_dolby_catalog_facts() {
         bl_compat_id: Some(0),
         el_present: Some(false),
         rpu_present: Some(true),
+        in_band_only: false,
     };
     let catalog = DecodeCatalogMetadata::new(
         Some("dolby_vision"),
@@ -2897,6 +2900,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
             bl_compat_id: Some(1),
             el_present: Some(false),
             rpu_present: Some(true),
+            in_band_only: false,
         },
     )
     .expect("compatible Dolby catalog");
@@ -2925,6 +2929,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
             bl_compat_id: Some(4),
             el_present: Some(false),
             rpu_present: Some(true),
+            in_band_only: false,
         },
     )
     .expect("HLG-compatible Dolby catalog");
@@ -2959,6 +2964,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
                     bl_compat_id: Some(compatibility_id),
                     el_present: Some(false),
                     rpu_present: Some(true),
+                    in_band_only: false,
                 },
             ),
             Err(PlanError::ConflictingMetadata("dolby compatibility")),
@@ -2980,6 +2986,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
                     bl_compat_id: None,
                     el_present: Some(false),
                     rpu_present: Some(true),
+                    in_band_only: false,
                 },
             ),
             Err(PlanError::ConflictingMetadata("dolby compatibility")),
@@ -2998,6 +3005,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
                     bl_compat_id: Some(impossible_id),
                     el_present: Some(false),
                     rpu_present: Some(true),
+                    in_band_only: false,
                 },
             ),
             Err(PlanError::ConflictingMetadata("dolby compatibility")),
@@ -3014,6 +3022,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
             bl_compat_id: None,
             el_present: Some(false),
             rpu_present: Some(true),
+            in_band_only: false,
         },
     )
     .expect("incomplete typed metadata remains observable but cannot borrow the label");
@@ -3044,6 +3053,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
             bl_compat_id: Some(0),
             el_present: Some(false),
             rpu_present: Some(true),
+            in_band_only: false,
         },
     );
     assert_eq!(
@@ -3060,6 +3070,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
             bl_compat_id: Some(0),
             el_present: Some(false),
             rpu_present: Some(true),
+            in_band_only: false,
         },
     )
     .expect("profile 5 catalog");

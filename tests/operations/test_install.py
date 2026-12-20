@@ -860,7 +860,7 @@ class InstallerCase(unittest.TestCase):
         # The LaunchAgents folder holds other tools' agents: only the folder.
         self.assertIn(f"sudo chown 4242:4242 {agents}", calls)
         self.assertNotIn(f"sudo chown -R 4242:4242 {agents}", calls)
-        self.assertOrdered(calls, f"sudo chown -R 4242:4242 {target}", "cargo build --locked --release -p plurxd")
+        self.assertOrdered(calls, f"sudo chown -R 4242:4242 {target}", "cargo build --locked --release -p plurxd --features cluster")
         self.assertOrdered(calls, f"sudo chown -R 4242:4242 {prefix / 'libexec/plurx'}", f"install -m 0755 {target}/release/plurxd")
         self.assertIn(f"sudo chown -R 4242:4242 {plist_path}", calls)
         self.assertNotIn(f"launchctl bootstrap gui/4242 {plist_path}", calls, "an existing stopped agent stays stopped")
@@ -1020,7 +1020,7 @@ class InstallerCase(unittest.TestCase):
         result, calls, installed = self.build_and_install(f"{self.host.bin}:{cargo_bin}:{self.host.sysbin}")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"Rust {self.pinned_channel()}", result.stdout)
-        self.assertOrdered(calls, "toolchain-cargo build --locked --release -p plurxd", "toolchain-rustc -vV")
+        self.assertOrdered(calls, "toolchain-cargo build --locked --release -p plurxd --features cluster", "toolchain-rustc -vV")
         self.assertFalse([c for c in calls if c.startswith(("cargo ", "rustc "))], "PATH's Rust must not build")
         self.assertFalse([c for c in calls if c.startswith("rustup toolchain install")], "an installed toolchain is not re-fetched")
         self.assertIn("comes before rustup on PATH", result.stdout, "the shadowing rustc is named")
@@ -1035,7 +1035,7 @@ class InstallerCase(unittest.TestCase):
         self.assertOrdered(
             calls,
             f"rustup toolchain install {self.pinned_channel()} --profile minimal --no-self-update",
-            "toolchain-cargo build --locked --release -p plurxd",
+            "toolchain-cargo build --locked --release -p plurxd --features cluster",
         )
         self.assertTrue(installed.exists())
 
@@ -1048,7 +1048,7 @@ class InstallerCase(unittest.TestCase):
         )
         result, calls, installed = self.build_and_install()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("cargo build --locked --release -p plurxd", calls)
+        self.assertIn("cargo build --locked --release -p plurxd --features cluster", calls)
         self.assertTrue(installed.exists())
 
     def test_windows_mode_hands_every_flag_to_the_powershell_installer(self):
@@ -1063,7 +1063,7 @@ class InstallerCase(unittest.TestCase):
     def test_windows_installer_carries_the_runbook_recipe(self):
         script = INSTALL_PS1.read_text(encoding="utf-8")
         for needle in (
-            "cargo' @('build', '--locked', '--release', '-p', 'plurxd')",
+            "cargo' @('build', '--locked', '--release', '-p', 'plurxd', '--features', 'cluster')",
             "'service', 'install', '--config', $config",
             "'service', 'uninstall'",
             "protocol=$($rule[1])",

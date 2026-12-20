@@ -201,21 +201,24 @@ test('watch browser folds episodes without disrupting playback',async()=>{
   assert.equal(await page.locator('#pmenu').evaluate(m=>m.classList.contains('on')),false,'a tap on the page closes the menu');
   await page.evaluate(()=>{playerActivity();toggleMenu('subs',1);});await settle();
   await page.keyboard.press('Escape');
-  await page.evaluate(()=>{toggleStats();setStatsMode('debug');});await settle();
-  const info=await page.evaluate(()=>({rect:document.getElementById('statsov').getBoundingClientRect().toJSON(),body:document.getElementById('statsbody').scrollHeight,player:document.getElementById('player').getBoundingClientRect().toJSON(),vh:innerHeight}));
-  assert.ok(info.rect.bottom>info.player.bottom,`the readout hangs below a compact picture (${JSON.stringify(info)})`);
-  assert.ok(info.rect.bottom<=info.vh-8,`and stays inside the viewport (${JSON.stringify(info)})`);
-  assert.ok(info.rect.left>=0&&info.rect.right<=info.player.right,`and inside the picture's width (${JSON.stringify(info)})`);
-  assert.equal(await hit(info.rect.left+info.rect.width/2,info.rect.bottom-6,'#statsov'),true,'the bottom of the readout, outside the picture, is visible');
+  // Playback info in the compact slot is a sheet inside the picture
+  // (PLAYBACK-INFO-DESIGN.md §3): 900 px of player do not remain beside a
+  // docked panel, so it covers the picture's side and scrolls inside it.
+  await page.evaluate(()=>{toggleStats();playbackInfoGo(PI_PLAYER,'diagnostics');});await settle();
+  const info=await page.evaluate(()=>({rect:document.getElementById('statsov').getBoundingClientRect().toJSON(),form:PI_PLAYER.form,body:document.querySelector('#statsov .pi-body').scrollHeight,player:document.getElementById('player').getBoundingClientRect().toJSON(),vh:innerHeight}));
+  assert.notEqual(info.form,'dock',`a compact picture gets the sheet (${JSON.stringify(info)})`);
+  assert.ok(info.rect.left>=info.player.left-1&&info.rect.right<=info.player.right+1,`the sheet stays inside the picture's width (${JSON.stringify(info)})`);
+  assert.ok(info.rect.bottom<=info.player.bottom+1&&info.rect.bottom<=info.vh,`and inside the picture's height (${JSON.stringify(info)})`);
+  assert.equal(await hit(info.rect.left+info.rect.width/2,info.rect.bottom-6,'#statsov'),true,'the bottom of the sheet is visible');
   if(output)await page.screenshot({path:path.join(output,'movie-1440-popovers.png')});
-  // Scroll the picture up under the header: the header wins, the readout
-  // follows the picture and is re-bounded to the viewport.
+  // Scroll the picture up under the header: the header wins, and the sheet
+  // moves with the picture it belongs to.
   await page.evaluate(()=>{document.getElementById('main').style.minHeight='2400px';window.scrollTo(0,260);});await settle();await settle();
-  const under=await page.evaluate(()=>({modal:document.getElementById('modal').getBoundingClientRect().toJSON(),header:document.querySelector('header.top').getBoundingClientRect().toJSON(),info:document.getElementById('statsov').getBoundingClientRect().toJSON(),vh:innerHeight}));
+  const under=await page.evaluate(()=>({modal:document.getElementById('modal').getBoundingClientRect().toJSON(),header:document.querySelector('header.top').getBoundingClientRect().toJSON(),info:document.getElementById('statsov').getBoundingClientRect().toJSON(),player:document.getElementById('player').getBoundingClientRect().toJSON(),vh:innerHeight}));
   assert.ok(under.modal.top<under.header.bottom,`scrolled: the picture starts under the header (${JSON.stringify(under)})`);
   assert.equal(await hit(under.modal.left+under.modal.width/2,under.header.bottom-6,'header.top'),true,'the header paints over the picture');
   assert.equal(await hit(under.modal.left+under.modal.width/2,under.header.bottom-6,'#modal'),false,'not the picture over the header');
-  assert.ok(under.info.bottom<=under.vh-8,`the readout is still inside the viewport (${JSON.stringify(under)})`);
+  assert.ok(Math.abs(under.info.top-under.player.top)<=1,`the sheet follows the picture (${JSON.stringify(under)})`);
   if(output)await page.screenshot({path:path.join(output,'movie-1440-scrolled.png')});
   await page.evaluate(()=>{toggleStats();window.scrollTo(0,0);document.getElementById('main').style.minHeight='';});await settle();
   await page.evaluate(()=>closePlayer({routeLeave:true}));

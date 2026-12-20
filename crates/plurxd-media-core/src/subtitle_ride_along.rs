@@ -1166,7 +1166,9 @@ impl RideAlongPlan {
             let muxer = match format {
                 RepresentationFormat::Sup => "sup",
                 RepresentationFormat::Webvtt => "webvtt",
-                RepresentationFormat::Matroska => "matroska",
+                // This slave becomes a burn sidecar. Keep Matroska UIDs
+                // stable across independent extractions of the same track.
+                RepresentationFormat::Matroska => "matroska:fflags=+bitexact",
             };
             slaves.push(format!(
                 "[select={position}:f={muxer}:onfail=ignore]{}",
@@ -3131,6 +3133,7 @@ pub fn synthetic_media_file(
     let metadata =
         std::fs::metadata(source).map_err(|error| format!("stat the synthetic source: {error}"))?;
     Ok(plurx_core::domain::MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 0,
         item_id: 0,

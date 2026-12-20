@@ -31,7 +31,9 @@ async fn original(root: &Path) -> (Arc<NodeResourceRuntime>, CopyVodOwner, Owned
 // several FFmpeg fragments before the presentation cut. The shared negative
 // fixture deliberately keeps 64KiB units/two pending slots; retain those controls.
 // Change only this request before actual admission under the SAME 256MiB R.
-async fn positive_publication_request(root: &Path) -> (Arc<NodeResourceRuntime>, CopyVodRequest) {
+pub(super) async fn positive_publication_request(
+    root: &Path,
+) -> (Arc<NodeResourceRuntime>, CopyVodRequest) {
     let (runtime, mut request) =
         NodeResourceRuntime::fixture_actual_copy_request(root, false).await;
     request.parser_limits.max_bytes = 4 * 1024 * 1024;
@@ -112,7 +114,7 @@ async fn finish_positive(mut owner: CopyVodOwner, runtime: Arc<NodeResourceRunti
 
 #[tokio::test]
 async fn unsent_latch_is_dropped_under_seal_and_same_task_joins_never_entered() {
-    let root = tempfile::tempdir().expect("fixture root");
+    let root = crate::test_tempdir().expect("fixture root");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_at(&runtime, &mut owner, CopyStartFixtureStage::TaskObserved).await;
     let charge = runtime.accounting().expect("full original R").used;
@@ -150,7 +152,7 @@ async fn unsent_latch_is_dropped_under_seal_and_same_task_joins_never_entered() 
 
 #[tokio::test]
 async fn taken_unsent_latch_cancelled_join_resumes_same_disposition_and_handle() {
-    let root = tempfile::tempdir().expect("fixture root");
+    let root = crate::test_tempdir().expect("fixture root");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_at(&runtime, &mut owner, CopyStartFixtureStage::TaskObserved).await;
     let charge = runtime.accounting().expect("original R").used;
@@ -205,7 +207,7 @@ async fn taken_unsent_latch_cancelled_join_resumes_same_disposition_and_handle()
 
 #[tokio::test]
 async fn root_only_closure_consumes_actual_unclaimed_pipes_without_inventing_task() {
-    let root = tempfile::tempdir().expect("fixture root");
+    let root = crate::test_tempdir().expect("fixture root");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_at(&runtime, &mut owner, CopyStartFixtureStage::RootRegistered).await;
     let output_member = *preparation.state.lock().await.roles[0]
@@ -295,7 +297,7 @@ async fn root_only_closure_consumes_actual_unclaimed_pipes_without_inventing_tas
 
 #[tokio::test]
 async fn poisoned_original_terminal_never_becomes_never_entered_or_refund() {
-    let root = tempfile::tempdir().expect("fixture root");
+    let root = crate::test_tempdir().expect("fixture root");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_at(&runtime, &mut owner, CopyStartFixtureStage::TaskObserved).await;
     let charge = runtime.accounting().expect("original R").used;
@@ -319,7 +321,7 @@ async fn poisoned_original_terminal_never_becomes_never_entered_or_refund() {
 
 #[tokio::test]
 async fn lost_terminal_after_actual_join_is_sticky_not_default_false_summary() {
-    let root = tempfile::tempdir().expect("fixture root");
+    let root = crate::test_tempdir().expect("fixture root");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_at(&runtime, &mut owner, CopyStartFixtureStage::TaskObserved).await;
     let charge = runtime.accounting().expect("original R").used;
@@ -348,7 +350,7 @@ async fn lost_terminal_after_actual_join_is_sticky_not_default_false_summary() {
 
 #[tokio::test]
 async fn original_pipe_close_result_loss_never_recloses_numeric_descriptor() {
-    let root = tempfile::tempdir().expect("fixture root");
+    let root = crate::test_tempdir().expect("fixture root");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_at(&runtime, &mut owner, CopyStartFixtureStage::TaskObserved).await;
     let charge = runtime.accounting().expect("original R").used;
@@ -377,7 +379,7 @@ async fn original_pipe_close_result_loss_never_recloses_numeric_descriptor() {
 
 #[tokio::test]
 async fn registered_writer_cannot_be_reclassified_as_root_only_when_selector_lost() {
-    let root = tempfile::tempdir().expect("fixture root");
+    let root = crate::test_tempdir().expect("fixture root");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_at(&runtime, &mut owner, CopyStartFixtureStage::TaskObserved).await;
     let charge = runtime.accounting().expect("original R").used;
@@ -411,7 +413,7 @@ async fn registered_writer_cannot_be_reclassified_as_root_only_when_selector_los
 
 #[tokio::test]
 async fn actual_publication_sink_panic_loses_task_result_and_holds_original_r() {
-    let root = tempfile::tempdir().expect("fixture root");
+    let root = crate::test_tempdir().expect("fixture root");
     let (runtime, request) = positive_publication_request(root.path()).await;
     let mut owner = bounded(runtime.prepare_copy_vod(request, deadline()))
         .await
@@ -494,7 +496,7 @@ int main(void) {
 async fn parser_failure_kills_same_epipe_ignoring_root_before_stderr_join() {
     use crate::adaptive_resources::runtime::finite_vod::SoftwareAvcExecutable;
     use sha2::{Digest, Sha256};
-    let root = tempfile::tempdir().expect("fixture root");
+    let root = crate::test_tempdir().expect("fixture root");
     let (runtime, mut request) =
         NodeResourceRuntime::fixture_actual_copy_request(root.path(), false).await;
     let binary = epipe_ignoring_executable(root.path());
@@ -565,7 +567,7 @@ async fn parser_failure_kills_same_epipe_ignoring_root_before_stderr_join() {
 
 #[tokio::test]
 async fn actual_entered_sink_can_publish_while_join_holds_only_graph_members() {
-    let root = tempfile::tempdir().expect("fixture root");
+    let root = crate::test_tempdir().expect("fixture root");
     // This no-consumer case retains all eight names plus init/playlist overlap.
     let (runtime, request) = positive_publication_request(root.path()).await;
     // Actual constructor recomputes its known requested Rust storage from
@@ -630,7 +632,7 @@ fn physical_requested_layout_includes_current_original_future_and_result_payload
 
 #[tokio::test]
 async fn entered_terminal_cannot_match_dropped_unsent_disposition() {
-    let root = tempfile::tempdir().expect("fixture root");
+    let root = crate::test_tempdir().expect("fixture root");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     bounded(owner.start(deadline()))
         .await
@@ -670,7 +672,7 @@ async fn entered_terminal_cannot_match_dropped_unsent_disposition() {
 async fn real_exited_root_signal_error_does_not_replace_or_permanently_hold_original_join() {
     use crate::adaptive_resources::runtime::finite_vod::SoftwareAvcExecutable;
     use sha2::{Digest, Sha256};
-    let root = tempfile::tempdir().expect("fixture root");
+    let root = crate::test_tempdir().expect("fixture root");
     let (runtime, mut request) =
         NodeResourceRuntime::fixture_actual_copy_request(root.path(), false).await;
     let source = root.path().join("exited_invalid.c");
@@ -811,7 +813,7 @@ int main(void) {
 
 #[tokio::test]
 async fn real_drain_refusal_drops_original_acknowledged_start_and_keeps_acquired_task_charge() {
-    let root = tempfile::tempdir().expect("fixture root");
+    let root = crate::test_tempdir().expect("fixture root");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     let output = owner.output();
     let application = owner
@@ -1059,7 +1061,7 @@ fn copy_root_only_actual_stdout_close_ebadf_keeps_original_r_and_never_retries_c
     const TEST: &str = "adaptive_resources::runtime::operations::copy_vod::physical_tests::copy_root_only_actual_stdout_close_ebadf_keeps_original_r_and_never_retries_close";
     const DONE: &str = "original-root-only-stdout-ebadf-held";
     let Some(root) = std::env::var_os(CHILD_ROOT) else {
-        let root = tempfile::tempdir().expect("isolated exact-close fixture root");
+        let root = crate::test_tempdir().expect("isolated exact-close fixture root");
         let output =
             std::process::Command::new(std::env::current_exe().expect("same test harness"))
                 .args(["--exact", TEST, "--nocapture"])

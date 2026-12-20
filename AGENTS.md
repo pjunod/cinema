@@ -177,6 +177,11 @@ it shows every engine, media kind and client at once, so a change that speeds
 one path up cannot slow another unseen
 ([path map](docs/streaming/STREAMING-PATH-MAP.md)).
 
+For a shared-start path change, include the base and candidate real-title
+qualifier receipts in the pull request, including every affected playback
+position. The [qualifier guide](docs/playback-control/SHARED-START-QUALIFICATION.md)
+names the paths, coverage and outcomes that block a landing.
+
 ## Where the documents are
 
 [docs/README.md](docs/README.md) is a short router: the reference documents
@@ -268,6 +273,13 @@ Apply the test-reuse rule above when following either guide.
   focused tests the change needs before pushing.
 - If porting the patch changes code or inputs covered by a check, archive the
   updated branch and run the affected checks. Reuse applicable passing results.
+- On a leased VM (`ci-fleet compile submit`), run unit tests with
+  `--units 'CRATE ...'`, never `--command`. Only a `--units` check has
+  cargo-nextest and the lane's harness; a `--command` job has neither. Use
+  `--units-scope workspace` when the crates' tests need the lane's
+  `plurxd/cluster` features, because the default targeted scope builds only the named
+  packages. Use `--command` for builds and clippy
+  ([docs/ci/RUST-UNIT-DEV-CHECKS.md](docs/ci/RUST-UNIT-DEV-CHECKS.md)).
 - Verify `rustc --version` (pinned 1.97.1) rather than trusting the default
   `cargo`. Remove stale source extractions when disk gets tight.
 - **Never build uncapped on a Raft voter.** Use a learner or lab host; on a

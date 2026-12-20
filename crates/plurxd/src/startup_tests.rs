@@ -2175,3 +2175,60 @@ fn the_daemon_exits_once_after_draining_a_dead_raft_core() {
     );
     assert_eq!(source.matches("std::process::exit(code)").count(), 1);
 }
+
+#[tokio::test]
+async fn sqlite_recovery_composes_local_backend_with_restart_drain() {
+    use plurx_core::cluster::migration::HIQLITE_INCOMING_DIRNAME;
+
+    let data_dir = tempfile::tempdir().expect("recovery data directory");
+    let mut config = plurx_core::config::Config::default();
+    config.storage.data_dir = data_dir.path().to_owned();
+    config.cluster.advertise_host = "127.0.0.1".into();
+    drop(
+        plurx_core::cluster::open_store(&config)
+            .await
+            .expect("create SQLite source for recovery"),
+    );
+    std::fs::create_dir(data_dir.path().join(HIQLITE_INCOMING_DIRNAME))
+        .expect("mark an interrupted activation");
+
+    let observation = crate::StartupObservationHttp::new(config.server.bind);
+    let mut selected = crate::startup_store::StartupStore::open(&config, &observation)
+        .await
+        .expect("select through daemon startup");
+    let prepared = selected.prepare().await.expect("prepare recovery store");
+    assert!(!prepared.source_layout_ready);
+    assert!(!data_dir.path().join(HIQLITE_INCOMING_DIRNAME).exists());
+    assert!(!data_dir
+        .path()
+        .join(plurx_core::storage::mode::MANIFEST_FILENAME)
+        .exists());
+    assert!(!std::fs::read_dir(data_dir.path())
+        .expect("list recovery directory")
+        .any(|entry| {
+            entry
+                .expect("list recovery directory")
+                .file_name()
+                .to_string_lossy()
+                .starts_with(plurx_core::storage::native::RETIRED_CLUSTER_PREFIX)
+        }));
+    let cluster =
+        plurxd_cluster::cluster::Cluster::compose(prepared.cluster_parts, &prepared.applied);
+    assert!(cluster.uses_local_backend());
+    assert!(cluster.native_source_boot().is_none());
+    assert!(cluster.try_restart_admission().await.is_some());
+
+    let deadline = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+    let deadline_ms = deadline
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("restart deadline follows the Unix epoch")
+        .as_millis();
+    let operations = cluster.operations();
+    let drain = operations
+        .prepare_restart_fence(u64::try_from(deadline_ms).expect("restart deadline fits u64"))
+        .await
+        .expect("arm local restart drain");
+    assert!(cluster.try_restart_admission().await.is_none());
+    operations.cancel_outage_fence(drain, 0).await;
+    assert!(cluster.try_restart_admission().await.is_some());
+}

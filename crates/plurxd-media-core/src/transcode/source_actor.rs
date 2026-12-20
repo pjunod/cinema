@@ -4,12 +4,30 @@ use crate::fragment_index_cluster::HeldSource as _;
 #[cfg(unix)]
 #[path = "source_actor/growing.rs"]
 mod growing;
+
+/// Records why a start stage refused, for the one "Source producer startup
+/// failed" line, and answers with the refusal's class.
+fn refused_because<E: std::fmt::Display>(
+    reason: &mut Option<String>,
+    class: SourceWorkerError,
+) -> impl FnOnce(E) -> SourceWorkerError + '_ {
+    move |error| {
+        *reason = Some(error.to_string());
+        class
+    }
+}
+
+#[cfg(unix)]
+#[path = "source_actor/start_rehearsal.rs"]
+mod start_rehearsal;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub use growing::{SourceCopyProductionFixture, SourceGrowingFixture};
 #[cfg(unix)]
 pub(crate) use growing::{
     SourceGrowingBacking, SourceGrowingPreparation, GROWING_LEASE_TIMEOUT_MS,
 };
+#[cfg(unix)]
+pub use start_rehearsal::{RehearsalCensus, StartRehearsalReport, StartRehearsalVerdict};
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub const GROWING_LEASE_TIMEOUT_MS_FOR_TEST: u32 = GROWING_LEASE_TIMEOUT_MS;
 
@@ -359,6 +377,10 @@ pub enum SourceWorkerError {
     /// ([`crate::transcode::source_playback::CopyHeadRefusal::condition`]). A rescan reads the
     /// same bytes, so this is never `RescanRequired`.
     SourceDeclarationUnsupported(&'static str),
+    /// The copy head disagrees with what this delivery's copy recipe asked
+    /// for, named by its condition: possibly the recipe's fault, not the
+    /// file's.
+    CopyRecipeDisagrees(&'static str),
     Capacity,
     Conflict,
     Deadline,
@@ -375,6 +397,7 @@ impl From<&crate::transcode::source_playback::CopyHeadRefusal> for SourceWorkerE
             Class::ScanFactMissing => Self::RescanRequired,
             Class::SourceDeclaration => Self::SourceDeclarationUnsupported(refusal.condition()),
             Class::Client => Self::Unsupported,
+            Class::CopyRecipe => Self::CopyRecipeDisagrees(refusal.condition()),
         }
     }
 }
@@ -882,6 +905,12 @@ struct SourceViewerState {
     finished: bool,
     bodies: usize,
     planned_session: Option<String>,
+    /// The stage a start that did not publish failed at, one of
+    /// `plurxd_app::sharing::start_decode::SOURCE_START_STAGES`: recorded
+    /// once, beside the one "Source producer startup failed" line.
+    startup_failure_stage: Option<&'static str>,
+    /// The underlying error that line logged as `reason`, when it had one.
+    startup_failure_reason: Option<String>,
     /// A direct owner's published session, in place of `start`.
     direct_start:
         Option<Result<crate::transcode::start_response::SourceDirectStart, SourceWorkerError>>,
@@ -1060,6 +1089,23 @@ impl TranscodeManager {
     }
 }
 impl SourceViewerActor {
+    /// The stage this owner's start failed at, if it failed before publishing.
+    pub fn startup_failure_stage(&self) -> Option<&'static str> {
+        self.0
+            .state
+            .lock()
+            .expect("Source worker state")
+            .startup_failure_stage
+    }
+    /// The underlying error this owner's start failed with, as it was logged.
+    pub fn startup_failure_reason(&self) -> Option<String> {
+        self.0
+            .state
+            .lock()
+            .expect("Source worker state")
+            .startup_failure_reason
+            .clone()
+    }
     /// Transport bookkeeping only. This observes the real physical/body/SQL
     /// result; a missing actor, lease expiry or acknowledgement cannot mint it.
     pub fn settlement_status(&self) -> Option<Result<(), SourceWorkerError>> {
@@ -1257,14 +1303,34 @@ impl SourceViewerActor {
     pub fn deadline_refusal_for_test(&self, stalled: bool) -> LiveRefusal {
         self.deadline_refusal(stalled)
     }
-    /// Wait for settlement without requesting it.
+    /// Wait for the first settlement report without requesting it.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn settled_for_test(&self) -> Result<(), SourceWorkerError> {
+        self.wait_for_settlement_for_test(false).await
+    }
+    /// Wait for the original owner to finish its settlement retries.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn final_settlement_for_test(&self) -> Result<(), SourceWorkerError> {
+        self.wait_for_settlement_for_test(true).await
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    async fn wait_for_settlement_for_test(
+        &self,
+        require_finished: bool,
+    ) -> Result<(), SourceWorkerError> {
         loop {
             let notification = self.0.changed.notified();
             tokio::pin!(notification);
             notification.as_mut().enable();
-            if let Some(result) = self.0.state.lock().expect("Source worker state").settled {
+            let settlement = {
+                let state = self.0.state.lock().expect("Source worker state");
+                if require_finished && !state.finished {
+                    None
+                } else {
+                    state.settled
+                }
+            };
+            if let Some(result) = settlement {
                 return result;
             }
             notification.await;
@@ -1833,6 +1899,9 @@ impl SourceViewerActor {
                                     &video,
                                     sequence,
                                     context.media_origin_seconds,
+                                    // A full-film session's timeline begins at
+                                    // decode time zero.
+                                    0,
                                     &custody,
                                     deadline,
                                 )
@@ -1903,7 +1972,8 @@ impl SourceViewerActor {
         // Couple delivery liveness to current Source authority; the response
         // token is checked again immediately before its Local VOD touch.
         let renewal = self.0.gate.renew_with(&self.0.assignment, &proof);
-        #[cfg(any(test, feature = "test-support"))]
+        // The replicated validation scope exists only in cluster builds.
+        #[cfg(all(any(test, feature = "test-support"), feature = "cluster"))]
         let renewal =
             plurx_core::store::HiqliteAuthStore::validation_scope_resource_renewal(renewal);
         let route = renewal.await?;
@@ -2288,6 +2358,8 @@ impl TranscodeManager {
                 finished: false,
                 bodies: 0,
                 planned_session: None,
+                startup_failure_stage: None,
+                startup_failure_reason: None,
                 native: None,
                 presentation_probe: None,
                 direct_start: None,
@@ -2369,6 +2441,9 @@ impl TranscodeManager {
         Box::pin(crate::hevc_census::ensure_source_census(
             self.store.as_ref(),
             file,
+            // Unchanged here: this full-film preparation has no foreground
+            // request of its own before its index scan.
+            crate::hevc_census::CensusRead::Background,
         ))
         .await
         .map_err(|_| SourceWorkerError::Unresolved)?;
@@ -3018,6 +3093,7 @@ impl TranscodeManager {
                 Err(_) => {
                     tracing::warn!(target: "plurxd::transcode", stage = "preparation_custody", error_class = ?SourceWorkerError::Unavailable, "Source producer startup failed");
                     let mut current = owner.state.lock().expect("Source worker state");
+                    current.startup_failure_stage = Some("preparation_custody");
                     current.start = Some(Err(SourceWorkerError::Unavailable));
                     current.settled = Some(Err(SourceWorkerError::Unavailable));
                     current.finished = true;
@@ -3035,6 +3111,7 @@ impl TranscodeManager {
         let mut processed_root = None;
         let mut unowned_existing = true;
         let mut startup_stage = "deadline";
+        let mut startup_reason = None;
         // Retirement (a Source End, a drain, a revocation) ends a start that
         // has not published at its next stage boundary: after the route
         // proof, after native tracks, after recipe preparation, and after
@@ -3051,294 +3128,359 @@ impl TranscodeManager {
                 .expect("Source worker state")
                 .retirement_requested
         };
-        let start = tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            Box::pin(async {
-                if Instant::now() >= deadline {
-                    return Err(SourceWorkerError::Deadline);
-                }
-                startup_stage = "route_absence";
-                if self
-                    .store
-                    .media_session_route_by_incarnation(
-                        &owner.assignment.binding().incarnation_id().to_string(),
-                    )
-                    .await
-                    .map_err(|_| SourceWorkerError::Unresolved)?
-                    .is_some()
-                {
-                    unowned_existing = true;
-                    return Err(SourceWorkerError::Unresolved);
-                }
-                unowned_existing = false;
-                if retirement_requested() {
-                    return Err(SourceWorkerError::Unavailable);
-                }
-                // This actual worker owns the configured queue/materialization
-                // allowance. Its inherited deadline can only become shorter.
-                startup_stage = "startup_budget";
-                let startup_budget = self
-                    .source_start_budget_for_request(prepared.request())
-                    .await
-                    .map_err(|_| SourceWorkerError::Unavailable)?;
-                let deadline = deadline.min(Instant::now() + startup_budget);
-                // The HTTP preparation refused these with typed reasons before
-                // factory admission; this owner rechecks the same prepared facts
-                // before admitting physical producer work.
-                startup_stage = "delivery_policy";
-                if (!prepared.native_subtitles().0 && prepared.native_subtitles().1.is_some())
-                    || prepared.request().previous_session_id.is_some()
-                    || prepared.request().reopen_reason.is_some()
-                    || source_delivery_refusal(
-                        prepared.request(),
-                        prepared.file(),
-                        prepared.native_subtitles(),
-                    )
-                    .is_some()
-                {
-                    return Err(SourceWorkerError::Unsupported);
-                }
-                startup_stage = "vod_settings";
-                let settings = self
-                    .vod_settings(prepared.request())
-                    .await
-                    .map_err(|_| SourceWorkerError::Unavailable)?
-                    .ok_or(SourceWorkerError::Unavailable)?;
-                if prepared.native_subtitles().0 {
-                    let tracks = super::source_subtitles::SourceNativeTracks::prepare(
-                        prepared.file(),
-                        &owner.assignment,
-                        prepared.native_subtitles().1,
-                        deps.subs_dir.clone(),
-                    )
-                    .map_err(|_| SourceWorkerError::Unsupported)?;
-                    owner.state.lock().expect("Source native actor").native =
-                        Some(Arc::new(tracks));
-                }
-                if retirement_requested() {
-                    return Err(SourceWorkerError::Unavailable);
-                }
-                startup_stage = "recipe_preparation";
-                let encoding = if source_recipe_is_encoded(prepared.request()) {
-                    Some(
-                        Box::pin(self.prepare_source_encoded_recipe(
+        let start =
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                Box::pin(async {
+                    if Instant::now() >= deadline {
+                        return Err(SourceWorkerError::Deadline);
+                    }
+                    startup_stage = "route_absence";
+                    if self
+                        .store
+                        .media_session_route_by_incarnation(
+                            &owner.assignment.binding().incarnation_id().to_string(),
+                        )
+                        .await
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unresolved,
+                        ))?
+                        .is_some()
+                    {
+                        unowned_existing = true;
+                        return Err(SourceWorkerError::Unresolved);
+                    }
+                    unowned_existing = false;
+                    if retirement_requested() {
+                        return Err(SourceWorkerError::Unavailable);
+                    }
+                    // This actual worker owns the configured queue/materialization
+                    // allowance. Its inherited deadline can only become shorter.
+                    startup_stage = "startup_budget";
+                    let startup_budget = self
+                        .source_start_budget_for_request(prepared.request())
+                        .await
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unavailable,
+                        ))?;
+                    let deadline = deadline.min(Instant::now() + startup_budget);
+                    // The HTTP preparation refused these with typed reasons before
+                    // factory admission; this owner rechecks the same prepared facts
+                    // before admitting physical producer work.
+                    startup_stage = "delivery_policy";
+                    if (!prepared.native_subtitles().0 && prepared.native_subtitles().1.is_some())
+                        || prepared.request().previous_session_id.is_some()
+                        || prepared.request().reopen_reason.is_some()
+                        || source_delivery_refusal(
+                            prepared.request(),
+                            prepared.file(),
+                            prepared.native_subtitles(),
+                        )
+                        .is_some()
+                    {
+                        return Err(SourceWorkerError::Unsupported);
+                    }
+                    startup_stage = "vod_settings";
+                    let settings = self
+                        .vod_settings(prepared.request())
+                        .await
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unavailable,
+                        ))?
+                        .ok_or(SourceWorkerError::Unavailable)?;
+                    if prepared.native_subtitles().0 {
+                        let tracks = super::source_subtitles::SourceNativeTracks::prepare(
+                            prepared.file(),
+                            &owner.assignment,
+                            prepared.native_subtitles().1,
+                            deps.subs_dir.clone(),
+                        )
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unsupported,
+                        ))?;
+                        owner.state.lock().expect("Source native actor").native =
+                            Some(Arc::new(tracks));
+                    }
+                    if retirement_requested() {
+                        return Err(SourceWorkerError::Unavailable);
+                    }
+                    startup_stage = "recipe_preparation";
+                    let encoding = if source_recipe_is_encoded(prepared.request()) {
+                        Some(
+                            Box::pin(self.prepare_source_encoded_recipe(
+                                &owner,
+                                &prepared,
+                                deadline,
+                                &mut probe_work,
+                                &mut processed_work,
+                                &mut processed_root,
+                            ))
+                            .await?,
+                        )
+                    } else {
+                        Box::pin(self.prepare_source_cold_index(
                             &owner,
                             &prepared,
+                            &deps.node_id,
                             deadline,
-                            &mut probe_work,
-                            &mut processed_work,
-                            &mut processed_root,
+                            &mut index_work,
                         ))
-                        .await?,
-                    )
-                } else {
-                    Box::pin(self.prepare_source_cold_index(
-                        &owner,
+                        .await?;
+                        None
+                    };
+                    // The prepared recipe (and a cold index, persisted) is done;
+                    // a viewer who left during it is acted on before admission.
+                    if retirement_requested() {
+                        return Err(SourceWorkerError::Unavailable);
+                    }
+                    startup_stage = "vod_admission";
+                    let admitted =
+                        Box::pin(self.vod.prepare_admitted_source_vod_with_processed_root(
+                            &prepared,
+                            &owner.assignment,
+                            &settings,
+                            &self.admissions,
+                            self.store.as_ref(),
+                            deadline,
+                            encoding,
+                            self.dv_strippable(),
+                            processed_root.take(),
+                        ))
+                        .await
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unavailable,
+                        ))?;
+                    startup_stage = "vod_reservation";
+                    reserved = Some(self.vod.reserve_source_vod(admitted).map_err(
+                        refused_because(&mut startup_reason, SourceWorkerError::Unavailable),
+                    )?);
+                    if owner
+                        .state
+                        .lock()
+                        .expect("Source worker state")
+                        .retirement_requested
+                    {
+                        return Err(SourceWorkerError::Unavailable);
+                    }
+                    startup_stage = "start_facts";
+                    let reservation = reserved.as_mut().expect("Source reservation");
+                    let session_id = uuid::Uuid::new_v4().to_string();
+                    if let Some(activity) = owner
+                        .state
+                        .lock()
+                        .expect("Source processed activity")
+                        .processed_activity
+                        .as_mut()
+                    {
+                        activity.session_id = Some(super::session_log_id(&session_id));
+                    }
+                    let facts = reservation
+                        .start_info(&session_id)
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unavailable,
+                        ))?;
+                    let incarnation = owner.assignment.binding().incarnation_id().to_string();
+                    startup_stage = "response_projection";
+                    let response = Box::pin(deps.app.source_start_response(
                         &prepared,
-                        &deps.node_id,
-                        deadline,
-                        &mut index_work,
+                        facts.start_info(),
+                        &incarnation,
+                        1,
                     ))
-                    .await?;
-                    None
-                };
-                // The prepared recipe (and a cold index, persisted) is done;
-                // a viewer who left during it is acted on before admission.
-                if retirement_requested() {
-                    return Err(SourceWorkerError::Unavailable);
-                }
-                startup_stage = "vod_admission";
-                let admitted = Box::pin(self.vod.prepare_admitted_source_vod_with_processed_root(
-                    &prepared,
-                    &owner.assignment,
-                    &settings,
-                    &self.admissions,
-                    self.store.as_ref(),
-                    deadline,
-                    encoding,
-                    self.dv_strippable(),
-                    processed_root.take(),
-                ))
-                .await
-                .map_err(|_| SourceWorkerError::Unavailable)?;
-                startup_stage = "vod_reservation";
-                reserved = Some(
-                    self.vod
-                        .reserve_source_vod(admitted)
-                        .map_err(|_| SourceWorkerError::Unavailable)?,
-                );
-                if owner
-                    .state
-                    .lock()
-                    .expect("Source worker state")
-                    .retirement_requested
-                {
-                    return Err(SourceWorkerError::Unavailable);
-                }
-                startup_stage = "start_facts";
-                let reservation = reserved.as_mut().expect("Source reservation");
-                let session_id = uuid::Uuid::new_v4().to_string();
-                if let Some(activity) = owner
-                    .state
-                    .lock()
-                    .expect("Source processed activity")
-                    .processed_activity
-                    .as_mut()
-                {
-                    activity.session_id = Some(super::session_log_id(&session_id));
-                }
-                let facts = reservation
-                    .start_info(&session_id)
-                    .map_err(|_| SourceWorkerError::Unavailable)?;
-                let incarnation = owner.assignment.binding().incarnation_id().to_string();
-                startup_stage = "response_projection";
-                let response = Box::pin(deps.app.source_start_response(
-                    &prepared,
-                    facts.start_info(),
-                    &incarnation,
-                    1,
-                ))
-                .await
-                .map_err(|_| SourceWorkerError::Unavailable)?;
-                // Capacity waiting invalidates the caller's earlier snapshot. Mint
-                // actual current authority after admission and response construction.
-                startup_stage = "activation_members";
-                let members = owner
-                    .gate
-                    .source_members
-                    .observe()
                     .await
-                    .map_err(|_| SourceWorkerError::Unavailable)?
-                    .ok_or(SourceWorkerError::Unavailable)?;
-                startup_stage = "activation_authority";
-                let SourceWriteAuthorityRead::Ready(authority) = self
-                    .store
-                    .prepare_source_activation_authority(
-                        &owner.assignment,
-                        &owner.gate.master,
-                        &members,
-                    )
+                    // `ApiError` has no `Display`; its debug form names the typed
+                    // code and message.
+                    .map_err(|error| format!("{error:?}"))
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unavailable,
+                    ))?;
+                    // Capacity waiting invalidates the caller's earlier snapshot. Mint
+                    // actual current authority after admission and response construction.
+                    startup_stage = "activation_members";
+                    let members = owner
+                        .gate
+                        .source_members
+                        .observe()
+                        .await
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unavailable,
+                        ))?
+                        .ok_or(SourceWorkerError::Unavailable)?;
+                    startup_stage = "activation_authority";
+                    let SourceWriteAuthorityRead::Ready(authority) = self
+                        .store
+                        .prepare_source_activation_authority(
+                            &owner.assignment,
+                            &owner.gate.master,
+                            &members,
+                        )
+                        .await
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unresolved,
+                        ))?
+                    else {
+                        return Err(SourceWorkerError::Unavailable);
+                    };
+                    let binding = owner.assignment.binding();
+                    let now = crate::fragment_index_cluster::unix_ms();
+                    let activation = MediaSessionActivation {
+                        incarnation_id: incarnation,
+                        session_id: session_id.clone(),
+                        principal: binding.principal().clone(),
+                        playback_id: prepared.request().playback_id.clone(),
+                        recovery_epoch: String::new(),
+                        expected_predecessor_incarnation_id: None,
+                        fence_predecessor: true,
+                        request_id: Some(binding.request_id().into()),
+                        request_fingerprint: prepared.fingerprint().into(),
+                        owner_node_id: owner.assignment.owner_node_id().into(),
+                        recipe_json: serde_json::to_string(prepared.request()).map_err(
+                            refused_because(&mut startup_reason, SourceWorkerError::Unavailable),
+                        )?,
+                        response_json: serde_json::to_string(&response).map_err(
+                            refused_because(&mut startup_reason, SourceWorkerError::Unavailable),
+                        )?,
+                        publication_ready_at_ms: MEDIA_SESSION_PUBLICATION_BLOCKED,
+                        media_origin_ms: response.media_origin_ms.unwrap_or(0),
+                        now_ms: now,
+                        lease_expires_at_ms: now.saturating_add(SOURCE_SESSION_LEASE_MS),
+                        expected_desired_revision: None,
+                    };
+                    owner
+                        .state
+                        .lock()
+                        .expect("Source worker state")
+                        .planned_session = Some(session_id.clone());
+                    startup_stage = "activation_write";
+                    let (outcome, authority) = self
+                        .activate_source_exactly(&owner, deadline, authority, activation)
+                        .await
+                        .map_err(|refusal| {
+                            startup_reason = refusal.reason;
+                            refusal.class
+                        })?;
+                    if outcome.route.session_id != session_id {
+                        return Err(SourceWorkerError::Conflict);
+                    }
+                    owner.gate.activated(&outcome.route);
+                    authority
+                        .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unavailable,
+                        ))?;
+                    if owner
+                        .state
+                        .lock()
+                        .expect("Source worker state")
+                        .retirement_requested
+                    {
+                        return Err(SourceWorkerError::Unavailable);
+                    }
+                    startup_stage = "vod_commit";
+                    let attached = Box::pin(self.vod.commit_source_vod(
+                        reservation,
+                        &session_id,
+                        &owner.gate,
+                        &self.admissions,
+                    ))
                     .await
-                    .map_err(|_| SourceWorkerError::Unresolved)?
-                else {
-                    return Err(SourceWorkerError::Unavailable);
-                };
-                let binding = owner.assignment.binding();
-                let now = crate::fragment_index_cluster::unix_ms();
-                let activation = MediaSessionActivation {
-                    incarnation_id: incarnation,
-                    session_id: session_id.clone(),
-                    principal: binding.principal().clone(),
-                    playback_id: prepared.request().playback_id.clone(),
-                    recovery_epoch: String::new(),
-                    expected_predecessor_incarnation_id: None,
-                    fence_predecessor: true,
-                    request_id: Some(binding.request_id().into()),
-                    request_fingerprint: prepared.fingerprint().into(),
-                    owner_node_id: owner.assignment.owner_node_id().into(),
-                    recipe_json: serde_json::to_string(prepared.request())
-                        .map_err(|_| SourceWorkerError::Unavailable)?,
-                    response_json: serde_json::to_string(&response)
-                        .map_err(|_| SourceWorkerError::Unavailable)?,
-                    publication_ready_at_ms: MEDIA_SESSION_PUBLICATION_BLOCKED,
-                    media_origin_ms: response.media_origin_ms.unwrap_or(0),
-                    now_ms: now,
-                    lease_expires_at_ms: now.saturating_add(SOURCE_SESSION_LEASE_MS),
-                    expected_desired_revision: None,
-                };
-                owner
-                    .state
-                    .lock()
-                    .expect("Source worker state")
-                    .planned_session = Some(session_id.clone());
-                startup_stage = "activation_write";
-                let (outcome, authority) = self
-                    .activate_source_exactly(&owner, deadline, authority, activation)
-                    .await
-                    .map_err(|refusal| refusal.class)?;
-                if outcome.route.session_id != session_id {
-                    return Err(SourceWorkerError::Conflict);
-                }
-                owner.gate.activated(&outcome.route);
-                authority
-                    .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-                    .map_err(|_| SourceWorkerError::Unavailable)?;
-                if owner
-                    .state
-                    .lock()
-                    .expect("Source worker state")
-                    .retirement_requested
-                {
-                    return Err(SourceWorkerError::Unavailable);
-                }
-                startup_stage = "vod_commit";
-                let attached = Box::pin(self.vod.commit_source_vod(
-                    reservation,
-                    &session_id,
-                    &owner.gate,
-                    &self.admissions,
-                ))
-                .await
-                .map_err(|_| SourceWorkerError::Unavailable)?;
-                startup_stage = "physical_readiness";
-                let physical = Box::pin(reservation.wait_ready(&self.vod, deadline))
-                    .await
-                    .map_err(|_| SourceWorkerError::Unavailable)?;
-                if !physical.matches(&owner.assignment) {
-                    return Err(SourceWorkerError::Conflict);
-                }
-                if prepared.request().split_audio {
-                    let projection_deadline = deadline
-                        .checked_sub(Duration::from_millis(500))
-                        .unwrap_or(deadline);
-                    Box::pin(
-                        self.vod
-                            .settle_source_vod_split(attached, projection_deadline),
-                    )
-                    .await
-                    .map_err(|_| SourceWorkerError::Unavailable)?;
-                }
-                let members = owner
-                    .gate
-                    .source_members
-                    .observe()
-                    .await
-                    .map_err(|_| SourceWorkerError::Unavailable)?
-                    .ok_or(SourceWorkerError::Unavailable)?;
-                startup_stage = "publication_authority";
-                let SourcePublicationAuthorityRead::Ready(proof) = self
-                    .store
-                    .prepare_source_publication_authority(
-                        &owner.assignment,
-                        &owner.gate.master,
-                        &members,
-                    )
-                    .await
-                    .map_err(|_| SourceWorkerError::Unresolved)?
-                else {
-                    return Err(SourceWorkerError::Unavailable);
-                };
-                startup_stage = "publication_write";
-                let route = self
-                    .store
-                    .complete_source_media_session_publication(&proof)
-                    .await
-                    .map_err(|_| SourceWorkerError::Unresolved)?
-                    .ok_or(SourceWorkerError::Unavailable)?;
-                proof
-                    .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-                    .map_err(|_| SourceWorkerError::Unavailable)?;
-                if route.session_id != response.session_id || route.publication_ready_at_ms != 0 {
-                    return Err(SourceWorkerError::Conflict);
-                }
-                Ok(response)
-            }),
-        )
-        .await
-        .unwrap_or(Err(SourceWorkerError::Deadline));
+                    .map_err(refused_because(
+                        &mut startup_reason,
+                        SourceWorkerError::Unavailable,
+                    ))?;
+                    startup_stage = "physical_readiness";
+                    let physical = Box::pin(reservation.wait_ready(&self.vod, deadline))
+                        .await
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unavailable,
+                        ))?;
+                    if !physical.matches(&owner.assignment) {
+                        return Err(SourceWorkerError::Conflict);
+                    }
+                    if prepared.request().split_audio {
+                        let projection_deadline = deadline
+                            .checked_sub(Duration::from_millis(500))
+                            .unwrap_or(deadline);
+                        Box::pin(
+                            self.vod
+                                .settle_source_vod_split(attached, projection_deadline),
+                        )
+                        .await
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unavailable,
+                        ))?;
+                    }
+                    let members = owner
+                        .gate
+                        .source_members
+                        .observe()
+                        .await
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unavailable,
+                        ))?
+                        .ok_or(SourceWorkerError::Unavailable)?;
+                    startup_stage = "publication_authority";
+                    let SourcePublicationAuthorityRead::Ready(proof) = self
+                        .store
+                        .prepare_source_publication_authority(
+                            &owner.assignment,
+                            &owner.gate.master,
+                            &members,
+                        )
+                        .await
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unresolved,
+                        ))?
+                    else {
+                        return Err(SourceWorkerError::Unavailable);
+                    };
+                    startup_stage = "publication_write";
+                    let route = self
+                        .store
+                        .complete_source_media_session_publication(&proof)
+                        .await
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unresolved,
+                        ))?
+                        .ok_or(SourceWorkerError::Unavailable)?;
+                    proof
+                        .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
+                        .map_err(refused_because(
+                            &mut startup_reason,
+                            SourceWorkerError::Unavailable,
+                        ))?;
+                    if route.session_id != response.session_id || route.publication_ready_at_ms != 0
+                    {
+                        return Err(SourceWorkerError::Conflict);
+                    }
+                    Ok(response)
+                }),
+            )
+            .await
+            .unwrap_or(Err(SourceWorkerError::Deadline));
         // Every start that does not publish ends here with its stage, once.
         if let Err(error) = &start {
-            tracing::warn!(target: "plurxd::transcode", stage = startup_stage, error_class = ?error, retirement_requested = owner.state.lock().expect("Source worker state").retirement_requested, "Source producer startup failed");
+            tracing::warn!(target: "plurxd::transcode", stage = startup_stage, error_class = ?error, reason = startup_reason.as_deref(), retirement_requested = owner.state.lock().expect("Source worker state").retirement_requested, "Source producer startup failed");
+            {
+                let mut current = owner.state.lock().expect("Source worker state");
+                current.startup_failure_stage = Some(startup_stage);
+                current.startup_failure_reason = startup_reason.clone();
+            }
         }
         if start.is_ok() {
             // Readiness helpers have returned; join their independent owners

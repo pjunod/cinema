@@ -2970,6 +2970,7 @@ mod attachment_fixture {
         if encoded_candidate {
             let audio = plurx_core::playback::audio::resolve_program_audio(
                 &file.audio_streams,
+                &file.audio_equivalence,
                 file.audio_streams.first(),
                 &request.audio_claim.as_ref().expect("typed claim").profile(),
                 plurx_core::playback::audio::AudioRoute::EncodedVod,

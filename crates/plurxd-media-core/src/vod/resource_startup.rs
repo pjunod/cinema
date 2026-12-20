@@ -1,14 +1,14 @@
 //! Startup custody composition precedes generic cleanup and ordinary serving.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
 use plurx_core::adaptive_resources::runtime::NodeResourceRuntime;
-use plurx_core::cluster::migration::SelectedStore;
 use plurx_core::config::Config;
+use plurx_core::error::StoreError;
 #[cfg(target_os = "linux")]
 use plurx_core::process::containment::NativeDomainLimits;
-use plurx_core::resource_custody::InstallationContext;
+use plurx_core::resource_custody::{InstallationContext, OpenOptions};
 
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
@@ -38,10 +38,16 @@ pub fn installation_context(data_dir: &Path) -> anyhow::Result<InstallationConte
     }
 }
 
+/// Open resource custody before cleanup. The selected store, whichever
+/// backend startup chose, supplies the lock-retaining custody options.
 pub async fn open_before_cleanup(
-    selected: &mut SelectedStore,
     config: &Config,
-    shared_roots: impl FnOnce() -> Vec<std::path::PathBuf>,
+    shared_roots: impl FnOnce() -> Vec<PathBuf>,
+    options_for: impl FnOnce(
+        PathBuf,
+        Vec<PathBuf>,
+        InstallationContext,
+    ) -> Result<OpenOptions, StoreError>,
 ) -> anyhow::Result<Option<Arc<NodeResourceRuntime>>> {
     let installation = installation_context(&config.storage.data_dir)?;
     // Secure durable installation is not implemented on Windows. A genuinely
@@ -74,8 +80,7 @@ pub async fn open_before_cleanup(
         dirs.renditions,
     ];
     excluded.extend(shared_roots());
-    let options = selected
-        .resource_custody_options(config.storage.data_dir.clone(), excluded, installation)
+    let options = options_for(config.storage.data_dir.clone(), excluded, installation)
         .context("retaining actual daemon lock for resource custody")?;
     // Enqueued blocking startup is not raced against a cancellation timeout.
     // Its real owner drains and retains the lock even if its async waiter goes.
@@ -102,20 +107,14 @@ pub async fn open_before_cleanup(
     .await
     .context("resource custody startup owner failed")??;
     runtime
-        .reconcile_startup_recovery()
+        .finish_daemon_startup()
         .await
         .context("reconciling exact recovered resource custody")?;
-    require_no_unreconciled_custody(&runtime)?;
+    if runtime.has_unreconciled_custody() {
+        tracing::warn!(
+            target: "plurxd::resource_runtime",
+            "serving with protected scratch custody from an exited rolling-copy job"
+        );
+    }
     Ok(Some(Arc::new(runtime)))
-}
-
-fn require_no_unreconciled_custody(runtime: &NodeResourceRuntime) -> anyhow::Result<()> {
-    // Only exact positively imported/committed dormant S can re-enter serving.
-    // Unknown producers, partial effects and unsupported old domains still
-    // retain every charge and cannot be bypassed through legacy startup.
-    anyhow::ensure!(
-        !runtime.has_unreconciled_custody(),
-        "unreconciled physical resource custody prevents cleanup and competing startup work"
-    );
-    Ok(())
 }

@@ -303,6 +303,14 @@ extension View {
         modifier(LiveTvRemoteAdapter(scope: scope, state: state, apply: apply))
     }
 
+    /// The info panel owns paging only while a group inside it has focus.
+    func playbackInfoDirections(_ move: @escaping (PlayerContractInput) -> Void) -> some View {
+        onMoveCommand { direction in
+            guard let input = PlayerRemoteAdapter.input(for: direction) else { return }
+            move(input)
+        }
+    }
+
     func playerRemoteAdapter(
         _ scope: PlayerRemoteAdapter.Scope,
         state: @escaping () -> PlayerInputState,

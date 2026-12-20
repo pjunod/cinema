@@ -92,11 +92,13 @@ pub(crate) const REFIT_MODE_SOURCES: &str =
 /// `require_content` check or the RPU parser accepts more.
 /// [`FEL_RECONSTRUCTION_SOURCES`] makes any change to its sources fail a test
 /// until someone decides which.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v2";
 
 /// The reviewed FEL reconstruction's identity, whichever bundle carries it:
 /// what a reader with no captured tool set (the Picture row) keys a stored
 /// verdict lookup with.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn fel_reconstruction_identity() -> String {
     hash(
         format!("plurx-dv-fel-reconstruction-identity-v1\0{FEL_RECONSTRUCTION_VERSION}").as_bytes(),
@@ -104,16 +106,19 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 }
 /// Source hash reviewed for [`FEL_RECONSTRUCTION_VERSION`], over
 /// `fel_renderer.h`, `fel_compose.h`, `nlq_clipping.h`, `dv_metadata.h`,
-/// `rgb48.h`, `yuv420p10.h`, `base_dv_renderer.h` and
+/// `rgb48.h`, `yuv420p10.h`, `base_dv_renderer.h`, `dv_trace.h` and
 /// `segment_decode_render.c`, then the `PLURX_DV_DEPENDENCY_INPUTS` line of
 /// `Dockerfile` (the parser the renderer links) and
 /// `tools/dv_quality/bt2020_pq_rgb48.filter`. A change that renders the same
 /// `pq-bilinear` bytes and refuses the same metadata is re-pinned without a
 /// bump. Re-pinned without a bump for the EL pairing exit status (4): the
 /// same bytes render and the same windows refuse, only with that status.
+/// Decoder evidence moved format selection into `dv_trace.h`. It still
+/// prefers VA-API, then planar ten-bit software, then refusal. The counters
+/// leave reconstruction and metadata acceptance unchanged.
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "dbdae736424a3aaf57afce8c82d2c3904c249e4efe37f2bcd90a2958548e72dc";
+    "dff4f66bd5f3ea74cf9d46fc7f841c4162cf05deb68e08dac38a5045471b6c71";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the
@@ -576,6 +581,7 @@ impl ToolSet {
     /// reviewed version of the reconstruction it measures, not the bundle's
     /// whole digest (which every M7, refit or scanner change moves). HEVC
     /// decoding is bit-exact, so the decoder build is not part of it.
+    #[cfg(any(target_os = "linux", test))]
     pub fn fel_reconstruction_identity(&self) -> String {
         fel_reconstruction_identity()
     }
@@ -929,6 +935,7 @@ mod title_scanner_identity_tests {
             include_bytes!("../../../tools/dv_processing/rgb48.h"),
             include_bytes!("../../../tools/dv_processing/yuv420p10.h"),
             include_bytes!("../../../tools/dv_processing/base_dv_renderer.h"),
+            include_bytes!("../../../tools/dv_processing/dv_trace.h"),
             include_bytes!("../../../tools/dv_processing/segment_decode_render.c"),
         ] {
             sources.update(bytes);

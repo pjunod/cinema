@@ -46,9 +46,29 @@ pub(super) struct LevelsTask {
     cancel: CancellationToken,
     probe_pipeline: String,
     probe_after: Option<plurx_core::store::background_jobs::CandidateCursor>,
+    /// The read's record feeds playback decisions (audio equivalence), so
+    /// background title and F+ work may not take the lane from it.
+    feeds_decisions: bool,
 }
 
 impl LevelsTask {
+    /// Another read sharing this lane, its single background admission and
+    /// its preemption by playback qualification and ordinary probes: the
+    /// audio equivalence pass, whose record feeds playback decisions.
+    pub(super) fn from_work(
+        work: Pin<Box<dyn Future<Output = bool> + Send>>,
+        cancel: CancellationToken,
+        probe_pipeline: String,
+    ) -> Self {
+        Self {
+            work,
+            cancel,
+            probe_pipeline,
+            probe_after: None,
+            feeds_decisions: true,
+        }
+    }
+
     /// Starts at most one read, after the title and F+ lanes found nothing to
     /// run. `after` walks the DV sources lacking a record across ticks.
     pub(super) async fn start(
@@ -69,6 +89,15 @@ impl LevelsTask {
             *after = 0;
             return Ok(None);
         };
+        if !state
+            .store
+            .scans_behind_subtitles(&[file.id], &state.node_id, super::now_ms())
+            .await?
+            .is_empty()
+        {
+            *after = file.id;
+            return Ok(None);
+        }
         let Some(probe_pipeline) = plurx_core::scan::probe::pipeline_digest().await else {
             return Ok(None);
         };
@@ -158,7 +187,13 @@ impl LevelsTask {
             cancel,
             probe_pipeline,
             probe_after: None,
+            feeds_decisions: false,
         }))
+    }
+
+    /// Whether background title and F+ starts must leave this read running.
+    pub(super) fn feeds_decisions(&self) -> bool {
+        self.feeds_decisions
     }
 
     /// An ordinary probe or loss of voter authority preempts a levels read.
@@ -555,6 +590,7 @@ pub async fn the_levels_read_is_admitted_and_releases_its_admission<A>(
                     bl_compat_id: Some(1),
                     rpu_present: Some(true),
                     el_present: Some(false),
+                    in_band_only: false,
                 },
                 raw_json: Some(r#"{"streams":[{"index":0,"codec_type":"video"}]}"#.into()),
                 ..Default::default()
@@ -611,7 +647,7 @@ pub async fn the_levels_read_is_admitted_and_releases_its_admission<A>(
         "the read holds the title scan's one software thread"
     );
     assert!(
-        state.transcode.admit_fragment().await.is_none(),
+        state.transcode.admit_fragment(1).await.is_none(),
         "the read owns the lane while it runs"
     );
     assert!(store
@@ -635,7 +671,7 @@ pub async fn the_levels_read_is_admitted_and_releases_its_admission<A>(
 
     assert_eq!(state.transcode.admissions().software_in_use(), 0);
     assert!(
-        state.transcode.admit_fragment().await.is_some(),
+        state.transcode.admit_fragment(1).await.is_some(),
         "ordinary admission after the read is reaped and released"
     );
 }
@@ -643,6 +679,18 @@ pub async fn the_levels_read_is_admitted_and_releases_its_admission<A>(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// The audio equivalence read, built through `from_work`, holds the lane
+    /// against background title and F+ starts.
+    #[test]
+    fn the_equivalence_read_feeds_decisions() {
+        let read = LevelsTask::from_work(
+            Box::pin(async { true }),
+            CancellationToken::new(),
+            String::new(),
+        );
+        assert!(read.feeds_decisions());
+    }
 
     /// The pass's own command line, run by the real FFmpeg over a Profile 8
     /// fixture, folds to the levels its RPUs carry.

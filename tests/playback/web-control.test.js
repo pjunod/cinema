@@ -152,7 +152,7 @@ function fullOpenHarness() {
   return new PlaybackContextFunction("PlaybackPolicy", [
     "const SERVER={playback_display_aware_auto:false};",
     "const nextEpisodeTicks=[];function prepareNextEpisodeIfNearEnd(...args){nextEpisodeTicks.push(args);}",
-    "let PLAYER=null,PENDING_ATTEMPT_REASON=null,PENDING_DEFAULT_SUB_OFF=false,PENDING_LIBRARY_CHANNEL_PLAYBACK=null,STATS_TIMER=null; const decisions=[],sessions=[],released=[],media=[];",
+    "let PLAYER=null,PENDING_ATTEMPT_REASON=null,PENDING_DEFAULT_SUB_OFF=false,PENDING_LIBRARY_CHANNEL_PLAYBACK=null,PI_PLAYER={}; function playbackInfoClose(){}; const decisions=[],sessions=[],released=[],media=[];",
     "let quality='auto';const localStorage={getItem:()=>quality,setItem:(key,value)=>{quality=value;}}; const DECODE_LIMIT_TTL_MS=1,DECODE_LIMIT_RETEST_MS=1;",
     "let modalOpen=true; const node={classList:{contains:()=>modalOpen,add(){modalOpen=true;},toggle(){},remove(...names){if(names.includes('open'))modalOpen=false;}},style:{},dataset:{},focus(){},setAttribute(){}};",
     "const video={paused:false,ended:false,seeking:false,currentTime:10,playbackRate:1,textTracks:[{mode:'disabled'}],querySelectorAll:()=>[],addEventListener(){},removeEventListener(){},removeAttribute(){},load(){},play(){this.paused=false;media.push('play');return Promise.resolve();},pause(){this.paused=true;media.push('pause');}};",
@@ -207,7 +207,7 @@ function fullOpenHarness() {
     shippedSource("playbackChangeAlreadyInFlight"),
     shippedSource("requestPlaybackMediaChange"),shippedSource("executePlaybackMediaChange"),
     shippedSource("streamGeneration"),shippedSource("transcodeOpts"),shippedSource("transcodeHeight"),shippedSource("sessionHeight"),
-    shippedSource("startCopyHls"),
+    shippedSource("browserAudioCodecs"),shippedSource("startCopyHls"),
     // The shipped gate: whether an automatic rung move may spend the offer
     // bound at all. This harness's element reports no decoded data, so it is
     // a reopen here exactly as it has always been.
@@ -273,7 +273,7 @@ function fullOpenHarness() {
     shippedSource("seekTo"), shippedSource("switchAudio"), shippedSource("splitAudioTrackFor"),shippedSource("requestSplitAudio"),shippedSource("splitAudioSwitched"),shippedSource("splitAudioRefused"), shippedSource("setSub"),shippedSource("attachPlaybackSubtitle"),shippedSource("renderPlaybackVtt"),shippedSource("burnSub"),
     shippedSource("offsetLabel"), shippedSource("setSync"),
     shippedSource("playerWantsPlayback"), transportTelemetrySources(),shippedSource("resumeQualityBoundary"),shippedSource("replayEnded"),shippedSource("togglePlay"),
-    shippedSource("playerInputSurface"), shippedSource("watchRouteInput"),
+    shippedSource("playerInputSurface"), shippedSource("playerPanelOutcome"), shippedSource("watchRouteInput"),
     shippedSource("setPlayerMediaAction"), shippedSource("playerMediaPlayPause"), shippedSource("playerMediaSkip"),
     shippedSource("playerNextTrackOffered"), shippedSource("syncPlayerNextTrack"),
     shippedSource("installPlayerMediaSession"), shippedSource("clearPlayerMediaSession"),
@@ -1406,7 +1406,7 @@ async function main() {
       shippedSource("playbackCaptionAttachmentPositionReady"),
       shippedSource("rememberPlaybackSelection"),
       shippedSource("offsetLabel"),
-      shippedSource("startCopyHls"),
+      shippedSource("browserAudioCodecs"),shippedSource("startCopyHls"),
       // The directed-change owner, shipped. Neither of these harnesses has a
       // control reporter, so `awaitPreparedOffer` answers "timed_out" at once
       // and the owner takes its one reopen -- which is what every menu case
@@ -4425,7 +4425,7 @@ async function main() {
       [
         "let PLAYER=null; let quality='auto';const localStorage={getItem:()=>quality,setItem:(key,value)=>{quality=value;}};",
         "const SERVER={playback_display_aware_auto:true,display_aware_auto_protocol:'route-v1'};",
-        "let WATCH_CLOSE_PROMISE=null,WATCH_GENERATION=0,WATCH=null,STATS_TIMER=null; const location={hash:'#/'};",
+        "let WATCH_CLOSE_PROMISE=null,WATCH_GENERATION=0,WATCH=null,PI_PLAYER={}; function playbackInfoClose(){}; const location={hash:'#/'};",
         "const beginPlaybackPreparation={};const released=[],releaseStates=[];",
         "const PLAY_OPEN_GATE={invalidate(){},current(){return false;}};",
         "function watchDetach(){return null;}function reportProgress(){return Promise.resolve();}",
@@ -6655,7 +6655,9 @@ async function main() {
       if (outcome === "timeout") h.fireAll();
       else {
         if (outcome === "unbuffered") h.spare.ranges = [[320, 330]];
-        else h.live.currentTime += 0.048;
+        // The second seek aims half a frame (20.8ms) ahead after the first
+        // lost 48ms; losing 69ms it still lands 48ms behind, more than a frame.
+        else h.live.currentTime += attempt === 0 ? 0.048 : 0.069;
         h.spare.emit("seeked");
       }
       await flush(); await flush();

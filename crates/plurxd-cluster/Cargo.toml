@@ -18,6 +18,9 @@ repository.workspace = true
 doctest = false
 
 [features]
+# Cluster member builds: replicated Store and Raft. Standalone builds use
+# native SQLite and leave this off; plurxd's `cluster` feature enables it.
+cluster = ["plurx-core/hiqlite-store", "dep:hiqlite", "dep:hiqlite-wal"]
 # cfg(test) helpers plurxd's own tests call (ServingFence::validation_set_ready
 # and friends). plurxd enables it from [dev-dependencies] only, so no release
 # build compiles them.
@@ -25,11 +28,11 @@ test-support = []
 
 [dependencies]
 axum = { workspace = true }
-hiqlite = { workspace = true }
+hiqlite = { workspace = true, optional = true }
 reqwest = { workspace = true }
 uuid = { workspace = true }
-# The serving fence reads plurx-core's replicated-store metrics, as plurxd does.
-plurx-core = { path = "../plurx-core", features = ["hiqlite-store"] }
+# The serving fence reads plurx-core's replicated-store metrics under `cluster`.
+plurx-core = { path = "../plurx-core" }
 # wal_cli builds the daemon's CLI exit error.
 plurxd-base = { path = "../plurxd-base" }
 anyhow = { workspace = true }
@@ -38,7 +41,7 @@ async-trait = { workspace = true }
 clap = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
-hiqlite-wal = { workspace = true }
+hiqlite-wal = { workspace = true, optional = true }
 libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

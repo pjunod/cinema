@@ -766,8 +766,28 @@ data class Decision(
      * field that answers "is this Dolby Vision".
      */
     val delivered_dolby_vision_profile: Int? = null,
+    /**
+     * Whether the HDR10+ per-picture metadata survives this delivery, beside
+     * [delivered_dynamic_range] the way [delivered_dolby_vision_profile] sits
+     * beside `"dolby_vision"`: `"hdr10"` is the grade, this says whether it is
+     * HDR10 or HDR10+. `"copied"` (the file's HDR10+ passes through unchanged),
+     * `"carried"` (a re-encode kept the file's per-picture metadata),
+     * `"generated"` (the server built HDR10+ from a Dolby Vision source) or
+     * `"not_carried"` (an HDR10+ title delivered without it: static HDR10, or
+     * an SDR tone map).
+     *
+     * **Absent means "no answer"**: an older server, a re-encode whose carriage
+     * this node cannot know, or no HDR10+ involved at all; the badge then reads
+     * exactly as it did before the field. A value this client does not know is
+     * treated as absent, so read it through
+     * [tv.plurx.app.data.Hdr10PlusDelivery]. Never a control input: playback
+     * still branches on [delivered_dynamic_range].
+     */
+    val delivered_hdr10plus: String? = null,
     /** Enhancement carried by this direct delivery; session responses replace it. */
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
+    /** Direct play only: the file is sent unchanged (docs/API.md §9.7); read with [SentStream.fromJson]. */
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
 )
 
 /** `POST /files/{id}/picture`: [picture] is null for a file without video. */
@@ -1170,6 +1190,14 @@ data class HlsStart(
      */
     val delivered_dolby_vision_profile: Int? = null,
     /**
+     * This session's answer for [Decision.delivered_hdr10plus], overriding the
+     * decision's the moment the session attaches. Read together with
+     * [delivered_dynamic_range], like [delivered_dolby_vision_profile]: a
+     * session that reports a range clears the decision's value when it omits
+     * this one.
+     */
+    val delivered_hdr10plus: String? = null,
+    /**
      * Where this session's playback-control exchange lives, and the exact
      * generation and owner epoch it addresses. Absent from an older server,
      * and absent from a session the server does not consider controllable —
@@ -1239,6 +1267,8 @@ data class PlaybackSessionStatus(
     val production_ahead_seconds: Long? = null,
     val production_target_seconds: Long? = null,
     val producer_state: String? = null,
+    /** VOD arm: the session holds an admitted place in the title store (docs/API.md §9.5). */
+    val admitted: Boolean? = null,
     val ahead_seconds: Long? = null,
     val ahead_bytes: Long? = null,
     val hold_reason: String? = null,
@@ -1256,6 +1286,17 @@ data class PlaybackSessionStatus(
     val suspend_count: Long? = null,
     val last_request: String? = null,
     val idle_seconds: Long? = null,
+    /** What the server reports sending for this session (docs/API.md §9.7); read with [SentStream.fromJson]. */
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
+)
+
+/**
+ * `GET /stream/{id}/status`: a progressive remux's own registry entry. Only its
+ * description is read; it is keyed to the `stream=` id the player opened with.
+ */
+@Serializable
+data class ProgressiveStreamStatus(
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
 )
 
 /**

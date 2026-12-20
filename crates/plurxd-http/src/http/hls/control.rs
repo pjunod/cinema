@@ -3365,7 +3365,7 @@ async fn staged_successor_action(
         start.delivered_dynamic_range,
     )
     .started_as(&start.playlist_url);
-    let processed_transition = active
+    let verified_fel_stage = active
         .filter(|stage| {
             stage.matches_verified_fel_upgrade(&successor)
                 && stage.preparation.expected_predecessor_incarnation_id
@@ -3373,7 +3373,10 @@ async fn staged_successor_action(
                 && stage.preparation.expected_predecessor_owner_node_id == predecessor.owner_node_id
                 && stage.preparation.expected_predecessor_owner_epoch == predecessor.owner_epoch
         })
-        .and_then(|_| serde_json::from_str::<RemoteStartRequest>(&predecessor.recipe_json).ok())
+        .is_some();
+    let processed_transition = verified_fel_stage
+        .then(|| serde_json::from_str::<RemoteStartRequest>(&predecessor.recipe_json).ok())
+        .flatten()
         .and_then(|predecessor| {
             processed_candidate_transition(
                 &predecessor,
@@ -3383,6 +3386,15 @@ async fn staged_successor_action(
                 enhancement.as_ref(),
             )
         });
+    if verified_fel_stage && processed_transition.is_none() {
+        // The fenced verified stage is this successor, yet no transition was
+        // built: the client will decline it and the FEL upgrade is lost.
+        tracing::warn!(
+            target: "plurxd::http::hls",
+            session = %successor.session_id,
+            "verified FEL successor offered without its processed transition"
+        );
+    }
     let prepared = crate::playback_control::PreparedSuccessorAction {
         staged_incarnation_id: staged.staged_incarnation_id,
         deadline_ms: staged.deadline_ms,
@@ -3393,6 +3405,7 @@ async fn staged_successor_action(
         effective_selection,
         enhancement,
         delivered_dolby_vision_profile: start.delivered_dolby_vision_profile,
+        delivered_hdr10plus: start.delivered_hdr10plus,
         processed_transition,
     };
     if !crate::playback_control::prepared_payload_is_valid(
@@ -3960,11 +3973,19 @@ async fn control_local_with_observation(
                 .expect("service node ID clone exceeded original source capacity");
         }
         let services = Arc::new(services);
+        // Settlement never serializes this copy, so it drops the rolling
+        // `sent_stream` before the context reservation below measures it.
         let preparation_status = state
             .transcode
             .hls_session_status_publication(&route.session_id)
             .await
-            .and_then(|publication| publication.result.ok());
+            .and_then(|publication| publication.result.ok())
+            .map(|mut status| {
+                if let crate::transcode::HlsSessionInfo::Live(live) = &mut status {
+                    live.sent_stream = None;
+                }
+                status
+            });
         // A missing ledger can mean maintenance already removed an Aborting
         // successor. Acknowledgements still need an owned executor to settle the
         // exact actor slot. Unknown reads must also reach frozen actor replay.

@@ -99,7 +99,7 @@ fn stage_name(name: &str) -> bool {
 impl crate::playback_cache::CacheOwner for TrueHdCacheOwner {
     async fn candidates(&self) -> io::Result<Vec<crate::playback_cache::CacheCandidate>> {
         let mut candidates = Vec::new();
-        for (directory, seed) in [("results", false), ("requests", true)] {
+        for (directory, seed) in [("results", false), ("requests", true), ("packets", false)] {
             let mut entries = match tokio::fs::read_dir(self.root.join(directory)).await {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -116,9 +116,15 @@ impl crate::playback_cache::CacheOwner for TrueHdCacheOwner {
                 let stale_stage = stage_name(name)
                     && metadata.modified()?.elapsed().unwrap_or_default()
                         >= std::time::Duration::from_secs(3600);
-                let used = if seed && metadata.is_file() && digest(name) {
+                let used = if (seed || directory == "packets")
+                    && metadata.is_file()
+                    && (digest(name) || stale_stage)
+                {
                     metadata
-                } else if !seed && metadata.is_dir() && (digest(name) || stale_stage) {
+                } else if directory == "results"
+                    && metadata.is_dir()
+                    && (digest(name) || stale_stage)
+                {
                     tokio::fs::symlink_metadata(entry.path().join(READY))
                         .await
                         .unwrap_or(metadata)
@@ -141,11 +147,20 @@ impl crate::playback_cache::CacheOwner for TrueHdCacheOwner {
         ) else {
             return Ok(false);
         };
-        let result = if parent == self.root.join("requests") && digest(name) {
+        let result = if parent == self.root.join("packets") && (digest(name) || stage_name(name)) {
+            SecureDirectory::open(parent)
+                .await?
+                .unlink_child(name)
+                .await
+        } else if parent == self.root.join("requests") && digest(name) {
             // While a job can still run, this seed is its only plan witness.
             let state = self
                 .store
-                .latest_split_truehd_job(name, &self.node)
+                .latest_soundtrack_job(
+                    plurx_core::store::background_jobs::SoundtrackProof::TrueHd,
+                    name,
+                    &self.node,
+                )
                 .await
                 .map_err(io::Error::other)?
                 .map(|job| job.state);

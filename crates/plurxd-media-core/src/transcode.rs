@@ -144,7 +144,7 @@ pub use planning::unverified_hevc_copy_enabled;
 use planning::*;
 // split: end planning
 
-pub const ADMISSION_POLL: Duration = Duration::from_millis(250);
+pub use plurxd_admission::request_helpers::ADMISSION_POLL;
 const SCRATCH_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 const SCRATCH_SAMPLE_MAX_AGE: Duration = Duration::from_secs(45);
 const CACHE_OFFER_VERDICT_TTL: Duration = Duration::from_secs(30);
@@ -1037,7 +1037,7 @@ pub struct TranscodeManager {
     /// Scheduled and user-requested cache producers share one writer. A queued
     /// offline request asks speculative work to stop at its next published
     /// segment boundary, then takes this gate before resuming its own claim.
-    background_producer: Mutex<()>,
+    background_producer: Arc<Mutex<()>>,
     /// Shared by every heavy durable worker, independently of CPU/GPU cost.
     /// The owned guard follows the physical child through cancellation/join.
     background_heavy: Arc<tokio::sync::Semaphore>,

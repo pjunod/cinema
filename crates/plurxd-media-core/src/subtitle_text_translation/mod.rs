@@ -162,7 +162,8 @@ pub async fn input_bytes(
         file,
         index,
         &state.source.open_access(),
-        crate::process_control::ChildWork::background("existing subtitle translation input"),
+        // Read while a person's translation request waits on the answer.
+        crate::process_control::ChildWork::realtime("existing subtitle translation input"),
     )
     .await?;
     if bytes.len() > MAX_INPUT {
@@ -260,9 +261,10 @@ mod tests {
 
     #[tokio::test]
     async fn text_artifact_input_holds_verified_bounded_bytes_without_media() {
-        let directory = tempfile::tempdir().expect("artifact fixture");
+        let directory = crate::test_tempdir().expect("artifact fixture");
         let path = directory.path().join("absent-media.mkv");
         let mut file = MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,

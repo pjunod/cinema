@@ -273,6 +273,7 @@ impl LogicalOutput {
         );
         let resolved = plurx_core::playback::audio::resolve_program_audio(
             &file.audio_streams,
+            &file.audio_equivalence,
             selected,
             &claim.profile(),
             plurx_core::playback::audio::AudioRoute::EncodedVod,
