@@ -714,12 +714,21 @@ final class PlayerController: ObservableObject {
         #if os(iOS)
         guard offlineId == nil else { return nil }
         #endif
-        guard fileId > 0, let model, let context = fileContext,
+        // Runs map to item time by the media origin, so only a server-exact
+        // origin may carry a hint (§6.1): never the start-seconds fallback.
+        guard baseMsExact, fileId > 0, let model, let context = fileContext,
               (try? context.localID(expected: fileId)) != nil else { return nil }
         let id = fileId
-        return CaptionHintSource(key: "local:\(id)", cache: dvActiveAreaCache) { tag in
+        return CaptionHintSource(key: "local:\(id)", cache: dvActiveAreaCache, fetch: { tag in
             try await model.dvActiveArea(fileId: id, fileContext: context, ifNoneMatch: tag)
-        }
+        }, distrusted: { [weak self] event in self?.reportCaptionHintDistrust(event) })
+    }
+
+    /// The client log's record of a contradicted Level 5 timeline (§6.5).
+    private func reportCaptionHintDistrust(_ event: CaptionHintDistrust) {
+        reportMarkerEvent("caption_hint_distrusted",
+                          detail: "key=\(event.key) generation=\(event.generation) item_ms=\(Int((event.itemSeconds * 1_000).rounded()))",
+                          message: event.reason)
     }
     @Published private(set) var lastTTFFMs: Int?
     /// This attachment has presented a frame (or, without a local picture,
@@ -735,6 +744,9 @@ final class PlayerController: ObservableObject {
     @Published private(set) var playbackControlSummary: String?
 
     private var baseMs = 0
+    /// `baseMs` came from the server (`media_origin_ms`) or is a whole-title
+    /// zero, not the start-seconds or requested-start fallback.
+    private var baseMsExact = true
     private var itemId = 0
     private var fileId = 0
     private var fileContext: PlaybackFileContext?
@@ -2147,6 +2159,7 @@ final class PlayerController: ObservableObject {
         latestAutoCompletedTransfer = nil
         autoMildSamples = 0
         baseMs = 0
+        baseMsExact = true
         player.play()
         if !wantsPlayback { player.pause() }
         if startMs > 0 {
@@ -4631,6 +4644,7 @@ final class PlayerController: ObservableObject {
         var startupSeekReady = false
         #endif
         var nextBaseMs = 0
+        var nextBaseExact = true
 
         // Only automatic stall recovery is bounded. Every other open — a seek,
         // a quality/audio/subtitle change, a compatibility retry — is fresh
@@ -4885,6 +4899,7 @@ final class PlayerController: ObservableObject {
             usesDirectTimeline = isVOD
             if knownDurationMs <= 0 { knownDurationMs = hls.durationMs ?? 0 }
             nextBaseMs = Self.sessionMediaOriginMs(hls, requestedStartMs: startMs)
+            nextBaseExact = Self.sessionMediaOriginIsExact(vod: hls.vod == true, mediaOriginMs: hls.mediaOriginMs)
             if isVOD {
                 if startMs > 0 { seekAfterAttach = startMs }
                 #if os(tvOS)
@@ -5017,6 +5032,7 @@ final class PlayerController: ObservableObject {
         // creation mixed the predecessor's local time into the successor's
         // base and was the source of the apparently random seek jumps.
         baseMs = nextBaseMs
+        baseMsExact = nextBaseExact
         progressiveCaptions.mediaChanged()
         if seekAfterAttach == nil {
             ttffMeasurement.rebasePosition(at: realPositionMs())
@@ -9566,6 +9582,12 @@ final class PlayerController: ObservableObject {
     /// second copy is the whole point: two alignment implementations that
     /// disagree produce a handoff that lands a few hundred milliseconds off
     /// and looks like a stutter nobody can attribute.
+    /// Whether `sessionMediaOriginMs` is exact: a whole-title zero or the
+    /// server's integer origin, not the start-seconds or requested-start echo.
+    nonisolated static func sessionMediaOriginIsExact(vod: Bool, mediaOriginMs: Int?) -> Bool {
+        vod || mediaOriginMs != nil
+    }
+
     nonisolated static func sessionMediaOriginMs(
         vod: Bool,
         mediaOriginMs: Int?,
@@ -11913,7 +11935,7 @@ extension PlayerController: PreparedSuccessorHost {
         let boundaryMs = rendezvous.filmPositionMs
         let incumbent = player.currentItem
         let incumbentState = (sessionId: sessionId, candidateId: autoActiveCandidateId,
-            baseMs: baseMs, path: activeMediaPath,
+            baseMs: baseMs, baseExact: baseMsExact, path: activeMediaPath,
             authenticated: activeMediaAuthenticated, height: sessionHeight, direct: isDirectPlayback,
             vod: isVOD, directTimeline: usesDirectTimeline,
             status: sessionStatus, diagnostic: diagnosticSessionStatus, observedAt: diagnosticSessionStatusObservedAt,
@@ -11951,6 +11973,7 @@ extension PlayerController: PreparedSuccessorHost {
         sessionId = action.sessionId
         autoActiveCandidateId = action.effectiveSelection.candidateId
         baseMs = action.mediaOriginMs
+        baseMsExact = true
         progressiveCaptions.mediaChanged()
         isVOD = stagedFilmLocalVOD
         usesDirectTimeline = stagedFilmLocalVOD
@@ -12010,6 +12033,7 @@ extension PlayerController: PreparedSuccessorHost {
                 sessionId = incumbentState.sessionId
                 autoActiveCandidateId = incumbentState.candidateId
                 baseMs = incumbentState.baseMs
+                baseMsExact = incumbentState.baseExact
                 progressiveCaptions.mediaChanged()
                 activeMediaPath = incumbentState.path
                 activeMediaAuthenticated = incumbentState.authenticated

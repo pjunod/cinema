@@ -581,9 +581,10 @@ final class PlayerSurfaceView: UIView {
 
     /// Where the caption monitor reads the bound item's Level 5 timeline.
     func applyCaptionHintSource(_ source: CaptionHintSource?) {
-        guard source?.key != captionHintSource?.key else { return }
+        let rebind = source?.key != captionHintSource?.key
+        // The newest loader and callbacks always win; only a new file rebinds.
         captionHintSource = source
-        updateCaptionMonitor()
+        if rebind { updateCaptionMonitor() }
     }
 
     /// The detector's model position. Hint animations override it only
@@ -608,9 +609,12 @@ final class PlayerSurfaceView: UIView {
         guard report != captionPlacement else { return }
         captionPlacement = report
         // The monitor can unbind inside a SwiftUI update; publish after it.
+        // The callback is captured now so a dismantled surface still
+        // retracts its last report.
+        let callback = captionPlacementChanged
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.captionPlacement == report else { return }
-            self.captionPlacementChanged?(report)
+            if let self, self.captionPlacement != report { return }
+            callback?(report)
         }
     }
 
@@ -635,18 +639,20 @@ final class PlayerSurfaceView: UIView {
         let safeArea = captionSafeArea
         let scratch = CATextLayer()
         for node in captionNodes {
-            var positions: [CGFloat: CGPoint] = [:]
+            var positions: [CGFloat: CGPoint?] = [:]
             for (index, span) in CaptionHintSchedule.spans(hint, baseMs: window.baseMs, cue: node.interval).enumerated() {
-                let position: CGPoint
+                let placed: CGPoint?
                 if let known = positions[span.bottom] {
-                    position = known
+                    placed = known
                 } else {
                     let picture = CaptionInsets(top: 0, bottom: span.bottom).picture(in: videoRect)
                     CaptionPlacement.layout(scratch, text: node.text, video: picture, safeArea: safeArea,
                                             traits: traitCollection, displayScale: windowScale)
-                    position = scratch.position
-                    positions[span.bottom] = position
+                    // No visible picture: leave the model position alone.
+                    placed = scratch.bounds.isEmpty ? nil : scratch.position
+                    positions[span.bottom] = placed
                 }
+                guard let position = placed else { continue }
                 let animation = CABasicAnimation(keyPath: "position")
                 animation.fromValue = NSValue(cgPoint: position)
                 animation.toValue = NSValue(cgPoint: position)

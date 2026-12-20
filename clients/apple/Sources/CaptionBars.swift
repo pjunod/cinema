@@ -162,20 +162,23 @@ final class CaptionBarMonitor: NSObject, AVPlayerItemOutputPullDelegate {
     private var pending: Task<Void, Never>?
     private var timeline: DVActiveAreaTimeline?
     private var baseMs = 0
-    private var hintKey: String?
+    private var hint: CaptionHintSource?
     private var load: Task<Void, Never>?
     private var trust = CaptionHintTrust()
-    /// Distrust holds for the rest of the item, across rebinds.
+    /// Confirmation is earned per item and per (file, generation): a rebind
+    /// of the same item to the same timeline keeps it, anything else starts
+    /// over. Distrust is kept in the player's cache per (file, generation).
     private weak var trustItem: AVPlayerItem?
+    private var trustIdentity: String?
 
     /// `hint` reads the item's timeline; `baseMs` is the source time at item
     /// zero, without the subtitle offset (§6.1).
     func bind(_ item: AVPlayerItem?, surface: PlayerSurfaceView, hint: CaptionHintSource? = nil, baseMs: Int = 0) {
         guard self.item !== item || (item == nil && link != nil) else {
-            if let item, self.baseMs != baseMs || hintKey != hint?.key {
+            if let item, self.baseMs != baseMs || self.hint?.key != hint?.key {
                 self.baseMs = baseMs
                 trust.restart()
-                if hintKey != hint?.key { read(hint, for: item) }
+                if self.hint?.key != hint?.key { read(hint, for: item) }
             }
             return
         }
@@ -187,6 +190,7 @@ final class CaptionBarMonitor: NSObject, AVPlayerItemOutputPullDelegate {
         if trustItem !== item {
             trust = CaptionHintTrust()
             trustItem = item
+            trustIdentity = nil
         }
         output.setDelegate(self, queue: .main)
         item.add(output)
@@ -199,23 +203,41 @@ final class CaptionBarMonitor: NSObject, AVPlayerItemOutputPullDelegate {
         read(hint, for: item)
     }
 
-    /// Fetched when the item binds and cancelled with it (§6.4).
+    /// Read when the item binds and cancelled with it (§6.4). The player's
+    /// cached copy is adopted at once, so a rebind after a seek keeps a
+    /// confirmed hint; the request only revalidates it. A typed `404` this
+    /// player already received is not asked again.
     private func read(_ hint: CaptionHintSource?, for item: AVPlayerItem) {
         load?.cancel()
         load = nil
-        hintKey = hint?.key
-        adopt(nil)
-        guard let hint else { return }
+        self.hint = hint
+        adopt(hint?.cached)
+        guard let hint, !hint.knownAbsent else { return }
         load = Task { [weak self, weak item] in
-            let timeline = await hint.load()
-            guard let self, !Task.isCancelled, let item, self.item === item, self.hintKey == hint.key else { return }
+            let outcome = await hint.revalidate()
+            guard let self, !Task.isCancelled, let item, self.item === item, self.hint?.key == hint.key else { return }
             self.load = nil
-            self.adopt(timeline)
+            switch outcome {
+            case .keep: break
+            case .replace(let timeline): if timeline != self.timeline { self.adopt(timeline) }
+            case .drop: self.adopt(nil)
+            }
         }
     }
 
     private func adopt(_ timeline: DVActiveAreaTimeline?) {
         self.timeline = timeline
+        if let timeline, let key = hint?.key {
+            let identity = key + "\u{0}" + timeline.generation
+            if identity != trustIdentity {
+                trustIdentity = identity
+                if let reason = hint?.cache.distrustReason(key, generation: timeline.generation) {
+                    trust = CaptionHintTrust(distrusted: reason)
+                } else {
+                    trust = CaptionHintTrust()
+                }
+            }
+        }
         applyTrust()
     }
 
@@ -227,8 +249,9 @@ final class CaptionBarMonitor: NSObject, AVPlayerItemOutputPullDelegate {
         let mode: CaptionPlacementReport.Mode
         var distrust: String?
         switch trust.state {
+        case _ where timeline == nil: mode = .detector
         case .distrusted(let reason): mode = .distrusted; distrust = reason
-        case .confirmed where timeline != nil: mode = .confirmed
+        case .confirmed: mode = .confirmed
         default: mode = .detector
         }
         surface.reportCaptionPlacement(CaptionPlacementReport(mode: mode, malformed: timeline?.malformed ?? 0,
@@ -243,7 +266,7 @@ final class CaptionBarMonitor: NSObject, AVPlayerItemOutputPullDelegate {
         if let item { item.remove(output) }
         load?.cancel()
         load = nil
-        hintKey = nil
+        hint = nil
         timeline = nil
         reset()
         surface?.setCaptionHint(nil)
@@ -322,9 +345,15 @@ final class CaptionBarMonitor: NSObject, AVPlayerItemOutputPullDelegate {
         bars.observe(fraction, at: time)
         surface?.setCaptionInsets(CaptionInsets(uniform: bars.inset))
         guard hinted else { return }
-        let before = trust
+        let before = trust.state
         trust.observe(run: run, probe: probe, detector: bars.inset, at: time)
-        if trust.state != before.state { applyTrust() }
+        guard trust.state != before else { return }
+        if case .distrusted(let reason) = trust.state, let hint, let timeline {
+            hint.cache.distrust(hint.key, generation: timeline.generation, reason: reason)
+            hint.distrusted?(CaptionHintDistrust(key: hint.key, generation: timeline.generation,
+                                                 reason: reason, itemSeconds: time))
+        }
+        applyTrust()
     }
 
     private nonisolated static func analyze(
@@ -350,6 +379,10 @@ final class CaptionBarMonitor: NSObject, AVPlayerItemOutputPullDelegate {
         load = nil
         adopt(timeline)
     }
+
+    /// Test seam: the bind's revalidation, awaited.
+    func settleForTesting() async { await load?.value }
+    var timelineForTesting: DVActiveAreaTimeline? { timeline }
 
     func resetForTesting() { reset() }
     var trustStateForTesting: CaptionHintTrust.State { trust.state }

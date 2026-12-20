@@ -31,8 +31,10 @@ struct CaptionInsets: Equatable {
 /// times, whose value at item zero is the session's media origin.
 struct DVActiveAreaTimeline: Decodable, Equatable {
     static let format = "dv-active-area-v1"
-    /// The server refuses a timeline over 256 KiB (`too_variable`).
-    static let maximumBytes = 262_144
+    /// The server stores at most 256 KiB of timeline (`MAX_STORED_BODY`,
+    /// else `too_variable`). Serving swaps `origin_us` for the generation
+    /// and rebases run times, so the served body can be slightly larger.
+    static let maximumBytes = 262_144 + 32_768
 
     struct Frame: Decodable, Equatable { let width: Int; let height: Int }
     struct TimeBase: Decodable, Equatable { let num: Int64; let den: Int64 }
@@ -131,14 +133,44 @@ enum DVActiveAreaFetch: Equatable {
     static func entityTag(_ generation: String) -> String { "\"\(generation)\"" }
 }
 
-/// The timelines this player has read, per file, for its lifetime (§6.4).
+/// What this player has learnt per file, for its lifetime (§6.4, §6.3):
+/// the last timeline read, a stable typed `404`, and every timeline
+/// generation the picture contradicted. Distrust is per file and
+/// generation, not per player item, so a reopen, a quality switch, a repair
+/// or a prepared handoff never re-trusts a contradicted timeline.
 @MainActor
 final class DVActiveAreaCache {
-    private var timelines: [String: DVActiveAreaTimeline] = [:]
-    subscript(key: String) -> DVActiveAreaTimeline? {
-        get { timelines[key] }
-        set { timelines[key] = newValue }
+    private enum Entry { case timeline(DVActiveAreaTimeline), absent(String) }
+    private var entries: [String: Entry] = [:]
+    private var distrusted: [String: String] = [:]
+
+    func timeline(_ key: String) -> DVActiveAreaTimeline? {
+        if case .timeline(let timeline)? = entries[key] { return timeline }
+        return nil
     }
+    /// The typed `404` code this player already received for the file.
+    func absence(_ key: String) -> String? {
+        if case .absent(let code)? = entries[key] { return code }
+        return nil
+    }
+    func store(_ timeline: DVActiveAreaTimeline, for key: String) { entries[key] = .timeline(timeline) }
+    func storeAbsence(_ code: String, for key: String) { entries[key] = .absent(code) }
+    func forget(_ key: String) { entries[key] = nil }
+
+    func distrust(_ key: String, generation: String, reason: String) {
+        distrusted[key + "\u{0}" + generation] = reason
+    }
+    func distrustReason(_ key: String, generation: String) -> String? {
+        distrusted[key + "\u{0}" + generation]
+    }
+}
+
+/// The picture contradicted a timeline: logged once per transition (§6.5).
+struct CaptionHintDistrust: Equatable {
+    let key: String
+    let generation: String
+    let reason: String
+    let itemSeconds: Double
 }
 
 /// Where the monitor reads the timeline of the item it binds: the file's
@@ -147,25 +179,46 @@ struct CaptionHintSource {
     let key: String
     let cache: DVActiveAreaCache
     let fetch: @MainActor (_ ifNoneMatch: String?) async throws -> DVActiveAreaFetch
+    /// Told when the picture distrusts a timeline (the player's client log).
+    var distrusted: (@MainActor (CaptionHintDistrust) -> Void)? = nil
 
-    /// One bind's read. A `202`, a `404` or an error means detector-only
-    /// placement for the item (§6.4); only a current generation is a hint.
+    /// What a revalidation means for the timeline already adopted.
+    enum Revalidation: Equatable {
+        /// `304`, or an error with a cached copy: keep what is adopted.
+        case keep
+        /// A `200`: this generation is current.
+        case replace(DVActiveAreaTimeline)
+        /// A `202`, a typed `404`, or an error without a cached copy:
+        /// detector-only placement for the item.
+        case drop
+    }
+
+    /// The cached copy a bind adopts at once, before any request.
+    @MainActor var cached: DVActiveAreaTimeline? { cache.timeline(key) }
+    /// A typed `404` is stable for the source generation: never asked again
+    /// by this player. A `202` is asked again on the next bind.
+    @MainActor var knownAbsent: Bool { cache.absence(key) != nil }
+
+    /// One bind's revalidation, with `If-None-Match` on the cached generation.
     @MainActor
-    func load() async -> DVActiveAreaTimeline? {
-        let cached = cache[key]
+    func revalidate() async -> Revalidation {
+        let cached = cache.timeline(key)
         do {
             switch try await fetch(cached.map { DVActiveAreaFetch.entityTag($0.generation) }) {
             case .timeline(let timeline):
-                cache[key] = timeline
-                return timeline
+                cache.store(timeline, for: key)
+                return .replace(timeline)
             case .notModified:
-                return cached
-            case .preparing, .absent:
-                cache[key] = nil
-                return nil
+                return cached == nil ? .drop : .keep
+            case .preparing:
+                cache.forget(key)
+                return .drop
+            case .absent(let code):
+                cache.storeAbsence(code, for: key)
+                return .drop
             }
         } catch {
-            return nil
+            return cached == nil ? .drop : .keep
         }
     }
 }
@@ -213,46 +266,79 @@ enum CaptionHintSchedule {
     /// timeline. Unknown runs and gaps get none, so the detector's model
     /// position shows through. Spans never overlap.
     ///
+    /// Boundary timing is always the safe side of the frame edge:
+    /// - an expansion (a smaller bar) and any zero run start half a frame
+    ///   early, and the outgoing span hands over at that moment;
+    /// - a contraction (a larger bar) and a known run after an unknown one
+    ///   start half a frame late, the outgoing smaller-bar span (still clear
+    ///   of the new picture) covering the half frame.
+    ///
     /// A contraction is a bar growing from the adjacent known run, or from
     /// the default position for a run that begins while the cue shows. A run
     /// already showing when the cue starts, with nothing known before it,
-    /// makes no jump, so it is not one.
+    /// makes no jump, so it is not one. A contraction with less than a
+    /// second left gets no span of its own: the adjacent smaller-bar span
+    /// keeps going through it, so a short insert does not make captions
+    /// jump down and back.
     static func spans(_ timeline: DVActiveAreaTimeline, baseMs: Int, cue: Range<Double>) -> [CaptionHintSpan] {
         guard !cue.isEmpty else { return [] }
         let seconds = { (ticks: Int64) in timeline.itemSeconds(ticks, baseMs: baseMs) }
+        let half = { (run: DVActiveAreaTimeline.Run) in
+            Double(run.step) * Double(timeline.timeBase.num) / Double(timeline.timeBase.den) / 2
+        }
+        let runs = timeline.runs
+        // The first run ending after the cue starts; one run earlier gives
+        // its boundary context.
+        var low = 0, high = runs.count
+        while low < high {
+            let mid = (low + high) / 2
+            if seconds(runs[mid].end) <= cue.lowerBound { low = mid + 1 } else { high = mid }
+        }
         var result: [CaptionHintSpan] = []
-        // The previous known, adjacent run: its value and where its span ends.
+        // The previous known, adjacent run: the bottom showing at its end,
+        // where it ends, and its span.
         var previous: (bottom: CGFloat, end: Int64, spanIndex: Int?)?
-        for run in timeline.runs {
+        for run in runs[max(0, low - 1)...] {
+            if seconds(run.start) - half(run) >= cue.upperBound { break }
             guard let area = run.area else { previous = nil; continue }
             let bottom = CGFloat(area.bottom)
             let adjacent = previous.map { $0.end == run.start } ?? false
             let before = adjacent ? previous?.bottom ?? 0 : 0
-            var start = seconds(run.start)
+            let nominal = seconds(run.start)
             let end = seconds(run.end)
-            if adjacent, bottom < before {
-                // An expansion: half the incoming frame early, and the
-                // outgoing span hands over at that moment.
-                start -= Double(run.step) * Double(timeline.timeBase.num) / Double(timeline.timeBase.den) / 2
-                if let index = previous?.spanIndex {
+            let index = adjacent ? previous?.spanIndex : nil
+            var start = nominal
+            if bottom == 0 || (adjacent && bottom < before) {
+                start = nominal - half(run)
+                if let index {
                     let old = result[index]
-                    result[index] = CaptionHintSpan(start: old.start, end: max(old.start, min(old.end, start)), bottom: old.bottom)
-                    if result[index].end <= result[index].start { result.remove(at: index) }
+                    let cut = max(old.start, min(old.end, start))
+                    if cut <= old.start { result.remove(at: index) } else {
+                        result[index] = CaptionHintSpan(start: old.start, end: cut, bottom: old.bottom)
+                    }
                 }
-            } else if adjacent ? bottom > before : bottom > 0 && start > cue.lowerBound,
-                      end - max(start, cue.lowerBound) < contractionMinimum {
-                // A short insert with a larger bar: no jump down and back.
-                // The smaller bar's position is still clear of this picture,
-                // so an adjacent known span keeps going through it.
-                if adjacent, let index = previous?.spanIndex, result[index].end >= min(start, cue.upperBound) {
+            } else {
+                let growing = adjacent ? bottom > before : nominal > cue.lowerBound
+                // A run already showing when the cue appears has no visible edge.
+                if growing || (!adjacent && nominal > cue.lowerBound) { start = nominal + half(run) }
+                if growing, end - max(start, cue.lowerBound) < contractionMinimum {
+                    if let index, result[index].end >= min(nominal, cue.upperBound) {
+                        let old = result[index]
+                        result[index] = CaptionHintSpan(start: old.start, end: max(old.end, min(end, cue.upperBound)),
+                                                        bottom: old.bottom)
+                        previous = (before, run.end, index)
+                    } else {
+                        previous = (before, run.end, nil)
+                    }
+                    continue
+                }
+                if growing, let index, start > nominal {
+                    // The smaller bar's position covers the half frame.
                     let old = result[index]
-                    let extended = min(end, cue.upperBound)
-                    result[index] = CaptionHintSpan(start: old.start, end: max(old.end, extended), bottom: old.bottom)
-                    previous = (before, run.end, index)
-                } else {
-                    previous = (before, run.end, nil)
+                    if old.end >= min(nominal, cue.upperBound) {
+                        result[index] = CaptionHintSpan(start: old.start, end: min(start, cue.upperBound), bottom: old.bottom)
+                    }
                 }
-                continue
             }
             let lower = max(start, cue.lowerBound), upper = min(end, cue.upperBound)
             if lower >= upper {
@@ -287,11 +373,14 @@ struct CaptionHintTrust: Equatable {
         case confirmed
         /// Confirmed, but the frames cannot be read: animations removed.
         case suspended
-        /// The picture contradicted the hint: dropped for the item.
+        /// The picture contradicted the hint: dropped for this generation.
         case distrusted(String)
     }
 
     static let window = 0.5
+    /// Bright rows in the claimed band in this share of the readable
+    /// claimed-bar frames of the last half second contradict the hint.
+    static let brightShare = 0.75
     /// The detector's row quantisation and a correct Level 5 a few rows
     /// inside the matte.
     static let margin: CGFloat = 0.01
@@ -299,19 +388,30 @@ struct CaptionHintTrust: Equatable {
     private(set) var state = State.unconfirmed
     private var confirmingSince: Double?
     private var confirmingSawPicture = false
-    private var brightSince: Double?
+    /// Readable frames of claimed-bar runs in the last half second of item
+    /// time, and whether each had a bright row in the band. Gaps only age
+    /// it; unknown and zero runs and unreadable frames neither add nor clear.
+    private var bandEvidence: [(time: Double, bright: Bool)] = []
+    private var evidenceSince: Double?
     private var largerSince: Double?
     private var last = -Double.infinity
+
+    init() {}
+    /// A generation this player already distrusted.
+    init(distrusted reason: String) { state = .distrusted(reason) }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.state == rhs.state }
 
     /// Whether hint animations belong on the captions now.
     var installs: Bool { state == .confirmed }
     var isDistrusted: Bool { if case .distrusted = state { return true }; return false }
 
-    /// A seek, a discontinuity or a new video rect: evidence windows restart,
-    /// the trust state does not.
+    /// A seek, a discontinuity or a new video rect: the confirmation window
+    /// and the detector comparison restart. Band evidence ages by item time
+    /// and is cleared only when time runs backwards. The state is kept.
     mutating func restart() {
         confirmingSince = nil; confirmingSawPicture = false
-        brightSince = nil; largerSince = nil
+        largerSince = nil
         last = -Double.infinity
     }
 
@@ -322,17 +422,20 @@ struct CaptionHintTrust: Equatable {
     mutating func observe(run: DVActiveAreaTimeline.Run?, probe: CaptionHintProbe?, detector: CGFloat, at time: Double) {
         guard !isDistrusted else { return }
         if time < last || time - last > 0.15 { restart() }
+        if let newest = bandEvidence.last?.time, time < newest { bandEvidence = []; evidenceSince = nil }
         last = time
+        bandEvidence.removeAll { $0.time <= time - Self.window }
+        if bandEvidence.isEmpty { evidenceSince = nil }
         guard let probe else {
             // The detector reads nothing from such frames either.
-            restart(); last = time
+            confirmingSince = nil; confirmingSawPicture = false; largerSince = nil
             if state == .confirmed { state = .suspended }
             return
         }
         if state == .suspended { state = .confirmed }
         guard let area = run?.area else {
             // Unknown: nothing to confirm or contradict; the detector is in charge.
-            confirmingSince = nil; confirmingSawPicture = false; brightSince = nil; largerSince = nil
+            confirmingSince = nil; confirmingSawPicture = false; largerSince = nil
             return
         }
         // A stable detector bar larger than the hint's, zero runs included.
@@ -347,23 +450,28 @@ struct CaptionHintTrust: Equatable {
             largerSince = nil
         }
         guard !area.isZero, area.top > 0 || area.bottom > 0 else {
-            confirmingSince = nil; confirmingSawPicture = false; brightSince = nil
+            confirmingSince = nil; confirmingSawPicture = false
+            return
+        }
+        bandEvidence.append((time, probe.pictureInBand))
+        let since = evidenceSince ?? time
+        evidenceSince = since
+        let bright = bandEvidence.filter(\.bright).count
+        if bright > 0, time - since >= Self.window,
+           Double(bright) >= Self.brightShare * Double(bandEvidence.count) {
+            state = .distrusted("The picture showed content inside the Level 5 bar")
             return
         }
         if probe.pictureInBand {
-            let since = brightSince ?? time
-            brightSince = since
             confirmingSince = nil; confirmingSawPicture = false
-            if time - since >= Self.window {
-                state = .distrusted("The picture showed content inside the Level 5 bar")
-            }
             return
         }
-        brightSince = nil
+        // Confirmation stays strict: a contiguous half second of claimed-bar
+        // frames with no band picture, and picture at the edge among them.
         guard state == .unconfirmed else { return }
-        let since = confirmingSince ?? time
-        confirmingSince = since
+        let start = confirmingSince ?? time
+        confirmingSince = start
         if probe.pictureAtEdge { confirmingSawPicture = true }
-        if confirmingSawPicture, time - since >= Self.window { state = .confirmed }
+        if confirmingSawPicture, time - start >= Self.window { state = .confirmed }
     }
 }

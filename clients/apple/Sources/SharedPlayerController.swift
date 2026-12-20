@@ -32,7 +32,7 @@ final class SharedPlayerController: ObservableObject {
     /// The Source file's Level 5 timeline route through B, read under the
     /// same signed subject as its published captions.
     var captionHintSource: CaptionHintSource? {
-        guard let client, let context = plan?.subject.context, context.reference != nil else { return nil }
+        guard timeline.originExact, let client, let context = plan?.subject.context, context.reference != nil else { return nil }
         return CaptionHintSource(key: "shared:\(context.sourceKey)", cache: dvActiveAreaCache) { tag in
             try await client.dvActiveArea(context: context, ifNoneMatch: tag)
         }

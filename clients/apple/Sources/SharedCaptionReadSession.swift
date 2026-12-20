@@ -176,7 +176,11 @@ final class SharedCaptionReadSession: ObservableObject {
             renderRevision+=1;window=CaptionRenderWindow(revision:renderRevision,baseMs:baseMs,offsetMs:offsetMs,cues:cues)
         }
     }
-    private func fail(_ error: Error,_ captured: Int) {
+    #if DEBUG
+    /// Test seam: cues a validated poll would have published for `asset`.
+    func publishForTesting(_ asset: SharedCaptionAsset,cues: [CaptionCue]) { selected=asset;self.cues=cues;publish() }
+    #endif
+        private func fail(_ error: Error,_ captured: Int) {
         guard generation==captured,!(error is CancellationError) else { return }
         // Cached text cannot substitute for a new grant-authorized read.
         leaseExpiry?.cancel();leaseExpiry=nil;window=nil;cues=[];cache=[:]
