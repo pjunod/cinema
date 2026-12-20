@@ -200,8 +200,8 @@ labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-s
 # `lab1`'s same 20 GiB `plurx-heavy.slice` with -01, so it added no independent
 # host capacity. The stopped registration and its cache are retained.
 
-# --- lab2 (nuc2): retired from CI 2026-12-19; dedicated Forgejo host --------
-# nuc2 became the forge host (effort E-DB38C1F13D) and left the Incus cluster
+# --- lab2: retired from CI 2026-12-19; dedicated Forgejo host ---------------
+# lab2 became the Forgejo host (effort E-DB38C1F13D) and left the Incus cluster
 # and the Firecracker fleet. Its two Incus VM runners were deleted with it:
 # gha-lab2-android-01 (android-kvm, ci-store, ci-nonvoter-store) and
 # gha-lab2-android-02 (android-kvm; already out of CI eligibility since

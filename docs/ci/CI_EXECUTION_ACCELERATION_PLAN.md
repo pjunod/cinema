@@ -181,7 +181,7 @@ touching `lab2`'s SSH host key. The fleet carries three `ci-store` slots:
 | `gha-lab5-general-02` | `lab5` | no | run 2837, green, 22.1 min |
 | `gha-lab2-android-01` | `lab2` | no | run 2840 attempt 3, green, 27.9 min (see §4.2) |
 
-> **2026-12-19:** `lab2` (nuc2) was retired from CI to host Forgejo; `gha-lab2-android-01` and its VM were removed from the roster and the fleet. The live roster is `validation/runner-fleet.toml`.
+> **2026-12-19:** `lab2` was retired from CI to host Forgejo; `gha-lab2-android-01` and its VM were removed from the roster and the fleet. The live roster is `validation/runner-fleet.toml`.
 
 with `ci-topology` on `gha-lab5-general-01`. One slot per physical host is a
 deliberate invariant, not an accident of counting: two three-voter hiqlite

@@ -3853,7 +3853,7 @@ assert.equal(context.ACT_TIMER, null);
                   "labels": [label for label in lab1["labels"] if label != "incus"]}
 
         def check_carriers(first, second=None, alternate=backup):
-            # The dedicated lab2 Store slot retired with nuc2 on 2026-12-19, so
+            # The dedicated lab2 Store slot retired on 2026-12-19, so
             # lab1 and its jump1 backup are the whole Store pool; any extra
             # Store-only carrier is unrostered capacity and must be refused.
             runners = [first, alternate, compile_carrier] + ([second] if second else [])
