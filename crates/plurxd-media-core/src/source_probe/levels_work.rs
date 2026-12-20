@@ -20,10 +20,8 @@ use plurx_core::error::StoreError;
 use plurx_core::scan::dv_active_area::{self, Frame, Level5, StoredOutcome};
 use plurx_core::scan::dv_levels::{AnnexBSplitter, DvLevelsAccumulator, DvLevelsRecord};
 use plurx_core::store::background_jobs::{
-    BackgroundJob, ClaimJob, EnqueueJob, EnqueueOutcome, JobKind, JobPayload, JobRequest,
-    JobSettlement, JobState, REQUEST_RETENTION_MS,
+    BackgroundJob, ClaimJob, JobKind, JobSettlement, JobState,
 };
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use super::ProbeDeps;
@@ -129,7 +127,7 @@ impl LevelsTask {
         let Some(ffmpeg) = crate::ffmpeg::encoder_executable_path() else {
             return Ok(None);
         };
-        let Some(job) = candidate(state.store.as_ref(), &file).await? else {
+        let Some(job) = super::dv_levels_job(state.store.as_ref(), &file).await? else {
             return Ok(None);
         };
         let now = super::now_ms();
@@ -227,53 +225,6 @@ impl LevelsTask {
         self.cancel.cancel();
         // Reap the child before releasing the lane, as the other lanes do.
         self.work.as_mut().await
-    }
-}
-
-async fn candidate(
-    store: &dyn plurx_core::store::Store,
-    file: &MediaFile,
-) -> Result<Option<BackgroundJob>, StoreError> {
-    let key = plurx_core::scan::dv_levels::job_key(file.id, file.size, file.mtime);
-    if let Some(existing) = store.active_dv_levels_job(&key).await? {
-        return Ok(Some(existing));
-    }
-    let request = uuid::Uuid::new_v4().to_string();
-    let now = super::now_ms();
-    let outcome = store
-        .enqueue_job(EnqueueJob {
-            id: uuid::Uuid::new_v4().to_string(),
-            payload: JobPayload::DvLevelsScan {
-                file_id: file.id,
-                source_size: file.size,
-                source_mtime: file.mtime,
-            },
-            dedupe_key: key.clone(),
-            priority: 0,
-            not_before_ms: now,
-            now_ms: now,
-            request: JobRequest {
-                scope: "dv-levels".into(),
-                request_id: request,
-                request_digest: hex::encode(Sha256::digest(key.as_bytes())),
-                consumer_kind: "dv_levels_scan".into(),
-                consumer_ref: file.id.to_string(),
-                target_node_id: None,
-                // Discovery renews demand only for still-missing catalogue records.
-                // A removed or replaced source eventually releases a queued waiter.
-                deadline_ms: Some(now.saturating_add(REQUEST_RETENTION_MS)),
-                retain_identity: false,
-            },
-        })
-        .await?;
-    match outcome {
-        EnqueueOutcome::Accepted { job_id, .. }
-        | EnqueueOutcome::Existing {
-            job_id,
-            cancelled: false,
-            ..
-        } => store.background_job(&job_id).await,
-        _ => Ok(None),
     }
 }
 

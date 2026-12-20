@@ -1674,6 +1674,7 @@ paths = [
   "crates/plurxd-media-core/src/media_sessions/**",
   "crates/plurxd-http/src/http/internal_media_sessions.rs",
   "crates/plurxd-http/src/http/{hls,hls_request_metrics,network,pgs_overlay,stream}.rs",
+  "crates/plurxd-http/src/http/dv_active_area{,_tests}.rs",
   "crates/plurxd-media-core/src/chapter_markers.rs",
   "crates/plurxd-http/src/http/playback_devices.rs",
   "crates/plurxd-http/src/http/tests/playback_devices.rs",

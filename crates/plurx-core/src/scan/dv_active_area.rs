@@ -147,13 +147,15 @@ pub struct Run {
     pub area: Option<Area>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TimeBase {
     pub num: u32,
     pub den: u32,
@@ -417,6 +419,20 @@ impl StoredKind {
             Self::Refused => "refused",
         }
     }
+
+    /// The outcome a refusal code names: the `404` codes of the endpoint
+    /// (design §4.1) are the negative kinds' own names. `None` for anything
+    /// else, `timeline` included.
+    pub fn refusal(code: &str) -> Option<Self> {
+        [
+            Self::NoActiveArea,
+            Self::Unreadable,
+            Self::TooVariable,
+            Self::Refused,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str() == code)
+    }
 }
 
 /// What the levels job stores for a title beside its levels record: the
@@ -467,6 +483,162 @@ impl StoredOutcome {
             (_, body) => body.is_none(),
         }
     }
+}
+
+/// The revision of the transport conversion below. It is part of every
+/// served generation, so a corrected conversion changes the `ETag` of every
+/// timeline without a library re-read (design §4.3).
+pub const SERVED_REVISION: &str = "dv-active-area-served-1";
+
+/// The served `dv-active-area-v1` document (design §4.1).
+///
+/// Runs are on the source timeline of `pgs-v1` cue times: stored raw PTS
+/// minus the container's format start, in the stream time base. The value
+/// of that timeline at a session's player-local zero is its
+/// `media_origin_ms`, so a client maps a boundary to item time as
+/// `start · num / den − base`. `origin_us` is not served: the subtraction
+/// is already done, and a second offset convention is what §4.3 forbids.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Served {
+    pub format: &'static str,
+    /// Content hash of the stored body and [`SERVED_REVISION`]; the `ETag`.
+    pub generation: String,
+    pub frame: Frame,
+    pub time_base: TimeBase,
+    pub runs: Vec<Run>,
+    /// Pictures whose Level 5 was malformed; diagnostics (§6.5).
+    pub malformed: u64,
+}
+
+/// A stored body that does not read as a timeline [`build`] could have made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServeError(pub String);
+
+impl std::fmt::Display for ServeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stored DV active-area timeline: {}", self.0)
+    }
+}
+
+/// The stored body as written by [`StoredOutcome::of`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredTimeline {
+    format: String,
+    frame: Frame,
+    time_base: TimeBase,
+    origin_us: i64,
+    runs: Vec<StoredRun>,
+    malformed: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRun {
+    start: i64,
+    end: i64,
+    step: i64,
+    area: Option<StoredArea>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredArea {
+    top: f64,
+    bottom: f64,
+    left: f64,
+    right: f64,
+}
+
+/// The format start in stream ticks, rounded to the nearest tick.
+///
+/// FFprobe prints the start to the microsecond, so the stored origin is
+/// itself rounded; the nearest tick is the best the record allows. For a
+/// 90 kHz MPEG-TS stream that is within 0.6 of the tick the container
+/// started on (§4.3).
+pub fn origin_ticks(origin_us: i64, time_base: TimeBase) -> Option<i64> {
+    if time_base.num == 0 || time_base.den == 0 {
+        return None;
+    }
+    let numerator = i128::from(origin_us).checked_mul(i128::from(time_base.den))?;
+    let denominator = i128::from(time_base.num) * 1_000_000;
+    let rounded = (numerator.abs() * 2 + denominator) / (denominator * 2);
+    i64::try_from(if numerator < 0 { -rounded } else { rounded }).ok()
+}
+
+/// Converts a stored timeline body into what the endpoint serves: run times
+/// moved from raw source PTS onto the source timeline (`raw − origin`).
+pub fn serve(body: &str) -> Result<Served, ServeError> {
+    let refuse = |why: &str| ServeError(why.to_owned());
+    let stored: StoredTimeline =
+        serde_json::from_str(body).map_err(|error| ServeError(error.to_string()))?;
+    if stored.format != FORMAT {
+        return Err(refuse("unknown format"));
+    }
+    if stored.frame.width == 0 || stored.frame.height == 0 {
+        return Err(refuse("no frame size"));
+    }
+    let origin =
+        origin_ticks(stored.origin_us, stored.time_base).ok_or_else(|| refuse("no time base"))?;
+    if stored.runs.is_empty() {
+        return Err(refuse("no runs"));
+    }
+    let mut runs = Vec::with_capacity(stored.runs.len());
+    let mut previous_end = i64::MIN;
+    for run in &stored.runs {
+        if run.start >= run.end || run.step <= 0 || run.step > run.end - run.start {
+            return Err(refuse("a run has no span"));
+        }
+        if run.start < previous_end {
+            return Err(refuse("runs overlap"));
+        }
+        previous_end = run.end;
+        let area = run.area.as_ref().map(stored_area).transpose()?;
+        runs.push(Run {
+            start: run
+                .start
+                .checked_sub(origin)
+                .ok_or_else(|| refuse("start overflows"))?,
+            end: run
+                .end
+                .checked_sub(origin)
+                .ok_or_else(|| refuse("end overflows"))?,
+            step: run.step,
+            area,
+        });
+    }
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(SERVED_REVISION.as_bytes());
+    hash.update(b"\n");
+    hash.update(body.as_bytes());
+    Ok(Served {
+        format: FORMAT,
+        generation: hex::encode(hash.finalize()),
+        frame: stored.frame,
+        time_base: stored.time_base,
+        runs,
+        malformed: stored.malformed,
+    })
+}
+
+/// A stored fraction back in 1/10000 units; it was written from them, so it
+/// must land on one exactly.
+fn stored_area(area: &StoredArea) -> Result<Area, ServeError> {
+    let units = |fraction: f64| -> Result<u16, ServeError> {
+        let scaled = fraction * f64::from(SCALE);
+        let rounded = scaled.round();
+        if !(0.0..f64::from(SCALE)).contains(&rounded) || (scaled - rounded).abs() > 1e-6 {
+            return Err(ServeError("an area is not in 1/10000 of the frame".into()));
+        }
+        Ok(rounded as u16)
+    };
+    Ok(Area {
+        top: units(area.top)?,
+        bottom: units(area.bottom)?,
+        left: units(area.left)?,
+        right: units(area.right)?,
+    })
 }
 
 /// Pixel offsets as fractions of the displayed raster; `None` when they leave
@@ -847,5 +1019,174 @@ mod tests {
             body: Some("{}".into()),
         };
         assert!(!malformed.well_formed());
+    }
+
+    /// The served runs are the stored raw PTS minus the container start, in
+    /// the same ticks; frame, time base, `step`, areas and the malformed
+    /// count pass through, and `origin_us` is not served.
+    #[test]
+    fn serving_moves_raw_pts_onto_the_source_timeline() {
+        // An MPEG-TS clock: 90 kHz, the container starting at 10.0 s and the
+        // video half a second later.
+        let tb = TimeBase {
+            num: 1,
+            den: 90_000,
+        };
+        let origin_us = 10_000_000;
+        let first = 945_000;
+        let pictures: Vec<Picture> = (0..6)
+            .map(|index| Picture {
+                pts: first + index * 3754,
+                duration: 3754,
+                level5: if index < 3 {
+                    Level5::Area([0, 260, 0, 260])
+                } else {
+                    Level5::Zero
+                },
+            })
+            .collect();
+        let built = build(UHD, tb, origin_us, &pictures).expect("built");
+        let stored = StoredOutcome::of(&built);
+        let body = stored.body.as_deref().expect("timeline body");
+        let served = serve(body).expect("served");
+        assert_eq!(served.format, FORMAT);
+        assert_eq!((served.frame, served.time_base), (UHD, tb));
+        assert_eq!(served.malformed, 0);
+        let Outcome::Timeline(timeline) = &built else {
+            panic!("timeline");
+        };
+        assert_eq!(served.runs.len(), timeline.runs.len());
+        for (served, raw) in served.runs.iter().zip(&timeline.runs) {
+            assert_eq!(served.start, raw.start - 900_000);
+            assert_eq!(served.end, raw.end - 900_000);
+            assert_eq!((served.step, served.area), (raw.step, raw.area));
+        }
+        // The first run starts where the video does on the container clock.
+        assert_eq!(served.runs[0].start, 45_000, "0.5 s at 90 kHz");
+        assert_eq!(served.runs.last().expect("runs").end, 45_000 + 6 * 3754);
+        let json = serde_json::to_value(&served).expect("JSON");
+        assert_eq!(
+            json["runs"][0],
+            serde_json::json!({"start": 45_000, "end": 45_000 + 3 * 3754, "step": 3754,
+                "area": {"top": 0.1204, "bottom": 0.1204, "left": 0.0, "right": 0.0}})
+        );
+        assert!(json.get("origin_us").is_none());
+        assert_eq!(json["generation"], served.generation);
+        assert_eq!(served.generation.len(), 64);
+    }
+
+    /// The generation is the content hash: stable for one body, different
+    /// for another, and different for another conversion revision.
+    #[test]
+    fn the_served_generation_names_the_body_and_the_conversion() {
+        let body = |origin_us| {
+            StoredOutcome::of(
+                &build(
+                    UHD,
+                    TB,
+                    origin_us,
+                    &[picture(0, Level5::Area([0, 260, 0, 260]))],
+                )
+                .expect("built"),
+            )
+            .body
+            .expect("body")
+        };
+        let a = serve(&body(0)).expect("served");
+        assert_eq!(a.generation, serve(&body(0)).expect("again").generation);
+        assert_ne!(a.generation, serve(&body(1_000)).expect("other").generation);
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            a.generation,
+            hex::encode(Sha256::digest(
+                format!("{SERVED_REVISION}\n{}", body(0)).as_bytes()
+            ))
+        );
+    }
+
+    /// Ticks round to the nearest; a negative start and a tick-exact one are
+    /// exact.
+    #[test]
+    fn the_origin_converts_to_the_nearest_tick() {
+        let ts = TimeBase {
+            num: 1,
+            den: 90_000,
+        };
+        assert_eq!(origin_ticks(1_400_000, ts), Some(126_000));
+        // 126001 ticks print as 1.400011 s: 126000.99 ticks back.
+        assert_eq!(origin_ticks(1_400_011, ts), Some(126_001));
+        assert_eq!(origin_ticks(-1_500_000, ts), Some(-135_000));
+        assert_eq!(origin_ticks(0, TB), Some(0));
+        let mkv = TimeBase { num: 1, den: 1000 };
+        assert_eq!(origin_ticks(41_708, mkv), Some(42));
+        assert_eq!(origin_ticks(1, TimeBase { num: 0, den: 1 }), None);
+    }
+
+    /// A body this module could not have written is an error, never served.
+    #[test]
+    fn serving_refuses_a_body_build_could_not_have_written() {
+        let good = serde_json::json!({
+            "format": FORMAT, "frame": {"width": 3840, "height": 2160},
+            "time_base": {"num": 1, "den": 24000}, "origin_us": 0,
+            "runs": [{"start": 0, "end": 1001, "step": 1001, "area": null}],
+            "malformed": 0
+        });
+        assert!(serve(&good.to_string()).is_ok());
+        let mutated = |path: &[&str], value: serde_json::Value| {
+            let mut body = good.clone();
+            let mut target = &mut body;
+            for key in &path[..path.len() - 1] {
+                target = if let Ok(index) = key.parse::<usize>() {
+                    &mut target[index]
+                } else {
+                    &mut target[*key]
+                };
+            }
+            target[path[path.len() - 1]] = value;
+            body.to_string()
+        };
+        for bad in [
+            mutated(&["format"], "pgs-v1".into()),
+            mutated(&["frame", "width"], 0.into()),
+            mutated(&["time_base", "den"], 0.into()),
+            mutated(&["runs"], serde_json::json!([])),
+            mutated(&["runs", "0", "end"], 0.into()),
+            mutated(&["runs", "0", "step"], 0.into()),
+            mutated(&["runs", "0", "step"], 2000.into()),
+            mutated(
+                &["runs", "0", "area"],
+                serde_json::json!({"top": 0.12345, "bottom": 0.0, "left": 0.0, "right": 0.0}),
+            ),
+            mutated(
+                &["runs", "0", "area"],
+                serde_json::json!({"top": 1.0, "bottom": 0.0, "left": 0.0, "right": 0.0}),
+            ),
+            mutated(&["extra"], 1.into()),
+            "not json".to_owned(),
+        ] {
+            assert!(serve(&bad).is_err(), "{bad}");
+        }
+        let overlapping = serde_json::json!({
+            "format": FORMAT, "frame": {"width": 3840, "height": 2160},
+            "time_base": {"num": 1, "den": 24000}, "origin_us": 0,
+            "runs": [{"start": 0, "end": 1001, "step": 1001, "area": null},
+                     {"start": 1000, "end": 2002, "step": 1001, "area": null}],
+            "malformed": 0
+        });
+        assert!(serve(&overlapping.to_string()).is_err());
+    }
+
+    #[test]
+    fn refusal_codes_are_the_negative_kinds() {
+        for kind in [
+            StoredKind::NoActiveArea,
+            StoredKind::Unreadable,
+            StoredKind::TooVariable,
+            StoredKind::Refused,
+        ] {
+            assert_eq!(StoredKind::refusal(kind.as_str()), Some(kind));
+        }
+        assert_eq!(StoredKind::refusal("timeline"), None);
+        assert_eq!(StoredKind::refusal("sharing_asset_not_found"), None);
     }
 }

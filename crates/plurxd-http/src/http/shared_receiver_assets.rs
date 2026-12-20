@@ -1,6 +1,6 @@
 //! Receiver pre-session file assets — subtitle WebVTT, PGS overlay manifest
-//! and objects, chapter thumbnails — and the typed closure for every shared
-//! file suffix B does not serve.
+//! and objects, chapter thumbnails, the Dolby Vision active-area timeline —
+//! and the typed closure for every shared file suffix B does not serve.
 //!
 //! An asset is read fresh from the pinned Source on every request: no B cache,
 //! `Cache-Control: no-store`. The caller is either the signed-in viewer
@@ -9,6 +9,7 @@
 //! body carries a file-scoped receiver authority that the content guard
 //! re-observes before it leaves.
 use super::{
+    dv_active_area,
     error::ApiError,
     extract::{AuthUser, RawToken},
     hls::SourcePlaybackTarget,
@@ -48,6 +49,10 @@ pub(crate) fn viewer_router(state: AppState) -> Router<AppState> {
         .route(
             "/shared/imports/{import}/files/{locator}/chapters/{index}/thumb",
             get(chapter_thumb),
+        )
+        .route(
+            "/shared/imports/{import}/files/{locator}/dv/active-area.json",
+            get(dv_active_area_timeline),
         )
         .route("/shared/imports/{import}/files/{locator}/captions",get(captions))
         .route("/shared/imports/{import}/files/{locator}/captions/{asset}/manifest",get(caption_manifest))
@@ -234,6 +239,13 @@ async fn overlay_object(
     )
     .await
 }
+async fn dv_active_area_timeline(
+    State(state): State<AppState>,
+    Path((import, locator)): Path<(String, String)>,
+    parts: Parts,
+) -> Result<Response, ApiError> {
+    serve(state, parts, &import, &locator, "dv/active-area.json").await
+}
 async fn chapter_thumb(
     State(state): State<AppState>,
     Path((import, locator, index)): Path<(String, String, String)>,
@@ -359,9 +371,11 @@ async fn serve(
         | SharingFileResourceKind::ChapterThumbnail { .. }
         | SharingFileResourceKind::Captions
         | SharingFileResourceKind::CaptionManifest
-        | SharingFileResourceKind::CaptionSegment => false,
+        | SharingFileResourceKind::CaptionSegment
+        | SharingFileResourceKind::DvActiveArea => false,
         _ => return Err(resource_unsupported().await),
     };
+    let active_area = resource.kind() == SharingFileResourceKind::DvActiveArea;
     let caption = matches!(
         resource.kind(),
         SharingFileResourceKind::Captions
@@ -424,8 +438,13 @@ async fn serve(
         .await
         .map_err(source_failure)?;
     let mut response = match asset {
+        PeerFileAsset::Preparing if active_area => dv_active_area::preparing_response(),
         PeerFileAsset::Preparing => preparing(),
         PeerFileAsset::Absent => StatusCode::NO_CONTENT.into_response(),
+        PeerFileAsset::NoActiveArea(kind) => return Err(dv_active_area::refusal(kind)),
+        PeerFileAsset::Ready { bytes, .. } if active_area => {
+            active_area_response(&bytes, &parts.headers)?
+        }
         PeerFileAsset::Ready {
             bytes,
             mime,
@@ -479,6 +498,32 @@ pub(crate) fn project_manifest(
     let projected = super::sharing_playback_wire::project_shared_overlay(manifest, reference, key)
         .map_err(|_| unavailable())?;
     serde_json::to_vec(&projected).map_err(|_| unavailable())
+}
+
+/// The Source's served timeline, relayed whole with its generation as the
+/// `ETag`; this viewer's `If-None-Match` on that generation is a `304`, as on
+/// the Local route.
+pub(crate) fn active_area_response(
+    bytes: &[u8],
+    request: &axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    #[derive(serde::Deserialize)]
+    struct Served<'a> {
+        format: &'a str,
+        generation: &'a str,
+    }
+    let served: Served = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
+    if served.format != plurx_core::scan::dv_active_area::FORMAT
+        || served.generation.len() != 64
+        || !served
+            .generation
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(unavailable());
+    }
+    let response = dv_active_area::timeline_response(bytes.to_vec(), served.generation)?;
+    Ok(dv_active_area::conditional(response, request))
 }
 
 fn preparing() -> Response {
@@ -1138,6 +1183,79 @@ mod tests {
             .is_err());
         }
         assert!(project_manifest(b"not json", &fixture.reference, &fixture.key).is_err());
+    }
+
+    /// The receiver relays the Source's served timeline whole, with the
+    /// same generation as its `ETag` and the Local `304` for this viewer's
+    /// `If-None-Match`; a body that is not a served timeline is refused.
+    #[test]
+    fn sharing_receiver_dv_active_area_keeps_the_generation_and_answers_304() {
+        use plurx_core::scan::dv_active_area::{
+            build, serve, Frame, Level5, Picture, StoredOutcome, TimeBase,
+        };
+        let stored = StoredOutcome::of(
+            &build(
+                Frame {
+                    width: 1920,
+                    height: 1080,
+                },
+                TimeBase { num: 1, den: 1000 },
+                0,
+                &[Picture {
+                    pts: 0,
+                    duration: 42,
+                    level5: Level5::Area([0, 132, 0, 132]),
+                }],
+            )
+            .expect("timeline"),
+        );
+        let served = serve(stored.body.as_deref().expect("body")).expect("served");
+        let bytes = serde_json::to_vec(&served).expect("served JSON");
+        let local = dv_active_area::timeline_response(bytes.clone(), &served.generation)
+            .expect("Local response");
+        let etag = format!("\"{}\"", served.generation);
+        let none = axum::http::HeaderMap::new();
+        let relayed = active_area_response(&bytes, &none).expect("relayed");
+        assert_eq!(relayed.status(), StatusCode::OK);
+        assert_eq!(relayed.headers()[header::ETAG], etag.as_str());
+        assert_eq!(
+            relayed.headers()[header::ETAG],
+            local.headers()[header::ETAG]
+        );
+        assert_eq!(relayed.headers()[header::CONTENT_TYPE], "application/json");
+        let mut matching = axum::http::HeaderMap::new();
+        matching.insert(header::IF_NONE_MATCH, etag.parse().expect("header"));
+        let not_modified = active_area_response(&bytes, &matching).expect("relayed");
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(not_modified.headers()[header::ETAG], etag.as_str());
+        let mut stale = axum::http::HeaderMap::new();
+        stale.insert(header::IF_NONE_MATCH, "\"stale\"".parse().expect("header"));
+        assert_eq!(
+            active_area_response(&bytes, &stale)
+                .expect("relayed")
+                .status(),
+            StatusCode::OK
+        );
+        for bad in [
+            br#"{"format":"pgs-v1","generation":"aa"}"#.to_vec(),
+            format!(
+                r#"{{"format":"dv-active-area-v1","generation":"{}"}}"#,
+                "A".repeat(64)
+            )
+            .into_bytes(),
+            b"not json".to_vec(),
+        ] {
+            assert!(active_area_response(&bad, &none).is_err());
+        }
+        // The Source's refusal codes come back as the Local ones.
+        for kind in [
+            plurx_core::scan::dv_active_area::StoredKind::NoActiveArea,
+            plurx_core::scan::dv_active_area::StoredKind::Refused,
+        ] {
+            let error = dv_active_area::refusal(kind);
+            assert_eq!(error.http_status(), StatusCode::NOT_FOUND);
+            assert_eq!(error.code(), Some(kind.as_str()));
+        }
     }
 
     #[test]

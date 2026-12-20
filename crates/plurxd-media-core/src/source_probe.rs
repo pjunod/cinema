@@ -157,6 +157,68 @@ fn now_ms() -> i64 {
         .map(|t| t.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
 }
+
+/// The levels job for `file`'s current source: the active one under its
+/// dedupe key ([`plurx_core::scan::dv_levels::job_key`], one per source
+/// generation and parser), or a newly enqueued one. `None` when the queue
+/// declines it: no demand (the source no longer needs a read), a full queue,
+/// a draining group or a cancelled job.
+///
+/// The background walker and the active-area endpoint's miss
+/// (`docs/clients/DV-LEVEL5-CAPTION-HINT.md` §3.5) both come through here,
+/// so a request never adds a second job for a generation the walker is
+/// already reading, and repeated requests find the active job first.
+pub async fn dv_levels_job(
+    store: &dyn plurx_core::store::Store,
+    file: &plurx_core::domain::MediaFile,
+) -> Result<Option<plurx_core::store::background_jobs::BackgroundJob>, plurx_core::error::StoreError>
+{
+    use plurx_core::store::background_jobs::{
+        EnqueueJob, EnqueueOutcome, JobPayload, JobRequest, REQUEST_RETENTION_MS,
+    };
+    use sha2::{Digest, Sha256};
+    let key = plurx_core::scan::dv_levels::job_key(file.id, file.size, file.mtime);
+    if let Some(existing) = store.active_dv_levels_job(&key).await? {
+        return Ok(Some(existing));
+    }
+    let request = uuid::Uuid::new_v4().to_string();
+    let now = now_ms();
+    let outcome = store
+        .enqueue_job(EnqueueJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            payload: JobPayload::DvLevelsScan {
+                file_id: file.id,
+                source_size: file.size,
+                source_mtime: file.mtime,
+            },
+            dedupe_key: key.clone(),
+            priority: 0,
+            not_before_ms: now,
+            now_ms: now,
+            request: JobRequest {
+                scope: "dv-levels".into(),
+                request_id: request,
+                request_digest: hex::encode(Sha256::digest(key.as_bytes())),
+                consumer_kind: "dv_levels_scan".into(),
+                consumer_ref: file.id.to_string(),
+                target_node_id: None,
+                // Discovery renews demand only for still-missing catalogue records.
+                // A removed or replaced source eventually releases a queued waiter.
+                deadline_ms: Some(now.saturating_add(REQUEST_RETENTION_MS)),
+                retain_identity: false,
+            },
+        })
+        .await?;
+    match outcome {
+        EnqueueOutcome::Accepted { job_id, .. }
+        | EnqueueOutcome::Existing {
+            job_id,
+            cancelled: false,
+            ..
+        } => store.background_job(&job_id).await,
+        _ => Ok(None),
+    }
+}
 async fn snapshot(path: &Path) -> Option<(i64, i64)> {
     let meta = tokio::fs::metadata(path).await.ok()?;
     if !meta.is_file() {
