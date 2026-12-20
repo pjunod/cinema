@@ -123,6 +123,7 @@ class MappingTests(unittest.TestCase):
         cases = {
             f"http://{LAN4}7:3000/noirr/plurx/pulls/1": "http://forge.lan:3000/noirr/plurx/pulls/1",
             f"{LAN4}7:3000/noirr/plurxd:main": "forge.lan:3000/noirr/plurxd:main",
+            f"http://{LAN5}230:3000/noirr/plurx": "http://forge.lan:3000/noirr/plurx",
             f"http://{LAN4}7:32400": "http://10.42.4.7:32400",
             f"{LAN4}7:30000": "10.42.4.7:30000",
             f"{LAN5}236 and {LAN4}0/24": "10.42.5.236 and 10.42.4.0/24",

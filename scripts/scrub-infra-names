@@ -23,6 +23,7 @@ Mapping table
   host       qnap                         nas
   host       billy (the SSH jump host)    jump1
   forge      192.168.4.7:3000             forge.lan:3000 (scheme, path kept)
+  forge      192.168.5.230:3000           forge.lan:3000 (its own address)
   lan        192.168.4.x / 192.168.5.x    10.42.4.x / 10.42.5.x (last two
                                           octets kept)
   home       /Users/pjunod, /home/pjunod  ~
@@ -198,9 +199,10 @@ def _host(match: re.Match[str]) -> str | None:
 
 def _rules() -> list[Rule]:
     rules = [
-        # The Forgejo box on its web port: keep any scheme and the path.
+        # The forge on its web port, at its old (forwarded) or own address:
+        # keep any scheme and the path.
         Rule("forge",
-             re.compile(r"(?<![\d.])192\.168\.4\.7:3000(?!\d)"),
+             re.compile(r"(?<![\d.])192\.168\.(?:4\.7|5\.230):3000(?!\d)"),
              lambda m: "forge.lan:3000"),
         Rule("lan",
              re.compile(r"(?<![\d.])192\.168\.([45])\.(?=[\dxX*<{])"),
