@@ -1003,6 +1003,7 @@ mod tests {
                         bl_compat_id: Some(compat_id),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
@@ -1847,6 +1848,10 @@ mod tests {
             "CREATE INDEX dvr_recordings_airing_page",
             // v162 adds the empty native identity table.
             "CREATE TABLE storage_identity",
+            // v163 and v164 add only subtitle scheduling indexes; the
+            // fixture rewind drops both before the native identity table.
+            "CREATE INDEX live_subtitle_translation_operations",
+            "CREATE INDEX background_jobs_subtitle_operation",
         ];
 
         assert!(

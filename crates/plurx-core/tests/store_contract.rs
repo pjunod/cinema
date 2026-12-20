@@ -763,8 +763,8 @@ const SHARED_CACHE_METHODS: &[&str] = &[
 const BACKGROUND_JOB_METHODS: &[&str] = &[
     // The split soundtrack publication test checks source and job fencing
     // and resolves the result only on the placement that prepared it.
-    "latest_split_truehd_job",
-    "publish_split_truehd",
+    "latest_soundtrack_job",
+    "publish_soundtrack",
     "ai_subtitle_active_work",
     "ai_subtitle_intent",
     "ai_subtitle_viewer",
@@ -14606,6 +14606,74 @@ async fn replicated_strict_open_requires_voter_installed_dispatch() {
         .expect("strict open after voter migration");
 }
 
+/// A voter adds the subtitle scheduling indexes (standalone v163 and v164)
+/// to a catalog that predates them, settles a half-installed pair, and
+/// reopening leaves exactly the committed statements.
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicated_subtitle_indexes_install_and_reopen() {
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let client = Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("subtitle index client");
+    let telemetry = cluster._root.path().join("subtitle-indexes.db");
+    let indexes = || async {
+        let rows: Vec<I64Value> = client
+            .query_consistent_map(
+                "SELECT COUNT(*) AS value FROM sqlite_master WHERE type='index' AND sql IN (\
+                 'CREATE INDEX live_subtitle_translation_operations ON subtitle_translation_operations(created_at_ms,id,stopped,state) WHERE stopped=0 AND state NOT IN (''failed'',''complete'')',\
+                 'CREATE INDEX background_jobs_subtitle_operation ON background_jobs(COALESCE(json_extract(payload_json,''$.operation_id''),json_extract(payload_json,''$.recipe.operation_id'')),state) WHERE kind IN (''subtitle_translation_prepare'',''subtitle_translation_range'')')",
+                hiqlite::params!(),
+            )
+            .await
+            .expect("read the subtitle indexes");
+        rows[0].value
+    };
+    let store = HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
+        .await
+        .expect("bootstrap with the subtitle indexes");
+    drop(store);
+    assert_eq!(indexes().await, 2, "bootstrap installs both indexes");
+
+    for drops in [
+        &[
+            "DROP INDEX live_subtitle_translation_operations",
+            "DROP INDEX background_jobs_subtitle_operation",
+        ][..],
+        &["DROP INDEX background_jobs_subtitle_operation"][..],
+    ] {
+        client
+            .txn(drops.iter().map(|sql| (*sql, hiqlite::params!())))
+            .await
+            .expect("remove the subtitle indexes")
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("commit the older catalog");
+        drop(
+            HiqliteAuthStore::open(client.clone(), &telemetry)
+                .await
+                .expect("strict open reads a catalog without the indexes"),
+        );
+        assert_eq!(indexes().await, 2 - drops.len() as i64);
+        for _ in 0..2 {
+            drop(
+                HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+                    .await
+                    .expect("voter installs the subtitle indexes"),
+            );
+            assert_eq!(indexes().await, 2);
+        }
+    }
+}
+
 #[cfg(feature = "hiqlite-contract-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replicated_dvr_airing_page_migration_keeps_populated_cursor() {
@@ -14687,6 +14755,14 @@ async fn replicated_dvr_airing_page_migration_keeps_populated_cursor() {
     };
     assert_eq!(titles(&page), titles(&expected));
 }
+
+/// Indexes the current Store adds on subtitle tables outside any extension
+/// shape (standalone v163 and v164).
+#[cfg(feature = "hiqlite-contract-tests")]
+const SUBTITLE_SCHEDULING_INDEXES: [&str; 2] = [
+    "live_subtitle_translation_operations",
+    "background_jobs_subtitle_operation",
+];
 
 /// Plan removal of an exact, empty replicated fixture extension before an
 /// older migration reconstructs its dependencies.
@@ -14857,9 +14933,13 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
             )
             .await
             .expect("translation fixture shape");
+        // The subtitle scheduling indexes (standalone v163 and v164) sit on
+        // the extension's tables but are not part of it. They hold no data and
+        // are dropped in the same transaction below.
         objects
             .iter_mut()
             .map(|row| (row.get::<String>("name"), row.get::<String>("sql")))
+            .filter(|(name, _)| !SUBTITLE_SCHEDULING_INDEXES.contains(&name.as_str()))
             .collect::<Vec<_>>()
     };
     assert_eq!(
@@ -14904,6 +14984,12 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         )
         .map(|sql| (sql, hiqlite::params!()))
         .collect();
+    statements.splice(
+        0..0,
+        SUBTITLE_SCHEDULING_INDEXES
+            .iter()
+            .map(|name| (format!("DROP INDEX IF EXISTS {name}"), hiqlite::params!())),
+    );
     statements.insert(
         0,
         (
@@ -17525,6 +17611,7 @@ async fn replicated_v24_store_migrates_recovery_guards_and_rejects_malformed_sha
                     bl_compat_id: Some(6),
                     el_present: Some(true),
                     rpu_present: Some(true),
+                    in_band_only: false,
                 },
                 raw_json: Some("{}".to_owned()),
                 ..Default::default()
@@ -24171,6 +24258,93 @@ async fn every_planning_key_write_moves_the_playback_input_generation() {
     .await;
 }
 
+/// Dolby Vision found only in a stream's pictures is not a column: both
+/// backends project it from the verified packet-sample graft in the stored
+/// probe document, so it loads with the row and a later facts write (the
+/// level or refit backfills) cannot clear it.
+#[tokio::test]
+async fn in_band_only_dolby_vision_loads_from_the_probe_graft_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "In-band DV".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/inband".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Elementary Stream".to_owned(),
+                year: Some(2024),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let probe = |graft: bool| ProbeResult {
+            container: Some("mkv".into()),
+            video_codec: Some("hevc".into()),
+            hdr: Some(if graft { "dolby_vision" } else { "hdr10" }.into()),
+            dolby_vision: DolbyVisionFacts {
+                profile: graft.then_some(8),
+                rpu_present: graft.then_some(true),
+                in_band_only: graft,
+                ..Default::default()
+            },
+            raw_json: Some(if graft {
+                r#"{"streams":[],"plurx_dv_packet_sample_v1":{"origin":"source_packet_sample","stream_index":0,"sampled_profile":8,"packets":16,"base_transfer":"smpte2084"}}"#.into()
+            } else {
+                r#"{"streams":[]}"#.into()
+            }),
+            ..Default::default()
+        };
+        let sampled = store
+            .upsert_file(item, "/inband/sampled.mkv", 1_000, 10, &probe(true))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: sampled file: {error}"));
+        let plain = store
+            .upsert_file(item, "/inband/plain.mkv", 1_000, 10, &probe(false))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: plain file: {error}"));
+        let read = |id| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .get_file(id)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: the file it just wrote"))
+            }
+        };
+        assert!(read(sampled).await.dolby_vision.in_band_only, "{backend}");
+        assert!(!read(plain).await.dolby_vision.in_band_only, "{backend}");
+
+        store
+            .set_file_dolby_vision(
+                sampled,
+                DolbyVisionFacts {
+                    profile: Some(8),
+                    level: Some(6),
+                    rpu_present: Some(true),
+                    ..Default::default()
+                },
+                Some("Dolby Vision · Profile 8 (HDR10-compatible)"),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: facts write: {error}"));
+        assert!(
+            read(sampled).await.dolby_vision.in_band_only,
+            "{backend}: a facts write does not clear the graft-backed fact"
+        );
+    })
+    .await;
+}
+
 /// The Dolby Vision columns round-trip, and the backfill can find the rows it
 /// exists for.
 ///
@@ -24222,6 +24396,7 @@ async fn dolby_vision_facts_round_trip_and_the_backfill_finds_what_it_needs() {
                         bl_compat_id: Some(6),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".into()),
                     ..Default::default()
@@ -36432,6 +36607,7 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
                         bl_compat_id: Some(6),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
@@ -36453,6 +36629,7 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
                         bl_compat_id: Some(4),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
@@ -36474,6 +36651,7 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
                         bl_compat_id: Some(6),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
@@ -36495,6 +36673,7 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
                         bl_compat_id: Some(1),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
@@ -36516,6 +36695,7 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
                         bl_compat_id: Some(6),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
@@ -36722,6 +36902,7 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
                             bl_compat_id: Some(6),
                             el_present: Some(false),
                             rpu_present: Some(true),
+                            in_band_only: false,
                         },
                         raw_json: Some("{}".to_owned()),
                         ..Default::default()
@@ -36754,6 +36935,7 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
                             bl_compat_id: Some(6),
                             el_present: Some(true),
                             rpu_present: Some(true),
+                            in_band_only: false,
                         },
                         raw_json: Some("{}".to_owned()),
                         ..Default::default()
@@ -37107,6 +37289,7 @@ async fn hiqlite_dv_queue_outcome_is_bound_to_the_atomic_admission_snapshot() {
             bl_compat_id: Some(1),
             el_present: Some(true),
             rpu_present: Some(true),
+            in_band_only: false,
         },
         raw_json: Some("{}".to_owned()),
         ..Default::default()
@@ -37138,6 +37321,7 @@ async fn hiqlite_dv_queue_outcome_is_bound_to_the_atomic_admission_snapshot() {
             bl_compat_id: Some(1),
             el_present: Some(false),
             rpu_present: Some(true),
+            in_band_only: false,
         },
         raw_json: Some("{}".to_owned()),
         ..Default::default()
@@ -37242,6 +37426,7 @@ async fn dv_recovery_guard_fenced_contract_runs_through_dyn_store() {
                         bl_compat_id: Some(6),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     ..Default::default()
                 },
@@ -37406,6 +37591,7 @@ async fn dv_conversion_retry_batch_does_not_starve_never_queued_files() {
                             bl_compat_id: Some(6),
                             el_present: Some(true),
                             rpu_present: Some(true),
+                            in_band_only: false,
                         },
                         raw_json: Some("{}".to_owned()),
                         ..Default::default()

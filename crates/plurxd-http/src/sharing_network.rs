@@ -110,6 +110,71 @@ async fn token(state: &AppState) -> Result<Secret> {
         )
         .map_err(|_| "sharing_network_authorization_required")
 }
+/// A single-use, preauthorized, non-ephemeral auth key that lets this
+/// Cinema's own Tailscale node join the tailnet once, as a device of the API
+/// key's user. Expires in ten minutes; never stored.
+pub(crate) async fn mint_join_key(state: &AppState) -> Result<Secret> {
+    let token = token(state).await?;
+    let reply = request(
+        &token,
+        reqwest::Method::POST,
+        "tailnet/-/keys",
+        Some(json!({
+            "capabilities": {"devices": {"create": {
+                "reusable": false, "ephemeral": false, "preauthorized": true}}},
+            "expirySeconds": 600,
+            "description": "Cinema sharing node"
+        })),
+    )
+    .await?;
+    join_key(&reply)
+}
+fn join_key(reply: &Value) -> Result<Secret> {
+    reply
+        .get("key")
+        .and_then(Value::as_str)
+        .filter(|key| {
+            key.starts_with("tskey-auth-")
+                && key.len() <= 512
+                && !key
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        })
+        .map(Secret::from_cleartext)
+        .ok_or("sharing_network_invalid_response")
+}
+/// Keep this Cinema's own device signed in after the API key expires.
+/// `device` is the node's own stable ID, from its own status.
+pub(crate) async fn disable_key_expiry(state: &AppState, device: &str) -> Result<()> {
+    if !good_id(device) {
+        return Err("sharing_network_invalid_response");
+    }
+    let token = token(state).await?;
+    request(
+        &token,
+        reqwest::Method::POST,
+        &format!("device/{device}/key"),
+        Some(json!({"keyExpiryDisabled": true})),
+    )
+    .await
+    .map(|_| ())
+}
+/// Remove this Cinema's own device from the tailnet. An already removed
+/// device is reported as `sharing_network_not_found`.
+pub(crate) async fn delete_device(state: &AppState, device: &str) -> Result<()> {
+    if !good_id(device) {
+        return Err("sharing_network_invalid_response");
+    }
+    let token = token(state).await?;
+    request(
+        &token,
+        reqwest::Method::DELETE,
+        &format!("device/{device}"),
+        None,
+    )
+    .await
+    .map(|_| ())
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Device {
@@ -857,6 +922,23 @@ async fn retain_other_authority(state: &AppState, token: &Secret, share: &Share)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn join_keys_are_single_auth_keys_only() {
+        assert_eq!(
+            super::join_key(&serde_json::json!({"key":"tskey-auth-kAbc-123"}))
+                .expect("auth key")
+                .expose(),
+            "tskey-auth-kAbc-123"
+        );
+        for reply in [
+            serde_json::json!({}),
+            serde_json::json!({"key":"tskey-api-kAbc-123"}),
+            serde_json::json!({"key":"tskey-auth-a b"}),
+            serde_json::json!({"key": format!("tskey-auth-{}", "x".repeat(600))}),
+        ] {
+            assert!(super::join_key(&reply).is_err());
+        }
+    }
     use super::*;
     #[test]
     fn share_acceptance_reads_the_accepting_login_and_the_keys_tailnet() {

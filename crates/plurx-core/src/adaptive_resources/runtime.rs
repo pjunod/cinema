@@ -403,10 +403,30 @@ impl NodeResourceRuntime {
         {
             self.reconcile_recovered_s_imports(Instant::now() + std::time::Duration::from_secs(30))
                 .await?;
+            self.dispose_cleanup_only_recovered_s(
+                Instant::now() + std::time::Duration::from_secs(30),
+            )
+            .await?;
             self.reconcile_recovered_r_imports(Instant::now() + std::time::Duration::from_secs(30))
                 .await?;
             self.cleanup_recovered_r_outputs(Instant::now() + std::time::Duration::from_secs(30))
                 .await?;
+        }
+        Ok(())
+    }
+
+    /// The daemon's startup step after open: reconcile every supported exact
+    /// recovery, then refuse to start while anything stays unreconciled. Only
+    /// exact positively imported/committed dormant S can re-enter serving;
+    /// unknown producers, partial effects and unsupported old domains keep
+    /// every charge and cannot be bypassed through legacy startup. The one
+    /// exception is scratch protected for an exited rolling-copy job, which
+    /// stays charged and quarantined while serving continues. The daemon and
+    /// the restart tests both call exactly this.
+    pub async fn finish_daemon_startup(&self) -> Result<(), RuntimeOpenError> {
+        self.reconcile_startup_recovery().await?;
+        if self.has_unreconciled_custody_outside_rolling_copy_quarantine() {
+            return Err(RuntimeOpenError::Unreconciled);
         }
         Ok(())
     }
@@ -442,6 +462,8 @@ pub enum RuntimeOpenError {
     Custody(#[from] CustodyError),
     #[error("resource custody accounting reconstruction unavailable")]
     Accounting(AdmissionRefusal),
+    #[error("unreconciled physical resource custody prevents cleanup and competing startup work")]
+    Unreconciled,
 }
 
 impl From<AdmissionRefusal> for RuntimeOpenError {

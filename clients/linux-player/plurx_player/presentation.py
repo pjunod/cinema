@@ -21,8 +21,9 @@ PROPERTIES = (
     "current-gpu-context", "display-names", "display-fps", "display-sync-active",
     "estimated-display-fps", "frame-drop-count", "decoder-frame-drop-count",
     "mistimed-frame-count", "vo-delayed-frame-count", "paused-for-cache", "pause",
-    "seeking", "native-dovi-target-state", "vo-passes", CONTROLS,
+    "seeking", "native-dovi-target-state", "native-dovi-import-state", "vo-passes", CONTROLS,
 )
+LAYER_PATHS = ("hwdec", "upload", "failed", "none")
 
 
 def _uint(value):
@@ -61,6 +62,39 @@ def _passes(value):
     return [_pass_times(item) for item in value] if isinstance(value, list) and value else None
 
 
+def _layer(state, prefix):
+    path = state.get(f"{prefix}-path")
+    if path not in LAYER_PATHS:
+        return None
+    present = path != "none"
+    mapped = path in ("hwdec", "upload")
+    return {"path": path,
+            "hwdec": _label(state.get(f"{prefix}-hwdec")) if path == "hwdec" else None,
+            # Whether the interop actually mapped the surface; an attached enhancement
+            # layer the renderer did not compose is never acquired.
+            "acquired": _bool(state.get(f"{prefix}-acquired")) if path == "hwdec" else None,
+            "source_format": _label(state.get(f"{prefix}-source-format")) if present else None,
+            "source_subformat": _label(state.get(f"{prefix}-source-subformat")) if present else None,
+            "mapped_format": _label(state.get(f"{prefix}-mapped-format")) if mapped else None,
+            "width": _uint(state.get(f"{prefix}-width")) if mapped else None,
+            "height": _uint(state.get(f"{prefix}-height")) if mapped else None}
+
+
+def renderer_import(state):
+    """How each layer of the frame presented by the last successful render
+    reached the renderer, and monotonic render counters. A hwdec path is a
+    mapping, not proof that no later pass copies the picture; difference
+    counters only within one generation."""
+    if not isinstance(state, dict) or _uint(state.get("generation")) is None:
+        return None
+    return {"generation": state["generation"],
+            "renders": _uint(state.get("renders")),
+            "composed_fresh": _uint(state.get("composed-fresh")),
+            "composed_reused": _uint(state.get("composed-reused")),
+            "base": _layer(state, "base"),
+            "enhancement": _layer(state, "enhancement")}
+
+
 def observations(props):
     sync = _bool(props.get("display-sync-active"))
     outputs = props.get("display-names")
@@ -71,6 +105,9 @@ def observations(props):
     if not isinstance(native, dict) or native.get("active") is not True or _uint(native.get("generation")) is None:
         native = {}
     composed = _bool(native.get("enhancement-layer-composed"))
+    layers = renderer_import(props.get("native-dovi-import-state"))
+    counted = bool(layers) and None not in (layers["renders"], layers["composed_fresh"],
+                                            layers["composed_reused"])
     return {
         "mpv": _label(props.get("mpv-version")),
         "decoder_api": _label(props.get("hwdec-current")),
@@ -92,11 +129,15 @@ def observations(props):
         "el_composed": composed,
         "el_nlq_active": _bool(native.get("enhancement-layer-nlq-active")) if composed else None,
         "vo_pass_history": {kind: _passes(passes.get(kind)) for kind in ("fresh", "redraw")},
+        "renderer_import": layers,
         # An API, a DRM client, a composition level or a VO delay estimate
         # cannot witness any of these. Require renderer/compositor evidence.
+        # A mapping path is not a direct import; only the renderer's counters
+        # witness composition.
         "unmeasured": ["decoder_device", "renderer_device", "base_direct_import",
                        "enhancement_direct_import", "plane_layouts", "modifiers",
-                       "composition_count", "flips", "missed_refreshes", "gpu_frame_time",
+                       *(() if counted else ("composition_count",)),
+                       "flips", "missed_refreshes", "gpu_frame_time",
                        "presented_frame_time", "per_process_power"],
     }
 

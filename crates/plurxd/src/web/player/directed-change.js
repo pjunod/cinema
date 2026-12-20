@@ -1348,7 +1348,10 @@ function attachSession(v, t, info, wantSec){
   attachHls(v, info.playlist_url, into);
   // The legacy range hint can survive a response that omits its grade.
   // The quality control uses only this attachment's reported range.
-  if(t.mediaAttachment) t.mediaAttachment.qualityRange=info.delivered_dynamic_range||null;
+  if(t.mediaAttachment){
+    t.mediaAttachment.qualityRange=info.delivered_dynamic_range||null;
+    t.mediaAttachment.qualityHdr10Plus=info.delivered_dynamic_range?info.delivered_hdr10plus??null:null;
+  }
   startPlaybackControl(v,t,info.control||null);
   t.effectiveProcessing=effectiveHdrProcessing(info.effective_processing,
     t.controlReporter?.bootstrap?.generation,info.delivered_dynamic_range);

@@ -3,8 +3,11 @@
 import json
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -70,21 +73,38 @@ class EvidenceTest(unittest.TestCase):
 class ReceiptTest(unittest.TestCase):
     def plan(self):
         return {"schema": ru.SCHEMA, "run": 7, "head": "h" * 40, "base": "b" * 40, "shards": 1,
-                "executor": "fanout",
+                "executor": "fanout", "archive": {"bytes": 5, "sha256": "d" * 64},
                 "crates": {"app": {"remaining": [A, B], "serial": [], "adopted": []},
                            "core": {"remaining": [C], "serial": [], "adopted": []}}}
 
     def test_the_receipt_is_the_one_the_verdict_collects(self):
         plan = self.plan()
-        outcome, problems = ru.collect(plan, [ci.receipt(plan, {A: "PASS", B: "FAIL", C: "PASS"})])
+        made = ci.receipt(plan, {A: "PASS", B: "FAIL", C: "PASS"}, "d" * 64)
+        self.assertEqual(made["archive"], "d" * 64)
+        outcome, problems = ru.collect(plan, [made])
         self.assertEqual(problems, [])
         self.assertEqual(outcome, {A: "passed", B: "failed", C: "passed"})
 
     def test_a_test_without_an_outcome_keeps_the_run_incomplete(self):
         plan = self.plan()
-        _, problems = ru.collect(plan, [ci.receipt(plan, {A: "PASS", B: "PASS"})])
+        _, problems = ru.collect(plan, [ci.receipt(plan, {A: "PASS", B: "PASS"}, "d" * 64)])
         self.assertEqual(len(problems), 1)
         self.assertIn("did not run", problems[0])
+
+    def test_an_archive_the_plan_does_not_state_is_never_uploaded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "archive.tar.zst"
+            archive.write_bytes(b"built")
+            plan = {"run": 7, "archive": ru.archive_identity(archive)}
+            archive.write_bytes(b"other")
+            client = mock.Mock()
+            run = ci.Run(SimpleNamespace(archive=str(archive), listing="unread", results=directory),
+                         fanout=SimpleNamespace(client=client))
+            with self.assertRaisesRegex(ru.UnitsError, "the archive's SHA-256 is"):
+                run.upload(plan)
+            with self.assertRaisesRegex(ru.UnitsError, "does not state its archive"):
+                run.upload({"run": 7})
+            self.assertEqual(client.mock_calls, [])
 
     def test_slots_follow_the_test_count_up_to_the_cap(self):
         self.assertEqual(ci.wanted_slots(100, 8), 1)
