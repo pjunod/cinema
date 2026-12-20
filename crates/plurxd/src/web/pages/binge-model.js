@@ -21,6 +21,7 @@ const BINGE_COPY=Object.freeze({
   "state.active":"Binging · keeping {lookahead} ready",
   "state.caught_up":"Caught up · new episodes arrive as they air",
   "state.dormant":"Paused · nobody is watching right now",
+  "state.open":"Open binge · anyone can join",
   "state.complete":"Finished · everyone has watched the last episode",
   "state.ended":"This binge has ended",
   "state.declined":"{approver} declined this binge",
@@ -31,7 +32,7 @@ const BINGE_COPY=Object.freeze({
   "waiting.library_blocked":"Waiting: the library already has a copy that blocks this one",
   "waiting.group":"Waiting for {names} to catch up",
   "waiting.group_unknown":"Waiting for others to catch up",
-  "waiting.invited":"Waiting for invited people to join",
+  "waiting.join":"Waiting for someone to join",
   "member.you":"You",
   "member.next":"{name} · next S{s} E{e}",
   "member.paused":"{name} · paused",
@@ -40,6 +41,7 @@ const BINGE_COPY=Object.freeze({
   "local.starting":"Asked · waiting for an answer",
   "local.from":"Starting at S{s} E{e}",
   "local.asked":"Asked to join",
+  "local.joining":"Joining…",
   "local.leaving":"Leaving",
   "ep.ready":"Ready",
   "ep.downloading":"Downloading {pct}%",
@@ -91,9 +93,10 @@ const BINGE_COPY=Object.freeze({
   "toast.taken_back":"Invitation taken back",
   "invite.received":"{name} invited you to binge {show}",
   "invite.sent":"Invited {name}",
-  "invite.join_plan":"You're invited to binge {show}",
+  "invite.open_plan":"Open binge · join {show}",
   "rail.title":"Binging",
   "rail.next":"Next S{s} E{e}",
+  "rail.open":"Open to join",
   "upnext.kicker":"Up next",
   "upnext.ready":"Up next in {n}",
   "upnext.play":"Play now",
@@ -109,7 +112,7 @@ const BINGE_COPY=Object.freeze({
   "err.no_curator":"Binge plans need Curator to be connected.",
   "err.already_starting":"Your binge for this show is still being set up. Try again shortly.",
   "err.not_startable":"A binge can't be started on this show.",
-  "err.plan_exists":"This show already has a binge. You can ask to join it.",
+  "err.plan_exists":"This show already has a binge. You can join it from the show's page.",
   "err.no_open_plan":"The binge hasn't opened yet. Try again shortly.",
   "err.not_pending":"This invitation was already answered or has expired.",
   "err.curator_unreachable":"Curator can't be reached right now. Try again.",
@@ -161,6 +164,30 @@ function bingeLocal(status){
 }
 /** A plan is open while Curator has not ended or declined it. @param {any} state */
 function bingePlanOpen(state){ return typeof state==="string"&&!["none","ended","declined"].includes(state); }
+/**
+ * Whether the owner opened this plan (Curator ADR 0033 §2, amended
+ * 2026-12-19): anyone joins it at once, with no one's OK. Such a plan has no
+ * requester (`requested_by` is null). @param {any} status
+ */
+function bingeOpenToJoin(status){ return !!status&&status.open===true&&bingePlanOpen(status.state); }
+/** The join an outsider is offered: `join` (accepted at once) or `ask`. @param {any} status */
+function bingeJoinKind(status){ return bingeOpenToJoin(status)?"join":"ask"; }
+/**
+ * The plans the owner opened that the viewer may join, from the overview's
+ * `open_plans`. Curator leaves out the plans it knows the asker is in, but a
+ * read can be anonymous or a moment old, so a plan the viewer already asked
+ * to join, joined, is leaving, or is starting on the show is left out here.
+ * @param {any} overview the `GET /binge` answer
+ */
+function bingeOpenPlans(overview){
+  if(!overview||overview.supported===false||!Array.isArray(overview.open_plans))return [];
+  const local=bingeLocal(overview);
+  const mine=new Set([...local.asked,...local.joined,...local.leaving].map(Number));
+  for(const plan of Array.isArray(overview.plans)?overview.plans:[])if(plan&&plan.plan_id!=null)mine.add(Number(plan.plan_id));
+  const starting=new Set(local.starting.filter(s=>s&&s.show!=null).map(s=>String(s.show)));
+  return overview.open_plans.filter(plan=>plan&&plan.plan_id!=null&&bingePlanOpen(plan.state)
+    &&!mine.has(Number(plan.plan_id))&&!(plan.show!=null&&starting.has(String(plan.show))));
+}
 /** The caller's local user id: the read names it as `me`. @param {any} status @param {any} [me] */
 function bingeMe(status,me){
   if(status&&status.me!=null)return status.me;
@@ -247,7 +274,8 @@ function bingeStatusLine(status,people=[]){
   switch(status.state){
     case "pending_approval": state=bingeText("state.pending_approval",{approver}); break;
     case "active": state=bingeText("state.active",{lookahead:bingeCount(Number(status.lookahead)||0,"episode","episodes")}); break;
-    case "caught_up": case "dormant": case "complete": case "ended": state=bingeText(`state.${status.state}`); break;
+    case "dormant": state=bingeText(status.open===true?"state.open":"state.dormant"); break;
+    case "caught_up": case "complete": case "ended": state=bingeText(`state.${status.state}`); break;
     case "declined": state=bingeText("state.declined",{approver}); break;
     default: state=null;
   }

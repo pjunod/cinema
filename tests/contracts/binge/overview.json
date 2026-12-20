@@ -48,15 +48,6 @@
       ]
     },
     {
-      "plan_id": 42,
-      "state": "pending_approval",
-      "waiting": "invited",
-      "imdb": "tt0000001",
-      "show": 101,
-      "invited": true,
-      "approver": "Paul"
-    },
-    {
       "plan_id": 45,
       "state": "active",
       "waiting": null,
@@ -80,13 +71,34 @@
     {
       "plan_id": 50,
       "tmdb": 8
+    },
+    {
+      "plan_id": 46,
+      "tmdb": 9
+    },
+    {
+      "plan_id": 47,
+      "tmdb": 10
     }
   ],
   "supported": true,
   "me": 2,
   "local": {
-    "starting": [],
-    "asked": [],
+    "starting": [
+      {
+        "show": 104,
+        "from": {
+          "season": 1,
+          "episode": 1
+        },
+        "at": 1765500000,
+        "accepted": false,
+        "leaving": false
+      }
+    ],
+    "asked": [
+      46
+    ],
     "joined": [
       41
     ],
@@ -110,5 +122,46 @@
       }
     ],
     "skips": []
-  }
+  },
+  "open_plans": [
+    {
+      "plan_id": 42,
+      "state": "dormant",
+      "waiting": "join",
+      "open": true,
+      "requested_by": null,
+      "imdb": "tt0000001",
+      "show": 101,
+      "approver": "Paul",
+      "lookahead": 3,
+      "keep_after": 1,
+      "pause_days": 21
+    },
+    {
+      "plan_id": 46,
+      "state": "active",
+      "waiting": null,
+      "open": true,
+      "requested_by": null,
+      "tmdb": 9,
+      "show": 103,
+      "approver": "Paul",
+      "lookahead": 3,
+      "keep_after": 1,
+      "pause_days": 21
+    },
+    {
+      "plan_id": 47,
+      "state": "active",
+      "waiting": null,
+      "open": true,
+      "requested_by": null,
+      "tmdb": 10,
+      "show": 104,
+      "approver": "Paul",
+      "lookahead": 3,
+      "keep_after": 1,
+      "pause_days": 21
+    }
+  ]
 }

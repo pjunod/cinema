@@ -62,6 +62,15 @@ test("the strip offers each role's actions, and nothing when binge is off", () =
   assert.match(strip("show-invited"), /sam invited you to binge Severance/);
   assert.deepEqual(actions(strip("show-outsider")), ["ask"]);
   assert.deepEqual(actions(strip("show-outsider", {id: 5, is_admin: true})), ["ask", "end"], "an admin outsider may end, never leave");
+  // A plan the owner opened: Join, taken at once, never "Ask to join".
+  assert.deepEqual(actions(strip("show-open")), ["join"]);
+  assert.match(strip("show-open"), />Join</);
+  assert.doesNotMatch(strip("show-open"), new RegExp(COPY["act.ask_join"]));
+  assert.match(strip("show-open"), /Open binge · anyone can join[\s\S]*Waiting for someone to join/);
+  assert.deepEqual(actions(strip("show-open", {id: 5, is_admin: true})), ["join", "end"], "an admin may still end an opened plan");
+  assert.deepEqual(actions(strip("show-open-joining")), ["withdraw"]);
+  assert.match(strip("show-open-joining"), new RegExp(COPY["local.joining"]));
+  assert.doesNotMatch(strip("show-open-joining"), new RegExp(COPY["local.asked"]));
   const member = strip("show-member-active");
   assert.deepEqual(actions(member), ["take_back", "leave"]);
   assert.match(member, /You · next S1 E7/);
@@ -75,7 +84,7 @@ test("the strip offers each role's actions, and nothing when binge is off", () =
   leaving.local.leaving = [41];
   assert.deepEqual(actions(ctx.bingeStripHtml(leaving, {me: {id: 2}})), []);
   assert.match(ctx.bingeStripHtml(leaving, {me: {id: 2}}), /Leaving/);
-  for (const name of ["show-none", "show-starting", "show-invited", "show-outsider", "show-member-active", "show-member-paused", "show-pending-approval", "show-waiting-group"]) {
+  for (const name of ["show-none", "show-starting", "show-invited", "show-outsider", "show-open", "show-open-joining", "show-member-active", "show-member-paused", "show-pending-approval", "show-waiting-group"]) {
     const html = strip(name);
     assertNamed(html, name);
     assert.match(html, /<p class="binge-error" role="alert">/, `${name}: errors are announced`);
@@ -132,7 +141,7 @@ test("every layout reserves the strip, and episode rows and pages their slots", 
   assert.match(read("layouts/renderers.js"), /bingeRepaint\(page\)/, "a layout change refills the slots");
 });
 
-test("the consent line is in the start dialog and both openings of the join card", async () => {
+test("the consent line is in the start dialog and every opening of the join card", async () => {
   const ctx = context({api: async path => {
     if (path === "/binge/people") return fixture("people");
     throw Object.assign(new Error("no"), {status: 500});
@@ -142,8 +151,9 @@ test("the consent line is in the start dialog and both openings of the join card
   ctx.$BINGE.people = fixture("people").people;
   ctx.openBingeJoin(null, {mode: "ask", showId: "100", showTitle: "Severance"});
   ctx.openBingeJoin(null, {mode: "accept", showId: "100", showTitle: "Severance", invitation: fixture("show-invited").local.invitations[0]});
-  const [start, ask, accept] = ctx.dialogs;
-  for (const d of [start, ask, accept]) {
+  ctx.openBingeJoin(null, {mode: "open", showId: "101", showTitle: "Pluribus"});
+  const [start, ask, accept, open] = ctx.dialogs;
+  for (const d of [start, ask, accept, open]) {
     assert.ok(d.body.includes(ctx.esc(COPY.consent)), `${d.id}: consent, unabridged`);
     assert.match(d.body, /<p class="binge-consent">[^<]+<\/p>\s*<p class="binge-error" role="alert"><\/p>\s*<div class="binge-dialog-actions"><button type="submit"/, `${d.id}: directly above the primary button, errors announced`);
     assertNamed(d.body, d.id);
@@ -156,6 +166,9 @@ test("the consent line is in the start dialog and both openings of the join card
   assert.match(ask.body, /Just watch, don&#39;t join|Just watch, don't join/);
   assert.match(accept.body, /sam invited you to binge Severance/);
   assert.match(accept.body, /data-binge-decline/);
+  assert.match(open.body, /Open binge · join Pluribus/);
+  assert.match(open.body, /data-binge-primary>Join</, "an opened plan's card joins, it does not ask");
+  assert.match(open.body, new RegExp(ctx.esc(COPY.what_comes_back).replace(/[.?*+^$()[\]{}|\\]/g, "\\$&")), "backfill is said before joining");
 });
 
 test("confirmations start on the safe choice", () => {
@@ -185,14 +198,18 @@ test("refusals keep the dialog open with the message, or close it with a toast",
   assert.deepEqual(toasts, [COPY["err.plan_exists"]]);
 });
 
-test("the Home rail draws plans and invitations, and nothing without them", () => {
+test("the Home rail draws plans, invitations and open plans, and nothing without them", () => {
   const ctx = context();
   const overview = fixture("overview");
-  const items = {"100": {id: 100, kind: "show", title: "Severance"}, "101": {id: 101, kind: "show", title: "Pluribus"}, "102": {id: 102, kind: "show", title: "Slow Horses"}};
+  const items = {"100": {id: 100, kind: "show", title: "Severance"}, "101": {id: 101, kind: "show", title: "Pluribus"}, "102": {id: 102, kind: "show", title: "Slow Horses"},
+    "103": {id: 103, kind: "show", title: "Andor"}, "104": {id: 104, kind: "show", title: "Shogun"}};
   const html = ctx.bingeRailHtml({overview, items, people: fixture("people").people});
   assert.match(html, /<h2 class="section">Binging<\/h2>/);
   assert.match(html, /sam invited you to binge Slow Horses/);
-  assert.match(html, /You're invited to binge Pluribus/);
+  assert.match(html, /data-binge-key="open-42"[^>]*aria-label="Open binge · join Pluribus"[\s\S]*Open to join/);
+  assert.doesNotMatch(html, /open-46|Andor/, "an open plan the person already asked to join is not offered again");
+  assert.doesNotMatch(html, /open-47|Shogun/, "nor one on a show they are starting a binge on");
+  assert.ok(html.indexOf("Severance") < html.indexOf("Pluribus"), "open plans come after the person's own");
   assert.match(html, /href="#\/item\/100"[\s\S]*Binging · keeping 3 episodes ready[\s\S]*Next S1 E7/);
   assert.doesNotMatch(html, /plan-45/, "a plan with no local show has no card");
   assert.ok(html.indexOf("Slow Horses") < html.indexOf("Severance"), "invitations come first");

@@ -213,7 +213,9 @@ function bingeStripHtml(status,{me=null,people=[],now=Math.floor(Date.now()/1000
       break;
     }
     case "asked":
-      lines.push(pending(bingeText("local.asked")));
+      // A join on a plan the owner opened is taken at once; the row reads as
+      // joining until the poller sees Curator show the person active.
+      lines.push(pending(bingeText(bingeOpenToJoin(status)?"local.joining":"local.asked")));
       planLines();
       actions.push(bingeButton("withdraw",bingeText("act.withdraw")));
       break;
@@ -236,7 +238,8 @@ function bingeStripHtml(status,{me=null,people=[],now=Math.floor(Date.now()/1000
     case "outsider":
       planLines();
       extra+=chips();
-      actions.push(bingeButton("ask",bingeText("act.ask_join"),"binge-primary",` aria-haspopup="dialog"`));
+      if(bingeJoinKind(status)==="join")actions.push(bingeButton("join",bingeText("act.join"),"binge-primary",` aria-haspopup="dialog"`));
+      else actions.push(bingeButton("ask",bingeText("act.ask_join"),"binge-primary",` aria-haspopup="dialog"`));
       if(bingeCanEnd(status,me))actions.push(bingeButton("end",bingeText("act.end"),"ghost sm",` aria-haspopup="dialog"`));
       break;
   }
@@ -485,6 +488,7 @@ async function bingeAct(button,action){
   switch(action){
     case "start": return openBingeStart(button);
     case "ask": return openBingeJoin(button,{mode:"ask",showId:ctx.showId,showTitle:ctx.showTitle});
+    case "join": return openBingeJoin(button,{mode:"open",showId:ctx.showId,showTitle:ctx.showTitle});
     case "accept":{
       const invitation=bingeLocal(status).invitations.find(i=>String(i.id)===invite);
       if(!invitation)return;
@@ -663,25 +667,26 @@ async function bingeSubmitStart(form){
 }
 
 /**
- * The join card (frame 5), two openings: `ask` (an outsider asks to join)
- * and `accept` (an invitation). `plan` joins an owner-started plan that
- * invited this person, from the Home rail, with no invitation id.
+ * The join card (frame 5), three openings: `ask` (an outsider asks to join),
+ * `accept` (an invitation), and `open` (a plan the owner opened, from the
+ * show strip or the Home rail: the join is taken at once, with no
+ * invitation id and nobody's OK).
  * @param {HTMLElement|null} opener
- * @param {{mode:"ask"|"accept"|"plan", showId:any, showTitle:string, invitation?:any, from?:{season:number, episode:number}|null}} options
+ * @param {{mode:"ask"|"accept"|"open", showId:any, showTitle:string, invitation?:any, from?:{season:number, episode:number}|null}} options
  */
 function openBingeJoin(opener,options){
   const {mode,showId,showTitle,invitation}=options;
   const lead=mode==="accept"&&invitation
     ? `<p class="binge-lead">${esc(bingeText("invite.received",{name:bingePersonName(invitation.inviter),show:showTitle}))}</p>`
-    : mode==="plan"?`<p class="binge-lead">${esc(bingeText("invite.join_plan",{show:showTitle}))}</p>`:"";
+    : mode==="open"?`<p class="binge-lead">${esc(bingeText("invite.open_plan",{show:showTitle}))}</p>`:"";
   const primary=mode==="ask"?bingeText("act.ask_join"):bingeText("act.join");
-  const secondary=mode==="ask"
+  const secondary=mode==="ask"||mode==="open"
     ? `<button type="button" class="ghost" onclick="bingeJustWatch(this)">${esc(bingeText("just_watch_title"))}</button>`
     : mode==="accept"?`<button type="button" class="ghost" data-binge-decline onclick="bingeDeclineFromCard(this)">${esc(bingeText("act.decline"))}</button>`
     : `<button type="button" class="ghost" onclick="this.closest('dialog').close()">${esc(bingeText("act.cancel"))}</button>`;
   const body=`<form class="binge-form" onsubmit="event.preventDefault();bingeSubmitJoin(this)">
     ${lead}${bingeStartAtHtml("binge-join")}
-    ${mode==="ask"?`<p class="binge-rules">${esc(bingeText("what_comes_back"))}</p>`:""}
+    ${mode==="ask"||mode==="open"?`<p class="binge-rules">${esc(bingeText("what_comes_back"))}</p>`:""}
     <p class="binge-consent">${esc(bingeText("consent"))}</p>
     <p class="binge-error" role="alert"></p>
     <div class="binge-dialog-actions"><button type="submit" class="btnplay" data-binge-primary>${esc(primary)}</button>${secondary}</div>
@@ -698,12 +703,14 @@ async function bingeSubmitJoin(form){
   if(!d)return;
   const primary=/** @type {HTMLButtonElement|null} */(form.querySelector("[data-binge-primary]"));
   if(primary)primary.disabled=true;
-  const from=bingeStartAtValue("binge-join"), accept=d.dataset.mode==="accept";
+  const from=bingeStartAtValue("binge-join"), accept=d.dataset.mode==="accept", open=d.dataset.mode==="open";
   const path=accept?`/binge/invitations/${encodeURIComponent(d.dataset.invitation||"")}/accept`:`/binge/shows/${encodeURIComponent(d.dataset.showId||"")}/join`;
   try{
     await bingeWrite(path,{from});
     d.close();
-    toast(bingeText("toast.asked"));
+    // Curator takes a join on an opened plan at once, unless the owner removed
+    // this person; the strip says Joining until the poller sees them active.
+    toast(bingeText(open?"local.joining":"toast.asked"));
     await bingeAfterWrite();
   }catch(error){
     if(error&&error.status===401)return;
@@ -779,7 +786,7 @@ async function bingeHomeRail(){
   if(!overview||overview.supported===false)return null;
   const local=bingeLocal(overview);
   const plans=Array.isArray(overview.plans)?overview.plans:[];
-  const ids=[...new Set(plans.map(p=>p&&p.show).concat(local.invitations.map(i=>i&&i.show)).filter(id=>id!=null).map(String))].slice(0,24);
+  const ids=[...new Set(plans.map(p=>p&&p.show).concat(local.invitations.map(i=>i&&i.show),bingeOpenPlans(overview).map(p=>p.show)).filter(id=>id!=null).map(String))].slice(0,24);
   // A show's title and poster are read once per visit, not on every poll.
   const items={};
   await Promise.all(ids.map(async id=>{
@@ -807,15 +814,17 @@ function bingeRailHtml(view){
   for(const plan of Array.isArray(overview.plans)?overview.plans:[]){
     const item=plan&&plan.show!=null?view.items[String(plan.show)]:null;
     if(!item)continue;
-    if(plan.invited){
-      cards.push(`<button type="button" class="poster k-show binge-card binge-invite" data-binge-key="plan-${Number(plan.plan_id)}" aria-haspopup="dialog" onclick="openBingePlanJoin(this,${Number(plan.plan_id)})">${art(item)}<span class="meta"><span class="t">${esc(item.title)}</span><span class="s binge-card-line">${esc(bingeText("invite.join_plan",{show:item.title}))}</span></span></button>`);
-      continue;
-    }
     const line=bingeStatusLine(plan,view.people).state||"";
     const own=Array.isArray(plan.members)?plan.members.find(m=>m&&m.user_id===me):null;
     const next=own&&own.next&&own.state!=="paused"?bingeText("rail.next",{s:own.next.season,e:own.next.episode}):own&&own.state==="paused"?bingeText("member.paused",{name:bingeText("member.you")}):"";
     const id=esc(exactWireId(item));
     cards.push(`<a class="poster k-show binge-card" data-binge-key="plan-${Number(plan.plan_id)}" data-remote-item="${id}" href="#/item/${id}">${art(item)}<span class="meta"><span class="t">${esc(item.title)}</span>${line?`<span class="s binge-card-line">${esc(line)}</span>`:""}${next?`<span class="s binge-card-next">${esc(next)}</span>`:""}</span></a>`);
+  }
+  // Plans the owner opened that this person is not in: Join, taken at once.
+  for(const plan of bingeOpenPlans(overview)){
+    const item=plan.show!=null?view.items[String(plan.show)]:null;
+    if(!item)continue;
+    cards.push(`<button type="button" class="poster k-show binge-card binge-open" data-binge-key="open-${Number(plan.plan_id)}" aria-haspopup="dialog" aria-label="${esc(bingeText("invite.open_plan",{show:item.title}))}" onclick="openBingeOpenPlan(this,${Number(plan.plan_id)})">${art(item)}<span class="meta"><span class="t">${esc(item.title)}</span><span class="s binge-card-line">${esc(bingeText("rail.open"))}</span></span></button>`);
   }
   return cards.length?rail(esc(bingeText("rail.title")),cards.join(""),"binge"):"";
 }
@@ -860,11 +869,11 @@ function openBingeInvitation(opener,id){
   BINGE.people=view.people.length?view.people:BINGE.people;
   openBingeJoin(opener,{mode:"accept",showId:invitation.show,showTitle:String(item.title||""),invitation});
 }
-/** An owner-started plan that invited this person: Join with no invitation id. @param {HTMLElement} opener @param {number} planId */
-function openBingePlanJoin(opener,planId){
+/** A plan the owner opened, from the rail: Join, with no invitation id. @param {HTMLElement} opener @param {number} planId */
+function openBingeOpenPlan(opener,planId){
   const view=BINGE_HOME&&BINGE_HOME.page.binge;
-  const plan=view?(view.overview.plans||[]).find(p=>p&&Number(p.plan_id)===planId):null;
+  const plan=view?bingeOpenPlans(view.overview).find(p=>Number(p.plan_id)===planId):null;
   const item=plan?view.items[String(plan.show)]:null;
   if(!plan||!item)return;
-  openBingeJoin(opener,{mode:"plan",showId:plan.show,showTitle:String(item.title||"")});
+  openBingeJoin(opener,{mode:"open",showId:plan.show,showTitle:String(item.title||"")});
 }

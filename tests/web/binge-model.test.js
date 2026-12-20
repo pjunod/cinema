@@ -42,6 +42,7 @@ test("every show fixture derives the expected role, lines and pause notice", () 
     const status = fixture(name);
     const me = expected.viewer;
     assert.equal(m.bingeRole(status, me), want.role, `${name}: role`);
+    assert.equal(m.bingeJoinKind(status), want.join_kind, `${name}: join kind`);
     if (want.member_state) assert.equal(m.bingeMemberState(status, me), want.member_state, `${name}: member state`);
     assert.equal(m.bingeCanEnd(status, me), want.can_end, `${name}: can_end`);
     assert.equal(m.bingeCanSkip(status, me), want.can_skip, `${name}: can_skip`);
@@ -118,6 +119,20 @@ test("a pause is announced at most three days ahead and only to the member", () 
   status.members[0].pauses_at = new Date((now + 3600) * 1000).toISOString();
   assert.equal(m.bingePauseNotice(status, {}, now).text, "You'll stop holding episodes in 1 day");
   assert.equal(m.bingePauseNotice(fixture("show-outsider"), {}, now), null);
+});
+
+test("open plans: offered unless the person is already in, asking, leaving or starting", () => {
+  const overview = fixture("overview");
+  assert.deepEqual(m.bingeOpenPlans(overview).map(p => p.plan_id), [42]);
+  assert.equal(fixture("show-open").requested_by, null, "an opened plan has no requester");
+  assert.equal(m.bingeCanEnd(fixture("show-open"), {is_admin: false}), false, "nobody's own plan to end");
+  assert.deepEqual(JSON.parse(JSON.stringify(m.bingeOpenPlans({supported: true, local: {}}))), [], "an older Curator sends no open_plans");
+  assert.deepEqual(JSON.parse(JSON.stringify(m.bingeOpenPlans({supported: false, open_plans: [{plan_id: 1, state: "active"}]}))), []);
+  const ended = {supported: true, local: {}, open_plans: [{plan_id: 9, state: "ended", open: true}]};
+  assert.deepEqual(JSON.parse(JSON.stringify(m.bingeOpenPlans(ended))), [], "an ended plan is not offered");
+  // Only an open, opened plan is joined at once.
+  assert.equal(m.bingeJoinKind({state: "ended", open: true}), "ask");
+  assert.equal(m.bingeJoinKind({state: "active", open: false}), "ask");
 });
 
 test("an admin outsider may end the plan; the requester may end their own", () => {
