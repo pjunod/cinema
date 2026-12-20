@@ -693,7 +693,7 @@ mod tests {
     #[tokio::test]
     async fn an_in_band_only_title_crosses_the_shared_wire_in_its_closed_shape() {
         use crate::store::MediaStore;
-        let sampled = r#"{"streams":[{"codec_name":"hevc","color_transfer":"smpte2084"}],"plurx_dv_packet_sample_v1":{"origin":"source_packet_sample","stream_index":0,"sampled_profile":8,"packets":16,"base_transfer":"smpte2084"}}"#;
+        let sampled = r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","color_transfer":"smpte2084"}],"plurx_dv_packet_sample_v1":{"origin":"source_packet_sample","stream_index":0,"sampled_profile":8,"packets":16,"base_transfer":"smpte2084"}}"#;
         let (store, grant, key) = exported_hevc_file(sampled).await;
         // The columns the scanner writes for a sampled Profile 8.
         store

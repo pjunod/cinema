@@ -4041,7 +4041,7 @@ async fn shared_decision_routes_an_in_band_only_title_by_its_base_layer() {
     // What the scanner stores for a sampled Profile 8: the profile and RPU
     // from the sample, no level, compatibility id or enhancement-layer fact,
     // and the graft beside the FFprobe measurements.
-    writer.execute("INSERT INTO files(id,item_id,path,size,mtime,duration_ms,container,video_codec,video_profile,width,height,bit_depth,bitrate,hdr,hdr_format,dv_profile,dv_rpu_present,probe_json,audio_streams) VALUES(0,?1,?2,20,1000,60000,'mkv','hevc','Main 10',3840,2160,10,1000000,'dolby_vision','Dolby Vision · Profile 8 (HDR10-compatible)',8,1,?3,'[{\"index\":0,\"codec\":\"aac\",\"channels\":2,\"default\":true}]')",rusqlite::params![fixture.item,source.to_str().expect("path"),r#"{"streams":[{"codec_name":"hevc","color_transfer":"smpte2084"}],"plurx_dv_packet_sample_v1":{"origin":"source_packet_sample","stream_index":0,"sampled_profile":8,"packets":16,"base_transfer":"smpte2084"}}"#]).expect("Source file");
+    writer.execute("INSERT INTO files(id,item_id,path,size,mtime,duration_ms,container,video_codec,video_profile,width,height,bit_depth,bitrate,hdr,hdr_format,dv_profile,dv_rpu_present,probe_json,audio_streams) VALUES(0,?1,?2,20,1000,60000,'mkv','hevc','Main 10',3840,2160,10,1000000,'dolby_vision','Dolby Vision · Profile 8 (HDR10-compatible)',8,1,?3,'[{\"index\":0,\"codec\":\"aac\",\"channels\":2,\"default\":true}]')",rusqlite::params![fixture.item,source.to_str().expect("path"),r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","color_transfer":"smpte2084"}],"plurx_dv_packet_sample_v1":{"origin":"source_packet_sample","stream_index":0,"sampled_profile":8,"packets":16,"base_transfer":"smpte2084"}}"#]).expect("Source file");
     let caps: plurx_core::playback::DeviceCaps = serde_json::from_value(json!({
         "v":2,"video":[{"codec":"hevc","profiles":["main10"],"max_height":2160,"present":["sdr","pq"],"dv_profiles":[8]}],
         "audio":["aac"],"containers":["mp4"],"transports":["hls"],"hls_hevc_sample_entries":["hvc1"],"dv_transport":"hls"
@@ -4088,6 +4088,17 @@ async fn shared_decision_routes_an_in_band_only_title_by_its_base_layer() {
         }
     };
     let local_decision = decide(local, caps.clone()).await;
+    // The same title with a record to hand over is preserved for this
+    // receiver, so what follows turns on the in-band-only fact alone.
+    let mut recorded = shared.clone();
+    recorded.dolby_vision.in_band_only = false;
+    let recorded = decide(
+        recorded,
+        super::super::shared_playback::receiver_decision_caps(&affirming, caps.clone()),
+    )
+    .await;
+    assert!(recorded.decision.preserve_dolby_vision);
+    assert_eq!(recorded.decision.delivered_dynamic_range, "dolby_vision");
     for headers in [affirming, axum::http::HeaderMap::new()] {
         let receiver_caps =
             super::super::shared_playback::receiver_decision_caps(&headers, caps.clone());
@@ -4107,6 +4118,19 @@ async fn shared_decision_routes_an_in_band_only_title_by_its_base_layer() {
             serde_json::to_value(&local_decision.decision).expect("local JSON"),
         );
     }
+    // And this is the read and the planner the Source's shared decision uses.
+    let source = include_str!("../shared_playback.rs");
+    let handler = &source[source
+        .find("pub(super) async fn source_decision(")
+        .expect("source_decision")..];
+    let handler = &handler[..handler.find("\n}\n").expect("handler end")];
+    let snapshot = handler
+        .find(".playback_planning_snapshot(")
+        .expect("plans from the planning snapshot");
+    let planned = handler
+        .find("stream::decision_for_source_file(state, snapshot.file,")
+        .expect("decides on the snapshot's file");
+    assert!(snapshot < planned);
 }
 
 /// Regression (M4 Air, 2026-11-22, 'Avatar' and '69 Minutes'): every shared
