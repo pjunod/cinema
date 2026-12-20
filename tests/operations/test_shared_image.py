@@ -16,7 +16,7 @@ SCRIPT = ROOT / "scripts" / "shared-image"
 SHA = "a" * 40
 IMAGE_ID = "sha256:" + "3" * 64
 REPOSITORY = "registry.example:5000/you/plurxd"
-REF = f"{REPOSITORY}:build-{SHA}-amd64"
+REF = f"{REPOSITORY}:build-{SHA}-amd64-standalone"
 
 GIT_STUB = """#!/bin/sh
 case "$*" in
@@ -36,6 +36,7 @@ case "$*" in
   *"compose config --images plurxd"*) echo plurx/plurxd:latest ;;
   *"{{.Id}}"*) echo "$STUB_IMAGE_ID" ;;
   *org.opencontainers.image.revision*) echo "$STUB_REVISION" ;;
+  *tv.plurx.plurxd-variant*) echo "${STUB_VARIANT-standalone}" ;;
   *"{{.Os}}/{{.Architecture}}"*) echo "$STUB_PLATFORM" ;;
   tag*) ;;
   push*) [ "$STUB_PUSH_EXIT" = 0 ] || { echo "denied: requested access" >&2; exit 1; } ;;
@@ -102,6 +103,15 @@ class SharedImageCase(unittest.TestCase):
         # The tag Compose resolves moves too, so later commands run this image.
         self.assertIn(f"tag {IMAGE_ID} plurx/plurxd:latest", calls)
 
+    def test_each_daemon_variant_is_shared_under_its_own_name(self):
+        result, calls = self.run_script("pull", PLURXD_VARIANT="cluster", STUB_VARIANT="cluster")
+        self.assertEqual(result.stdout.strip(), f"use {IMAGE_ID}")
+        self.assertIn(f"pull --platform linux/amd64 {REPOSITORY}:build-{SHA}-amd64-cluster", calls)
+        # A host that would build standalone never runs a cluster image, or the reverse.
+        result, _ = self.run_script("pull", PLURXD_VARIANT="standalone", STUB_VARIANT="cluster")
+        self.assertEqual(result.stdout.strip(), f"share {SHA}")
+        self.assertIn("variant cluster, not standalone", result.stderr)
+
     def test_pull_declines_an_image_that_is_not_this_commit_or_architecture(self):
         for overrides in ({"STUB_REVISION": "b" * 40}, {"STUB_PLATFORM": "linux/arm64"}):
             with self.subTest(**overrides):
@@ -134,7 +144,7 @@ class SharedImageCase(unittest.TestCase):
         result, calls = self.run_script(
             "pull", DOCKER_DEFAULT_PLATFORM="linux/arm64/v8", STUB_PLATFORM="linux/arm64")
         self.assertEqual(result.stdout.strip(), f"use {IMAGE_ID}", result.stderr)
-        self.assertIn(f"pull --platform linux/arm64 {REPOSITORY}:build-{SHA}-arm64", calls)
+        self.assertIn(f"pull --platform linux/arm64 {REPOSITORY}:build-{SHA}-arm64-standalone", calls)
 
     def test_unconfigured_or_dirty_checkouts_never_touch_the_registry(self):
         for overrides in ({"PLURX_IMAGE_REPOSITORY": ""}, {"STUB_DIRTY": "1"}):

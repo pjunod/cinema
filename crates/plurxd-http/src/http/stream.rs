@@ -210,6 +210,10 @@ pub struct Caps {
     pub hdrtypes: Option<String>,
     pub dvdecoders: Option<String>,
     pub dvraw: Option<String>,
+    /// Per decoder, in `dvdecoders` order and separated by `;`: the highest
+    /// `level` it lists for each `profile` as `profile:level` pairs, then
+    /// `|t` when that decoder can be driven tunnelled.
+    pub dvlevels: Option<String>,
     pub dvstatus: Option<String>,
     /// Manual override: `auto` (default) | `original` | `transcode`.
     pub force: Option<String>,
@@ -799,6 +803,7 @@ fn source_summary(file: &MediaFile, probe_json: Option<&str>) -> SourceSummary {
         hdr_format: file.hdr_format.clone(),
         dv_profile: file.dolby_vision.profile,
         dv_el_present: file.dolby_vision.el_present,
+        hdr10plus_authored: file.hdr10plus_authored,
         bitrate: file.bitrate,
         duration_ms: file.duration_ms,
         frame_rate: source_frame_rate(probe_json),
@@ -1728,6 +1733,7 @@ async fn decision_for_file(
         hdrtypes = q.hdrtypes.as_deref().unwrap_or(""),
         dvdecoders = q.dvdecoders.as_deref().unwrap_or(""),
         dvraw = q.dvraw.as_deref().unwrap_or(""),
+        dvlevels = q.dvlevels.as_deref().unwrap_or(""),
         dvstatus = q.dvstatus.as_deref().unwrap_or(""),
         caps_v2_version,
         caps_v2_transports = ?caps_v2_transports,
@@ -2565,6 +2571,7 @@ impl StreamQuery {
             hdrtypes: None,
             dvdecoders: None,
             dvraw: None,
+            dvlevels: None,
             dvstatus: None,
             force: self.force.clone(),
             transport: None,

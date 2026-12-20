@@ -426,7 +426,7 @@ pub(crate) fn carries_hdr10plus(
             plurx_core::transcode::dv_processing::DvSelection::Selected(_)
         )
         && options.pipeline == plurx_core::transcode::Pipeline::Hdr10Passthrough
-        && file.hdr_format.as_deref() == Some("HDR10+")
+        && plurx_core::playback::is_hdr10plus(file)
         && plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec::from_scan(
             file.video_codec.as_deref(),
         )
@@ -436,8 +436,9 @@ pub(crate) fn carries_hdr10plus(
 /// Whether an encoding may write HDR10+ generated from its Dolby Vision
 /// title's scan (E-3EDECE2CA6 AC-4..AC-6): the HDR10 passthrough grade of
 /// the base layer (Profile 7, or 8 with compatibility 1 or 6), for a display
-/// whose peak is unknown, of a title that carries no HDR10+ of its own (that
-/// one is carried instead, [`carries_hdr10plus`]). A known peak keeps the
+/// whose peak is unknown, of a title checked to carry no HDR10+ of its own
+/// (that one is carried instead, [`carries_hdr10plus`]; one not yet checked
+/// waits). A known peak keeps the
 /// delivery it has (AC-6). Whether a scan exists is the caller's read.
 pub(crate) fn generates_hdr10plus(
     file: &MediaFile,
@@ -455,7 +456,7 @@ pub(crate) fn generates_hdr10plus(
         && options.pipeline == plurx_core::transcode::Pipeline::Hdr10Passthrough
         && matches!(file.dolby_vision.profile, Some(7 | 8))
         && matches!(file.dolby_vision.bl_compat_id, Some(1 | 6))
-        && file.hdr_format.as_deref() != Some("HDR10+")
+        && plurx_core::playback::checked_without_own_hdr10plus(file)
         && file.video_codec.as_deref() == Some("hevc")
 }
 

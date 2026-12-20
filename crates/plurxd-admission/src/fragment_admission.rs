@@ -276,6 +276,27 @@ impl FragmentAdmission {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
     }
+
+    /// An owned handle that releases the job's extension when dropped. It
+    /// keeps the admission alive with it, so a detached reaper can hold it
+    /// until the heavier step's children are reaped.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn extension_guard(self: &Arc<Self>) -> ExtensionGuard {
+        ExtensionGuard(Arc::clone(self))
+    }
+}
+
+/// Releases a job's admission extension ([`FragmentAdmission::set_extension`])
+/// when dropped. Owned rather than borrowed, so whoever reaps the heavier
+/// step's children can carry it past the step's own future.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub struct ExtensionGuard(Arc<FragmentAdmission>);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for ExtensionGuard {
+    fn drop(&mut self) {
+        self.0.release_extension();
+    }
 }
 
 /// One original encoded preparation claim retains both gates through its
@@ -429,5 +450,35 @@ impl OutputPreparation {
             Self::Copy => &[JobKind::CopyOutputPrepare],
             Self::CopyAndEncoded => &[JobKind::CopyOutputPrepare, JobKind::EncodedOutputPrepare],
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    fn admission() -> Arc<FragmentAdmission> {
+        let restart = plurxd_cluster::serving_fence::ServingAuthority::always_ready()
+            .try_restart_admission_now()
+            .expect("restart admission");
+        Arc::new(FragmentAdmission::probe_only(restart))
+    }
+
+    #[test]
+    fn fragment_admission_extension_guard_releases_the_extension_only_when_dropped() {
+        let admission = admission();
+        let weak = Arc::downgrade(&admission);
+        assert!(admission.set_extension(1, 2, Box::new(())));
+        let guard = admission.extension_guard();
+        assert_eq!(admission.claimed(), (1, 3));
+        // The guard keeps the admission alive past its job's own handle,
+        // as a detached reaper holds it.
+        drop(admission);
+        let admission = weak.upgrade().expect("held by the guard");
+        assert_eq!(admission.claimed(), (1, 3), "still charged while held");
+        drop(guard);
+        assert_eq!(admission.claimed(), (0, 1), "released with the guard");
+        drop(admission);
+        assert!(weak.upgrade().is_none());
     }
 }

@@ -146,8 +146,10 @@ pub enum LocalDirectFailure {
     NotFound,
     LengthMismatch,
 }
-/// A refused direct read is logged with the refusal and every capacity
-/// dimension the node could not measure, so a 503 names its cause.
+/// A refused direct read is logged with the refusal, the dimension it was
+/// classified under (the same label and unknown flag the admission-refusal
+/// metric records), and every capacity dimension the node could not
+/// measure, so a 503 names its cause even when several are Unknown.
 fn admission_refused(
     runtime: &plurx_core::adaptive_resources::runtime::NodeResourceRuntime,
     stage: &'static str,
@@ -173,15 +175,37 @@ fn admission_refused(
             )
         },
     );
+    log_admission_refused(
+        stage,
+        refusal,
+        dimension,
+        unknown_ceiling,
+        &unknown,
+        &observation_age_ms,
+    );
+    LocalDirectFailure::Unavailable
+}
+
+/// The warning `admission_refused` emits, given the classification the
+/// admission-refusal metric recorded for the same refusal.
+fn log_admission_refused(
+    stage: &'static str,
+    refusal: &str,
+    dimension: crate::cluster_features::AdmissionDimension,
+    unknown_ceiling: bool,
+    unknown: &str,
+    observation_age_ms: &str,
+) {
     tracing::warn!(
         target: "plurxd::transcode",
         stage,
         refusal,
+        dimension = dimension.label(),
+        unknown_ceiling,
         unknown_capacity = %unknown,
         capacity_observation_age_ms = %observation_age_ms,
         "local direct read refused by resource admission"
     );
-    LocalDirectFailure::Unavailable
 }
 
 /// Every other step of a local direct open that refuses logs which step it
@@ -635,5 +659,54 @@ impl TranscodeManager {
             }
         }
         returning
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cluster_features::AdmissionDimension;
+    use std::sync::Arc;
+
+    /// A refused direct read names the dimension and unknown flag the
+    /// admission-refusal metric records, besides every Unknown dimension, so
+    /// a 503 on a node with several Unknown dimensions still says which one
+    /// refused.
+    #[test]
+    fn admission_refusal_log_names_the_refusing_dimension() {
+        let buffer = Arc::new(crate::logbuf::LogBuffer::new(8));
+        {
+            let _capture = crate::logbuf::capture_for_test(&buffer);
+            super::log_admission_refused(
+                "prepare",
+                "InsufficientEvidence",
+                AdmissionDimension::Memory,
+                true,
+                "memory=Inaccessible, handles=Unbounded",
+                "Some(12)",
+            );
+        }
+        let entries = buffer.tail("warn", 8);
+        let entry = entries
+            .iter()
+            .find(|entry| {
+                entry
+                    .message
+                    .contains("local direct read refused by resource admission")
+            })
+            .expect("the refusal is logged");
+        assert_eq!(entry.target, "plurxd::transcode");
+        for field in [
+            "stage=\"prepare\"",
+            "refusal=\"InsufficientEvidence\"",
+            "dimension=\"memory\"",
+            "unknown_ceiling=true",
+            "unknown_capacity=memory=Inaccessible, handles=Unbounded",
+        ] {
+            assert!(
+                entry.message.contains(field),
+                "{field} missing from {}",
+                entry.message
+            );
+        }
     }
 }

@@ -4860,14 +4860,11 @@ fn rolling_admission_error(
     rolling_refusal_message(what, Some(refusal), before_reservation, error)
 }
 
-/// The create error a rolling-copy admission failure becomes. Only a
-/// waitable ledger refusal made before any reservation joins the capacity
-/// class; everything else keeps the plain message it always had.
-#[cfg(target_os = "linux")]
 /// A refused FFprobe image fails every source the same way until the operator
 /// configures a self-contained FFprobe, so it is answered as `unsupported_build`;
 /// any other collection failure (an I/O fault identifying the probe included)
 /// keeps its plain, retryable error.
+#[cfg(target_os = "linux")]
 fn rolling_planning_facts_error(
     probe_image_refusal: Option<&str>,
     error: &dyn std::fmt::Display,
@@ -4881,6 +4878,10 @@ fn rolling_planning_facts_error(
     }
 }
 
+/// The create error a rolling-copy admission failure becomes. Only a
+/// waitable ledger refusal made before any reservation joins the capacity
+/// class; everything else keeps the plain message it always had.
+#[cfg(target_os = "linux")]
 fn rolling_refusal_message(
     what: &str,
     refusal: Option<plurx_core::adaptive_resources::AdmissionRefusal>,

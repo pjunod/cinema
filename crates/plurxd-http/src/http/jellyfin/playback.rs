@@ -28,7 +28,11 @@ async fn scope(client: &ClientUser, state: &AppState) -> Result<JellyfinPlayScop
     Ok(scope)
 }
 fn fingerprint(file: &MediaFile) -> Result<String, ApiError> {
-    serde_json::to_string(file)
+    // The authored-HDR10+ check is recorded after the file was catalogued
+    // and changes nothing on disk: it must not invalidate a negotiated play.
+    let mut file = file.clone();
+    file.hdr10plus_authored = None;
+    serde_json::to_string(&file)
         .map(|json| plurx_core::auth::hash_token(&json))
         .map_err(|_| ApiError::ServiceUnavailable("source identity unavailable".into()))
 }
