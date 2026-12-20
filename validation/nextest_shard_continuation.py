@@ -231,12 +231,18 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # verdict or report command, image or bound changes, and the plan's other
 # fields are as before (`archive` is accepted beside `executor` below, and in
 # a shard receipt beside its other fields).
+# rust-units.yml re-reviewed for short-lived archives (validation/rust_unit_archives.py): the
+# archive job's new first-of-upload step sweeps rust-units archives older than two hours whose
+# run has finished, and the verdict's new last-but-one step drops its own run's archive when
+# every shard job succeeded and the verdict found no failure. Both are continue-on-error and
+# use the job token; no select, build, shard, verdict, report or merge-base command, filter,
+# image or bound changes, and the archive itself, its name and retention-days are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '0ca8eda8814be345abc1104d9cdcb8592edbea8928a3e031fbfc6e2047cfd08e',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': 'cf86b694f766c2185f13e7ab9aea8635a099ad7a1e4d4ac37a81d5f2647a2c78',
+ '.github/workflows/rust-units.yml': '15d7c7e0bec51b0a2bd46416814f5fc613c46cad8140704bc1e9a35c4f80cc16',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
