@@ -106,7 +106,7 @@ behind a lifted top:
 | Black | shadow bin 1 (0–2.5 nits) | ±8 levels | a few code levels where toes and encoders differ (BT.2390 −5.1 on QSV); `vpp_qsv` −12.1 |
 | Highlights | peak bins | ±1/2 stop | shoulders differ by design (BT.2390 +0.34); catches peak-unit errors and a blown lower ramp. A clip to white in the top bins is under half a stop from either shoulder, so it is not caught |
 | Claim of the CPU curve | graphs whose terms name the CPU's Hable (CUDA, OpenCL) | each panel's mean Y/U/V within 2 levels | a graph that claims the identical picture must deliver it |
-| Metal | `VtToneMapMetal` | pooled Y/U/V of the three panels within 2 levels (binding); every rule above logged, report-only | the contract Metal was qualified against on Apple hardware, which caught its 203-nit white and peak-unit errors. The per-panel rules were not measured on a Mac, and a false rejection there reroutes the sessions the macOS context exists for, so they bind only after an Apple measurement |
+| Metal | `VtToneMapMetal` | pooled Y/U/V of the three panels within 2 levels (binding; approximately the full-frame figure it was qualified on, which also counted the edge and boundary rows); every rule above logged, report-only | the contract Metal was qualified against on Apple hardware, which caught its 203-nit white and peak-unit errors. The per-panel rules were not measured on a Mac, and a false rejection there reroutes the sessions the macOS context exists for, so they bind only after an Apple measurement |
 
 The midtone ramp is narrow (20–21 nits), so its panel mean is the
 measurement; its bins only add edge noise. The neutral clip is blind to
@@ -140,7 +140,7 @@ the gate too; it was not in the measured set.
 |---|---|---|
 | nuc3, nuc4 (Iris Xe, QSV) | `vpp_qsv` (a stop dark) | `libplacebo_vaapi` → QSV: HDR BT.2390 at ~28 fps from 4K; SDR on the VA-API scale at ~44 fps |
 | nynuc (Arc, QSV) | `vpp_qsv` | expected `libplacebo_vaapi` → QSV (unmeasured; if it fails there the boot report says why and the node uses the CPU chain) |
-| m6 (AMD, VA-API) | `libplacebo_vaapi` | `libplacebo_vaapi` with the VA-API prescale (HDR measured; SDR spelling unmeasured there) |
+| m6 (AMD, VA-API) | `libplacebo_vaapi` | `libplacebo_vaapi` with the VA-API scale (HDR measured; SDR spelling unmeasured there, and the boot probe runs only HDR: deploy m6 last and check one 8-bit and one 10-bit 4K SDR HEVC session against the old spelling, ask on E-176B05E734) |
 | Apple Silicon (Metal) | Metal, 2-level whole-frame neutral rule | unchanged binding rule; the per-panel and exposure verdict is logged report-only until measured on a Mac, then promoted (owner ask on E-176B05E734) |
 | NVENC (CUDA), OpenCL nodes | broad motion check only | the full gate; **unqualified against it** (no fleet node to measure), and falls through if it fails |
 
