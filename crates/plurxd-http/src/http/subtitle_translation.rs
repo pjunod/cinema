@@ -1402,12 +1402,14 @@ async fn cue_lease(
         &asset.manifest_revision,
         crate::clock::clock_ms(),
     ) {
-        return Ok(Lease {
-            asset_id: held.asset_id,
-            id: held.lease_id,
-            revision: held.manifest_revision,
-            expires: held.expires_at_ms,
-        });
+        // A read, not a write: the store still holds the lease for this
+        // account and revision. One it removed (cleanup, a discarded asset)
+        // is acquired again rather than served as an empty poll.
+        if let Ok(lease) = read_lease(state, user_id, &asset.asset_id, &held.lease_id).await {
+            if lease.revision == asset.manifest_revision {
+                return Ok(lease);
+            }
+        }
     }
     let lease = acquire_lease(state, user_id, &asset.asset_id).await?;
     leases.remember(crate::subtitle_translation::cue_lease::CueLease {

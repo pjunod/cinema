@@ -4,7 +4,8 @@
 //! it snapshots and only while it has the store's own reuse margin left; a
 //! new published core (a new revision) or an aging lease acquires again.
 //! Reuse skips only the write: the caller still authorizes the account and
-//! the asset's source on every read, and every leased read is checked
+//! the asset's source on every read, reads the held lease back from the
+//! store (acquiring again if it is gone), and every leased read is checked
 //! against the lease's account in the store.
 use std::{
     collections::VecDeque,
