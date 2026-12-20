@@ -1178,10 +1178,20 @@ impl NodeResourceRuntime {
             set_copy_hold(copy, CopyCleanupHoldReason::TerminalIdentityMismatch);
             return Err(error);
         }
-        copy.terminal = Some(terminal);
         if copy.retryable_hold == Some(CopyCleanupHoldReason::FailedParserKill) {
             copy.retryable_hold = None;
         }
+        // The matched original closure plus every closed source fact is the
+        // copy's extinction proof, not a bare root wait. Admission now spends
+        // only its extinct-copy charge; the journal keeps full R until
+        // settlement. Any hold keeps full R.
+        if matches!(terminal, CopyTaskTerminal::Entered(_))
+            && copy.permanent_hold.is_none()
+            && copy.retryable_hold.is_none()
+        {
+            self.ledger.demote_extinct_copy(role.binding);
+        }
+        copy.terminal = Some(terminal);
         Ok(terminal)
     }
 

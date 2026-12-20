@@ -508,6 +508,76 @@ impl State {
         }
     }
 
+    /// Spend only the extinct-copy charge for a rolling copy whose original
+    /// `CopyProcessClosure` the caller holds: root waited with status and job,
+    /// every pipe closed, bootstrap and source jobs joined. Memory, handles
+    /// and scratch stay charged while the output remains protected; the
+    /// process, its CPU and its unknown peak no longer serialize admission.
+    /// This is the restart path's projection (`restore_accounting`) taken
+    /// live. The durable record keeps full R until settlement, so recovery
+    /// re-derives this charge or full R exactly as before. Any other shape
+    /// keeps full R and returns false; a second call returns true unchanged.
+    #[cfg(any(test, target_os = "linux"))]
+    fn demote_extinct_copy(&mut self, binding: ReservationBinding) -> bool {
+        const EXTINCT: MemoryClaim = MemoryClaim::KnownBounded {
+            active_producer: false,
+        };
+        if self.invalid || self.native_overage_fenced {
+            return false;
+        }
+        if self
+            .trial
+            .as_ref()
+            .is_some_and(|members| members.contains(&binding.reservation))
+        {
+            return false;
+        }
+        let Some(entry) = self.entries.get(&binding.reservation) else {
+            return false;
+        };
+        if entry.binding != binding || entry.contained.is_some() {
+            return false;
+        }
+        if entry.memory_claim == EXTINCT && entry.task_claim == TaskClaim::NoProducer {
+            return true;
+        }
+        // A rolling copy is its own one-role Video family. Any other role
+        // shape (a companion, a successor rebinding, a shared family) keeps
+        // full R until settlement.
+        let sole_video = match entry.family_role {
+            None => true,
+            Some((family, role)) => {
+                role == FamilyRole::Video
+                    && self.entries.values().all(|other| {
+                        other.binding == binding
+                            || other.family_role.map(|(id, _)| id) != Some(family)
+                    })
+            }
+        };
+        if !sole_video || entry.memory_claim != MemoryClaim::UnknownProducerPeak {
+            return false;
+        }
+        let Some(charge) = crate::resource_custody::extinct_rolling_copy_capacity(entry.resources)
+        else {
+            return false;
+        };
+        let Some(refund) = entry.resources.checked_sub(charge) else {
+            return false;
+        };
+        let Some(used) = self.used.checked_sub(refund) else {
+            return false;
+        };
+        self.used = used;
+        let entry = self
+            .entries
+            .get_mut(&binding.reservation)
+            .expect("selected entry");
+        entry.resources = charge;
+        entry.memory_claim = EXTINCT;
+        entry.task_claim = TaskClaim::NoProducer;
+        true
+    }
+
     /// Every producer claim of this ledger, and candidate claims, as pairs.
     fn producer_claims_with<'a>(
         &'a self,
@@ -1253,6 +1323,21 @@ impl ResourceLedger {
             state.capacity_observed_at = Some(observed_at);
         }
         Ok(state.epoch)
+    }
+
+    /// Ledger-only demotion of a joined rolling copy to its extinct-copy
+    /// charge; see `State::demote_extinct_copy`. The caller must hold the
+    /// role's matched original `CopyProcessClosure`.
+    #[cfg(target_os = "linux")]
+    pub(in crate::adaptive_resources) fn demote_extinct_copy(
+        &self,
+        binding: ReservationBinding,
+    ) -> bool {
+        binding.ledger == self.id
+            && self
+                .inner
+                .lock()
+                .is_ok_and(|mut state| state.demote_extinct_copy(binding))
     }
 
     /// Record a monotonically observed native resource overage against the
