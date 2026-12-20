@@ -866,14 +866,18 @@ impl AppState {
         // Due pre-worker requests split into eligible and incompatible
         // against the engines live workers run now. An empty or unreadable
         // inventory is unknown, not "nobody can run anything".
-        let live = crate::background_jobs::analysis_reconcile::engines_in(self.reconcile_context())
-            .await
-            .ok()
-            .filter(|engines| !engines.is_empty())
-            .map(|engines| plurx_core::store::LiveAnalysisEngines {
-                engines,
-                members: None,
-            });
+        let live = if self.startup_job_quarantine {
+            None
+        } else {
+            crate::background_jobs::analysis_reconcile::engines_in(self.reconcile_context())
+                .await
+                .ok()
+                .filter(|engines| !engines.is_empty())
+                .map(|engines| plurx_core::store::LiveAnalysisEngines {
+                    engines,
+                    members: None,
+                })
+        };
         self.store_metrics
             .refresh(&*self.store, &self.node_id, now, live.as_ref())
             .await
