@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import importlib.machinery
 import importlib.util
+import sys
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,7 @@ def load_archive_owner():
     path = Path(__file__).with_name('prepare-linux-dolby-sdk')
     loader = importlib.machinery.SourceFileLoader('sealed_archive_owner', str(path))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.modules[module.__name__] = module
     loader.exec_module(module)
     return module
 

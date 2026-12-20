@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import importlib.machinery
 import importlib.util
+import sys
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ def package_tool():
     loader = importlib.machinery.SourceFileLoader("macos_release_package", str(Path(__file__).with_name("package-macos")))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[module.__name__] = module
     loader.exec_module(module)
     return module
 

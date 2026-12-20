@@ -224,6 +224,7 @@ def tray_release_module():
     loader = importlib.machinery.SourceFileLoader("linux_tray_release", str(ROOT / "scripts/linux-tray-release"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[module.__name__] = module
     loader.exec_module(module)
     return module
 
