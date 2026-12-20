@@ -38,7 +38,9 @@ const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
 const OFFSET_ARG0_LOW: u32 = 16;
 // Legacy clone takes its flags in the low 32 bits of the first argument on
-// both targets; the kernel ignores the high half.
+// both targets; the kernel ignores the high half. Both targets are
+// little-endian (big-endian aarch64 has another audit arch and puts that low
+// word at offset 20), so any other target builds no filter and keeps full R.
 const CLONE_THREAD: u32 = 0x0001_0000;
 
 #[cfg(target_arch = "x86_64")]
@@ -49,7 +51,7 @@ mod arch {
     pub(super) const CLONE3: u32 = 435;
     pub(super) const FORK_LIKE: &[u32] = &[57, 58]; // fork, vfork
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod arch {
     pub(super) const AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
     pub(super) const X32_SYSCALL_BIT: Option<u32> = None;
@@ -87,7 +89,10 @@ impl NoForkFilter {
         available.then_some(filter)
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ))]
     fn build() -> Option<Self> {
         let mut filter = Self {
             program: [libc::sock_filter {
@@ -131,7 +136,10 @@ impl NoForkFilter {
         Some(filter)
     }
 
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
     fn build() -> Option<Self> {
         None
     }
@@ -180,12 +188,13 @@ impl NoForkFilter {
 /// (`LinuxChildPriority::apply`): no `fork`, `vfork` or `clone`, and all
 /// allowed by the filter.
 pub(crate) fn deny_process_creation(command: &mut tokio::process::Command) -> bool {
+    let Some(filter) = NoForkFilter::prepare() else {
+        // No filter, no claim: the root launches exactly as before.
+        return false;
+    };
     // The root leads its own group, so an empty group after its wait is a
     // second, independent observation that nothing it started remains.
     command.process_group(0);
-    let Some(filter) = NoForkFilter::prepare() else {
-        return false;
-    };
     // SAFETY: the hook only calls prctl on the prepared fixed-size program
     // moved into it: no allocation, lock or logging after fork.
     unsafe {
@@ -209,7 +218,13 @@ pub(crate) fn process_group_absent(group: u32) -> bool {
     refused && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    test,
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )
+))]
 mod tests {
     use super::*;
 
@@ -324,11 +339,11 @@ mod tests {
     async fn a_root_under_the_filter_cannot_fork() {
         // A command substitution always forks, in every /bin/sh; the output
         // names the child only if the child ran.
-        let script = "x=$(/bin/echo forked); echo \"child:$x\"";
+        let script = "echo ran; x=$(/bin/echo forked); echo \"child:$x\"";
         let mut free = tokio::process::Command::new("/bin/sh");
         free.args(["-c", script]);
         let output = free.output().await.expect("unfiltered shell");
-        assert_eq!(output.stdout, b"child:forked\n");
+        assert_eq!(output.stdout, b"ran\nchild:forked\n");
 
         let mut denied = tokio::process::Command::new("/bin/sh");
         denied.args(["-c", script]);
@@ -337,6 +352,14 @@ mod tests {
             "every supported Linux kernel offers seccomp errno filters"
         );
         let output = denied.output().await.expect("filtered shell starts");
+        // The shell itself ran (its first echo is a builtin, before any
+        // fork), so the filter denied the fork, not everything.
+        assert!(
+            String::from_utf8_lossy(&output.stdout).starts_with("ran\n"),
+            "the filtered shell did not run: {:?} {:?}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(
             !String::from_utf8_lossy(&output.stdout).contains("forked"),
             "a child escaped the filter: {:?} {:?}",

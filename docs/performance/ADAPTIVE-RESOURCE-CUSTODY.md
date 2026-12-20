@@ -195,8 +195,8 @@ extinction. Keep the original unresolved owners and their full charge.
 **Amendment, 2026-12-20 — an extinct joined rolling copy stops serializing
 admission.** The rule above stands: a root wait and closed pipes alone are not
 descendant extinction. An uncontained rolling-copy root (no PID namespace) is
-therefore launched so that it can have no descendants: its last `pre_exec`
-hook sets `no_new_privs` and installs a seccomp-BPF filter that refuses
+therefore launched so that it can have no descendants: its last caller
+`pre_exec` hook sets `no_new_privs` and installs a seccomp-BPF filter that refuses
 `fork`, `vfork` and `clone` without `CLONE_THREAD` (`clone3` returns ENOSYS so
 libc falls back to `clone`), and the root leads its own process group. The
 live basis is kernel-denied process creation, plus the root waited with exit
