@@ -11,21 +11,33 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 NOW = datetime.datetime(2026, 12, 20, 12, 0, tzinfo=datetime.timezone.utc)
 
 
+def stamp(hours_old):
+    return (NOW - datetime.timedelta(hours=hours_old)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def artifact(artifact_id, name, hours_old, expired=False):
-    created = (NOW - datetime.timedelta(hours=hours_old)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {"id": artifact_id, "name": name, "created_at": created, "expired": expired}
+    return {"id": artifact_id, "name": name, "created_at": stamp(hours_old), "expired": expired}
 
 
 class FakeForge:
     """Newest-first pages, like Forgejo's /actions/artifacts."""
 
-    def __init__(self, artifacts, refuse=False):
+    def __init__(self, artifacts, refuse=False, runs=None):
         self.artifacts = sorted(artifacts, key=lambda a: a["created_at"], reverse=True)
         self.deleted = []
         self.pages = []
         self.refuse = refuse
+        # Runs not named here finished long ago.
+        self.runs = runs or {}
 
     def get(self, path, query=None):
+        if path.startswith("/actions/runs/"):
+            run = self.runs.get(int(path.rsplit("/", 1)[1]), "settled")
+            if run == "error":
+                raise ru.NotAdopted(f"HTTP 502 at {path}")
+            if run == "settled":
+                return {"status": "failure", "stopped": stamp(10)}
+            return run
         assert path == "/actions/artifacts", path
         query = query or {}
         if "name" in query:
@@ -66,6 +78,35 @@ class SweepTests(unittest.TestCase):
         forge = FakeForge(recent + [artifact(1, "rust-units-archive-5", 4)])
         self.assertEqual(ra.sweep(forge, NOW), [1])
         self.assertEqual(forge.pages, [1, 2, 3])
+
+
+    def test_keeps_the_archive_of_a_run_still_in_progress(self):
+        forge = FakeForge([
+            artifact(1, "rust-units-archive-10", 6),
+            artifact(2, "rust-units-archive-11", 6),
+            artifact(3, "rust-units-archive-12", 6),
+            artifact(4, "rust-units-archive-13", 6),
+        ], runs={
+            10: {"status": "waiting", "stopped": None},   # shards queued for hours
+            11: {"status": "running", "stopped": stamp(5)},  # a failed shard rerunning
+            12: {"status": "failure", "stopped": stamp(0.2)},  # the lane may still rerun
+            13: "error",
+        })
+        self.assertEqual(ra.sweep(forge, NOW), [])
+
+    def test_drops_once_the_run_settled(self):
+        forge = FakeForge([artifact(1, "rust-units-archive-10", 6)],
+                          runs={10: {"status": "cancelled", "stopped": stamp(1)}})
+        self.assertEqual(ra.sweep(forge, NOW), [1])
+
+    def test_lists_everything_before_deleting(self):
+        class Shifting(FakeForge):
+            def delete_artifact(self, artifact_id):
+                self.artifacts = [a for a in self.artifacts if a["id"] != artifact_id]
+                return super().delete_artifact(artifact_id)
+        archives = [artifact(i, f"rust-units-archive-{i}", 3 + i / 100) for i in range(1, 2 * ra.PAGE + 1)]
+        forge = Shifting(archives)
+        self.assertEqual(len(ra.sweep(forge, NOW)), 2 * ra.PAGE)
 
 
 class DropTests(unittest.TestCase):
@@ -115,7 +156,7 @@ class WorkflowContractTests(unittest.TestCase):
     def test_verdict_drops_only_a_complete_passing_run(self):
         block = self.workflow[self.workflow.index("- name: Drop this run's archive"):]
         block = block[:block.index("- name: Fail when")]
-        for clause in ("steps.verdict.outcome == 'success'", "steps.verdict.outputs.complete == 'true'",
+        for clause in ("needs.shard.result == 'success'", "steps.verdict.outcome == 'success'", "steps.verdict.outputs.complete == 'true'",
                        "steps.verdict.outputs.failures != 'true'", "continue-on-error: true",
                        'drop --run-id "$GITHUB_RUN_ID"'):
             self.assertIn(clause, block)

@@ -225,8 +225,8 @@ jobs:
           python3 -m validation.rust_units plan --listing target/rust-units/listing.json \
             --archive target/rust-units/archive.tar.zst $FANOUT
       # Only this run's shards read its archive. A passing verdict drops it at
-      # once; this bounds the rest (failed, cancelled or abandoned runs) to two
-      # hours, which still leaves time to rerun a failed shard.
+      # once; this drops the rest once they are two hours old and their run has
+      # finished (never while shards are queued or a failed one is rerun).
       - name: Drop Rust unit archives older than two hours
         continue-on-error: true
         env:
@@ -644,11 +644,12 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 7
-      # Every planned test ran and none failed: no shard is rerun and the
-      # merge-base check builds its own, so nothing reads the archive again.
+      # Every shard job succeeded, every planned test ran and none failed: no
+      # shard is rerun and the merge-base check builds its own, so nothing
+      # reads the archive again.
       - name: Drop this run's archive
         if: >-
-          always() && steps.verdict.outcome == 'success' &&
+          always() && needs.shard.result == 'success' && steps.verdict.outcome == 'success' &&
           steps.verdict.outputs.complete == 'true' && steps.verdict.outputs.failures != 'true'
         continue-on-error: true
         env:

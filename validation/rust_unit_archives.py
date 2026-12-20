@@ -11,8 +11,9 @@ Two commands bound that:
 - `drop --run-id N` runs in the verdict once every planned test ran and none
   failed. No shard will be rerun, so the run's archive goes at once.
 - `sweep` runs in every archive job and drops any archive older than
-  MAX_AGE. That covers runs that failed, were cancelled or never reached
-  their verdict, while still leaving time to rerun a failed shard.
+  MAX_AGE whose run has finished and stayed finished for RERUN_GRACE. That
+  covers runs that failed or were cancelled. A run still in progress (shards
+  queued for hours, or a failed shard being rerun) keeps its archive.
 
 Both use the job token and never fail the job: a forge that refuses a
 delete only means the archive waits for its retention to expire.
@@ -33,6 +34,11 @@ ARCHIVE = re.compile(r"rust-units-archive-[0-9]+")
 MAX_AGE = datetime.timedelta(hours=2)
 # The upload asks for two days of retention, so nothing older can exist.
 SCAN_BACK = datetime.timedelta(hours=50)
+# A run in one of these states is over; any other (waiting, blocked, running) is not.
+FINISHED = {"success", "failure", "cancelled", "skipped"}
+# After a run stops, the lane relabels and reruns its failed shards within
+# minutes, which reopens the run; this is the margin before a sweep may act.
+RERUN_GRACE = datetime.timedelta(minutes=30)
 PAGE = 50
 # Forge requests one invocation may make: listing pages plus deletes.
 BUDGET = 400
@@ -76,24 +82,46 @@ def _artifacts(body):
     return body if isinstance(body, list) else body.get("artifacts", [])
 
 
+def _run_settled(forge, run_id, now):
+    """True once the run finished long enough ago that the lane will not rerun a shard.
+
+    A rerun of a failed shard reopens the run (it is waiting or running again),
+    so an archive is never taken from under a shard that will still read it.
+    Any doubt (an API error, an unknown status) keeps the archive.
+    """
+    try:
+        run = forge.get(f"/actions/runs/{run_id}")
+    except ru.NotAdopted:
+        return False
+    if run.get("status") not in FINISHED or not run.get("stopped"):
+        return False
+    stopped = datetime.datetime.fromisoformat(str(run["stopped"]).replace("Z", "+00:00"))
+    return now - stopped > RERUN_GRACE
+
+
 def sweep(forge, now, max_age=MAX_AGE, scan_back=SCAN_BACK):
-    """Drop every unexpired archive older than max_age. Returns the dropped ids."""
-    dropped = []
+    """Drop unexpired archives older than max_age whose run has settled. Returns the dropped ids."""
+    candidates = []
     page = 1
     while True:
         artifacts = _artifacts(forge.get("/actions/artifacts", {"limit": PAGE, "page": page}))
         if not artifacts:
-            return dropped
+            break
         for artifact in artifacts:
-            age = now - _created(artifact)
             if (ARCHIVE.fullmatch(artifact["name"]) and not artifact.get("expired")
-                    and age > max_age):
-                if forge.delete_artifact(artifact["id"]) in (200, 204):
-                    dropped.append(artifact["id"])
+                    and now - _created(artifact) > max_age):
+                candidates.append(artifact)
         # The list is newest first: once a page reaches past the retention, stop.
         if now - _created(artifacts[-1]) > scan_back:
-            return dropped
+            break
         page += 1
+    # Listed first and deleted after, so deleting never shifts the pages being read.
+    dropped = []
+    for artifact in candidates:
+        run_id = int(artifact["name"].rsplit("-", 1)[1])
+        if _run_settled(forge, run_id, now) and forge.delete_artifact(artifact["id"]) in (200, 204):
+            dropped.append(artifact["id"])
+    return dropped
 
 
 def drop(forge, run_id):
