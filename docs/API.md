@@ -3778,7 +3778,12 @@ characters; `limit=` defaults to 25 and is echoed back clamped to `10..=100`;
 in.
 
 Each row carries, among others, `job_attempt_errors` — the code each charged
-attempt ended with, oldest first. That field exists because the terminal
+attempt ended with, oldest first. A row with an attached worker job takes it
+from the job; any other request row (one that failed before it resolved to a
+job, or an older generation) takes it from its own claims in
+`analysis_attempts`, the last claim at each attempt number, capped at the
+last 32. Uncharged waits are not listed; the detail view's `attempt_history`
+shows every claim. That field exists because the terminal
 `job_error_code` for an exhausted budget is always `attempt_limit`, which
 names no cause. Fragment-index rows may also include `index_diagnostic`,
 `index_retry_deadline_ms`, `effective_retry_at_ms`, and `terminal_reason`.

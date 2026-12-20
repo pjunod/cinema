@@ -1764,7 +1764,7 @@ pub const ANALYSIS_LIFECYCLE_METRICS: [(&str, &str); 27] = [
 /// the failure codes Activity → Analysis explains
 /// (`crates/plurxd/src/web/pages/analysis.js`, `analysisErrorInfo`), with
 /// every other code — including none — counted as the final `other`.
-pub const ANALYSIS_FAILURE_CODES: [&str; 33] = [
+pub const ANALYSIS_FAILURE_CODES: [&str; 42] = [
     "foreground_preempted",
     "request_reconciled",
     "source_unavailable",
@@ -1797,6 +1797,15 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 33] = [
     "encode_failed",
     "pipeline_version_unavailable",
     "local_publish_failed",
+    "hevc_census_pending",
+    "hevc_census_source_unreadable",
+    "hevc_census_interrupted",
+    "hevc_census_inconclusive",
+    "copy_index_busy",
+    "copy_quarantine_retry",
+    "copy_gap_fill_retry",
+    "copy_publication_retry",
+    "copy_observation_refused",
     "other",
 ];
 pub const ANALYSIS_FAILURE_CODE_SLOTS: usize = ANALYSIS_FAILURE_CODES.len();
