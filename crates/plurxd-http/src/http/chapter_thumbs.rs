@@ -938,7 +938,11 @@ mod tests {
     #[test]
     fn etag_and_disk_key_carry_the_same_recipe() {
         let dir = title_dir(FsPath::new("/cache"), 7, 123, 456);
-        let key = dir.file_name().expect("title dir").to_string_lossy().into_owned();
+        let key = dir
+            .file_name()
+            .expect("title dir")
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(etag(7, 123, 456, 3), format!("\"ch-{key}-3\""));
     }
 
@@ -968,7 +972,11 @@ mod tests {
         };
         let canonical = args("source", "runtime");
         assert_eq!(digest_of(&canonical), recipe());
-        assert_eq!(args("source", "/elsewhere"), canonical, "runtime cache is not recipe");
+        assert_eq!(
+            args("source", "/elsewhere"),
+            canonical,
+            "runtime cache is not recipe"
+        );
         let mut changed = canonical.clone();
         let quality = changed.iter().position(|arg| arg == "-q:v").expect("-q:v") + 1;
         changed[quality] = "5".into();
