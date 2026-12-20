@@ -28009,9 +28009,14 @@ async fn binge_curator(
                 } else {
                     // Plan 41 names its show only in `plan_shows`; plan
                     // 42 carries ids of a show this server does not have.
+                    // Plan 43 is one the owner opened (no requester),
+                    // offered under `open_plans`; it names the seeded show
+                    // by its own ids, to check the overview maps it.
                     json!({"plans": [{"plan_id": 41,
                                       "requested_by": {"user_id": wire}},
                                      {"plan_id": 42, "imdb": "tt0000001"}],
+                           "open_plans": [{"plan_id": 43, "state": "dormant", "waiting": "join",
+                                           "open": true, "requested_by": null, "tmdb": 95_396}],
                            "plan_shows": [{"plan_id": 41, "tmdb": 95_396}]})
                 };
                 axum::Json(answer)
@@ -28568,6 +28573,9 @@ async fn binge_people_and_reads_carry_local_ids_only() {
         body["plans"][0].get("requested_by").is_none(),
         "not a member: {body}"
     );
+    assert_eq!(body["open_plans"][0]["plan_id"], 43, "{body}");
+    assert_eq!(body["open_plans"][0]["show"], seed.show, "{body}");
+    assert_eq!(body["open_plans"][0]["open"], true, "{body}");
     bodies.push(body.to_string());
 
     let (status, body) = call(&app, get("/api/v1/binge", Some(&admin))).await;

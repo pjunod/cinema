@@ -261,6 +261,19 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
   `requested` member Curator lists as `active` is activated (only then is
   it consent); a missing list or entry changes nothing. Week-old unbound
   invitations expire.
+- **Opened plans** (Curator ADR 0033 §2, amended 2026-12-19). The owner can
+  open a plan from Curator: no requester (`requested_by` null), no members,
+  `"open": true`, waiting `join` while nobody is in it. No requester will
+  ever be named, so when the per-show read shows the mirrored plan opened,
+  the poller settles it at once (`binge_plan_opened`): every start on the
+  show made before the read that Curator already has was absorbed ("the
+  existing plan stands") and goes, withdrawn ones too and with no
+  `binge_leave` (Curator made nobody a member); every unbound invitation on
+  the show made before the read expires. Those people see the opened plan
+  and join it. A join on an opened plan is a `requested` row like any
+  other and becomes `active` when the poller next reads them active, which
+  the join's wake brings forward; Curator takes it at once unless the owner
+  removed that person, when it is a request the owner decides.
 - **Holder refs.** HMAC-SHA256 under `binge.holder_key` (32 random bytes,
   replicated, seeded with an insert that keeps an existing value, then read
   back; only ever a bound parameter, never logged) of a domain tag, the plan
@@ -328,9 +341,15 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
   `members` row. Home's built-in keys gain `binging`, the rail of the
   caller's plans and invitations, which a client draws only when there is
   one.
-- **Known limit.** A plan someone started from Curator's side (owner-invited)
-  has no cinema start: its members join it with *Join*, and its requester
-  is only known once the per-show read names them.
+- **Opened plans on the screens.** `GET /binge` also returns Curator's
+  `open_plans` (the opened plans the asker is not in), each with its local
+  `show`, and a show read carries `open`. An outsider on an opened plan is
+  offered *Join*, not *Ask to join*; a pending row there reads *Joining…*;
+  Home's rail adds an *Open to join* card per opened plan, leaving out any
+  the person already asked to join, joined, is leaving, or is starting a
+  binge on, since an anonymous or 30-second-old read can still list it.
+  Owner-named invitees (Curator 0.65.0) are gone, and with them waiting
+  `invited` and the rail's invited card.
 
 **Built (phase 2, sync).** `crates/plurx-core/src/store/binge.rs` and
 `crates/plurxd-app/src/{binge,watched}.rs`, with no schema change (binge
@@ -399,7 +418,9 @@ changes nothing.
   - each episode's state;
   - each member's state, next episode and pause date, but only if the asker
     is a member, the requester or a cinema admin.
-- **Without ids,** it answers the asker's open plans, plus `plan_shows`.
+- **Without ids,** it answers the asker's open plans, the opened plans
+  anyone may join that the asker is not in (`open_plans`), plus
+  `plan_shows`.
 - **Without a plan,** it answers `state: none` with the defaults, for the
   start dialog.
 - **Bytes are never included.** A `held` episode never names the holder;
@@ -422,10 +443,12 @@ These are the frames of the UI proposal:
    back* stays admin-only, as today.
 3. **Up next.** Ready (countdown), almost ready (countdown held), not
    available yet, or waiting on the group.
-4. **Home rail, "Binging".** The signed-in user's plans only.
-5. **Join, invite, paused and end dialogs.** A non-member can *Ask to join*,
-   which shows what comes back, or *Just watch, don't join*, which shows the
-   21-day hold and that the hold is anonymous.
+4. **Home rail, "Binging".** The signed-in user's plans, their invitations,
+   and the plans the owner opened that they may join.
+5. **Join, invite, paused and end dialogs.** A non-member can *Ask to join*
+   (or, on a plan the owner opened, *Join*, taken at once), which shows what
+   comes back, or *Just watch, don't join*, which shows the 21-day hold and
+   that the hold is anonymous.
 
 All of it renders from `binge_status`; cinema computes no window.
 

@@ -980,6 +980,18 @@ pub trait BingeStore: Send + Sync {
         requested_by: &str,
         refreshed_at: i64,
     ) -> Result<usize, StoreError>;
+    /// After a per-show read begun at `refreshed_at` showed the open plan
+    /// `plan_id` opened by the owner (`"open": true`, no requester; Curator
+    /// ADR 0033 §2 amended 2026-12-19), in one transaction: every start on
+    /// its show made before the read and no longer waiting to be sent was
+    /// absorbed into it ("the existing plan stands") and goes, withdrawn or
+    /// not, with no `binge_leave`, since Curator made nobody a member of it;
+    /// and every pending invitation on the show that is bound to no plan and
+    /// was made before the read expires, since no requester will ever bind
+    /// it. Their people see the opened plan and join it directly. Returns
+    /// how many starts went.
+    async fn binge_plan_opened(&self, plan_id: i64, refreshed_at: i64)
+        -> Result<usize, StoreError>;
     /// Drop starts made a week or more before `now` that no plan named
     /// (called only after a supported read). Returns how many.
     async fn binge_start_intent_expire(&self, now: i64) -> Result<usize, StoreError>;
@@ -2406,6 +2418,40 @@ impl<T: Backend> BingeStore for T {
         .iter()
         .map(|row| decode(row))
         .collect()
+    }
+
+    async fn binge_plan_opened(
+        &self,
+        plan_id: i64,
+        refreshed_at: i64,
+    ) -> Result<usize, StoreError> {
+        let pair = || vec![plan_id.into(), refreshed_at.into()];
+        let statements = vec![
+            // The same guards as another person's plan absorbing a start in
+            // `binge_start_intents_resolve`: made before the read, and
+            // Curator has it (or it was never sent and never will be).
+            (
+                "DELETE FROM binge_start_intent WHERE at<$2 \
+                 AND EXISTS(SELECT 1 FROM binge_plan_show p WHERE p.plan_id=$1 \
+                 AND (p.tmdb=binge_start_intent.show_tmdb OR p.imdb=binge_start_intent.show_imdb)) \
+                 AND (settled=1 OR NOT EXISTS(SELECT 1 FROM watched_outbox o \
+                 WHERE o.user_ref=binge_start_intent.user_id AND o.event='binge_start' \
+                 AND o.show_ref=binge_start_intent.show_item AND o.status='pending' \
+                 AND o.created_at>=binge_start_intent.at))"
+                    .into(),
+                pair(),
+            ),
+            (
+                format!(
+                    "UPDATE binge_invitation SET state='expired' \
+                     WHERE state='pending' AND plan_id IS NULL AND created_at<$2 \
+                     AND EXISTS (SELECT 1 FROM binge_plan_show p WHERE p.plan_id=$1 AND {SAME_SHOW})"
+                ),
+                pair(),
+            ),
+        ];
+        let counts = self.sharing_txn(statements).await?;
+        Ok(counts.first().copied().unwrap_or(0))
     }
 
     async fn binge_start_intent_expire(&self, now: i64) -> Result<usize, StoreError> {
