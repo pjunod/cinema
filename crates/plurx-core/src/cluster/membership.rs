@@ -8527,17 +8527,23 @@ impl MembershipManager {
     /// `node_maintenance` until a later heartbeat, and the heartbeat that
     /// follows an entry could still read the row from before it. So wait for
     /// this replica to apply through the commit, then use the same local read
-    /// as the heartbeat. A replica that cannot catch up within one heartbeat
-    /// interval publishes the committed row from a linearizable read instead.
+    /// as the heartbeat, under the heartbeat's own gate so a heartbeat that
+    /// read the old row cannot publish after it. A replica that cannot catch
+    /// up within one heartbeat interval, or a watermark that cannot be proved,
+    /// publishes the committed row from a linearizable read instead (which
+    /// fails closed like every other maintenance publication).
     async fn publish_own_maintenance_transition(
         &self,
         inner: &ReplicatedMembership,
     ) -> Result<bool, MembershipError> {
-        let through = inner
+        let through = match inner
             .client
-            .db_quorum_watermark("maintenance_transition_applied")
-            .await?
-            .committed_index;
+            .db_quorum_watermark("publish_own_maintenance_transition")
+            .await
+        {
+            Ok(watermark) => watermark.committed_index,
+            Err(_) => return self.reconcile_local_maintenance_commit().await,
+        };
         let mut metrics = inner.local_metrics.clone();
         let deadline = tokio::time::Instant::now() + HEARTBEAT_INTERVAL;
         let applied = tokio::time::timeout_at(deadline, async {
@@ -8555,6 +8561,7 @@ impl MembershipManager {
         .await
         .unwrap_or(false);
         if applied {
+            let _heartbeats = inner.heartbeat_writes.last_committed.lock().await;
             self.refresh_local_maintenance(inner).await
         } else {
             self.reconcile_local_maintenance_commit().await
