@@ -896,8 +896,9 @@ async fn v6_rebuild_preserves_everything() {
     // v162 records native storage identity and generation.
     // v163 indexes live subtitle operations for the finish slots.
     // v164 indexes subtitle jobs by operation for cancellation.
+    // v165 indexes waiters by consumer for consumer-addressed settlement.
     assert_eq!(
-        version, 164,
+        version, 165,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

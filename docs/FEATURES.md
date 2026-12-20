@@ -99,7 +99,8 @@ them correct as the disk changes.
   TMDB 429/5xx are retried (honouring `Retry-After`); a 404 is final.
 - **Shared background capacity.** Scans are fenced, so a restart or lost worker
   neither drops nor duplicates one. Each node runs one heavy worker, each
-  storage domain two readers, and provider calls share one pace; cluster nodes
+  library root two readers by default (a storage domain limits its roots only
+  when given its own cap), and provider calls share one pace; cluster nodes
   share per-file probes under one coordinator. See the
   [operations guide](OPERATIONS.md#distributed-speculative-production).
 - **Scheduled jobs.** Per library (Settings → Libraries → **Configure**): a scan
@@ -721,7 +722,8 @@ and [PLAYBACK.md](PLAYBACK.md).
   ceilings this node admits against (CPU, GPU/encoder sessions, memory,
   storage reads and others); where a ceiling is unknown the card names which
   playback paths it blocks. One heavy worker per node and two readers per
-  storage domain keep background work from starving playback.
+  library root (fewer where a root or storage-domain limit is set) keep
+  background work from starving playback.
 
 **Limits.** Processed upgrades and refits need a supported GPU path and, for
 Linux FEL, the Cinema Jellyfin runtime; macOS and Windows differ and some

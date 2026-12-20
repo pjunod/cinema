@@ -90,11 +90,15 @@ fn declares_record(stream: &Value) -> bool {
             })
 }
 
+/// Whether the stream alone admits a sample: HEVC with no record.
+pub(super) fn may_sample(stream: &Value) -> bool {
+    stream.get("codec_name").and_then(Value::as_str) == Some("hevc") && !declares_record(stream)
+}
+
 /// Whether to read a sample: the selected video is HEVC, has no record, and
 /// its first decoded frame carried RPU side data.
 pub(super) fn sample_wanted(stream: &Value, first_frame: &Value) -> bool {
-    stream.get("codec_name").and_then(Value::as_str) == Some("hevc")
-        && !declares_record(stream)
+    may_sample(stream)
         && first_frame
             .get("frames")
             .and_then(Value::as_array)
@@ -117,6 +121,7 @@ pub(super) async fn read_sample(
     bin: String,
     path: &Path,
     threads: Option<usize>,
+    purpose: &'static str,
 ) -> Result<Value, ProbeError> {
     let mut command = tokio::process::Command::new(bin);
     command.args([
@@ -154,7 +159,7 @@ pub(super) async fn read_sample(
         &mut command,
         SAMPLE_TIMEOUT,
         SAMPLE_MAX_BYTES,
-        crate::process::ChildWork::background("library scan Dolby Vision packet sample"),
+        crate::process::ChildWork::background(purpose),
     )
     .await
     .map_err(|error| super::frame_read_io_failure(path, &error))?;
@@ -506,7 +511,14 @@ mod tests {
     /// Whether this FFprobe parses the RPU header on decoded frames. Without
     /// it no sample can verify and the scan must keep its stream verdict.
     async fn reporter_parses_rpu_headers(path: &Path) -> bool {
-        let Ok(sample) = read_sample(super::super::ffprobe_bin(), path, Some(1)).await else {
+        let Ok(sample) = read_sample(
+            super::super::ffprobe_bin(),
+            path,
+            Some(1),
+            "test packet sample",
+        )
+        .await
+        else {
             return false;
         };
         sample["packets_and_frames"].as_array().is_some_and(|rows| {
@@ -634,5 +646,114 @@ mod tests {
             &stream(),
             &json!({"frames": [{"side_data_list": []}]})
         ));
+    }
+
+    /// The catalogue backfill (E-5738724726) samples exactly the rows a v3
+    /// scan would: record-less HEVC whose first frame the scanner reads, and
+    /// never one already sampled or already Dolby Vision. A promotion writes
+    /// the same label and facts a reparse of the grafted document derives.
+    #[test]
+    fn the_backfill_samples_and_promotes_only_what_a_scan_would() {
+        use super::super::{
+            parse_probe_json, promote_from_packet_sample,
+            stored_document_may_carry_in_band_dolby_vision as eligible, PacketSampleRead,
+        };
+        let video = |extra: Value| {
+            let mut stream = stream();
+            stream["codec_type"] = json!("video");
+            for (key, value) in extra.as_object().expect("fields") {
+                stream[key] = value.clone();
+            }
+            json!({"streams": [stream], "format": {"filename": "a.mkv"}})
+        };
+        let hdr10 = video(json!({}));
+        let hlg = video(json!({"color_transfer": "arib-std-b67"}));
+        assert!(eligible(&hdr10.to_string()));
+        assert!(eligible(&hlg.to_string()));
+        // A record or a Dolby Vision tag already decides the stream.
+        let recorded =
+            video(json!({"side_data_list": [{"side_data_type": "DOVI configuration record"}]}));
+        assert!(!eligible(&recorded.to_string()));
+        assert!(!eligible(
+            &video(json!({"codec_tag_string": "dvh1"})).to_string()
+        ));
+        // Not HEVC, or a signalled SDR stream the scanner never frame-reads.
+        assert!(!eligible(&video(json!({"codec_name": "av1"})).to_string()));
+        assert!(!eligible(
+            &video(json!({"color_transfer": "bt709", "pix_fmt": "yuv420p"})).to_string()
+        ));
+        assert!(!eligible("not json"));
+
+        let graft = verify(
+            &stream(),
+            &sample(vec![
+                picture(0, P8, "tv", "smpte2084"),
+                picture(4096, P8, "tv", "smpte2084"),
+            ]),
+        )
+        .expect("verified sample");
+        let read = |graft: Value| PacketSampleRead {
+            frame: json!({"frames": [{"side_data_list": [{"side_data_type": RPU_DATA}]}]}),
+            graft: Some(graft),
+        };
+        let promotion = promote_from_packet_sample(&hdr10.to_string(), &read(graft.clone()))
+            .expect("promotion");
+        assert_eq!(
+            promotion.hdr_format,
+            "Dolby Vision · Profile 8 (HDR10-compatible)"
+        );
+        assert_eq!(promotion.dolby_vision.profile, Some(8));
+        assert_eq!(promotion.dolby_vision.rpu_present, Some(true));
+        assert!(promotion.dolby_vision.in_band_only);
+        // The stored document with the graft reparses to the same facts.
+        let mut grafted = hdr10.clone();
+        grafted[PACKET_SAMPLE_FIELD] = serde_json::from_str(&promotion.graft).expect("graft");
+        let reparsed = parse_probe_json(&grafted);
+        assert_eq!(reparsed.hdr.as_deref(), Some("dolby_vision"));
+        assert_eq!(
+            reparsed.hdr_format.as_deref(),
+            Some(promotion.hdr_format.as_str())
+        );
+        assert_eq!(reparsed.dolby_vision, promotion.dolby_vision);
+        // Sampled once: the grafted document is never a candidate again.
+        assert!(!eligible(&grafted.to_string()));
+        assert!(promote_from_packet_sample(&grafted.to_string(), &read(graft.clone())).is_none());
+        // No graft, or a sample that earns no promotion, stores nothing.
+        let unsampled = PacketSampleRead {
+            graft: None,
+            ..read(graft.clone())
+        };
+        assert!(promote_from_packet_sample(&hdr10.to_string(), &unsampled).is_none());
+        let mut sdr_base = graft.clone();
+        sdr_base["base_transfer"] = json!("bt709");
+        assert!(promote_from_packet_sample(&hdr10.to_string(), &read(sdr_base)).is_none());
+        assert!(promote_from_packet_sample(&recorded.to_string(), &read(graft.clone())).is_none());
+
+        // A stream that left its transfer to the bitstream gets what a scan's
+        // frame sequence writes first: the frame's luminance, then the label.
+        let unsignalled = video(json!({"color_transfer": "unknown"}));
+        assert!(eligible(&unsignalled.to_string()));
+        let frame = PacketSampleRead {
+            frame: json!({"frames": [{
+                "color_transfer": "smpte2084", "color_primaries": "bt2020",
+                "side_data_list": [
+                    {"side_data_type": RPU_DATA},
+                    {"side_data_type": "Content light level metadata",
+                     "max_content": 1000, "max_average": 400}
+                ]
+            }]}),
+            graft: Some(graft),
+        };
+        let promotion =
+            promote_from_packet_sample(&unsignalled.to_string(), &frame).expect("promotion");
+        assert_eq!(
+            promotion.hdr_format,
+            "Dolby Vision · Profile 8 (HDR10-compatible)"
+        );
+        assert_eq!(
+            (promotion.max_cll, promotion.max_fall),
+            (Some(1000), Some(400))
+        );
+        assert_eq!(promotion.luminance_source.as_deref(), Some("frame"));
     }
 }
