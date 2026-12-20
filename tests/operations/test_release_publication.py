@@ -612,7 +612,8 @@ COPY --from=build /plurxd /usr/local/bin/plurxd
         self.assertNotIn("cluster-check", exporter.split("AS release-binaries", 1)[1])
         packaging = render(source, variant="standalone")
         self.assertNotIn("plurx-cluster-check", packaging.split("FROM runtime-assets AS runtime", 1)[1])
-        self.assertIn('LABEL tv.plurx.plurxd-variant="${PLURXD_VARIANT}"', packaging)
+        # An empty build argument (Compose's unset default) labels standalone.
+        self.assertIn('LABEL tv.plurx.plurxd-variant="${PLURXD_VARIANT:-standalone}"', packaging)
         self.assertIn("ARG PLURXD_VARIANT=standalone", packaging)
         cluster = render(source)
         self.assertIn("ARG PLURXD_VARIANT=cluster", cluster)

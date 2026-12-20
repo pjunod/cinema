@@ -157,6 +157,29 @@ class PlurxdVariantTests(unittest.TestCase):
         fresh = self.compose_document(data=self.data("fresh"))
         self.assertEqual(self.compose(fresh, {"PLURXD_VARIANT": "cluster"}), "cluster")
 
+    def test_the_shipped_compose_default_does_not_override_detection(self):
+        # deploy/docker-compose.yml resolves PLURXD_VARIANT into a build argument,
+        # which this script reads as the operator's choice. A non-empty default
+        # there built every cluster member standalone; they then refused to start.
+        compose_file = (ROOT / "deploy" / "docker-compose.yml").read_text()
+        match = re.search(r"^\s*PLURXD_VARIANT:\s*\$\{PLURXD_VARIANT:-([^}]*)\}\s*$", compose_file, re.MULTILINE)
+        self.assertIsNotNone(match, "deploy/docker-compose.yml no longer passes PLURXD_VARIANT")
+        unset = match.group(1)
+        # The Dockerfile accepts only these; `auto` would detect here and then
+        # fail a bare `docker compose up --build`.
+        self.assertIn(unset, ("", "standalone", "cluster"))
+        voter = self.compose_document(data=self.data("voter", "cluster"), args={"PLURXD_VARIANT": unset})
+        self.assertEqual(self.compose(voter), "cluster")
+        fresh = self.compose_document(data=self.data("fresh"), args={"PLURXD_VARIANT": unset})
+        self.assertEqual(self.compose(fresh), "standalone")
+
+    def test_the_image_builds_standalone_for_an_empty_variant(self):
+        # The empty Compose default must still build and label a standalone image.
+        dockerfile = (ROOT / "Dockerfile").read_text()
+        self.assertIn('case "${PLURXD_VARIANT:-standalone}" in', dockerfile)
+        self.assertIn('LABEL tv.plurx.plurxd-variant="${PLURXD_VARIANT:-standalone}"', dockerfile)
+        self.assertNotIn('LABEL tv.plurx.plurxd-variant="${PLURXD_VARIANT}"', dockerfile)
+
     def test_compose_fails_closed_when_the_data_directory_is_opaque(self):
         document = {"services": {"plurxd": {
             "environment": {"PLURX_DATA_DIR": "/var/lib/plurx"},
