@@ -133,7 +133,7 @@ class PlaybackFileContext private constructor(
         private fun validateQuery(resource: String, query: Map<String, String>) {
             val capabilities = setOf("client", "device", "profile", "vcodec", "vmaxheight", "acodec", "container", "maxheight", "hdr", "dv", "dvprofile", "dvhls", "hdr10t")
             val allowed = when {
-                resource == "decision" -> capabilities + setOf("force", "audio", "subtitle", "audio_offset_ms", "achannels", "capver", "hdrtypes", "dvdecoders", "dvraw", "dvstatus")
+                resource == "decision" -> capabilities + setOf("force", "audio", "subtitle", "audio_offset_ms", "achannels", "capver", "hdrtypes", "dvdecoders", "dvraw", "dvlevels", "dvstatus")
                 resource == "stream.mp4" -> capabilities + setOf("force", "audio", "audio_offset_ms", "start", "stream")
                 resource == "captions" -> setOf("after")
                 resource.matches(Regex("captions/[0-9a-f]{64}/manifest")) -> setOf("position_ms")
@@ -155,7 +155,7 @@ class PlaybackFileContext private constructor(
                         val parts = it.split(':'); parts.size == 2 && match(parts[0], "[A-Za-z0-9_-]{1,32}") && integer(parts[1], 1, 65535)
                     })
                     "client", "profile" -> match(text, "[A-Za-z0-9_.-]{1,64}")
-                    "device", "capver", "hdrtypes", "dvdecoders", "dvraw", "dvstatus" -> text.length <= 256 && text.none { it.code < 32 || it.code == 127 }
+                    "device", "capver", "hdrtypes", "dvdecoders", "dvraw", "dvlevels", "dvstatus" -> text.length <= DIAGNOSTIC_VALUE_LIMIT && text.none { it.code < 32 || it.code == 127 }
                     "achannels" -> integer(text, 1, 16)
                     "force" -> text in setOf("auto", "original", "transcode")
                     "stream" -> match(text, "[A-Za-z0-9_-]{1,200}")

@@ -279,13 +279,17 @@ class CapsPolicyTest {
 
     @Test
     fun capabilityDiagnosticsExplainWhyDolbyVisionWasNotClaimed() {
+        fun decoder(name: String) = DolbyVisionDecoderFacts(
+            name = name,
+            levels = mapOf(DolbyVisionCodecProfile.DVHE_STN to 0x100),
+            tunneling = false,
+        )
         assertEquals(
             "display-no-dv",
             capabilityDiagnostics(
                 "0.2.7(28)",
                 setOf(HdrType.HDR10),
-                listOf("dv.decoder"),
-                listOf(DolbyVisionCodecProfile.DVHE_STN),
+                listOf(decoder("dv.decoder")),
                 listOf(5),
             )["dvstatus"],
         )
@@ -296,19 +300,80 @@ class CapsPolicyTest {
                 setOf(HdrType.DOLBY_VISION),
                 emptyList(),
                 emptyList(),
+            )["dvstatus"],
+        )
+        assertEquals(
+            "decoder-no-profiles",
+            capabilityDiagnostics(
+                "0.2.7(28)",
+                setOf(HdrType.DOLBY_VISION),
+                listOf(DolbyVisionDecoderFacts("dv.decoder", emptyMap(), tunneling = false)),
                 emptyList(),
             )["dvstatus"],
         )
         val ready = capabilityDiagnostics(
             "0.2.7(28)",
             setOf(HdrType.DOLBY_VISION, HdrType.HDR10),
-            listOf("c2.vendor.dv.decoder"),
-            listOf(DolbyVisionCodecProfile.DVHE_STN),
+            listOf(decoder("c2.vendor.dv.decoder")),
             listOf(5),
         )
         assertEquals("ready", ready["dvstatus"])
         assertEquals("1,2", ready["hdrtypes"])
         assertEquals("32", ready["dvraw"])
+        assertEquals("c2.vendor.dv.decoder", ready["dvdecoders"])
+        assertEquals("32:256", ready["dvlevels"])
+    }
+
+    @Test
+    fun dolbyVisionFactsStayPerDecoderWithEachProfilesHighestLevel() {
+        // Three decoders with different ceilings, as a television SoC ships
+        // them. Flattened, the HEVC decoder's UHD60 would read as the AVC
+        // decoder's ceiling too.
+        val facts = dolbyVisionDecoderFacts(
+            listOf(
+                DolbyVisionDecoderRow(
+                    "c2.vendor.dvhe",
+                    listOf(0x20 to 0x20, 0x20 to 0x100, 0x100 to 0x40),
+                    tunneling = true,
+                ),
+                DolbyVisionDecoderRow("c2.vendor.dvav", listOf(0x200 to 0x10), tunneling = false),
+                // The selector lists a component again under an alias.
+                DolbyVisionDecoderRow("c2.vendor.dvhe", listOf(0x100 to 0x100), tunneling = false),
+            ),
+        )
+        assertEquals(listOf("c2.vendor.dvhe", "c2.vendor.dvav"), facts.map { it.name })
+        assertEquals(mapOf(0x20 to 0x100, 0x100 to 0x100), facts[0].levels)
+        assertEquals(true, facts[0].tunneling)
+        assertEquals(mapOf(0x200 to 0x10), facts[1].levels)
+        assertEquals(false, facts[1].tunneling)
+
+        val diagnostics = capabilityDiagnostics("1(1)", setOf(HdrType.DOLBY_VISION), facts, listOf(5, 8))
+        assertEquals("c2.vendor.dvhe,c2.vendor.dvav", diagnostics["dvdecoders"])
+        assertEquals("32:256,256:256|t;512:16", diagnostics["dvlevels"])
+        assertEquals("32,256,512", diagnostics["dvraw"])
+    }
+
+    @Test
+    fun dolbyVisionDiagnosticsDropWholeDecodersAtTheValueLimit() {
+        // `dvlevels` is read by position against `dvdecoders`; a value cut in
+        // the middle of an entry would be rejected by the file-context check
+        // or, worse, describe the wrong decoder.
+        val decoders = (1..12).map { index ->
+            DolbyVisionDecoderFacts(
+                name = "c2.vendor.dolby-vision.decoder.number-$index",
+                levels = mapOf(0x20 to 0x100, 0x100 to 0x100),
+                tunneling = false,
+            )
+        }
+        val diagnostics = capabilityDiagnostics("1(1)", setOf(HdrType.DOLBY_VISION), decoders, listOf(5))
+        val names = diagnostics.getValue("dvdecoders").split(",")
+        val levels = diagnostics.getValue("dvlevels").split(";")
+        assertEquals(names.size, levels.size)
+        assertEquals(decoders.take(names.size).map { it.name }, names)
+        assertEquals(true, names.size in 1 until decoders.size)
+        assertEquals(true, diagnostics.getValue("dvdecoders").length <= DIAGNOSTIC_VALUE_LIMIT)
+        assertEquals(true, diagnostics.getValue("dvlevels").length <= DIAGNOSTIC_VALUE_LIMIT)
+        assertEquals(true, levels.all { it == "32:256,256:256" })
     }
 
     @Test

@@ -111,7 +111,7 @@ object Caps {
         // Media3 applies at playback time, which made capable Google TV boxes
         // under-report Dolby Vision and receive an SDR transcode instead.
         val dolbyVisionDecoderProbe = decoderDolbyVisionProbe()
-        val rawDolbyVisionProfiles = dolbyVisionDecoderProbe.profiles
+        val rawDolbyVisionProfiles = dolbyVisionDecoderProbe.flatMap { it.levels.keys }.distinct()
         val dolbyVisionProfiles = dolbyVisionProfiles(rawDolbyVisionProfiles)
         val dolbyVision = dolbyVisionCaps(
             profiles = dolbyVisionProfiles,
@@ -120,8 +120,7 @@ object Caps {
         val diagnostics = capabilityDiagnostics(
             version = "${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})",
             hdrTypes = hdrTypes,
-            decoderNames = dolbyVisionDecoderProbe.names,
-            rawProfiles = rawDolbyVisionProfiles,
+            decoders = dolbyVisionDecoderProbe,
             claimedProfiles = dolbyVisionProfiles,
         )
 
@@ -138,7 +137,8 @@ object Caps {
             LOG_TAG,
             "model=${Build.MODEL} hdrTypes=${hdrTypes.sorted()} " +
                 "audioSinks=${audioSinks.joinToString { "${it.codec}:${it.max_channels}${if (it.passthrough) "p" else ""}" }} " +
-                "dvDecoders=${dolbyVisionDecoderProbe.names} " +
+                "dvDecoders=${dolbyVisionDecoderProbe.map { it.name }} " +
+                "dvLevels=${diagnostics["dvlevels"]} " +
                 "rawDvProfiles=${rawDolbyVisionProfiles.sorted()} " +
                 "claimedDvProfiles=$dolbyVisionProfiles caps=$result",
         )
@@ -578,12 +578,6 @@ object Caps {
         )
     }
 
-    private data class DolbyVisionDecoderProbe(
-        val names: List<String>,
-        val profiles: List<Int>,
-    )
-
-    /** Non-secure, non-tunneled Dolby Vision decoders Media3 can actually select. */
     // The app uses Media3 HlsMediaSource with its fragmented-MP4 extractor.
     // Ask that same decoder selector about every advertised HEVC rectangle and
     // profile; a platform registry entry alone cannot admit this transport.
@@ -617,20 +611,32 @@ object Caps {
         emptyList()
     }
 
-    private fun decoderDolbyVisionProbe(): DolbyVisionDecoderProbe = try {
-        val decoders = MediaCodecUtil.getDecoderInfos(
-            DOLBY_VISION_MIME,
-            /* secure = */ false,
-            /* tunneling = */ false,
-        )
-        DolbyVisionDecoderProbe(
-            names = decoders.map { it.name }.distinct(),
-            profiles = decoders.flatMap { decoder ->
-                decoder.profileLevels.map { it.profile }
-            }.distinct(),
+    /**
+     * Non-secure Dolby Vision decoders Media3 can select without tunnelling,
+     * each with its own profiles, levels and tunnelling support.
+     *
+     * The untunnelled list is the one a claim may rest on. Media3 tunnels a
+     * format only when a tunnelling decoder also admits it, and otherwise
+     * plays it on one of these, so a profile listed here plays either way.
+     * `tunneling` on a row is that decoder's own feature flag, reported so a
+     * device whose Dolby Vision decoder cannot tunnel is visible as such.
+     */
+    private fun decoderDolbyVisionProbe(): List<DolbyVisionDecoderFacts> = try {
+        dolbyVisionDecoderFacts(
+            MediaCodecUtil.getDecoderInfos(
+                DOLBY_VISION_MIME,
+                /* secure = */ false,
+                /* tunneling = */ false,
+            ).map { decoder ->
+                DolbyVisionDecoderRow(
+                    name = decoder.name,
+                    profileLevels = decoder.profileLevels.map { it.profile to it.level },
+                    tunneling = decoder.tunneling,
+                )
+            },
         )
     } catch (_: Exception) {
-        DolbyVisionDecoderProbe(emptyList(), emptyList())
+        emptyList()
     }
 
     /**

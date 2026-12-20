@@ -1812,7 +1812,7 @@ Flat query keys, all optional; absent caps fall back to the named `profile`
 | `hdr` | `1` when HDR may be shown directly — a *display* fact |
 | `dv`, `dvprofile`, `dvhls` | Dolby Vision decode, probed profiles (authoritative over `dv`), and whether preserved DV needs the copy-video HLS envelope |
 | `hdr10t` | `1` **only** when the client proved HEVC Main10 → PQ presentation |
-| `capver`, `hdrtypes`, `dvdecoders`, `dvraw`, `dvstatus` | Android probe evidence; logged only |
+| `capver`, `hdrtypes`, `dvdecoders`, `dvraw`, `dvlevels`, `dvstatus` | Android probe evidence; logged only. `dvlevels` is per decoder in `dvdecoders` order, `;`-separated: `profile:level` pairs (the highest level listed for each profile, platform constants), then `\|t` when that decoder can tunnel |
 | `force` | `auto` (default) · `original` · `transcode` |
 | `audio`, `subtitle` | Request-local track indices; `subtitle=-1` is Off |
 
