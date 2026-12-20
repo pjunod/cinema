@@ -4457,7 +4457,11 @@ async fn node_a_forwards_intake_and_node_b_enters_and_leaves_maintenance() {
         .expect("pause library work through node B");
     let paused_status = paused.status();
     let paused_body = paused.text().await.unwrap_or_default();
-    assert_eq!(paused_status, StatusCode::OK, "pause through node B: {paused_body}");
+    assert_eq!(
+        paused_status,
+        StatusCode::OK,
+        "pause through node B: {paused_body}"
+    );
     let media = root.path().join("control-media");
     std::fs::create_dir_all(&media).expect("control media directory");
     let library = client
