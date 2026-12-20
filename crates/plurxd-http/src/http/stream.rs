@@ -210,6 +210,10 @@ pub struct Caps {
     pub hdrtypes: Option<String>,
     pub dvdecoders: Option<String>,
     pub dvraw: Option<String>,
+    /// Per decoder, in `dvdecoders` order and separated by `;`: the highest
+    /// `level` it lists for each `profile` as `profile:level` pairs, then
+    /// `|t` when that decoder can be driven tunnelled.
+    pub dvlevels: Option<String>,
     pub dvstatus: Option<String>,
     /// Manual override: `auto` (default) | `original` | `transcode`.
     pub force: Option<String>,
@@ -1729,6 +1733,7 @@ async fn decision_for_file(
         hdrtypes = q.hdrtypes.as_deref().unwrap_or(""),
         dvdecoders = q.dvdecoders.as_deref().unwrap_or(""),
         dvraw = q.dvraw.as_deref().unwrap_or(""),
+        dvlevels = q.dvlevels.as_deref().unwrap_or(""),
         dvstatus = q.dvstatus.as_deref().unwrap_or(""),
         caps_v2_version,
         caps_v2_transports = ?caps_v2_transports,
@@ -2566,6 +2571,7 @@ impl StreamQuery {
             hdrtypes: None,
             dvdecoders: None,
             dvraw: None,
+            dvlevels: None,
             dvstatus: None,
             force: self.force.clone(),
             transport: None,

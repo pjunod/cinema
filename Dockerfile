@@ -75,7 +75,9 @@ ARG CARGO_BUILD_JOBS
 # cluster support and the stopped-node tooling, for an installation that is
 # configured for a cluster. `make docker-up` asks scripts/plurxd-variant;
 # release, CI and fleet images pass `cluster` explicitly
-# (docs/cluster/STANDALONE-SQLITE-PORT.md §3).
+# (docs/cluster/STANDALONE-SQLITE-PORT.md §3). An empty value means
+# standalone: deploy/docker-compose.yml passes the argument through empty when
+# .env does not set it, so scripts/plurxd-variant can tell "unset" from a choice.
 ARG PLURXD_VARIANT=standalone
 COPY . .
 # The target dirs below are cache mounts that outlive any one checkout, and
@@ -91,7 +93,7 @@ RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/
     find crates vendor -type f -exec touch {} + \
     && ! cargo tree --locked -p plurxd -e features --features cluster \
         | grep -q 'cluster-read-cost-validation' \
-    && case "$PLURXD_VARIANT" in \
+    && case "${PLURXD_VARIANT:-standalone}" in \
          standalone) set -- ;; \
          cluster) set -- --features cluster ;; \
          *) echo "FATAL: PLURXD_VARIANT must be standalone or cluster, not '$PLURXD_VARIANT'." >&2; exit 1 ;; \
@@ -324,7 +326,7 @@ ENV PLURX_MEDIA_RUNTIME_DIGEST=${PLURX_MEDIA_RUNTIME_DIGEST}
 LABEL org.opencontainers.image.revision="${PLURX_BUILD_SHA}"
 # Which daemon is inside; scripts/shared-image and the fleet rollout match it.
 ARG PLURXD_VARIANT=standalone
-LABEL tv.plurx.plurxd-variant="${PLURXD_VARIANT}"
+LABEL tv.plurx.plurxd-variant="${PLURXD_VARIANT:-standalone}"
 # Apache-2.0 sec. 4(a)/4(d) and the OFL both condition redistribution on the
 # license text and notices travelling with the work. The web UI is compiled
 # into the binary, fonts and all, so an image carrying only /plurxd
