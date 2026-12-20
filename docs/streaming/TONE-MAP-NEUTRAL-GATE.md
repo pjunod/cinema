@@ -9,7 +9,7 @@ A-FCF38806) · **Written:** 2026-12-19 against `main` @ `984ca64c6`
 
 ## The problem
 
-Safari viewers on nynuc saw dark, crushed SDR. nynuc, nuc3 and nuc4 (Intel)
+Safari viewers on media1 saw dark, crushed SDR. media1, lab3 and lab4 (Intel)
 tone-map HDR10 with `vpp_qsv=…:tonemap=1`, a driver curve with no peak or
 operator controls. On a real title (MOTU, 23:18) its mean luma was 21.7
 against 31.5 for the CPU Hable chain and 28.7 for libplacebo BT.2390.
@@ -28,11 +28,11 @@ bin mean.
 
 | Node · graph | Midtones | Shadows (bins 2–4) | Near-black bin | Highlights |
 |---|---|---|---|---|
-| nuc3 (Iris Xe, QSV) · `vpp_qsv` | −1.20 st | −1.32…−2.35 st | −12.1 lv | −0.34…+0.05 st |
-| nuc3 · CPU chain one stop under (control) | −1.05 st | −1.10…−1.56 st | −3.1 lv | −0.79…−0.30 st |
-| nuc3 · libplacebo BT.2390 (all three spellings) | +0.07 st | −0.06…+0.11 st | −5.1 lv | +0.11…+0.34 st |
-| m6 (Phoenix, VA-API) · CPU one stop under | −0.97 st | −1.01…−0.99 st | −5.5 lv | −0.75…−0.31 st |
-| m6 · `libplacebo_vaapi` BT.2390 | +0.20 st | −0.07…+0.06 st | −1.6 lv | +0.04…+0.34 st |
+| lab3 (Iris Xe, QSV) · `vpp_qsv` | −1.20 st | −1.32…−2.35 st | −12.1 lv | −0.34…+0.05 st |
+| lab3 · CPU chain one stop under (control) | −1.05 st | −1.10…−1.56 st | −3.1 lv | −0.79…−0.30 st |
+| lab3 · libplacebo BT.2390 (all three spellings) | +0.07 st | −0.06…+0.11 st | −5.1 lv | +0.11…+0.34 st |
+| lab6 (Phoenix, VA-API) · CPU one stop under | −0.97 st | −1.01…−0.99 st | −5.5 lv | −0.75…−0.31 st |
+| lab6 · `libplacebo_vaapi` BT.2390 | +0.20 st | −0.07…+0.06 st | −1.6 lv | +0.04…+0.34 st |
 
 Every output kept U/V at 128 ± 0.1 and was tagged BT.709. Adding the 4K
 fixture's mastering-display metadata to the neutral clip left `vpp_qsv`
@@ -40,26 +40,26 @@ unchanged (−1.82 / −1.20 stops on the panel means), so the metadata is not
 the cause.
 
 Under the old 2-level whole-frame rule BT.2390 would fail too (+3.9 levels
-on nuc3, +4.7 on m6), and m6 would lose the graph that looks right on the
+on lab3, +4.7 on lab6), and lab6 would lose the graph that looks right on the
 tablet. The 2-level limit was calibrated Hable against Hable.
 
 Throughput, the 4K HDR10 boot fixture looped to 288 frames, 1080p out:
 
 | Node · graph | fps |
 |---|---|
-| nuc3 · CPU chain → `h264_qsv` | 7.6 |
-| nuc3 · `Libplacebo` (system-memory round trip) | 0.95× CPU on the 36-frame probe (fails the 1.2× bar) |
-| nuc3 · `LibplaceboVaapi` → `h264_vaapi` | 13.4 |
-| nuc3 · `LibplaceboVaapi` → hwmap → `h264_qsv` | 19.0 |
-| nuc3 · `scale_vaapi` prescale + `LibplaceboVaapi` → hwmap → `h264_qsv` | **28.2** |
-| m6 · CPU chain → `h264_vaapi` | 29.3 |
-| m6 · `LibplaceboVaapi` (incumbent) | 62.8 |
-| m6 · `scale_vaapi` prescale + `LibplaceboVaapi` | 76.7 |
+| lab3 · CPU chain → `h264_qsv` | 7.6 |
+| lab3 · `Libplacebo` (system-memory round trip) | 0.95× CPU on the 36-frame probe (fails the 1.2× bar) |
+| lab3 · `LibplaceboVaapi` → `h264_vaapi` | 13.4 |
+| lab3 · `LibplaceboVaapi` → hwmap → `h264_qsv` | 19.0 |
+| lab3 · `scale_vaapi` prescale + `LibplaceboVaapi` → hwmap → `h264_qsv` | **28.2** |
+| lab6 · CPU chain → `h264_vaapi` | 29.3 |
+| lab6 · `LibplaceboVaapi` (incumbent) | 62.8 |
+| lab6 · `scale_vaapi` prescale + `LibplaceboVaapi` | 76.7 |
 
 The new graph also carries heavy SDR sessions on those nodes (any 4K HEVC
-source). 4K SDR HEVC (`testsrc2`, 144 frames) to 1080p on nuc3:
+source). 4K SDR HEVC (`testsrc2`, 144 frames) to 1080p on lab3:
 
-| nuc3 · graph, 4K SDR HEVC | 8-bit fps | 10-bit fps |
+| lab3 · graph, 4K SDR HEVC | 8-bit fps | 10-bit fps |
 |---|---|---|
 | `vpp_qsv` scale (before) | 42.4 | 37.3 |
 | libplacebo on Vulkan → hwmap → `h264_qsv` | 12.2 | 13.2 |
@@ -69,11 +69,11 @@ source). 4K SDR HEVC (`testsrc2`, 144 frames) to 1080p on nuc3:
 
 The VA-API scale alone matched `vpp_qsv` at SSIM 0.9998 with the same mean
 luma, and a subtitle burn on it ran 38.4 fps. SDR has nothing to tone-map,
-so that is the graph's SDR spelling. It was not measured on m6, where the
+so that is the graph's SDR spelling. It was not measured on lab6, where the
 fleet refused a claim; `scale_vaapi` itself already runs there in the HDR
 prescale.
 
-OpenCL is not available in the Linux containers (no platform). nynuc was
+OpenCL is not available in the Linux containers (no platform). media1 was
 not measured: the fleet refused a claim there for lack of memory headroom.
 Raw results and scripts: `/Volumes/Untitled/agent/claude/neutral-gate-20261219/`.
 
@@ -125,7 +125,7 @@ Iris Xe. The same PR therefore adds the graph Intel nodes fall to:
 - Every source is scaled on the VA-API block first, on both encoders. HDR is
   scaled at P010 (`scale_vaapi=…:format=p010`) before libplacebo maps it;
   SDR is the VA-API scale alone (`scale_vaapi=…:format=nv12`). One spelling
-  for one renderer name; it changes m6's incumbent strings, and plan
+  for one renderer name; it changes lab6's incumbent strings, and plan
   identity keys on it (`renderer_prescale`, distinct for HDR and SDR) so
   older libplacebo-scaled renditions are not served under it.
   `scale_vaapi` runs at its default quality mode, as measured.
@@ -138,9 +138,9 @@ the gate too; it was not in the measured set.
 
 | Node | Before | After |
 |---|---|---|
-| nuc3, nuc4 (Iris Xe, QSV) | `vpp_qsv` (a stop dark) | `libplacebo_vaapi` → QSV: HDR BT.2390 at ~28 fps from 4K; SDR on the VA-API scale at ~44 fps |
-| nynuc (Arc, QSV) | `vpp_qsv` | expected `libplacebo_vaapi` → QSV (unmeasured; if it fails there the boot report says why and the node uses the CPU chain) |
-| m6 (AMD, VA-API) | `libplacebo_vaapi` | `libplacebo_vaapi` with the VA-API scale (HDR measured; SDR spelling unmeasured there, and the boot probe runs only HDR: deploy m6 last and check one 8-bit and one 10-bit 4K SDR HEVC session against the old spelling, ask on E-176B05E734) |
+| lab3, lab4 (Iris Xe, QSV) | `vpp_qsv` (a stop dark) | `libplacebo_vaapi` → QSV: HDR BT.2390 at ~28 fps from 4K; SDR on the VA-API scale at ~44 fps |
+| media1 (Arc, QSV) | `vpp_qsv` | expected `libplacebo_vaapi` → QSV (unmeasured; if it fails there the boot report says why and the node uses the CPU chain) |
+| lab6 (AMD, VA-API) | `libplacebo_vaapi` | `libplacebo_vaapi` with the VA-API scale (HDR measured; SDR spelling unmeasured there, and the boot probe runs only HDR: deploy lab6 last and check one 8-bit and one 10-bit 4K SDR HEVC session against the old spelling, ask on E-176B05E734) |
 | Apple Silicon (Metal) | Metal, 2-level whole-frame neutral rule | unchanged binding rule; the per-panel and exposure verdict is logged report-only until measured on a Mac, then promoted (owner ask on E-176B05E734) |
 | NVENC (CUDA), OpenCL nodes | broad motion check only | the full gate; **unqualified against it** (no fleet node to measure), and falls through if it fails |
 
@@ -158,6 +158,6 @@ with the cache.
   version, encoder family and GPU, not the graph strings, so census results
   stored before this change describe the earlier spellings until re-run.
 - Deploy one Intel node first and read its boot report before the rest: the
-  near-black margin (BT.2390 −5.1 levels on nuc3 against ±8) and the speed
-  margin of the 36-frame probe are the two places nynuc, unmeasured, could
+  near-black margin (BT.2390 −5.1 levels on lab3 against ±8) and the speed
+  margin of the 36-frame probe are the two places media1, unmeasured, could
   differ.

@@ -1951,8 +1951,8 @@ mod tests {
     #[tokio::test]
     async fn neutral_peak_mismatch_prevents_metal_qualification() {
         let dir = neutral_workdir();
-        let bright = neutral::NUC3_HABLE.map(|panel| panel.map(|y| y.saturating_add(26)));
-        let tools = neutral_run(neutral::NUC3_HABLE, bright);
+        let bright = neutral::LAB3_HABLE.map(|panel| panel.map(|y| y.saturating_add(26)));
+        let tools = neutral_run(neutral::LAB3_HABLE, bright);
         let result = run(
             &tools,
             &dir.path().join("hdr.mkv"),
@@ -1973,7 +1973,7 @@ mod tests {
     #[tokio::test]
     async fn corrected_neutral_peak_keeps_the_motion_encode_clock() {
         let dir = neutral_workdir();
-        let tools = neutral_run(neutral::NUC3_HABLE, neutral::NUC3_HABLE);
+        let tools = neutral_run(neutral::LAB3_HABLE, neutral::LAB3_HABLE);
         let result = run(
             &tools,
             &dir.path().join("hdr.mkv"),
@@ -2016,8 +2016,8 @@ mod tests {
     #[tokio::test]
     async fn neutral_reference_white_mismatch_prevents_metal_qualification() {
         let dir = neutral_workdir();
-        let dim = neutral::NUC3_HABLE.map(|panel| panel.map(|y| y - 3));
-        let tools = neutral_run(neutral::NUC3_HABLE, dim);
+        let dim = neutral::LAB3_HABLE.map(|panel| panel.map(|y| y - 3));
+        let tools = neutral_run(neutral::LAB3_HABLE, dim);
         let result = run(
             &tools,
             &dir.path().join("hdr.mkv"),
@@ -2038,7 +2038,7 @@ mod tests {
     #[tokio::test]
     async fn every_gpu_graph_takes_the_neutral_check() {
         let dir = neutral_workdir();
-        let tools = neutral_run(neutral::NUC3_HABLE, neutral::NUC3_VPP_QSV);
+        let tools = neutral_run(neutral::LAB3_HABLE, neutral::LAB3_VPP_QSV);
         let why = run(
             &tools,
             &dir.path().join("hdr.mkv"),
@@ -2057,7 +2057,7 @@ mod tests {
             .iter()
             .any(|arg| arg.contains("vpp_qsv=w=-1:h=128:tonemap=1")));
 
-        let tools = neutral_run(neutral::NUC3_HABLE, neutral::NUC3_BT2390);
+        let tools = neutral_run(neutral::LAB3_HABLE, neutral::LAB3_BT2390);
         run(
             &tools,
             &dir.path().join("hdr.mkv"),
@@ -2561,7 +2561,7 @@ mod tests {
     #[tokio::test]
     async fn cuda_warms_its_shader_cache_before_the_measured_encode() {
         let dir = neutral_workdir();
-        let table = neutral::NUC3_HABLE;
+        let table = neutral::LAB3_HABLE;
         let tools = Recorded {
             // Motion warm-up and encode; neutral CPU encode and decode; neutral
             // CUDA warm-up, encode and decode.
@@ -2761,7 +2761,7 @@ mod tests {
     #[tokio::test]
     async fn a_candidate_that_is_the_same_picture_and_faster_wins_the_probe() {
         let dir = neutral_workdir();
-        let table = neutral::NUC3_HABLE;
+        let table = neutral::LAB3_HABLE;
         let tools = Recorded {
             // fixture, reference, CUDA warm-up and measured encode, then the
             // neutral CPU render and decode and the neutral CUDA warm-up,

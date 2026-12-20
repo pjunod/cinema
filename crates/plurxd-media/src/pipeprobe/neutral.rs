@@ -412,22 +412,22 @@ pub(super) fn clip(luma: impl Fn(Panel, usize) -> u8, chroma: (u8, u8), frames: 
     frame.repeat(frames)
 }
 
-/// Per-bin luma measured from real renders on nuc3 (Intel Iris Xe, QSV
+/// Per-bin luma measured from real renders on lab3 (Intel Iris Xe, QSV
 /// encoder), 2026-12-19: the CPU Hable chain, libplacebo BT.2390, the
 /// shipped `vpp_qsv` driver curve, and the CPU chain one stop under.
 #[cfg(test)]
-pub(super) const NUC3_HABLE: [[u8; 4]; 3] =
+pub(super) const LAB3_HABLE: [[u8; 4]; 3] =
     [[153, 205, 222, 230], [38, 53, 60, 70], [88, 95, 96, 90]];
 #[cfg(test)]
-pub(super) const NUC3_BT2390: [[u8; 4]; 3] =
+pub(super) const LAB3_BT2390: [[u8; 4]; 3] =
     [[166, 219, 229, 237], [33, 52, 61, 71], [93, 94, 95, 94]];
 #[cfg(test)]
-pub(super) const NUC3_VPP_QSV: [[u8; 4]; 3] =
+pub(super) const LAB3_VPP_QSV: [[u8; 4]; 3] =
     [[140, 207, 216, 227], [26, 34, 43, 53], [64, 71, 72, 72]];
 #[cfg(test)]
-pub(super) const NUC3_MINUS_ONE_STOP: [[u8; 4]; 3] =
+pub(super) const LAB3_MINUS_ONE_STOP: [[u8; 4]; 3] =
     [[125, 180, 200, 212], [35, 41, 48, 50], [72, 72, 72, 73]];
-/// The same on m6 (AMD Phoenix, VA-API encoder).
+/// The same on lab6 (AMD Phoenix, VA-API encoder).
 #[cfg(test)]
 pub(super) const M6_HABLE: [[u8; 4]; 3] =
     [[154, 208, 224, 232], [38, 53, 62, 69], [90, 90, 91, 91]];
@@ -478,7 +478,7 @@ mod tests {
     /// graph claiming the same curve fails on the first panel.
     #[test]
     fn metal_binds_on_its_qualified_whole_frame_contract() {
-        let reference = measured(NUC3_HABLE);
+        let reference = measured(LAB3_HABLE);
         let mut split = reference.clone();
         split.panels[Panel::Peak.index()].y += 3.0;
         split.panels[Panel::Shadow.index()].y -= 3.0;
@@ -496,7 +496,7 @@ mod tests {
 
     #[test]
     fn measure_reads_each_bin_and_panel_mean() {
-        let m = measured(NUC3_HABLE);
+        let m = measured(LAB3_HABLE);
         assert_eq!(m.bins[Panel::Peak.index()][0].y, 153.0);
         assert_eq!(m.bins[Panel::Midtone.index()][3].y, 90.0);
         assert_eq!(
@@ -526,14 +526,14 @@ mod tests {
 
     #[test]
     fn the_cpu_chain_against_itself_is_zero_everywhere() {
-        let m = measured(NUC3_HABLE);
+        let m = measured(LAB3_HABLE);
         let summary = judge(Pipeline::TonemapOpencl, &m, &m).expect("identical");
         assert!(summary.starts_with("midtones +0.00 stops"), "{summary}");
     }
 
     #[test]
     fn bt2390_passes_on_both_vendors() {
-        for (sample, reference) in [(NUC3_BT2390, NUC3_HABLE), (M6_BT2390, M6_HABLE)] {
+        for (sample, reference) in [(LAB3_BT2390, LAB3_HABLE), (M6_BT2390, M6_HABLE)] {
             for pipeline in [Pipeline::Libplacebo, Pipeline::LibplaceboVaapi] {
                 judge(pipeline, &measured(sample), &measured(reference))
                     .unwrap_or_else(|why| panic!("{pipeline:?}: {why}"));
@@ -545,8 +545,8 @@ mod tests {
     fn the_shipped_vpp_qsv_curve_is_rejected_as_dark() {
         let why = judge(
             Pipeline::VppQsv,
-            &measured(NUC3_VPP_QSV),
-            &measured(NUC3_HABLE),
+            &measured(LAB3_VPP_QSV),
+            &measured(LAB3_HABLE),
         )
         .expect_err("a stop dark");
         assert!(why.starts_with("midtones -1."), "{why}");
@@ -556,8 +556,8 @@ mod tests {
     fn a_one_stop_underexposure_is_rejected() {
         let why = judge(
             Pipeline::Libplacebo,
-            &measured(NUC3_MINUS_ONE_STOP),
-            &measured(NUC3_HABLE),
+            &measured(LAB3_MINUS_ONE_STOP),
+            &measured(LAB3_HABLE),
         )
         .expect_err("one stop under");
         assert!(why.contains("stops from the CPU reference"), "{why}");
@@ -567,12 +567,12 @@ mod tests {
     fn crushed_shadows_cannot_hide_behind_lifted_ones() {
         // The shadow panel's mean matches; its bottom is crushed to black and
         // its top lifted to compensate.
-        let mut table = NUC3_HABLE;
+        let mut table = LAB3_HABLE;
         table[1] = [16, 40, 73, 92];
         let why = judge(
             Pipeline::Libplacebo,
             &measured(table),
-            &measured(NUC3_HABLE),
+            &measured(LAB3_HABLE),
         )
         .expect_err("crush");
         assert!(why.starts_with("near-black"), "{why}");
@@ -580,12 +580,12 @@ mod tests {
 
     #[test]
     fn clipped_highlights_are_rejected() {
-        let mut table = NUC3_HABLE;
+        let mut table = LAB3_HABLE;
         table[0] = [235, 235, 235, 235];
         let why = judge(
             Pipeline::Libplacebo,
             &measured(table),
-            &measured(NUC3_HABLE),
+            &measured(LAB3_HABLE),
         )
         .expect_err("clip");
         assert!(why.starts_with("highlights bin 1"), "{why}");
@@ -593,9 +593,9 @@ mod tests {
 
     #[test]
     fn a_tint_on_neutral_input_is_rejected() {
-        let reference = measured(NUC3_HABLE);
+        let reference = measured(LAB3_HABLE);
         let tinted =
-            measure(&clip(|p, b| NUC3_HABLE[p.index()][b], (125, 131), 1)).expect("frames");
+            measure(&clip(|p, b| LAB3_HABLE[p.index()][b], (125, 131), 1)).expect("frames");
         let why = judge(Pipeline::Libplacebo, &tinted, &reference).expect_err("tint");
         assert!(why.contains("tinted"), "{why}");
     }
@@ -618,13 +618,13 @@ mod tests {
         }
         let why = judge(
             Pipeline::TonemapOpencl,
-            &measured(NUC3_BT2390),
-            &measured(NUC3_HABLE),
+            &measured(LAB3_BT2390),
+            &measured(LAB3_HABLE),
         )
         .expect_err("not the claimed curve");
         assert!(why.contains("claims the CPU chain's curve"), "{why}");
         // One level of encoder difference on every bin still passes.
-        let near = measured(NUC3_HABLE.map(|panel| panel.map(|y| y + 1)));
-        judge(Pipeline::TonemapOpencl, &near, &measured(NUC3_HABLE)).expect("within 2 levels");
+        let near = measured(LAB3_HABLE.map(|panel| panel.map(|y| y + 1)));
+        judge(Pipeline::TonemapOpencl, &near, &measured(LAB3_HABLE)).expect("within 2 levels");
     }
 }
