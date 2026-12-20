@@ -9104,6 +9104,81 @@ final class AppleClientTests: XCTestCase {
         ))
     }
 
+    /// `selectSubtitle` publishes the selection and awaits the control
+    /// intent before `applySubtitleSelection` installs the overlay or the
+    /// reopen sets `activeBurnedSubtitle`. The intent's mode therefore has to
+    /// come from the selected track's route, with the applied presentation
+    /// still describing the previous choice. A PGS overlay reported as
+    /// `native` there is refused by the server ("the selected subtitle
+    /// requires burn-in") and the viewer is told it could not be prepared.
+    @MainActor
+    func testPendingSubtitleSelectionReportsTheSelectedTracksRouteNotTheAppliedOne() {
+        let tracks = [
+            SubtitleTrack(
+                index: 0, codec: "subrip", language: "eng", title: "Text",
+                default: false, forced: false, text: true
+            ),
+            SubtitleTrack(
+                index: 1, codec: "hdmv_pgs_subtitle", language: "eng", title: "PGS",
+                default: false, forced: false, text: false, native: false, overlay: "pgs-v1"
+            ),
+            SubtitleTrack(
+                index: 2, codec: "ass", language: "eng", title: "Styled",
+                default: false, forced: false, text: true, native: false
+            ),
+            SubtitleTrack(
+                index: 3, codec: "hdmv_pgs_subtitle", language: "eng", title: "PGS",
+                default: false, forced: false, text: false, native: false, overlay: "pgs-v2"
+            ),
+        ]
+        func mode(_ selected: Int?) -> SubtitleMode {
+            PlayerController.subtitleIntentMode(selected: selected, tracks: tracks)
+        }
+
+        // The state the intent is reported in: the selection is published,
+        // nothing about it is applied yet (no overlay track, no burn).
+        XCTAssertFalse(PlayerController.isPGSOverlayActive(overlayTrackIndex: nil, selectedSubtitle: 1))
+        XCTAssertEqual(
+            PlayerController.subtitleSelectionRoute(
+                for: 1, tracks: tracks, activeBurn: nil, isDirectPlayback: false, activeOverlay: nil
+            ),
+            .bitmapOverlay
+        )
+        XCTAssertEqual(mode(1), .overlay, "a recognised PGS overlay stays on the current item")
+
+        XCTAssertEqual(
+            PlayerController.subtitleSelectionRoute(
+                for: 2, tracks: tracks, activeBurn: nil, isDirectPlayback: false, activeOverlay: nil
+            ),
+            .reopen
+        )
+        XCTAssertEqual(PlayerController.sessionSubtitleFields(selected: 2, tracks: tracks).burn, 2)
+        XCTAssertEqual(mode(2), .burn, "the reopen it leads to burns, so its intent must say so")
+
+        // Leaving a burn: `activeBurnedSubtitle` still names the old track
+        // until the reopen attaches, but the intent is the new choice.
+        XCTAssertEqual(mode(0), .native)
+        XCTAssertEqual(mode(nil), .off)
+
+        // An overlay protocol this client does not speak keeps the burn route.
+        XCTAssertEqual(mode(3), .burn)
+    }
+
+    /// A prepared successor is the session that plays after its commit, so
+    /// its burn replaces the incumbent's, as `open()` does for its own create.
+    func testPreparedCommitAdoptsTheSuccessorsBurn() throws {
+        let source = try String(contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().appendingPathComponent("../Sources/PlayerController.swift")
+            .standardizedFileURL, encoding: .utf8)
+        let commit = try XCTUnwrap(source.range(of: "func commitPreparedSuccessor("))
+        let body = source[commit.upperBound...]
+        let session = try XCTUnwrap(body.range(of: "sessionId = action.sessionId"))
+        let burn = try XCTUnwrap(body.range(of: "activeBurnedSubtitle = action.effectiveSelection.subtitleBurn"))
+        XCTAssertLessThan(session.lowerBound, burn.lowerBound)
+        let end = try XCTUnwrap(body.range(of: "\n    func "))
+        XCTAssertLessThan(burn.lowerBound, end.lowerBound, "adopted inside the commit itself")
+    }
+
     func testPGSOverlayMenuDistinguishesOverlayFromBurnIn() {
         let overlay = SubtitleTrack(
             index: 0,
