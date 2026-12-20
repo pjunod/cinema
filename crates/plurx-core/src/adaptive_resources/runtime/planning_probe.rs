@@ -350,7 +350,7 @@ impl FixedPlanningProbeError {
         match &self.0 {
             #[cfg(target_os = "linux")]
             super::operations::OperationError::Planning(
-                crate::process::fixed_probe::DecodeFactError::ProbeIdentity(reason),
+                crate::process::fixed_probe::DecodeFactError::ProbeImage(reason),
             ) => Some(reason),
             _ => None,
         }

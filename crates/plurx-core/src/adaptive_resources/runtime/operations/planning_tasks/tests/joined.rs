@@ -352,6 +352,40 @@ async fn a_dynamically_linked_ffprobe_is_a_typed_planning_refusal_not_state() {
     drop(selection);
 }
 
+/// Failing to identify the FFprobe at all (here it is missing; in production
+/// fd or memory pressure, or a package upgrade replacing it) may be transient,
+/// so planning keeps the opaque runtime `State` and never claims the node's
+/// media tools refuse the plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unidentifiable_ffprobe_is_not_a_typed_planning_refusal() {
+    let root = crate::test_tempdir().expect("durable test scratch");
+    let missing = root.path().join("no-such-ffprobe");
+    let (runtime, mut owner, selection, deadline) =
+        actual_owner_with_package(root.path(), missing, None).await;
+    owner
+        .prepare_inputs(deadline)
+        .await
+        .expect("original source");
+    let charge = runtime.accounting().expect("original P+M").used;
+    let error = owner
+        .collect_and_refine(deadline)
+        .await
+        .err()
+        .expect("a missing probe cannot collect facts");
+    assert!(
+        error.probe_engine_refusal().is_none(),
+        "an identity fault is not an image refusal: {:?}",
+        error.0
+    );
+    assert!(error.admission_refusal().is_none());
+    assert_eq!(
+        runtime.accounting().expect("retained original charge").used,
+        charge
+    );
+    drop(owner);
+    drop(selection);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn joined_planning_native_settles_seven_members_once_and_keeps_m_until_last_alias() {
     let root = crate::test_tempdir().expect("durable test scratch");
