@@ -92,8 +92,8 @@ data class BingeLocal(
 )
 
 /**
- * `GET binge/shows/{id}`, and each entry of `GET binge`'s `plans` (which
- * carries `invited` for an owner-started plan that invited the caller).
+ * `GET binge/shows/{id}`, and each entry of `GET binge`'s `plans` and
+ * `open_plans`.
  */
 @Serializable
 data class BingeStatus(
@@ -115,7 +115,8 @@ data class BingeStatus(
     val show: Long? = null,
     /** The caller's own local user id. */
     val me: Long? = null,
-    val invited: Boolean = false,
+    /** The owner opened this plan: anyone's join is accepted at once (`requested_by` is null). */
+    val open: Boolean = false,
     val local: BingeLocal = BingeLocal(),
 )
 
@@ -125,6 +126,8 @@ data class BingeOverview(
     val supported: Boolean = true,
     val reason: String? = null,
     val plans: List<BingeStatus> = emptyList(),
+    /** Plans the owner opened that the caller is not in. */
+    val open_plans: List<BingeStatus> = emptyList(),
     val me: Long? = null,
     val local: BingeLocal = BingeLocal(),
 )
@@ -171,6 +174,7 @@ internal object BingeCopy {
         "state.active" to "Binging · keeping {lookahead} ready",
         "state.caught_up" to "Caught up · new episodes arrive as they air",
         "state.dormant" to "Paused · nobody is watching right now",
+        "state.open" to "Open binge · anyone can join",
         "state.complete" to "Finished · everyone has watched the last episode",
         "state.ended" to "This binge has ended",
         "state.declined" to "{approver} declined this binge",
@@ -181,7 +185,7 @@ internal object BingeCopy {
         "waiting.library_blocked" to "Waiting: the library already has a copy that blocks this one",
         "waiting.group" to "Waiting for {names} to catch up",
         "waiting.group_unknown" to "Waiting for others to catch up",
-        "waiting.invited" to "Waiting for invited people to join",
+        "waiting.join" to "Waiting for someone to join",
         "member.you" to "You",
         "member.next" to "{name} · next S{s} E{e}",
         "member.paused" to "{name} · paused",
@@ -190,6 +194,7 @@ internal object BingeCopy {
         "local.starting" to "Asked · waiting for an answer",
         "local.from" to "Starting at S{s} E{e}",
         "local.asked" to "Asked to join",
+        "local.joining" to "Joining…",
         "local.leaving" to "Leaving",
         "ep.ready" to "Ready",
         "ep.downloading" to "Downloading {pct}%",
@@ -241,9 +246,10 @@ internal object BingeCopy {
         "toast.taken_back" to "Invitation taken back",
         "invite.received" to "{name} invited you to binge {show}",
         "invite.sent" to "Invited {name}",
-        "invite.join_plan" to "You're invited to binge {show}",
+        "invite.open_plan" to "Open binge · join {show}",
         "rail.title" to "Binging",
         "rail.next" to "Next S{s} E{e}",
+        "rail.open" to "Open to join",
         "upnext.kicker" to "Up next",
         "upnext.ready" to "Up next in {n}",
         "upnext.play" to "Play now",
@@ -259,7 +265,7 @@ internal object BingeCopy {
         "err.no_curator" to "Binge plans need Curator to be connected.",
         "err.already_starting" to "Your binge for this show is still being set up. Try again shortly.",
         "err.not_startable" to "A binge can't be started on this show.",
-        "err.plan_exists" to "This show already has a binge. You can ask to join it.",
+        "err.plan_exists" to "This show already has a binge. You can join it from the show's page.",
         "err.no_open_plan" to "The binge hasn't opened yet. Try again shortly.",
         "err.not_pending" to "This invitation was already answered or has expired.",
         "err.curator_unreachable" to "Curator can't be reached right now. Try again.",
@@ -339,6 +345,32 @@ enum class BingeRole(val wire: String) {
 
 /** The caller's local user id: the read names it as `me`. */
 internal fun bingeMe(status: BingeStatus?, viewer: BingeViewer): Long? = status?.me ?: viewer.id
+
+/**
+ * Whether the owner opened this plan (Curator ADR 0033 §2, amended
+ * 2026-12-19): anyone joins it at once, with no one's OK.
+ */
+internal fun bingeOpenToJoin(status: BingeStatus?): Boolean = status != null && status.open && bingePlanOpen(status.state)
+
+/** The join an outsider is offered: `join` (accepted at once) or `ask`. */
+internal fun bingeJoinKind(status: BingeStatus?): String = if (bingeOpenToJoin(status)) "join" else "ask"
+
+/**
+ * The plans the owner opened that the viewer may join, from the overview's
+ * `open_plans`. A plan the viewer already asked to join, joined, is leaving,
+ * or is starting on the show is left out, as the web leaves it out.
+ */
+internal fun bingeOpenPlans(overview: BingeOverview?): List<BingeStatus> {
+    if (overview == null || !overview.supported) return emptyList()
+    val local = overview.local
+    val mine = (local.asked + local.joined + local.leaving).toMutableSet()
+    overview.plans.forEach { plan -> plan.plan_id?.let { mine.add(it) } }
+    val starting = local.starting.mapNotNull { it.show }.toSet()
+    return overview.open_plans.filter { plan ->
+        plan.plan_id != null && bingePlanOpen(plan.state) && plan.plan_id !in mine &&
+            !(plan.show != null && plan.show in starting)
+    }
+}
 
 /** The viewer's own `members` row, if the read lists them. */
 internal fun bingeOwnMember(status: BingeStatus?, viewer: BingeViewer): BingeMember? {
@@ -422,7 +454,8 @@ internal fun bingeStatusLine(status: BingeStatus?, people: List<BingePerson> = e
     val state = when (status.state) {
         "pending_approval" -> BingeCopy.text("state.pending_approval", "approver" to approver)
         "active" -> BingeCopy.text("state.active", "lookahead" to bingeCount(status.lookahead ?: 0, "episode", "episodes"))
-        "caught_up", "dormant", "complete", "ended" -> BingeCopy.text("state.${status.state}")
+        "dormant" -> BingeCopy.text(if (status.open) "state.open" else "state.dormant")
+        "caught_up", "complete", "ended" -> BingeCopy.text("state.${status.state}")
         "declined" -> BingeCopy.text("state.declined", "approver" to approver)
         else -> null
     }
@@ -699,7 +732,7 @@ internal fun bingeStripActions(status: BingeStatus?, viewer: BingeViewer, now: L
                 if (bingeCanEnd(status, viewer)) add("binge:end")
             }
             BingeRole.Outsider -> {
-                add("binge:ask")
+                add(if (bingeJoinKind(status) == "join") "binge:join" else "binge:ask")
                 if (bingeCanEnd(status, viewer)) add("binge:end")
             }
         }
@@ -725,9 +758,9 @@ sealed interface BingeRailCard {
     data class Invitation(override val show: Long, val invitation: BingeInvitation) : BingeRailCard {
         override val id: String get() = "inv-${invitation.id}"
     }
-    /** An owner-started plan that invited this person: Join, with no invitation id. */
-    data class PlanInvite(override val show: Long, val plan: BingeStatus) : BingeRailCard {
-        override val id: String get() = bingePlanCardId(plan, show)
+    /** A plan the owner opened that this person is not in: Join, taken at once. */
+    data class OpenPlan(override val show: Long, val plan: BingeStatus) : BingeRailCard {
+        override val id: String get() = "open-${plan.plan_id ?: "show-$show"}"
     }
     /** A plan this person is in: opens the show. */
     data class Plan(override val show: Long, val plan: BingeStatus) : BingeRailCard {
@@ -739,7 +772,7 @@ private fun bingePlanCardId(plan: BingeStatus, show: Long): String = "plan-${pla
 
 /**
  * The rail's cards in order, as the web draws them: every invitation, then
- * every plan. A plan whose show is not in this library has no card. One show
+ * every plan, then every plan the owner opened that this person is not in. A plan whose show is not in this library has no card. One show
  * can have two cards (an invitation to it and a plan on it); [BingeRailCard.id]
  * tells them apart.
  */
@@ -752,7 +785,11 @@ internal fun bingeRailCards(overview: BingeOverview?): List<BingeRailCard> {
         }
         overview.plans.forEach { plan ->
             val show = plan.show ?: return@forEach
-            add(if (plan.invited) BingeRailCard.PlanInvite(show, plan) else BingeRailCard.Plan(show, plan))
+            add(BingeRailCard.Plan(show, plan))
+        }
+        bingeOpenPlans(overview).forEach { plan ->
+            val show = plan.show ?: return@forEach
+            add(BingeRailCard.OpenPlan(show, plan))
         }
     }.distinctBy { it.id }
 }
@@ -765,7 +802,7 @@ internal fun bingeRailLines(
     people: List<BingePerson>,
 ): List<String> = when (card) {
     is BingeRailCard.Invitation -> listOf(BingeCopy.text("invite.received", "name" to bingePersonName(card.invitation.inviter, people), "show" to showTitle))
-    is BingeRailCard.PlanInvite -> listOf(BingeCopy.text("invite.join_plan", "show" to showTitle))
+    is BingeRailCard.OpenPlan -> listOf(BingeCopy.text("rail.open"))
     is BingeRailCard.Plan -> {
         val own = card.plan.members.firstOrNull { it.user_id != null && it.user_id == me }
         listOfNotNull(

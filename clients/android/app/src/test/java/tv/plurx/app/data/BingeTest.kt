@@ -51,9 +51,10 @@ class BingeTest {
     fun everySharedFixtureDecodes() {
         for (name in shows.keys) fixture(name)
         val overview = Net.json.decodeFromString(BingeOverview.serializer(), text("overview"))
-        assertEquals(listOf(41L, 42L, 45L), overview.plans.map { it.plan_id })
-        assertEquals(listOf(100L, 101L, null), overview.plans.map { it.show })
-        assertTrue(overview.plans[1].invited)
+        assertEquals(listOf(41L, 45L), overview.plans.map { it.plan_id })
+        assertEquals(listOf(100L, null), overview.plans.map { it.show })
+        assertEquals(listOf(42L, 46L, 47L), overview.open_plans.map { it.plan_id })
+        assertTrue(overview.open_plans.all { it.open && it.requested_by == null })
         assertEquals("inv-3", overview.local.invitations.single().id)
         val people = Net.json.decodeFromString(BingePeople.serializer(), text("people"))
         assertEquals(listOf("jo", "sam"), people.people.map { it.username })
@@ -88,6 +89,7 @@ class BingeTest {
             val want = element.jsonObject
             val status = fixture(name)
             assertEquals("$name: role", want.getValue("role").jsonPrimitive.content, bingeRole(status, viewer).wire)
+            assertEquals("$name: join kind", want.getValue("join_kind").jsonPrimitive.content, bingeJoinKind(status))
             want["member_state"].textOrNull()?.let { assertEquals("$name: member state", it, bingeMemberState(status, viewer)) }
             assertEquals("$name: can_end", want.getValue("can_end").jsonPrimitive.content.toBoolean(), bingeCanEnd(status, viewer))
             assertEquals("$name: can_skip", want.getValue("can_skip").jsonPrimitive.content.toBoolean(), bingeCanSkip(status, viewer))
@@ -288,29 +290,51 @@ class BingeTest {
         assertEquals(listOf(102L, 100L, 101L), cards.map { it.show })
         assertTrue(cards[0] is BingeRailCard.Invitation)
         assertTrue(cards[1] is BingeRailCard.Plan)
-        assertTrue(cards[2] is BingeRailCard.PlanInvite)
+        assertTrue(cards[2] is BingeRailCard.OpenPlan)
         val people = Net.json.decodeFromString(BingePeople.serializer(), text("people")).people
         assertEquals(listOf("sam invited you to binge Severance"), bingeRailLines(cards[0], "Severance", overview.me, people))
         assertEquals(listOf("Binging · keeping 3 episodes ready", "Next S1 E7"), bingeRailLines(cards[1], "Show", overview.me, people))
-        assertEquals(listOf("You're invited to binge Pluribus"), bingeRailLines(cards[2], "Pluribus", overview.me, people))
+        assertEquals(listOf("Open to join"), bingeRailLines(cards[2], "Pluribus", overview.me, people))
         assertTrue(bingeRailCards(BingeOverview(supported = false)).isEmpty())
-        assertEquals(listOf("inv-inv-3", "plan-41", "plan-42"), cards.map { it.id })
+        assertEquals(listOf("inv-inv-3", "plan-41", "open-42"), cards.map { it.id })
     }
+
+    @Test
+    fun openPlansAreTheOnesTheOwnerOpenedThatThePersonIsNotIn() {
+        val overview = Net.json.decodeFromString(BingeOverview.serializer(), text("overview"))
+        // 46 is asked, 47 is a show being started here; only 42 is left.
+        assertEquals(listOf(42L), bingeOpenPlans(overview).map { it.plan_id })
+        assertTrue(bingeOpenPlans(null).isEmpty())
+        assertTrue(bingeOpenPlans(overview.copy(supported = false)).isEmpty())
+        // An ended plan, one already in `plans`, joined or leaving is left out.
+        val ended = overview.open_plans.first().copy(state = "ended")
+        assertTrue(bingeOpenPlans(overview.copy(open_plans = listOf(ended))).isEmpty())
+        val mine = overview.open_plans.first().copy(plan_id = 41)
+        assertTrue(bingeOpenPlans(overview.copy(open_plans = listOf(mine))).isEmpty())
+        val joined = overview.copy(local = overview.local.copy(joined = listOf(42)))
+        assertTrue(bingeOpenPlans(joined).isEmpty())
+        val leaving = overview.copy(local = overview.local.copy(leaving = listOf(42)))
+        assertTrue(bingeOpenPlans(leaving).isEmpty())
+        // A BingeOverview with no open_plans decodes to none.
+        assertTrue(Net.json.decodeFromString(BingeOverview.serializer(), """{"plans":[]}""").open_plans.isEmpty())
+    }
+
 
     @Test
     fun aShowWithAnInvitationAndAPlanGetsBothCardsKeyedApartAsOnTheWeb() {
         // The web draws every invitation, then every plan (data-binge-key
         // inv-… and plan-…); the rail once kept only the first card per show.
         val overview = BingeOverview(
-            plans = listOf(BingeStatus(plan_id = 41, show = 100), BingeStatus(plan_id = 42, show = 100, invited = true)),
+            plans = listOf(BingeStatus(plan_id = 41, show = 100)),
+            open_plans = listOf(BingeStatus(plan_id = 42, show = 100, state = "dormant", open = true)),
             local = BingeLocal(invitations = listOf(BingeInvitation(id = "9", show = 100, inviter = 3))),
         )
         val cards = bingeRailCards(overview)
-        assertEquals(listOf("inv-9", "plan-41", "plan-42"), cards.map { it.id })
+        assertEquals(listOf("inv-9", "plan-41", "open-42"), cards.map { it.id })
         assertEquals(listOf(100L, 100L, 100L), cards.map { it.show })
         assertTrue(cards[0] is BingeRailCard.Invitation)
         assertTrue(cards[1] is BingeRailCard.Plan)
-        assertTrue(cards[2] is BingeRailCard.PlanInvite)
+        assertTrue(cards[2] is BingeRailCard.OpenPlan)
     }
 
     @Test

@@ -35,6 +35,8 @@ class BingeRemoteOrderTest {
         assertEquals(listOf("binge:pick-up", "binge:leave"), keys("show-member-paused"))
         assertEquals(listOf("binge:leave", "binge:end"), keys("show-pending-approval"))
         assertEquals(listOf("binge:ask"), keys("show-outsider"))
+        assertEquals("an outsider on an opened plan joins at once", listOf("binge:join"), keys("show-open"))
+        assertEquals(listOf("binge:withdraw"), keys("show-open-joining"))
         assertEquals(listOf("binge:ask", "binge:end"), keys("show-outsider", BingeViewer(isAdmin = true)))
         assertEquals(emptyList<String>(), keys("show-unsupported"))
         assertEquals(emptyList<String>(), bingeStripActions(null, viewer, now))
@@ -87,7 +89,7 @@ class BingeRemoteOrderTest {
         val home = BingeHome(overview, cards, shows, emptyList())
         // Invitations first, as drawn; MediaCardRow keys its cards
         // "row:<remoteKey>:item:<card id>", so a show with two cards has two keys.
-        assertEquals(listOf("row:binging:item:inv-inv-3", "row:binging:item:plan-41", "row:binging:item:plan-42"), bingeRailRemoteKeys(home))
+        assertEquals(listOf("row:binging:item:inv-inv-3", "row:binging:item:plan-41", "row:binging:item:open-42"), bingeRailRemoteKeys(home))
         assertEquals(emptyList<String>(), bingeRailRemoteKeys(null))
     }
 }

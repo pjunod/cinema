@@ -341,14 +341,17 @@ internal fun BingeStartDialog(
 
 // ---- the join card (frame 5) -------------------------------------------------------
 
-/** The join card's three openings. */
+/** The join card's three openings: ask, accept and open. */
 internal sealed interface BingeJoinMode {
     /** An outsider asks to join the show's open plan. */
     data object Ask : BingeJoinMode
     /** An invitation someone sent. */
     data class Accept(val invitation: BingeInvitation, val people: List<BingePerson>) : BingeJoinMode
-    /** An owner-started plan that invited this person: Join with no invitation id. */
-    data object Plan : BingeJoinMode
+    /**
+     * A plan the owner opened, from the show strip or the Home rail: the join
+     * is taken at once, with no invitation id and nobody's OK.
+     */
+    data object Open : BingeJoinMode
 }
 
 /**
@@ -398,7 +401,9 @@ internal fun BingeJoinCard(
                     is BingeJoinMode.Accept -> vm.bingeAccept(mode.invitation.id, from)
                     else -> vm.bingeJoin(showId, from)
                 }
-                onClose(BingeDialogResult(BingeCopy.text("toast.asked")))
+                // Curator takes a join on an opened plan at once; the strip says
+                // Joining until the poller sees the person active.
+                onClose(BingeDialogResult(BingeCopy.text(if (mode == BingeJoinMode.Open) "local.joining" else "toast.asked")))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -438,11 +443,11 @@ internal fun BingeJoinCard(
         RequestInitialFocus(first)
         when (mode) {
             is BingeJoinMode.Accept -> Text(BingeCopy.text("invite.received", "name" to bingePersonName(mode.invitation.inviter, mode.people), "show" to showTitle))
-            BingeJoinMode.Plan -> Text(BingeCopy.text("invite.join_plan", "show" to showTitle))
+            BingeJoinMode.Open -> Text(BingeCopy.text("invite.open_plan", "show" to showTitle))
             BingeJoinMode.Ask -> Unit
         }
         BingeStartAt(vm, showId, initial, first) { from = it }
-        if (mode == BingeJoinMode.Ask) Text(BingeCopy.text("what_comes_back"), color = Muted, style = MaterialTheme.typography.bodySmall)
+        if (mode == BingeJoinMode.Ask || mode == BingeJoinMode.Open) Text(BingeCopy.text("what_comes_back"), color = Muted, style = MaterialTheme.typography.bodySmall)
         BingeConsent()
         BingeErrorLine(error)
         BingeDialogActions(
@@ -455,15 +460,13 @@ internal fun BingeJoinCard(
             primaryFocus = primaryFocus,
             onPrimary = ::submit,
             secondary = when (mode) {
-                BingeJoinMode.Ask -> BingeCopy.text("just_watch_title")
+                BingeJoinMode.Ask, BingeJoinMode.Open -> BingeCopy.text("just_watch_title")
                 is BingeJoinMode.Accept -> BingeCopy.text("act.decline")
-                BingeJoinMode.Plan -> BingeCopy.text("act.cancel")
             },
             onSecondary = {
                 when (mode) {
-                    BingeJoinMode.Ask -> justWatching = true
+                    BingeJoinMode.Ask, BingeJoinMode.Open -> justWatching = true
                     is BingeJoinMode.Accept -> decline(mode.invitation)
-                    BingeJoinMode.Plan -> onClose(bingeDismissed(refusedReread))
                 }
             },
         )

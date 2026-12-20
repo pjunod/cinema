@@ -57,6 +57,7 @@ import tv.plurx.app.data.ItemDetail
 import tv.plurx.app.data.bingeErrorPlan
 import tv.plurx.app.data.bingeMe
 import tv.plurx.app.data.bingeMemberChip
+import tv.plurx.app.data.bingeOpenToJoin
 import tv.plurx.app.data.bingePageContext
 import tv.plurx.app.data.bingePauseNotice
 import tv.plurx.app.data.bingePersonName
@@ -318,7 +319,7 @@ internal fun BingeSection(vm: AppViewModel, state: BingeShowState, primaryFocus:
                     Text(BingeCopy.text("invite.received", "name" to bingePersonName(invitation?.inviter, people), "show" to state.context.showTitle))
                     planLines()
                 }
-                BingeRole.Asked -> { pending(BingeCopy.text("local.asked")); planLines() }
+                BingeRole.Asked -> { pending(BingeCopy.text(if (bingeOpenToJoin(status)) "local.joining" else "local.asked")); planLines() }
                 BingeRole.Member -> {
                     planLines()
                     pause?.let { Text("⚠ ${it.text}", color = Warning, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("binge-pause")) }
@@ -382,6 +383,7 @@ internal fun BingeSection(vm: AppViewModel, state: BingeShowState, primaryFocus:
                     }
                     "binge:leave" -> StripButton(key, BingeCopy.text("act.leave")) { open(key, StripDialog.Confirm(BingeConfirmKind.Leave)) }
                     "binge:end" -> StripButton(key, BingeCopy.text("act.end")) { open(key, StripDialog.Confirm(BingeConfirmKind.End)) }
+                    "binge:join" -> StripButton(key, BingeCopy.text("act.join"), primary = true) { open(key, StripDialog.Join(BingeJoinMode.Open)) }
                     "binge:ask" -> StripButton(key, BingeCopy.text("act.ask_join"), primary = true) { open(key, StripDialog.Join(BingeJoinMode.Ask)) }
                 }
             }
@@ -461,9 +463,10 @@ internal fun bingeRailRemoteKeys(home: BingeHome?): List<String> =
 
 /**
  * One card per invitation ("{inviter} invited you"), then one per plan (the
- * show's poster, its state line, the viewer's next episode), as the web
- * draws them: a show can have both. A plan card opens the show; an
- * invitation opens the join card, and focus comes back to that card when
+ * show's poster, its state line, the viewer's next episode), then one per
+ * plan the owner opened that the viewer is not in ("Open to join"), as the
+ * web draws them: a show can have several. A plan card opens the show; an
+ * invitation or an open plan opens the join card, and focus comes back to that card when
  * it closes.
  */
 @Composable
@@ -525,7 +528,7 @@ internal fun BingeHomeRail(
     if (card != null && show != null) {
         val mode = when (card) {
             is BingeRailCard.Invitation -> BingeJoinMode.Accept(card.invitation, home.people)
-            else -> BingeJoinMode.Plan
+            else -> BingeJoinMode.Open
         }
         BingeJoinCard(vm, scope, card.show, show.title, mode, null) { result ->
             joining = null
