@@ -624,14 +624,10 @@ mod tests {
         let mut sdr = facts(EnhancementRoute::ToneMappedSdr);
         let plain = playback_enhancement(&sdr).expect("DV source");
         assert!(plain.active.is_empty());
-        assert!(plain
-            .details
-            .iter()
-            .any(|row| row.text
-                == "RPU: not used — this display gets SDR, tone-mapped from the HDR10 base"));
-        sdr.decline_reason = Some(
-            "the client does not report HLS fMP4 HEVC (hvc1), which processed output needs",
-        );
+        assert!(plain.details.iter().any(|row| row.text
+            == "RPU: not used — this display gets SDR, tone-mapped from the HDR10 base"));
+        sdr.decline_reason =
+            Some("the client does not report HLS fMP4 HEVC (hvc1), which processed output needs");
         // The decline wins over a setting that reads off: a worker-degraded
         // decline is reported whatever the setting says.
         sdr.hdr_processing_enabled = Some(false);
