@@ -56,6 +56,14 @@ Use `plurx-encoder-handoff-run/2` records as described in `handoff_metrics.py`. 
 
 Call `compare(baseline_runs, candidate_runs, {"input": input_report, "output": output_report})`. Generate each report with `handoff_equivalence.compare_streams` on the respective baseline and candidate frames. Both reports must match the raster and complete frame count with zero tolerance and identical hashes at every index for every stream in every capture. Missing or partial evidence cannot establish a gain.
 
+**Input by untimed capture (opt-in).** Hashing encoder input inside a timed run paces the producer. A device-resident candidate's encoder input exists only in a GPU surface. `compare(..., input_capture={"builds": {...}, "determinism": {...}})` therefore accepts the input report from an untimed capture under these conditions:
+
+- The untimed capture used the timed runs' builds: every run's `build_sha256` equals its arm's build.
+- Every timed stream still decodes to the output report.
+- The encoder is attested deterministic: at least two encodes, one bitstream.
+
+Results established this way carry `equivalence: "exact output; input by untimed capture"` and the extra rule text. The default stays strict. Report both verdicts.
+
 Use one matched encoder pair at a time, either streaming NVENC against CUDA with `hevc_nvenc` or streaming VA-API against DMA-BUF with `hevc_vaapi`. Keep burn-only comparisons separate. Match the stream count, node, codec, encoder, grade, segment length, bitrate, raster, rate, source hash and window. Each metric requires at least three independent runs per arm and every candidate must beat every baseline on that metric. Check the metric name before interpreting a gain. A lower host RSS alone says nothing about total memory or speed.
 
 ## Stage attribution on a node
@@ -88,12 +96,36 @@ Each candidate needs a proof on the node before any prototype work.
 
 ## What the lab runs established
 
-On lab3 (Intel iGPU, VA-API, pinned Jellyfin encoder, synthetic 4K FEL window), the `fel-streaming-vaapi` baseline ran three or more repeats with one and two streams, on December 13 and again on December 19 (UTC receipt dates) with `frame_stages.tsv`. In all 18 streams of the December 19 runs the producer was paced by the encoder pipe. The helper needed about 12–20 ms per frame and then waited 33–250 ms on the NUT write. Fed from a file, the encoder side cost about 10 ms per frame to read, 6 ms to repack, 31 ms to `hwupload` (CPU) and 65 ms to encode (waiting on the hardware at `-async_depth 1`). So the stages a device-resident handoff removes are a large share of the frame time but not most of it. The receipts are in the Hades comparison handoff, `section-5.6/hardware-20261213` and `section-5.6/hardware-20261219`. These are bounds from a shared, loaded host, not a gain claim.
+All receipts are in the Hades comparison handoff, under `section-5.6/hardware-20261213`, `hardware-20261219` and `hardware-20261220` (UTC receipt dates). Each directory's `RESULTS.md` has the argv, hashes and every number. All of it comes from lab3: an Intel Iris Xe iGPU, VA-API, and a synthetic 4K FEL window of 48 frames on a shared host.
 
-## Evidence still needed
+**Baseline (`fel-streaming-vaapi`).** In every stream of the December 19 and 20 runs, the producer was paced by the encoder pipe. Fed from a file, the encoder side spent about 24 ms of CPU per frame on read, repack and `hwupload` before the hardware encode. That is the work a device-resident handoff removes, and the baseline meets the decision gate below. `hevc_vaapi` was deterministic: six encodes of one input gave one bitstream.
 
-1. **NVENC baseline and an unloaded host.** Record `fel-streaming-nvenc` at 4K24 the same way, and repeat the VA-API split on a host without competing load. Measure PCIe rx/tx on discrete GPUs. On integrated GPUs there is no PCIe crossing, and memory-bandwidth counters stand in for it. The lab runs used `pq-bilinear-yuv420p10-v1`, which does not compose, so their all-zero `gpu` rows measured nothing (the helper now omits the row there). Splitting the GPU's share of submission needs a `pq-ccm001-*` run.
-2. **Separate burn runs** on `burn-cpu-overlay`, under the same controls with a bitmap subtitle on.
-3. **Interop probes per node.** On VA-API nodes, check that a VA P010 surface exports and imports into libplacebo as a writable R16 plane plus a writable RG16 plane. On NVIDIA nodes, check Vulkan-to-CUDA external memory with NVENC CUDA input.
-4. **Encoder determinism.** The same p010le input encoded twice must give the same bitstream on each encoder and driver. Only then can decoded-output equivalence serve as a gate rather than a tolerance.
-5. **Decision.** Build the device-resident prototype only if the baseline shows that the transfer and repack limit p95, sustained speed or simultaneous streams. Then compare the arms with `compare()` and both equivalence checks: encoder input, and decoded output.
+**Interop probe.** A VA P010 surface from an encoder frame pool exports as one DMA-BUF (Y-tiled, both planes in one object). libplacebo imports it as storable R16 and RG16 planes, and a GPU write reads back exactly. One detail matters for the import: `pl_shared_mem.stride_w` is the row pitch in bytes.
+
+**A/B against a measurement prototype (`device-vaapi-dmabuf`).** The prototype was never shipped. Its candidate writes `code << 6` into encoder-pool VA surfaces with the existing converter, encodes in the helper with libavcodec `hevc_vaapi` under the shipped recipe, and sends HEVC packets on fd3 to an `-c:v copy` mux. Both arms used one libavcodec build, rebuilt from the dependency image's own FFmpeg sources with `hevc_vaapi`, because the pinned dependency FFmpeg enables no encoders. Each arm ran three interleaved repeats at 1, 2 and 3 streams.
+
+- **Equivalence.** The encoder input was byte-identical: the candidate's surfaces against the baseline's shipped `p010le` repack, 48 of 48 frames. The decoded output was byte-identical, 48 of 48, and every timed stream in both arms decodes to those hashes.
+- **One stream.** p95 frame time fell by about 30%, sustained speed rose from about 1.1–1.3× to about 1.7–2.3×, and host RSS fell from about 550 to 166 MiB. All three separate in every repeat, and DRM resident memory is unchanged.
+- **Two streams.** p95 separates; speed does not.
+- **Three streams.** Only RSS separates.
+- **CPU.** CPU per stream fell by about 80%.
+- **Simultaneous streams.** Neither arm sustains two real-time 4K streams. Once the transfer is gone, the shared hardware encoder caps total throughput at about 33–35 fps.
+- **Verdict.** The strict `compare()` establishes no gain. The timed runs carry no per-frame `input_sha256`, because in-helper hashing slows the producer to about 0.17× and the candidate's encoder input exists only in a GPU surface.
+- **Opt-in verdict.** Input by untimed capture, from the same builds: every timed MP4 is byte-identical to its arm's untimed capture, 20 encodes per arm and one bitstream each. Under that mode, `compare()` establishes:
+  - 1 stream: p95, sustained speed and RSS
+  - 2 streams: p95 and RSS
+  - 3 streams: RSS only
+
+**Subtitle burn (`burn-cpu-overlay`).** The production lab3 graph for a Dolby Vision burn was measured against the same graph without the overlay. That graph is `DoviPassthrough`, then the bitmap overlay at `yuv420p10`, then `format=p010le,hwupload`, then `hevc_vaapi`. The subtitle was the authored PGS track, its 1080p canvas scaled to 4K. The burn costs 46–53 ms of CPU per frame and 155 MiB of RSS per stream. p95 is worse in every repeat at every stream count, and speed is worse at 2 and 3 streams. The cost is in system-memory compositing, which device residency does not touch.
+
+These are bounds from one shared, loaded iGPU host. They are not a production claim.
+
+## Decision and what is still open
+
+The README's gate was met: the transfer and repack limit p95 and single-stream speed on lab3. So the device-resident path was prototyped for measurement and compared. On an iGPU it removes the host transfer and most of the CPU, and it improves single-stream latency and speed with exact pixels. It does not add simultaneous streams, because the shared encoder engine is the next limit. Shipping it remains the architecture change described above. It needs its own reviewed design, and a dependency FFmpeg build that enables the hardware encoders in the helper.
+
+Still unmeasured:
+
+1. **NVENC (`fel-streaming-nvenc` against `device-nvenc-cuda`).** No NVIDIA node had room for a claim. Discrete GPUs, with separate copy and encode engines and a real PCIe crossing, are where the stream-count question stays open.
+2. **An unloaded host.** Every lab3 run shared the node with production and CI, at 1-minute loads of 4 to 19.
+3. **GPU memory on discrete GPUs.** On an integrated GPU, RSS and DRM counters may overlap, so they are reported side by side and never added.
