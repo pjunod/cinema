@@ -148,11 +148,22 @@ HDR10+ display tone-maps each shot from that shot's own statistics.
   to full-range 10-bit R'G'B' and subsampled by nearest neighbour to at least
   half the width, so each kept pixel is real. A filtered downscale would
   average small highlights away.
-- **Scan:** a catalogue walk (`catalogue:hdr10plus-generation`) scans one
-  title a tick at background priority: Profile 7, or 8 with compatibility 1
-  or 6, not already HDR10+. Results live in the replicated
-  `hdr10plus_generated_r1` table, fenced to the file identity and scan
-  version. A failed scan keeps its reason.
+- **Scan:** a durable `hdr10plus_generation` job per title (Profile 7, or 8
+  with compatibility 1 or 6, not already HDR10+), run by the source-probe
+  lane below every other occupant, under the node's background source-read
+  admission so playback goes first. A read that delivers nothing for its
+  stall time, counting only time the scan was let run, leaves the disk alone
+  for a while (Activity's Disks tab, "Retry now"). Progress is kept on the
+  node (each finished 600 s RPU span, then the pixel read's finished shots
+  about every ten minutes of film), and each kept step ends the scan's turn:
+  title scans, F+ fits, DV levels and audio equivalence get the node's heavy
+  background read first, playback qualification retires the scan outright,
+  and the scan resumes where it stopped. Results live
+  in the replicated `hdr10plus_generated_r1` table, fenced to the file
+  identity and scan version. A read that fails is retried after 15 minutes,
+  doubling to a day; once its attempts are spent the failure is recorded with
+  its reason and the title is not scanned again until the file or the scan
+  version changes.
 - **Serving:** VOD re-encodes of the HDR10 passthrough grade (the base layer)
   for a display with no known peak write the pinned scan's message on every
   picture of its shot, with the same post-encode insertion as carried HDR10+.

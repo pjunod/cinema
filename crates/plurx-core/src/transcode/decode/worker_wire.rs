@@ -4,8 +4,9 @@
 
 use super::*;
 
-const FACTS_VERSION: &[u8; 4] = b"DFW1";
-const CATALOG_VERSION: &[u8; 4] = b"DCW1";
+// Version 2 carries `DolbyVisionFacts::in_band_only`, which both digests commit.
+const FACTS_VERSION: &[u8; 4] = b"DFW2";
+const CATALOG_VERSION: &[u8; 4] = b"DCW2";
 const DESCRIPTOR_BOUND: u8 = 1;
 
 fn invalid() -> PlanError {
@@ -361,6 +362,7 @@ impl Writer {
         }
         self.optional(dolby.el_present, Self::boolean);
         self.optional(dolby.rpu_present, Self::boolean);
+        self.boolean(dolby.in_band_only);
         self.optional(max_cll, |out, value| out.bytes(value.to_le_bytes()));
         self.optional(mastering_max_luminance, |out, value| {
             out.bytes(value.to_le_bytes())
@@ -462,7 +464,10 @@ impl<'a> Reader<'a> {
                 bl_compat_id: self.optional(Self::i64)?,
                 el_present: self.optional(Self::boolean)?,
                 rpu_present: self.optional(Self::boolean)?,
-                in_band_only: false,
+                // Committed by the catalog and facts digests, so it must
+                // cross: a stream found only in its own pictures would
+                // otherwise reach the worker as a different source.
+                in_band_only: self.boolean()?,
             },
             max_cll: self.optional(Self::u32)?,
             mastering_max_luminance: self.optional(Self::u32)?,
@@ -548,6 +553,48 @@ mod tests {
             .expect("same held facts");
             assert_eq!(facts, decoded);
         }
+    }
+
+    /// A Dolby Vision stream found only in its own pictures keeps that fact
+    /// through both frames, so the worker's digest matches the parent's.
+    #[test]
+    fn decode_worker_wire_keeps_in_band_only_dolby_vision() {
+        let source = identity('a');
+        let catalog = DecodeCatalogMetadata::new_with_luminance(
+            Some("dolby_vision"),
+            Some("Dolby Vision · Profile 8 (HDR10-compatible)"),
+            DolbyVisionFacts {
+                profile: Some(8),
+                rpu_present: Some(true),
+                in_band_only: true,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .expect("sampled Profile 8 metadata");
+        let catalog_wire = catalog.encode_worker_wire().expect("catalog frame");
+        assert_eq!(
+            DecodeCatalogMetadata::decode_worker_wire(&catalog_wire).expect("same catalog"),
+            catalog
+        );
+        let hevc = fixture("unknown");
+        let facts =
+            DecodeFacts::from_ffprobe_json_at_with_catalog(&hevc, source.clone(), 3, &catalog)
+                .expect("selected held metadata")
+                .with_stored_hevc_scan(&hevc)
+                .descriptor_bound();
+        assert!(facts.dolby_vision().in_band_only);
+        let frame = facts.encode_worker_wire(&AUTHORITY).expect("facts frame");
+        let decoded = DecodeFacts::decode_worker_wire(
+            &frame,
+            &source,
+            Some(3),
+            facts.selection_provenance(),
+            &AUTHORITY,
+        )
+        .expect("same held facts");
+        assert_eq!(facts, decoded);
     }
 
     #[test]

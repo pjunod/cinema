@@ -84,36 +84,65 @@ pub fn parse_rpu_listing(framecrc: &str) -> Result<Hdr10PlusListing, String> {
     parse_hdr10plus_listing(framecrc)
 }
 
+/// Where a resumed pixel read starts: the input is sought to `seek`
+/// (seconds after the file's start, at or before the first wanted picture,
+/// landing on the keyframe before it), and only pictures presenting at or
+/// after `from` (the source's own time, in seconds) are kept.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PixelStart {
+    pub seek: f64,
+    pub from: f64,
+}
+
 /// The pixel read: full-range 10-bit planar R'G'B' (FFmpeg `gbrp10le`, so
-/// the planes are G, B, R), `size` per frame, on stdout.
-pub fn proxy_decode_args(input: &str, stream: usize, size: (u32, u32)) -> Vec<String> {
+/// the planes are G, B, R), `size` per frame, on stdout. With `start`, it
+/// begins at that picture instead of the title's first.
+pub fn proxy_decode_args(
+    input: &str,
+    stream: usize,
+    size: (u32, u32),
+    start: Option<PixelStart>,
+) -> Vec<String> {
     let (width, height) = size;
-    [
-        "-hide_banner",
-        "-nostdin",
-        "-loglevel",
-        "error",
-        "-copyts",
-        "-i",
-        input,
-        "-map",
-        &format!("0:{stream}"),
-        "-an",
-        "-sn",
-        "-dn",
-        "-fps_mode",
-        "passthrough",
-        "-vf",
-        &format!(
-            "scale={width}:{height}:flags=neighbor:in_range=limited:out_range=full:\
-             in_color_matrix=bt2020,format=gbrp10le"
-        ),
-        "-f",
-        "rawvideo",
-        "pipe:1",
-    ]
-    .map(str::to_owned)
-    .to_vec()
+    let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-copyts"]
+        .map(str::to_owned)
+        .to_vec();
+    // `-copyts` keeps the source's own times, so the selection below
+    // compares the same times the RPU listing gave each picture.
+    let select = match start {
+        Some(PixelStart { seek, from }) => {
+            args.extend([
+                "-noaccurate_seek".to_owned(),
+                "-ss".to_owned(),
+                format!("{:.6}", seek.max(0.0)),
+            ]);
+            format!("select=gte(t\\,{from:.9}),")
+        }
+        None => String::new(),
+    };
+    args.extend(
+        [
+            "-i",
+            input,
+            "-map",
+            &format!("0:{stream}"),
+            "-an",
+            "-sn",
+            "-dn",
+            "-fps_mode",
+            "passthrough",
+            "-vf",
+            &format!(
+                "{select}scale={width}:{height}:flags=neighbor:in_range=limited:out_range=full:\
+                 in_color_matrix=bt2020,format=gbrp10le"
+            ),
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]
+        .map(str::to_owned),
+    );
+    args
 }
 
 /// One generated shot: pictures presenting in `[first_pts, end_pts)` carry
@@ -158,6 +187,72 @@ impl GenerationScan {
     /// Bytes in one frame of the pixel read.
     pub fn frame_bytes(&self) -> usize {
         self.pixels * 2 * 3
+    }
+
+    /// Continue a scan whose first `shots.len()` shots an earlier pixel read
+    /// finished: the next frame is the picture at `frame`, the first of the
+    /// next shot. Refused when the two do not describe a shot boundary of
+    /// this title.
+    pub fn resume_at(&mut self, frame: usize, shots: Vec<GeneratedShot>) -> Result<(), String> {
+        let shot = shots.len();
+        let starts_shot = self.starts.get(shot) == Some(&frame) && shot > 0;
+        let joins = shots.last().map(|last| last.end_pts) == self.pictures.get(frame).copied();
+        if !starts_shot || !joins || self.frame != 0 {
+            return Err(format!("no shot of this title starts at picture {frame}"));
+        }
+        self.frame = frame;
+        self.shot = shot;
+        self.shots = shots;
+        Ok(())
+    }
+
+    /// Where a pixel read continuing this scan starts: `None` at the first
+    /// picture. `time_base` is the RPU listing's, in which the pictures'
+    /// times are given; `stream_start` is the video stream's first time in
+    /// seconds, as probed.
+    pub fn resume_start(&self, time_base: (u32, u32), stream_start: f64) -> Option<PixelStart> {
+        if self.frame == 0 {
+            return None;
+        }
+        let seconds = |pts: i64| pts as f64 * f64::from(time_base.0) / f64::from(time_base.1);
+        let at = seconds(*self.pictures.get(self.frame)?);
+        let before = seconds(self.pictures[self.frame - 1]);
+        // Halfway to the picture before: no rounding keeps that one or drops
+        // this one. The seek lands on the keyframe at or before a second
+        // earlier.
+        let from = (at + before) / 2.0;
+        Some(PixelStart {
+            seek: from - stream_start - 1.0,
+            from,
+        })
+    }
+
+    /// The pictures folded in so far, counted from the title's first.
+    pub fn frame(&self) -> usize {
+        self.frame
+    }
+
+    /// The presentation time of the picture at `index`.
+    pub fn picture(&self, index: usize) -> Option<i64> {
+        self.pictures.get(index).copied()
+    }
+
+    /// The shots closed so far.
+    pub fn shots(&self) -> &[GeneratedShot] {
+        &self.shots
+    }
+
+    /// Close the current shot when its last picture has arrived and another
+    /// shot follows: then the scan holds nothing but closed shots and can
+    /// be resumed from here. `false`, and nothing changes, mid-shot or in
+    /// the last shot.
+    pub fn close_finished_shot(&mut self) -> Result<bool, String> {
+        if self.starts.get(self.shot + 1) != Some(&self.frame) {
+            return Ok(false);
+        }
+        self.close_shot()?;
+        self.shot += 1;
+        Ok(true)
     }
 
     /// Fold in the next frame, in presentation order.

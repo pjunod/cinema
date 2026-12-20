@@ -811,6 +811,67 @@ class CompileWorkflowContractTests(unittest.TestCase):
         self.assertIn(f"workspace) packages=({' '.join(selector)}) ;;", build)
         self.assertIn(f'{stack} cargo nextest archive --locked "${{packages[@]}}"', build)
 
+    def test_targeted_checks_build_each_named_crate_with_the_lanes_features(self):
+        # The lane builds every crate with LANE_FEATURES. A targeted check cannot name
+        # plurxd/cluster without plurxd, so it names each crate's own features that
+        # LANE_FEATURES turn on; without them split crates' lib tests do not compile
+        # (plurx_core::cluster::membership is behind hiqlite-store; compile run 17635).
+        lane = re.search(r"cargo nextest archive --locked (--workspace[^\\\n]*?)\s*\\\n", self.lane)
+        words = lane.group(1).split()
+        self.assertEqual(tuple(words[i + 1] for i, w in enumerate(words) if w == "--features"),
+                         ru.LANE_FEATURES)
+        build = self.compile.split("      - name: Build the named crates' tests into one nextest archive", 1)[1]
+        targeted = build.split("      - name:", 1)[0].split("            targeted)\n", 1)[1].split(";;", 1)[0]
+        self.assertIn('features="$(python3 -m validation.rust_units devcheck-features --crates "$UNITS")"',
+                      targeted)
+        self.assertIn('for feature in $features; do packages+=(--features "$feature"); done', targeted)
+        crates = ru.workspace(ru.Tree("HEAD", ROOT))
+        on = ru.activated_features(crates, excluded=self.config.excluded)
+        # The cluster root, and what the other members' dev-dependencies unify in
+        # (claim_verdict_property.rs is cfg(feature = "fixtures")).
+        self.assertEqual(on["plurx-core"], {"hiqlite-store", "fixtures", "scratch-fault-injection"})
+        for crate in ("plurxd-http", "plurxd-media-core", "plurxd-admission", "plurxd-cluster"):
+            self.assertEqual(on[crate], {"cluster", "test-support"}, crate)
+        self.assertEqual(on["plurxd"], {"cluster"})
+        # plurx-cluster-check is excluded from the lane, so its validation features are not.
+        self.assertIn("plurx-cluster-check", self.config.excluded)
+        self.assertNotIn("cluster-validation", on["plurx-core"])
+        self.assertEqual(ru.devcheck_features(crates, ["plurx-core", "plurxd-media-core", "plurxd-media"],
+                                              self.config.excluded),
+                         ["plurx-core/fixtures", "plurx-core/hiqlite-store", "plurx-core/scratch-fault-injection",
+                          "plurxd-media-core/cluster", "plurxd-media-core/test-support",
+                          "plurxd-media/test-support"])
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            self.assertEqual(ru.main(["devcheck-features", "--crates", "plurxd-http plurxd"]), 0)
+        self.assertEqual(out.getvalue().split(),
+                         ["plurxd-http/cluster", "plurxd-http/test-support", "plurxd/cluster"])
+
+    def test_the_feature_walk_follows_member_features_only(self):
+        def crate(name, features, aliases=None):
+            made = ru.Crate(name, f"crates/{name}")
+            made.features, made.aliases = features, aliases or {}
+            return made
+        crates = {
+            "plurxd": crate("plurxd", {"cluster": ["dep:hiqlite", "core/store", "app/cluster", "extra"],
+                                       "extra": ["app?/more"], "idle": ["app/never"]},
+                            {"core": "plurx-core", "app": "plurxd-app"}),
+            "plurx-core": crate("plurx-core", {"store": ["dep:openraft", "hiqlite/x"], "unused": [],
+                                               "fixtures": [], "validation": []}),
+            "plurxd-app": crate("plurxd-app", {"cluster": ["core/store"], "more": [], "never": []},
+                                {"core": "plurx-core"}),
+            "checker": crate("checker", {}, {"core": "plurx-core"}),
+        }
+        # A member's dependency spec features unify in, unless the member is excluded;
+        # an implicit feature its table does not define (`hiqlite`) activates nothing.
+        crates["plurxd-app"].requests = {("plurx-core", "fixtures"), ("plurx-core", "default")}
+        crates["checker"].requests = {("plurx-core", "validation")}
+        self.assertEqual(ru.activated_features(crates, excluded=("checker",)), {
+            "plurxd": {"cluster", "extra"}, "plurx-core": {"store", "fixtures"}, "plurxd-app": {"cluster", "more"}})
+        self.assertIn("validation", ru.activated_features(crates)["plurx-core"])
+        with self.assertRaises(ru.UnitsError):
+            ru.activated_features(crates, ("plurxd/absent",))
+
     def test_workspace_receipts_do_not_use_the_fallback_compiler_cache(self):
         step = self.compile.split("        id: compiler-cache\n", 1)[1].split("        run: |", 1)[0]
         self.assertIn("inputs.units_scope != 'workspace' && steps.cargo-cache.outputs.compiler-cache-dir", step)
