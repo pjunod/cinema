@@ -628,12 +628,22 @@ final class ScreenCapture: @unchecked Sendable {
                                             queue: .main, using: update))
     }
 
+    /// Reads the capture state on the main actor. Tests replace it to prove
+    /// that `Caps.displayIsHDR` follows this cache.
+    @MainActor var reader: () -> Bool = ScreenCapture.foregroundSceneIsCaptured {
+        didSet { refresh() }
+    }
+
     @MainActor private func refresh() {
+        let value = reader()
+        lock.lock(); captured = value; lock.unlock()
+    }
+
+    @MainActor static func foregroundSceneIsCaptured() -> Bool {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .filter { $0.session.role == .windowApplication }
         let active = scenes.first { $0.activationState == .foregroundActive }
             ?? scenes.first { $0.activationState == .foregroundInactive }
-        let value = active?.screen.isCaptured ?? false
-        lock.lock(); captured = value; lock.unlock()
+        return active?.screen.isCaptured ?? false
     }
 }

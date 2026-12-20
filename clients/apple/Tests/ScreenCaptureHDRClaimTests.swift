@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import plurx
 
@@ -25,5 +26,22 @@ final class ScreenCaptureHDRClaimTests: XCTestCase {
         #else
         XCTAssertTrue(claim, "tvOS keeps its claim; -11868 there is the Match Content wait")
         #endif
+    }
+
+    /// The live claim reads the capture cache, not only eligibility.
+    @MainActor
+    func testTheLiveClaimFollowsTheScreenCaptureState() {
+        let capture = ScreenCapture.shared
+        let original = capture.reader
+        defer { capture.reader = original }
+        capture.reader = { true }
+        XCTAssertTrue(capture.isCaptured)
+        XCTAssertEqual(Caps.displayIsHDR, Caps.presentsHDR(eligible: AVPlayer.eligibleForHDRPlayback, captured: true))
+        #if os(iOS)
+        XCTAssertFalse(Caps.displayIsHDR, "a captured iOS screen never claims HDR")
+        #endif
+        capture.reader = { false }
+        XCTAssertFalse(capture.isCaptured)
+        XCTAssertEqual(Caps.displayIsHDR, AVPlayer.eligibleForHDRPlayback)
     }
 }
