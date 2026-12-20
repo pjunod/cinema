@@ -13,9 +13,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-/// Lockfile packages that never run inside the parser compile: code
-/// generators and macros that run at build time, the interpreter and the
-/// text-format tooling.
+/// Lockfile packages the parser compile does not run: build-time code
+/// generators and macros, the interpreter, fibers and debugger registration.
 const NOT_IN_COMPILE_PATH: &[&str] = &[
     "cranelift-assembler-x64-meta",
     "cranelift-codegen-meta",
@@ -25,16 +24,14 @@ const NOT_IN_COMPILE_PATH: &[&str] = &[
     "pulley-interpreter",
     "pulley-macros",
     "wasmtime-internal-component-util",
-    "wasmtime-internal-core",
     "wasmtime-internal-fiber",
     "wasmtime-internal-jit-debug",
-    "wasmtime-internal-jit-icache-coherence",
-    "wasmtime-internal-unwinder",
     "wasmtime-internal-versioned-export-macros",
 ];
 
-/// Non-prefixed crates the compile spends its time in.
-const EXTRA_COMPILE_PATH: &[&str] = &["gimli", "regalloc2", "wasmparser"];
+/// Non-prefixed crates the compile runs: DWARF/unwind tables, register
+/// allocation, Wasm parsing and the ELF image writer.
+const EXTRA_COMPILE_PATH: &[&str] = &["gimli", "object", "regalloc2", "wasmparser"];
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

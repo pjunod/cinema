@@ -186,6 +186,9 @@ opt-level = 3
 [profile.dev.package.gimli]
 opt-level = 3
 
+[profile.dev.package.object]
+opt-level = 3
+
 [profile.dev.package.regalloc2]
 opt-level = 3
 
@@ -198,7 +201,16 @@ opt-level = 3
 [profile.dev.package.wasmtime-environ]
 opt-level = 3
 
+[profile.dev.package.wasmtime-internal-core]
+opt-level = 3
+
 [profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3
+
+[profile.dev.package.wasmtime-internal-jit-icache-coherence]
+opt-level = 3
+
+[profile.dev.package.wasmtime-internal-unwinder]
 opt-level = 3
 
 # Third-party crates build without debug info in development builds too, so
