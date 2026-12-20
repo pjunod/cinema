@@ -1,7 +1,7 @@
 # A tunnelled sound track that could not start froze playback or forced a transcode; it now replays untunnelled.
 [[fixes]]
 id = "android.untunneled-retry"
-commits = ["f114eff3915ae2525be809c21630dae2241fca34", "ca8b5a10d0d22d7d71479fd0e06fc34f4b2be3ad", "6271141a5866a960f97d5c53c708d4dc6009d128"]
+commits = ["f114eff3915ae2525be809c21630dae2241fca34", "ca8b5a10d0d22d7d71479fd0e06fc34f4b2be3ad", "6271141a5866a960f97d5c53c708d4dc6009d128", "af7e2eb0872438e13748a85ab3ae24b96d704c42"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/TunnelingRecovery.kt"
 source_anchor = "fun blamesStall(owner: Any, selectorTunneling: Boolean, positionMs: Long, bufferedPositionMs: Long): AudioPathKind? {"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/TunnelingRecoveryTest.kt"
