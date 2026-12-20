@@ -458,7 +458,11 @@ async fn normalized_vod_plan_without_bound_probe_matches_the_catalog_plan() {
         .get_file_probe_json(file.id)
         .await
         .expect("stored probe");
-    let facts = TranscodeManager::planning_facts(&file, stored.as_deref()).expect("stored facts");
+    let probe = match stored.as_deref() {
+        Some(encoded) => serde_json::from_str(encoded).expect("stored probe json"),
+        None => TranscodeManager::catalog_plan_probe(&file),
+    };
+    let facts = TranscodeManager::quality_facts_from_probe(&file, &probe).expect("stored facts");
     let catalog = manager
         .resolve_movie_plan_with_facts(
             &file,
@@ -477,6 +481,19 @@ async fn normalized_vod_plan_without_bound_probe_matches_the_catalog_plan() {
         .expect("the display-aware Auto start resolves without a bound probe");
     assert_eq!(started, catalog, "the start runs the plan the catalog bound");
     assert_eq!(started.source_binding(), PlanSourceBinding::CatalogRow);
+
+    // A node that has a probe but whose probe falls back (deadline, failed or
+    // replaced FFprobe) plans the same catalog rendition instead of refusing.
+    let fallback = manager
+        .resolve_held_movie_plan_facts(
+            &file,
+            &options,
+            Encoder::Software,
+            Err(crate::decode_facts::DecodeFactError::Deadline),
+        )
+        .await
+        .expect("a probe fallback keeps the normalized rendition producible");
+    assert_eq!(fallback, catalog);
 }
 
 #[cfg(unix)]
