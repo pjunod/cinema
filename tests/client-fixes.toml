@@ -21,7 +21,7 @@ test_anchor = "fun focusForALeftOutSkipLandsBesideIt()"
 id = "apple.debug-player-chrome-stack"
 commits = ["ec1dd729c9dfa8e2217cb8c5b5e894399bf94b49"]
 source = "clients/apple/Sources/PlayerView.swift"
-source_anchor = "PlayerChromeLayer { playerChrome }"
+source_anchor = "private struct PlayerChrome: View {"
 test = "clients/apple/Tests/PlayerChromeStackTests.swift"
 test_anchor = "func testThePlayersFirstFrameFitsHalfAnIPhoneMainThreadStack() throws {"
 

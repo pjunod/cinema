@@ -167,6 +167,7 @@ impl<'a> WireSource<'a> {
             max_fall: None,
             mastering_max_luminance: self.mastering_max_luminance,
             luminance_source: None,
+            hdr10plus_authored: None,
             dolby_vision: Default::default(),
             bitrate: None,
             audio_streams: self

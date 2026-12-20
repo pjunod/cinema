@@ -1905,7 +1905,7 @@ verdict for the same hardware.
 | `delivered_dynamic_range` | What the plan actually delivers: `dolby_vision` · `hdr10` · `hlg` · `sdr` |
 | `delivered_dolby_vision_profile` | Omitted when the delivery carries no DV at all — which is not the same as unknown |
 | `delivered_hdr10plus` | What the delivery does with HDR10+ (ST 2094-40) dynamic metadata: `copied` · `carried` · `generated` · `not_carried`. An attribute of an `hdr10` delivery, as the profile is of `dolby_vision`: the grade stays `hdr10`, and a label composes HDR10+ from the two. Omitted when no HDR10+ is involved or a transcode's carriage is known only once its session starts — no answer, never `not_carried`. Shared decisions omit it |
-| `source` | Container, codec, profile, dimensions, bit depth, HDR format, DV profile, bitrate, duration |
+| `source` | Container, codec, profile, dimensions, bit depth, HDR format, DV profile, bitrate, duration. `hdr10plus_authored`: for a Dolby Vision title, whether its HDR10 base carries HDR10+ of its own (an `hdr10` delivery keeps it, reported as `delivered_hdr10plus: copied`); omitted until the server has checked the file's current version, and for non-Dolby-Vision titles, whose `hdr_format` already says HDR10+. Shared decisions omit it |
 | `audio[]`, `subtitles[]` | The selectable tracks |
 | `selection` | Present only when `audio=` or `subtitle=` was sent |
 | `markers[]` | Skippable regions |

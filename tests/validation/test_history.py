@@ -1667,7 +1667,7 @@ class AuthenticatedPromotionHistoryCase(unittest.TestCase):
         environment = {"PLURX_PROMOTION_PR": "3", "PLURX_PROMOTION_BASE_SHA": "a" * 40}
         with mock.patch("validation.qualification.resolve_manual_binding", return_value={"base_sha": "b" * 40}) as resolve:
             self.assertEqual(authenticated_history_baseline(environment, Path("/source")), "b" * 40)
-            resolve.assert_called_once_with(environment, Path("/source"))
+            resolve.assert_called_once_with(environment, Path("/source"), main_may_move=True)
 
     def test_rejected_or_partial_binding_never_falls_back_to_untrusted_baseline(self):
         from validation.qualification import QualificationError

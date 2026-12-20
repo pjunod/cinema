@@ -269,7 +269,9 @@ pub(super) fn source_decision_payload(mut decision: stream::DecisionResponse) ->
     // `delivered_hdr10plus` is a label attribute the receiver's closed
     // decoder (`EngineDecision`) does not know: on this wire it would refuse
     // every HDR10+ copy. The receiver keeps today's coarse `hdr10` answer.
+    // The source's authored-HDR10+ fact is closed out the same way.
     decision.decision.delivered_hdr10plus = None;
+    decision.source.hdr10plus_authored = None;
     json!(decision)
 }
 
