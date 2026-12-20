@@ -62,6 +62,9 @@ object Caps {
         // Claiming it lets Live TV copy the broadcast instead of encoding it;
         // [videoCodecCaps] keeps the claim to hardware components.
         "video/mpeg2" to "mpeg2video",
+        // MPEG-4 Part 2. Claimed from a hardware component only, and only for
+        // the packagings Media3 reads it from ([PACKAGED_VIDEO]).
+        "video/mp4v-es" to "mpeg4",
     )
     private val VIDEO_PROBE_SIZES = listOf(
         3840 to 2160,

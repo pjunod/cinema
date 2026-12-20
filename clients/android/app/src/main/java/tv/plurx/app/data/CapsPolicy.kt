@@ -148,6 +148,27 @@ data class VideoEntry(
     val max_frame_rate: DecoderFrameRate? = null,
     val present: List<String>,
     val dv_profiles: List<Int>? = null,
+    /** Where the player reads this codec from; absent makes no statement. */
+    val packaging: List<VideoPackaging>? = null,
+)
+
+/** One container, and for Matroska the kind of track, a codec is read from. */
+@Serializable
+data class VideoPackaging(val container: String, val track: String = "native")
+
+/**
+ * Codecs the player's demuxers read from some packagings and not others, and
+ * the packagings they do read. A decoder for one of these is not enough: a
+ * file in any other packaging plays its sound with no picture, so the claim
+ * names these and the server re-encodes the rest.
+ *
+ * Read from Media3 1.10.1's extractors. MPEG-4 Part 2: `mp4v` sample entries
+ * in MP4 and QuickTime, and the native `V_MPEG4/ISO/` Matroska track; a
+ * Matroska `V_MS/VFW/FOURCC` track (a remux from AVI) reads as an unknown
+ * video type.
+ */
+internal val PACKAGED_VIDEO: Map<String, List<VideoPackaging>> = mapOf(
+    "mpeg4" to listOf(VideoPackaging("mp4"), VideoPackaging("mov"), VideoPackaging("mkv")),
 )
 
 @Serializable
@@ -260,10 +281,16 @@ internal data class VideoCodecCaps(
     val maxHeights: Map<String, Int>,
     val decoderEntries: List<VideoDecoderLimit> = emptyList(),
 ) {
-    fun queryParams(): Map<String, String> = mapOf(
-        "vcodec" to codecs.joinToString(","),
-        "vmaxheight" to codecs.joinToString(",") { "$it:${maxHeights.getValue(it)}" },
-    )
+    /**
+     * The flat form has no slot for a packaging, so a codec that needs one is
+     * left out of it: named there it would be claimed for every container.
+     */
+    fun queryParams(): Map<String, String> = codecs.filterNot(PACKAGED_VIDEO::containsKey).let { flat ->
+        mapOf(
+            "vcodec" to flat.joinToString(","),
+            "vmaxheight" to flat.joinToString(",") { "$it:${maxHeights.getValue(it)}" },
+        )
+    }
 
     fun videoEntries(present: List<String>, dvProfiles: List<Int>): List<VideoEntry> =
         (decoderEntries.takeIf { it.isNotEmpty() }
@@ -277,6 +304,7 @@ internal data class VideoCodecCaps(
                 present = present,
                 // Unknown profile enumeration never becomes a guessed profile.
                 dv_profiles = dvProfiles.takeIf { limit.codec == "hevc" && it.isNotEmpty() },
+                packaging = PACKAGED_VIDEO[limit.codec],
             )
         }.let(::compactVideoEntries)
 
@@ -305,6 +333,7 @@ internal fun compactVideoEntries(rows: List<VideoEntry>): List<VideoEntry> {
     return unique.filter { row ->
         unique.none { other -> other != row && other.codec == row.codec && other.profiles == row.profiles &&
             other.present == row.present && other.dv_profiles == row.dv_profiles &&
+            other.packaging == row.packaging &&
             axis(other.max_width, row.max_width) && axis(other.max_height, row.max_height) &&
             cadence(other.max_frame_rate, row.max_frame_rate) }
     }
@@ -424,15 +453,17 @@ internal fun shouldFallBackToLegacyDecision(
  * while unknown codecs and non-positive limits are not capability evidence.
  */
 internal fun videoCodecCaps(limits: Iterable<VideoDecoderLimit>): VideoCodecCaps {
-    val supported = setOf("h264", "hevc", "av1", "vp9", "mpeg2video")
+    val supported = setOf("h264", "hevc", "av1", "vp9", "mpeg2video", "mpeg4")
+    // Android's software MPEG-2 component neither deinterlaces nor keeps up
+    // with a 1080i broadcast, and its software MPEG-4 one stops at CIF; only
+    // a hardware decoder earns either claim.
+    val hardwareOnly = setOf("mpeg2video", "mpeg4")
     val maxima = mutableMapOf<String, Int>()
     val entries = mutableListOf<VideoDecoderLimit>()
     for (limit in limits) {
         val codec = limit.codec.lowercase()
         if (codec !in supported || limit.maxHeight <= 0) continue
-        // Android's software MPEG-2 component neither deinterlaces nor keeps
-        // up with a 1080i broadcast; only a hardware decoder earns the claim.
-        if (codec == "mpeg2video" && !limit.hardwareAccelerated) continue
+        if (codec in hardwareOnly && !limit.hardwareAccelerated) continue
         val effectiveHeight = if (limit.hardwareAccelerated) {
             limit.maxHeight
         } else {
@@ -455,7 +486,7 @@ internal fun videoCodecCaps(limits: Iterable<VideoDecoderLimit>): VideoCodecCaps
             maxFrameRate = limit.maxFrameRate.takeIf { !clamped && limit.profiles.isNotEmpty() },
         )
     }
-    val ordered = listOf("h264", "hevc", "av1", "vp9", "mpeg2video").filter(maxima::containsKey)
+    val ordered = listOf("h264", "hevc", "av1", "vp9", "mpeg2video", "mpeg4").filter(maxima::containsKey)
     return VideoCodecCaps(ordered, ordered.associateWith(maxima::getValue), entries)
 }
 

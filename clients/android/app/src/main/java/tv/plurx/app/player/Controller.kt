@@ -403,6 +403,8 @@ class Controller internal constructor(
 
     /** One final H.264 compatibility transcode; failure after that is terminal. */
     private var compatibilityTranscodeUsed = false
+    /** The attachment whose missing picture was already handed to the rescue ladder. */
+    private var unreadablePictureAttachment: Any? = null
 
     /** One route refresh per attached item, separate from the transcode budget. */
     private var sinkRetryUsed = false
@@ -1707,6 +1709,24 @@ class Controller internal constructor(
         }
 
         override fun onTracksChanged(tracks: Tracks) {
+            if (unreadablePictureAttachment !== player && pictureUnreadable(
+                    deliveryMode = deliveryMode,
+                    planHasPicture = plan.videoCodec != null && !plan.isAudioOnly,
+                    trackGroups = tracks.groups.size,
+                    playableVideoGroups = tracks.groups.count {
+                        it.type == C.TRACK_TYPE_VIDEO && it.isSupported(true)
+                    },
+                )
+            ) {
+                unreadablePictureAttachment = player
+                val failure = PlaybackException(
+                    "the source file has no video track this player can show",
+                    null,
+                    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+                )
+                scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { handlePlayerError(failure) }
+                return
+            }
             confirmSplitAudio(tracks)
             applyTextSelection()
             applyAudioSelection()

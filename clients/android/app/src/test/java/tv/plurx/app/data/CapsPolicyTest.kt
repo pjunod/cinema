@@ -702,4 +702,36 @@ class CapsPolicyTest {
         assertEquals(listOf("h264", "mpeg2video"), hardware.codecs)
         assertEquals(1080, hardware.maxHeights["mpeg2video"])
     }
+
+    @Test fun mpeg4IsClaimedFromAHardwareDecoderWithThePackagingsThePlayerReads() {
+        val software = videoCodecCaps(listOf(
+            VideoDecoderLimit("h264", 1080),
+            VideoDecoderLimit("mpeg4", 288, hardwareAccelerated = false),
+        ))
+        assertEquals(listOf("h264"), software.codecs)
+        val hardware = videoCodecCaps(listOf(
+            VideoDecoderLimit("h264", 1080),
+            VideoDecoderLimit("mpeg4", 1080, hardwareAccelerated = true),
+        ))
+        assertEquals(listOf("h264", "mpeg4"), hardware.codecs)
+        // The flat form cannot say where a codec is read from, so it leaves
+        // this one out; named there it would be claimed for every container.
+        assertEquals("h264", hardware.queryParams()["vcodec"])
+        assertEquals("h264:1080", hardware.queryParams()["vmaxheight"])
+
+        val entries = hardware.videoEntries(present = listOf("sdr"), dvProfiles = emptyList())
+        val plain = entries.single { it.codec == "h264" }
+        val packaged = entries.single { it.codec == "mpeg4" }
+        assertNull(plain.packaging)
+        assertEquals(
+            listOf(VideoPackaging("mp4"), VideoPackaging("mov"), VideoPackaging("mkv")),
+            packaged.packaging,
+        )
+        val wire = Json { explicitNulls = false }
+        assertFalse(wire.encodeToString(plain).contains("packaging"))
+        assertTrue(
+            wire.encodeToString(packaged)
+                .contains(""""packaging":[{"container":"mp4"},{"container":"mov"},{"container":"mkv"}]"""),
+        )
+    }
 }
