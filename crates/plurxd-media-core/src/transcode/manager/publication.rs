@@ -10,6 +10,32 @@ pub(super) struct RollingHdr10PictureConstraints {
 }
 
 #[cfg(target_os = "linux")]
+const NATIVE_FEL_TARGET_LOST: &str = "native splice lost the unpublished target";
+
+/// Whether a rolling FEL render of `samples` pictures can finish before the
+/// served frontier reaches its segment. `frames_ahead` counts the sealed
+/// ordinary pictures between the frontier and the target, which a viewer at
+/// normal speed plays first. Without a measured render cost yet, the
+/// candidate renders: its own cost is the first measurement.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn native_fel_render_fits(
+    grid: plurx_core::transcode::VodFrameGrid,
+    per_sample: Option<Duration>,
+    samples: u64,
+    frames_ahead: u64,
+) -> bool {
+    let Some(per_sample) = per_sample else {
+        return true;
+    };
+    let needed = per_sample.as_nanos().saturating_mul(u128::from(samples));
+    let lead = u128::from(frames_ahead)
+        .saturating_mul(u128::from(grid.denominator))
+        .saturating_mul(1_000_000_000)
+        / u128::from(grid.numerator.max(1));
+    needed <= lead
+}
+
+#[cfg(target_os = "linux")]
 async fn verified_native_fel_eof(
     session: &Session,
     attempt: u64,
@@ -53,6 +79,7 @@ async fn wait_for_native_fel_target_loss(
     index: u64,
     cancellation: &tokio_util::sync::CancellationToken,
     rolling_deadline: Option<tokio::time::Instant>,
+    return_verified: bool,
 ) -> &'static str {
     let budget_elapsed = async {
         match rolling_deadline {
@@ -83,14 +110,21 @@ async fn wait_for_native_fel_target_loss(
             || session.control.current_producer_attempt() != attempt
             || split.active_ids().is_none()
         {
-            break "native splice lost the unpublished target";
+            break NATIVE_FEL_TARGET_LOST;
         }
         tokio::select! {
             () = cancellation.cancelled() => break "native splice render cancelled",
             () = changed => (),
             () = &mut budget_elapsed => break "native splice candidate budget expired",
+            // The served frontier does not wake `changed`: this tick also
+            // rechecks it. A return verified before rendering stays verified
+            // after the producer ends, so only an unstaged return is lost
+            // with the producer.
             ended = async {
                 tokio::time::sleep(Duration::from_secs(1)).await;
+                if return_verified {
+                    return None;
+                }
                 session.published_producer_ended_before(
                     attempt, Instant::now() + Duration::from_secs(1),
                 ).await
@@ -2103,6 +2137,10 @@ impl TranscodeManager {
         let mut preparation_decline_logged = false;
         let mut publication_decline_logged = false;
         let mut published_hdr10_init: Option<String> = None;
+        // Wall time one picture took to render in this run. The served
+        // frontier moves at viewing speed, so a render slower than that can
+        // only win a segment far enough ahead of it.
+        let mut render_per_sample: Option<Duration> = None;
         let session_log_id = session_log_id(session_id);
         loop {
             let changed = split.changed.notified();
@@ -2135,19 +2173,47 @@ impl TranscodeManager {
                 last_committed = None;
             }
             let pending = split.candidates(frontier.max(last_attempted));
+            let ahead = split.candidates(frontier);
+            let fits = |(index, entry): &(u64, crate::copyseg::NativeSplitEntry)| {
+                let frames_ahead = ahead
+                    .iter()
+                    .take_while(|(sealed, _)| sealed < index)
+                    .map(|(_, sealed)| sealed.samples)
+                    .sum();
+                native_fel_render_fits(
+                    encoding.grid,
+                    render_per_sample,
+                    entry.samples,
+                    frames_ahead,
+                )
+            };
             // Keep a proved ordinary successor in hand before changing the
             // producer. Its exact open picture is checked independently.
+            // The newest such segment has the most lead; if it cannot be
+            // rendered in time, none can, and the renderer waits.
             let mut target = pending
                 .windows(2)
                 .rev()
                 .find(|pair| pair[0].0.checked_add(1) == Some(pair[1].0))
-                .map(|pair| pair[0]);
+                .map(|pair| pair[0])
+                .filter(&fits);
             let continuation = last_committed.and_then(|index| index.checked_add(1));
             if let Some(next) = continuation {
                 // A contiguous segment can render privately as soon as its
                 // ordinary pictures are sealed. Its return boundary still
-                // needs a separate proof before publication.
-                target = pending.iter().find(|(index, _)| *index == next).copied();
+                // needs a separate proof before publication. A successor the
+                // frontier will reach first is abandoned for one ahead.
+                match pending.iter().find(|(index, _)| *index == next).copied() {
+                    Some(next) if fits(&next) => target = Some(next),
+                    Some(next) => {
+                        tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
+                            attempt, index = next.0, frontier, ?render_per_sample,
+                            "native FEL continuation cannot render before the frontier");
+                        last_committed = None;
+                        drop(tail.take());
+                    }
+                    None => target = None,
+                }
             }
             let Some((index, entry)) = target else {
                 tokio::select! {
@@ -2253,7 +2319,10 @@ impl TranscodeManager {
                         .map_or(WindowDeadline::Preparation(None), WindowDeadline::Rolling),
                 );
                 let wait_for_return = continuing && !return_ready();
-                let (windows, _) = if wait_for_return || rolling_deadline.is_some() {
+                // Every render races the loss of its unpublished target: once
+                // the served frontier reaches the index, nothing can publish
+                // the render, and the next candidate needs the renderer.
+                let (windows, _) = {
                     // The ordinary writer can stop one cut short of a verified return
                     // when it reaches its soft time watermark. Keep this request
                     // scoped to the current Profile 8.1 candidate and exact successor.
@@ -2290,6 +2359,7 @@ impl TranscodeManager {
                         index,
                         &cancellation,
                         rolling_deadline,
+                        !wait_for_return,
                     );
                     tokio::pin!(render, return_after_staging, target_lost);
                     let mut rendered = None;
@@ -2336,9 +2406,6 @@ impl TranscodeManager {
                         let _ = render.await;
                     }
                     result?
-                } else {
-                    verify_return().await?;
-                    render.await?
                 };
                 let (prepared_init, packaged) = if let Some(format) = format.as_ref() {
                     let packaged = if format.is_clear_hdr10() {
@@ -2378,8 +2445,21 @@ impl TranscodeManager {
             };
             let (bytes, report, prepared_init, rolling_deadline) =
                 match crate::source_custody::with_request(source_request.clone(), prepared).await {
-                    Ok(bytes) => bytes,
+                    Ok(bytes) => {
+                        render_per_sample = u32::try_from(entry.samples.max(1))
+                            .ok()
+                            .map(|samples| started_at.elapsed() / samples);
+                        bytes
+                    }
                     Err(error) => {
+                        if error == NATIVE_FEL_TARGET_LOST {
+                            // The render was still running: its cost is at
+                            // least the time it had.
+                            let floor = u32::try_from(entry.samples.max(1))
+                                .ok()
+                                .map(|samples| started_at.elapsed() / samples);
+                            render_per_sample = render_per_sample.max(floor);
+                        }
                         let error = session_log_text(&error, session_id);
                         tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
                         attempt, index, frontier, %error, "native FEL object declined");
@@ -3566,6 +3646,7 @@ mod native_fel_deadline_tests {
                 9,
                 &cancellation,
                 Some(deadline),
+                false,
             );
             tokio::pin!(watcher);
             assert!(watcher.as_mut().now_or_never().is_none());
@@ -3593,6 +3674,59 @@ mod native_fel_deadline_tests {
                 assert_eq!(watcher.await, "native splice candidate budget expired");
             }
         }
+    }
+
+    /// An HDR10 render with its return already verified has no rolling
+    /// budget. The frontier passing its index does not wake `changed`, so
+    /// the watcher's own tick must end it: index 10 of the 2026-12-20 lab run
+    /// rendered 25.5 s after the frontier had moved from 8 to 11.
+    #[tokio::test(start_paused = true)]
+    async fn unbudgeted_fel_render_ends_when_the_frontier_passes_without_a_wake() {
+        let root = crate::test_tempdir().expect("rolling fixture");
+        let session = crate::transcode::test_support::test_session(root.path().to_owned());
+        let split = crate::copyseg::NativeSplitInventory::default();
+        split.seed_for_http_test(1);
+        split.choose(Some((0, 0))).expect("active split");
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let attempt = session.control.current_producer_attempt();
+        session.publication.lock().await.served = Some(ServedPlaylistSnapshot {
+            raw: Arc::from(b"#EXTM3U\n".as_slice()),
+            producer_attempt: attempt,
+            revision: 1,
+            first_segment: 0,
+            last_segment: 8,
+            end_ms: 50_000,
+            duration_ms: 50_000,
+            end_list: false,
+            available_at: Instant::now(),
+        });
+        let watcher = wait_for_native_fel_target_loss(
+            &session,
+            &split,
+            attempt,
+            10,
+            &cancellation,
+            None,
+            true,
+        );
+        tokio::pin!(watcher);
+        assert!(watcher.as_mut().now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(
+            watcher.as_mut().now_or_never().is_none(),
+            "no budget of its own"
+        );
+
+        session
+            .publication
+            .lock()
+            .await
+            .served
+            .as_mut()
+            .expect("current snapshot")
+            .last_segment = 11;
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        assert_eq!(watcher.await, NATIVE_FEL_TARGET_LOST);
     }
 }
 
@@ -3632,5 +3766,58 @@ mod prepublication_wait_tests {
             );
             assert!(before[check..].contains("resolved_attempt"));
         }
+    }
+}
+
+#[cfg(test)]
+mod native_fel_lead_tests {
+    use super::native_fel_render_fits;
+    use std::time::Duration;
+
+    fn grid() -> plurx_core::transcode::VodFrameGrid {
+        plurx_core::transcode::VodFrameGrid::new(24000, 1001).expect("23.976 grid")
+    }
+
+    /// The 2026-12-20 lab run: segment 9 (159 pictures) rendered in 20.0 s,
+    /// about 126 ms a picture, while the frontier moved at viewing speed.
+    /// Its successor sat one segment (159 pictures, 6.6 s) past the
+    /// frontier and could not win; a segment 30 s ahead can.
+    #[test]
+    fn a_measured_render_only_targets_segments_it_can_finish_first() {
+        let per_sample = Some(Duration::from_millis(20_000) / 159);
+        assert!(!native_fel_render_fits(grid(), per_sample, 159, 159));
+        assert!(native_fel_render_fits(grid(), per_sample, 159, 720));
+    }
+
+    #[test]
+    fn the_first_render_is_admitted_because_it_is_the_first_measurement() {
+        assert!(native_fel_render_fits(grid(), None, 159, 0));
+    }
+
+    #[test]
+    fn a_render_at_viewing_speed_needs_its_own_length_of_lead() {
+        // 1001/24000 s a picture is real time for a 23.976 grid.
+        let real_time = Some(Duration::from_nanos(41_708_334));
+        assert!(!native_fel_render_fits(grid(), real_time, 159, 158));
+        assert!(native_fel_render_fits(grid(), real_time, 159, 160));
+    }
+
+    /// Every native FEL render, HDR10 included, races the loss of its
+    /// unpublished target instead of awaiting the render alone.
+    #[test]
+    fn every_native_fel_render_races_target_loss() {
+        let source = include_str!("publication.rs");
+        let splice = source
+            .split_once("pub async fn run_native_fel_splice(")
+            .expect("splice")
+            .1
+            .split_once("pub async fn native_split_master(")
+            .expect("splice body")
+            .0;
+        assert_eq!(
+            splice.matches("wait_for_native_fel_target_loss(").count(),
+            1
+        );
+        assert!(!splice.contains("render.await?"), "an unwatched render");
     }
 }
