@@ -2945,6 +2945,12 @@ fn a_build_with_no_caps_document_is_never_handed_unconverted_dual_layer() {
         "the rule is about dual-layer, not about Dolby Vision"
     );
     assert!(single_layer.notes.is_empty(), "{:?}", single_layer.notes);
+
+    // A single-layer source whose RPUs were found only in its pictures has
+    // no record for the copy to hand over, so the echo cannot be honoured.
+    let mut in_band = p8.clone();
+    in_band.dolby_vision.in_band_only = true;
+    assert!(!legacy_trusted_review(&in_band, &off, true, false).preserve_dolby_vision);
 }
 
 /// A build that sends no caps document still gets the conversion.

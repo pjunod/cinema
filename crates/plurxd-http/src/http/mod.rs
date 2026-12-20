@@ -732,6 +732,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/activity/offline/stop"
         | "/api/v1/activity/producer/skip"
         | "/api/v1/activity/producer/stop"
+        | "/api/v1/activity/disks/retry"
         | "/api/v1/cluster/nodes/{node_id}/intake"
         | "/api/v1/trakt/status"
         | "/api/v1/trakt/link"
@@ -743,6 +744,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/system/playback-events"
         | "/api/v1/system/library-shape"
         | "/api/v1/system/storage"
+        | "/api/v1/system/io"
         | "/api/v1/system/transcoder"
         | "/api/v1/system/tone-map/census"
         | "/api/v1/system/tone-map/census/stop"
@@ -823,6 +825,7 @@ fn http_route_group(path: &str) -> usize {
         | internal_clock::PATH
         | cluster_operations::INTERNAL_PATH
         | cluster_features::INTERNAL_PATH
+        | crate::sharing_handoff::PATH
         | internal_auth_revocation::PATH
         | crate::subtitle_ranges::PATH
         | crate::media_pool::SNAPSHOT_PATH
@@ -1726,6 +1729,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/trakt/status", get(trakt::status))
         .route("/system", get(system::system_info))
+        .route("/system/io", get(system::system_io))
         .route("/system/logs", get(system::logs))
         .route("/system/playback-events", get(system::playback_events))
         .route("/cluster/nodes", get(cluster::nodes))
@@ -2138,6 +2142,7 @@ pub fn router(state: AppState) -> Router {
             "/activity/producer/stop",
             post(activity_controls::stop_producer),
         )
+        .route("/activity/disks/retry", post(activity_controls::retry_disk))
         .route(
             "/cluster/nodes/{node_id}/intake",
             post(activity_controls::set_intake),
@@ -2605,6 +2610,12 @@ pub fn router(state: AppState) -> Router {
             get(cluster_features::local),
         )
         .route(
+            crate::sharing_handoff::PATH,
+            post(crate::sharing_handoff::receive).layer(DefaultBodyLimit::max(
+                crate::sharing_handoff::MAX_REQUEST_BYTES,
+            )),
+        )
+        .route(
             internal_auth_revocation::PATH,
             post(internal_auth_revocation::receive).layer(DefaultBodyLimit::max(
                 internal_auth_revocation::MAX_REQUEST_BYTES,
@@ -2886,6 +2897,11 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
     if method == Method::POST && path == internal_auth_revocation::PATH {
         return true;
     }
+    // The sharing key holder answers members whatever its own role, so a
+    // member never falls back to a sign-in link while a holder is reachable.
+    if method == Method::POST && path == crate::sharing_handoff::PATH {
+        return true;
+    }
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
         return true;
     }
@@ -3047,6 +3063,11 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
         return true;
     }
     if method == Method::POST && path == internal_auth_revocation::PATH {
+        return true;
+    }
+    // The sharing key holder answers members whatever its own role, so a
+    // member never falls back to a sign-in link while a holder is reachable.
+    if method == Method::POST && path == crate::sharing_handoff::PATH {
         return true;
     }
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {

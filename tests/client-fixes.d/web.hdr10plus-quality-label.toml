@@ -1,0 +1,10 @@
+# The quality control's tooltip said HDR10 for a copied HDR10+ stream: its
+# label now composes HDR10+ from the grade and the attribute bound to the
+# same evidence (E-F8ACC718B9).
+[[fixes]]
+id = "web.hdr10plus-quality-label"
+commits = ["d837f17ab49d5f15b9b2a113e3060e6ddfdc82d9"]
+source = "crates/plurxd/src/web/player/projection-chrome.js"
+source_anchor = "function playbackQualitySentHdr10Plus(p){"
+test = "tests/web/player-dom.test.js"
+test_anchor = 'test("the quality control names HDR10+ from the grade and the attribute bound to its own evidence"'

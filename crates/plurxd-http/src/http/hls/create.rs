@@ -2780,7 +2780,12 @@ pub(super) fn legacy_trusted_review(
         && plurx_core::playback::file_can_convert_to_p81(file);
     let dual_layer_stays_dual_layer =
         !convert_dolby_vision && plurx_core::playback::dolby_vision_is_dual_layer(file);
-    let preserve_dolby_vision = asked_preserve_dolby_vision && !dual_layer_stays_dual_layer;
+    // An in-band-only source has no configuration record for a copy to hand
+    // over, so a legacy echo of "preserve" cannot be honoured: the copy would
+    // be tagged Dolby Vision over a stream no decoder was told to read as such.
+    let preserve_dolby_vision = asked_preserve_dolby_vision
+        && !dual_layer_stays_dual_layer
+        && !plurx_core::playback::dolby_vision_in_band_only(file);
     let mut notes = Vec::new();
     if asked_preserve_dolby_vision && !preserve_dolby_vision {
         // Says what was *decided*, not what will be delivered. Whether the
@@ -4133,7 +4138,20 @@ async fn resolve_plan_for_principal_with_local_evidence(
                         "quality_candidate_authority_unavailable".to_owned(),
                     )
                 } else {
-                    ApiError::Conflict(format!("candidate_{reason}"))
+                    // Typed, so a client can tell a stale candidate (for
+                    // example after this server's build changed) from other
+                    // conflicts and plan again instead of failing playback.
+                    let code = match reason {
+                        "identity_absent" => "candidate_identity_absent",
+                        "decoder_incompatible" => "candidate_decoder_incompatible",
+                        "recipe_unavailable" => "candidate_recipe_unavailable",
+                        _ => "candidate_encode_route_unavailable",
+                    };
+                    ApiError::typed(
+                        StatusCode::CONFLICT,
+                        code,
+                        "the requested quality candidate is not available here",
+                    )
                 }
             })?;
             candidate_route = Some(candidate.route);
@@ -10561,6 +10579,7 @@ mod source_copy_head_tests {
                 bl_compat_id: Some(compat),
                 el_present: Some(profile == 7),
                 rpu_present: Some(true),
+                in_band_only: false,
             },
             ..file()
         }

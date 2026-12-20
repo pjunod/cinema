@@ -101,13 +101,13 @@ RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/
 # The line below identifies the dependency stage of Dockerfile.media-runtime
 # (its base, Debian snapshot and package list included) that this image was
 # published from. A contract fails when that recipe changes without a pin.
-# dv-dependency-recipe-sha256: 05da081f7b7fcb63fa2065dea03b2ab9586677a31a8415f519f09ee7dc410c1c
-FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:d7fb5c7db1cb66ada62f23406a9c270c4bef52c92f606dd10eddf73b50e67a41 AS dv-processing-dependencies
+# dv-dependency-recipe-sha256: 9872101c8f80468c5e841938d57c8b4582ac8d0c4369aa8130f03ff2f420d280
+FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:b272a13b6e345c496cf9b3943eefdb11bf5cab99c6fc99bcc99d1508c1a3263e AS dv-processing-dependencies
 
 # These stages sit before runtime-assets so release packaging keeps them
 # (validation/release_dockerfile.py); they see no daemon source.
 FROM dv-processing-dependencies AS dv-processing-helpers
-ARG PLURX_DV_DEPENDENCY_INPUTS="sha256:181d53e0ec1c157b00a295357fa2154b7cfffeebb633b02f5947eaf7aac75f7f"
+ARG PLURX_DV_DEPENDENCY_INPUTS="sha256:dcade695d329d79557ee5af0ef3cb8d11bcf4f55fd6aff9e06bae8e656ae05d3"
 COPY vendor/dolby_vision /build-inputs/vendor/dolby_vision/
 COPY vendor/bitvec_helpers /build-inputs/vendor/bitvec_helpers/
 COPY tools/dv_processing /build-inputs/dv_processing
@@ -263,7 +263,7 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
     && /opt/playwright-venv/bin/python3 -m playwright install --with-deps chromium \
     # Debian's python3 (3.11) stays installed for the packages that depend on
     # it, but nothing in this image may reach it: scripts that name
-    # /usr/bin/python3 (install-sharing-host, prepare-linux-dolby-sdk's meson
+    # /usr/bin/python3 (uninstall-sharing-host, prepare-linux-dolby-sdk's meson
     # launcher, evaluation_isolation) and any job with a reset PATH get 3.12.
     # After the last apt step so no package install puts 3.11 back.
     && ln -sf /opt/python/bin/python3 /usr/bin/python3 \
@@ -319,6 +319,12 @@ COPY --from=build /plurxd.dwp /usr/local/bin/plurxd.dwp
 # that produced the on-disk state without installing Rust on the host.
 COPY --from=build /plurx-cluster-check /usr/local/bin/plurx-cluster-check
 COPY --from=build /plurx-cluster-check.dwp /usr/local/bin/plurx-cluster-check.dwp
+# Cinema's own Tailscale node for sharing from a container
+# (docs/features/SHARING-OWN-NODE.md): only the static tailscale and tailscaled
+# binaries from Tailscale's pinned multi-arch image. plurxd runs tailscaled
+# only while sharing is on, as this container's user, in userspace networking
+# mode: no host component and no added capability.
+COPY --from=tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4 /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
 # The DV helper bundle built above from this context's tools/dv_processing.
 # This stage owns the directory outright: a media base that still carries a
 # bundle of its own contributes no file to it. Each helper must then load

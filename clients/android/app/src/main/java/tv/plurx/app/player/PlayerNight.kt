@@ -243,24 +243,29 @@ private fun rememberNightNow(ticking: Boolean): Long {
  * room for them at a cover screen's width. Each option takes what the row
  * leaves beside the buttons, from [NightOptionWidth] down to a 48 dp target
  * ([nightOptionSlot]), so neither is ever squeezed out on a narrow cover.
+ * Where even 48 dp each would not leave room for all five buttons (a row
+ * under 376 dp across, as on an upright cover), the buttons leave out their
+ * ±30 s skips ([transportCompact]); without options the row does that only
+ * once the five buttons alone no longer fit.
  */
 @Composable
-internal fun ButtonsBetween(options: List<PlayerOption>, buttons: @Composable () -> Unit) {
-    if (options.isEmpty()) {
-        buttons()
-        return
-    }
+internal fun ButtonsBetween(options: List<PlayerOption>, buttons: @Composable (compact: Boolean) -> Unit) {
     val start = options.firstOrNull { it.label == "Bedside" }
     val end = options.firstOrNull { it.label == "Listen" }
-    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val slot = nightOptionSlot(maxWidth)
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        if (options.isEmpty()) {
+            buttons(transportCompact(maxWidth, sides = 0))
+            return@BoxWithConstraints
+        }
+        val compact = transportCompact(maxWidth, sides = 2)
+        val slot = nightOptionSlot(maxWidth, compact)
         androidx.compose.foundation.layout.Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             NightOptionButton(start, slot)
             androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
-            buttons()
+            buttons(compact)
             androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
             NightOptionButton(end, slot)
         }
@@ -268,8 +273,11 @@ internal fun ButtonsBetween(options: List<PlayerOption>, buttons: @Composable ()
 }
 
 /** Each option's width in a buttons row [width] wide: what the buttons leave, 48 to 64 dp. */
-internal fun nightOptionSlot(width: androidx.compose.ui.unit.Dp): androidx.compose.ui.unit.Dp =
-    ((width - transportButtonsWidth(1f)) / 2).coerceIn(DockTarget, NightOptionWidth)
+internal fun nightOptionSlot(
+    width: androidx.compose.ui.unit.Dp,
+    compact: Boolean = transportCompact(width, sides = 2),
+): androidx.compose.ui.unit.Dp =
+    ((width - transportButtonsWidth(1f, compact)) / 2).coerceIn(DockTarget, NightOptionWidth)
 
 /** Wide enough for "Bedside" under its icon at the label's size. */
 internal val NightOptionWidth = 64.dp

@@ -379,7 +379,7 @@ class DvHelperOwnershipTests(unittest.TestCase):
             media = (root / "Dockerfile.media-runtime").read_text(encoding="utf-8")
             for old, new in (("ARG DEBIAN_SNAPSHOT=20260928T000000Z\nARG TARGETARCH\nARG PLURX_DV_BUILD_JOBS",
                               "ARG DEBIAN_SNAPSHOT=20261001T000000Z\nARG TARGETARCH\nARG PLURX_DV_BUILD_JOBS"),
-                             ("libvulkan-dev glslang-dev", "libvulkan-dev libfoo-dev glslang-dev"),
+                             ("cmake libvulkan-dev", "cmake libvulkan-dev libfoo-dev"),
                              ("AS dv-processing-dependencies\n", "AS dv-processing-dependencies\nARG EXTRA=1\n")):
                 self.assertEqual(media.count(old), 1, old)
                 (root / "Dockerfile.media-runtime").write_text(media.replace(old, new), encoding="utf-8")
@@ -403,6 +403,27 @@ class DvHelperOwnershipTests(unittest.TestCase):
             pins[0][1], media_runtime.UNPUBLISHED,
             "the DV build dependencies are not published yet: run the publish media runtime workflow, "
             "copy the DV-Build-Dependencies index public and run scripts/media-runtime pin-dv-dependencies")
+
+    def test_libplacebo_links_the_pinned_shader_compiler(self):
+        # glslang older than 15.1 maps a Vulkan 1.4 target to SPIR-V 1.0 rules,
+        # so its optimizer rejects every shader and libplacebo silently ships
+        # unoptimized SPIR-V. The compiler is built from pinned sources only.
+        dependencies = instructions(stage(MEDIA_DOCKERFILE.read_text(encoding="utf-8"),
+                                          "dv-processing-dependencies"))
+        self.assertFalse([line for line in dependencies if re.search(r"\bglslang", line)],
+                         "the dependency stage must not install a distribution glslang")
+        fetcher = runpy.run_path(str(ROOT / "tools/dv_processing/fetch_renderer_sources.py"))
+        sources = {source["component"]: source for source in fetcher["SOURCES"]}
+        self.assertEqual(sources["glslang"]["revision"], "16.6.0")
+        for name in ("glslang", "SPIRV-Tools", "SPIRV-Headers"):
+            self.assertRegex(sources[name]["sha256"], r"^[0-9a-f]{64}$", name)
+        build = (ROOT / "tools/dv_processing/build-dependencies.sh").read_text(encoding="utf-8")
+        self.assertIn("-DENABLE_OPT=ON", build)
+        self.assertIn("-Dglslang=enabled", build)
+        self.assertIn("-Dprefer_static=true", build)
+        guard = 'grep -q "$root/glslang/lib/libSPIRV-Tools-opt.a" "$root/placebo-build/build.ninja"'
+        self.assertIn(guard, build)
+        self.assertLess(build.index("meson install -C \"$root/placebo-build\""), build.index(guard))
 
 
 if __name__ == "__main__":
