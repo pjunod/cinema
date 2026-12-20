@@ -1561,6 +1561,18 @@ pub struct MissingVideoCodecTag {
     pub probe_json: String,
 }
 
+/// One row the Dolby Vision packet-sample walk may read, with the probe
+/// publication (`scanned_at`) its promotion is fenced to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DvPacketSampleCandidate {
+    pub id: i64,
+    pub path: String,
+    pub size: i64,
+    pub mtime: i64,
+    pub scanned_at: i64,
+    pub probe_json: String,
+}
+
 /// One exact stored-probe snapshot eligible for the field-order backfill.
 ///
 /// The source identity fields fence the update against a concurrent rescan in
@@ -2825,6 +2837,11 @@ pub mod keys {
     pub const JOB_HDR10PLUS_FRAME_BACKFILL_DONE: &str = "jobs.hdr10plus_frame_backfilled";
     /// Node-local `<digest>:<id>` strictly-after cursor for that walk.
     pub const JOB_HDR10PLUS_FRAME_BACKFILL_CURSOR: &str = "jobs.hdr10plus_frame_backfill_cursor";
+    /// The leaf probe pipeline digest the Dolby Vision packet-sample walk
+    /// last completed for; the same rerun rule as the unsignalled-transfer walk.
+    pub const JOB_DV_PACKET_SAMPLE_BACKFILL_DONE: &str = "jobs.dv_packet_sample_backfilled";
+    /// Node-local `<digest>:<id>` strictly-after cursor for that walk.
+    pub const JOB_DV_PACKET_SAMPLE_BACKFILL_CURSOR: &str = "jobs.dv_packet_sample_backfill_cursor";
     /// Per-library permanent Profile 7 conversion policy, encoded as a JSON
     /// object from decimal library id to `off`, `manual`, or `auto`. Missing
     /// libraries are always off: an upgrade must never rewrite media by
@@ -4148,6 +4165,35 @@ pub trait MediaStore: Send + Sync + 'static {
     async fn set_file_hdr10plus(
         &self,
         candidate: &MissingVideoCodecTag,
+    ) -> Result<bool, StoreError>;
+    /// Rows that may be record-less in-band Dolby Vision: HEVC, 10-bit or
+    /// deeper (or of unknown depth), no Dolby Vision columns or label, a
+    /// stored probe that holds no `plurx_dv_packet_sample_v1` graft, strictly
+    /// after `after_id` in ascending id order. A coarse superset: the caller
+    /// applies `scan::probe::stored_document_may_carry_in_band_dolby_vision`.
+    async fn files_awaiting_dv_packet_sample(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<DvPacketSampleCandidate>, StoreError>;
+    /// Store a verified packet sample's promotion: graft it beside the
+    /// document's other grafts and write the Dolby Vision and frame columns.
+    /// Fenced to the candidate's source identity and probe publication
+    /// (`scanned_at`), to the document still holding no graft, and to the row
+    /// still carrying no Dolby Vision. Grafts written since the page was read
+    /// (levels, audio equivalence, encoding) do not fence it: they never
+    /// change the stream facts the promotion was derived from, and fencing on
+    /// them would let the walk's cursor pass the row for a whole digest.
+    ///
+    /// Writes `scanned_at` as an ordinary probe publication does: this is the
+    /// one backfill that re-classifies a row, so the promoted row gets the
+    /// title demand (`dv_title_jobs_probe_published`) a v3 rescan of the
+    /// same bytes would create.
+    async fn set_file_packet_sample_dolby_vision(
+        &self,
+        candidate: &DvPacketSampleCandidate,
+        promotion: &crate::scan::probe::PacketSamplePromotion,
+        scanned_at: i64,
     ) -> Result<bool, StoreError>;
     /// Dolby Vision titles with an HDR10 base, not already HDR10+, that have
     /// no generated-HDR10+ row for their current identity and `version`,
