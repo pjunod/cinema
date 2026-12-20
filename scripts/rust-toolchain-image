@@ -170,6 +170,7 @@ def forge():
     path = ROOT / "scripts" / "rust-gate-image"
     loader = importlib.machinery.SourceFileLoader("rust_gate_image", str(path))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.modules[module.__name__] = module
     loader.exec_module(module)
     return module
 
