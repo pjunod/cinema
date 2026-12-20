@@ -217,6 +217,22 @@ fn failed_rides() -> std::sync::MutexGuard<'static, BTreeMap<i64, SourceStamp>> 
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether a pass over `file` as it stands could carry the copy index: its
+/// container rides, and the last ride over this size and mtime did not fail.
+/// [`CopyRidePlan::for_pass`] decides for the pass itself; this answers the
+/// copy-index fill deciding whether to wait for one.
+pub(crate) fn may_ride(file: &MediaFile) -> bool {
+    rides_container(file)
+        && failed_rides().get(&file.id).is_none_or(|last| {
+            i64::try_from(last.size).ok() != Some(file.size) || last.mtime != file.mtime
+        })
+}
+
+#[cfg(test)]
+pub(crate) fn record_failed_ride_for_test(file_id: i64, stamp: SourceStamp) {
+    record_failed_ride(file_id, stamp);
+}
+
 fn record_failed_ride(file_id: i64, stamp: SourceStamp) {
     let mut failed = failed_rides();
     if failed.len() >= MAX_FAILED_RIDES && !failed.contains_key(&file_id) {

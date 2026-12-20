@@ -98,6 +98,12 @@ pub(crate) struct PendingSource {
 }
 
 impl PendingSource {
+    /// Only a row-less demand takes a pass's whole-title rows (a set that
+    /// holds playback's rows keeps them as its own), and only a pass that can
+    /// ride delivers any. Waiting otherwise delays the fill and saves no read.
+    pub(super) fn waits_for_pass(&self) -> bool {
+        self.set().is_none() && crate::copy_ride_along::may_ride(&self.file)
+    }
     fn set(&self) -> Option<&CopyObservationSet> {
         match &self.held {
             Held::Rows(set) => Some(set),
@@ -1171,7 +1177,7 @@ pub(super) fn publish_source<'a>(
         // A fill reads the source; so does a fragment-index build of it that
         // is already on its way here, and the copy index rides that pass. The
         // fill waits for the pass and covers only what it leaves.
-        if waits_for_idle {
+        if waits_for_idle && pending.waits_for_pass() {
             if let Some(busy) = build_in_flight(context, &source).await {
                 return busy;
             }

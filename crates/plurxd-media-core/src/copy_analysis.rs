@@ -701,6 +701,10 @@ pub struct CopyAnalysisRegistry {
     /// again and again sends one message, not one per start.
     asked: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
+/// How long a finished pass waits for room in the inbox before it drops its
+/// rows and publishes its own index.
+pub(crate) const PASS_DELIVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl Default for CopyAnalysisRegistry {
     fn default() -> Self {
         let (sender, receiver) = tokio::sync::mpsc::channel(2);
@@ -768,8 +772,11 @@ impl CopyAnalysisRegistry {
     /// Hand the worker the whole-title rows a content-analysis pass observed.
     /// The pass waits for room in the inbox while it holds its claim: the
     /// dispatcher is woken first and drains the inbox on every pass, so the
-    /// wait ends at its next one. `lost` ends it when the claim is lost;
-    /// false then, and nothing is lost but this read's rows.
+    /// wait ends at its next one. `lost` ends it when the claim is lost, and
+    /// [`PASS_DELIVERY_WAIT`] when no dispatcher drains (one runs only while
+    /// this node may execute index publication): false then, and nothing is
+    /// lost but this read's rows. The pass's own index publication follows
+    /// this call, so it must not wait on a drain that may never come.
     pub async fn deliver_pass(
         &self,
         observation: PassCopyObservation,
@@ -781,6 +788,10 @@ impl CopyAnalysisRegistry {
             biased;
             () = lost.cancelled() => false,
             sent = self.sender.send(message) => sent.is_ok(),
+            () = tokio::time::sleep(PASS_DELIVERY_WAIT) => {
+                tracing::debug!("no dispatcher drained the copy analysis inbox; the pass's rows are dropped");
+                false
+            }
         };
         if sent {
             crate::background_work::wake_fragment_analysis();

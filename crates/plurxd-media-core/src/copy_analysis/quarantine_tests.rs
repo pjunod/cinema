@@ -955,6 +955,112 @@ async fn a_demand_waits_for_its_sources_fragment_index_pass_instead_of_filling()
     );
 }
 
+/// The fill waits for a pass only when the pass can hand it rows: a row-less
+/// demand over a container that rides, whose last ride over this source did
+/// not fail. A set already holding a viewer's rows keeps them as its own and
+/// takes no pass rows, and a pass that cannot ride delivers none, so waiting
+/// for either only delayed the fill behind the library's index backlog.
+#[test]
+fn only_a_row_less_demand_a_pass_can_ride_waits_for_that_pass() {
+    fn demand_over(file: plurx_core::domain::MediaFile) -> super::work::PendingSource {
+        let mut source = source();
+        source.origin_node_id = NODE.into();
+        source.file_id = file.id;
+        let demand = CopyIndexDemand::local(
+            &local_viewer(7),
+            Arc::new(file),
+            NAMESPACE.into(),
+            source,
+            CopyRecipe {
+                video: plurx_core::transcode::CopyVideoOptions::new(false, false),
+                audio_index: None,
+                transcode_audio: false,
+                audio_delivery: None,
+            },
+        )
+        .expect("a local user's own playback");
+        let mut pending = PendingSources::default();
+        pending.fold(CopyAnalysisMessage::Demand(Box::new(demand)), NO_WAIT);
+        ready(&mut pending).pop().expect("the unit").1
+    }
+    let file = |id: i64, container: &str| {
+        let mut file = media_file();
+        file.id = id;
+        file.container = Some(container.into());
+        file
+    };
+
+    assert!(demand_over(file(9_101, "mkv")).waits_for_pass());
+    assert!(
+        !demand_over(file(9_102, "mpegts")).waits_for_pass(),
+        "a container the ride declines"
+    );
+
+    let failed = file(9_103, "mkv");
+    crate::copy_ride_along::record_failed_ride_for_test(
+        failed.id,
+        plurxd_media::subtitle_source_storage::SourceStamp {
+            size: u64::try_from(failed.size).expect("size"),
+            mtime: failed.mtime,
+            dev: None,
+            ino: None,
+        },
+    );
+    assert!(
+        !demand_over(failed.clone()).waits_for_pass(),
+        "the last ride over this source failed"
+    );
+    let mut changed = failed;
+    changed.mtime += 1;
+    assert!(
+        demand_over(changed).waits_for_pass(),
+        "another source identity is another question"
+    );
+
+    let init = muxer_init();
+    let all = rows(4, 4_500);
+    let mut viewer = PendingSources::default();
+    viewer.fold(viewer_range(&init, &all[..2], false), NO_WAIT);
+    let (_, held) = ready(&mut viewer).pop().expect("the unit");
+    assert!(
+        !held.waits_for_pass(),
+        "a viewer's partial rows take no pass rows"
+    );
+}
+
+/// A pass whose rows find the inbox full and no dispatcher draining it (one
+/// runs only while this node may execute index publication) gives up after
+/// [`super::PASS_DELIVERY_WAIT`]: its own index publication comes next and
+/// must not wait on a drain that may never come.
+#[tokio::test(start_paused = true)]
+async fn a_pass_drops_its_rows_rather_than_wait_on_an_undrained_inbox() {
+    let registry = CopyAnalysisRegistry::default();
+    let init = muxer_init();
+    let lost = tokio_util::sync::CancellationToken::new();
+    let observation = |rows| match pass_observation(&init, rows) {
+        CopyAnalysisMessage::Pass(pass) => *pass,
+        _ => unreachable!("a pass observation"),
+    };
+    assert!(
+        registry
+            .deliver_pass(observation(rows(4, 4_500)), &lost)
+            .await
+    );
+    assert!(
+        registry
+            .deliver_pass(observation(rows(4, 4_500)), &lost)
+            .await
+    );
+    let started = tokio::time::Instant::now();
+    assert!(
+        !registry
+            .deliver_pass(observation(rows(4, 4_500)), &lost)
+            .await,
+        "a full, undrained inbox"
+    );
+    assert_eq!(started.elapsed(), super::PASS_DELIVERY_WAIT);
+}
+
 /// The head decision of a demand, which holds no rows: nothing to build on a
 /// healthy head, the repair generation of a quarantined one adopted on the
 /// same condition as for a set, any other desire refused.
