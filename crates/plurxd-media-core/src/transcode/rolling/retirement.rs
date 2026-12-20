@@ -1314,8 +1314,18 @@ async fn own_rolling_retirement(
         let local_cleanup: Option<Result<(), String>> = None;
         let cleanup = match local_cleanup {
             Some(Err(error)) if error == "copy_range_settlement_unconfirmed" => {
-                // The range's owner retains the reservation when its join is unconfirmed.
-                return Err(error);
+                return Ok(retire_with_unconfirmed_local_range(
+                    &sessions,
+                    &active_session_count,
+                    &recent_marker_ambiguities,
+                    &store,
+                    &session_id,
+                    registered_key.as_deref(),
+                    &session,
+                    &settlement,
+                    &error,
+                )
+                .await);
             }
             Some(result) => result,
             None => {
@@ -1465,6 +1475,97 @@ async fn own_rolling_retirement(
             }
         }
     }
+}
+
+/// A local range whose run task unwound before it stored an outcome can never
+/// confirm its child's reap, so no retry of this retirement can succeed. Its
+/// files stay for boot cleanup, and the range's owner keeps the payload
+/// reservation. The session still leaves the live registry: a session that
+/// stayed there would be served and superseded again, and every later start
+/// of the same playback would join this failed settlement until restart.
+/// Its admissions stay charged until restart instead, as a keeper does for a
+/// child that may outlive its admission: fail closed on capacity, not on the
+/// viewer.
+#[allow(clippy::too_many_arguments)]
+async fn retire_with_unconfirmed_local_range(
+    sessions: &Mutex<HashMap<String, Arc<Session>>>,
+    active_session_count: &AtomicUsize,
+    recent_marker_ambiguities: &RecentMarkerAmbiguities,
+    store: &Arc<dyn Store>,
+    session_id: &str,
+    registered_key: Option<&str>,
+    session: &Arc<Session>,
+    settlement: &RollingRetirementSettlement,
+    error: &str,
+) -> bool {
+    tracing::error!(
+        target: "plurxd::transcode",
+        session = %session_log_id(session_id),
+        %error,
+        "a local copy range ended without a confirmed reap; its session retires with its admissions kept charged until restart"
+    );
+    // The Session owns its hardware and software permits; keeping one strong
+    // reference keeps them charged whatever else drops it.
+    std::mem::forget(Arc::clone(session));
+    let (removed, removed_key) = {
+        let mut registry = sessions.lock().await;
+        let exact_key = registry
+            .iter()
+            .find_map(|(id, registered)| Arc::ptr_eq(registered, session).then_some(id.clone()));
+        if let Some(exact_key) = exact_key.as_deref() {
+            remember_rolling_marker_ambiguity(recent_marker_ambiguities, session);
+            registry.remove(exact_key);
+            active_session_count.store(registry.len(), Relaxed);
+        }
+        (exact_key.is_some(), exact_key)
+    };
+    session.retirement_cleanup_finished.store(true, Release);
+    settlement.complete(Ok(removed));
+    let winning_cause = settlement.cause();
+    let settled_session_id = removed_key
+        .as_deref()
+        .or(registered_key)
+        .unwrap_or(session_id);
+    if registered_key.is_some() || removed {
+        emit_session_event_to_store(
+            Arc::clone(store),
+            settled_session_id,
+            session,
+            "session_end",
+            SessionEventFields {
+                reason: Some(winning_cause.as_ref()),
+                ..SessionEventFields::default()
+            },
+        )
+        .await;
+    }
+    removed
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn retire_with_unconfirmed_local_range_for_test(
+    sessions: &Mutex<HashMap<String, Arc<Session>>>,
+    active_session_count: &AtomicUsize,
+    recent_marker_ambiguities: &RecentMarkerAmbiguities,
+    store: &Arc<dyn Store>,
+    session_id: &str,
+    session: &Arc<Session>,
+) -> (bool, Option<Result<bool, String>>) {
+    let settlement = RollingRetirementSettlement::new("superseded");
+    let removed = retire_with_unconfirmed_local_range(
+        sessions,
+        active_session_count,
+        recent_marker_ambiguities,
+        store,
+        session_id,
+        Some(session_id),
+        session,
+        &settlement,
+        "copy_range_settlement_unconfirmed",
+    )
+    .await;
+    (removed, Some(settlement.wait().await))
 }
 
 #[allow(clippy::too_many_arguments)]

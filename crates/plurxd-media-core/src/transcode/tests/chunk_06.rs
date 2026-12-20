@@ -1783,6 +1783,60 @@
         assert!(!session.failed.load(Acquire));
     }
 
+    /// A local range whose run task unwound can never confirm its reap. Its
+    /// session still leaves the live registry, so later starts of the same
+    /// playback are not superseding (and joining) a failed retirement until
+    /// restart; its admissions stay charged instead.
+    #[tokio::test]
+    async fn an_unconfirmed_local_range_retires_its_session_and_keeps_admissions() {
+        use plurx_core::store::SqliteStore;
+
+        let root = crate::test_tempdir().expect("unconfirmed retirement root");
+        let scratch = root.path().join("scratch");
+        tokio::fs::create_dir_all(&scratch)
+            .await
+            .expect("create scratch");
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        let manager = TranscodeManager::new(
+            Arc::clone(&store),
+            root.path().join("manager"),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        let admissions = Admissions::new();
+        let session = watchdog_session(&scratch, None, false);
+        reserve_test_admissions(&session, &admissions);
+        manager
+            .sessions
+            .lock()
+            .await
+            .insert("unconfirmed".to_owned(), Arc::clone(&session));
+        manager.active_session_count.store(1, Relaxed);
+
+        let (removed, settled) =
+            crate::transcode::retirement::retire_with_unconfirmed_local_range_for_test(
+                &manager.sessions,
+                &manager.active_session_count,
+                &manager.recent_marker_ambiguities,
+                &store,
+                "unconfirmed",
+                &session,
+            )
+            .await;
+        assert!(removed, "the session leaves the live registry");
+        assert_eq!(settled, Some(Ok(true)), "the settlement completes, not fails");
+        assert!(manager.sessions.lock().await.is_empty());
+        assert_eq!(manager.active_session_count.load(Relaxed), 0);
+        assert!(session.retirement_cleanup_finished.load(Acquire));
+        drop(session);
+        assert_eq!(admissions.in_use(), 1, "hardware stays charged until restart");
+        assert_eq!(
+            admissions.software_in_use(),
+            2,
+            "software stays charged until restart"
+        );
+    }
+
     #[tokio::test]
     async fn bounded_retirement_cleanup_survives_caller_cancellation() {
         use plurx_core::store::SqliteStore;
