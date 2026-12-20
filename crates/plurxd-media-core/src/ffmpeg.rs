@@ -559,55 +559,9 @@ impl EncodedExecutable {
         &self,
     ) -> Result<plurx_core::adaptive_resources::runtime::finite_vod::SoftwareAvcExecutable, String>
     {
-        use plurx_core::source_identity::SourceIdentity;
-
-        // Seven bounded decimal fields fit in at most 146 bytes, including
-        // separators and the sign on the two signed timestamps.
-        if self.object_version.len() > 146 {
-            return Err("invalid cached executable object version".to_owned());
-        }
-        let mut fields = self.object_version.split(':');
-        let dev = fields
-            .next()
-            .ok_or("invalid cached executable object version")?
-            .parse::<u64>()
-            .map_err(|_| "invalid cached executable object version")?;
-        let ino = fields
-            .next()
-            .ok_or("invalid cached executable object version")?
-            .parse::<u64>()
-            .map_err(|_| "invalid cached executable object version")?;
-        let size = fields
-            .next()
-            .ok_or("invalid cached executable object version")?
-            .parse::<u64>()
-            .map_err(|_| "invalid cached executable object version")?;
-        let mtime = fields
-            .next()
-            .ok_or("invalid cached executable object version")?
-            .parse::<i64>()
-            .map_err(|_| "invalid cached executable object version")?;
-        let mtime_nsec = fields
-            .next()
-            .ok_or("invalid cached executable object version")?
-            .parse::<i64>()
-            .map_err(|_| "invalid cached executable object version")?;
-        let ctime = fields
-            .next()
-            .ok_or("invalid cached executable object version")?
-            .parse::<i64>()
-            .map_err(|_| "invalid cached executable object version")?;
-        let ctime_nsec = fields
-            .next()
-            .ok_or("invalid cached executable object version")?
-            .parse::<i64>()
-            .map_err(|_| "invalid cached executable object version")?;
-        if fields.next().is_some() {
-            return Err("invalid cached executable object version".to_owned());
-        }
-
         let identity =
-            SourceIdentity::from_fields(dev, ino, size, mtime, mtime_nsec, ctime, ctime_nsec);
+            plurx_core::source_identity::SourceIdentity::parse_fields(&self.object_version)
+                .ok_or("invalid cached executable object version")?;
         plurx_core::adaptive_resources::runtime::finite_vod::SoftwareAvcExecutable::new(
             self.path.clone(),
             identity,
@@ -1236,7 +1190,7 @@ async fn held_source_packet_probe(
     result
 }
 
-async fn brokered_packet_probe_output(
+pub(crate) async fn brokered_packet_probe_output(
     command: &mut tokio::process::Command,
     timeout: Duration,
     cap: usize,
@@ -3119,7 +3073,7 @@ pub(crate) async fn bounded_command_capture_cancellable(
 }
 
 async fn bounded_command_capture_descriptors_cancellable(
-    mut command: tokio::process::Command,
+    command: tokio::process::Command,
     timeout: Duration,
     max_bytes: u64,
     label: &'static str,
@@ -3130,8 +3084,93 @@ async fn bounded_command_capture_descriptors_cancellable(
         crate::producer_spawn::ArgumentProfile,
     )>,
 ) -> Result<BoundedCommandOutcome, String> {
+    capture(
+        command,
+        Deadline::Total(timeout),
+        max_bytes,
+        label,
+        cancel,
+        work,
+        descriptors,
+    )
+    .await
+    .map_err(CaptureStop::into_message)
+}
+
+/// When a bounded child is given up on.
+#[derive(Debug, Clone, Copy)]
+enum Deadline {
+    /// After this long, however it is doing.
+    Total(Duration),
+    /// After `stall` with no output, or after `ceiling` in all. A read of a
+    /// slow source that keeps delivering is let finish; one that delivers
+    /// nothing is stopped soon.
+    Progress { stall: Duration, ceiling: Duration },
+}
+
+/// Why a bounded child was stopped before it exited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CaptureStop {
+    /// It stopped delivering output, or overran its time: what a source on
+    /// saturated storage looks like.
+    Starved(String),
+    /// It could not start, was cancelled, or its output could not be kept.
+    Failed(String),
+}
+
+impl CaptureStop {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Starved(why) | Self::Failed(why) => why,
+        }
+    }
+}
+
+/// [`bounded_command_output_cancellable`] with a progress deadline: the child
+/// is stopped after `stall` with no output on stdout or stderr, or after
+/// `ceiling` in all, and a stop says which kind it was.
+pub(crate) async fn bounded_command_output_progressing(
+    command: tokio::process::Command,
+    stall: Duration,
+    ceiling: Duration,
+    max_bytes: u64,
+    label: &'static str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    work: crate::process_control::ChildWork,
+) -> Result<BoundedOutput, CaptureStop> {
+    let outcome = capture(
+        command,
+        Deadline::Progress { stall, ceiling },
+        max_bytes,
+        label,
+        cancel,
+        work,
+        None,
+    )
+    .await?;
+    if !outcome.status.success() {
+        return Err(CaptureStop::Failed(format!(
+            "{label} exited {}",
+            outcome.status
+        )));
+    }
+    outcome.output.map_err(CaptureStop::Failed)
+}
+
+async fn capture(
+    mut command: tokio::process::Command,
+    deadline: Deadline,
+    max_bytes: u64,
+    label: &'static str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    work: crate::process_control::ChildWork,
+    descriptors: Option<(
+        crate::producer_spawn::Descriptors,
+        crate::producer_spawn::ArgumentProfile,
+    )>,
+) -> Result<BoundedCommandOutcome, CaptureStop> {
     if cancel.is_some_and(|token| token.is_cancelled()) {
-        return Err(format!("{label} cancelled"));
+        return Err(CaptureStop::Failed(format!("{label} cancelled")));
     }
     command
         .stdin(std::process::Stdio::null())
@@ -3142,7 +3181,9 @@ async fn bounded_command_capture_descriptors_cancellable(
     // empty plan must never hide it. Untagged bounded helpers own only stdio.
     let legacy = plurx_core::process::source_lifetime::has_descriptor_handoff(command.as_std());
     if legacy && descriptors.is_some() {
-        return Err("explicit probe descriptors cannot hide a legacy handoff".into());
+        return Err(CaptureStop::Failed(
+            "explicit probe descriptors cannot hide a legacy handoff".into(),
+        ));
     }
     let manifest = if legacy {
         None
@@ -3155,7 +3196,7 @@ async fn bounded_command_capture_descriptors_cancellable(
                     crate::producer_spawn::ChildStdios::CAPTURED,
                     profile,
                 )
-                .map_err(|error| error.to_string())?
+                .map_err(|error| CaptureStop::Failed(error.to_string()))?
         })
     };
     let mut child = match &manifest {
@@ -3164,22 +3205,24 @@ async fn bounded_command_capture_descriptors_cancellable(
         }),
         None => plurx_core::process::spawn_job_reaped(&mut command, work),
     }
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| CaptureStop::Failed(error.to_string()))?;
     drop((command, manifest));
     let stdout = child
         .take_stdout()
-        .ok_or_else(|| format!("{label} has no stdout"))?;
+        .ok_or_else(|| CaptureStop::Failed(format!("{label} has no stdout")))?;
     let stderr = child
         .take_stderr()
-        .ok_or_else(|| format!("{label} has no stderr"))?;
+        .ok_or_else(|| CaptureStop::Failed(format!("{label} has no stderr")))?;
+    // Bytes the child has written on either pipe: its progress.
+    let delivered = std::sync::atomic::AtomicU64::new(0);
     let stopped = {
         let collect = async {
             let (stdout, stderr, status) = tokio::join!(
-                read_bounded_with_limit(stdout, max_bytes, label),
-                read_bounded_with_limit(stderr, max_bytes, label),
+                read_bounded_counting(stdout, max_bytes, label, &delivered),
+                read_bounded_counting(stderr, max_bytes, label, &delivered),
                 child.wait()
             );
-            let status = status.map_err(|e| e.to_string())?;
+            let status = status.map_err(|e| CaptureStop::Failed(e.to_string()))?;
             Ok(BoundedCommandOutcome {
                 status,
                 output: stdout.and_then(|stdout| {
@@ -3196,21 +3239,180 @@ async fn bounded_command_capture_descriptors_cancellable(
         tokio::pin!(collect);
         tokio::select! {
             result = &mut collect => return result,
-            () = tokio::time::sleep(timeout) => format!("{label} timed out after {} seconds", timeout.as_secs()),
-            () = async { match cancel { Some(token) => token.cancelled().await, None => std::future::pending().await } } => format!("{label} cancelled"),
+            stop = overrun(deadline, &delivered, label) => stop,
+            () = async { match cancel { Some(token) => token.cancelled().await, None => std::future::pending().await } } => CaptureStop::Failed(format!("{label} cancelled")),
         }
     };
     // Keep the caller's admission alive until the child is reaped.
-    child
-        .kill()
-        .await
-        .map_err(|error| format!("{stopped}; waiting for child: {error}"))?;
+    child.kill().await.map_err(|error| {
+        CaptureStop::Failed(format!(
+            "{}; waiting for child: {error}",
+            stopped.clone().into_message()
+        ))
+    })?;
     Err(stopped)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 async fn read_bounded(input: impl AsyncRead + Unpin) -> Result<Vec<u8>, String> {
     read_bounded_with_limit(input, ENGINE_PROBE_MAX_BYTES, "engine probe").await
+}
+
+/// Resolves when `deadline` is overrun: at once for a total deadline's
+/// time, or when nothing was delivered for the stall time (checked four
+/// times a stall, so a stop comes within 1.25 stalls of the last byte).
+async fn overrun(
+    deadline: Deadline,
+    delivered: &std::sync::atomic::AtomicU64,
+    label: &'static str,
+) -> CaptureStop {
+    match deadline {
+        Deadline::Total(timeout) => {
+            tokio::time::sleep(timeout).await;
+            CaptureStop::Starved(format!(
+                "{label} timed out after {} seconds",
+                timeout.as_secs()
+            ))
+        }
+        Deadline::Progress { stall, ceiling } => {
+            match quiet_while_running(stall, Some(ceiling), delivered).await {
+                Quiet::Stalled => CaptureStop::Starved(format!(
+                    "{label} stalled: no output for {} seconds",
+                    stall.as_secs()
+                )),
+                Quiet::Ceiling => CaptureStop::Starved(format!(
+                    "{label} overran its ceiling of {} seconds",
+                    ceiling.as_secs()
+                )),
+            }
+        }
+    }
+}
+
+/// How a running read ran out of time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Quiet {
+    /// Nothing was delivered for the stall time.
+    Stalled,
+    /// It ran for its whole ceiling.
+    Ceiling,
+}
+
+/// Resolves when a read has run `stall` with nothing added to `delivered`,
+/// or `ceiling` in all, counting only time it was let run.
+///
+/// A source scan's owner pauses it when playback or pacing needs the disk
+/// (`source_probe::run_source_admitted_probe`): its child is stopped, or its
+/// input holds back reads, so it delivers nothing. That silence is the
+/// owner's doing, not the disk's, and must not read as a starved disk. Only
+/// a stretch between two looks at the owner, in which it neither asked for
+/// a pause nor paused and resumed, counts. Outside an owner's scope every
+/// stretch counts.
+pub(crate) async fn quiet_while_running(
+    stall: Duration,
+    ceiling: Option<Duration>,
+    delivered: &std::sync::atomic::AtomicU64,
+) -> Quiet {
+    let mut clock = RunningClock::new();
+    let tick = stall / 4;
+    let mut seen = delivered.load(std::sync::atomic::Ordering::Relaxed);
+    let mut quiet_from = clock.advance();
+    loop {
+        tokio::time::sleep(tick).await;
+        let running = clock.advance();
+        let now = delivered.load(std::sync::atomic::Ordering::Relaxed);
+        if now != seen {
+            seen = now;
+            quiet_from = running;
+        } else if running.saturating_sub(quiet_from) >= stall {
+            return Quiet::Stalled;
+        }
+        if ceiling.is_some_and(|ceiling| running >= ceiling) {
+            return Quiet::Ceiling;
+        }
+    }
+}
+
+/// The time a read in a source owner's scope has been let run: wall time
+/// less every stretch the owner spent asking for, or in, a pause.
+struct RunningClock {
+    owner: Option<plurx_core::process::bounded::SourcePauseController>,
+    at: tokio::time::Instant,
+    revision: u64,
+    running: bool,
+    total: Duration,
+}
+
+impl RunningClock {
+    fn new() -> Self {
+        let owner = plurx_core::process::bounded::source_pause_controller();
+        let (revision, running) = Self::look(owner.as_ref());
+        Self {
+            owner,
+            at: tokio::time::Instant::now(),
+            revision,
+            running,
+            total: Duration::ZERO,
+        }
+    }
+
+    fn look(owner: Option<&plurx_core::process::bounded::SourcePauseController>) -> (u64, bool) {
+        owner.map_or((0, true), |owner| {
+            let seen = owner.observation();
+            (
+                seen.revision,
+                seen.phase == plurx_core::process::bounded::SourcePausePhase::Running,
+            )
+        })
+    }
+
+    /// Count the stretch since the last look if the owner let the read run
+    /// throughout it: running at both ends, with no pause asked in between
+    /// (each request is a new revision). Returns the running total.
+    fn advance(&mut self) -> Duration {
+        let at = tokio::time::Instant::now();
+        let (revision, running) = Self::look(self.owner.as_ref());
+        if self.running && running && revision == self.revision {
+            self.total = self.total.saturating_add(at.duration_since(self.at));
+        }
+        (self.at, self.revision, self.running) = (at, revision, running);
+        self.total
+    }
+}
+
+/// [`read_bounded_with_limit`], adding every byte read to `delivered`.
+///
+/// Reads straight into the output's spare capacity. A read buffer held
+/// across the `.await` would live in this future, and so in every bounded
+/// command's future and its callers': a 64 KiB array here overflowed an
+/// 8 MiB worker stack in debug builds.
+async fn read_bounded_counting(
+    input: impl AsyncRead + Unpin,
+    max_bytes: u64,
+    label: &'static str,
+    delivered: &std::sync::atomic::AtomicU64,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut input = input.take(max_bytes + 1);
+    loop {
+        bytes.reserve(8 * 1024);
+        let read = input
+            .read_buf(&mut bytes)
+            .await
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        delivered.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    if bytes.len() as u64 > max_bytes {
+        // Name the bound. The last time this fired it read as "could not probe
+        // ffmpeg", which sent three people looking for a missing binary.
+        return Err(format!(
+            "{label} exceeded its output bound of {max_bytes} bytes"
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Digests of engine objects keyed by path and the cheap object version

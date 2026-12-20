@@ -105,6 +105,7 @@ mod tests {
                 bl_compat_id: Some(0),
                 el_present: Some(false),
                 rpu_present: Some(true),
+                in_band_only: false,
             },
             bitrate: None,
             audio_streams: vec![],

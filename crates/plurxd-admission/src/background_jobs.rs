@@ -1964,6 +1964,31 @@ impl JobFence {
         Ok(published)
     }
 
+    /// Record a title's generated HDR10+ (or its verdict) and complete the
+    /// job, only while this claim still holds it.
+    pub async fn publish_hdr10plus_generation(
+        &self,
+        generation: &plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration,
+    ) -> Result<bool, StoreError> {
+        let mut state = self.0.state.lock().await;
+        if !self.may_publish() || !self.0.authority.may_execute_job(self.0.kind).await {
+            return Ok(false);
+        }
+        let Some(token) = state.token.clone() else {
+            return Ok(false);
+        };
+        let published = self
+            .0
+            .store
+            .publish_hdr10plus_generation_job(token.clone(), generation, unix_ms()?)
+            .await?;
+        if published {
+            state.logical_closed |= original_claim_binding(&token) == self.0.claim_binding;
+            state.token = None;
+        }
+        Ok(published)
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub async fn publish_audio_equivalence(
         &self,
@@ -2246,7 +2271,7 @@ impl JobFence {
     }
 
     #[cfg(unix)]
-    pub async fn publish_split_truehd(
+    pub async fn publish_soundtrack(
         &self,
         source_object_version: &str,
         demand_key: &str,
@@ -2255,10 +2280,13 @@ impl JobFence {
         use plurx_core::store::background_jobs::JobKind;
         let mut state = self.0.state.lock().await;
         let kind = self.0.kind;
-        if kind != JobKind::SplitTrueHdPrepare
-            || !self.0.authority.may_execute_job(kind).await
-            || !self.may_publish()
-        {
+        use plurx_core::store::background_jobs::SoundtrackProof;
+        let proof = match kind {
+            JobKind::SplitTrueHdPrepare => SoundtrackProof::TrueHd,
+            JobKind::AudioPacketPrepare => SoundtrackProof::Packets,
+            _ => return Ok(false),
+        };
+        if !self.0.authority.may_execute_job(kind).await || !self.may_publish() {
             metrics::event(kind, Event::FencedPublication);
             return Ok(false);
         }
@@ -2268,7 +2296,8 @@ impl JobFence {
         let publish = || async {
             self.0
                 .store
-                .publish_split_truehd(
+                .publish_soundtrack(
+                    proof,
                     &token,
                     source_object_version,
                     demand_key,

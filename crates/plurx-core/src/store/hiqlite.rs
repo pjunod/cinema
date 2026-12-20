@@ -2560,6 +2560,8 @@ impl HiqliteAuthStore {
         store.install_source_leases_schema(None, true).await?;
         store.install_background_job_dispatch(None).await?;
         store.install_dvr_recording_airing_index(None).await?;
+        store.install_subtitle_translation_indexes(None).await?;
+        store.install_waiter_consumer_index(None).await?;
         Ok(store)
     }
 
@@ -2801,7 +2803,9 @@ impl HiqliteAuthStore {
                     self.install_later_run_indexes(admission).await?;
                     self.install_source_leases_schema(admission, false).await?;
                     self.install_background_job_dispatch(admission).await?;
-                    return self.install_dvr_recording_airing_index(admission).await;
+                    self.install_dvr_recording_airing_index(admission).await?;
+                    self.install_subtitle_translation_indexes(admission).await?;
+                    return self.install_waiter_consumer_index(admission).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
                     let now = self.now()?;
@@ -5987,6 +5991,101 @@ impl HiqliteAuthStore {
         installed?;
         Err(StoreError::Migration(
             "DVR recording airing index install did not settle".into(),
+        ))
+    }
+
+    async fn subtitle_translation_index_count(&self) -> Result<i64, StoreError> {
+        let [live, jobs] = super::subtitle_translation_indexes::INDEXES;
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the indexes must be installed.
+            .query_consistent_map::<CountRow, _>(
+                "subtitle_translation_index_count",
+                "SELECT count(*) AS count FROM sqlite_master WHERE type='index' AND sql IN ($1,$2)",
+                params!(live, jobs),
+            )
+            .await?;
+        Ok(rows.first().map_or(0, |row| row.count))
+    }
+
+    /// The subtitle scheduling indexes standalone SQLite adds as v163 and
+    /// v164. Indexes change no rows and no query names them, so a voter that
+    /// has not installed them reads the same results, only more slowly.
+    async fn install_subtitle_translation_indexes(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        let wanted = super::subtitle_translation_indexes::INDEXES.len() as i64;
+        admit_schema_migration(admission)?;
+        if self.subtitle_translation_index_count().await? == wanted {
+            return Ok(());
+        }
+        // A half-installed pair, or an index of the same name with other text,
+        // is replaced in the same transaction.
+        let statements = [
+            "DROP INDEX IF EXISTS live_subtitle_translation_operations",
+            "DROP INDEX IF EXISTS background_jobs_subtitle_operation",
+        ]
+        .into_iter()
+        .chain(super::subtitle_translation_indexes::INDEXES)
+        .map(|sql| validate_sql(sql).map(|()| (sql, params!())))
+        .collect::<Result<Vec<_>, _>>()?;
+        admit_schema_migration(admission)?;
+        let installed = self.schema_migration_transaction(statements).await;
+        if self.subtitle_translation_index_count().await? == wanted {
+            return Ok(());
+        }
+        installed?;
+        Err(StoreError::Migration(
+            "subtitle translation indexes install did not settle".into(),
+        ))
+    }
+
+    async fn has_waiter_consumer_index(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the index must be installed.
+            .query_consistent_map::<CountRow, _>(
+                "has_waiter_consumer_index",
+                "SELECT count(*) AS count FROM sqlite_master WHERE type='index' AND sql=$1",
+                params!(super::background_job_waiter_indexes::CONSUMER_INDEX),
+            )
+            .await?;
+        Ok(matches!(rows.as_slice(), [row] if row.count == 1))
+    }
+
+    /// The waiter consumer index standalone SQLite adds as v165. An index
+    /// changes no rows and no query names it, so a voter that has not
+    /// installed it reads the same results, only more slowly.
+    async fn install_waiter_consumer_index(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_waiter_consumer_index().await? {
+            return Ok(());
+        }
+        // An index of the same name with other text is replaced in the same
+        // transaction.
+        let drop = format!(
+            "DROP INDEX IF EXISTS {}",
+            super::background_job_waiter_indexes::CONSUMER_INDEX_NAME
+        );
+        let statements = [
+            drop.as_str(),
+            super::background_job_waiter_indexes::CONSUMER_INDEX,
+        ]
+        .into_iter()
+        .map(|sql| validate_sql(sql).map(|()| (sql.to_owned(), params!())))
+        .collect::<Result<Vec<_>, _>>()?;
+        admit_schema_migration(admission)?;
+        let installed = self.schema_migration_transaction(statements).await;
+        if self.has_waiter_consumer_index().await? {
+            return Ok(());
+        }
+        installed?;
+        Err(StoreError::Migration(
+            "waiter consumer index install did not settle".into(),
         ))
     }
 

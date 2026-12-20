@@ -2768,12 +2768,23 @@ async function prepareBrowser(driver, token) {
   // `play` and `CAPS_Q` live in decode-tiers.js, ten rows before the watch
   // presentation declares the bindings that play() reads. A shaped proxy can
   // still be delivering those later rows after the early functions exist.
+  // The initial authenticated route can also finish after document load and
+  // close a player that the benchmark has already started.
   try {
-    await waitFor(() => driver.eval("document.readyState === 'complete' && typeof play === 'function' && typeof CAPS_Q === 'string' && typeof watchPrepare === 'function' && typeof render === 'function'"), 30_000, "complete player code");
+    await waitFor(() => driver.eval(`(() => {
+      const main = document.getElementById('main');
+      return document.readyState === 'complete' && typeof play === 'function'
+        && typeof CAPS_Q === 'string' && typeof watchPrepare === 'function'
+        && typeof render === 'function' && typeof ME !== 'undefined' && !!ME
+        && main?.dataset.page === 'home' && main.dataset.phase === 'settled'
+        && !main.dataset.pageFailure;
+    })()`), 30_000, "authenticated home and complete player code");
   } catch (error) {
     const state = await driver.eval(`({ready:document.readyState,
       play:typeof play,caps:typeof CAPS_Q,prepare:typeof watchPrepare,
-      render:typeof render,scripts:document.scripts.length})`).catch(() => null);
+      render:typeof render,scripts:document.scripts.length,
+      page:document.getElementById('main')?.dataset.page,
+      phase:document.getElementById('main')?.dataset.phase})`).catch(() => null);
     throw new Error(`${error.message}; browser state ${JSON.stringify(state)}`);
   }
   return driver.eval(`({browser:browserLabel(),user_agent:navigator.userAgent,caps:PLAY_CAPS,caps_q:CAPS_Q,
@@ -6194,6 +6205,7 @@ module.exports = {
   normalizeTrace,
   observeShapedCliff,
   parseApiJson,
+  prepareBrowser,
   parseNetworkProfile,
   requireSupportedRunProfile,
   playbackServerConfig,

@@ -108,6 +108,7 @@ pub use access_tokens::AccessTokenStore;
 pub(crate) mod analysis_history_sweep;
 pub(crate) mod apply_indexes;
 mod background_job_dispatch;
+mod background_job_waiter_indexes;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
@@ -320,6 +321,7 @@ pub mod dv_refit_jobs;
 pub mod dv_title_jobs;
 mod dv_title_jobs_schema;
 mod fragment_publication;
+mod hdr10plus_generation_jobs;
 mod library_annotations_schema;
 mod library_curation_schema;
 pub mod offline_claim;
@@ -337,6 +339,7 @@ pub(crate) mod storage_domain_pending_api;
 mod subtitle_managed_schema;
 pub mod subtitle_text_translation;
 mod subtitle_text_translation_schema;
+mod subtitle_translation_indexes;
 mod subtitle_translation_schema;
 mod subtitle_translation_tracks;
 pub mod watched_drain;
@@ -1506,10 +1509,11 @@ pub use fragment_index_cluster::{
 pub use publication::{PublicationFence, PublicationStore};
 pub use sqlite::{prometheus_sqlite_health, SqliteStore, SQLITE_SCHEMA_VERSION};
 pub(crate) use sqlite::{
-    PRE_PROMOTION_NATIVE_AUTHORITY_VERSION, PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION,
-    PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION, PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION,
-    PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION, PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION,
-    PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION, PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
+    NATIVE_AUTHORITY_VERSION, PRE_PROMOTION_NATIVE_AUTHORITY_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION, PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION, PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION, PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
 };
 
 use async_trait::async_trait;

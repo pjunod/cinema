@@ -74,10 +74,10 @@ voter_hosts = ["lab6", "lab4", "media1"]
 # this repository checks that the label stays ephemeral and unrostered.
 # `ci-nonvoter-store` keeps the build and schema lineage. The
 # legacy `ci-store` rows below record the previously advertised labels on
-# `lab1`, `lab5` and `lab2`. Store workflows now request `ci-nonvoter-store`;
+# `lab1`, `lab5` and the retired `lab2`. Store workflows now request `ci-nonvoter-store`;
 # legacy labels grant no eligibility for that alias. Record its two physical
 # nonvoter carriers only after actual registration and Store qualification.
-# See `gha-lab2-android-01` below for what a false eligibility claim cost.
+# See the retired lab2 entry below for what a false eligibility claim cost.
 host_exclusive_labels = ["ci-nonvoter-store", "ci-topology", "ci-nonvoter-release-amd64"]
 
 # CI Fleet registers a runner with this exact label for one approved attempt
@@ -167,6 +167,19 @@ labels = ["maintenance-lab1-exclusive"]
 
 # Release carriers are capacity-one workers on independent nonvoters. Keep
 # the publishing role separate from general and heavy-test eligibility.
+#
+# Until 2026-12-18 lab1 was the only carrier, under the rule "a release image
+# must not change build host with queue order". The rule protected nothing:
+# every publisher builds only from the repository and forge secrets, publishes
+# by immutable digest and refuses to reuse a version, and the APT package is
+# built twice in pinned-snapshot containers and compared byte for byte (its
+# attach job still refuses a reused version with different bytes). It cost
+# releases instead: lab1's outages stalled them for a week in late November
+# and stalled Cinema Player 0.5.16-1 six hours (run 16914). Keep two or more
+# carriers. A carrier needs the disk an image build takes, so a host joins by
+# its own row here, not by being in the heavy pool (x1e's live registration
+# advertises the heavy label on a 13 GB root disk). jump1 is also the SSH jump
+# host; heavy and release jobs run host mode there, as they do on lab1.
 [[runners]]
 name = "gha-lab1-plurx-heavy-01"
 host = "lab1"
@@ -187,10 +200,16 @@ labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-s
 # `lab1`'s same 20 GiB `plurx-heavy.slice` with -01, so it added no independent
 # host capacity. The stopped registration and its cache are retained.
 
-# --- lab2: Incus guest host, non-voter --------------------------------------
-# A `ci-store` slot, and the entry to read before adding or removing one.
+# --- lab2: retired from CI 2026-12-19; dedicated Forgejo host ---------------
+# lab2 became the Forgejo host (effort E-DB38C1F13D) and left the Incus cluster
+# and the Firecracker fleet. Its two Incus VM runners were deleted with it:
+# gha-lab2-android-01 (android-kvm, ci-store, ci-nonvoter-store) and
+# gha-lab2-android-02 (android-kvm; already out of CI eligibility since
+# 2026-11-13, when registration 63 advertised 20 GiB in a ~10 GiB guest).
+# Their rows are gone; the history below stays because it is the entry to read
+# before adding or removing a Store slot.
 #
-# It carried the label earlier on 2026-09-02 and failed `replicated Store
+# gha-lab2-android-01 carried the `ci-store` label earlier on 2026-09-02 and failed `replicated Store
 # contracts (legacy)` three runs in a row — 2840, 2842 and 2845 — about twelve
 # seconds into each job, before compiling anything:
 #
@@ -217,28 +236,11 @@ labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-s
 # passes on it.** An ownership fix, a successful write probe and a convincing
 # explanation are not together evidence that a 27-minute three-voter hiqlite
 # test will run here. One green run of that test is.
-[[runners]]
-name = "gha-lab2-android-01"
-host = "lab2"
-os = "Linux"
-arch = "X64"
-labels = ["lab", "incus", "ubuntu-24.04", "android-kvm", "ci-store", "ci-nonvoter-store"]
-
-[[runners]]
-name = "gha-lab2-android-02"
-host = "lab2"
-os = "Linux"
-arch = "X64"
-labels = ["lab", "incus", "ubuntu-24.04", "android-kvm"]
-
-# Retired from CI eligibility 2026-11-13: Forgejo registration 63's service
-# advertised 20 GiB inside the Android guest, whose actual memory is about
-# 10 GiB. The stopped registration, cache, and Android runner remain intact.
 
 # --- lab5 (`asus` in the ansible inventory): baremetal, non-voter ---------
 # lab5 is not a plurx voter (it is absent from `voter_hosts`; this header
 # called it "active voter" until 2026-11-11, which was wrong). Do not place
-# uncapped SDK builds here; nightly media jobs use lab1/lab2 VMs.
+# uncapped SDK builds here; nightly media jobs use lab1 VMs (lab2 retired 2026-12-19).
 #
 # `gha-lab5-plurx-compile-01` was the second carrier of the nonvoter compile
 # pool (`ci-nonvoter-compile-amd64`). That pool runs only the jobs whose
