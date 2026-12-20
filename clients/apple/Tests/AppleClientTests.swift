@@ -5154,7 +5154,8 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(settings.contains("optionMenu(.settings)"))
         XCTAssertTrue(settings.contains("autoplaySettingsButton"))
         let menuStart = try XCTUnwrap(playerSource.range(of: "private struct PlayerOptionMenuControl"))
-        let menu = String(playerSource[menuStart.lowerBound...])
+        let menuEnd = try XCTUnwrap(playerSource.range(of: "\n}\n#endif", range: menuStart.upperBound..<playerSource.endIndex))
+        let menu = String(playerSource[menuStart.lowerBound..<menuEnd.lowerBound])
         XCTAssertTrue(menu.contains("case .settings:\n            Image(systemName: \"gearshape.fill\")"))
         XCTAssertTrue(menu.contains("optionMenuPanel(\"Playback settings\") {\n                PlayerAutoplaySettingButton"))
     }

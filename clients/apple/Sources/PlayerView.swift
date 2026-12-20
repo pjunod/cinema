@@ -3256,18 +3256,17 @@ struct PlayerView: View {
         #endif
     }
 
+    #if os(tvOS)
+    // The More sheet's settings. The touch menu builds its own, which also
+    // close the menu (PlayerOptionMenuControl, `.settings`).
     private var retainOutputButton: some View {
         PlayerRetainOutputSetting(controller: controller, revealControls: revealControls)
     }
 
     private var autoplaySettingsButton: some View {
-        PlayerAutoplaySettingButton(model: model) {
-            #if os(iOS)
-            dismissOptionMenu()
-            #endif
-            revealControls()
-        }
+        PlayerAutoplaySettingButton(model: model, afterChange: revealControls)
     }
+    #endif
 
     #if os(tvOS)
     /// An icon and a word, for the labelled player pills.
@@ -3752,7 +3751,9 @@ private struct PlayerTransportButton: View {
         case .back30:
             Seek(seconds: -30, arrows: 3, text: "30", label: "Back 30 seconds",
                  identifier: "player-skip-back-30", control: .skipBack30)
-        case .back10, .playPause:
+        case .playPause:
+            preconditionFailure("play/pause is not a seek")
+        case .back10:
             Seek(seconds: -10, arrows: 2, text: "10", label: "Back 10 seconds",
                  identifier: "player-skip-back", control: .skipBack)
         case .forward10:

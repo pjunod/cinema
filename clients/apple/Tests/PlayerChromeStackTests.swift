@@ -39,20 +39,23 @@ final class PlayerChromeStackTests: XCTestCase {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.frame = scene.coordinateSpace.bounds
-        window.rootViewController = controller
         defer {
             window.isHidden = true
             window.rootViewController = nil
         }
 
+        // Installing the controller is inside the measurement, so no part of
+        // the first graph update happens before it.
         let used = MainThreadStack.highWater {
+            window.rootViewController = controller
             window.makeKeyAndVisible()
             controller.view.layoutIfNeeded()
         }
 
-        // Drawing any SwiftUI hierarchy reaches well past 16 KiB, so a smaller
-        // reading means the measurement itself failed.
-        XCTAssertGreaterThan(used, 16 * 1024)
+        // The scan starts 32 KiB below this frame, and drawing the player even
+        // without its chrome reached ~190 KiB when this was written, so a
+        // reading under 128 KiB means the first frame was not measured.
+        XCTAssertGreaterThan(used, 128 * 1024, "the first frame was not measured")
         XCTAssertLessThan(
             used, Self.budget,
             "the player's first frame used \(used / 1024) KiB of main-thread stack"
