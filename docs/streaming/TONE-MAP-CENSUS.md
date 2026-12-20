@@ -21,6 +21,11 @@ It changes nothing. Selection, the boot gate and its fixture, and every
 production filter string on every node stay as they are; the argv goldens do
 not move.
 
+*Since 2026-12-19* the boot probe also runs a neutral check on every GPU
+candidate ([TONE-MAP-NEUTRAL-GATE.md](TONE-MAP-NEUTRAL-GATE.md)), so a
+graph that is visibly darker than the CPU chain is no longer selected. The
+census still measures the differences that check allows.
+
 ## What it measures
 
 **Signal.** Authored by the census in Rust as real SMPTE ST 2084 code values in
