@@ -1826,7 +1826,9 @@ best-effort read. A client sending `v: 3` knows something the server does not,
 and reading its fields as if they meant what v2's mean is how a device is
 handed a stream it never claimed. Inside: `video[]` (per codec: `profiles`,
 `max_height`, `max_bitrate_bps`, `present[]` of `sdr`/`pq`/`hlg`,
-`dv_profiles`), `audio[]`, `containers[]`, `transports[]`, `dv_transport`,
+`dv_profiles`, and optionally `packaging[]` of `{container, track}` naming
+where the client reads that codec from; a file packaged any other way is
+transcoded), `audio[]`, `containers[]`, `transports[]`, `dv_transport`,
 `progressive_hevc_sample_entries`, `hls_hevc_sample_entries`,
 `display: {hdr, dolby_vision, max_nits}`,
 `learned_limits[]`, `max_height`.

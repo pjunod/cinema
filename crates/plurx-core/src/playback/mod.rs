@@ -102,6 +102,7 @@ pub fn caps_profile(
         progressive_hevc_sample_entries: None,
         presents: BTreeMap::new(),
         profile_max_heights: BTreeMap::new(),
+        video_packaging: BTreeMap::new(),
         learned_limits: Vec::new(),
         // Set by the caller after construction, like `remux_dolby_vision` and
         // `dolby_vision_profiles`: adding a seventh positional argument to a
@@ -226,6 +227,12 @@ pub struct DeviceProfile {
     /// protect the Main10 one (PLAYBACK-CAPS-V2-PLAN §2, edge E5).
     #[serde(default)]
     pub profile_max_heights: BTreeMap<(String, String), i64>,
+    /// Per codec: the packagings this client said it reads the codec from.
+    /// A codec with no entry is read from any claimed container; a codec
+    /// with one direct-plays only a file packaged one of these ways
+    /// ([`caps::VideoCaps::packaging`]).
+    #[serde(default)]
+    pub video_packaging: BTreeMap<String, BTreeSet<caps::VideoPackaging>>,
     /// Decode limits this client learned itself and now applies. Reported by
     /// the client so the server's reasons can name the client's own words for
     /// a demotion the client asked for.
@@ -254,6 +261,23 @@ impl DeviceProfile {
             Some(c) => self.video_codecs.iter().any(|x| x.eq_ignore_ascii_case(c)),
             None => false,
         }
+    }
+    /// Whether the client can read this file's video track where it sits.
+    /// Always true for a codec the client attached no packaging to.
+    fn reads_video_packaging(&self, file: &MediaFile) -> bool {
+        let Some(codec) = file.video_codec.as_deref() else {
+            return true;
+        };
+        let Some(readable) = self.video_packaging.get(&codec.to_ascii_lowercase()) else {
+            return true;
+        };
+        let Some(container) = file.container.as_deref() else {
+            return false;
+        };
+        let track = caps::VideoTrackKind::of(container, file.video_codec_tag.as_deref());
+        readable.iter().any(|packaging| {
+            packaging.track == track && packaging.container.eq_ignore_ascii_case(container)
+        })
     }
     fn allows_audio(&self, codec: &str) -> bool {
         self.audio_codecs
@@ -847,13 +871,25 @@ impl Checks {
 fn evaluate(file: &MediaFile, profile: &DeviceProfile) -> (Checks, Vec<String>) {
     let mut reasons = Vec::new();
 
-    let video_ok = file.video_codec.is_none() || profile.allows_video(&file.video_codec);
-    if !video_ok {
+    let codec_ok = file.video_codec.is_none() || profile.allows_video(&file.video_codec);
+    if !codec_ok {
         reasons.push(format!(
             "video codec {} unsupported",
             file.video_codec.as_deref().unwrap_or("unknown")
         ));
     }
+    // A claimed codec the client cannot read from this file's packaging is
+    // not playable as it sits, and no copy path re-packages these codecs, so
+    // it is re-encoded like any other video the client cannot take.
+    let packaging_ok = !codec_ok || profile.reads_video_packaging(file);
+    if !packaging_ok {
+        reasons.push(format!(
+            "{} video is not readable from this {} packaging on this client",
+            file.video_codec.as_deref().unwrap_or("unknown"),
+            file.container.as_deref().unwrap_or("unknown")
+        ));
+    }
+    let video_ok = codec_ok && packaging_ok;
 
     let codec_height = file
         .video_codec

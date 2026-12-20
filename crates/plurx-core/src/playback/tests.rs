@@ -3233,3 +3233,97 @@ fn nothing_is_claimed_about_a_file_that_was_never_probed() {
     assert!(prefer_segmented(Some(20_000_000)).is_some());
     assert!(prefer_segmented(Some(69_000_000)).is_some());
 }
+
+fn packaged(container: &str, codec: &str, tag: Option<&str>) -> MediaFile {
+    let mut packaged = file(container, codec, "aac");
+    packaged.video_codec_tag = tag.map(str::to_owned);
+    packaged
+}
+
+/// A decoder is not a player: a client that reads a codec from some
+/// packagings and not others says so, and only those direct-play. Everything
+/// else it claims is untouched.
+#[test]
+fn a_packaging_claim_direct_plays_only_what_the_client_reads() {
+    let rendered = RenderCaps::proven(true);
+    let client = claimed_profile(
+        r#"{"v":2,"video":[{"codec":"h264"},
+            {"codec":"mpeg4","packaging":[{"container":"mp4"},{"container":"MKV","track":"native"}]},
+            {"codec":"vc1","packaging":[{"container":"mkv","track":"vfw"}]},
+            {"codec":"vvc","packaging":[{"container":"mp4"}]}],
+            "audio":["aac"],"containers":["mkv","mp4"]}"#,
+    );
+    let method = |file: &MediaFile| decide(file, &client, &rendered).method;
+
+    for readable in [
+        packaged("mp4", "mpeg4", Some("mp4v")),
+        packaged("mkv", "mpeg4", None),
+        packaged("mkv", "vc1", Some("wvc1")),
+        packaged("mp4", "vvc", Some("vvc1")),
+        // No packaging on the entry: the containers list alone decides.
+        packaged("mkv", "h264", Some("h264")),
+    ] {
+        assert_eq!(
+            method(&readable),
+            PlaybackMethod::DirectPlay,
+            "{:?} in {:?} tagged {:?}",
+            readable.video_codec,
+            readable.container,
+            readable.video_codec_tag
+        );
+    }
+
+    for unreadable in [
+        // A remux from AVI: the Matroska track names its codec by FourCC.
+        packaged("mkv", "mpeg4", Some("xvid")),
+        // The native VC-1 mapping, where only the FourCC one is read.
+        packaged("mkv", "vc1", None),
+        packaged("mkv", "vvc", None),
+    ] {
+        let decision = decide(&unreadable, &client, &rendered);
+        assert_eq!(
+            decision.method,
+            PlaybackMethod::Transcode,
+            "{:?} in {:?} tagged {:?}",
+            unreadable.video_codec,
+            unreadable.container,
+            unreadable.video_codec_tag
+        );
+        assert!(
+            decision
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("is not readable from this mkv packaging")),
+            "{:?}",
+            decision.reasons
+        );
+    }
+}
+
+/// One entry that makes no statement leaves its codec to the containers
+/// list, a track kind this server does not know matches no file, and a
+/// document without the field serializes as it always did.
+#[test]
+fn a_packaging_claim_is_exhaustive_only_when_every_entry_makes_one() {
+    let mixed = claimed_profile(
+        r#"{"v":2,"video":[{"codec":"mpeg4","max_height":1080,"packaging":[{"container":"mp4"}]},
+            {"codec":"mpeg4","max_height":480}],
+            "audio":["aac"],"containers":["mkv","mp4"]}"#,
+    );
+    assert!(mixed.video_packaging.is_empty());
+
+    let newer = claimed_profile(
+        r#"{"v":2,"video":[{"codec":"mpeg4","packaging":[{"container":"mkv","track":"segmented"}]}],
+            "audio":["aac"],"containers":["mkv"]}"#,
+    );
+    let rendered = RenderCaps::proven(true);
+    assert_eq!(
+        decide(&packaged("mkv", "mpeg4", None), &newer, &rendered).method,
+        PlaybackMethod::Transcode
+    );
+
+    let plain: DeviceCaps =
+        serde_json::from_str(r#"{"v":2,"video":[{"codec":"hevc"}]}"#).expect("caps parse");
+    let stored = serde_json::to_string(&plain.video).expect("caps serialize");
+    assert!(!stored.contains("packaging"), "{stored}");
+}

@@ -97,6 +97,62 @@ pub struct VideoCaps {
     /// screen rather than a downgrade.
     #[serde(default)]
     pub dv_profiles: Vec<u8>,
+    /// Where this client can read the codec's track from, exhaustively. `[]`
+    /// makes no statement: the document's `containers` list alone decides,
+    /// as it does for every client that predates this field.
+    ///
+    /// A decoder is not a player. A client whose demuxer reads a codec from
+    /// MP4 but drops the same track from Matroska decodes both and plays one,
+    /// and a wrong direct play there is sound with no picture rather than a
+    /// downgrade. A client that knows this lists the packagings it reads; a
+    /// file packaged any other way is transcoded for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packaging: Vec<VideoPackaging>,
+}
+
+/// One container a client can read a codec's video track from, and the kind
+/// of track it must be there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct VideoPackaging {
+    /// Container short name as the library stores it: `mkv`, `mp4`.
+    pub container: String,
+    #[serde(default)]
+    pub track: VideoTrackKind,
+}
+
+/// How a container carries a video track.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoTrackKind {
+    /// The container's own mapping for the codec.
+    #[default]
+    Native,
+    /// A Matroska track that wraps a Video-for-Windows header and names its
+    /// codec by FourCC (`V_MS/VFW/FOURCC`), which is how a remux from AVI and
+    /// a Blu-ray VC-1 track are written. Readers that handle the native
+    /// mapping often do not handle this one, and the reverse.
+    Vfw,
+    /// A kind a newer client named. It matches no file.
+    #[serde(other)]
+    Unknown,
+}
+
+impl VideoTrackKind {
+    /// The kind of the file's video track, from its container and the
+    /// scanner's stored codec tag. Matroska gives a track a FourCC only when
+    /// it is not the native mapping; every other container is native.
+    pub fn of(container: &str, codec_tag: Option<&str>) -> Self {
+        let matroska = ["mkv", "mk3d", "webm"]
+            .iter()
+            .any(|name| container.eq_ignore_ascii_case(name));
+        if matroska && codec_tag.is_some() {
+            Self::Vfw
+        } else {
+            Self::Native
+        }
+    }
 }
 
 impl VideoCaps {
@@ -866,6 +922,12 @@ impl DeviceProfile {
         let mut presents: BTreeMap<String, BTreeSet<Transfer>> = BTreeMap::new();
         let mut dolby_vision_profiles: Vec<u8> = Vec::new();
         let mut max_bitrate: Option<i64> = None;
+        let mut video_packaging: BTreeMap<String, BTreeSet<VideoPackaging>> = BTreeMap::new();
+        // A codec is constrained only when every entry for it says where it
+        // reads from: one entry that makes no statement leaves the codec to
+        // the `containers` list, which is what that entry meant.
+        let mut unpackaged_codecs: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
 
         for entry in &caps.video {
             let codec = entry.codec.trim().to_ascii_lowercase();
@@ -874,6 +936,20 @@ impl DeviceProfile {
             }
             if seen_codecs.insert(codec.clone()) {
                 video_codecs.push(codec.clone());
+            }
+            if entry.packaging.is_empty() {
+                unpackaged_codecs.insert(codec.clone());
+            } else {
+                let readable = video_packaging.entry(codec.clone()).or_default();
+                for packaging in entry.packaging.iter().take(MAX_VIDEO_PACKAGINGS) {
+                    let container = packaging.container.trim().to_ascii_lowercase();
+                    if !container.is_empty() {
+                        readable.insert(VideoPackaging {
+                            container,
+                            track: packaging.track,
+                        });
+                    }
+                }
             }
             if let Some(height) = entry.max_height.filter(|height| *height > 0) {
                 // Several entries for one codec are a ceiling ladder, not a
@@ -910,6 +986,7 @@ impl DeviceProfile {
         if video_codecs.is_empty() {
             video_codecs.push("h264".into());
         }
+        video_packaging.retain(|codec, _| !unpackaged_codecs.contains(codec));
         dolby_vision_profiles.sort_unstable();
 
         // The display, when the client described one, is the authority — and
@@ -960,6 +1037,7 @@ impl DeviceProfile {
             progressive_hevc_sample_entries: caps.progressive_hevc_sample_entries.clone(),
             presents,
             profile_max_heights,
+            video_packaging,
             learned_limits: caps
                 .learned_limits
                 .iter()
@@ -1145,6 +1223,9 @@ pub fn decode_limit_identity(file: &crate::domain::MediaFile) -> String {
 /// limit already caps the bytes — this caps what gets cloned into a profile
 /// and scanned once per decision, and it is far above any real client.
 const MAX_LEARNED_LIMITS: usize = 256;
+/// Packagings read from one video entry. A client reads a codec from a
+/// handful of containers; the bound only stops a body from choosing the work.
+const MAX_VIDEO_PACKAGINGS: usize = 16;
 
 /// How long a client-supplied label may be before it stops being a label.
 ///
