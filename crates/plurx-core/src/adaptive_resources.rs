@@ -511,9 +511,10 @@ impl State {
     /// Spend only the extinct-copy charge for an uncontained rolling copy
     /// whose process tree the caller has shown extinct live: the root was
     /// launched with kernel-denied process creation (the `no_fork_root`
-    /// seccomp filter), was waited with exit status, both its pipes reached
-    /// EOF, its own process group is empty, and the matched original
-    /// `CopyProcessClosure` and closed source facts are held. Memory, handles
+    /// seccomp filter), was waited with exit status, its parser joined and
+    /// both its pipes closed (the matched original `CopyProcessClosure` with
+    /// an entered terminal, completed or killed), its closed source facts are
+    /// held, its own process group is empty and no hold remains. Memory, handles
     /// and scratch stay charged while the output remains protected; the
     /// process, its CPU and its unknown peak no longer serialize admission.
     /// The charge is the one restart projects, but restart rests on a
@@ -1332,8 +1333,8 @@ impl ResourceLedger {
     /// Ledger-only demotion of a joined rolling copy to its extinct-copy
     /// charge; see `State::demote_extinct_copy`. The caller must hold the
     /// role's matched original `CopyProcessClosure` and have established
-    /// kernel-denied process creation, a completed terminal and an empty
-    /// process group (`runtime::operations::copy_vod::joined_copy_extinct`).
+    /// kernel-denied process creation, an entered terminal, an empty process
+    /// group and no hold (`runtime::operations::copy_vod::joined_copy_extinct`).
     #[cfg(target_os = "linux")]
     pub(in crate::adaptive_resources) fn demote_extinct_copy(
         &self,

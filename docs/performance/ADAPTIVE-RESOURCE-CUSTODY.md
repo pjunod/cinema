@@ -200,18 +200,19 @@ hook sets `no_new_privs` and installs a seccomp-BPF filter that refuses
 `fork`, `vfork` and `clone` without `CLONE_THREAD` (`clone3` returns ENOSYS so
 libc falls back to `clone`), and the root leads its own process group. The
 live basis is kernel-denied process creation, plus the root waited with exit
-status, both pipes read to EOF (a completed entered terminal: parser
-`Completed` on stdout EOF, stderr drained, successful exit), its process group
-observed empty after the wait, the matched original `CopyProcessClosure`,
-every closed source fact and no cleanup hold. Only then does the role spend
+status, its parser joined and both pipes closed (the matched original
+`CopyProcessClosure` with an entered terminal, completed or killed), every
+closed source fact, its process group observed empty after the wait and no
+cleanup hold. A killed root qualifies: it could have no descendants, so its
+wait is the whole tree's. Only then does the role spend
 its extinct-copy charge: process, CPU and unknown producer peak leave the live
 ledger; memory, handles and scratch stay charged while the output is
 protected. This is not restart's proof: restart projects the same charge only
 from the PID-namespace `RollingCopyReadersExtinctV1`. The change is
 ledger-only: the journal keeps full R and the unknown-peak claim until
 settlement, so restart derives its charge from its own proof as before.
-A killed, failed or unfiltered copy (a kernel without seccomp errno filters
-spawns the root without the filter), a non-empty group, contained roles, trial
+An unfiltered root (a kernel without seccomp errno filters spawns it without
+the filter), a never-entered copy, a non-empty group, contained roles, trial
 members, shared families and fenced ledgers keep full R.
 
 An existing namespace, including an empty directory, malformed file or dangling

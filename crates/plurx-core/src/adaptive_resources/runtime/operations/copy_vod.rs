@@ -92,9 +92,9 @@ impl CopyLaunch {
 /// - kernel-denied process creation: the root was launched with the
 ///   `process::no_fork_root` seccomp filter, so it never had a descendant
 ///   (`no_fork_group` is recorded only then);
-/// - a completed entered terminal: the parser read stdout to EOF and
-///   published `Completed`, stderr drained to EOF, and the root exited with
-///   success. A killed, failed or never-entered copy keeps full R;
+/// - an entered terminal, completed or not. A killed root qualifies: it could
+///   have no descendants, so its wait is the whole tree's. `NeverEntered`
+///   keeps full R (its closure is a different, never-entered shape);
 /// - the root's own process group observed empty (ESRCH) after the wait;
 /// - no cleanup hold.
 ///
@@ -106,7 +106,7 @@ fn joined_copy_extinct(
     held: bool,
     group_absent: impl FnOnce(u32) -> bool,
 ) -> bool {
-    matches!(terminal, CopyTaskTerminal::Entered(summary) if summary.completed)
+    matches!(terminal, CopyTaskTerminal::Entered(_))
         && !held
         && no_fork_group.is_some_and(group_absent)
 }

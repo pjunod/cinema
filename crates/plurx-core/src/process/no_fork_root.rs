@@ -173,9 +173,12 @@ impl NoForkFilter {
 /// absence of its whole process tree.
 ///
 /// Register this after every caller hook that might create a process. The
-/// launcher's own priority hook, registered later by `spawn_job_custodied`,
-/// only calls `prctl`, `setpriority`, `ioprio_set`, `open`, `write` and
-/// `close`, which the filter allows.
+/// one hook registered after it, the launcher's priority hook
+/// (`priority::apply_policy`, added by `spawn_job_custodied`), makes only
+/// `prctl(PR_SET_PDEATHSIG)`, `getppid`, `_exit` (`install_parent_death`),
+/// `getpriority`, `setpriority`, `ioprio_set`, `open`, `write` and `close`
+/// (`LinuxChildPriority::apply`): no `fork`, `vfork` or `clone`, and all
+/// allowed by the filter.
 pub(crate) fn deny_process_creation(command: &mut tokio::process::Command) -> bool {
     // The root leads its own group, so an empty group after its wait is a
     // second, independent observation that nothing it started remains.
