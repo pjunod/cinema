@@ -263,7 +263,7 @@ struct PlaybackFileContext: Hashable {
             return
         }
         let capabilities = ["client", "device", "profile", "vcodec", "vmaxheight", "acodec", "container", "maxheight", "hdr", "dv", "dvprofile", "dvhls", "hdr10t"]
-        let allowed = resource == "decision" ? capabilities + ["force", "audio", "subtitle", "audio_offset_ms", "achannels", "capver", "hdrtypes", "dvdecoders", "dvraw", "dvstatus"]
+        let allowed = resource == "decision" ? capabilities + ["force", "audio", "subtitle", "audio_offset_ms", "achannels", "capver", "hdrtypes", "dvdecoders", "dvraw", "dvlevels", "dvstatus"]
             : resource == "stream.mp4" ? capabilities + ["force", "audio", "audio_offset_ms", "start", "stream"]
             : resource.hasPrefix("chapters/") ? ["v"] : []
         guard Set(query.map(\.name)).count == query.count else { throw APIError.badURL }
@@ -285,7 +285,7 @@ struct PlaybackFileContext: Hashable {
                     return parts.count == 2 && matches(String(parts[0]), "^[A-Za-z0-9_-]{1,32}$") && integer(String(parts[1]), 1, 65535)
                 })
             case "client", "profile": valid = matches(text, "^[A-Za-z0-9_.-]{1,64}$")
-            case "device", "capver", "hdrtypes", "dvdecoders", "dvraw", "dvstatus":
+            case "device", "capver", "hdrtypes", "dvdecoders", "dvraw", "dvlevels", "dvstatus":
                 valid = text.count <= 256 && !text.unicodeScalars.contains { $0.value < 32 || $0.value == 127 }
             case "achannels": valid = integer(text, 1, 16)
             case "force": valid = ["auto", "original", "transcode"].contains(text)

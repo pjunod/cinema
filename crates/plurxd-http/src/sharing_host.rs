@@ -1138,8 +1138,9 @@ fn locked_out(status: &serde_json::Value) -> Option<String> {
         .find(|message| message.to_ascii_lowercase().contains("locked out"))
         .map(|message| excerpt(message.as_bytes()))
 }
-/// Sign the node in: with a single-use key minted from the saved API key, or,
-/// without one, by starting an interactive sign-in whose link is shown to
+/// Sign the node in: with a single-use key minted from the saved API key (on
+/// this node, or by the cluster node that holds it), or, with no key anywhere
+/// in the cluster, by starting an interactive sign-in whose link is shown to
 /// administrators.
 async fn join(
     state: &AppState,
@@ -1161,7 +1162,7 @@ async fn join(
             "Cinema's own Tailscale node could not join; it tries again shortly.",
         ));
     }
-    match crate::sharing_network::mint_join_key(state).await {
+    match crate::sharing_handoff::join_key(state).await {
         Ok(key) => {
             let path = node.directory().join("join-key");
             // A key left by an interrupted join is single-use and expired.
@@ -1280,7 +1281,7 @@ async fn remember_device(
         return;
     }
     node.expiry_attempt = Some(std::time::Instant::now());
-    match crate::sharing_network::disable_key_expiry(state, &device).await {
+    match crate::sharing_handoff::keep_device(state, &device).await {
         Ok(()) => {
             tracing::info!("key expiry disabled for Cinema's own Tailscale device");
             let _ = write_json(

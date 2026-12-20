@@ -896,12 +896,13 @@ async fn v6_rebuild_preserves_everything() {
     // v162 records native storage identity and generation.
     // v163 indexes live subtitle operations for the finish slots.
     // v164 indexes subtitle jobs by operation for cancellation.
-    // v165 links a Plex account per user (Plex source connector); v166 and
-    // v167 record Plex imports and Plex playback sessions; v168 keeps each
-    // Plex server's catalogue epoch; v169-v171 add the Plex session's player
+    // v165 indexes waiters by consumer for consumer-addressed settlement.
+    // v166 links a Plex account per user (Plex source connector); v167 and
+    // v168 record Plex imports and Plex playback sessions; v169 keeps each
+    // Plex server's catalogue epoch; v170-v172 add the Plex session's player
     // key, predecessor and playing account.
     assert_eq!(
-        version, 171,
+        version, 172,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

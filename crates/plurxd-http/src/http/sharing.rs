@@ -1612,11 +1612,16 @@ async fn remove_own_node(
         .and_then(|v| v["device"].as_str().map(str::to_owned));
     let device_removed = match device {
         None => true,
-        Some(device) => match crate::sharing_network::delete_device(&state, &device).await {
-            Ok(()) | Err("sharing_network_not_found") => true,
-            // Without a saved key the device cannot be removed here; the
-            // owner removes it in the Tailscale admin console.
-            Err("sharing_network_authorization_required") => false,
+        Some(device) => match crate::sharing_handoff::remove_device(&state, &device).await {
+            Ok(()) => true,
+            // Without a saved key here or on another cluster node, or when
+            // the holder does not see this device as this node's own (its
+            // name changed with a server rename), the device cannot be removed
+            // from here; the owner removes it in the admin console. The local
+            // node key is wiped either way, so this copy cannot rejoin.
+            Err("sharing_network_authorization_required" | "sharing_handoff_device_mismatch") => {
+                false
+            }
             Err(code) => return Err(failure(StatusCode::BAD_GATEWAY, code)),
         },
     };

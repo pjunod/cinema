@@ -68,7 +68,9 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # Playback info also runs android-test's Kotlin compiler out of process (one
 # GRADLE_OPTS line); no web command changes.
 # The Node inventory adds both Plex settings and HDR10+ delivered attributes.
-MAKEFILE_SHA256 = 'd8c197e72c8eff00a7fc0f98f0c39653843356f72b2b2d0e3b9c30364f9620d9'
+# The standalone default build chooses the daemon variant in the docker and
+# docker-up recipes; no web command changes.
+MAKEFILE_SHA256 = 'aeba0d4df2c26f2a97422b9d195345a2012c84ee5cf1924eaef5ac80e67d2804'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

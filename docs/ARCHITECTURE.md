@@ -256,9 +256,10 @@ Library intent and results use the same queue, with the existing catalogue
 lease bound to the exact attempt. Ready learners may execute immutable
 preparation, indexing and hydration through the artifact-only claim interface;
 scans, provider coordination, discovery and outbox admission remain voter work.
-Renewal and publication recheck live execution authority. Named library-root
-storage domains share two reader slots across aliases; unmapped work shares
-the global fallback. Provider requests use a replicated pacing/cooldown ledger
+Renewal and publication recheck live execution authority. Each configured
+library root admits two maintenance readers cluster-wide by default (plus one
+live-demand slot); a storage domain caps the roots mapped to it only when its
+own limit is set, and unmapped work shares the global fallback. Provider requests use a replicated pacing/cooldown ledger
 across library, artwork and genre maintenance. These records participate in
 backup import and the replicated-state digest.
 
@@ -560,13 +561,10 @@ older draft of this section listed are absent. Responses are XML
 values are plurx tokens. The façade never contacts plex.tv (REQ-PLEX-3); plex.tv *emulation* for
 Infuse/official apps is deferred Tier 2 (see [CLIENTS.md](CLIENTS.md) §3).
 
-The opposite direction, Cinema as a Plex *client*, is the Plex source connector
-(REQ-PLEX-4): `plurx-plex` links a user's Plex account through plex.tv and reads
-an imported Plex Media Server, and `plurxd-http`’s `plex_source` serves that server as
-a Shared Libraries source kind (`ImportKind::Plex`) through the same catalogue,
-decision and Start surfaces as a Cinema peer. It is the only component that talks
-to plex.tv. Its tokens stay server-side, and its failures reach generic surfaces
-only as neutral reasons ([features/PLEX-SOURCE-CONNECTOR-PLAN.md](features/PLEX-SOURCE-CONNECTOR-PLAN.md)).
+The Plex source connector (REQ-PLEX-4) links accounts via plex.tv and serves
+imported Plex servers through the Shared Libraries catalogue, decision and
+Start surfaces. Tokens stay on the server. See the
+[connector plan](features/PLEX-SOURCE-CONNECTOR-PLAN.md).
 
 **Jellyfin-compat façade** (Tier 3, off by default) — the same idea for two
 pinned clients, Infuse and Jellyfin for Android TV: a `/jellyfin` route group

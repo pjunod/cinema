@@ -2677,3 +2677,178 @@ async fn finite_vod_reclaim_fixture(exhaust_deadline: bool) {
     .await;
     assert_eq!(manager.admissions().snapshot().software_used, 0);
 }
+
+/// The fixture's real h264 video-only source as an indexed-eligible copy:
+/// the frozen s1 version, a sealed one-entry index and its one-entry plan.
+fn indexed_copy_inputs(fixture: &FiniteCancellationFixture) -> (Recipe, FragmentIndex, SegmentPlan) {
+    let version = plurx_core::source_identity::SourceIdentity::parse_s1(
+        fixture
+            .recipe
+            .source_object_version
+            .as_deref()
+            .expect("frozen source version"),
+    )
+    .expect("the fixture freezes an exact s1 version");
+    let file = fixture.recipe.file.clone();
+    let index = finite_indexed::tests::sealed_index(&file, version, &[2]);
+    let plan = finite_indexed::tests::plan_for(&index, &[2]);
+    assert_eq!(plan.len(), 1, "a 2 s source plans one copy entry");
+    let recipe =
+        finite_indexed::tests::copy_recipe(file, version, &finite_indexed::tests::sealed_contract());
+    (recipe, index, plan)
+}
+
+/// Finding 3: the shared build tail classifies a refusal after its cache
+/// reservation but before core entry as before any effect, and releases
+/// the grant. StaleEpoch is the refusal the tail itself makes: the request
+/// was compiled at one admission epoch and the capacity refresh sees
+/// another.
+#[tokio::test]
+async fn indexed_stale_epoch_refusal_is_before_effect_and_releases_the_cache_grant() {
+    let fixture = finite_cancellation_fixture().await;
+    let shared = &fixture.serve.shared;
+    let (recipe, index, plan) = indexed_copy_inputs(&fixture);
+    let key = "8".repeat(64);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let epoch = fixture
+        .runtime
+        .refresh_admission_capacity(deadline)
+        .await
+        .expect("admission epoch");
+    let accounting = fixture.runtime.accounting().expect("accounting");
+    let candidate = finite_indexed::Candidate {
+        key: &key,
+        recipe: &recipe,
+        index: Some(&index),
+        plan: &plan,
+        private: false,
+        ephemeral: false,
+        admission: &FRESH_FOREGROUND_ADMISSION,
+    };
+    let compiled = match finite_indexed::route(
+        &candidate,
+        finite_indexed::tests::fixed_facts(
+            &shared.base,
+            &shared.runtime_cache,
+            epoch,
+            accounting.capacity,
+            accounting.used,
+        ),
+        &*fixture.runtime,
+    )
+    .await
+    {
+        finite_indexed::Route::Indexed(compiled) => *compiled,
+        finite_indexed::Route::Legacy(reason) => panic!("eligible copy kept legacy: {reason}"),
+    };
+    let cache_before = fixture._playback_cache.used_bytes().await.expect("cache use");
+    let failure = finite_software::build_indexed(
+        shared,
+        &key,
+        Some(index.clone()),
+        recipe.clone(),
+        plan.clone(),
+        &fixture.settings,
+        finite_software::IndexedBuild {
+            request: compiled.request,
+            // Compiled at `epoch`; the tail's refresh observes a different one.
+            epoch: epoch.wrapping_add(1),
+            admission_deadline: deadline,
+            original_policy_cutoff: deadline,
+            projected_metadata: compiled.projected_metadata,
+        },
+    )
+    .await
+    .err()
+    .expect("a stale epoch refuses the indexed build");
+    assert!(failure.before_effect, "{}", failure.message);
+    assert!(failure.message.contains("StaleEpoch"), "{}", failure.message);
+    assert_eq!(
+        fixture._playback_cache.used_bytes().await.expect("cache use"),
+        cache_before,
+        "the refused build released its cache grant"
+    );
+    let after = fixture.runtime.accounting().expect("accounting");
+    assert_eq!(after.used, accounting.used);
+    assert!(!shared.finite_closing.lock().await.contains_key(&key));
+    assert!(!shared.base.join(&key).exists());
+    assert!(!shared.base.join(format!("{key}.ix1")).exists());
+}
+
+/// Through the production entry point, an eligible copy refused before any
+/// effect and a retained `<key>.ix1` each build the legacy copy in the same
+/// call. On a node with a contained finite producer root the first reaches
+/// the build tail and is refused by a zero operator cache budget; this
+/// fixture's runtime has no such root, so there it is refused by the root
+/// probe before any capture. The tail's own pre-effect refusal is
+/// `indexed_stale_epoch_refusal_is_before_effect_and_releases_the_cache_grant`.
+/// The retained output is refused by the routing rule and left in place.
+#[tokio::test]
+async fn pre_effect_indexed_refusals_build_the_legacy_copy_in_the_same_call() {
+    let fixture = finite_cancellation_fixture().await;
+    let shared = &fixture.serve.shared;
+    let (recipe, index, plan) = indexed_copy_inputs(&fixture);
+    let before = fixture.runtime.accounting().expect("accounting");
+    shared
+        .store
+        .put_setting(plurx_core::store::keys::CACHE_MAX_GB, "0")
+        .await
+        .expect("operator cache disabled");
+    let refused = "9".repeat(64);
+    match finite_indexed::build(
+        shared,
+        finite_indexed::Candidate {
+            key: &refused,
+            recipe: &recipe,
+            index: Some(&index),
+            plan: &plan,
+            private: false,
+            ephemeral: false,
+            admission: &FRESH_FOREGROUND_ADMISSION,
+        },
+        &fixture.settings,
+    )
+    .await
+    {
+        finite_indexed::Outcome::Legacy(reason) => {
+            let has_root = fixture.runtime.has_finite_native_root();
+            let expected = if has_root {
+                "cache quota"
+            } else {
+                "no contained finite producer"
+            };
+            assert!(reason.contains(expected), "root {has_root}: {reason}");
+        }
+        finite_indexed::Outcome::Built(_) => panic!("a zero cache budget admitted the build"),
+        finite_indexed::Outcome::Failed(error) => panic!("refused after an effect: {error}"),
+    }
+    let retained = "a".repeat(64);
+    let retained_output = shared.base.join(format!("{retained}.ix1"));
+    tokio::fs::create_dir(&retained_output)
+        .await
+        .expect("retained indexed output");
+    for key in [&refused, &retained] {
+        let rendition = shared
+            .build_rendition_with_storage(
+                key,
+                Some(index.clone()),
+                recipe.clone(),
+                plan.clone(),
+                &fixture.settings,
+                None,
+                false,
+                None,
+                super::shared::AttachmentPurpose::Playback,
+                &FRESH_FOREGROUND_ADMISSION,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{key}: the legacy copy was not built: {error}"));
+        assert_eq!(rendition.dir.path(), shared.base.join(key));
+        assert!(!rendition.dir.is_finite(), "{key} kept the legacy producer");
+    }
+    assert!(!shared.base.join(format!("{refused}.ix1")).exists());
+    assert!(retained_output.is_dir(), "the retained output is left alone");
+    assert!(!shared.finite_closing.lock().await.contains_key(&refused));
+    let after = fixture.runtime.accounting().expect("accounting");
+    assert_eq!(after.used, before.used, "no finite reservation remains");
+}

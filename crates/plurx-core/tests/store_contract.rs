@@ -621,6 +621,10 @@ const MEDIA_METHODS: &[&str] = &[
     "set_file_frame_dynamic_range",
     "files_with_plain_hdr10",
     "set_file_hdr10plus",
+    "files_awaiting_dv_packet_sample",
+    "set_file_packet_sample_dolby_vision",
+    "hdr10plus_authored_candidates",
+    "put_hdr10plus_authored",
     "hdr10plus_generation_candidates",
     "put_hdr10plus_generation",
     "hdr10plus_generation",
@@ -823,6 +827,11 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "probe_can_preempt_title",
     "active_dv_levels_job",
     "publish_dv_levels_job",
+    // Generated HDR10+ jobs, on every backend in
+    // hdr10plus_generation_jobs_count_and_publish_only_under_their_claim.
+    "active_hdr10plus_generation_job",
+    "hdr10plus_generation_counts",
+    "publish_hdr10plus_generation_job",
     "active_audio_equivalence_job",
     "publish_audio_equivalence_job",
     // F+ curve fits: demand, the one-write fenced publication, the current
@@ -14731,6 +14740,73 @@ async fn replicated_subtitle_indexes_install_and_reopen() {
     }
 }
 
+/// A voter adds the waiter consumer index (standalone v165) to a catalog that
+/// predates it, replaces a same-named index with other text, and reopening
+/// leaves exactly the committed statement.
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicated_waiter_consumer_index_installs_and_reopens() {
+    const COMMITTED: &str = "CREATE INDEX background_job_waiters_consumer ON background_job_waiters(consumer_ref,consumer_kind,state)";
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let client = Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("waiter index client");
+    let telemetry = cluster._root.path().join("waiter-index.db");
+    let indexes = || async {
+        let rows: Vec<I64Value> = client
+            .query_consistent_map(
+                "SELECT COUNT(*) AS value FROM sqlite_master WHERE type='index' AND name='background_job_waiters_consumer' AND sql=$1",
+                hiqlite::params!(COMMITTED),
+            )
+            .await
+            .expect("read the waiter consumer index");
+        rows[0].value
+    };
+    let store = HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
+        .await
+        .expect("bootstrap with the waiter consumer index");
+    drop(store);
+    assert_eq!(indexes().await, 1, "bootstrap installs the index");
+
+    for older in [
+        &["DROP INDEX background_job_waiters_consumer"][..],
+        &[
+            "DROP INDEX background_job_waiters_consumer",
+            "CREATE INDEX background_job_waiters_consumer ON background_job_waiters(consumer_ref)",
+        ][..],
+    ] {
+        client
+            .txn(older.iter().map(|sql| (*sql, hiqlite::params!())))
+            .await
+            .expect("replace the waiter consumer index")
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("commit the older catalog");
+        drop(
+            HiqliteAuthStore::open(client.clone(), &telemetry)
+                .await
+                .expect("strict open reads a catalog without the index"),
+        );
+        assert_eq!(indexes().await, 0);
+        for _ in 0..2 {
+            drop(
+                HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+                    .await
+                    .expect("voter installs the waiter consumer index"),
+            );
+            assert_eq!(indexes().await, 1);
+        }
+    }
+}
+
 #[cfg(feature = "hiqlite-contract-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replicated_dvr_airing_page_migration_keeps_populated_cursor() {
@@ -23878,7 +23954,27 @@ fn contract_inventory_matches_every_store_method() {
     // 700 -> 701: scans_behind_subtitles is a replica-only scheduling hint.
     // claim_local_verdict::subtitle_scan_hint_without_requests_is_empty_on_both_stores
     // checks the deployed schemas. The scan_tests module covers contention.
-    assert_eq!(declared.len(), 701, "review the Store method count");
+    // 701 -> 704: generated HDR10+ runs as a background job (E-A56426A5D2):
+    // `active_hdr10plus_generation_job` finds a title identity's active job,
+    // `hdr10plus_generation_counts` is the Activity tally, and
+    // `publish_hdr10plus_generation_job` writes the row and completes the job
+    // under its claim. Named in BACKGROUND_JOB_METHODS, covered on both
+    // backends by hdr10plus_generation_jobs_count_and_publish_only_under_their_claim.
+    // No new trait or supertrait of `Store`.
+    // 704 -> 706: the Dolby Vision packet-sample walk on `MediaStore`
+    // (E-5738724726): `files_awaiting_dv_packet_sample` pages record-less
+    // 10-bit HEVC rows with no graft, and `set_file_packet_sample_dolby_vision`
+    // stores a promotion fenced to that snapshot and to the row still carrying
+    // no Dolby Vision. Both are named in `MEDIA_METHODS` and covered on both
+    // backends by `dv_packet_sample_candidates_and_writes_are_exactly_fenced`.
+    // 706 -> 708: authored HDR10+ in Dolby Vision titles (E-A5CB6B03B7
+    // AC-3): `hdr10plus_authored_candidates` pages DV titles with an HDR10
+    // base and no observation for their current identity, and
+    // `put_hdr10plus_authored` records the first frame's answer fenced to
+    // that snapshot. Named in `MEDIA_METHODS`, covered on both backends by
+    // `authored_hdr10plus_is_fenced_to_the_file_and_gates_generation`.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 708, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -24394,6 +24490,19 @@ async fn in_band_only_dolby_vision_loads_from_the_probe_graft_on_every_backend()
         };
         assert!(read(sampled).await.dolby_vision.in_band_only, "{backend}");
         assert!(!read(plain).await.dolby_vision.in_band_only, "{backend}");
+        // The planning snapshot, which every Local and shared start plans
+        // from, carries the same fact.
+        for (id, expected) in [(sampled, true), (plain, false)] {
+            let planned = store
+                .playback_planning_snapshot(id, &[])
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: planning read: {error}"))
+                .unwrap_or_else(|| panic!("{backend}: planning snapshot"));
+            assert_eq!(
+                planned.file.dolby_vision.in_band_only, expected,
+                "{backend}: planning snapshot"
+            );
+        }
 
         store
             .set_file_dolby_vision(
@@ -25713,6 +25822,255 @@ async fn hdr10plus_candidates_and_writes_are_exactly_fenced() {
                 .collect::<Vec<_>>(),
             vec![second],
             "{backend}: a relabelled row leaves the candidate set"
+        );
+    })
+    .await;
+}
+
+/// E-5738724726: the Dolby Vision packet-sample walk pages record-less
+/// 10-bit HEVC rows by id and never one already sampled or already Dolby
+/// Vision; its promotion lands only on the source and probe publication it
+/// listed (an unrelated graft since does not fence it, and survives it),
+/// writes the facts a reparse derives, and creates a rescan's title demand.
+#[tokio::test]
+async fn dv_packet_sample_candidates_and_writes_are_exactly_fenced() {
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "In-band DV".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/dvsample".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "In-band DV fixture".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let seed = |path: &'static str, stream: serde_json::Value, extra: serde_json::Value| {
+            let store = Arc::clone(&store);
+            async move {
+                let mut video = serde_json::json!({
+                    "index": 0, "codec_type": "video", "codec_name": "hevc",
+                    "pix_fmt": "yuv420p10le", "color_range": "tv",
+                    "color_transfer": "smpte2084", "color_primaries": "bt2020"
+                });
+                for (key, value) in stream.as_object().expect("stream") {
+                    video[key] = value.clone();
+                }
+                let mut document = serde_json::json!({"streams": [video], "p": path});
+                for (key, value) in extra.as_object().expect("document") {
+                    document[key] = value.clone();
+                }
+                let mut probe = plurx_core::scan::probe::parse_probe_json(&document);
+                probe.raw_json = Some(document.to_string());
+                store
+                    .upsert_file(item, path, 10, 20, &probe)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"))
+            }
+        };
+        let none = || serde_json::json!({});
+        let first = seed("/dvsample/a.mkv", none(), none()).await;
+        seed(
+            "/dvsample/b.mkv",
+            serde_json::json!({"pix_fmt": "yuv420p"}),
+            none(),
+        )
+        .await;
+        seed(
+            "/dvsample/c.mp4",
+            serde_json::json!({"codec_name": "av1"}),
+            none(),
+        )
+        .await;
+        seed(
+            "/dvsample/d.mkv",
+            serde_json::json!({"side_data_list": [{
+                "side_data_type": "DOVI configuration record", "dv_profile": 8,
+                "rpu_present_flag": 1, "el_present_flag": 0,
+                "dv_bl_signal_compatibility_id": 1
+            }]}),
+            none(),
+        )
+        .await;
+        let graft = serde_json::json!({
+            "origin": "source_packet_sample", "stream_index": 0,
+            "sampled_profile": 8, "packets": 16, "base_transfer": "smpte2084"
+        });
+        seed(
+            "/dvsample/e.mkv",
+            none(),
+            serde_json::json!({ plurx_core::scan::probe::PACKET_SAMPLE_FIELD: graft.clone() }),
+        )
+        .await;
+        let second = seed(
+            "/dvsample/f.mkv",
+            serde_json::json!({"color_transfer": "arib-std-b67"}),
+            none(),
+        )
+        .await;
+
+        let page = store
+            .files_awaiting_dv_packet_sample(0, 1)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: first page: {error}"));
+        assert_eq!(
+            page.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![first],
+            "{backend}: bounded, ascending"
+        );
+        let after = store
+            .files_awaiting_dv_packet_sample(first, 16)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: next page: {error}"));
+        assert_eq!(
+            after.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![second],
+            "{backend}: only unsampled 10-bit HEVC rows without Dolby Vision, after the cursor"
+        );
+
+        let candidate = page.into_iter().next().expect("candidate");
+        let promotion = plurx_core::scan::probe::promote_from_packet_sample(
+            &candidate.probe_json,
+            &plurx_core::scan::probe::PacketSampleRead {
+                frame: serde_json::json!({"frames": [{}]}),
+                graft: Some(graft),
+            },
+        )
+        .expect("promotion");
+        let mut stale_mtime = candidate.clone();
+        stale_mtime.mtime += 1;
+        let mut stale_size = candidate.clone();
+        stale_size.size += 1;
+        let mut stale_path = candidate.clone();
+        stale_path.path = "/dvsample/elsewhere.mkv".into();
+        let mut stale_publication = candidate.clone();
+        stale_publication.scanned_at += 1;
+        for (field, stale) in [
+            ("mtime", stale_mtime),
+            ("size", stale_size),
+            ("path", stale_path),
+            ("scanned_at", stale_publication),
+        ] {
+            assert!(
+                !store
+                    .set_file_packet_sample_dolby_vision(&stale, &promotion, 1_000)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: stale {field}: {error}")),
+                "{backend}: a snapshot differing only in {field} is refused"
+            );
+            let row = store
+                .get_file(first)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+                .expect("stored file");
+            assert_eq!(
+                row.hdr.as_deref(),
+                Some("hdr10"),
+                "{backend}: {field} left alone"
+            );
+        }
+        let demands = |store: Arc<dyn Store>| async move {
+            store
+                .dv_title_demands(&"a".repeat(64), 0, 1_000)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: demands: {error}"))
+                .into_iter()
+                .filter(|demand| demand.file_id == first)
+                .count()
+        };
+        assert_eq!(
+            demands(Arc::clone(&store)).await,
+            0,
+            "{backend}: HDR10 has no title demand"
+        );
+        // An unrelated graft written after the page was read neither fences
+        // the promotion nor is lost by it.
+        assert!(store
+            .merge_file_probe_content_encoding(
+                first,
+                candidate.size,
+                candidate.mtime,
+                r#"{"witness":1}"#
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: encoding graft: {error}")));
+        assert!(store
+            .set_file_packet_sample_dolby_vision(&candidate, &promotion, 1_000)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: write: {error}")));
+        let stored = store
+            .get_file(first)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+            .expect("stored file");
+        assert_eq!(stored.hdr.as_deref(), Some("dolby_vision"), "{backend}");
+        assert_eq!(
+            stored.hdr_format.as_deref(),
+            Some("Dolby Vision · Profile 8 (HDR10-compatible)"),
+            "{backend}"
+        );
+        assert_eq!(
+            stored.dolby_vision, promotion.dolby_vision,
+            "{backend}: projected facts"
+        );
+        assert!(
+            stored.dolby_vision.in_band_only,
+            "{backend}: the graft is projected"
+        );
+        assert_eq!(
+            stored.scanned_at, 1_000,
+            "{backend}: an ordinary publication"
+        );
+        let document: serde_json::Value = serde_json::from_str(
+            &store
+                .get_file_probe_json(first)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: probe: {error}"))
+                .expect("probe"),
+        )
+        .expect("document");
+        assert_eq!(
+            document[plurx_core::scan::probe::PACKET_SAMPLE_FIELD]["sampled_profile"],
+            8,
+            "{backend}: the graft is stored"
+        );
+        assert_eq!(
+            document["plurx_content_encoding"]["witness"], 1,
+            "{backend}: the graft written meanwhile survives"
+        );
+        assert_eq!(
+            demands(Arc::clone(&store)).await,
+            1,
+            "{backend}: the promoted row gets a rescan's title demand"
+        );
+        assert!(
+            !store
+                .set_file_packet_sample_dolby_vision(&candidate, &promotion, 2_000)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: repeated write: {error}")),
+            "{backend}: a promoted row refuses a repeated write"
+        );
+        assert_eq!(
+            store
+                .files_awaiting_dv_packet_sample(0, 16)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: final page: {error}"))
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            vec![second],
+            "{backend}: a promoted row leaves the candidate set"
         );
     })
     .await;
@@ -34227,7 +34585,7 @@ async fn replaceable_cache_touch_burst_has_one_physical_write_budget() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clustered_promotion_requires_the_exact_claim_and_rolls_back_on_token_failure() {
     let _case = HIQLITE_CASE.lock().await;
-    let cluster = ContractCluster::start().await;
+    let (cluster, store) = open_empty_backend_contract_store().await;
     let client = Client::remote(
         cluster.addresses.clone(),
         true,
@@ -34238,7 +34596,6 @@ async fn clustered_promotion_requires_the_exact_claim_and_rolls_back_on_token_fa
     )
     .await
     .expect("connect promotion contract client");
-    let store = open_contract_hiqlite_store(&cluster).await;
     assert!(
         store
             .list_users()
@@ -49632,6 +49989,175 @@ pub(crate) fn current_managed_fixture_shape() -> Vec<(String, String)> {
 }
 
 #[tokio::test]
+async fn authored_hdr10plus_is_fenced_to_the_file_and_gates_generation() {
+    use plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION as VERSION;
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Authored HDR10+".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/authored".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "DV hybrid".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let seed =
+            |path: &'static str, codec: &'static str, profile: i64, compat: i64, size: i64| {
+                let store = Arc::clone(&store);
+                async move {
+                    store
+                        .upsert_file(
+                            item,
+                            path,
+                            size,
+                            20,
+                            &ProbeResult {
+                                video_codec: Some(codec.into()),
+                                hdr: Some("dolby_vision".into()),
+                                hdr_format: Some("Dolby Vision".into()),
+                                dolby_vision: plurx_core::domain::DolbyVisionFacts {
+                                    profile: Some(profile),
+                                    bl_compat_id: Some(compat),
+                                    ..Default::default()
+                                },
+                                raw_json: Some(format!("{{\"size\":{size}}}")),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"))
+                }
+            };
+        let hybrid = seed("/authored/hybrid.mkv", "hevc", 8, 1, 10).await;
+        let p7 = seed("/authored/p7.mkv", "hevc", 7, 6, 10).await;
+        seed("/authored/hlg.mkv", "hevc", 8, 4, 10).await;
+        seed("/authored/p5.mkv", "hevc", 5, 0, 10).await;
+        seed("/authored/av1.mkv", "av1", 10, 1, 10).await;
+        let ids = |rows: &[plurx_core::store::MissingVideoCodecTag]| {
+            rows.iter().map(|row| row.id).collect::<Vec<_>>()
+        };
+        let candidates = store
+            .hdr10plus_authored_candidates(0, 16)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: candidates: {error}"));
+        assert_eq!(
+            ids(&candidates),
+            vec![hybrid, p7],
+            "{backend}: HEVC DV with an HDR10 base"
+        );
+        assert_eq!(
+            ids(&store
+                .hdr10plus_authored_candidates(hybrid, 16)
+                .await
+                .expect("page")),
+            vec![p7],
+            "{backend}: paged after the cursor"
+        );
+        let file = |id: i64| {
+            let store = Arc::clone(&store);
+            async move { store.get_file(id).await.expect("read").expect("row") }
+        };
+        assert_eq!(
+            file(hybrid).await.hdr10plus_authored,
+            None,
+            "{backend}: unobserved"
+        );
+
+        // A write for a snapshot the row no longer has records nothing.
+        let mut stale = candidates[0].clone();
+        stale.probe_json = "{}".into();
+        assert!(
+            !store
+                .put_hdr10plus_authored(&stale, true, 1)
+                .await
+                .expect("stale put"),
+            "{backend}: fenced to the probe snapshot"
+        );
+        assert!(store
+            .put_hdr10plus_authored(&candidates[0], true, 1)
+            .await
+            .expect("put"));
+        assert!(store
+            .put_hdr10plus_authored(&candidates[1], false, 1)
+            .await
+            .expect("put"));
+        let hybrid_file = file(hybrid).await;
+        assert_eq!(
+            hybrid_file.hdr10plus_authored,
+            Some(true),
+            "{backend}: projected"
+        );
+        assert!(
+            plurx_core::playback::is_hdr10plus(&hybrid_file),
+            "{backend}"
+        );
+        assert_eq!(file(p7).await.hdr10plus_authored, Some(false), "{backend}");
+        assert!(
+            store
+                .hdr10plus_authored_candidates(0, 16)
+                .await
+                .expect("candidates")
+                .is_empty(),
+            "{backend}: observed titles are not candidates"
+        );
+        assert_eq!(
+            ids(&store
+                .hdr10plus_generation_candidates(0, VERSION, 16)
+                .await
+                .expect("generation")),
+            vec![p7],
+            "{backend}: a title with HDR10+ of its own is never generated for"
+        );
+        // The listing reads of every file carry it too.
+        let listed = store.files_for_item(item).await.expect("files");
+        assert_eq!(
+            listed
+                .iter()
+                .find(|row| row.id == hybrid)
+                .and_then(|row| row.hdr10plus_authored),
+            Some(true),
+            "{backend}: item listing"
+        );
+
+        // A rescanned file's observation is stale: unread, and checked again.
+        seed("/authored/hybrid.mkv", "hevc", 8, 1, 11).await;
+        assert_eq!(
+            file(hybrid).await.hdr10plus_authored,
+            None,
+            "{backend}: stale"
+        );
+        assert_eq!(
+            ids(&store
+                .hdr10plus_authored_candidates(0, 16)
+                .await
+                .expect("candidates")),
+            vec![hybrid],
+            "{backend}: replaced file"
+        );
+        // An observation never holds its file back from removal.
+        assert_eq!(
+            store.delete_files(&[p7]).await.expect("delete"),
+            1,
+            "{backend}"
+        );
+        assert!(store.get_file(p7).await.expect("read").is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn generated_hdr10plus_rows_are_fenced_to_the_file_and_version() {
     use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
     use plurx_core::transcode::hdr10plus_scan::GeneratedShot;
@@ -49691,6 +50217,24 @@ async fn generated_hdr10plus_rows_are_fenced_to_the_file_and_version() {
         let ids = |rows: Vec<plurx_core::store::MissingVideoCodecTag>| {
             rows.into_iter().map(|row| row.id).collect::<Vec<_>>()
         };
+        // Generation waits for the authored-HDR10+ check: record every DV
+        // title with an HDR10 base as carrying none of its own.
+        let observe_plain = || {
+            let store = Arc::clone(&store);
+            async move {
+                for candidate in store
+                    .hdr10plus_authored_candidates(0, 16)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: authored candidates: {error}"))
+                {
+                    assert!(store
+                        .put_hdr10plus_authored(&candidate, false, 4)
+                        .await
+                        .unwrap_or_else(|error| panic!("{backend}: observe: {error}")));
+                }
+            }
+        };
+        observe_plain().await;
         let candidates = store
             .hdr10plus_generation_candidates(0, V, 16)
             .await
@@ -49772,19 +50316,266 @@ async fn generated_hdr10plus_rows_are_fenced_to_the_file_and_version() {
             .expect("candidates")
             .is_empty());
 
-        // A replaced file's scan is neither served nor counted as done.
+        // A replaced file's scan is neither served nor counted as done, and
+        // it waits for its own check again.
         seed("/generated/p81.mkv", 8, 1, "Dolby Vision", 11).await;
         assert_eq!(
             store.hdr10plus_generation(p81, V).await.expect("read"),
             None,
             "{backend}: stale file"
         );
+        assert!(store
+            .hdr10plus_generation_candidates(0, V, 16)
+            .await
+            .expect("candidates")
+            .is_empty());
+        observe_plain().await;
         assert_eq!(
             ids(store
                 .hdr10plus_generation_candidates(0, V, 16)
                 .await
                 .expect("candidates")),
             vec![p81]
+        );
+    })
+    .await;
+}
+
+/// The HDR10+ generation job: discovery finds the one active job for a title
+/// identity, the Activity tally counts scans, verdicts and starved waits, and
+/// publication writes the row and completes the job only under its claim.
+#[tokio::test]
+async fn hdr10plus_generation_jobs_count_and_publish_only_under_their_claim() {
+    use plurx_core::store::background_jobs::{
+        ClaimJob, ClaimOutcome, EnqueueJob, Hdr10PlusGenerationCounts, JobKind, JobPayload,
+        JobRequest, JobSettlement, SettleJob,
+    };
+    use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
+    use plurx_core::transcode::hdr10plus_scan::{GeneratedShot, HDR10PLUS_GENERATION_VERSION};
+    const V: &str = HDR10PLUS_GENERATION_VERSION;
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "HDR10+ jobs".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/hdr10plus-jobs".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "DV fixture".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let seed = |path: &'static str, format: &'static str| {
+            let store = Arc::clone(&store);
+            async move {
+                let id = store
+                    .upsert_file(
+                        item,
+                        path,
+                        10,
+                        20,
+                        &ProbeResult {
+                            video_codec: Some("hevc".into()),
+                            hdr: Some("hdr10".into()),
+                            hdr_format: Some(format.into()),
+                            dolby_vision: plurx_core::domain::DolbyVisionFacts {
+                                profile: Some(8),
+                                bl_compat_id: Some(1),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"));
+                (id, format!("hdr10plus-generation:{id}:10:20:{V}"))
+            }
+        };
+        let enqueue = |file_id: i64, key: String| EnqueueJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            payload: JobPayload::Hdr10plusGeneration {
+                file_id,
+                source_size: 10,
+                source_mtime: 20,
+                version: V.into(),
+            },
+            dedupe_key: key,
+            priority: 0,
+            not_before_ms: 1000,
+            now_ms: 1000,
+            request: JobRequest {
+                scope: "hdr10plus-generation".into(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                request_digest: "a".repeat(64),
+                consumer_kind: "hdr10plus_generation".into(),
+                consumer_ref: file_id.to_string(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        };
+        let claim = |store: Arc<dyn Store>, key: String, now_ms: i64| async move {
+            let job = store
+                .active_hdr10plus_generation_job(&key)
+                .await
+                .expect("lookup")
+                .expect("active");
+            match store
+                .claim_job(ClaimJob {
+                    job_id: job.id.clone(),
+                    expected_revision: job.revision,
+                    node_id: "hdr10plus-node".into(),
+                    boot_id: uuid::Uuid::new_v4().to_string(),
+                    claim_id: uuid::Uuid::new_v4().to_string(),
+                    kind: JobKind::Hdr10plusGeneration,
+                    payload_version: 1,
+                    now_ms,
+                    dispatched_at_ms: now_ms,
+                })
+                .await
+                .expect("claim")
+            {
+                ClaimOutcome::Claimed { job } => job.token.expect("claim token"),
+                other => panic!("not claimed: {other:?}"),
+            }
+        };
+        let counts = |store: Arc<dyn Store>| async move {
+            store.hdr10plus_generation_counts(V).await.expect("counts")
+        };
+
+        let (plus, plus_key) = seed("/hdr10plus-jobs/plus.mkv", "HDR10+").await;
+        assert!(
+            matches!(
+                store
+                    .enqueue_job(enqueue(plus, plus_key))
+                    .await
+                    .expect("enqueue"),
+                EnqueueOutcome::NoDemand
+            ),
+            "{backend}: a title already carrying HDR10+ has no demand"
+        );
+
+        let (p81, p81_key) = seed("/hdr10plus-jobs/p81.mkv", "Dolby Vision").await;
+        assert!(store
+            .active_hdr10plus_generation_job(&p81_key)
+            .await
+            .expect("lookup")
+            .is_none());
+        assert!(matches!(
+            store
+                .enqueue_job(enqueue(p81, p81_key.clone()))
+                .await
+                .expect("enqueue"),
+            EnqueueOutcome::Accepted { .. }
+        ));
+        assert_eq!(
+            counts(Arc::clone(&store)).await,
+            Hdr10PlusGenerationCounts::default(),
+            "{backend}"
+        );
+
+        // Starved by its storage, the scan waits and is tallied as waiting.
+        let starved = claim(Arc::clone(&store), p81_key.clone(), 1000).await;
+        assert!(store
+            .settle_job(SettleJob {
+                token: starved,
+                settlement: JobSettlement::Yield {
+                    error_code: Some("hdr10plus_storage_starved".into()),
+                    checkpoint: None,
+                    not_before_ms: 1001,
+                },
+                now_ms: 1000,
+            })
+            .await
+            .expect("yield"));
+        assert_eq!(
+            counts(Arc::clone(&store)).await.waiting_on_storage,
+            1,
+            "{backend}"
+        );
+
+        let token = claim(Arc::clone(&store), p81_key.clone(), 1002).await;
+        let scan = Hdr10PlusGeneration::succeeded(
+            p81,
+            10,
+            20,
+            V,
+            (1, 24_000),
+            vec![GeneratedShot {
+                first_pts: 0,
+                end_pts: 1001,
+                payload: vec![0xB5, 1, 2],
+            }],
+        );
+        let mut stale = token.clone();
+        stale.claim_id = uuid::Uuid::new_v4().to_string();
+        assert!(
+            !store
+                .publish_hdr10plus_generation_job(stale, &scan, 1003)
+                .await
+                .expect("stale publish"),
+            "{backend}: a lost claim writes nothing"
+        );
+        assert_eq!(
+            store.hdr10plus_generation(p81, V).await.expect("read"),
+            None
+        );
+        assert!(store
+            .publish_hdr10plus_generation_job(token.clone(), &scan, 1003)
+            .await
+            .expect("publish"));
+        assert!(
+            store
+                .publish_hdr10plus_generation_job(token, &scan, 1004)
+                .await
+                .expect("replay"),
+            "{backend}: a replay acknowledges the same publication"
+        );
+        assert_eq!(
+            store.hdr10plus_generation(p81, V).await.expect("read"),
+            Some(scan),
+            "{backend}"
+        );
+        assert!(store
+            .active_hdr10plus_generation_job(&p81_key)
+            .await
+            .expect("lookup")
+            .is_none());
+
+        // A failed scan is a verdict: counted, never served.
+        let (p7, p7_key) = seed("/hdr10plus-jobs/p7.mkv", "Dolby Vision").await;
+        store
+            .enqueue_job(enqueue(p7, p7_key.clone()))
+            .await
+            .expect("enqueue");
+        let token = claim(Arc::clone(&store), p7_key, 1005).await;
+        assert!(store
+            .publish_hdr10plus_generation_job(
+                token,
+                &Hdr10PlusGeneration::failed(p7, 10, 20, V, "decode failed"),
+                1006,
+            )
+            .await
+            .expect("publish failure"));
+        assert_eq!(store.hdr10plus_generation(p7, V).await.expect("read"), None);
+        assert_eq!(
+            counts(Arc::clone(&store)).await,
+            Hdr10PlusGenerationCounts {
+                scanned: 1,
+                failed: 1,
+                waiting_on_storage: 0,
+            },
+            "{backend}"
         );
     })
     .await;

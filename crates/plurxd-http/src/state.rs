@@ -288,6 +288,10 @@ impl AppState {
             ffmpeg: self.system.ffmpeg.clone(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             renditions: &m7_publication::RenditionDirs,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            hdr10plus_progress_dir: (!self.system.data_dir.is_empty()).then(|| {
+                std::path::Path::new(&self.system.data_dir).join("hdr10plus-scan-progress")
+            }),
         }
     }
 

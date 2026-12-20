@@ -224,6 +224,14 @@ jobs:
             > target/rust-units/listing.json
           python3 -m validation.rust_units plan --listing target/rust-units/listing.json \
             --archive target/rust-units/archive.tar.zst $FANOUT
+      # Only this run's shards read its archive. A passing verdict drops it at
+      # once; this drops the rest once they are two hours old and their run has
+      # finished (never while shards are queued or a failed one is rerun).
+      - name: Drop Rust unit archives older than two hours
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m validation.rust_unit_archives sweep
       - name: Hand the archive to the shards
         if: steps.plan.outputs.shards != '[]'
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -236,6 +244,7 @@ jobs:
           if-no-files-found: error
           overwrite: true
           # Forgejo rounds down the remaining time. Request two days to retain one.
+          # validation/rust_unit_archives.py drops it far sooner (two hours at most).
           retention-days: 2
           compression-level: 0
       - name: Keep the plan for the verdict
@@ -644,6 +653,17 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 7
+      # Every shard job succeeded, every planned test ran and none failed: no
+      # shard is rerun and the merge-base check builds its own, so nothing
+      # reads the archive again.
+      - name: Drop this run's archive
+        if: >-
+          always() && needs.shard.result == 'success' && steps.verdict.outcome == 'success' &&
+          steps.verdict.outputs.complete == 'true' && steps.verdict.outputs.failures != 'true'
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m validation.rust_unit_archives drop --run-id "$GITHUB_RUN_ID"
       - name: Fail when a shard's partition is missing
         if: always() && steps.verdict.outputs.complete != 'true'
         run: exit 1

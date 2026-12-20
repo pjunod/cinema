@@ -199,6 +199,7 @@ fn hevc_file(hdr: Option<&str>) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(20_000_000),
         audio_streams: Vec::new(),
         subtitle_streams: Vec::new(),
@@ -924,6 +925,7 @@ fn decision_body_carries_the_delivered_dolby_vision_profile_at_top_level() {
                 hdr_format: None,
                 dv_profile: None,
                 dv_el_present: None,
+                hdr10plus_authored: None,
                 bitrate: None,
                 duration_ms: None,
                 frame_rate: None,
@@ -1295,6 +1297,7 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(90_892_368),
         // The columns, not only the label. The conversion needs the level
         // and the compatibility id as numbers to build the configuration
@@ -2379,6 +2382,7 @@ fn native_is_not_the_same_question_as_text() {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(1_000),
         audio_streams: vec![],
         subtitle_streams: vec![
@@ -2546,6 +2550,7 @@ fn the_subtitle_route_names_how_the_cues_are_produced() {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(1_000),
         audio_streams: vec![],
         subtitle_streams: [

@@ -68,12 +68,14 @@ pub(crate) mod diagnostics {
 pub(crate) use plurxd_media_core::dirs;
 pub(crate) use plurxd_telemetry::diagnostics_delivery;
 mod discovery;
+mod disk_io;
 pub(crate) use plurxd_media_core::dv_tools;
 pub(crate) use plurxd_media_core::ffmpeg;
 pub(crate) use plurxd_media_core::ffmpeg_support;
 pub(crate) use plurxd_media_core::fragindex;
 pub(crate) use plurxd_media_core::fragment_index_cluster;
 pub(crate) use plurxd_media_core::hdr10plus_copy_serving;
+pub(crate) use plurxd_media_core::hdr10plus_generation;
 pub(crate) use plurxd_media_core::hevc_census;
 pub mod http;
 mod https;
@@ -150,6 +152,7 @@ pub(crate) mod sharing_connection_custody {
 }
 pub(crate) use sharing_connection_custody::SharingConnectionCancellation;
 mod sharing_diagnosis;
+mod sharing_handoff;
 mod sharing_host;
 mod sharing_network;
 mod sharing_node;

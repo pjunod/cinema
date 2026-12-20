@@ -171,7 +171,7 @@ means "not claimed", never "unknown-so-assume-yes" — the same rule
 ```json
 {
   "v": 2,
-  "client": { "kind": "web|ios|tvos|android", "build": "86", "ua": "..." },
+  "client": { "kind": "web|ios|tvos|android", "build": "86", "ua": "...", "soc": "Vendor X1" },
   "video": [
     { "codec": "hevc",
       "profiles": ["main", "main10"],

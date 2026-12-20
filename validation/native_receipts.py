@@ -158,7 +158,9 @@ BUILD_SPECS = {
     # (one GRADLE_OPTS line; the gradlew line is unchanged); no native recipe
     # changes.
     # Plex settings and HDR10+ delivered attributes add Node cases only.
-    'Makefile': 'd8c197e72c8eff00a7fc0f98f0c39653843356f72b2b2d0e3b9c30364f9620d9',
+    # The standalone default build chooses the daemon variant in the docker
+    # and docker-up recipes; no native recipe changes.
+    'Makefile': 'aeba0d4df2c26f2a97422b9d195345a2012c84ee5cf1924eaef5ac80e67d2804',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

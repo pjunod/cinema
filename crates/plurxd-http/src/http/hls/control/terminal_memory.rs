@@ -192,10 +192,12 @@ fn device_caps(v: &plurx_core::playback::DeviceCaps) -> Option<usize> {
             kind: _,
             build: _,
             ua: _,
+            soc: _,
         } = client;
         n = add(n, client.kind.capacity())?;
         n = add(n, client.build.capacity())?;
         n = add(n, client.ua.capacity())?;
+        n = add(n, client.soc.capacity())?;
     }
     n = add(n, vec_bytes(&v.video)?)?;
     for entry in &v.video {

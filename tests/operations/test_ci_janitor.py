@@ -92,6 +92,12 @@ esac
 if [ -n "${FIXTURE_FULL_PRUNE_MARK:-}" ] && [ -f "$FIXTURE_FULL_PRUNE_MARK" ]; then
   case "$*" in *"$FIXTURE_DOCKER_ROOT"*) avail=$FIXTURE_AVAIL_AFTER_FULL_PRUNE_KB ;; esac
 fi
+# Each idle BuildKit state removed frees FIXTURE_BUILDER_STATE_KB on that volume.
+if [ -n "${FIXTURE_BUILDER_RM_LOG:-}" ] && [ -f "$FIXTURE_BUILDER_RM_LOG" ]; then
+  case "$*" in *"$FIXTURE_DOCKER_ROOT"*)
+    avail=$((avail + $(wc -l < "$FIXTURE_BUILDER_RM_LOG") * FIXTURE_BUILDER_STATE_KB)) ;;
+  esac
+fi
 printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted'
 printf 'fixture %s 0 %s 50%% /fixture\\n' "$fs" "$avail"
 """
@@ -136,13 +142,20 @@ case "$1 $2" in
     exit 0 ;;
   "volume inspect")
     for name do :; done
-    printf '%s\\n' "$FIXTURE_VOLUMES" | awk -v n="$name" '$1 == n { print $1, ($2 == "EMPTY" ? "" : $2) }'
+    # Answered in the order the format asks for.
+    case "$*" in
+      *"{{.CreatedAt}} {{.Name}}"*)
+        printf '%s\\n' "$FIXTURE_VOLUMES" | awk -v n="$name" '$1 == n { print $2, $1 }' ;;
+      *)
+        printf '%s\\n' "$FIXTURE_VOLUMES" | awk -v n="$name" '$1 == n { print $1, ($2 == "EMPTY" ? "" : $2) }' ;;
+    esac
     exit 0 ;;
   "volume rm")
     printf '%s\\n' "$*" >> "$FIXTURE_DOCKER_LOG"
     # Docker's own refusal: a volume a container uses is never removed.
-    printf '%s\\n' "$FIXTURE_VOLUMES" | awk -v n="$3" '$1 == n && $3 > 0 { bad = 1 } END { exit bad }'
-    exit $? ;;
+    printf '%s\\n' "$FIXTURE_VOLUMES" | awk -v n="$3" '$1 == n && $3 > 0 { bad = 1 } END { exit bad }' || exit 1
+    case "$3" in buildx_buildkit_*) printf '%s\\n' "$3" >> "$FIXTURE_BUILDER_RM_LOG" ;; esac
+    exit 0 ;;
 esac
 [ "$1" = info ] && exit 0
 printf '%s\\n' "$*" >> "$FIXTURE_DOCKER_LOG"
@@ -223,6 +236,8 @@ class JanitorContractCase(unittest.TestCase):
                 "FIXTURE_AVAIL_AFTER_FULL_PRUNE_KB": "",
                 "FIXTURE_JOB_AFTER_PRUNE": "",
                 "FIXTURE_VOLUMES": "",
+                "FIXTURE_BUILDER_RM_LOG": str(fixture / "builder-rm.log"),
+                "FIXTURE_BUILDER_STATE_KB": "0",
                 "FIXTURE_FS_KB": str(78 * 1024 * 1024),
                 "FIXTURE_AVAIL_KB": str(40 * 1024 * 1024),
                 "FIXTURE_USED_KB": str(4 * 1024 * 1024),
@@ -602,6 +617,81 @@ class JanitorContractCase(unittest.TestCase):
         self.assertIn("cannot reach it by pruning", result.stderr)
         self.assertEqual(self.last_run()["short_after"], 1)
         self.assertIn("1 still short", result.stdout)
+
+    def _idle_builder_host(self):
+        """lab1 on 2026-12-19: 22G free on a 117G guest against the 25G
+        reserve, the daemon's own cache and images already gone, and a 34G
+        `plurx-<runner>` BuildKit state no container holds."""
+        self._short_docker_host(avail_after_full_gb=22)
+        self.environment["FIXTURE_BUILDER_STATE_KB"] = str(34 * 1024 * 1024)
+        self.environment["FIXTURE_VOLUMES"] = "\n".join(
+            (
+                # Newest first in the listing; removal must still go oldest first.
+                "buildx_buildkit_plurx-gha-lab1-plurx-heavy-010_state 2026-12-14T05:40:33Z 0",
+                "buildx_buildkit_plurx-gha-lab1-old-010_state 2026-11-01T00:00:00Z 0",
+                # A builder in use: Docker refuses, and the fixture models it.
+                "buildx_buildkit_plurx-gha-lab1-busy-010_state 2026-10-01T00:00:00Z 1",
+                # Not a plurx builder: never this script's to take.
+                "buildx_buildkit_someone-else0_state 2026-09-01T00:00:00Z 0",
+            )
+        )
+
+    def builder_removals(self):
+        log = Path(self.environment["FIXTURE_DOCKER_LOG"])
+        if not log.exists():
+            return []
+        return [
+            line.split()[-1]
+            for line in log.read_text().splitlines()
+            if line.startswith("volume rm buildx_buildkit_")
+        ]
+
+    def test_idle_buildkit_state_is_taken_oldest_first_only_until_the_reserve(self):
+        self._idle_builder_host()
+
+        result = self.run_janitor()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The oldest idle plurx state alone closes a 3G gap: one removal, then
+        # the reserve check stops the loop before the warmer one.
+        self.assertEqual(self.builder_removals(), ["buildx_buildkit_plurx-gha-lab1-old-010_state"])
+        self.assertIn("its builder starts cold", result.stdout)
+        receipt = self.last_run()
+        self.assertEqual(receipt["builder_states"], 1)
+        self.assertEqual(receipt["short_after"], 0)
+        self.assertNotIn("cannot reach it by pruning", result.stderr)
+
+    def test_a_builder_in_use_and_a_foreign_builder_are_never_removed(self):
+        self._idle_builder_host()
+        # Nothing frees space, so every candidate is tried.
+        self.environment["FIXTURE_BUILDER_STATE_KB"] = "0"
+
+        result = self.run_janitor()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        removed = self.builder_removals()
+        self.assertNotIn("buildx_buildkit_someone-else0_state", removed)
+        self.assertNotIn("buildx_buildkit_plurx-gha-lab1-busy-010_state", removed)
+        self.assertEqual(self.last_run()["builder_states"], 2)
+        self.assertEqual(self.last_run()["short_after"], 1)
+
+    def test_buildkit_state_is_left_warm_when_the_host_meets_its_reserve(self):
+        self._idle_builder_host()
+        self.environment["FIXTURE_AVAIL_AFTER_FULL_PRUNE_KB"] = str(26 * 1024 * 1024)
+
+        result = self.run_janitor()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.builder_removals(), [])
+        self.assertEqual(self.last_run()["builder_states"], 0)
+
+    def test_dry_run_never_takes_buildkit_state(self):
+        self._idle_builder_host()
+
+        result = self.run_janitor("--dry-run")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.builder_removals(), [])
 
     def test_a_job_that_starts_during_the_prune_stops_the_wholesale_pass(self):
         self._short_docker_host(avail_after_full_gb=33)

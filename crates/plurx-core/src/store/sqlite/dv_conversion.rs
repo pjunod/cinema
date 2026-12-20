@@ -1852,18 +1852,21 @@ mod tests {
             // fixture rewind drops both before the native identity table.
             "CREATE INDEX live_subtitle_translation_operations",
             "CREATE INDEX background_jobs_subtitle_operation",
-            // v165–v167: the Plex accounts and the Plex import/session
+            // v165 adds only the waiter consumer index; the fixture rewind
+            // drops it with the subtitle scheduling indexes.
+            "CREATE INDEX background_job_waiters_consumer",
+            // v166–v168: the Plex accounts and the Plex import/session
             // adjuncts. The shared rewind drops them while they are empty.
             "CREATE TABLE plex_accounts",
             "CREATE TABLE sharing_plex_imports",
             "CREATE TABLE sharing_plex_sessions",
-            // v168: Plex server epochs, also dropped while empty.
+            // v169: Plex server epochs, also dropped while empty.
             "CREATE TABLE plex_server_epochs",
-            // v169: the Plex session player key, dropped with its table.
+            // v170: the Plex session player key, dropped with its table.
             "ADD COLUMN player_key",
-            // v170: the Plex session predecessor, dropped with its table.
+            // v171: the Plex session predecessor, dropped with its table.
             "ADD COLUMN predecessor",
-            // v171: the Plex session's playing account, dropped with its table.
+            // v172: the Plex session's playing account, dropped with its table.
             "ADD COLUMN playing_account_uuid",
         ];
 

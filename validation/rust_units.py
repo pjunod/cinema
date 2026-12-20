@@ -98,6 +98,9 @@ RECEIPT_WORKFLOWS = ("rust-units.yml", "main-fast-lane.yml")
 # A development check: one job of plurx's compile workflow, dispatched on main
 # by `ci-fleet compile submit --units` (docs/ci/RUST-UNIT-FANOUT.md §4a).
 COMPILE_WORKFLOW = "compile.yml"
+# The features the lane's archive builds the unit workspace with (rust-units.yml,
+# `make unit`). A development check builds the same features (devcheck-features).
+LANE_FEATURES = ("plurxd/cluster",)
 COMPILE_PATH = ".forgejo/workflows/compile.yml"
 JOB_COMPILE = "compile"
 COMPILE_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{7}-[0-9a-f]{6}")
@@ -257,6 +260,11 @@ class Crate:
     # Workspace or external path dependencies by kind: normal, build, dev.
     deps: dict = field(default_factory=lambda: {"normal": set(), "build": set(), "dev": set()})
     external: set = field(default_factory=set)
+    # The manifest's [features] table, its dependency keys that name members, and
+    # the (member, feature) pairs its dependency specs turn on (any kind).
+    features: dict = field(default_factory=dict)
+    aliases: dict = field(default_factory=dict)
+    requests: set = field(default_factory=set)
 
 
 def _dependency_tables(manifest):
@@ -298,15 +306,20 @@ def workspace(tree):
         crates[name] = Crate(name, directory)
         by_dir[directory] = name
         manifests[name] = manifest
+        features = manifest.get("features", {})
+        require(isinstance(features, dict), f"{path}: [features] must be a table")
+        crates[name].features = features
     for name, manifest in manifests.items():
         crate = crates[name]
         for kind, table in _dependency_tables(manifest):
             for key, spec in table.items():
                 if not isinstance(spec, dict):
                     continue
+                inherited = {}
                 if spec.get("workspace") is True:
                     inherited = shared.get(key, {})
-                    relative, base = (inherited.get("path"), "") if isinstance(inherited, dict) else (None, "")
+                    inherited = inherited if isinstance(inherited, dict) else {}
+                    relative, base = inherited.get("path"), ""
                 else:
                     relative, base = spec.get("path"), crate.directory
                 if not relative:
@@ -314,7 +327,16 @@ def workspace(tree):
                 target = posixpath.normpath(posixpath.join(base, relative))
                 if target in by_dir:
                     if by_dir[target] != name:
-                        crate.deps[kind].add(by_dir[target])
+                        member = by_dir[target]
+                        crate.deps[kind].add(member)
+                        crate.aliases[key] = member
+                        # activated_features follows weak `dep?/f` entries unconditionally.
+                        require(not spec.get("optional") and not inherited.get("optional"),
+                                f"{path}: member dependency {key} must not be optional")
+                        wanted = [*inherited.get("features", ()), *spec.get("features", ())]
+                        if spec.get("default-features", inherited.get("default-features", True)):
+                            wanted.append("default")
+                        crate.requests.update((member, f) for f in wanted)
                 else:
                     crate.external.add(target)
     return crates
@@ -335,6 +357,68 @@ def closure(crates, name):
         seen.add(current)
         stack.extend(sorted(crates[current].deps["normal"] | crates[current].deps["build"]))
     return seen
+
+
+def activated_features(crates, roots=LANE_FEATURES, excluded=()):
+    """Each member's own features a lane build turns on: `--workspace --exclude
+    <excluded> --features <roots>` with its tests, so every other member's
+    dependency specs (dev-dependencies included) unify in their features too.
+
+    Follows the manifests' [features] tables: `f` names another feature of the
+    same crate, `dep/f` and `dep?/f` a member dependency's feature (a weak
+    entry is followed too: workspace() refuses an optional member dependency),
+    and `dep:x` or a non-member's feature activates nothing a member defines.
+    """
+    on = {}
+    stack = []
+    for root in roots:
+        crate, _, feature = root.partition("/")
+        require(crate in crates and feature in crates[crate].features,
+                f"{root!r} is not a feature a workspace member defines")
+        stack.append((crate, feature))
+    for name in sorted(set(crates) - set(excluded)):
+        stack.extend(sorted((m, f) for m, f in crates[name].requests if f in crates[m].features))
+    while stack:
+        crate, feature = stack.pop()
+        if feature in on.setdefault(crate, set()):
+            continue
+        on[crate].add(feature)
+        for entry in crates[crate].features.get(feature, ()):
+            if entry.startswith("dep:"):
+                continue
+            if "/" not in entry:
+                stack.append((crate, entry))
+                continue
+            key, _, theirs = entry.partition("/")
+            member = crates[crate].aliases.get(key.removesuffix("?"))
+            if member is not None and theirs in crates[member].features:
+                stack.append((member, theirs))
+    return on
+
+
+def devcheck_features(crates, named, excluded=()):
+    """`--features` values that give each named package the lane's features.
+
+    `--features plurxd/cluster` is refused unless plurxd is selected, so a
+    targeted check names, for each crate it selects, the crate's own features
+    the lane's build turns on (plurxd-media-core/cluster, plurx-core/hiqlite-store,
+    plurx-core/fixtures, ...), and those of each member it depends on directly
+    (`dep/feature`, by its dependency key). A crate's own features reach only the
+    dependencies they forward to: plurxd-media, plurx-support and plurx-compat-plex
+    have no cluster feature, and without `plurx-core/hiqlite-store` their tests
+    would build plurx-core without the lane's store. Members further down get what
+    those forward, as in the lane. Build-dependencies are left alone: a
+    command-line `dep/feature` does not reach a host-built copy alone.
+    """
+    on = activated_features(crates, excluded=excluded)
+    values = set()
+    for crate in named:
+        values.update(f"{crate}/{feature}" for feature in on.get(crate, ()))
+        direct = crates[crate].deps["normal"] | crates[crate].deps["dev"]
+        for key, member in crates[crate].aliases.items():
+            if member in direct:
+                values.update(f"{key}/{feature}" for feature in on.get(member, ()))
+    return sorted(values)
 
 
 def reverse_dependents(crates, name):
@@ -1708,6 +1792,16 @@ def command_devcheck_filter(args):
     return 0
 
 
+def command_devcheck_features(args):
+    """One `--features` value per line: the lane's, for a targeted check's crates."""
+    config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
+    tree = Tree("HEAD")
+    named = devcheck_crates(args.crates, Keys(tree, config))
+    for value in devcheck_features(workspace(tree), named, config.excluded):
+        print(value)
+    return 0
+
+
 def command_devcheck_plan(args):
     config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
     tree = Tree("HEAD")
@@ -1761,7 +1855,8 @@ def command_local(args):
     config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
     expression = " | ".join(f"package(={name})" for name in due)
     commands = [["cargo", "nextest", "run", "--locked", "--workspace", "--exclude",
-                 *[x for c in config.excluded for x in (c,)], "--no-fail-fast", "-E", expression]]
+                 *[x for c in config.excluded for x in (c,)],
+                 *[x for f in LANE_FEATURES for x in ("--features", f)], "--no-fail-fast", "-E", expression]]
     serial = [t for name in due for t in config.serial_ignored.get(name, ())]
     if serial:
         commands.append(commands[0][:-2] + ["--run-ignored", "only", "--test-threads", "1", "-E",
@@ -1828,6 +1923,9 @@ def main(argv=None):
     p = sub.add_parser("devcheck-filter", help="nextest archive filterset for a development check's crates")
     p.add_argument("--crates", required=True)
     p.set_defaults(func=command_devcheck_filter)
+    p = sub.add_parser("devcheck-features", help="the lane's features for a targeted check's crates, as --features values")
+    p.add_argument("--crates", required=True)
+    p.set_defaults(func=command_devcheck_features)
     p = sub.add_parser("devcheck-plan", help="a one-shard plan of a development check's tests")
     p.add_argument("--crates", required=True)
     p.add_argument("--listing", required=True)

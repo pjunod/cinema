@@ -81,6 +81,7 @@ pub(crate) fn media_file(part: &PlayablePart) -> Option<MediaFile> {
         bit_depth: None,
         hdr: None,
         hdr_format: None,
+        hdr10plus_authored: None,
         max_cll: None,
         max_fall: None,
         mastering_max_luminance: None,

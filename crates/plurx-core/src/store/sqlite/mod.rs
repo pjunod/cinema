@@ -79,43 +79,43 @@ pub(crate) const OFFLINE_AUDIO_RECIPE_SCHEMA: i64 = 92;
 pub(crate) const OFFLINE_STORED_SUBTITLE_SCHEMA: i64 = 149;
 /// The Plex tables' own migrations: a source older than one has no such
 /// table, which the Hiqlite import skips.
-pub(crate) const PLEX_ACCOUNTS_TABLE_SCHEMA: i64 = 165;
+pub(crate) const PLEX_ACCOUNTS_TABLE_SCHEMA: i64 = 166;
 const _: () = assert!(migration_is(
     PLEX_ACCOUNTS_TABLE_SCHEMA,
     super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
 ));
-pub(crate) const SHARING_PLEX_IMPORTS_TABLE_SCHEMA: i64 = 166;
+pub(crate) const SHARING_PLEX_IMPORTS_TABLE_SCHEMA: i64 = 167;
 const _: () = assert!(migration_is(
     SHARING_PLEX_IMPORTS_TABLE_SCHEMA,
     super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
 ));
-pub(crate) const SHARING_PLEX_SESSIONS_TABLE_SCHEMA: i64 = 167;
+pub(crate) const SHARING_PLEX_SESSIONS_TABLE_SCHEMA: i64 = 168;
 const _: () = assert!(migration_is(
     SHARING_PLEX_SESSIONS_TABLE_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
 ));
-pub(crate) const PLEX_SERVER_EPOCHS_TABLE_SCHEMA: i64 = 168;
+pub(crate) const PLEX_SERVER_EPOCHS_TABLE_SCHEMA: i64 = 169;
 const _: () = assert!(migration_is(
     PLEX_SERVER_EPOCHS_TABLE_SCHEMA,
     super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
 ));
-/// The Plex session player key (v169); an older source has none, which the
+/// The Plex session player key (v170); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 169;
+pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 170;
 const _: () = assert!(migration_is(
     PLEX_PLAYER_KEY_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
 ));
-/// The Plex session predecessor (v170); an older source has none, which the
+/// The Plex session predecessor (v171); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 170;
+pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 171;
 const _: () = assert!(migration_is(
     PLEX_PREDECESSOR_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
 ));
-/// The Plex session's playing account uuid (v171); an older source has
+/// The Plex session's playing account uuid (v172); an older source has
 /// none, which the Hiqlite import projects as NULL.
-pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 171;
+pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 172;
 const _: () = assert!(migration_is(
     PLEX_ACCOUNT_UUID_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
@@ -241,6 +241,11 @@ const _: () = assert!(migration_is(
 const _: () = assert!(migration_is(
     SUBTITLE_JOB_OPERATION_INDEX_VERSION,
     super::subtitle_translation_indexes::JOB_OPERATION_INDEX
+));
+const WAITER_CONSUMER_INDEX_VERSION: i64 = 165;
+const _: () = assert!(migration_is(
+    WAITER_CONSUMER_INDEX_VERSION,
+    super::background_job_waiter_indexes::CONSUMER_INDEX
 ));
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
@@ -1566,19 +1571,21 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::subtitle_translation_indexes::LIVE_OPERATIONS_INDEX,
     // v164: subtitle job cancellation seeks the operation's own jobs.
     super::subtitle_translation_indexes::JOB_OPERATION_INDEX,
-    // v165: linked Plex accounts (Plex source connector).
+    // v165: consumer-addressed waiter writes seek their consumer's waiters.
+    super::background_job_waiter_indexes::CONSUMER_INDEX,
+    // v166: linked Plex accounts (Plex source connector).
     super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
-    // v166: Plex imports beside their sharing_imports rows.
+    // v167: Plex imports beside their sharing_imports rows.
     super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
-    // v167: Plex playback sessions.
+    // v168: Plex playback sessions.
     super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
-    // v168: each Plex server's durable catalogue epoch.
+    // v169: each Plex server's durable catalogue epoch.
     super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
-    // v169: the viewer's player on each Plex session row.
+    // v170: the viewer's player on each Plex session row.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
-    // v170: the predecessor a make-before-break Plex successor names.
+    // v171: the predecessor a make-before-break Plex successor names.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
-    // v171: the Plex account a session plays as, under a user's own link.
+    // v172: the Plex account a session plays as, under a user's own link.
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
 ];
 
@@ -1699,7 +1706,9 @@ const FILE_COLS: &str = concat!(
     ", ",
     super::downloaded_subtitles::file_track_projection!(),
     ", ",
-    crate::scan::probe::file_in_band_projection!()
+    crate::scan::probe::file_in_band_projection!(),
+    ", ",
+    super::hdr10plus_authored::hdr10plus_authored_projection!()
 );
 
 fn file_from_row(row: &Row<'_>) -> rusqlite::Result<MediaFile> {
@@ -1744,6 +1753,7 @@ fn file_from_row(row: &Row<'_>) -> rusqlite::Result<MediaFile> {
         max_fall: row.get(28)?,
         mastering_max_luminance: row.get(29)?,
         luminance_source: row.get(30)?,
+        hdr10plus_authored: row.get::<_, Option<i64>>(34)?.map(|value| value != 0),
         audio_equivalence: Vec::new(),
     }
     .with_audio_equivalence(row.get::<_, Option<String>>(31)?.as_deref())
@@ -1949,6 +1959,9 @@ impl SqliteStore {
         super::playback_device_caps::install_sqlite(&conn)?;
         // Generated HDR10+ per file, the same additive extension shape.
         super::hdr10plus_generated::install_sqlite(&conn)?;
+        // Authored HDR10+ in Dolby Vision titles, the same additive shape. File
+        // reads project it, so it is installed before the store is handed out.
+        super::hdr10plus_authored::install_sqlite(&conn)?;
         Self::backfill_hdr_format(&conn)?;
         Ok(SqliteStore {
             lifecycle,
