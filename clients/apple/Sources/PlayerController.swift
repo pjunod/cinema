@@ -11935,6 +11935,13 @@ extension PlayerController: PreparedSuccessorHost {
         if action.effectiveSelection.height > 0 {
             sessionHeight = action.effectiveSelection.height
         }
+        // The successor's burn is the server's description of the session
+        // now playing, exactly as `open()` records its own create's burn. A
+        // burn successor the server staged for the viewer's pick (its intent
+        // now names the burn), or a no-burn one replacing it, must not leave
+        // the previous session's answer behind: the next selection's route
+        // reads this to decide whether leaving a burn needs a reopen.
+        activeBurnedSubtitle = action.effectiveSelection.subtitleBurn
         isDirectPlayback = false
         // Metrics capture their installed session/candidate once. Bind every
         // successor, including manual-to-Auto, before installing observation;

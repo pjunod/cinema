@@ -9157,6 +9157,21 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(mode(3), .burn)
     }
 
+    /// A prepared successor is the session that plays after its commit, so
+    /// its burn replaces the incumbent's, as `open()` does for its own create.
+    func testPreparedCommitAdoptsTheSuccessorsBurn() throws {
+        let source = try String(contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().appendingPathComponent("../Sources/PlayerController.swift")
+            .standardizedFileURL, encoding: .utf8)
+        let commit = try XCTUnwrap(source.range(of: "func commitPreparedSuccessor("))
+        let body = source[commit.upperBound...]
+        let session = try XCTUnwrap(body.range(of: "sessionId = action.sessionId"))
+        let burn = try XCTUnwrap(body.range(of: "activeBurnedSubtitle = action.effectiveSelection.subtitleBurn"))
+        XCTAssertLessThan(session.lowerBound, burn.lowerBound)
+        let end = try XCTUnwrap(body.range(of: "\n    func "))
+        XCTAssertLessThan(burn.lowerBound, end.lowerBound, "adopted inside the commit itself")
+    }
+
     func testPGSOverlayMenuDistinguishesOverlayFromBurnIn() {
         let overlay = SubtitleTrack(
             index: 0,
