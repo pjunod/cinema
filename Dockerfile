@@ -149,6 +149,16 @@ RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplace
         $(PKG_CONFIG_PATH="$placebo_pc" pkg-config --cflags --libs libplacebo) -lm \
         -o /build-inputs/test_dm_active_area \
     && LD_LIBRARY_PATH=/opt/dv-bundle/lib /build-inputs/test_dm_active_area
+# The closed-form display-management control: family and trim selection on the
+# committed RPU tags through the patched parser, range and monotonicity at
+# every bucket, and the model's pinned golden values. CPU only, the flags of
+# build_target_controls.sh; a model change that moves the goldens fails here.
+RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplacebo.pc -print)") \
+    && cc -O2 -fno-math-errno -std=c11 -Wall -Wextra -Werror -I/opt/dv-dependencies/include \
+        /build-inputs/dv_processing/controls/test_dv_dm.c /opt/dv-dependencies/lib/libdovi.a \
+        $(PKG_CONFIG_PATH="$placebo_pc" pkg-config --cflags --libs libplacebo) -lm -lpthread -ldl \
+        -o /build-inputs/test_dv_dm \
+    && LD_LIBRARY_PATH=/opt/dv-bundle/lib /build-inputs/test_dv_dm /build-inputs/dv_processing/controls/tags
 # libdovi.a is built from plurx's patched parser (vendor/dolby_vision), so
 # every RPU of the SYNTHETIC CM4+ vectors parses and writes back byte for
 # byte, and keeps its unknown extension levels through the conversion
