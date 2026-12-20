@@ -166,11 +166,33 @@ data class VideoPackaging(val container: String, val track: String = "native")
  * in MP4 and QuickTime, and the native `V_MPEG4/ISO/` Matroska track; a
  * Matroska `V_MS/VFW/FOURCC` track (a remux from AVI) reads as an unknown
  * video type.
+ *
+ * A `container` is the file extension, as the server names one, and must be
+ * in [DIRECT_PLAY_CONTAINERS]: a packaging outside it can never direct-play.
+ * The claim says nothing about a profile; an Advanced Simple stream using
+ * quarter-pel or global motion compensation can still fail in a decoder, and
+ * the no-picture rescue is what answers that.
  */
+/** The server reads `packaging`, with the track kinds [PACKAGED_VIDEO] uses (`native`). */
+internal const val VIDEO_PACKAGING_FEATURE = "video_packaging_v1"
+
+/**
+ * The decoders this client may claim to a server that advertises
+ * [serverFeatures]. A codec in [PACKAGED_VIDEO] is claimed only where the
+ * server reads `packaging`: a server that predates the field ignores it, and
+ * would take the codec as claimed for every container. There it is left out,
+ * as it was before it could be claimed at all, and the server re-encodes it.
+ */
+internal fun claimableDecoderLimits(
+    limits: List<VideoDecoderLimit>,
+    serverFeatures: Collection<String>,
+): List<VideoDecoderLimit> =
+    if (VIDEO_PACKAGING_FEATURE in serverFeatures) limits
+    else limits.filterNot { it.codec in PACKAGED_VIDEO }
+
 internal val PACKAGED_VIDEO: Map<String, List<VideoPackaging>> = mapOf(
     "mpeg4" to listOf(
         VideoPackaging("mp4"),
-        VideoPackaging("m4v"),
         VideoPackaging("mov"),
         VideoPackaging("mkv"),
     ),

@@ -17,6 +17,7 @@ import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import java.io.EOFException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -54,6 +55,9 @@ class VideoPackagingReadersTest {
         for (fixture in fixtures) {
             val claimed = fixture.packaging in PACKAGED_VIDEO.getValue(fixture.codec)
             val read = videoSampleType(fixture.file)
+            // A file the readers get nothing from would pass as "unclaimed"
+            // whatever it holds: every fixture must yield a video track.
+            assertNotNull("${fixture.file} yields no video track", read)
             assertEquals(
                 "${fixture.file} reads as $read",
                 claimed,
@@ -64,13 +68,14 @@ class VideoPackagingReadersTest {
 
     @Test
     fun everyClaimedPackagingHasAFileHere() {
-        // An entry with no file would be a claim nothing checks. `m4v` is the
-        // MP4 reader under another extension and shares the MP4 file.
-        val covered = fixtures.map { it.codec to it.packaging }.toSet() +
-            ("mpeg4" to VideoPackaging("m4v"))
+        // An entry with no file would be a claim nothing checks, and one whose
+        // container the client never direct-plays would be a claim nothing uses.
+        val covered = fixtures.map { it.codec to it.packaging }.toSet()
+        val containers = DIRECT_PLAY_CONTAINERS.split(',')
         for ((codec, packagings) in PACKAGED_VIDEO) {
             for (packaging in packagings) {
                 assertTrue("$codec in $packaging has no fixture", (codec to packaging) in covered)
+                assertTrue("$codec in $packaging is not a direct-play container", packaging.container in containers)
             }
         }
     }

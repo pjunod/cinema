@@ -103,7 +103,7 @@ object Caps {
         if (videoLimits.none { it.codec == "h264" }) {
             videoLimits += VideoDecoderLimit("h264", 1080)
         }
-        val video = videoCodecCaps(videoLimits)
+        val video = videoCodecCaps(claimableDecoderLimits(videoLimits, Session.capabilityFeatures))
 
         val encodings = sinkEncodings(context)
         val sinkFacts = liveSinkFacts(context)

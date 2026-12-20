@@ -768,7 +768,7 @@ class CapsPolicyTest {
         val packaged = entries.single { it.codec == "mpeg4" }
         assertNull(plain.packaging)
         assertEquals(
-            listOf(VideoPackaging("mp4"), VideoPackaging("m4v"), VideoPackaging("mov"), VideoPackaging("mkv")),
+            listOf(VideoPackaging("mp4"), VideoPackaging("mov"), VideoPackaging("mkv")),
             packaged.packaging,
         )
         val wire = Json { explicitNulls = false }
@@ -776,8 +776,22 @@ class CapsPolicyTest {
         assertTrue(
             wire.encodeToString(packaged)
                 .contains(
-                    """"packaging":[{"container":"mp4"},{"container":"m4v"},{"container":"mov"},{"container":"mkv"}]""",
+                    """"packaging":[{"container":"mp4"},{"container":"mov"},{"container":"mkv"}]""",
                 ),
         )
+    }
+
+    @Test
+    fun aPackagingBoundCodecIsClaimedOnlyToAServerThatReadsPackaging() {
+        val limits = listOf(VideoDecoderLimit("h264", 1080), VideoDecoderLimit("mpeg4", 360))
+        // A server that predates the field ignores it on `/decision` and
+        // would take MPEG-4 as claimed for every container, including the
+        // Matroska Video-for-Windows tracks that play with no picture.
+        assertEquals(listOf("h264"), claimableDecoderLimits(limits, emptyList()).map { it.codec })
+        assertEquals(listOf("h264"), claimableDecoderLimits(limits, listOf("video_packaging_v2")).map { it.codec })
+        assertEquals(limits, claimableDecoderLimits(limits, listOf("other", VIDEO_PACKAGING_FEATURE)))
+        // The token covers the track kinds: this client sends only `native`.
+        assertTrue(PACKAGED_VIDEO.values.flatten().all { it.track == "native" })
+        assertTrue(Server().capability_features.isEmpty())
     }
 }

@@ -403,8 +403,14 @@ class Controller internal constructor(
 
     /** One final H.264 compatibility transcode; failure after that is terminal. */
     private var compatibilityTranscodeUsed = false
-    /** The attachment whose missing picture was already handed to the rescue ladder. */
-    private var unreadablePictureAttachment: Any? = null
+    /**
+     * The media epoch whose missing picture reached the rescue ladder, and the
+     * failure raised for it. The epoch, not the player: a reopen keeps the
+     * player and changes the media. It is spent only once [handlePlayerError]
+     * is past its early exits, so a rescue it declined is asked for again.
+     */
+    private var unreadablePictureEpoch: Long? = null
+    private var unreadablePictureFailure: PlaybackException? = null
 
     /** One route refresh per attached item, separate from the transcode budget. */
     private var sinkRetryUsed = false
@@ -1483,6 +1489,7 @@ class Controller internal constructor(
 
         private suspend fun handlePlayerError(error: PlaybackException) {
             val failureAttachment = player
+            val failureEpoch = mediaMutationEpoch
             val failureAttempt = stallGuard.observeStall()
             if (!playbackControlBootstrapFence.isActive()) return
             // The departing item's failure does not own a newer requested
@@ -1512,6 +1519,10 @@ class Controller internal constructor(
                 )
                 surfaceOwner.logOnly(mediaMutationEpoch, "paused error parked (${error.errorCodeName})")
                 return
+            }
+            if (error === unreadablePictureFailure) {
+                unreadablePictureFailure = null
+                unreadablePictureEpoch = failureEpoch
             }
             // Only a transport failure can be answered by another node, and
             // for 2004 only some of them: `nodeFailoverEligible` reads the
@@ -1709,7 +1720,8 @@ class Controller internal constructor(
         }
 
         override fun onTracksChanged(tracks: Tracks) {
-            if (unreadablePictureAttachment !== player && pictureUnreadable(
+            val epoch = mediaMutationEpoch
+            if (unreadablePictureEpoch != epoch && pictureUnreadable(
                     deliveryMode = deliveryMode,
                     planHasPicture = plan.videoCodec != null && !plan.isAudioOnly,
                     trackGroups = tracks.groups.size,
@@ -1718,14 +1730,17 @@ class Controller internal constructor(
                     },
                 )
             ) {
-                unreadablePictureAttachment = player
                 val failure = PlaybackException(
                     "the source file has no video track this player can show",
                     null,
                     PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
                 )
+                unreadablePictureFailure = failure
                 scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { handlePlayerError(failure) }
-                return
+                // The handler can decline (a newer recipe owns the media, or a
+                // paused session is parked). Then this is an ordinary track
+                // change, and the next one asks again.
+                if (unreadablePictureEpoch == epoch) return
             }
             confirmSplitAudio(tracks)
             applyTextSelection()
