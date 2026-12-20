@@ -467,6 +467,19 @@ pub(super) fn register_test_preparation(
     cancelled
 }
 
+/// Mark a registered test preparation as a verified FEL upgrade, the flag
+/// `stage_prepared_successor_with_delivery_as` sets for FEL into Profile 8.
+#[cfg(test)]
+pub(super) fn mark_test_preparation_verified_fel(staged_incarnation_id: &str) {
+    if let Some(active) = active_prepared_successors()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(staged_incarnation_id)
+    {
+        active.verified_fel_upgrade = true;
+    }
+}
+
 fn arm_preparation_foreground_watch(active: ActivePreparedSuccessor) {
     tokio::spawn(async move {
         let mut reported_cached_contention = false;
@@ -583,8 +596,9 @@ impl ActivePreparedSuccessor {
             && preparation.owner_node_id == route.owner_node_id
             && self.owner_epoch == route.owner_epoch
             && preparation.playback_id == route.playback_id
-            && preparation.recipe_json == route.recipe_json
-            && preparation.response_json == route.response_json
+            // A primed successor's capture seals before it is offered, which
+            // rewrites both values; the sealed row is still this stage's own.
+            && plurx_core::store::PreparedOutputSeal::reserved_json_matches(preparation, route)
     }
 }
 
@@ -2910,6 +2924,7 @@ pub(super) enum PreparationStageRefusal {
     RefitUnavailable,
     PrincipalUnsupported,
     RollingRemoteOwner,
+    ProcessedCapabilitiesChanged,
     RecipeSerialization,
     ResponseSerialization,
     PlanningCapsSerialization,
@@ -3285,6 +3300,33 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         staged_request.split_audio = false;
         staged_request.vod_copy_layout = None;
     }
+    // Early refusal of processed work the commit fence would retire anyway.
+    // Decoder constraints are compared without their revisions, which create
+    // and control number independently; the presentation target is compared
+    // whole, revision included, exactly as the commit fence compares it.
+    // Without an accepted snapshot the commit fence decides.
+    if processing.is_some() && candidate.candidate_context.is_some() {
+        let accepted = tokio::time::timeout(
+            PREPARATION_STORE_BUDGET,
+            gate.accepted_capabilities(route.incarnation_id.clone(), route.owner_epoch),
+        )
+        .await
+        .ok()
+        .flatten();
+        if let Some(accepted) = accepted.filter(|accepted| accepted.decoder_caps.is_some()) {
+            if accepted.presentation_target != predecessor.presentation_target
+                || !crate::playback_control::same_decoder_constraints(
+                    predecessor.decoder_caps.as_ref(),
+                    accepted.decoder_caps.as_ref(),
+                )
+            {
+                return PreparationStageOutcome::refused(
+                    session_id,
+                    PreparationStageRefusal::ProcessedCapabilitiesChanged,
+                );
+            }
+        }
+    }
     let staged_recipe = RemoteStartRequest {
         retained_output: None,
         retained_output_receiver: Some(1),
@@ -3447,6 +3489,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             grade,
             None,
             None,
+            false,
             staged_request
                 .candidate_context
                 .as_ref()

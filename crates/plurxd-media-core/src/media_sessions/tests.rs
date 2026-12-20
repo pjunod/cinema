@@ -4921,6 +4921,37 @@ fn an_owner_plan_refusal_body_is_decoded_without_http() {
     }
 }
 
+/// The one counted Store read of a session-keyed route counts before it
+/// reads, so `plurx_media_session_route_reads_total` accounts for every route
+/// read. plurxd-http's `applied_route_inventory` pins this helper as the only
+/// caller of the Store method across the daemon crates.
+#[test]
+fn the_counted_route_read_counts_its_site_before_reading_the_store() {
+    let helper = include_str!("../media_sessions.rs")
+        .split_once("pub async fn read_media_session_route<")
+        .expect("the counted read")
+        .1
+        .split_once("\n}\n")
+        .expect("end of the counted read")
+        .0
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let count = helper
+        .find("ROUTE_READS[site.index()][0].fetch_add(1, Ordering::Relaxed);")
+        .expect("the counted read counts its site as an authority read");
+    let read = helper
+        .find("store.media_session_route(session_id).await")
+        .expect("the counted read reads the Store");
+    assert!(count < read, "the count precedes the read");
+    assert_eq!(
+        helper.matches("media_session_route(").count(),
+        1,
+        "the counted read makes exactly one Store read"
+    );
+}
+
 #[test]
 fn route_reads_are_exposed_for_every_site_and_source() {
     // Each variant owns its own label and its own counter row.

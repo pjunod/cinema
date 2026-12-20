@@ -27,6 +27,7 @@ publish receipts under the same names, so ``adopt`` reuses those passes too.
 from __future__ import annotations
 
 import argparse
+import hashlib
 from dataclasses import dataclass, field
 import io
 import json
@@ -97,6 +98,9 @@ RECEIPT_WORKFLOWS = ("rust-units.yml", "main-fast-lane.yml")
 # A development check: one job of plurx's compile workflow, dispatched on main
 # by `ci-fleet compile submit --units` (docs/ci/RUST-UNIT-FANOUT.md §4a).
 COMPILE_WORKFLOW = "compile.yml"
+# The features the lane's archive builds the unit workspace with (rust-units.yml,
+# `make unit`). A development check builds the same features (devcheck-features).
+LANE_FEATURES = ("plurxd/cluster",)
 COMPILE_PATH = ".forgejo/workflows/compile.yml"
 JOB_COMPILE = "compile"
 COMPILE_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{7}-[0-9a-f]{6}")
@@ -152,6 +156,34 @@ def read_json(path, limit=MAX_RECEIPT_BYTES):
 
 
 digest_lines = evidence.digest_lines
+
+
+def archive_identity(path):
+    """The archive's size and SHA-256, as the plan records them and a shard checks them."""
+    digest, size = hashlib.sha256(), 0
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+            size += len(block)
+    return {"bytes": size, "sha256": digest.hexdigest()}
+
+
+def require_archive(plan, archive):
+    """Refuse an archive that is not the one the plan was made from.
+
+    The plan is the archive job's statement of what it built. A shard runs nothing from bytes
+    that statement does not name: a cut-off download, or an archive from another build.
+    """
+    stated = plan.get("archive")
+    require(isinstance(stated, dict) and set(stated) == {"bytes", "sha256"}
+            and type(stated["bytes"]) is int and isinstance(stated["sha256"], str)
+            and HEX64.fullmatch(stated["sha256"]),
+            "the plan does not state its archive's size and SHA-256")
+    size = Path(archive).stat().st_size
+    require(size == stated["bytes"], f"the archive is {size} bytes; the plan states {stated['bytes']}")
+    found = archive_identity(archive)["sha256"]
+    require(found == stated["sha256"], f"the archive's SHA-256 is {found}; the plan states {stated['sha256']}")
+    return found
 
 
 # --------------------------------------------------------------------------
@@ -228,6 +260,11 @@ class Crate:
     # Workspace or external path dependencies by kind: normal, build, dev.
     deps: dict = field(default_factory=lambda: {"normal": set(), "build": set(), "dev": set()})
     external: set = field(default_factory=set)
+    # The manifest's [features] table, its dependency keys that name members, and
+    # the (member, feature) pairs its dependency specs turn on (any kind).
+    features: dict = field(default_factory=dict)
+    aliases: dict = field(default_factory=dict)
+    requests: set = field(default_factory=set)
 
 
 def _dependency_tables(manifest):
@@ -269,15 +306,20 @@ def workspace(tree):
         crates[name] = Crate(name, directory)
         by_dir[directory] = name
         manifests[name] = manifest
+        features = manifest.get("features", {})
+        require(isinstance(features, dict), f"{path}: [features] must be a table")
+        crates[name].features = features
     for name, manifest in manifests.items():
         crate = crates[name]
         for kind, table in _dependency_tables(manifest):
             for key, spec in table.items():
                 if not isinstance(spec, dict):
                     continue
+                inherited = {}
                 if spec.get("workspace") is True:
                     inherited = shared.get(key, {})
-                    relative, base = (inherited.get("path"), "") if isinstance(inherited, dict) else (None, "")
+                    inherited = inherited if isinstance(inherited, dict) else {}
+                    relative, base = inherited.get("path"), ""
                 else:
                     relative, base = spec.get("path"), crate.directory
                 if not relative:
@@ -285,7 +327,16 @@ def workspace(tree):
                 target = posixpath.normpath(posixpath.join(base, relative))
                 if target in by_dir:
                     if by_dir[target] != name:
-                        crate.deps[kind].add(by_dir[target])
+                        member = by_dir[target]
+                        crate.deps[kind].add(member)
+                        crate.aliases[key] = member
+                        # activated_features follows weak `dep?/f` entries unconditionally.
+                        require(not spec.get("optional") and not inherited.get("optional"),
+                                f"{path}: member dependency {key} must not be optional")
+                        wanted = [*inherited.get("features", ()), *spec.get("features", ())]
+                        if spec.get("default-features", inherited.get("default-features", True)):
+                            wanted.append("default")
+                        crate.requests.update((member, f) for f in wanted)
                 else:
                     crate.external.add(target)
     return crates
@@ -306,6 +357,55 @@ def closure(crates, name):
         seen.add(current)
         stack.extend(sorted(crates[current].deps["normal"] | crates[current].deps["build"]))
     return seen
+
+
+def activated_features(crates, roots=LANE_FEATURES, excluded=()):
+    """Each member's own features a lane build turns on: `--workspace --exclude
+    <excluded> --features <roots>` with its tests, so every other member's
+    dependency specs (dev-dependencies included) unify in their features too.
+
+    Follows the manifests' [features] tables: `f` names another feature of the
+    same crate, `dep/f` and `dep?/f` a member dependency's feature (a weak
+    entry is followed too: workspace() refuses an optional member dependency),
+    and `dep:x` or a non-member's feature activates nothing a member defines.
+    """
+    on = {}
+    stack = []
+    for root in roots:
+        crate, _, feature = root.partition("/")
+        require(crate in crates and feature in crates[crate].features,
+                f"{root!r} is not a feature a workspace member defines")
+        stack.append((crate, feature))
+    for name in sorted(set(crates) - set(excluded)):
+        stack.extend(sorted((m, f) for m, f in crates[name].requests if f in crates[m].features))
+    while stack:
+        crate, feature = stack.pop()
+        if feature in on.setdefault(crate, set()):
+            continue
+        on[crate].add(feature)
+        for entry in crates[crate].features.get(feature, ()):
+            if entry.startswith("dep:"):
+                continue
+            if "/" not in entry:
+                stack.append((crate, entry))
+                continue
+            key, _, theirs = entry.partition("/")
+            member = crates[crate].aliases.get(key.removesuffix("?"))
+            if member is not None and theirs in crates[member].features:
+                stack.append((member, theirs))
+    return on
+
+
+def devcheck_features(crates, named, excluded=()):
+    """`--features` values that give each named package the lane's features.
+
+    `--features plurxd/cluster` is refused unless plurxd is selected, so a
+    targeted check names, for each crate it selects, the crate's own features
+    the lane's build turns on (plurxd-media-core/cluster, plurx-core/hiqlite-store,
+    plurx-core/fixtures, ...); Cargo carries each down to its dependencies.
+    """
+    on = activated_features(crates, excluded=excluded)
+    return [f"{crate}/{feature}" for crate in named for feature in sorted(on.get(crate, ()))]
 
 
 def reverse_dependents(crates, name):
@@ -1179,14 +1279,15 @@ def run_shard(plan_path, archive, index, threads):
     plan = read_json(plan_path)
     count = plan["shards"]
     require(1 <= index <= count, f"shard {index} is outside 1..{count}")
+    checked = require_archive(plan, archive)
     test_tmp = use_checkout_test_tmp()
     try:
-        return run_shard_tests(plan, archive, index, count, threads, test_tmp)
+        return run_shard_tests(plan, archive, index, count, threads, test_tmp, checked=checked)
     finally:
         shutil.rmtree(test_tmp, ignore_errors=True)
 
 
-def run_shard_tests(plan, archive, index, count, threads, test_tmp):
+def run_shard_tests(plan, archive, index, count, threads, test_tmp, *, checked):
     require_test_disk(test_tmp)
     bound_cpus()
     outcomes = {}
@@ -1217,8 +1318,11 @@ def run_shard_tests(plan, archive, index, count, threads, test_tmp):
         results[crate] = {"passed": sorted(t for t, o in mine.items() if o == "PASS"),
                           "failed": sorted(t for t, o in mine.items() if o == "FAIL"),
                           "skipped": sorted(t for t, o in mine.items() if o == "SKIP")}
+    # `checked` is the digest run_shard measured and matched to the plan before any test ran; the
+    # receipt names it so the verdict can hold it to the plan it reads itself.
     receipt = {"schema": SCHEMA, "producer": "validation.rust_units", "run": plan["run"],
                "index": index, "shards": count, "head": plan["head"],
+               "archive": checked,
                "job": JOB_SHARD.format(index=index), "results": results}
     write_json(STATE / "shard" / "receipt.json", receipt)
     failed = sum(len(r["failed"]) for r in results.values())
@@ -1237,15 +1341,21 @@ def collect(plan, receipts):
 
     Complete means one receipt per shard and every planned test exactly once
     with a non-skipped outcome. Failed outcomes remain visible to the gate.
-    Integrity problems (a receipt from another plan, a test in two shards)
-    raise; a missing shard or test is returned so the passes that did run can
-    still be published.
+    Integrity problems (a receipt from another plan or archive, a test in two
+    shards) raise; a missing shard or test is returned so the passes that did
+    run can still be published.
     """
+    stated = plan.get("archive")
+    require(isinstance(stated, dict) and isinstance(stated.get("sha256"), str)
+            and HEX64.fullmatch(stated["sha256"]), "the plan does not state its archive's size and SHA-256")
     by_index = {}
     for receipt in receipts:
         require(receipt.get("schema") == SCHEMA and receipt.get("run") == plan["run"]
                 and receipt.get("shards") == plan["shards"] and receipt.get("head") == plan["head"],
                 "a shard receipt belongs to another plan")
+        require(receipt.get("archive") == stated["sha256"],
+                f"shard {receipt.get('index')} ran from archive {receipt.get('archive')}; "
+                f"the plan states {stated['sha256']}")
         index = receipt.get("index")
         require(index not in by_index, f"two receipts for shard {index}")
         by_index[index] = receipt
@@ -1397,6 +1507,7 @@ def command_plan(args):
     listing = read_json(args.listing, limit=256 * 1024 * 1024)
     plan = make_plan(selection_doc, pending, listing, config, int(os.environ.get("GITHUB_RUN_ID", "0")),
                      fanout=getattr(args, "fanout", False))
+    plan["archive"] = archive_identity(args.archive)
     write_json(args.output, plan)
     total = sum(len(c["remaining"]) + len(c["serial"]) for c in plan["crates"].values())
     adopted = sum(len(c["adopted"]) for c in plan["crates"].values())
@@ -1668,6 +1779,16 @@ def command_devcheck_filter(args):
     return 0
 
 
+def command_devcheck_features(args):
+    """One `--features` value per line: the lane's, for a targeted check's crates."""
+    config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
+    tree = Tree("HEAD")
+    named = devcheck_crates(args.crates, Keys(tree, config))
+    for value in devcheck_features(workspace(tree), named, config.excluded):
+        print(value)
+    return 0
+
+
 def command_devcheck_plan(args):
     config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
     tree = Tree("HEAD")
@@ -1677,6 +1798,7 @@ def command_devcheck_plan(args):
     matching = filter_matches(read_json(args.matching, limit=256 * 1024 * 1024)) if args.matching else None
     plan = devcheck_plan(tree.commit, crates, keys, listing, config,
                          int(os.environ.get("GITHUB_RUN_ID", "0")), matching)
+    plan["archive"] = archive_identity(args.archive)
     write_json(args.output, plan)
     summarize([f"Rust units development check at {tree.commit[:12]}: "
                f"{sum(len(c['remaining']) + len(c['serial']) for c in plan['crates'].values())} tests."] +
@@ -1720,7 +1842,8 @@ def command_local(args):
     config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
     expression = " | ".join(f"package(={name})" for name in due)
     commands = [["cargo", "nextest", "run", "--locked", "--workspace", "--exclude",
-                 *[x for c in config.excluded for x in (c,)], "--no-fail-fast", "-E", expression]]
+                 *[x for c in config.excluded for x in (c,)],
+                 *[x for f in LANE_FEATURES for x in ("--features", f)], "--no-fail-fast", "-E", expression]]
     serial = [t for name in due for t in config.serial_ignored.get(name, ())]
     if serial:
         commands.append(commands[0][:-2] + ["--run-ignored", "only", "--test-threads", "1", "-E",
@@ -1756,6 +1879,7 @@ def main(argv=None):
     p.add_argument("--selection", default=str(STATE / "selection.json"))
     p.add_argument("--pending", default=str(STATE / "pending.json"))
     p.add_argument("--listing", required=True)
+    p.add_argument("--archive", required=True, help="the archive the listing was read from")
     p.add_argument("--output", default=str(STATE / "plan.json"))
     p.add_argument("--fanout", action="store_true",
                    help="run a plan of two or more shards as one job on AWS spot VMs (validation/fanout/ci.py)")
@@ -1786,9 +1910,13 @@ def main(argv=None):
     p = sub.add_parser("devcheck-filter", help="nextest archive filterset for a development check's crates")
     p.add_argument("--crates", required=True)
     p.set_defaults(func=command_devcheck_filter)
+    p = sub.add_parser("devcheck-features", help="the lane's features for a targeted check's crates, as --features values")
+    p.add_argument("--crates", required=True)
+    p.set_defaults(func=command_devcheck_features)
     p = sub.add_parser("devcheck-plan", help="a one-shard plan of a development check's tests")
     p.add_argument("--crates", required=True)
     p.add_argument("--listing", required=True)
+    p.add_argument("--archive", required=True, help="the archive the listing was read from")
     p.add_argument("--matching", help="the same listing filtered by the check's filterset")
     p.add_argument("--output", default=str(STATE / "plan.json"))
     p.set_defaults(func=command_devcheck_plan)

@@ -150,13 +150,14 @@ fn sent_video(rendition: &Rendition) -> Option<plurx_core::playback::sent_stream
             .filter(|codec| !codec.is_empty())?;
         let video = rendition.recipe.video;
         let preserve = video.preserves_dolby_vision();
+        let dynamic_range = plurx_core::playback::delivered_dynamic_range(
+            file,
+            plurx_core::playback::PlaybackMethod::Remux,
+            preserve,
+            plurx_core::transcode::OutputGrade::Sdr,
+        );
         return Some(SentVideo::planned_copy(
-            plurx_core::playback::delivered_dynamic_range(
-                file,
-                plurx_core::playback::PlaybackMethod::Remux,
-                preserve,
-                plurx_core::transcode::OutputGrade::Sdr,
-            ),
+            dynamic_range,
             plurx_core::playback::delivered_dolby_vision_profile(
                 file,
                 plurx_core::playback::PlaybackMethod::Remux,
@@ -164,7 +165,10 @@ fn sent_video(rendition: &Rendition) -> Option<plurx_core::playback::sent_stream
                 video.converts_dolby_vision(),
             ),
             plurx_core::playback::hdr10plus_rows::delivered_hdr10plus(
-                plurx_core::playback::is_hdr10plus(file),
+                plurx_core::playback::delivery_counts_hdr10plus(
+                    file,
+                    dynamic_range == "dolby_vision",
+                ),
                 if video.hdr10plus_generated().is_some() {
                     plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivery::CopiedGenerated
                 } else {

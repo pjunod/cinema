@@ -262,9 +262,10 @@ A voter's producer reconciliation treats an operation targeted at a learner as
 unowned and retargets it to itself, so work an older learner binary took over
 moves back. Plain embedded-track extraction (`subtitle_extract`) is not AI work
 and stays learner-eligible.
-Renewal and publication recheck live execution authority. Named library-root
-storage domains share two reader slots across aliases; unmapped work shares
-the global fallback. Provider requests use a replicated pacing/cooldown ledger
+Renewal and publication recheck live execution authority. Each configured
+library root admits two maintenance readers cluster-wide by default (plus one
+live-demand slot); a storage domain caps the roots mapped to it only when its
+own limit is set, and unmapped work shares the global fallback. Provider requests use a replicated pacing/cooldown ledger
 across library, artwork and genre maintenance. These records participate in
 backup import and the replicated-state digest.
 

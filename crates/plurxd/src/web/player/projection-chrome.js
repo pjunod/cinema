@@ -30,6 +30,18 @@ function playerInputSurface(){ return "desktop"; }
 // `_seekPending`, a pointer drag sets `_seekPreview`. Either one means the
 // bar is showing a time the film is not at yet.
 function playerSeekPending(){ return !!(PLAYER&&(PLAYER._seekPending!=null||PLAYER._seekPreview!=null)); }
+// The HDR10+ attribute of the exact session's sent-stream description, bound
+// as the Picture panel binds it (session, playing rendition, a planned or
+// sampled reading), or null when it describes something else or no answer.
+function playbackQualitySentHdr10Plus(p){
+  const sent=p?.health?.sent_stream,session=sent?.session;
+  if(!p?.sessionId||p.health?.id!==p.sessionId||!session||session.kind!=="hls"||session.id!==p.sessionId) return null;
+  const rendition=typeof playbackInfoPlayingRendition==="function"?playbackInfoPlayingRendition(p):null;
+  if(rendition!=null&&sent.rendition!=null&&sent.rendition!==rendition) return null;
+  const leaf=sent.video?.hdr10plus;
+  if(!leaf||(leaf.basis!=="planned"&&leaf.basis!=="sampled")) return null;
+  return ["copied","carried","generated","not_carried"].includes(leaf.value)?leaf.value:null;
+}
 function updatePlaybackQualityChrome(v,p){
   if(!v||!p||PLAYER!==p||document.getElementById("video")!==v) return;
   const now=performance.now(),presentation=p.transportPresentation;
@@ -42,8 +54,13 @@ function updatePlaybackQualityChrome(v,p){
     // Intrinsic dimensions belong to the presented picture. The menu and
     // source metadata can describe another stream during a pending change.
     const label=playbackQualityResolution(width,height)||`${width}×${height}`;
-    const attachedRange=statsStreamFormat(p)?.dynamic_range||p.mediaAttachment?.qualityRange;
+    const reported=statsStreamFormat(p)?.dynamic_range;
+    const attachedRange=reported||p.mediaAttachment?.qualityRange;
     const grade=["sdr","hdr10","hdr10plus","hlg","dolby_vision"].includes(attachedRange)?attachedRange:null;
+    // HDR10+ is an attribute of the grade, read from the evidence the grade
+    // came from: the exact session's sent-stream description beside its
+    // stream report, else what this attachment's own response said.
+    const hdr10plus=reported?playbackQualitySentHdr10Plus(p):p.mediaAttachment?.qualityHdr10Plus;
     const candidate=(p.qualityCandidates||[]).find(row=>row.id===p.qualityCandidateId);
     const codec=["h264","hevc","av1","vp9","vp8"].includes(candidate?.planned_codec)?candidate.planned_codec:null;
     // A new raster is a quality change even inside one tier (the 1608 and
@@ -53,7 +70,10 @@ function updatePlaybackQualityChrome(v,p){
     const rangeChanged=!!current&&current.grade&&grade&&current.grade!==grade;
     const codecChanged=!!current&&current.codec&&codec&&current.codec!==codec;
     const changed=resized||rangeChanged||codecChanged;
-    const range=grade?(grade==="dolby_vision"?"Dolby Vision":grade.toUpperCase()):"";
+    // The grade alone decides a range change; the label names HDR10+ when
+    // the dynamic metadata rides on an HDR10 picture.
+    const labelRange=grade&&typeof hdr10PlusLabelRange==="function"?hdr10PlusLabelRange(grade,hdr10plus):grade;
+    const range=labelRange?({dolby_vision:"Dolby Vision",hdr10plus:"HDR10+"}[labelRange]||labelRange.toUpperCase()):"";
     const transition=!resized?label:current.label!==label?`${current.label} → ${label}`
       :`${current.width}×${current.height} → ${width}×${height}`;
     const noticeRange=(rangeChanged||(!resized&&range!=="SDR"))?range:"";
