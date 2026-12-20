@@ -16,6 +16,7 @@ from unittest import mock
 import support
 from support import CODE, FILE_ID, ITEM_ID, TOKEN, LauncherCase, transcode_decision
 from plurx_player import launcher as launcher_module
+from plurx_player import mpv as mpv_module
 from plurx_player.audio_route import Route
 from plurx_player import playback as playback_module
 from plurx_player.trust import TrustStore, zenity_confirm
@@ -755,6 +756,34 @@ class SessionDisplay(LauncherCase):
         environ = {}
         launcher_module.adopt_session_display(environ, lambda: "DISPLAY=$'\\033:0'\nWAYLAND_DISPLAY=wayland-0\n")
         self.assertEqual(environ, {"WAYLAND_DISPLAY": "wayland-0"})
+
+
+class MpvRelease(LauncherCase):
+    def test_an_mpv_older_than_036_is_refused_by_name_before_playback(self):
+        # Debian 12 ships 0.35.1: without user-data/ properties every play
+        # used to end in "set_property: property not found".
+        self.mpv.props(mpv_version="mpv 0.35.1")
+        self.assertEqual(self.run_launcher(), launcher_module.EXIT_PLAYBACK)
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn("is mpv 0.35.1", self.errors[0])
+        self.assertIn("needs mpv 0.36 or newer", self.errors[0])
+        self.assertNotIn("jellyfin-runtime", self.errors[0], "the companion runs the system mpv")
+        self.assertFalse([c for c in self.mpv.commands()
+                          if c[:2] == ["set_property", "user-data/cinema"]])
+
+    def test_mpv_036_plays(self):
+        self.mpv.props(mpv_version="mpv 0.36.0")
+        self.close_at(4)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(self.errors, [])
+
+    def test_release_parsing(self):
+        release = mpv_module.mpv_release
+        self.assertEqual(release("mpv 0.35.1 Copyright"), (0, 35))
+        self.assertEqual(release("mpv v0.40.0-12-gabcdef"), (0, 40))
+        self.assertEqual(release("mpv 1.0.0"), (1, 0))
+        self.assertIsNone(release("mpv UNKNOWN"))
+        self.assertIsNone(release(None))
 
 
 class VideoWindow(LauncherCase):
