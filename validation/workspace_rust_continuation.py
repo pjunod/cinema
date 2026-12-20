@@ -547,6 +547,13 @@ COVERAGE_WORKFLOW_BASES = {
     '97fd26462138378079007f1c8b0feb66d81c87f169a9213f860175faaaa3432c': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # Only scheduling changes: container jobs move to the CI Fleet label classes
+    # (ci-fleet-plurx-light-v1, ci-fleet-plurx-heavy-v1). The check job's
+    # partitions all select the heavy class; vod_web stays. Preflight and every compile and
+    # test step, image and bound are the previous workflow's.
+    '3358a51745e0cc450d18eeef341f22646e94e5f3ad8d5db02f9525883e60b85d': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
 }
 
 

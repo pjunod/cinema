@@ -543,9 +543,9 @@ jobs:
     # The full unit and SQLite suite continues below; contributors may merge
     # after this compile gate and policy pass, then watch that suite on main.
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true')
-    # Use the approved fleet image and nonvoter pool from the main fast
+    # Use the approved fleet image and heavy label class from the main fast
     # lane. Fresh Firecracker workers pull this pinned image from the fleet registry.
-    runs-on: [ci-nonvoter-compile-amd64]
+    runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-rust-gate@sha256:9bb5c1d51f8b0269a1b58c7d8d2bfa8cab9610707453ff21cd6a2d54324ecac3
       options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
@@ -631,11 +631,11 @@ jobs:
     # only runs when the diff can reach it; qualification and queue runs force
     # the complete fan-out.
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true' && needs.scope.outputs.retain_rust != 'true')
-    # The bounded daemon suite joins an IPv4 multicast group. Stock Docker
-    # carriers advertise both roles, while Firecracker advertises one per lease.
-    # Only uninstrumented official-image defines a partition. Guard that
-    # lookup before routing core and Store to the heavy-only runner.
-    runs-on: ${{ fromJSON(needs.scope.outputs.execution_mode == 'official-image' && needs.scope.outputs.measure_coverage != 'true' && (matrix.partition == 'core' || matrix.partition == 'store') && '["ci-nonvoter-heavy-amd64"]' || '["ci-nonvoter-heavy-amd64","ci-nonvoter-compile-amd64"]') }}
+    # Every partition runs in a one-job CI Fleet VM of the heavy label class.
+    # The daemon suite's GDM test joins its multicast group on loopback, which
+    # a Firecracker guest without a multicast interface allows (bc2f4f4878),
+    # so it no longer needs a stock Docker carrier.
+    runs-on: [ci-fleet-plurx-heavy-v1]
     # Private, smoke-tested CI target; never expose the management credential.
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
@@ -1531,7 +1531,7 @@ jobs:
     name: cluster daemon contracts
     needs: [scope, structure]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
-    runs-on: [ci-nonvoter-compile-amd64]
+    runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
       # Activation runs the real Linux daemon, including source recovery admission.
@@ -1726,7 +1726,7 @@ jobs:
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.web_layout == 'true')
     # Pinned for the same reason as `check`: a browser sweep still plays media
     # through ffmpeg. See .github/actions/ffmpeg.
-    runs-on: [ci-nonvoter-heavy-amd64]
+    runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
       options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096

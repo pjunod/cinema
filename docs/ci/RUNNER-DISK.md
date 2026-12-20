@@ -123,13 +123,18 @@ those registrations and their private rollback backups.
 
 #### Compile pool: `ci-nonvoter-compile-amd64`
 
-The three `rust_compile` gates and `cluster_daemon` request this pool. Their `container.options` and first-step cgroup check pin the same
-4-CPU / 20 GiB box on any carrier, including lab1, jump1, x1e, intelmac and
-lab3 (the plurx learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
-paused; see its row in `validation/runner-fleet.toml`. Host-mode and package jobs, the receipt-pinned unit suite
-`check` (its job block digest is `validation/workspace_rust_continuation.py`
-`CURRENT_JOB`) and the disk-gated `web_layout`/`vod_web` pair stay on the
-heavy test pool `ci-nonvoter-heavy-amd64`; publish and release-image jobs use
+Only the Rust unit build archive (`rust_units_archive`) still requests this
+pool: it needs more than the 20 GiB its container may use, so it does not fit
+the heavy label class below. The three `rust_compile` gates, `cluster_daemon`,
+the unit suite `check`, `web_layout`, `worker_control_proof`, the
+gate-image `probe` and `rust_units_baseline` run in one-job CI Fleet
+Firecracker VMs of the `ci-fleet-plurx-heavy-v1` label class (a 4 vCPU /
+22 GiB guest with a Cargo cache disk; its row is in
+`validation/runner-fleet.toml`). Their `container.options` and first-step
+cgroup check pin the same 4-CPU / 20 GiB box there as on the static carriers
+lab1, jump1, x1e, intelmac and lab3 (the plurx learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
+paused; see its row in `validation/runner-fleet.toml`. Host-mode and package jobs, and `vod_web` (its Cargo cache demands 45 GB
+free, more than the class's 40 GiB guest disk), stay on the heavy test pool `ci-nonvoter-heavy-amd64`; publish and release-image jobs use
 the dedicated `ci-nonvoter-release-amd64` pool. lab5 shares 30 GiB and cores 0-3 with other runners
 and a `plurxd`; its worker adds `--oom-score-adj=500` so the kernel picks a CI
 container before `plurxd`. Watch lab5 memory and root disk.

@@ -224,13 +224,15 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     # Publishing jobs run on the release pool; its label promises the same
     # bounds as the heavy pool.
     RELEASE_ROUTE = "[ci-nonvoter-release-amd64]"
-    # Jobs whose container the workflow bounds run on the two-carrier
-    # compile pool; host-mode jobs stay on the heavy test pool.
+    # Jobs whose container the workflow bounds run in one-job CI Fleet VMs of
+    # the heavy label class (runner-fleet.toml); host-mode jobs stay on the
+    # heavy test pool. The Rust unit archive outgrows that class, so it alone
+    # stays on the two-carrier compile pool.
+    HEAVY_CLASS_ROUTE = "[ci-fleet-plurx-heavy-v1]"
+    HEAVY_CLASS_JOBS = frozenset({"check", "rust_compile", "cluster_daemon", "probe", "rust_units_baseline",
+                                  "web_layout", "worker_control_proof"})
     COMPILE_ROUTE = "[ci-nonvoter-compile-amd64]"
-    COMPILE_JOBS = frozenset({"check", "rust_compile", "cluster_daemon", "probe", "rust_units_archive",
-                              "rust_units_baseline"})
-    PARTITION_ROUTES = [("ci-nonvoter-heavy-amd64",),
-                        ("ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64")]
+    COMPILE_JOBS = frozenset({"rust_units_archive"})
     # Jobs that size Cargo from their verified container instead of pinning
     # CARGO_BUILD_JOBS=1 (docs/ci/RUST-GATE-IMAGE.md).
     SIZED_JOBS = frozenset({(".forgejo/workflows/main-fast-lane.yml", "rust_compile"),
@@ -408,16 +410,34 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                     continue
                 found.add((path.name, name))
                 with self.subTest(workflow=path.name, job=name):
-                    if (path.name, name) == ("ci.yml", "check"):
-                        self.assertEqual(runner_fleet.self_hosted_label_sets(header), self.PARTITION_ROUTES)
-                    else:
-                        self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [self.COMPILE_ROUTE])
+                    self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [self.COMPILE_ROUTE])
                     self.assertIn("    container:\n", header)
                     self.assert_bounded_container_options(
                         header, daemon_identity_mounts=(path.name, name) == ("ci.yml", "cluster_daemon")
                     )
                     self.verifier(block)
         self.assertEqual({name for _, name in found}, self.COMPILE_JOBS)
+
+    def test_every_heavy_class_job_runs_in_an_exactly_bounded_container(self):
+        # A heavy-class VM is sized for the bounded container; a job on that label
+        # without one, or with other bounds, would escape the bounds check.
+        found = set()
+        for path in sorted((ROOT / ".forgejo/workflows").glob("*.yml")):
+            text = path.read_text()
+            for match in re.finditer(r"(?ms)^  ([A-Za-z0-9_-]+):\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", text):
+                name, block = match.groups()
+                header = block.split("    steps:\n", 1)[0]
+                if "ci-fleet-plurx-heavy-v1" not in header:
+                    continue
+                found.add(name)
+                with self.subTest(workflow=path.name, job=name):
+                    self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [self.HEAVY_CLASS_ROUTE])
+                    self.assertIn("    container:\n", header)
+                    self.assert_bounded_container_options(
+                        header, daemon_identity_mounts=(path.name, name) == ("ci.yml", "cluster_daemon")
+                    )
+                    self.verifier(block)
+        self.assertEqual(found, self.HEAVY_CLASS_JOBS)
 
     def test_only_dedicated_nonvoter_jobs_declare_exact_limits_and_verify_before_tools(self):
         scripts = []
@@ -429,14 +449,12 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                 elif name in {"image", "platform"}:
                     self.assertIn("runs_on: '[\"ci-nonvoter-release-amd64\"]'", header)
                 else:
-                    if (path, name) == (self.WORKFLOWS[0], "check"):
-                        self.assertEqual(runner_fleet.self_hosted_label_sets(header), self.PARTITION_ROUTES)
-                    else:
-                        expected_route = ("[incus, ci-nonvoter-heavy-amd64]"
-                                          if name in {"deep-validation", "mutation"}
-                                          else self.RELEASE_ROUTE if name == "publish_main"
-                                          else self.COMPILE_ROUTE if name in self.COMPILE_JOBS else self.ROUTE)
-                        self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [expected_route])
+                    expected_route = ("[incus, ci-nonvoter-heavy-amd64]"
+                                      if name in {"deep-validation", "mutation"}
+                                      else self.RELEASE_ROUTE if name == "publish_main"
+                                      else self.COMPILE_ROUTE if name in self.COMPILE_JOBS
+                                      else self.HEAVY_CLASS_ROUTE if name in self.HEAVY_CLASS_JOBS else self.ROUTE)
+                    self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [expected_route])
                     if "    container:\n" in header:
                         self.assert_bounded_container_options(
                             header, daemon_identity_mounts=(path, name) == (self.WORKFLOWS[0], "cluster_daemon")

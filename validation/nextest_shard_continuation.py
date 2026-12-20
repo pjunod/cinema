@@ -248,11 +248,15 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # promotion gate; rust-units select, verdict and gate) run on ci-fleet-plurx-light-v1, whose
  # VM has no swap, so --memory-swap goes and --memory/--cpus shrink. Every compile and test
  # command, filter, image, needs edge and shard step is unchanged.
- '.github/workflows/main-fast-lane.yml': 'c20505c099479824115a273cea5a84578dceb60c7e8f9129f49bb5a7350f9cef',
+ # Then for the heavy class: worker_control_proof and rust_compile, and in
+ # rust-units.yml rust_units_baseline, run on ci-fleet-plurx-heavy-v1. Only
+ # `runs-on` and its comments change; the archive keeps its compile-pool and
+ # AWS routes.
+ '.github/workflows/main-fast-lane.yml': '704389ba0fd8480791f017a0e95a98a5fd8c58399c35d8176d9a3101af5969ee',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '44c410deeb7be0f0d59acf2c8e45192f836b34fcdb2a8f249845105cc4bbac2f',
+ '.github/workflows/rust-units.yml': '01cb3fdfa62cf339caaf3581cf1b4ae9a53cc452905f01e11a46192942879229',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
