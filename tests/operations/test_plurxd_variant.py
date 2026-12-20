@@ -7,6 +7,7 @@ from pathlib import Path
 import plistlib
 import re
 import runpy
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -46,6 +47,16 @@ class PlurxdVariantTests(unittest.TestCase):
         path = self.root / "plurx.toml"
         path.write_text(text)
         return path
+
+    def test_the_startup_budget_is_registered_before_it_runs(self):
+        # Python 3.14's dataclasses look up sys.modules[cls.__module__] for the
+        # budget's string annotations; an unregistered load broke docker-up.
+        sys.modules.pop("validate_docker_startup_budget", None)
+        try:
+            budget = VARIANT["budget_module"]()
+            self.assertIs(sys.modules.get("validate_docker_startup_budget"), budget)
+        finally:
+            sys.modules.pop("validate_docker_startup_budget", None)
 
     def test_a_fresh_installation_builds_standalone(self):
         self.assertEqual(native(default_data_dir=str(self.root / "missing"))[0], "standalone")
