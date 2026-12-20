@@ -674,12 +674,12 @@ async fn run(ffmpeg: &str, args: &[String], expected: u32) -> Run {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        let (mut child, _child_job) = crate::process_control::spawn_job_owned(
+        let mut child = plurx_core::process::spawn_job_reaped(
             &mut command,
             crate::process_control::ChildWork::background("representative transcode comparison"),
         )?;
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = child.stderr.take().expect("piped stderr");
+        let stdout = child.take_stdout().expect("piped stdout");
+        let stderr = child.take_stderr().expect("piped stderr");
         let (status, stdout, stderr) =
             tokio::try_join!(child.wait(), read_tail(stdout), read_tail(stderr))?;
         Ok::<_, std::io::Error>(std::process::Output {
