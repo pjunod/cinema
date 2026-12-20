@@ -894,9 +894,11 @@ async fn v6_rebuild_preserves_everything() {
     // v160 expands command-family dispatch.
     // v161 seeks the cursor in newest-airing DVR recording pages.
     // v162 records native storage identity and generation.
-    // v163 lets AI subtitles bind a digest-holding asset unconfirmed.
+    // v163 indexes live subtitle operations for the finish slots.
+    // v164 indexes subtitle jobs by operation for cancellation.
+    // v165 lets AI subtitles bind a digest-holding asset unconfirmed.
     assert_eq!(
-        version, 163,
+        version, 165,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

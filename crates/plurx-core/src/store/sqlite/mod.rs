@@ -196,6 +196,16 @@ pub(crate) const PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION: i64 = DVR_AIRING_IN
 /// its native adoption intent.
 pub(crate) const NATIVE_AUTHORITY_VERSION: i64 = 162;
 const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
+const SUBTITLE_LIVE_OPERATIONS_INDEX_VERSION: i64 = 163;
+const SUBTITLE_JOB_OPERATION_INDEX_VERSION: i64 = 164;
+const _: () = assert!(migration_is(
+    SUBTITLE_LIVE_OPERATIONS_INDEX_VERSION,
+    super::subtitle_translation_indexes::LIVE_OPERATIONS_INDEX
+));
+const _: () = assert!(migration_is(
+    SUBTITLE_JOB_OPERATION_INDEX_VERSION,
+    super::subtitle_translation_indexes::JOB_OPERATION_INDEX
+));
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
     super::source_leases::JOB_RESOURCES_MIGRATION
@@ -1516,8 +1526,13 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     crate::dvr::DVR_RECORDING_AIRING_INDEX,
     // v162: database identity and generation bound by the native storage manifest.
     NATIVE_AUTHORITY_SCHEMA,
-    // v163: a resumed AI subtitle asset binds this boot's local attestation
-    // as unconfirmed until the background re-proof of its digest.
+    // v163: finish slots drive from live subtitle operations, not demand history.
+    super::subtitle_translation_indexes::LIVE_OPERATIONS_INDEX,
+    // v164: subtitle job cancellation seeks the operation's own jobs.
+    super::subtitle_translation_indexes::JOB_OPERATION_INDEX,
+    // v165: a resumed AI subtitle asset binds this boot's local attestation
+    // as unconfirmed until the background re-proof of its digest, and each
+    // core it publishes meanwhile names that node and boot.
     super::subtitle_translation_schema::UNCONFIRMED_MIGRATION,
 ];
 

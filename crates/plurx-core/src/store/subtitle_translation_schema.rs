@@ -14,7 +14,7 @@ pub(crate) const SQLITE_PROVISIONAL_SCHEMA: i64 = 157;
 pub(crate) const PROVISIONAL_MIGRATION: &str = include_str!("subtitle_translation_provisional.sql");
 /// Unconfirmed bindings: a resumed digest-holding asset binds this boot's
 /// local attestation before the background re-proof of its digest.
-pub(crate) const SQLITE_UNCONFIRMED_SCHEMA: i64 = 163;
+pub(crate) const SQLITE_UNCONFIRMED_SCHEMA: i64 = 165;
 pub(crate) const UNCONFIRMED_MIGRATION: &str = include_str!("subtitle_translation_unconfirmed.sql");
 pub(crate) const SUPERSEDE_LEGACY_JOBS: &str = r#"UPDATE background_jobs
  SET state=CASE WHEN state='queued' THEN 'cancelled' ELSE 'cancelling' END,
@@ -281,8 +281,8 @@ pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreErro
 }
 
 /// Verify the exact translation shape a SQLite database at `schema_version`
-/// (v157 or later) carries: the provisional proof shape before v163, the
-/// unconfirmed-binding shape from v163.
+/// (v157 or later) carries: the provisional proof shape before v165, the
+/// unconfirmed-binding shape from v165.
 pub(crate) fn verify_sqlite_at(
     conn: &rusqlite::Connection,
     schema_version: i64,
@@ -335,7 +335,7 @@ pub(crate) fn verify_provisional_predecessor(
     Ok(())
 }
 
-/// The v163 unconfirmed-binding upgrade applies only to the exact
+/// The v165 unconfirmed-binding upgrade applies only to the exact
 /// provisional proof shape.
 pub(crate) fn verify_unconfirmed_predecessor(
     conn: &rusqlite::Connection,

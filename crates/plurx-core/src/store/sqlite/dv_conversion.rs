@@ -1848,8 +1848,12 @@ mod tests {
             "CREATE INDEX dvr_recordings_airing_page",
             // v162 adds the empty native identity table.
             "CREATE TABLE storage_identity",
-            // v163 adds the unconfirmed binding column; the source-tail
-            // rewind drops it while every binding is confirmed.
+            // v163 and v164 add only subtitle scheduling indexes; the
+            // fixture rewind drops both before the native identity table.
+            "CREATE INDEX live_subtitle_translation_operations",
+            "CREATE INDEX background_jobs_subtitle_operation",
+            // v165 adds the unconfirmed binding and unproved core columns;
+            // the source-tail rewind drops them while nothing is unproved.
             "ADD COLUMN unconfirmed",
         ];
 

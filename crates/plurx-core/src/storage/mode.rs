@@ -479,6 +479,9 @@ mod tests {
 
     #[test]
     fn unbound_native_mode_schema_requires_its_original_adoption_intent() {
+        // Every schema from the native identity table on, not only the
+        // newest: later migrations must not reopen the lost-manifest guard.
+        let current = crate::store::NATIVE_AUTHORITY_VERSION..=crate::store::SQLITE_SCHEMA_VERSION;
         for version in [
             crate::store::PRE_PROMOTION_NATIVE_AUTHORITY_VERSION,
             crate::store::PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
@@ -488,9 +491,10 @@ mod tests {
             crate::store::PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION,
             crate::store::PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION,
             crate::store::PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION,
-            crate::store::NATIVE_AUTHORITY_VERSION,
-            crate::store::SQLITE_SCHEMA_VERSION,
-        ] {
+        ]
+        .into_iter()
+        .chain(current)
+        {
             let root = fixture();
             let connection = Connection::open(root.path().join("plurx.db")).expect("mode fixture");
             connection

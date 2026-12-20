@@ -1901,14 +1901,14 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
-/// Step v163 (unconfirmed AI subtitle source bindings) back to v162. Only a
+/// Step v165 (unconfirmed AI subtitle source bindings) back to v164. Only a
 /// catalogue whose every binding and core is confirmed can rewind: neither an
-/// unconfirmed binding nor an unproved core has a v162 form.
-fn rewind_confirmed_bindings_to_v162(conn: &rusqlite::Connection) {
+/// unconfirmed binding nor an unproved core has a v164 form.
+fn rewind_confirmed_bindings_to_v164(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("unconfirmed binding ordinal");
-    if version != 163 {
+    if version != 165 {
         return;
     }
     let unconfirmed: i64 = conn
@@ -1935,15 +1935,37 @@ fn rewind_confirmed_bindings_to_v162(conn: &rusqlite::Connection) {
          ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_boot;
          ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_node;
          ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed;
-         PRAGMA user_version=162;",
+         PRAGMA user_version=164;",
     )
     .expect("rewind unconfirmed source binding schema");
 }
 
+/// Remove the v163 and v164 subtitle scheduling indexes. Indexes hold no
+/// data, so the rewind discards nothing.
+fn rewind_subtitle_indexes_to_v162(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("subtitle index ordinal");
+    let plan = match version {
+        164 => {
+            "DROP INDEX background_jobs_subtitle_operation;
+                DROP INDEX live_subtitle_translation_operations;
+                PRAGMA user_version=162;"
+        }
+        163 => "DROP INDEX live_subtitle_translation_operations; PRAGMA user_version=162;",
+        _ => return,
+    };
+    conn.execute_batch(plan)
+        .expect("rewind the subtitle scheduling indexes");
+}
+
 /// Remove the empty native identity extension from a historical Store
-/// fixture, after the newer unconfirmed binding column.
+/// fixture, after the newer unconfirmed binding columns and subtitle indexes.
 pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) {
-    rewind_confirmed_bindings_to_v162(conn);
+    within_fixture_savepoint(conn, || {
+        rewind_confirmed_bindings_to_v164(conn);
+        rewind_subtitle_indexes_to_v162(conn);
+    });
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("native identity ordinal");
@@ -1967,7 +1989,8 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
     // Rewind appended extensions in reverse order: unconfirmed bindings
-    // (v163) are the newest, then native identity (v162), then DVR paging (v161) and dispatch (v160), the Activity
+    // (v165) are the newest, then the subtitle scheduling indexes (v164,
+    // v163), then native identity (v162), then DVR paging (v161) and dispatch (v160), the Activity
     // later-run indexes (v159), then terminal history sweep version 2 (v158),
     // then provisional subtitle source proofs (v157), then F+ retention by key
     // (v156), then the terminal history sweep (v155), then the apply-path
