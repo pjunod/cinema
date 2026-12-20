@@ -42,6 +42,7 @@ pub fn fixture_file(kind: &str, id: i64) -> MediaFile {
         bit_depth: Some(8),
         hdr: None,
         hdr_format: None,
+        hdr10plus_authored: None,
         max_cll: None,
         max_fall: None,
         mastering_max_luminance: None,
