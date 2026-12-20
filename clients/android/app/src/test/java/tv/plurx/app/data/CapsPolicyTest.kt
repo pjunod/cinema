@@ -386,6 +386,50 @@ class CapsPolicyTest {
     }
 
     @Test
+    fun aLongLevelListAloneAlsoDropsWholeDecoders() {
+        // Short names, many profiles: the names fit many times over, so the
+        // levels value is what reaches the limit here.
+        val decoders = (1..12).map { index ->
+            DolbyVisionDecoderFacts(
+                name = "d$index",
+                levels = (0..9).associate { (1 shl it) to 65536 },
+                tunneling = true,
+            )
+        }
+        val diagnostics = capabilityDiagnostics("1(1)", setOf(HdrType.DOLBY_VISION), decoders, listOf(5))
+        val names = diagnostics.getValue("dvdecoders").split(",")
+        val levels = diagnostics.getValue("dvlevels").split(";")
+        assertEquals(names.size, levels.size)
+        assertEquals(decoders.take(names.size).map { it.name }, names)
+        assertEquals(true, names.size in 1 until decoders.size)
+        assertEquals(true, diagnostics.getValue("dvdecoders").length < DIAGNOSTIC_VALUE_LIMIT / 4)
+        assertEquals(true, diagnostics.getValue("dvlevels").length <= DIAGNOSTIC_VALUE_LIMIT)
+        assertEquals(true, levels.all { it.endsWith("|t") && it.split(",").size == 10 })
+    }
+
+    @Test
+    fun aDocumentDecisionCarriesTheProbeEvidenceInItsQuery() {
+        // The abilities are the request body. Without these on the query a
+        // current server logged every Android decision with empty evidence.
+        val diagnostics = capabilityDiagnostics(
+            "1(1)",
+            setOf(HdrType.DOLBY_VISION),
+            listOf(DolbyVisionDecoderFacts("c2.vendor.dolby-vision.decoder", mapOf(0x20 to 0x100), tunneling = false)),
+            listOf(5),
+        )
+        val query = decisionDocumentQuery(mapOf("force" to "auto", "audio" to "2"), diagnostics)
+        assertEquals("auto", query["force"])
+        assertEquals("2", query["audio"])
+        for (key in listOf("capver", "hdrtypes", "dvdecoders", "dvraw", "dvlevels", "dvstatus")) {
+            assertEquals(key, diagnostics.getValue(key), query[key])
+        }
+        // An empty value says nothing and is left off; the request's own keys
+        // are never displaced.
+        val bare = decisionDocumentQuery(mapOf("force" to "original"), mapOf("dvraw" to "", "force" to "auto"))
+        assertEquals(mapOf("force" to "original"), bare)
+    }
+
+    @Test
     fun directPlayContainersIncludeSupportedAudiobookSources() {
         val containers = DIRECT_PLAY_CONTAINERS.split(',').toSet()
         assertEquals(

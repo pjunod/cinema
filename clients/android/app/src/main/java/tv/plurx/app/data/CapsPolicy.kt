@@ -631,6 +631,17 @@ internal fun capabilityDiagnostics(
 }
 
 /**
+ * The query of a capabilities-document decision. The abilities are the body;
+ * the probe evidence has no place in that document, and left off the query it
+ * reached the server only on the fallback an old server forces, so the log
+ * line that exists to explain a device's claim stayed empty.
+ */
+internal fun decisionDocumentQuery(
+    request: Map<String, String>,
+    diagnostics: Map<String, String>,
+): Map<String, String> = diagnostics.filterValues(String::isNotEmpty) + request
+
+/**
  * What one Dolby Vision decoder says about itself: the highest level it lists
  * for each profile, and whether it can be driven tunnelled. Kept per decoder
  * because a device can carry several (HEVC, AVC and AV1 based) with different
