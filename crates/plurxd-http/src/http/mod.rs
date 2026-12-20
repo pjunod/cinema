@@ -3190,8 +3190,10 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
             segments.as_slice(),
             ["api", "v1", "files", _, "subs", _]
                 | ["api", "v1", "files", _, "subs", _, "overlay.json"]
-                // A replica read of the durable outcome; a miss enqueues the
-                // levels job through the store, which a learner forwards.
+                // A replica read of the durable outcome. A miss enqueues the
+                // levels job with a store write, which a learner's hiqlite
+                // client sends to the leader over its client stream
+                // (vendor/hiqlite/src/client/execute.rs, non-leader branch).
                 | ["api", "v1", "files", _, "dv", "active-area.json"]
                 | [
                     "api",
