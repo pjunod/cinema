@@ -458,8 +458,9 @@ fn ids_in(entry: &Value) -> ShowIds {
     }
 }
 
-/// Each of the answer's `plans` gains `show`: the local show item its plan
-/// is for, or `null` when this server has no show with its ids. The ids come
+/// Each of the answer's `plans` and `open_plans` (the plans the owner opened
+/// that the caller is not in) gains `show`: the local show item its plan is
+/// for, or `null` when this server has no show with its ids. The ids come
 /// from the entry itself, else from its `plan_shows` entry.
 async fn plan_items(state: &AppState, answer: &mut Value) -> Result<(), ApiError> {
     let by_plan = answer
@@ -469,43 +470,46 @@ async fn plan_items(state: &AppState, answer: &mut Value) -> Result<(), ApiError
         .flatten()
         .filter_map(|entry| Some((entry.get("plan_id")?.as_i64()?, ids_in(entry))))
         .collect::<HashMap<_, _>>();
-    let Some(plans) = answer.get_mut("plans").and_then(Value::as_array_mut) else {
-        return Ok(());
-    };
     let mut found = HashMap::<ShowIds, Option<i64>>::new();
-    for plan in plans.iter_mut() {
-        let mut ids = ids_in(plan);
-        if ids.tmdb.is_none() && ids.imdb.is_none() {
-            if let Some(listed) = plan
-                .get("plan_id")
-                .and_then(Value::as_i64)
-                .and_then(|id| by_plan.get(&id))
-            {
-                ids = listed.clone();
-            }
-        }
-        let item = match found.get(&ids).copied() {
-            Some(item) => item,
-            None if ids.tmdb.is_none() && ids.imdb.is_none() => None,
-            None => {
-                let item = state
-                    .store
-                    .item_by_external_id(ItemKind::Show, ids.tmdb, ids.imdb.as_deref())
-                    .await?
-                    .map(|item| item.id);
-                found.insert(ids, item);
-                item
-            }
+    for key in ["plans", "open_plans"] {
+        let Some(plans) = answer.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
         };
-        if let Some(object) = plan.as_object_mut() {
-            object.insert("show".into(), item.map_or(Value::Null, Value::from));
+        for plan in plans.iter_mut() {
+            let mut ids = ids_in(plan);
+            if ids.tmdb.is_none() && ids.imdb.is_none() {
+                if let Some(listed) = plan
+                    .get("plan_id")
+                    .and_then(Value::as_i64)
+                    .and_then(|id| by_plan.get(&id))
+                {
+                    ids = listed.clone();
+                }
+            }
+            let item = match found.get(&ids).copied() {
+                Some(item) => item,
+                None if ids.tmdb.is_none() && ids.imdb.is_none() => None,
+                None => {
+                    let item = state
+                        .store
+                        .item_by_external_id(ItemKind::Show, ids.tmdb, ids.imdb.as_deref())
+                        .await?
+                        .map(|item| item.id);
+                    found.insert(ids, item);
+                    item
+                }
+            };
+            if let Some(object) = plan.as_object_mut() {
+                object.insert("show".into(), item.map_or(Value::Null, Value::from));
+            }
         }
     }
     Ok(())
 }
 
 /// GET /api/v1/binge — the caller's open plans as Curator reports them
-/// (`plans`, each with its local `show` item id, and `plan_shows`), with
+/// (`plans` and the opened plans they may join, `open_plans`, each with its
+/// local `show` item id, and `plan_shows`), with
 /// `me` (the caller's user id) and their own local state under `local`.
 pub async fn overview(
     AuthUser(user): AuthUser,
@@ -982,4 +986,59 @@ pub async fn withdraw(
         return Err(ApiError::NotFound("invitation"));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod fixture_shape_tests {
+    use super::*;
+    use plurx_core::store::binge::BingeInvitationState;
+
+    fn keys(value: &Value) -> Vec<String> {
+        let mut keys: Vec<String> = value
+            .as_object()
+            .expect("an object")
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    fn fixture(name: &str) -> Value {
+        let text = match name {
+            "show-invited" => include_str!("../../../../tests/contracts/binge/show-invited.json"),
+            "show-member-active" => {
+                include_str!("../../../../tests/contracts/binge/show-member-active.json")
+            }
+            _ => unreachable!("no such fixture"),
+        };
+        serde_json::from_str(text).expect("fixture")
+    }
+
+    /// The `local` entries the web, Apple and Android screens decode
+    /// (tests/contracts/binge) carry exactly the keys this route sends.
+    #[test]
+    fn local_invitation_entries_match_the_shared_fixtures() {
+        let invitation = BingeInvitation {
+            id: "inv-1".into(),
+            show_item: 100,
+            show_tmdb: Some(95_396),
+            show_imdb: None,
+            inviter: 3,
+            invitee: 2,
+            plan_id: Some(41),
+            created_at: 1_765_500_000,
+            state: BingeInvitationState::Pending,
+        };
+        assert_eq!(
+            keys(&received(&invitation)),
+            keys(&fixture("show-invited")["local"]["invitations"][0]),
+            "a received invitation"
+        );
+        assert_eq!(
+            keys(&sent(&invitation)),
+            keys(&fixture("show-member-active")["local"]["invited"][0]),
+            "a sent invitation"
+        );
+    }
 }

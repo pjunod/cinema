@@ -9,8 +9,8 @@ use plurx_core::cluster::coordination::{
 };
 use plurx_core::domain::{ItemKind, LibraryKind, MetadataPatch, NewItem, NewLibrary};
 use plurx_core::store::binge::{
-    BingeEpisode, BingeMemberState, BingePlanEvent, BingeStartOutcome, BingeStartRequest,
-    NewBingeInvitation, WiredHolderRef, BINGE_CAPABILITY, START_INTENT_TTL_SECS,
+    BingeEpisode, BingeJoinOutcome, BingeMemberState, BingePlanEvent, BingeStartOutcome,
+    BingeStartRequest, NewBingeInvitation, WiredHolderRef, BINGE_CAPABILITY, START_INTENT_TTL_SECS,
 };
 use plurx_core::store::{OutboxEntry, SqliteStore};
 use serde_json::{json, Value};
@@ -867,6 +867,79 @@ async fn the_poller_turns_a_delivered_start_into_membership() {
             .expect("intents")
             .is_empty(),
         "an earlier start on the show was absorbed"
+    );
+}
+
+/// A plan the owner opened names no requester: the poller drops the start
+/// it absorbed at once (no week-long "starting"), and a join on it becomes
+/// active as soon as Curator shows the person active.
+#[tokio::test]
+async fn an_opened_plan_absorbs_a_start_and_takes_a_join() {
+    let store = memory_store();
+    let (show, _) = planned_show(store.as_ref()).await;
+    let starter = user(store.as_ref(), "sam", false).await;
+    let joiner = user(store.as_ref(), "mia", false).await;
+    wire(store.as_ref(), starter).await;
+    let joiner_wire = wire(store.as_ref(), joiner).await;
+    store
+        .binge_start(&BingeStartRequest {
+            start_id: "s_sam",
+            user_id: starter,
+            show_item: show,
+            from: FROM,
+            invitations: &[],
+            at: now() - 60,
+        })
+        .await
+        .expect("start");
+    deliver_all(store.as_ref()).await;
+    let received = Received::default();
+    let base = curator_fake(
+        script(move |body| {
+            if body.get("kind").is_none() {
+                ok(json!({"plans": [], "open_plans": [], "plan_shows": [{"plan_id": 41, "tmdb": 95_396}]}))
+            } else if body.get("user_id").is_some() {
+                ok(json!({"matched": true, "plan_id": 41, "state": "active", "open": true,
+                          "requested_by": null,
+                          "members": [{"user_id": joiner_wire, "state": "active"}]}))
+            } else {
+                ok(json!({"matched": true, "plan_id": 41, "state": "dormant", "waiting": "join",
+                          "open": true, "requested_by": null}))
+            }
+        }),
+        Arc::clone(&received),
+        false,
+    )
+    .await;
+    pair(store.as_ref(), &base).await;
+
+    poll_once(store.as_ref()).await.expect("poll");
+    assert!(
+        store
+            .binge_start_intents(starter)
+            .await
+            .expect("intents")
+            .is_empty(),
+        "the opened plan absorbed the start"
+    );
+    assert!(store.binge_members(41).await.expect("members").is_empty());
+
+    assert!(matches!(
+        store
+            .binge_join(joiner, show, FROM, now())
+            .await
+            .expect("join"),
+        BingeJoinOutcome::Asked { plan_id: 41 }
+    ));
+    deliver_all(store.as_ref()).await;
+    poll_once(store.as_ref()).await.expect("poll");
+    let members = store.binge_members(41).await.expect("members");
+    assert_eq!(
+        members
+            .iter()
+            .map(|member| (member.user_id, member.state))
+            .collect::<Vec<_>>(),
+        vec![(joiner, BingeMemberState::Active)]
     );
 }
 

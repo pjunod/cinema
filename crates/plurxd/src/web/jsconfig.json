@@ -120,6 +120,9 @@
     "pages/activity-starts.js",
     "curator-login.js",
     "pages/curation.js",
+    "pages/binge-model.js",
+    "pages/binge.js",
+    "player/up-next.js",
     "router.js"
   ]
 }

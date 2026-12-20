@@ -742,6 +742,7 @@ async function reportProgress(fileId, ended, attachedOwner){
   catch(e){ p.lastBeatMs=null; p.lastBeatAt=null; }
 }
 function closePlayer(options={}){
+  if(typeof closeUpNext==="function")closeUpNext(false);
   if(typeof sharedCaptionRetire==="function")sharedCaptionRetire("player closed");
   if(typeof textTranslationRetire==="function")textTranslationRetire(SUBTITLE_TEXT_TRANSLATION);
   if(typeof aiCaptionRetirePlayback==="function")aiCaptionRetirePlayback(options.pageHide===true);
@@ -1020,6 +1021,13 @@ function handlePlayerKeydown(e){
   if(WATCH&&WATCH.mode!=="full"&&!document.getElementById("player").contains(e.target))return;
   if(e.ctrlKey||e.metaKey||e.altKey) return;
   if(/^(INPUT|TEXTAREA|SELECT)$/.test((e.target&&e.target.tagName)||"")) return;
+  // The Up next card's buttons take their own Enter and Space; Back takes the
+  // card down and returns focus to the transport.
+  const upNext=document.getElementById("upnext");
+  if(upNext&&upNext.id==="upnext"&&e.target&&upNext.contains(e.target)){
+    if(playerContractInput(e,"transport")!=="back") return;
+    closeUpNext(true); e.preventDefault(); return true;
+  }
   const state=playerInputState();
   const input=playerContractInput(e,state);
   if(input==null){ playerHotkey(e,state); return; }
