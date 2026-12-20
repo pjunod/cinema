@@ -51,8 +51,7 @@ def unregistered_exec_modules(path: Path) -> list[int]:
                 and isinstance(statement.value, ast.Call)
                 and isinstance(statement.value.func, ast.Attribute)
                 and statement.value.func.attr == "exec_module"
-                and isinstance(statement.value.func.value, ast.Name)
-                and statement.value.func.value.id == "loader"
+                and ast.unparse(statement.value.func.value).endswith("loader")
             ):
                 continue
             previous = body[index - 1] if index else None
@@ -67,6 +66,14 @@ def unregistered_exec_modules(path: Path) -> list[int]:
     return problems
 
 
+def imports_sys_at_module_scope(path: Path) -> bool:
+    tree = ast.parse(path.read_text(), filename=str(path))
+    return any(
+        isinstance(node, ast.Import) and any(alias.name == "sys" and alias.asname is None for alias in node.names)
+        for node in tree.body
+    )
+
+
 class ScriptModuleLoadingTests(unittest.TestCase):
     def test_every_loaded_script_is_registered_before_exec(self) -> None:
         problems = {
@@ -75,6 +82,10 @@ class ScriptModuleLoadingTests(unittest.TestCase):
             if (lines := unregistered_exec_modules(path))
         }
         self.assertEqual(problems, {}, "register the module in sys.modules before loader.exec_module()")
+
+    def test_every_loading_script_imports_sys_at_module_scope(self) -> None:
+        missing = [str(path.relative_to(ROOT)) for path in python_scripts() if not imports_sys_at_module_scope(path)]
+        self.assertEqual(missing, [], "these scripts register modules in sys.modules but never import sys at module scope")
 
     def test_variant_loads_startup_budget(self) -> None:
         loader = importlib.machinery.SourceFileLoader("plurxd_variant_under_test", str(ROOT / "scripts/plurxd-variant"))
