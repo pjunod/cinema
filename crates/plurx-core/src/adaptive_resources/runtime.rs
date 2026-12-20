@@ -525,7 +525,7 @@ impl RuntimeOpenError {
         use crate::resource_custody::ErrorKind;
 
         match self {
-            Self::Accounting(_) => true,
+            Self::Accounting(_) | Self::Unreconciled => true,
             Self::Custody(error) => matches!(
                 error.kind,
                 ErrorKind::Conflict | ErrorKind::QueueFull | ErrorKind::Deadline
