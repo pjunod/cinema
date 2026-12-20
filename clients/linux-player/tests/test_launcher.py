@@ -719,6 +719,7 @@ class MpvRelease(LauncherCase):
         self.assertEqual(len(self.errors), 1)
         self.assertIn("is mpv 0.35.1", self.errors[0])
         self.assertIn("needs mpv 0.36 or newer", self.errors[0])
+        self.assertNotIn("jellyfin-runtime", self.errors[0], "the companion runs the system mpv")
         self.assertFalse([c for c in self.mpv.commands()
                           if c[:2] == ["set_property", "user-data/cinema"]])
 

@@ -43,6 +43,14 @@ class MpvError(Exception):
     pass
 
 
+class MpvTooOld(MpvError):
+    """The renderer is a release without the properties Cinema relies on."""
+
+    def __init__(self, message, release):
+        super().__init__(message)
+        self.release = release  # (major, minor), never a path
+
+
 def resolve_binary(explicit=None):
     """Return the explicit override or the first usable default renderer."""
     return _resolve_binary(explicit)[0]
@@ -199,9 +207,12 @@ class Mpv:
         release = mpv_release(version)
         if release is not None and release < MINIMUM_MPV:
             self.kill()
-            raise MpvError(f"{self.binary} is {version}; plurx Player needs mpv "
-                           f"{MINIMUM_MPV[0]}.{MINIMUM_MPV[1]} or newer "
-                           "(install the plurx-cinema-jellyfin-runtime package or a newer mpv)")
+            floor = f"{MINIMUM_MPV[0]}.{MINIMUM_MPV[1]}"
+            # The Jellyfin companion runs the system mpv with its own FFmpeg,
+            # so only a newer mpv (or pointing --mpv at one) helps.
+            raise MpvTooOld(f"{self.binary} is {version}; plurx Player needs mpv {floor} or newer. "
+                            f"Install mpv {floor} or newer, or point --mpv or PLURX_PLAYER_MPV at one.",
+                            release)
 
     def _read(self):
         buffer = b""
