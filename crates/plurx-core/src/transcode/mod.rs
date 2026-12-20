@@ -3043,29 +3043,6 @@ pub fn copy_index_pipe_args_with_input(
     copy_index_shared_args_with_input(source, input, &[video])
 }
 
-/// How an index pass proves an HEVC source's decoder configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HevcProofReader {
-    /// `hevc_configuration::Scan` over the source tap
-    /// ([`hevc_source_tap_args`]) on an inherited pipe.
-    SourceTap,
-    /// `hevc_configuration::Trace` over `trace_headers` on stderr, prepended
-    /// to the lead block's filters. A platform with no extra-output transport
-    /// keeps it; its pass has one output and no subtitle ride-along, so no
-    /// other muxer writes into the log the trace is read from
-    /// (`docs/streaming/HEVC-PACKET-CONFIGURATION-PROOF.md` §6).
-    Trace,
-}
-
-impl HevcProofReader {
-    /// This build's reader: the tap where the index pass can inherit pipes.
-    pub const NATIVE: Self = if cfg!(unix) {
-        Self::SourceTap
-    } else {
-        Self::Trace
-    };
-}
-
 /// One index pass that writes several copy identities from one read of the
 /// input: the global options and `-i` once, then one output block per
 /// identity. `videos[0]` writes to `pipe:1`; `videos[i]` writes to
@@ -3073,28 +3050,15 @@ impl HevcProofReader {
 ///
 /// Every option after `-i` is an output option, so each block is byte for
 /// byte what the one-identity argv emits after `-i`, with only its URL
-/// changed. With [`HevcProofReader::SourceTap`] no block traces its headers:
-/// the proof reads the source's packets from [`hevc_source_tap_args`], an
-/// output the pass appends after these blocks. HEVC keeps `-loglevel info`
+/// changed. No block traces its headers: the proof reads the source's
+/// packets from [`hevc_source_tap_args`], an output the pass appends after
+/// these blocks. HEVC keeps `-loglevel info`
 /// so the damaged-read scan (`hevc_configuration::SourceFaults`) sees what it
 /// did.
 pub fn copy_index_shared_args_with_input(
     source: &MediaFile,
     input: &str,
     videos: &[CopyVideoOptions],
-) -> Vec<String> {
-    copy_index_shared_args_with_reader(source, input, videos, HevcProofReader::NATIVE)
-}
-
-/// [`copy_index_shared_args_with_input`] for an explicit proof reader. With
-/// [`HevcProofReader::Trace`] the lead block alone carries `trace_headers`,
-/// before any other filter, so it sees the source's parameter sets; a trace
-/// per block would interleave N traces into one parser.
-pub fn copy_index_shared_args_with_reader(
-    source: &MediaFile,
-    input: &str,
-    videos: &[CopyVideoOptions],
-    reader: HevcProofReader,
 ) -> Vec<String> {
     let hevc = matches!(source.video_codec.as_deref(), Some("hevc" | "h265"));
     let mut args: Vec<String> = vec![
@@ -3114,8 +3078,7 @@ pub fn copy_index_shared_args_with_reader(
         } else {
             format!("pipe:{}", 3 + at)
         };
-        let trace = at == 0 && reader == HevcProofReader::Trace;
-        args.extend(copy_index_output_args(source, *video, &url, trace));
+        args.extend(copy_index_output_args(source, *video, &url));
     }
     args
 }
@@ -3198,24 +3161,19 @@ enum CopyMp4Timeline {
     SourceClock,
 }
 
-/// One identity's output block of the index pipe, writing to `url`. `trace`
-/// prepends `trace_headers` to an HEVC block's bitstream filters. The live
-/// copy's measurement output asks for it, and the index pass where its
-/// [`HevcProofReader`] is the trace.
+/// One identity's output block of the index pipe, writing to `url`.
 pub fn copy_index_output_args(
     source: &MediaFile,
     video: CopyVideoOptions,
     url: &str,
-    trace: bool,
 ) -> Vec<String> {
-    copy_index_output_args_with_timeline(source, video, url, trace, CopyMp4Timeline::Rebased)
+    copy_index_output_args_with_timeline(source, video, url, CopyMp4Timeline::Rebased)
 }
 
 fn copy_index_output_args_with_timeline(
     source: &MediaFile,
     video: CopyVideoOptions,
     url: &str,
-    trace: bool,
     timeline: CopyMp4Timeline,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -3228,15 +3186,6 @@ fn copy_index_output_args_with_timeline(
     ];
     args.extend(strip_plurx_markers(&copy_video_args(source, video)));
     append_copy_mp4_output_with_timeline(&mut args, url, timeline);
-    if trace && matches!(source.video_codec.as_deref(), Some("hevc" | "h265")) {
-        if let Some(index) = args.iter().position(|arg| arg == "-bsf:v") {
-            args[index + 1] = format!("trace_headers,{}", args[index + 1]);
-        } else {
-            // Insert before the output URL so this remains an output option.
-            let at = args.len() - 1;
-            args.splice(at..at, ["-bsf:v".to_owned(), "trace_headers".to_owned()]);
-        }
-    }
     args
 }
 
@@ -3550,7 +3499,6 @@ fn copy_pipe_args_with_index_measurement_timeline(
         source,
         video,
         measurement_url,
-        false,
         timeline,
     ));
     Ok(args)

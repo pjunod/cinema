@@ -744,8 +744,8 @@ These observations never reject a saved choice.
 `hevc_unverified_copy` is an admin-writable boolean (default `false`). It
 allows new HEVC copy starts without configuration proof, including rolling and
 progressive playback. It can restore known color corruption. Saving it never
-depends on readiness; `hevc_header_trace_available` is a read-only nullable
-boolean reporting this node’s FFmpeg capability for the Developer advice.
+depends on readiness. The retired `hevc_header_trace_available` field is no
+longer reported: no HEVC proof reads FFmpeg's `trace_headers` any more.
 
 SDR HLS master variants carry no `CODECS`; HDR and Dolby Vision variants keep
 theirs. The retired `playback_sdr_master_codecs` field is no longer reported,
