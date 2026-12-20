@@ -106,6 +106,10 @@ internal fun PosterCard(
     landscape: Boolean = false,
     remoteEnabled: Boolean = true,
     remoteActivate: (() -> RemoteOutcome)? = null,
+    /** Lines in place of the year or episode number under the title (the Binging rail's state lines). */
+    captions: List<String>? = null,
+    /** The card's companion-remote id after the row's prefix; the item id unless one item has two cards. */
+    remoteId: String = item.id.toString(),
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -116,7 +120,7 @@ internal fun PosterCard(
 
     Column(
         modifier
-            .remoteAction(LocalRemoteItemPrefix.current + ":" + item.id, item.title, enabled = remoteEnabled) { remoteActivate?.invoke() ?: run { onClick(); RemoteOutcome.Applied } }
+            .remoteAction(LocalRemoteItemPrefix.current + ":" + remoteId, item.title, enabled = remoteEnabled) { remoteActivate?.invoke() ?: run { onClick(); RemoteOutcome.Applied } }
             .width(width)
             .scale(scale)
             // Offloaded: the files are gone, the title stays — dimmed, not hidden.
@@ -225,6 +229,12 @@ internal fun PosterCard(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(top = 6.dp),
         )
+        if (captions != null) {
+            captions.forEach { caption ->
+                Text(caption, style = MaterialTheme.typography.labelMedium, color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            return@Column
+        }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 if (landscape) homeMediaMetadata(item) else subtitleFor(item),
@@ -259,14 +269,55 @@ fun MediaRow(
     nextRowFocusRequester: FocusRequester? = null,
     remoteKey: String = title,
     onOpen: (Item) -> Unit,
+) = MediaCardRow(
+    title = title,
+    cards = items,
+    item = { it },
+    key = { it.id.toString() },
+    posterWidth = posterWidth,
+    resolutionPlacement = resolutionPlacement,
+    onViewAll = onViewAll,
+    landscape = landscape,
+    rowFocusRequester = rowFocusRequester,
+    previousRowFocusRequester = previousRowFocusRequester,
+    nextRowFocusRequester = nextRowFocusRequester,
+    remoteKey = remoteKey,
+    onOpen = onOpen,
+)
+
+/**
+ * A shelf of poster cards, one per [cards] entry. [MediaRow] is the common
+ * case, one card per item; a row whose item can appear twice (the Binging
+ * rail: an invitation and a plan on one show) keys its cards by [key], which
+ * is also each card's companion-remote id. [cardModifier] lets the row's
+ * owner hold a card (to give focus back to it).
+ */
+@Composable
+internal fun <T> MediaCardRow(
+    title: String,
+    cards: List<T>,
+    item: (T) -> Item,
+    key: (T) -> String,
+    posterWidth: Dp = 128.dp,
+    resolutionPlacement: PosterResolutionPlacement = PosterResolutionPlacement.ArtworkOverlay,
+    onViewAll: (() -> Unit)? = null,
+    landscape: Boolean = false,
+    rowFocusRequester: FocusRequester? = null,
+    previousRowFocusRequester: FocusRequester? = null,
+    nextRowFocusRequester: FocusRequester? = null,
+    remoteKey: String = title,
+    /** Lines under each card's title instead of its year; null keeps the year. */
+    captions: ((T) -> List<String>)? = null,
+    cardModifier: (T) -> Modifier = { Modifier },
+    onOpen: (T) -> Unit,
 ) {
-    if (items.isEmpty()) return
+    if (cards.isEmpty()) return
     val viewAllFocusRequester = remember { FocusRequester() }
     val remotePrefix = "row:" + remoteKey + ":item"
     val remoteRowState = rememberLazyListState()
     val remoteScope = rememberCoroutineScope()
-    RemoteRealizer { key ->
-        val index = items.indexOfFirst { remotePrefix + ":" + it.id == key }
+    RemoteRealizer { wanted ->
+        val index = cards.indexOfFirst { remotePrefix + ":" + key(it) == wanted }
         if (index >= 0) remoteScope.launch { remoteRowState.scrollToItem(index) }
     }
     Column(Modifier.padding(vertical = 10.dp)) {
@@ -338,14 +389,16 @@ fun MediaRow(
             contentPadding = PaddingValues(horizontal = 20.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            items(items, key = { item -> item.id }) { item ->
+            items(cards, key = key) { card ->
                 PosterCard(
-                    item,
-                    modifier = cardFocusOrder,
+                    item(card),
+                    modifier = cardModifier(card).then(cardFocusOrder),
+                    captions = captions?.invoke(card),
+                    remoteId = key(card),
                     width = posterWidth,
                     resolutionPlacement = resolutionPlacement,
                     landscape = landscape,
-                ) { onOpen(item) }
+                ) { onOpen(card) }
             }
         }
         }
