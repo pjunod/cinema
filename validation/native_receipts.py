@@ -83,6 +83,7 @@ APPLE_EXTERNAL_INPUTS = [
     'tests/playback/playback-surface-contract.json', 'tests/playback/live-tv-guide-cases.json',
     'tests/playback/live-tv-start-cases.json', 'tests/playback/pgs-overlay-cases.json',
     'tests/playback/dvr-visibility-cases.json', 'tests/sharing/protocol-cases.json',
+    'tests/contracts/binge/**',
 ]
 BUILD_SPECS = {
     # Reviewed #1552 arm64-only desktop recipes combined with main's #1550
@@ -159,7 +160,9 @@ BUILD_SPECS = {
     # changes.
     # The HDR10+ delivered attribute adds its Node test to web-unit-check; no
     # native recipe changes.
-    'Makefile': 'abb355c684c69ba20b2279c59b36796ad501e60fca82877a1d59fd67f1dedbb4',
+    # Binge adds its three Node tests to web-unit-check and the separate
+    # web-binge-browser-check target; no native recipe changes.
+    'Makefile': 'baa8766d7e863f4fb09e5d24693e75118658689468c278a05694b79a46a53c60',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -173,7 +176,11 @@ BUILD_SPECS = {
     # and the UITests/Fixtures/navigation.mp4 resource to plurx-iOSUITests;
     # all are in-tree under clients/apple/UITests, which plurx-tvOSUITests
     # already builds whole. No script, flag, package or outside path changes.
-    'clients/apple/project.yml': '9b58336a00d4f0505183d8961f656929c84e0974116b71cabc6c552e9e0e80d6',
+    # Binge adds the tests/contracts/binge fixture folder as a resource of the
+    # two Apple test targets (one folder entry each, read by the shared binge
+    # contract tests); it joins APPLE_EXTERNAL_INPUTS. No script, flag or
+    # package changes.
+    'clients/apple/project.yml': 'b8b68900de7717553dafc2c1d95d5eb7223b69392a3c578796d2f8af6d38008f',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -215,7 +222,7 @@ def producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "aad34b2aa8a37c6a995d18715333eb68a2b733ad0f517d3d6f98783b645a23aa"
+APPLE_PROJECT_SHAPE = "7814866606f7373884d3bed8b9f9f6c80d77680482e3ec2ab4c689ad725296bc"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 
