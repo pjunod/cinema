@@ -4308,9 +4308,7 @@ final class PlayerController: ObservableObject {
                 // An unnamed Auto decision is still ordinary Create input.
                 // The server resolves and verifies the actual copy recipe.
             }
-            let mode: SubtitleMode = subtitle.index.map {
-                subtitleUsesOverlay($0, in: decision.subtitles ?? []) ? .overlay : .native
-            } ?? .off
+            let mode = subtitleIntentMode(selected: subtitle.index, tracks: decision.subtitles ?? [])
             let envelope = MediaIntentEnvelope(lifetimeId: playbackId, recipeRevision: 1,
                 destinationRevision: 1, transportRevision: 1,
                 selection: nativeIntentSelection(sessionControlSelection(
@@ -10539,10 +10537,23 @@ extension PlayerController {
     }
 
     func playbackControlSubtitleMode() -> SubtitleMode {
-        if activeBurnedSubtitle != nil { return .burn }
-        if pgsOverlayIsActive { return .overlay }
-        if selectedSubtitle != nil { return .native }
-        return .off
+        Self.subtitleIntentMode(selected: selectedSubtitle, tracks: subtitles)
+    }
+
+    /// The mode an intent names for the viewer's selected subtitle. It is the
+    /// selected track's own route — the classifier `sessionSubtitleFields` and
+    /// `subtitleSelectionRoute` use — and never the applied presentation
+    /// (`activeBurnedSubtitle`, `pgsOverlayTrackIndex`): a selection reports
+    /// its intent *before* it is applied, so applied state still describes the
+    /// previous choice. Read from it, a PGS overlay picked mid-playback was
+    /// reported as `native`, which the server correctly refuses for a bitmap
+    /// track ("the selected subtitle requires burn-in"), and a burn picked
+    /// over native text was reported the same way.
+    static func subtitleIntentMode(selected: Int?, tracks: [SubtitleTrack]) -> SubtitleMode {
+        guard let selected else { return .off }
+        if subtitleUsesOverlay(selected, in: tracks) { return .overlay }
+        if subtitleRequiresBurn(selected, in: tracks) { return .burn }
+        return .native
     }
 
     /// Called wherever the player's state moves. The reporter coalesces, so
