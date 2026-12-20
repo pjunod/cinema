@@ -241,11 +241,17 @@ class CompareTests(unittest.TestCase):
         refusals = []
         for path, value in ((("builds", "candidate"), "dd" * 32), (("builds", "baseline"), None),
                             (("determinism", "encoder"), "hevc_vaapi"), (("determinism", "encodes"), 1),
-                            (("determinism", "distinct_bitstreams"), 2)):
+                            (("determinism", "distinct_bitstreams"), 2),
+                            (("determinism", "distinct_bitstreams"), 0),
+                            (("determinism", "distinct_bitstreams"), True),
+                            (("determinism", "distinct_bitstreams"), 1.0),
+                            (("determinism", "encodes"), True)):
             bad = copy.deepcopy(capture)
             bad[path[0]][path[1]] = value
             refusals.append(bad)
-        refusals += [{"builds": builds}, {"determinism": capture["determinism"]}, "x"]
+        refusals += [{"builds": builds}, {"determinism": capture["determinism"]}, "x",
+                     {"builds": "x", "determinism": capture["determinism"]},
+                     {"builds": builds, "determinism": ["x"]}]
         for bad in refusals:
             self.assertFalse(hm.compare(base, cand, PASS, input_capture=bad)["gain_established"], bad)
         # The input report must still be exact, and every timed output bound.
@@ -255,6 +261,12 @@ class CompareTests(unittest.TestCase):
         bad_cand = copy.deepcopy(cand)
         bad_cand[0]["streams"][0]["output_sha256"].reverse()
         self.assertFalse(hm.compare(base, bad_cand, PASS, input_capture=capture)["gain_established"])
+        # The mode excuses missing input digests, never contradicting ones.
+        bad_cand = copy.deepcopy(cand)
+        bad_cand[2]["streams"][0]["input_sha256"] = ["ee" * 32] * 6
+        self.assertFalse(hm.compare(base, bad_cand, PASS, input_capture=capture)["gain_established"])
+        bad_cand[2]["streams"][0]["input_sha256"] = [f["baseline_sha256"] for f in PASS["input"]["per_frame"]]
+        self.assertTrue(hm.compare(base, bad_cand, PASS, input_capture=capture)["gain_established"])
         bad_cand = copy.deepcopy(cand)
         del bad_cand[1]["build_sha256"]
         self.assertFalse(hm.compare(base, bad_cand, PASS, input_capture=capture)["gain_established"])

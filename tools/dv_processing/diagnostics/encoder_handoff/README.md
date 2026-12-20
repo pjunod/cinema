@@ -106,12 +106,12 @@ All receipts are in the Hades comparison handoff, under `section-5.6/hardware-20
 
 - **Equivalence.** The encoder input was byte-identical: the candidate's surfaces against the baseline's shipped `p010le` repack, 48 of 48 frames. The decoded output was byte-identical, 48 of 48, and every timed stream in both arms decodes to those hashes.
 - **One stream.** p95 frame time fell by about 30%, sustained speed rose from about 1.1–1.3× to about 1.7–2.3×, and host RSS fell from about 550 to 166 MiB. All three separate in every repeat, and DRM resident memory is unchanged.
-- **Two streams.** p95 separates; speed does not.
+- **Two streams.** p95 and RSS separate; speed does not.
 - **Three streams.** Only RSS separates.
 - **CPU.** CPU per stream fell by about 80%.
 - **Simultaneous streams.** Neither arm sustains two real-time 4K streams. Once the transfer is gone, the shared hardware encoder caps total throughput at about 33–35 fps.
 - **Verdict.** The strict `compare()` establishes no gain. The timed runs carry no per-frame `input_sha256`, because in-helper hashing slows the producer to about 0.17× and the candidate's encoder input exists only in a GPU surface.
-- **Opt-in verdict.** Input by untimed capture, from the same builds: every timed MP4 is byte-identical to its arm's untimed capture, 20 encodes per arm and one bitstream each. Under that mode, `compare()` establishes:
+- **Opt-in verdict.** Input by untimed capture, from the same builds: every timed MP4 is byte-identical to its arm's untimed capture, 20 encodes per arm and one bitstream each. Two caveats apply to this verdict. The mode was adopted after the strict results were seen, and it is recorded in the effort as a decision for review. The records' `build_sha256` values were added after capture, from binary hashes read on the host. Under that mode, `compare()` establishes:
   - 1 stream: p95, sustained speed and RSS
   - 2 streams: p95 and RSS
   - 3 streams: RSS only
@@ -122,7 +122,7 @@ These are bounds from one shared, loaded iGPU host. They are not a production cl
 
 ## Decision and what is still open
 
-The README's gate was met: the transfer and repack limit p95 and single-stream speed on lab3. So the device-resident path was prototyped for measurement and compared. On an iGPU it removes the host transfer and most of the CPU, and it improves single-stream latency and speed with exact pixels. It does not add simultaneous streams, because the shared encoder engine is the next limit. Shipping it remains the architecture change described above. It needs its own reviewed design, and a dependency FFmpeg build that enables the hardware encoders in the helper.
+The README's gate was met: the transfer and repack limit p95 and single-stream speed on lab3. So the device-resident path was prototyped for measurement and compared. On an iGPU it removes the host transfer and most of the CPU. With exact pixels, it improves single-stream latency and speed. That gain is established only under the opt-in input-by-capture mode; the strict verdict is no gain. It does not add simultaneous streams, because the shared encoder engine is the next limit. Shipping it remains the architecture change described above. It needs its own reviewed design, and a dependency FFmpeg build that enables the hardware encoders in the helper.
 
 Still unmeasured:
 

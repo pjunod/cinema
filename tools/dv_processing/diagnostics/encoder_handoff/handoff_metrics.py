@@ -227,13 +227,15 @@ def _input_capture_holds(baseline_runs, candidate_runs, capture):
         if any(r.get("build_sha256") != build for r in runs):
             return False
     encodes = det.get("encodes")
+    distinct = det.get("distinct_bitstreams")
     return (det.get("encoder") == baseline_runs[0]["controls"]["encoder"]
-            and type(encodes) is int and encodes >= 2 and det.get("distinct_bitstreams") == 1)
+            and type(encodes) is int and encodes >= 2 and type(distinct) is int and distinct == 1)
 
 
-def _exact_samples(runs, reports, stages=("input", "output")):
+def _exact_samples(runs, reports, optional=()):
     """Match independent canonical hashes at both boundaries on every stream.
-    Every report is checked; per-stream digests only for `stages`."""
+    Every report is checked. A stage in `optional` excuses streams that carry
+    no digests for it, never digests that disagree."""
     if not isinstance(reports, dict):
         return False
     c = runs[0]["controls"]
@@ -258,7 +260,9 @@ def _exact_samples(runs, reports, stages=("input", "output")):
             if frame.get("candidate_sha256") != digest:
                 return False
             hashes.append(digest)
-        if stage in stages and any(s.get(stage + "_sha256") != hashes for r in runs for s in r["streams"]):
+        key = stage + "_sha256"
+        if any(s.get(key) != hashes for r in runs for s in r["streams"]
+               if not (stage in optional and key not in s)):
             return False
     return True
 
@@ -307,7 +311,7 @@ def compare(baseline_runs, candidate_runs, equivalence=None, input_capture=None)
         equivalent = _exact_samples(runs, equivalence)
     else:
         equivalent = (_input_capture_holds(baseline_runs, candidate_runs, input_capture)
-                      and _exact_samples(runs, equivalence, stages=("output",)))
+                      and _exact_samples(runs, equivalence, optional=("input",)))
     mode = EXACT if input_capture is None else INPUT_BY_CAPTURE
     enough = len(base) >= MIN_REPEATS and len(cand) >= MIN_REPEATS
     metrics = {}
