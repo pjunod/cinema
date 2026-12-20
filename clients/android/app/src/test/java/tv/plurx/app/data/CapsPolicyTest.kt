@@ -724,14 +724,16 @@ class CapsPolicyTest {
         val packaged = entries.single { it.codec == "mpeg4" }
         assertNull(plain.packaging)
         assertEquals(
-            listOf(VideoPackaging("mp4"), VideoPackaging("mov"), VideoPackaging("mkv")),
+            listOf(VideoPackaging("mp4"), VideoPackaging("m4v"), VideoPackaging("mov"), VideoPackaging("mkv")),
             packaged.packaging,
         )
         val wire = Json { explicitNulls = false }
         assertFalse(wire.encodeToString(plain).contains("packaging"))
         assertTrue(
             wire.encodeToString(packaged)
-                .contains(""""packaging":[{"container":"mp4"},{"container":"mov"},{"container":"mkv"}]"""),
+                .contains(
+                    """"packaging":[{"container":"mp4"},{"container":"m4v"},{"container":"mov"},{"container":"mkv"}]""",
+                ),
         )
     }
 }

@@ -225,6 +225,18 @@ class PlaybackPolicyTest {
         const val COLOR_TRANSFER_ST2084 = 6
         const val COLOR_TRANSFER_UNSET = -1
     }
+
+    @Test
+    fun aDirectPlayWithNoShowablePictureIsACompatibilityFailure() {
+        assertTrue(pictureUnreadable("direct", planHasPicture = true, trackGroups = 2, playableVideoGroups = 0))
+        // Tracks not known yet, an audio plan, a picture the player can show,
+        // and streams the server made are not this failure.
+        assertFalse(pictureUnreadable("direct", planHasPicture = true, trackGroups = 0, playableVideoGroups = 0))
+        assertFalse(pictureUnreadable("direct", planHasPicture = false, trackGroups = 1, playableVideoGroups = 0))
+        assertFalse(pictureUnreadable("direct", planHasPicture = true, trackGroups = 2, playableVideoGroups = 1))
+        assertFalse(pictureUnreadable("transcode", planHasPicture = true, trackGroups = 1, playableVideoGroups = 0))
+        assertFalse(pictureUnreadable("remux", planHasPicture = true, trackGroups = 1, playableVideoGroups = 0))
+    }
 }
 
 /**
@@ -573,17 +585,5 @@ class PausedRetirementPolicyTest {
             pausedRetirementReopenPositionMs(null, retired.copy(positionMs = null), clock),
         )
         assertEquals(0L, pausedRetirementReopenPositionMs(null, retired.copy(positionMs = -5), clock))
-    }
-
-    @Test
-    fun aDirectPlayWithNoShowablePictureIsACompatibilityFailure() {
-        assertTrue(pictureUnreadable("direct", planHasPicture = true, trackGroups = 2, playableVideoGroups = 0))
-        // Tracks not known yet, an audio plan, a picture the player can show,
-        // and streams the server made are not this failure.
-        assertFalse(pictureUnreadable("direct", planHasPicture = true, trackGroups = 0, playableVideoGroups = 0))
-        assertFalse(pictureUnreadable("direct", planHasPicture = false, trackGroups = 1, playableVideoGroups = 0))
-        assertFalse(pictureUnreadable("direct", planHasPicture = true, trackGroups = 2, playableVideoGroups = 1))
-        assertFalse(pictureUnreadable("transcode", planHasPicture = true, trackGroups = 1, playableVideoGroups = 0))
-        assertFalse(pictureUnreadable("remux", planHasPicture = true, trackGroups = 1, playableVideoGroups = 0))
     }
 }

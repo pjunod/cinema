@@ -168,7 +168,12 @@ data class VideoPackaging(val container: String, val track: String = "native")
  * video type.
  */
 internal val PACKAGED_VIDEO: Map<String, List<VideoPackaging>> = mapOf(
-    "mpeg4" to listOf(VideoPackaging("mp4"), VideoPackaging("mov"), VideoPackaging("mkv")),
+    "mpeg4" to listOf(
+        VideoPackaging("mp4"),
+        VideoPackaging("m4v"),
+        VideoPackaging("mov"),
+        VideoPackaging("mkv"),
+    ),
 )
 
 @Serializable
