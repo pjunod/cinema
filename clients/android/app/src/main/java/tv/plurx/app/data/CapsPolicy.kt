@@ -141,6 +141,29 @@ data class ClientInfo(
 )
 
 /**
+ * The document a shared-play request carries: this one without the fields a
+ * server may not know yet.
+ *
+ * A shared start is relayed as the client wrote it to the Source server,
+ * which may be older than the viewer's own and belong to someone else. Both
+ * servers close every field of the request against their own types, so one
+ * field either does not know fails the start. The chip name is diagnostic
+ * only and is left out here; on every other request an older server ignores
+ * it.
+ *
+ * `packaging` goes too, and with it every entry that carries one: without
+ * the field a packaging-bound codec ([PACKAGED_VIDEO]) would be claimed for
+ * every container. A shared title in such a codec is re-encoded by the
+ * Source, as it was before the codec could be claimed. What the viewer's own
+ * server advertises ([claimableDecoderLimits]) says nothing about the Source.
+ */
+internal fun DeviceCaps.forSharedPlay(): DeviceCaps {
+    val unpackaged = video.filter { it.packaging == null }
+    return if (client.soc.isEmpty() && unpackaged.size == video.size) this
+    else copy(client = client.copy(soc = ""), video = unpackaged)
+}
+
+/**
  * The system-on-chip as the platform names it, for the device list and logs:
  * "Amlogic S905X5", or empty when the platform does not say.
  *
@@ -182,11 +205,33 @@ data class VideoPackaging(val container: String, val track: String = "native")
  * in MP4 and QuickTime, and the native `V_MPEG4/ISO/` Matroska track; a
  * Matroska `V_MS/VFW/FOURCC` track (a remux from AVI) reads as an unknown
  * video type.
+ *
+ * A `container` is the file extension, as the server names one, and must be
+ * in [DIRECT_PLAY_CONTAINERS]: a packaging outside it can never direct-play.
+ * The claim says nothing about a profile; an Advanced Simple stream using
+ * quarter-pel or global motion compensation can still fail in a decoder, and
+ * the no-picture rescue is what answers that.
  */
+/** The server reads `packaging`, with the track kinds [PACKAGED_VIDEO] uses (`native`). */
+internal const val VIDEO_PACKAGING_FEATURE = "video_packaging_v1"
+
+/**
+ * The decoders this client may claim to a server that advertises
+ * [serverFeatures]. A codec in [PACKAGED_VIDEO] is claimed only where the
+ * server reads `packaging`: a server that predates the field ignores it, and
+ * would take the codec as claimed for every container. There it is left out,
+ * as it was before it could be claimed at all, and the server re-encodes it.
+ */
+internal fun claimableDecoderLimits(
+    limits: List<VideoDecoderLimit>,
+    serverFeatures: Collection<String>,
+): List<VideoDecoderLimit> =
+    if (VIDEO_PACKAGING_FEATURE in serverFeatures) limits
+    else limits.filterNot { it.codec in PACKAGED_VIDEO }
+
 internal val PACKAGED_VIDEO: Map<String, List<VideoPackaging>> = mapOf(
     "mpeg4" to listOf(
         VideoPackaging("mp4"),
-        VideoPackaging("m4v"),
         VideoPackaging("mov"),
         VideoPackaging("mkv"),
     ),

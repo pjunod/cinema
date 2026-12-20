@@ -828,7 +828,7 @@ class CapsPolicyTest {
         val packaged = entries.single { it.codec == "mpeg4" }
         assertNull(plain.packaging)
         assertEquals(
-            listOf(VideoPackaging("mp4"), VideoPackaging("m4v"), VideoPackaging("mov"), VideoPackaging("mkv")),
+            listOf(VideoPackaging("mp4"), VideoPackaging("mov"), VideoPackaging("mkv")),
             packaged.packaging,
         )
         val wire = Json { explicitNulls = false }
@@ -836,7 +836,7 @@ class CapsPolicyTest {
         assertTrue(
             wire.encodeToString(packaged)
                 .contains(
-                    """"packaging":[{"container":"mp4"},{"container":"m4v"},{"container":"mov"},{"container":"mkv"}]""",
+                    """"packaging":[{"container":"mp4"},{"container":"mov"},{"container":"mkv"}]""",
                 ),
         )
     }
@@ -851,5 +851,49 @@ class CapsPolicyTest {
         // The DTS core carries at most 5.1; an eight-channel mask proves nothing for it.
         assertEquals(emptyList<String>(), dtsPassthroughLayouts(8, hdMa = false))
         assertEquals(emptyList<String>(), dtsPassthroughLayouts(2, hdMa = false))
+    }
+
+    @Test
+    fun aPackagingBoundCodecIsClaimedOnlyToAServerThatReadsPackaging() {
+        val limits = listOf(VideoDecoderLimit("h264", 1080), VideoDecoderLimit("mpeg4", 360))
+        // A server that predates the field ignores it on `/decision` and
+        // would take MPEG-4 as claimed for every container, including the
+        // Matroska Video-for-Windows tracks that play with no picture.
+        assertEquals(listOf("h264"), claimableDecoderLimits(limits, emptyList()).map { it.codec })
+        assertEquals(listOf("h264"), claimableDecoderLimits(limits, listOf("video_packaging_v2")).map { it.codec })
+        assertEquals(limits, claimableDecoderLimits(limits, listOf("other", VIDEO_PACKAGING_FEATURE)))
+        // The token covers the track kinds: this client sends only `native`.
+        assertTrue(PACKAGED_VIDEO.values.flatten().all { it.track == "native" })
+        assertTrue(Server().capability_features.isEmpty())
+    }
+
+    @Test
+    fun aSharedPlayRequestCarriesNoFieldAnOlderServerWouldRefuse() {
+        // Both servers of a shared start close every provided field against
+        // their own types; the chip name is one a server before 2026-12 lacks.
+        // So is `packaging`, and without it a packaging-bound codec would be
+        // claimed for every container, so the codec goes with the field.
+        val document = capsDocument(
+            videoCodecCaps(listOf(VideoDecoderLimit("h264", 1080), VideoDecoderLimit("mpeg4", 360))),
+            listOf("aac"), emptySet(), emptyList(),
+            ClientInfo("android", "fixture", "fixture", soc = "Amlogic S905X5"),
+        )
+        val wire = Json.encodeToString(document)
+        assertTrue(wire.contains("\"soc\":\"Amlogic S905X5\""))
+        assertTrue(wire.contains("\"packaging\""))
+        val shared = document.forSharedPlay()
+        val sharedWire = Json.encodeToString(shared)
+        assertFalse(sharedWire.contains("soc"))
+        assertFalse(sharedWire.contains("packaging"))
+        assertEquals(listOf("h264"), shared.video.map { it.codec })
+        assertEquals(
+            document.copy(
+                client = document.client.copy(soc = ""),
+                video = document.video.filter { it.codec == "h264" },
+            ),
+            shared,
+        )
+        // Nothing else changes, and a document without the fields is itself.
+        assertTrue(shared.forSharedPlay() === shared)
     }
 }

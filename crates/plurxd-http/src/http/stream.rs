@@ -697,7 +697,33 @@ pub(super) async fn render_caps(state: &AppState) -> playback::RenderCaps {
         // latched at boot would keep telling clients this node converts long
         // after it stopped.
         state.transcode.dv_convert_enabled().await,
+        video_codec_tags_recorded(state).await,
     )
+}
+
+/// Whether the catalogue's video codec tag backfill has stamped itself
+/// complete ([`playback::RenderCaps::video_codec_tags_recorded`]).
+///
+/// The stamp is written once and never removed, so a `true` is kept for the
+/// life of the process and costs no further reads. A read that fails answers
+/// `false`, the safe side.
+async fn video_codec_tags_recorded(state: &AppState) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RECORDED: AtomicBool = AtomicBool::new(false);
+    if RECORDED.load(Ordering::Relaxed) {
+        return true;
+    }
+    let recorded = matches!(
+        state
+            .store
+            .get_setting(plurx_core::store::keys::JOB_VIDEO_CODEC_TAG_BACKFILL_DONE)
+            .await,
+        Ok(Some(_))
+    );
+    if recorded {
+        RECORDED.store(true, Ordering::Relaxed);
+    }
+    recorded
 }
 
 /// [`render_caps`] from the two settings answers a caller already read.
@@ -705,6 +731,7 @@ pub(super) fn render_caps_with(
     state: &AppState,
     hdr10_max_height: i64,
     dolby_vision_convert: bool,
+    video_codec_tags_recorded: bool,
 ) -> playback::RenderCaps {
     playback::RenderCaps {
         dv_strippable: state.system.dovi_rpu,
@@ -712,6 +739,7 @@ pub(super) fn render_caps_with(
         hdr10_passthrough: state.system.hdr10_passthrough,
         hdr10_max_height,
         dolby_vision_convert,
+        video_codec_tags_recorded,
     }
 }
 
@@ -735,6 +763,9 @@ pub(super) fn render_caps_from_snapshot(
                 .map(String::as_str),
             true,
         ),
+        snapshot
+            .settings
+            .contains_key(plurx_core::store::keys::JOB_VIDEO_CODEC_TAG_BACKFILL_DONE),
     )
 }
 
@@ -1025,11 +1056,17 @@ fn container_default_audio_index(audio: &[plurx_core::domain::AudioStream]) -> O
 /// and the viewer who asked for the Japanese track silently gets the English
 /// one. Only an explicit `audio=` reaches here, so an unselected request keeps
 /// its previous verdict.
+///
+/// `copy_needs_source_packaging` is
+/// [`playback::DeviceProfile::video_copy_needs_source_packaging`]: a video
+/// codec the client reads from named file packagings only is not copied into
+/// the remux's fragmented MP4, so its selection is honored by a transcode.
 fn apply_unselectable_direct_audio(
     decision: &mut Decision,
     file: &MediaFile,
     selected: Option<i64>,
     container_default: Option<i64>,
+    copy_needs_source_packaging: bool,
 ) {
     if decision.method != playback::PlaybackMethod::DirectPlay {
         return;
@@ -1044,15 +1081,29 @@ fn apply_unselectable_direct_audio(
         .find(|track| track.index == selected)
         .and_then(|track| track.language.as_deref())
         .unwrap_or("untagged");
+    decision.reasons.push(format!(
+        "selected audio track {selected} ({language}) is not the container default; \
+         direct play cannot map it"
+    ));
+    if copy_needs_source_packaging {
+        // The picture is re-encoded; the selected audio codec already passed
+        // the profile check, so it is still copied. These codecs carry no
+        // Dolby Vision, and the grade of an SDR source does not change.
+        decision.method = playback::PlaybackMethod::Transcode;
+        decision.preserve_dolby_vision = false;
+        decision.convert_dolby_vision = false;
+        decision.reasons.push(format!(
+            "{} video is claimed for whole files only on this client, so it is not copied \
+             into another container",
+            file.video_codec.as_deref().unwrap_or("unknown")
+        ));
+        return;
+    }
     // Only the transport changes: the video is still copied and the selected
     // codec already passed the profile check (or the verdict would not have
     // been direct play), so `transcode_audio`, `preserve_dolby_vision` and the
     // delivered dynamic range all read the same for a remux as they did here.
     decision.method = playback::PlaybackMethod::Remux;
-    decision.reasons.push(format!(
-        "selected audio track {selected} ({language}) is not the container default; \
-         direct play cannot map it"
-    ));
 }
 
 /// Apply a chosen burn-only subtitle to the plan, unless doing so would cost
@@ -1581,6 +1632,8 @@ async fn decision_for_file(
         &file,
         requested_audio,
         container_default_audio,
+        q.profile(decision_now_ms)
+            .video_copy_needs_source_packaging(&file),
     );
     let processed_hdr10 = apply_processed_hdr10(
         &mut decision,

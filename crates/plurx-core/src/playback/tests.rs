@@ -778,7 +778,11 @@ fn in_band_only_dolby_vision_is_routed_by_its_base_layer() {
     // whose display never proved HDR is not excused by a claim it cannot use.
     let mut unproven = client(true);
     unproven.supports_hdr = false;
-    assert!(!evaluate(&sampled, &unproven).0.hdr_ok);
+    assert!(
+        !evaluate(&sampled, &unproven, &RenderCaps::default())
+            .0
+            .hdr_ok
+    );
 
     // The same row from a declared record keeps its earlier routing.
     let mut declared = sampled.clone();
@@ -1197,6 +1201,7 @@ fn the_grade_is_the_highest_all_three_parties_admit() {
         hdr10_passthrough: false,
         hdr10_max_height: HDR10_MAX_MEASURED_HEIGHT,
         dolby_vision_convert: false,
+        video_codec_tags_recorded: false,
     };
     let no_rpu = RenderCaps {
         dv_strippable: true,
@@ -1204,6 +1209,7 @@ fn the_grade_is_the_highest_all_three_parties_admit() {
         hdr10_passthrough: true,
         hdr10_max_height: HDR10_MAX_MEASURED_HEIGHT,
         dolby_vision_convert: false,
+        video_codec_tags_recorded: false,
     };
     let nothing = RenderCaps::strip_only(true);
 
@@ -2484,6 +2490,7 @@ fn the_hdr10_rung_is_refused_for_every_source_it_was_not_measured_on() {
         hdr10_passthrough: false,
         hdr10_max_height: HDR10_MAX_MEASURED_HEIGHT,
         dolby_vision_convert: false,
+        video_codec_tags_recorded: false,
     };
     let d = decide(&uhd, &capped, &unproved);
     assert_eq!(d.transcode_grade, OutputGrade::Sdr);
@@ -2621,6 +2628,7 @@ fn a_delivery_that_encodes_nothing_reports_no_grade() {
         hdr10_passthrough: true,
         hdr10_max_height: HDR10_MAX_MEASURED_HEIGHT,
         dolby_vision_convert: false,
+        video_codec_tags_recorded: false,
     };
     let manual = decide_forced(&p5, &client, Force::Transcode, &unproved);
     assert_eq!(manual.transcode_grade, OutputGrade::Sdr);
@@ -3240,12 +3248,20 @@ fn packaged(container: &str, codec: &str, tag: Option<&str>) -> MediaFile {
     packaged
 }
 
+/// A server whose catalogue has every video codec tag recorded.
+fn tags_recorded() -> RenderCaps {
+    RenderCaps {
+        video_codec_tags_recorded: true,
+        ..RenderCaps::proven(true)
+    }
+}
+
 /// A decoder is not a player: a client that reads a codec from some
 /// packagings and not others says so, and only those direct-play. Everything
 /// else it claims is untouched.
 #[test]
 fn a_packaging_claim_direct_plays_only_what_the_client_reads() {
-    let rendered = RenderCaps::proven(true);
+    let rendered = tags_recorded();
     let client = claimed_profile(
         r#"{"v":2,"video":[{"codec":"h264"},
             {"codec":"mpeg4","packaging":[{"container":"mp4"},{"container":"MKV","track":"native"}]},
@@ -3300,6 +3316,82 @@ fn a_packaging_claim_direct_plays_only_what_the_client_reads() {
     }
 }
 
+/// The codec tag column was added to catalogues that already held files.
+/// Until its backfill is stamped complete, a Matroska row without a tag may
+/// be a `V_MS/VFW/FOURCC` track nobody has looked at, so it is not read as
+/// the native mapping. Containers with one mapping are unaffected.
+#[test]
+fn a_matroska_row_without_a_tag_is_native_only_once_every_tag_is_recorded() {
+    let client = claimed_profile(
+        r#"{"v":2,"video":[{"codec":"mpeg4","packaging":[{"container":"mp4"},{"container":"mkv"}]}],
+            "audio":["aac"],"containers":["mkv","mp4"]}"#,
+    );
+    let untagged = packaged("mkv", "mpeg4", None);
+    let backfilling = RenderCaps::proven(true);
+    assert!(!backfilling.video_codec_tags_recorded);
+    assert_eq!(
+        decide(&untagged, &client, &backfilling).method,
+        PlaybackMethod::Transcode
+    );
+    assert_eq!(
+        decide(&untagged, &client, &tags_recorded()).method,
+        PlaybackMethod::DirectPlay
+    );
+    for (container, tag, expected) in [
+        ("mp4", None, PlaybackMethod::DirectPlay),
+        ("mp4", Some("mp4v"), PlaybackMethod::DirectPlay),
+        ("mkv", Some("xvid"), PlaybackMethod::Transcode),
+    ] {
+        assert_eq!(
+            decide(&packaged(container, "mpeg4", tag), &client, &backfilling).method,
+            expected,
+            "{container} tagged {tag:?}"
+        );
+    }
+}
+
+/// A packaging claim names files. A remux hands the client the same stream
+/// in fragmented MP4, which no claim covers, so a packaging-bound codec is
+/// delivered as the file itself or re-encoded, never copied.
+#[test]
+fn a_packaging_bound_codec_is_never_copied_into_a_remux() {
+    let client = claimed_profile(
+        r#"{"v":2,"video":[{"codec":"h264"},
+            {"codec":"mpeg4","packaging":[{"container":"mp4"},{"container":"mkv"}]}],
+            "audio":["aac"],"containers":["mkv","mp4"]}"#,
+    );
+    let rendered = tags_recorded();
+    // Readable where it sits, but the sound needs converting.
+    let mut foreign_audio = packaged("mkv", "mpeg4", None);
+    foreign_audio.audio_streams[0].codec = "dts".to_owned();
+    let decision = decide(&foreign_audio, &client, &rendered);
+    assert_eq!(decision.method, PlaybackMethod::Transcode);
+    assert!(
+        decision
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("claimed for whole files only")),
+        "{:?}",
+        decision.reasons
+    );
+    // A manual sync correction also needs ffmpeg.
+    let mut offset = packaged("mp4", "mpeg4", Some("mp4v"));
+    offset.audio_offset_ms = 120;
+    assert_eq!(
+        decide(&offset, &client, &rendered).method,
+        PlaybackMethod::Transcode
+    );
+    // A codec with no packaging claim is copied as before.
+    let mut ordinary = packaged("mkv", "h264", None);
+    ordinary.audio_streams[0].codec = "dts".to_owned();
+    assert_eq!(
+        decide(&ordinary, &client, &rendered).method,
+        PlaybackMethod::Remux
+    );
+    assert!(client.video_copy_needs_source_packaging(&foreign_audio));
+    assert!(!client.video_copy_needs_source_packaging(&ordinary));
+}
+
 /// One entry that makes no statement leaves its codec to the containers
 /// list, a track kind this server does not know matches no file, and a
 /// document without the field serializes as it always did.
@@ -3311,14 +3403,34 @@ fn a_packaging_claim_is_exhaustive_only_when_every_entry_makes_one() {
             "audio":["aac"],"containers":["mkv","mp4"]}"#,
     );
     assert!(mixed.video_packaging.is_empty());
+    // So the codec is claimed as any unpackaged one is: by container alone.
+    assert_eq!(
+        decide(
+            &packaged("mkv", "mpeg4", Some("xvid")),
+            &mixed,
+            &tags_recorded()
+        )
+        .method,
+        PlaybackMethod::DirectPlay
+    );
 
     let newer = claimed_profile(
         r#"{"v":2,"video":[{"codec":"mpeg4","packaging":[{"container":"mkv","track":"segmented"}]}],
             "audio":["aac"],"containers":["mkv"]}"#,
     );
-    let rendered = RenderCaps::proven(true);
+    let rendered = tags_recorded();
     assert_eq!(
         decide(&packaged("mkv", "mpeg4", None), &newer, &rendered).method,
+        PlaybackMethod::Transcode
+    );
+    // Nor does it match a row whose own kind is unknown.
+    assert_eq!(
+        decide(
+            &packaged("mkv", "mpeg4", None),
+            &newer,
+            &RenderCaps::proven(true)
+        )
+        .method,
         PlaybackMethod::Transcode
     );
 

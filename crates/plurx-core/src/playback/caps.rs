@@ -37,6 +37,18 @@ use super::{AudioSink, DeviceProfile};
 /// `Hlg` is a different curve and a different answer.
 pub const MAX_CLIENT_DECODER_ENTRIES: usize = 64;
 pub const DECODER_COMPACTION_CONTRACT: &str = "compact-v1";
+/// The server reads `video[].packaging`, with `track` one of `native` and
+/// `vfw`. A new track kind ships under a new token: a value this server does
+/// not know re-serializes as `unknown`, which fails the closed shared-play
+/// request check, so a client sends only what a token it was shown covers.
+pub const VIDEO_PACKAGING_FEATURE: &str = "video_packaging_v1";
+/// Additive capability-document features this server reads, advertised in
+/// `GET /api/v1/server` as `capability_features`. A client sends such a
+/// field, and makes a claim that is only correct when the field is read,
+/// only to a server that lists its token: an older server ignores the field
+/// on `/decision` and so would read a packaging-bound codec as claimed for
+/// every container.
+pub const CAPABILITY_FEATURES: &[&str] = &[VIDEO_PACKAGING_FEATURE];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -141,16 +153,21 @@ pub enum VideoTrackKind {
 
 impl VideoTrackKind {
     /// The kind of the file's video track, from its container and the
-    /// scanner's stored codec tag. Matroska gives a track a FourCC only when
-    /// it is not the native mapping; every other container is native.
-    pub fn of(container: &str, codec_tag: Option<&str>) -> Self {
+    /// scanner's stored codec tag, or `None` when the row cannot say.
+    ///
+    /// Matroska gives a track a FourCC only when it is not the native
+    /// mapping; every other container is native. A Matroska row with no tag
+    /// is native only once every row has had its tag recorded
+    /// (`tags_recorded`): the column was added to an existing catalogue, and
+    /// until the backfill finishes an empty one also means "never looked".
+    pub fn of(container: &str, codec_tag: Option<&str>, tags_recorded: bool) -> Option<Self> {
         let matroska = ["mkv", "mk3d", "webm"]
             .iter()
             .any(|name| container.eq_ignore_ascii_case(name));
-        if matroska && codec_tag.is_some() {
-            Self::Vfw
-        } else {
-            Self::Native
+        match (matroska, codec_tag) {
+            (true, Some(_)) => Some(Self::Vfw),
+            (true, None) if !tags_recorded => None,
+            _ => Some(Self::Native),
         }
     }
 }
