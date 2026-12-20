@@ -29,7 +29,10 @@ use uuid::Uuid;
 /// whether it lands in a Source's own planning, a background job, or the
 /// middle of a session whose every resource request re-checks the revision.
 /// Every whole-probe write (a rescan, the probe job) also writes
-/// `scanned_at`, so a rescan still makes a new revision.
+/// `scanned_at`, so a rescan still makes a new revision. So does the one
+/// graft that re-classifies a row, the Dolby Vision packet-sample backfill
+/// (`set_file_packet_sample_dolby_vision`), whose label and DV columns change
+/// the revision in any case.
 ///
 /// `chapters` is projected in SQLite's canonical (minified, order-kept) text
 /// whatever the stored text's layout. The `CASE` fences the JSON functions

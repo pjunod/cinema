@@ -3221,7 +3221,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-admission/src/request_helpers.rs" = 2
 "crates/plurxd-admission/src/waitpool.rs" = 1
 "crates/plurxd-app/src/backup.rs" = 1
-"crates/plurxd-app/src/job_manager.rs" = 25
+"crates/plurxd-app/src/job_manager.rs" = 26
 "crates/plurxd-app/src/library_search.rs" = 6
 "crates/plurxd-app/src/library_search/semantic.rs" = 3
 "crates/plurxd-app/src/library_search/semantic_work.rs" = 1
@@ -4455,6 +4455,11 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # catalogue job (`catalogue:hdr10plus-frames`) with a node-local cursor, the
 # scanner's owned bounded frame read, and the lease released before return;
 # no producer and no timer.
+# DV packet-sample backfill (E-5738724726): +1 production, the Dolby Vision
+# packet-sample walk spawned beside the HDR10+ walk from the same maintenance
+# block. The same shape: a leased catalogue job (`catalogue:dv-packet-sample`)
+# with a node-local cursor, the scanner's owned bounded first-frame read and
+# packet sample, and the lease released before return; no producer, no timer.
 # K-04 browse authority bar (50ffc340e): +1 test-only, in
 # http::browse::tests::browse_routes_k04_bar. It spawns the replication
 # monitor's passive metrics sampler, the daemon's own bounded-read proof

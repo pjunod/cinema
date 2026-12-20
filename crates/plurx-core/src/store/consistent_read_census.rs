@@ -112,7 +112,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Offload: two identity lookups and one authoritative leaf-count read.
     // HDR10+ (E-3EDECE2CA6): the first-frame walk's and the generation walk's
     // cursors, and the scan a session pins: three more.
-    ("hiqlite_media.rs", 79),
+    // DV packet sample (E-5738724726): that walk's cursor page, one more.
+    ("hiqlite_media.rs", 80),
     // Handoff status, the redemption verdict, handoff-audience authentication
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.

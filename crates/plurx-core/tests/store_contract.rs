@@ -618,6 +618,8 @@ const MEDIA_METHODS: &[&str] = &[
     "set_file_frame_dynamic_range",
     "files_with_plain_hdr10",
     "set_file_hdr10plus",
+    "files_awaiting_dv_packet_sample",
+    "set_file_packet_sample_dolby_vision",
     "hdr10plus_generation_candidates",
     "put_hdr10plus_generation",
     "hdr10plus_generation",
@@ -23819,7 +23821,14 @@ fn contract_inventory_matches_every_store_method() {
     // under its claim. Named in BACKGROUND_JOB_METHODS, covered on both
     // backends by hdr10plus_generation_jobs_count_and_publish_only_under_their_claim.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 697, "review the Store method count");
+    // 697 -> 699: the Dolby Vision packet-sample walk on `MediaStore`
+    // (E-5738724726): `files_awaiting_dv_packet_sample` pages record-less
+    // 10-bit HEVC rows with no graft, and `set_file_packet_sample_dolby_vision`
+    // stores a promotion fenced to that snapshot and to the row still carrying
+    // no Dolby Vision. Both are named in `MEDIA_METHODS` and covered on both
+    // backends by `dv_packet_sample_candidates_and_writes_are_exactly_fenced`.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 699, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -25667,6 +25676,255 @@ async fn hdr10plus_candidates_and_writes_are_exactly_fenced() {
                 .collect::<Vec<_>>(),
             vec![second],
             "{backend}: a relabelled row leaves the candidate set"
+        );
+    })
+    .await;
+}
+
+/// E-5738724726: the Dolby Vision packet-sample walk pages record-less
+/// 10-bit HEVC rows by id and never one already sampled or already Dolby
+/// Vision; its promotion lands only on the source and probe publication it
+/// listed (an unrelated graft since does not fence it, and survives it),
+/// writes the facts a reparse derives, and creates a rescan's title demand.
+#[tokio::test]
+async fn dv_packet_sample_candidates_and_writes_are_exactly_fenced() {
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "In-band DV".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/dvsample".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "In-band DV fixture".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let seed = |path: &'static str, stream: serde_json::Value, extra: serde_json::Value| {
+            let store = Arc::clone(&store);
+            async move {
+                let mut video = serde_json::json!({
+                    "index": 0, "codec_type": "video", "codec_name": "hevc",
+                    "pix_fmt": "yuv420p10le", "color_range": "tv",
+                    "color_transfer": "smpte2084", "color_primaries": "bt2020"
+                });
+                for (key, value) in stream.as_object().expect("stream") {
+                    video[key] = value.clone();
+                }
+                let mut document = serde_json::json!({"streams": [video], "p": path});
+                for (key, value) in extra.as_object().expect("document") {
+                    document[key] = value.clone();
+                }
+                let mut probe = plurx_core::scan::probe::parse_probe_json(&document);
+                probe.raw_json = Some(document.to_string());
+                store
+                    .upsert_file(item, path, 10, 20, &probe)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"))
+            }
+        };
+        let none = || serde_json::json!({});
+        let first = seed("/dvsample/a.mkv", none(), none()).await;
+        seed(
+            "/dvsample/b.mkv",
+            serde_json::json!({"pix_fmt": "yuv420p"}),
+            none(),
+        )
+        .await;
+        seed(
+            "/dvsample/c.mp4",
+            serde_json::json!({"codec_name": "av1"}),
+            none(),
+        )
+        .await;
+        seed(
+            "/dvsample/d.mkv",
+            serde_json::json!({"side_data_list": [{
+                "side_data_type": "DOVI configuration record", "dv_profile": 8,
+                "rpu_present_flag": 1, "el_present_flag": 0,
+                "dv_bl_signal_compatibility_id": 1
+            }]}),
+            none(),
+        )
+        .await;
+        let graft = serde_json::json!({
+            "origin": "source_packet_sample", "stream_index": 0,
+            "sampled_profile": 8, "packets": 16, "base_transfer": "smpte2084"
+        });
+        seed(
+            "/dvsample/e.mkv",
+            none(),
+            serde_json::json!({ plurx_core::scan::probe::PACKET_SAMPLE_FIELD: graft.clone() }),
+        )
+        .await;
+        let second = seed(
+            "/dvsample/f.mkv",
+            serde_json::json!({"color_transfer": "arib-std-b67"}),
+            none(),
+        )
+        .await;
+
+        let page = store
+            .files_awaiting_dv_packet_sample(0, 1)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: first page: {error}"));
+        assert_eq!(
+            page.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![first],
+            "{backend}: bounded, ascending"
+        );
+        let after = store
+            .files_awaiting_dv_packet_sample(first, 16)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: next page: {error}"));
+        assert_eq!(
+            after.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![second],
+            "{backend}: only unsampled 10-bit HEVC rows without Dolby Vision, after the cursor"
+        );
+
+        let candidate = page.into_iter().next().expect("candidate");
+        let promotion = plurx_core::scan::probe::promote_from_packet_sample(
+            &candidate.probe_json,
+            &plurx_core::scan::probe::PacketSampleRead {
+                frame: serde_json::json!({"frames": [{}]}),
+                graft: Some(graft),
+            },
+        )
+        .expect("promotion");
+        let mut stale_mtime = candidate.clone();
+        stale_mtime.mtime += 1;
+        let mut stale_size = candidate.clone();
+        stale_size.size += 1;
+        let mut stale_path = candidate.clone();
+        stale_path.path = "/dvsample/elsewhere.mkv".into();
+        let mut stale_publication = candidate.clone();
+        stale_publication.scanned_at += 1;
+        for (field, stale) in [
+            ("mtime", stale_mtime),
+            ("size", stale_size),
+            ("path", stale_path),
+            ("scanned_at", stale_publication),
+        ] {
+            assert!(
+                !store
+                    .set_file_packet_sample_dolby_vision(&stale, &promotion, 1_000)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: stale {field}: {error}")),
+                "{backend}: a snapshot differing only in {field} is refused"
+            );
+            let row = store
+                .get_file(first)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+                .expect("stored file");
+            assert_eq!(
+                row.hdr.as_deref(),
+                Some("hdr10"),
+                "{backend}: {field} left alone"
+            );
+        }
+        let demands = |store: Arc<dyn Store>| async move {
+            store
+                .dv_title_demands(&"a".repeat(64), 0, 1_000)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: demands: {error}"))
+                .into_iter()
+                .filter(|demand| demand.file_id == first)
+                .count()
+        };
+        assert_eq!(
+            demands(Arc::clone(&store)).await,
+            0,
+            "{backend}: HDR10 has no title demand"
+        );
+        // An unrelated graft written after the page was read neither fences
+        // the promotion nor is lost by it.
+        assert!(store
+            .merge_file_probe_content_encoding(
+                first,
+                candidate.size,
+                candidate.mtime,
+                r#"{"witness":1}"#
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: encoding graft: {error}")));
+        assert!(store
+            .set_file_packet_sample_dolby_vision(&candidate, &promotion, 1_000)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: write: {error}")));
+        let stored = store
+            .get_file(first)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+            .expect("stored file");
+        assert_eq!(stored.hdr.as_deref(), Some("dolby_vision"), "{backend}");
+        assert_eq!(
+            stored.hdr_format.as_deref(),
+            Some("Dolby Vision · Profile 8 (HDR10-compatible)"),
+            "{backend}"
+        );
+        assert_eq!(
+            stored.dolby_vision, promotion.dolby_vision,
+            "{backend}: projected facts"
+        );
+        assert!(
+            stored.dolby_vision.in_band_only,
+            "{backend}: the graft is projected"
+        );
+        assert_eq!(
+            stored.scanned_at, 1_000,
+            "{backend}: an ordinary publication"
+        );
+        let document: serde_json::Value = serde_json::from_str(
+            &store
+                .get_file_probe_json(first)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: probe: {error}"))
+                .expect("probe"),
+        )
+        .expect("document");
+        assert_eq!(
+            document[plurx_core::scan::probe::PACKET_SAMPLE_FIELD]["sampled_profile"],
+            8,
+            "{backend}: the graft is stored"
+        );
+        assert_eq!(
+            document["plurx_content_encoding"]["witness"], 1,
+            "{backend}: the graft written meanwhile survives"
+        );
+        assert_eq!(
+            demands(Arc::clone(&store)).await,
+            1,
+            "{backend}: the promoted row gets a rescan's title demand"
+        );
+        assert!(
+            !store
+                .set_file_packet_sample_dolby_vision(&candidate, &promotion, 2_000)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: repeated write: {error}")),
+            "{backend}: a promoted row refuses a repeated write"
+        );
+        assert_eq!(
+            store
+                .files_awaiting_dv_packet_sample(0, 16)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: final page: {error}"))
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            vec![second],
+            "{backend}: a promoted row leaves the candidate set"
         );
     })
     .await;
