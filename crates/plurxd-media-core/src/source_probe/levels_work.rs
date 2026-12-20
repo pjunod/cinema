@@ -1271,6 +1271,136 @@ mod tests {
         }
     }
 
+    /// The served timeline and the `pgs-v1` cues of one title share a zero
+    /// (§4.3). Muxed with the container starting at 10 s, the authored PGS
+    /// track from 10 s and the Dolby Vision video from 10.5 s, the runs this
+    /// pass lists and `serve` converts start 500 ms after the first cue the
+    /// overlay's own demux arguments (`-c:s copy -f sup`, no `-copyts`) read
+    /// back, which is where the container clock puts them apart.
+    #[test]
+    fn served_runs_and_pgs_cues_count_from_the_same_origin() {
+        use plurx_core::scan::dv_active_area::{Outcome, Picture};
+
+        plurx_core::testfixtures::require_ffmpeg();
+        let dir = tempfile::tempdir().expect("scratch");
+        let pgs = dir.path().join("authored.sup");
+        std::fs::write(
+            &pgs,
+            include_bytes!("../../../../fuzz/corpus/inspect_sup/mkpgs-1920x1080.sup"),
+        )
+        .expect("PGS input");
+        let path = dir.path().join("captioned.mkv");
+        let made = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+            .args(["-nostdin", "-v", "error", "-y", "-itsoffset", "0.5", "-i"])
+            .arg(DV_FIXTURE)
+            .args(["-f", "sup", "-i"])
+            .arg(&pgs)
+            .args(["-map", "0:v:0", "-map", "1:s:0", "-c", "copy"])
+            .args(["-output_ts_offset", "10"])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg");
+        assert!(made.success(), "the captioned fixture muxes");
+        let probe = std::process::Command::new(crate::ffmpeg::ffprobe_bin())
+            .args([
+                "-v",
+                "error",
+                "-of",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ])
+            .args([
+                "-show_entries",
+                "format=start_time:stream=codec_type,start_time",
+            ])
+            .arg(&path)
+            .output()
+            .expect("ffprobe");
+        let probe: serde_json::Value = serde_json::from_slice(&probe.stdout).expect("probe");
+        let origin_us = format_origin_us(&probe).expect("container start");
+        assert_eq!(origin_us, 10_000_000, "a nonzero container start");
+        let start_us = |kind: &str| {
+            let stream = probe["streams"]
+                .as_array()
+                .expect("streams")
+                .iter()
+                .find(|stream| stream["codec_type"] == kind)
+                .expect("stream");
+            format_origin_us(&serde_json::json!({ "format": stream })).expect("stream start")
+        };
+        let apart_ms = (start_us("video") - start_us("subtitle")) / 1000;
+        assert_eq!(apart_ms, 500, "the container clock puts them 500 ms apart");
+
+        // The levels pass's own listing, with a letterbox on every picture.
+        let (_, listing) = stream_copy(path.to_str().expect("path"), 0);
+        let listing = dv_active_area::parse_listing(&listing).expect("listing");
+        let pictures: Vec<Picture> = listing
+            .packets
+            .iter()
+            .map(|packet| Picture {
+                pts: packet.pts,
+                duration: packet.duration,
+                level5: Level5::Area([0, 132, 0, 132]),
+            })
+            .collect();
+        let frame = Frame {
+            width: 1920,
+            height: 1080,
+        };
+        let outcome = dv_active_area::build(frame, listing.time_base, origin_us, &pictures)
+            .expect("timeline");
+        assert!(matches!(outcome, Outcome::Timeline(_)), "{outcome:?}");
+        let stored = StoredOutcome::of(&outcome);
+        let served = dv_active_area::serve(stored.body.as_deref().expect("body")).expect("served");
+        let ms = |ticks: i64| {
+            i64::try_from(
+                i128::from(ticks) * 1000 * i128::from(served.time_base.num)
+                    / i128::from(served.time_base.den),
+            )
+            .expect("milliseconds")
+        };
+        let first_run_ms = ms(served.runs.first().expect("runs").start);
+
+        // The overlay's demux of the same file, and its cue clock: PCS PTS
+        // at 90 kHz, rounded to the millisecond as `pgs_overlay` does.
+        let sup = dir.path().join("demuxed.sup");
+        let demuxed = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&path)
+            .args(["-map", "0:s:0", "-c:s", "copy", "-f", "sup"])
+            .arg(&sup)
+            .status()
+            .expect("ffmpeg");
+        assert!(demuxed.success(), "the overlay demux reads the track");
+        let bytes = std::fs::read(&sup).expect("demuxed track");
+        let mut cues = Vec::new();
+        let mut at = 0usize;
+        while at + 13 <= bytes.len() {
+            assert_eq!(&bytes[at..at + 2], b"PG", "segment magic at {at}");
+            let pts = u32::from_be_bytes(bytes[at + 2..at + 6].try_into().expect("pts"));
+            let length = usize::from(u16::from_be_bytes(
+                bytes[at + 11..at + 13].try_into().expect("length"),
+            ));
+            if bytes[at + 10] == 0x16 {
+                cues.push((i64::from(pts) + 45) / 90);
+            }
+            at += 13 + length;
+        }
+        assert_eq!(at, bytes.len(), "whole segments");
+        assert_eq!(
+            cues,
+            vec![0, 6000, 8000, 14000],
+            "the authored cues, counted from the container start"
+        );
+        assert_eq!(
+            first_run_ms - cues[0],
+            apart_ms,
+            "first run at {first_run_ms} ms, first cue at {} ms",
+            cues[0]
+        );
+    }
+
     #[test]
     fn unfinished_reads_back_off_using_the_durable_attempt_count() {
         assert_eq!(retry_delay(0), RETRY_FIRST);
