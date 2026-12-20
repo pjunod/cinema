@@ -1,6 +1,6 @@
 [[fixes]]
 id = "apple.binge-dialog-write-outlives-dialog"
-commits = ["ef7192b248a0537b63d708f9c56992925eb7ce05"]
+commits = ["335bc98c9cb00d95fa8d5a1a5b2862dc816b8ee7"]
 source = "clients/apple/Sources/BingeViews.swift"
 source_anchor = 'if self.request?.id == request.id { close() }'
 test = "clients/apple/Tests/BingeModelTests.swift"
@@ -8,7 +8,7 @@ test_anchor = "func testADialogsWriteOutlivesItsDialogAndIsSaidWhereItWasOpened(
 
 [[fixes]]
 id = "apple.binge-pip-autoplay-and-late-skip"
-commits = ["4ac803570362cc8c773466196b2b956e1fe235b7"]
+commits = ["268b4b34e803edbd49218f1bbe6cf7e1a06dd287"]
 source = "clients/apple/Sources/PlayerView.swift"
 source_anchor = "pictureInPicture && autoplay && playable ? .playNow : .showCard"
 test = "clients/apple/Tests/AppleClientTests.swift"

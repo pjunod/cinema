@@ -5,7 +5,7 @@
 # Binging rail draws every invitation and plan card, keyed as on the web.
 [[fixes]]
 id = "android.binge-review-fixes"
-commits = ["e0f1293b1e5320de31d8e5570ba45839595b7181"]
+commits = ["1a4553776129b174bbcad0c52705359091f56652"]
 source = "clients/android/app/src/main/java/tv/plurx/app/ui/BingeSection.kt"
 source_anchor = "internal suspend fun reread(read: suspend () -> BingeStatus?, names: suspend () -> List<BingePerson>)"
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/BingeWriteOrderTest.kt"
