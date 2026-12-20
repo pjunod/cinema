@@ -251,6 +251,42 @@ class Seeking(LauncherCase):
         self.assertEqual(len(seek_beat), 1, "one immediate progress report on seek")
         self.assertEqual(seek_beat[0]["body"]["position_ms"], 80_000, "progress on seek")
 
+    def seek_near_the_end_of_a_short_session(self, producer_state, local_seconds):
+        # An 8 s source is shorter than the native startup window, so its
+        # first snapshot is the whole title (producer complete, ENDLIST).
+        self.server.published_end_ms = 8_000
+        self.server.producer_state = producer_state
+        real_loop = playback_module.Playback.loop
+
+        def loop(playback):
+            def seek():
+                self.mpv.props(time_pos=local_seconds)
+                self.assertTrue(playback.on_event({"event": "seek"}))
+                self.assertTrue(playback.on_event({"event": "playback-restart"}))
+
+            self.clock.at(6, seek)
+            return real_loop(playback)
+
+        self.close_at(14)
+        with mock.patch.object(playback_module.Playback, "loop", loop):
+            self.run_launcher()
+        return self.server.calls("POST", f"/api/v1/files/{FILE_ID}/hls/sessions")
+
+    def test_a_complete_short_session_keeps_a_seek_to_its_last_frame(self):
+        # mpv's own end-of-file lands at the last frame: a finished producer
+        # leaves no encoder to wait on, so the session is kept, not re-created.
+        creates = self.seek_near_the_end_of_a_short_session("complete", 8.0)
+        self.assertEqual(len(creates), 1, "no second session for a seek within the title")
+        self.assertEqual(len(self.server.sessions), 1)
+
+    def test_a_complete_short_session_keeps_a_seek_inside_the_old_margin(self):
+        creates = self.seek_near_the_end_of_a_short_session("complete", 7.0)
+        self.assertEqual(len(creates), 1, "the margin only guards a growing session")
+
+    def test_a_growing_session_still_recreates_near_its_published_edge(self):
+        creates = self.seek_near_the_end_of_a_short_session("running", 7.0)
+        self.assertEqual(len(creates), 2, "mpv would wait on the encoder inside the margin")
+
 
 class ServerStop(LauncherCase):
     def check_stop(self, status):

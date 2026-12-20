@@ -755,12 +755,15 @@ class Playback:
         status = self.session_status(session, timeout)
         return _track(status.get("published_end_ms")) if status else None
 
-    def available_end_local_ms(self):
-        published = self.published_end_local_ms(self.session)
+    def available_range(self):
+        """The session's seekable end, and whether its producer has finished."""
+        status = self.session_status(self.session)
+        published = _track(status.get("published_end_ms")) if status else None
         duration = _number(self.mpv.get("duration"))
         ends = [end for end in (published, round(duration * 1000) if duration is not None else None)
                 if end is not None]
-        return max(ends) if ends else None
+        complete = status is not None and status.get("producer_state") == "complete"
+        return (max(ends) if ends else None), complete
 
     def on_seek(self):
         self.speaker_atmos.seek()
@@ -771,9 +774,14 @@ class Playback:
             return
         target_local = round(seconds * 1000)
         # Everything the session has produced, from its segment 0, is
-        # seekable; past that edge mpv would wait on the encoder.
-        end = self.available_end_local_ms()
-        if end is None or 0 <= target_local <= max(0, end - SEEK_MARGIN_MS):
+        # seekable. While it grows, the last stretch would make mpv wait on
+        # the encoder; once the producer has finished there is no encoder to
+        # wait on, so a session shorter than the startup window (all of it
+        # produced at once) keeps every seek up to its end, mpv's own
+        # end-of-file included, instead of re-creating at the last frame.
+        end, complete = self.available_range()
+        margin = 0 if complete else SEEK_MARGIN_MS
+        if end is None or 0 <= target_local <= max(0, end - margin):
             return  # inside the session: mpv seeks within the playlist
         self.recreate(self.origin_ms + target_local)
 
