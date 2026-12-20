@@ -539,6 +539,11 @@ COVERAGE_WORKFLOW_BASES = {
     '234a909788dc7657eda142a46091ac4561480b6b34589327d4bc0884c0d40686': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # The TV diagnostics workflow (234a9097 above) plus one real-browser step
+    # for the binge screens in the web browser lane (effort/binge-mode).
+    '0ad8ff4a7fb0ff6e6afad5d7d57c33351ce6bf5bc7d7641eda3eb8dd00c7be6b': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
 }
 
 

@@ -364,6 +364,28 @@ test deliberately_skipped ... ignored
         self.assertEqual(proof.selected_preflight_projection(combined),
                          proof.selected_preflight_projection(structure_gate))
 
+    def test_binge_browser_step_is_the_only_change_from_reviewed_workflow(self):
+        import hashlib
+        path = '.forgejo/workflows/ci.yml'
+        current = mirror_guard.read_file(path, binary=True)
+        reviewed = proof.retention.git_bytes('df936dacf53ea9de2f584a5b1532175859a992de', path)
+        step = (b'      - name: Test binge screens keep work on screen and focus in place in a real browser\n'
+                b'        run: make web-binge-browser-check\n')
+        self.assertEqual(current.count(step), 1)
+        self.assertIn(step, proof.job_body(current, 'web_layout', 'vod_web'))
+        # Removing the binge step restores main's reviewed workflow byte for byte.
+        self.assertEqual(current.replace(step, b'', 1), reviewed)
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(reviewed))
+
+        def implicit_digest(raw):
+            raw = proof.without_full_rust_fixture_storage(mirror_guard.historical_recipe(raw))
+            implicit = proof.EXPLICIT_CLUSTER_DOCTEST_STEP.replace(proof.CLUSTER_DOCTEST_FEATURE, b'', 1)
+            return hashlib.sha256(raw.replace(proof.EXPLICIT_CLUSTER_DOCTEST_STEP, implicit, 1)).hexdigest()
+
+        self.assertEqual(proof.COVERAGE_WORKFLOW_BASES[implicit_digest(current)],
+                         proof.COVERAGE_WORKFLOW_BASES[implicit_digest(reviewed)])
+
     def test_playback_info_browser_step_preserves_reviewed_preflight(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         previous = proof.retention.git_bytes(
