@@ -1122,11 +1122,15 @@ pub async fn worker_pass(
                 let Some(admission) = admission else {
                     continue;
                 };
-                if run_admitted(
+                let ran = run_admitted(
                     state, shutdown, &authority, &candidate, &source, admission, true,
                 )
-                .await?
-                {
+                .await?;
+                if ran != Ran::Refused {
+                    wake_after_viewer_progress(
+                        &state.worker.models.translation.wake,
+                        ran == Ran::Progressed,
+                    );
                     return Ok(true);
                 }
             }
@@ -1282,7 +1286,33 @@ async fn finish_on_heavy_turn(
         return Ok(true);
     };
     tracing::info!(job_id = %job.id, "requested subtitle finish claimed its heavy turn");
-    run_admitted(state, shutdown, authority, &job, &source, *admission, false).await
+    Ok(
+        run_admitted(state, shutdown, authority, &job, &source, *admission, false).await?
+            != Ran::Refused,
+    )
+}
+
+/// How one admitted candidate ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ran {
+    /// The claim was refused; the admission is released and nothing ran.
+    Refused,
+    /// The job ran and settled without progress (failed, yielded, stopped).
+    Settled,
+    /// The job bound its source (preparation) or published its core.
+    Progressed,
+}
+
+/// Viewer work that just made progress usually made the next viewer step
+/// due: a bound source makes its first window core schedulable, a published
+/// core or text slice makes the next one due. Wake the daemon loop now
+/// instead of after its one-second poll. A refused, failed or yielded run
+/// keeps the poll, so a job that keeps failing cannot spin the loop, and an
+/// idle node keeps its idle sleep.
+pub(crate) fn wake_after_viewer_progress(wake: &tokio::sync::Notify, progressed: bool) {
+    if progressed {
+        wake.notify_one();
+    }
 }
 
 /// The operation, epoch and file a speech job serves: the key its
@@ -1397,9 +1427,9 @@ async fn ready_candidate(
     Ok(Some((source, demand)))
 }
 
-/// Claim an admitted candidate and run it to settlement. Returns false,
-/// releasing the admission, when the claim is refused. `viewer` work feeds
-/// the operation's time-to-first-cue trace.
+/// Claim an admitted candidate and run it to settlement. Returns
+/// [`Ran::Refused`], releasing the admission, when the claim is refused.
+/// `viewer` work feeds the operation's time-to-first-cue trace.
 async fn run_admitted(
     state: &Manager<'_>,
     shutdown: &CancellationToken,
@@ -1408,7 +1438,7 @@ async fn run_admitted(
     source: &JobPayload,
     admission: crate::fragment_admission::FragmentAdmission,
     viewer: bool,
-) -> Result<bool, StoreError> {
+) -> Result<Ran, StoreError> {
     let admission = std::sync::Arc::new(admission);
     let now = crate::clock::clock_ms();
     let kind = source.kind();
@@ -1429,7 +1459,7 @@ async fn run_admitted(
     )
     .await?
     else {
-        return Ok(false);
+        return Ok(Ran::Refused);
     };
     let claimed_at_ms = crate::clock::clock_ms();
     let ttfc = &state.worker.models.translation.ttfc;
@@ -1474,6 +1504,7 @@ async fn run_admitted(
             }
         }
     };
+    let progressed = matches!(result, Ok(true));
     match result {
         Ok(true) => {
             if let Some((operation_id, epoch, _)) = trace {
@@ -1550,7 +1581,11 @@ async fn run_admitted(
         }
     }
     active.finish().await;
-    Ok(true)
+    Ok(if progressed {
+        Ran::Progressed
+    } else {
+        Ran::Settled
+    })
 }
 pub(crate) fn safe_reason(message: &str) -> &'static str {
     if message.contains("engine") {
@@ -1597,6 +1632,29 @@ mod tests {
         assert_eq!(choice, Some((false, 2)));
         consider_finish(&mut choice, 4, None);
         assert_eq!(choice, Some((true, 4)));
+    }
+
+    /// The daemon loop selects on this wake beside its one-second sleep:
+    /// viewer progress leaves a permit, so the next pass starts at once; a
+    /// run without progress leaves none, so the poll still paces retries.
+    #[test]
+    fn viewer_progress_wakes_the_worker_loop_and_failure_keeps_its_poll() {
+        use futures_util::FutureExt;
+        let wake = tokio::sync::Notify::new();
+        wake_after_viewer_progress(&wake, false);
+        assert!(
+            wake.notified().now_or_never().is_none(),
+            "a failed or yielded viewer run waits for the poll"
+        );
+        wake_after_viewer_progress(&wake, true);
+        assert!(
+            wake.notified().now_or_never().is_some(),
+            "a bound source or published core wakes the next pass now"
+        );
+        assert!(
+            wake.notified().now_or_never().is_none(),
+            "one pass per step"
+        );
     }
 
     #[test]

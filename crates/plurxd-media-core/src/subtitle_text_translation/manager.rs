@@ -588,6 +588,12 @@ pub async fn worker_pass(
                 ) {
                     crate::subtitle_translation::ttfc::log(&report, state.local.node_id);
                 }
+                // A viewer's next slice is due at once (its yield asks for
+                // the next millisecond); do not leave it to the loop's poll.
+                crate::subtitle_translation::manager::wake_after_viewer_progress(
+                    &state.local.models.translation.wake,
+                    viewer,
+                );
             }
             Ok(false) => {
                 let _ = fence

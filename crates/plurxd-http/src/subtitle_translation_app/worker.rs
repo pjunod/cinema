@@ -89,6 +89,8 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
         }
         // Live translation demand is served each second; otherwise the loop
         // sleeps until the 15 s passes are due or a translation mutation wakes it.
+        // Viewer work that just progressed wakes it at once
+        // (`wake_after_viewer_progress`), so its next step skips the poll.
         let idle = if translating || translating_text {
             Duration::from_secs(1)
         } else {
