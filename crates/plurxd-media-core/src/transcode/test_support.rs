@@ -1049,9 +1049,11 @@ fn test_session_with_optional_child(
     stand_in_child: bool,
 ) -> Session {
     let child = stand_in_child.then(|| {
+        let mut command = tokio::process::Command::new("sleep");
+        #[cfg(unix)]
+        command.process_group(0);
         #[allow(clippy::disallowed_methods)] // AttemptChild owns this fixture process.
-        let child = tokio::process::Command::new("sleep")
-            .process_group(0)
+        let child = command
             .arg("30")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
