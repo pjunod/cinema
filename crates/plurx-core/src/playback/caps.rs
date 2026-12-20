@@ -232,6 +232,13 @@ pub struct ClientInfo {
     pub build: String,
     #[serde(default)]
     pub ua: String,
+    /// The system-on-chip as the platform names it (Android's
+    /// `Build.SOC_MANUFACTURER` and `Build.SOC_MODEL`), or empty when the
+    /// platform does not say. It tells which silicon a device record
+    /// describes. No decision reads it: an ability comes from what the device
+    /// reports about itself, never from a chip or model name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub soc: String,
 }
 
 /// A decode limit a client learned the hard way and now applies itself.
