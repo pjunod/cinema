@@ -87,15 +87,90 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
             }
             slow_due = tokio::time::Instant::now() + Duration::from_secs(15);
         }
-        // Live translation demand is served each second; otherwise the loop
-        // sleeps until the 15 s passes are due or a translation mutation wakes it.
-        // Viewer work that just progressed wakes it at once
-        // (`wake_after_viewer_progress`), so its next step skips the poll.
-        let idle = if translating || translating_text {
-            Duration::from_secs(1)
-        } else {
-            slow_due.saturating_duration_since(tokio::time::Instant::now())
+        if !idle(&state, &shutdown, translating || translating_text, slow_due).await {
+            return;
+        }
+    }
+}
+
+/// Wait between passes. Live translation demand is served each second;
+/// otherwise the loop sleeps until the 15 s passes are due or a translation
+/// mutation wakes it. Viewer work that just progressed wakes it at once
+/// (`wake_after_viewer_progress`), so its next step skips the poll.
+/// Returns false when the daemon is stopping.
+async fn idle(
+    state: &AppState,
+    shutdown: &CancellationToken,
+    translating: bool,
+    slow_due: tokio::time::Instant,
+) -> bool {
+    let idle = if translating {
+        Duration::from_secs(1)
+    } else {
+        slow_due.saturating_duration_since(tokio::time::Instant::now())
+    };
+    tokio::select! {
+        () = shutdown.cancelled() => false,
+        () = tokio::time::sleep(idle) => true,
+        () = state.subtitle_models.translation.wake.notified() => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// The audio and text workers wake the very notification this loop
+    /// waits on: after viewer progress the next pass starts at once, while
+    /// a run without progress leaves the loop on its one-second poll.
+    #[tokio::test]
+    async fn viewer_progress_wakes_the_daemon_loop_and_failure_keeps_its_poll() {
+        let root = crate::test_tempdir().expect("owned worker fixture");
+        let directory = root.path().to_path_buf();
+        let state = crate::test_state::new(
+            "test".into(),
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("SQLite schema")),
+            crate::dirs::Dirs {
+                artwork: directory.join("artwork"),
+                transcode: directory.join("transcode"),
+                cache: directory.join("cache"),
+                subs: directory.join("subs"),
+                runtime_cache: directory.join("runtime"),
+                renditions: directory.join("renditions"),
+            },
+            "worker-loop".into(),
+            Default::default(),
+            Default::default(),
+            Arc::new(crate::logbuf::LogBuffer::new(64)),
+        );
+        let shutdown = CancellationToken::new();
+        let far = tokio::time::Instant::now() + Duration::from_secs(60);
+        let pass = || {
+            tokio::time::timeout(
+                Duration::from_millis(300),
+                idle(&state, &shutdown, true, far),
+            )
         };
-        tokio::select! { ()=shutdown.cancelled()=>return, ()=tokio::time::sleep(idle)=>{}, ()=state.subtitle_models.translation.wake.notified()=>{} }
+        let audio = super::super::manager_inputs(&state);
+        let text = super::super::text_worker(&state);
+        crate::subtitle_translation::manager::wake_after_viewer_progress(
+            &audio.worker.models.translation.wake,
+            false,
+        );
+        assert!(pass().await.is_err(), "no progress keeps the poll");
+        crate::subtitle_translation::manager::wake_after_viewer_progress(
+            &audio.worker.models.translation.wake,
+            true,
+        );
+        assert_eq!(pass().await, Ok(true), "a bound source or published core");
+        crate::subtitle_translation::manager::wake_after_viewer_progress(
+            &text.local.models.translation.wake,
+            true,
+        );
+        assert_eq!(pass().await, Ok(true), "a published text slice");
+        assert!(pass().await.is_err(), "one early pass per step");
+        shutdown.cancel();
+        assert_eq!(pass().await, Ok(false));
     }
 }

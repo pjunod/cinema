@@ -22,6 +22,10 @@ pub trait FragmentWorker: Sync {
     async fn try_unpark_fragment(&self, admission: &FragmentAdmission) -> bool;
     fn fragment_worker_idle(&self, admission: &FragmentAdmission) -> bool;
     fn speech_capacity_available(&self, admission: &FragmentAdmission) -> bool;
+    /// Whether new work could take a restart admission now: false once a
+    /// planned-restart drain has started. Work carried on an admission it
+    /// already holds checks this before starting another job.
+    fn restart_admission_open(&self) -> bool;
 }
 
 /// Translation, transcription and model installation use the same live capacity pool.

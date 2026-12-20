@@ -440,17 +440,28 @@ async fn execute(
         _ => Ok(false),
     }
 }
-/// How long a text translation a viewer waits on keeps the viewer's
-/// preempting admission, from the job's creation. A whole track translates
-/// in minutes at viewer priority; past this the job, though still watched,
-/// takes the heavy turn only when it is free, like background work, so one
-/// open player cannot hold the lane's preference indefinitely.
+/// How long after its creation a watched text translation may still ask
+/// for the preempting admission before its first slice: a backstop for a job
+/// whose first slice keeps failing.
 const VIEWER_TEXT_PREEMPTS_FOR_MS: i64 = 10 * 60 * 1000;
 
 /// Whether this text translation takes the preempting viewer admission
 /// (asking background work to yield) instead of a single try at a free turn.
-fn viewer_text_preempts(viewer: bool, created_at_ms: i64, now_ms: i64) -> bool {
-    viewer && now_ms.saturating_sub(created_at_ms) < VIEWER_TEXT_PREEMPTS_FOR_MS
+/// Only a watched job's first slice does, which is all its first cue needs:
+/// later slices run ahead of the player and take free turns, so a watched
+/// track does not keep background work (and parked scans) yielding.
+fn viewer_text_preempts(viewer: bool, fresh: bool, created_at_ms: i64, now_ms: i64) -> bool {
+    viewer && fresh && now_ms.saturating_sub(created_at_ms) < VIEWER_TEXT_PREEMPTS_FOR_MS
+}
+
+/// Whether this job has published no slice yet.
+fn first_slice(candidate: &plurx_core::store::background_jobs::BackgroundJob) -> bool {
+    candidate
+        .checkpoint
+        .as_ref()
+        .and_then(|checkpoint| checkpoint["completed_cues"].as_u64())
+        .unwrap_or(0)
+        == 0
 }
 
 /// Whether a viewer still waits on this text translation: a pending live
@@ -512,11 +523,14 @@ pub async fn worker_pass(
             None => false,
         };
         let ttfc = &state.local.models.translation.ttfc;
+        let fresh = first_slice(&candidate);
+        let mut waited = std::time::Duration::ZERO;
         let admission = if file_id.is_some() {
-            let waited = std::time::Instant::now();
+            let started = std::time::Instant::now();
             let transcode = state.local.transcode;
             let admitted = if viewer_text_preempts(
                 viewer,
+                fresh,
                 candidate.created_at_ms,
                 crate::clock::clock_ms(),
             ) {
@@ -527,14 +541,9 @@ pub async fn worker_pass(
             } else {
                 transcode.admit_speech().await
             };
+            waited = started.elapsed();
             if viewer {
-                ttfc.permit_wait(
-                    Kind::Text,
-                    &candidate.id,
-                    0,
-                    waited.elapsed(),
-                    admitted.is_some(),
-                );
+                ttfc.permit_wait(Kind::Text, waited, admitted.is_some());
             }
             match admitted {
                 Some(admission) => Some(Arc::new(admission)),
@@ -566,12 +575,6 @@ pub async fn worker_pass(
         let claimed_at_ms = crate::clock::clock_ms();
         // A viewer job with no slice yet starts its time-to-first-cue trace;
         // one resumed from earlier slices has no first cue left to measure.
-        let fresh = candidate
-            .checkpoint
-            .as_ref()
-            .and_then(|checkpoint| checkpoint["completed_cues"].as_u64())
-            .unwrap_or(0)
-            == 0;
         if let (true, true, Some(file_id)) = (viewer, fresh, file_id) {
             ttfc.claimed(
                 Kind::Text,
@@ -581,6 +584,9 @@ pub async fn worker_pass(
                 candidate.created_at_ms,
                 claimed_at_ms,
             );
+        }
+        if viewer {
+            ttfc.waited(Kind::Text, &candidate.id, 0, waited);
         }
         let active = ActiveBackgroundJob::start(
             state.local.store.clone(),
@@ -690,7 +696,8 @@ mod tests {
     /// try a background text translation makes loses to it; a translation a
     /// viewer waits on queues as a preempting viewer, takes the turn as soon
     /// as the producer releases it, and reserves only the text engine's
-    /// threads. The preference lasts ten minutes from the job's creation.
+    /// threads. It honours an upgrade's background pause, and only the
+    /// job's first slice preempts.
     #[tokio::test]
     async fn a_viewer_text_translation_takes_the_heavy_turn_a_producer_releases() {
         use crate::fragment_admission::SubtitleCapacity;
@@ -731,18 +738,62 @@ mod tests {
             "the producer's next title waits behind the viewer"
         );
         drop(admission);
+        let upgrade = manager.pause_background_for_upgrade();
+        assert!(
+            SubtitleCapacity::admit_viewer_text(&manager, &shutdown)
+                .await
+                .is_none(),
+            "a viewer text slice waits out an upgrade's background pause"
+        );
+        drop(upgrade);
 
-        assert!(viewer_text_preempts(true, 1_000, 1_000));
+        // Only a watched job's first slice preempts, within its backstop.
+        assert!(viewer_text_preempts(true, true, 1_000, 1_000));
         assert!(viewer_text_preempts(
+            true,
             true,
             1_000,
             1_000 + VIEWER_TEXT_PREEMPTS_FOR_MS - 1
         ));
         assert!(!viewer_text_preempts(
             true,
+            true,
             1_000,
             1_000 + VIEWER_TEXT_PREEMPTS_FOR_MS
         ));
-        assert!(!viewer_text_preempts(false, 1_000, 1_000));
+        assert!(
+            !viewer_text_preempts(true, false, 1_000, 1_000),
+            "later slices of a watched job take free turns"
+        );
+        assert!(!viewer_text_preempts(false, true, 1_000, 1_000));
+        let mut job = plurx_core::store::background_jobs::BackgroundJob {
+            id: "job".into(),
+            payload_version: 1,
+            payload: serde_json::Value::Null,
+            dedupe_key: String::new(),
+            priority: 1,
+            state: plurx_core::store::background_jobs::JobState::Queued,
+            token: None,
+            fence: 0,
+            revision: 0,
+            failed_attempts: 0,
+            attempt_limit: 1,
+            retry_deadline_ms: 0,
+            attempt_errors: String::new(),
+            index_diagnostic_json: String::new(),
+            yield_count: 0,
+            abandoned_count: 0,
+            not_before_ms: 0,
+            checkpoint: None,
+            result_ref: None,
+            last_error_code: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        assert!(first_slice(&job));
+        job.checkpoint = Some(serde_json::json!({"completed_cues": 0}));
+        assert!(first_slice(&job));
+        job.checkpoint = Some(serde_json::json!({"completed_cues": 8}));
+        assert!(!first_slice(&job));
     }
 }

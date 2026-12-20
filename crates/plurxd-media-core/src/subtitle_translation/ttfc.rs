@@ -131,7 +131,10 @@ impl Ttfc {
             Some(index) => index,
             None if create => {
                 if traces.len() >= TRACES {
-                    traces.pop_front();
+                    // Evict a reported trace first, so a burst of new
+                    // operations cannot drop one still waiting for its cue.
+                    let reported = traces.iter().position(|t| t.ttfc_ms.is_some());
+                    traces.remove(reported.unwrap_or(0));
                 }
                 traces.push_back(Trace {
                     kind: Some(kind),
@@ -146,20 +149,27 @@ impl Ttfc {
         Some(apply(&mut traces[index]))
     }
 
-    /// A viewer job's wait for the heavy permit, granted or not. It counts
-    /// toward the operation's first cue until that cue is readable.
-    pub fn permit_wait(&self, kind: Kind, key: &str, epoch: i64, waited: Duration, granted: bool) {
+    /// A viewer job's wait for the heavy permit, granted or not: the
+    /// histogram only. A claimed job adds its wait with [`Self::waited`].
+    pub fn permit_wait(&self, kind: Kind, waited: Duration, granted: bool) {
         PERMIT_WAIT[kind.slot()][usize::from(granted)].observe(waited);
+    }
+
+    /// A viewer job claimed after waiting `waited` for its permit. It counts
+    /// toward a traced operation's first cue until that cue is readable;
+    /// untraced work (resumed from an earlier boot) records nothing.
+    pub fn waited(&self, kind: Kind, key: &str, epoch: i64, waited: Duration) {
         let waited = i64::try_from(waited.as_millis()).unwrap_or(i64::MAX);
-        self.with(kind, key, epoch, true, |trace| {
+        self.with(kind, key, epoch, false, |trace| {
             if trace.ttfc_ms.is_none() {
                 trace.permit_wait_ms = trace.permit_wait_ms.saturating_add(waited);
             }
         });
     }
 
-    /// A viewer's preparation (audio) or translation job (text) was claimed.
-    /// `demand_at_ms` is the job's creation. Starts the trace.
+    /// A viewer's preparation (audio) or fresh translation job (text) was
+    /// claimed. `demand_at_ms` is the job's creation. Starts the trace: the
+    /// only call that does.
     pub fn claimed(
         &self,
         kind: Kind,
@@ -365,10 +375,15 @@ mod tests {
     fn audio_first_cue_splits_its_steps_and_reports_once() {
         let ttfc = Ttfc::default();
         let op = "6c1d5c3e-41ad-4d4e-9b8e-4a7ad4a3f001";
-        ttfc.permit_wait(Kind::Audio, op, 3, Duration::from_millis(400), true);
+        ttfc.waited(Kind::Audio, op, 3, Duration::from_millis(900));
+        assert!(
+            ttfc.traces().is_empty(),
+            "only a claimed demand starts a trace"
+        );
         ttfc.claimed(Kind::Audio, op, 3, 42, 10_000, 10_500);
+        ttfc.waited(Kind::Audio, op, 3, Duration::from_millis(400));
         ttfc.prepared(op, 3, 11_000);
-        ttfc.permit_wait(Kind::Audio, op, 3, Duration::from_millis(600), true);
+        ttfc.waited(Kind::Audio, op, 3, Duration::from_millis(600));
         ttfc.stage(Kind::Audio, op, 3, Stage::Decoded, 14_000);
         ttfc.stage(Kind::Audio, op, 3, Stage::Inferred, 22_000);
         let job = FirstJob {
@@ -402,10 +417,11 @@ mod tests {
             "untraced epoch"
         );
         assert_eq!(ttfc.latest("missing"), None);
-        // A permit wait alone starts no measurable trace: the demand was
-        // claimed on an earlier boot, so this boot has no first cue.
-        ttfc.permit_wait(Kind::Audio, op, 5, Duration::from_millis(1), true);
+        // A wait alone starts no trace: the demand was claimed on an
+        // earlier boot, so this boot has no first cue.
+        ttfc.waited(Kind::Audio, op, 5, Duration::from_millis(1));
         assert_eq!(ttfc.published(Kind::Audio, op, 5, job), None);
+        assert_eq!(ttfc.traces().len(), 1);
     }
 
     /// Text has no preparation: its queue wait runs from the job's creation.
@@ -415,9 +431,10 @@ mod tests {
         let ttfc = Ttfc::default();
         let job_id = "1f0e2d3c-4b5a-4968-8776-655443322110";
         ttfc.stage(Kind::Text, job_id, 0, Stage::Decoded, 1);
-        ttfc.permit_wait(Kind::Text, job_id, 0, Duration::from_millis(50), false);
+        ttfc.permit_wait(Kind::Text, Duration::from_millis(50), false);
         ttfc.stage(Kind::Text, job_id, 0, Stage::Decoded, 900);
         ttfc.claimed(Kind::Text, job_id, 0, 7, 1_000, 1_200);
+        ttfc.waited(Kind::Text, job_id, 0, Duration::from_millis(50));
         ttfc.stage(Kind::Text, job_id, 0, Stage::Decoded, 1_300);
         ttfc.stage(Kind::Text, job_id, 0, Stage::Inferred, 2_300);
         let report = ttfc
@@ -453,13 +470,28 @@ mod tests {
         ), "{metrics}");
     }
 
+    /// The bound evicts reported traces before any still waiting for a cue,
+    /// and the oldest waiting one only when none has reported.
     #[test]
-    fn traces_stay_bounded() {
+    fn traces_stay_bounded_and_keep_waiting_ones() {
         let ttfc = Ttfc::default();
+        let job = FirstJob {
+            claimed_at_ms: 1,
+            published_at_ms: 2,
+        };
+        ttfc.claimed(Kind::Text, "waiting", 0, 1, 0, 1);
         for index in 0..(TRACES as i64 + 8) {
-            ttfc.claimed(Kind::Text, &index.to_string(), 0, index, 0, 1);
+            let key = index.to_string();
+            ttfc.claimed(Kind::Text, &key, 0, index, 0, 1);
+            ttfc.published(Kind::Text, &key, 0, job).expect("reported");
         }
         assert_eq!(ttfc.traces().len(), TRACES);
+        assert!(ttfc.with(Kind::Text, "waiting", 0, false, |_| ()).is_some());
         assert!(ttfc.with(Kind::Text, "0", 0, false, |_| ()).is_none());
+        for index in 0..(TRACES as i64) {
+            ttfc.claimed(Kind::Text, &format!("w{index}"), 0, index, 0, 1);
+        }
+        assert_eq!(ttfc.traces().len(), TRACES);
+        assert!(ttfc.with(Kind::Text, "waiting", 0, false, |_| ()).is_none());
     }
 }

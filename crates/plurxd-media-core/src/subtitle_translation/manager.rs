@@ -428,8 +428,12 @@ async fn schedule(state: &Manager<'_>) -> Result<bool, StoreError> {
 
 /// [`schedule`], or with `only` the viewer window of that one operation: it
 /// reads the first page of this node's operations without moving the
-/// cursor or the rotation, and never queues a finish core.
-async fn schedule_operations(state: &Manager<'_>, only: Option<&str>) -> Result<bool, StoreError> {
+/// cursor or the rotations, never queues a finish core and never
+/// re-prepares a producer.
+pub(super) async fn schedule_operations(
+    state: &Manager<'_>,
+    only: Option<&str>,
+) -> Result<bool, StoreError> {
     let after = match only {
         Some(_) => None,
         None => state
@@ -520,7 +524,9 @@ async fn schedule_operations(state: &Manager<'_>, only: Option<&str>) -> Result<
         let (asset, key, proof) = match binding {
             Some(bound) => bound,
             _ => {
-                if let Some(requested_by) = number(&op["finish_requested_by"]) {
+                if let Some(requested_by) =
+                    number(&op["finish_requested_by"]).filter(|_| only.is_none())
+                {
                     // A restarted producer re-attests this operation through
                     // the same fenced source preparation as a viewer retry.
                     reconcile_producer(state, &operation_id, requested_by).await?;
@@ -558,12 +564,22 @@ async fn schedule_operations(state: &Manager<'_>, only: Option<&str>) -> Result<
         .await?;
         // Rotate the first viewer to prevent a stable UUID ordering starving a
         // second viewer. All viewers may keep a shared core alive.
-        let turn = state
-            .worker
-            .models
-            .translation
-            .turn
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Only the shared pass advances the rotation; a carried turn reads it.
+        let turn = if only.is_none() {
+            state
+                .worker
+                .models
+                .translation
+                .turn
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        } else {
+            state
+                .worker
+                .models
+                .translation
+                .turn
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
         for offset in 0..demands.len() {
             let d = &demands[(offset + turn) % demands.len()];
             let current = number(&d["position_ms"]).unwrap_or(0) / i64::from(profile.core_ms);
@@ -1124,15 +1140,12 @@ pub async fn worker_pass(
                     .admit_progressive_speech(shutdown)
                     .await
                     .filter(|a| state.worker.transcode.speech_capacity_available(a));
-                if let Some((operation_id, epoch, _)) = traced(&source) {
-                    state.worker.models.translation.ttfc.permit_wait(
-                        super::ttfc::Kind::Audio,
-                        operation_id,
-                        epoch,
-                        waited.elapsed(),
-                        admission.is_some(),
-                    );
-                }
+                let waited = waited.elapsed();
+                state.worker.models.translation.ttfc.permit_wait(
+                    super::ttfc::Kind::Audio,
+                    waited,
+                    admission.is_some(),
+                );
                 let Some(admission) = admission else {
                     continue;
                 };
@@ -1144,18 +1157,24 @@ pub async fn worker_pass(
                     &candidate,
                     &source,
                     Arc::clone(&admission),
-                    true,
+                    Some(waited),
                 )
                 .await?;
                 if ran == Ran::Progressed
                     && matches!(source, JobPayload::SubtitleTranslationPrepare { .. })
                 {
-                    if let Some(range) = first_range_on_prepared_turn(
+                    // Best effort: the preparation's progress stands, and
+                    // the pass reports it (and wakes the loop) either way.
+                    match first_range_on_prepared_turn(
                         state, shutdown, &authority, &source, admission,
                     )
-                    .await?
+                    .await
                     {
-                        ran = range;
+                        Ok(Some(range)) => ran = range,
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::debug!(%error, "carrying a viewer turn into its first range stopped");
+                        }
                     }
                 }
                 if ran != Ran::Refused {
@@ -1325,28 +1344,48 @@ async fn finish_on_heavy_turn(
         &job,
         &source,
         Arc::from(admission),
-        false,
+        None,
     )
     .await?
         != Ran::Refused)
 }
 
 /// Whether a viewer's admission may carry on into its next job: the node is
-/// not stopping, and live playback or an offline download is not waiting for
-/// the capacity it holds (the same test that preempts running speech).
-fn carry_viewer_turn<W: crate::fragment_admission::FragmentWorker + ?Sized>(
+/// not stopping or draining for a planned restart (a fresh admission would
+/// be refused, so a drain never waits on a new range), and live playback or
+/// an offline download is not waiting for the capacity it holds (the same
+/// test that preempts running speech).
+pub(super) fn carry_viewer_turn<W: crate::fragment_admission::FragmentWorker + ?Sized>(
     worker: &W,
     shutdown: &CancellationToken,
     admission: &crate::fragment_admission::FragmentAdmission,
 ) -> bool {
-    !shutdown.is_cancelled() && worker.speech_capacity_available(admission)
+    !shutdown.is_cancelled()
+        && worker.restart_admission_open()
+        && worker.speech_capacity_available(admission)
+}
+
+/// The queued window cores of `operation_id` at `epoch`, in candidate order:
+/// the only ranges a carried turn may run.
+pub(super) fn carried_ranges<'a>(
+    candidates: &'a [plurx_core::store::background_jobs::BackgroundJob],
+    operation_id: &'a str,
+    epoch: i64,
+) -> impl Iterator<Item = &'a plurx_core::store::background_jobs::BackgroundJob> + 'a {
+    candidates.iter().filter(move |candidate| {
+        matches!(
+            candidate.supported_payload(),
+            Ok(JobPayload::SubtitleTranslationRange { recipe, .. })
+                if recipe.operation_id == operation_id && recipe.operation_epoch == epoch
+        )
+    })
 }
 
 /// A viewer's preparation just bound its source on `admission`. Run the
 /// first window core that binding made due on the same admission, in this
 /// pass, instead of releasing the heavy turn between the two jobs for
 /// background work to retake and then be asked to yield again. Bounded to
-/// that one range of that operation: it carries only while
+/// one range of that operation and epoch: it carries only while
 /// [`carry_viewer_turn`] holds, and the next core contends as usual.
 /// Returns how the range ended, or `None` when none ran (the turn is
 /// released when `admission` drops).
@@ -1375,30 +1414,35 @@ async fn first_range_on_prepared_turn(
             limit: 32,
             admissible_only: false,
         })
-        .await?;
-    for candidate in candidates.jobs {
-        let Ok(JobPayload::SubtitleTranslationRange { recipe, .. }) = candidate.supported_payload()
-        else {
-            continue;
-        };
-        if recipe.operation_id != operation_id || recipe.operation_epoch != epoch {
-            continue;
+        .await?
+        .jobs;
+    let mut range = None;
+    for candidate in carried_ranges(&candidates, operation_id, epoch) {
+        if let Some((source, SpeechDemand::Viewer)) =
+            ready_candidate(state, shutdown, authority, candidate).await?
+        {
+            range = Some((candidate, source));
+            break;
         }
-        let Some((source, SpeechDemand::Viewer)) =
-            ready_candidate(state, shutdown, authority, &candidate).await?
-        else {
-            continue;
-        };
-        if !carry_viewer_turn(state.worker.transcode, shutdown, &admission) {
-            return Ok(None);
-        }
-        let ran = run_admitted(
-            state, shutdown, authority, &candidate, &source, admission, true,
-        )
-        .await?;
-        return Ok((ran != Ran::Refused).then_some(ran));
     }
-    Ok(None)
+    let Some((candidate, source)) = range else {
+        return Ok(None);
+    };
+    if !carry_viewer_turn(state.worker.transcode, shutdown, &admission) {
+        return Ok(None);
+    }
+    // The one range this turn carries.
+    let ran = run_admitted(
+        state,
+        shutdown,
+        authority,
+        candidate,
+        &source,
+        admission,
+        Some(Duration::ZERO),
+    )
+    .await?;
+    Ok((ran != Ran::Refused).then_some(ran))
 }
 
 /// How one admitted candidate ended.
@@ -1418,7 +1462,7 @@ enum Ran {
 /// instead of after its one-second poll. A refused, failed or yielded run
 /// keeps the poll, so a job that keeps failing cannot spin the loop, and an
 /// idle node keeps its idle sleep.
-pub(crate) fn wake_after_viewer_progress(wake: &tokio::sync::Notify, progressed: bool) {
+pub fn wake_after_viewer_progress(wake: &tokio::sync::Notify, progressed: bool) {
     if progressed {
         wake.notify_one();
     }
@@ -1538,7 +1582,8 @@ async fn ready_candidate(
 
 /// Claim an admitted candidate and run it to settlement. Returns
 /// [`Ran::Refused`], releasing the admission, when the claim is refused.
-/// `viewer` work feeds the operation's time-to-first-cue trace.
+/// `viewer` work (with its permit wait) feeds the operation's
+/// time-to-first-cue trace.
 async fn run_admitted(
     state: &Manager<'_>,
     shutdown: &CancellationToken,
@@ -1546,7 +1591,7 @@ async fn run_admitted(
     candidate: &plurx_core::store::background_jobs::BackgroundJob,
     source: &JobPayload,
     admission: Arc<crate::fragment_admission::FragmentAdmission>,
-    viewer: bool,
+    viewer: Option<Duration>,
 ) -> Result<Ran, StoreError> {
     let now = crate::clock::clock_ms();
     let kind = source.kind();
@@ -1571,18 +1616,19 @@ async fn run_admitted(
     };
     let claimed_at_ms = crate::clock::clock_ms();
     let ttfc = &state.worker.models.translation.ttfc;
-    let trace = traced(source).filter(|_| viewer);
-    if let (Some((operation_id, epoch, file_id)), JobPayload::SubtitleTranslationPrepare { .. }) =
-        (trace, source)
-    {
-        ttfc.claimed(
-            super::ttfc::Kind::Audio,
-            operation_id,
-            epoch,
-            file_id,
-            candidate.created_at_ms,
-            claimed_at_ms,
-        );
+    let trace = traced(source).zip(viewer);
+    if let Some(((operation_id, epoch, file_id), waited)) = trace {
+        if let JobPayload::SubtitleTranslationPrepare { .. } = source {
+            ttfc.claimed(
+                super::ttfc::Kind::Audio,
+                operation_id,
+                epoch,
+                file_id,
+                candidate.created_at_ms,
+                claimed_at_ms,
+            );
+        }
+        ttfc.waited(super::ttfc::Kind::Audio, operation_id, epoch, waited);
     }
     let active = ActiveBackgroundJob::start(
         Arc::clone(state.worker.store),
@@ -1615,7 +1661,7 @@ async fn run_admitted(
     let progressed = matches!(result, Ok(true));
     match result {
         Ok(true) => {
-            if let Some((operation_id, epoch, _)) = trace {
+            if let Some(((operation_id, epoch, _), _)) = trace {
                 let now = crate::clock::clock_ms();
                 if matches!(source, JobPayload::SubtitleTranslationPrepare { .. }) {
                     ttfc.prepared(operation_id, epoch, now);
@@ -1742,33 +1788,12 @@ mod tests {
         assert_eq!(choice, Some((true, 4)));
     }
 
-    /// The daemon loop selects on this wake beside its one-second sleep:
-    /// viewer progress leaves a permit, so the next pass starts at once; a
-    /// run without progress leaves none, so the poll still paces retries.
-    #[test]
-    fn viewer_progress_wakes_the_worker_loop_and_failure_keeps_its_poll() {
-        use futures_util::FutureExt;
-        let wake = tokio::sync::Notify::new();
-        wake_after_viewer_progress(&wake, false);
-        assert!(
-            wake.notified().now_or_never().is_none(),
-            "a failed or yielded viewer run waits for the poll"
-        );
-        wake_after_viewer_progress(&wake, true);
-        assert!(
-            wake.notified().now_or_never().is_some(),
-            "a bound source or published core wakes the next pass now"
-        );
-        assert!(
-            wake.notified().now_or_never().is_none(),
-            "one pass per step"
-        );
-    }
-
     /// A viewer's admission carries from its bound preparation into the first
     /// range without ever releasing the node's heavy turn, so background work
     /// cannot retake it in between. It does not carry once playback waits
-    /// for the capacity or the node stops; dropping it frees the turn.
+    /// for the capacity, the node stops, or a planned-restart drain starts
+    /// (the held admission would otherwise make the drain wait on a new
+    /// range); dropping it frees the turn.
     #[tokio::test]
     async fn a_viewer_turn_carries_into_its_first_range_unless_playback_waits() {
         use crate::fragment_admission::{FragmentAdmission, FragmentWorker};
@@ -1791,16 +1816,23 @@ mod tests {
             fn speech_capacity_available(&self, _: &FragmentAdmission) -> bool {
                 false
             }
+            fn restart_admission_open(&self) -> bool {
+                FragmentWorker::restart_admission_open(self.0)
+            }
         }
         let store: Arc<dyn Store> =
             Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
         let work = crate::test_tempdir().expect("work");
+        let fence = crate::serving_fence::ServingFence::new(
+            plurx_core::cluster::migration::status::ReplicationMonitor::sqlite().metrics_handle(),
+        );
         let manager = crate::transcode::TranscodeManager::new(
             Arc::clone(&store),
             work.path().to_path_buf(),
             EncoderCaps::default(),
             Pipeline::Cpu,
-        );
+        )
+        .with_serving_authority(fence.authority());
         let gate = manager.background_heavy_gate();
         let shutdown = CancellationToken::new();
         let admission = Arc::new(
@@ -1823,6 +1855,17 @@ mod tests {
         let stopping = CancellationToken::new();
         stopping.cancel();
         assert!(!carry_viewer_turn(&manager, &stopping, &range));
+        assert!(carry_viewer_turn(&manager, &shutdown, &range));
+        fence
+            .begin_restart_preparation_until(
+                u64::try_from(crate::clock::clock_ms()).expect("positive wall clock") + 60_000,
+            )
+            .await
+            .expect("planned restart drain");
+        assert!(
+            !carry_viewer_turn(&manager, &shutdown, &range),
+            "a draining node runs no new range on a held admission"
+        );
         drop(range);
         drop(admission);
         assert!(

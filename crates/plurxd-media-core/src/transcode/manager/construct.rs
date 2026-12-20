@@ -29,6 +29,10 @@ impl crate::fragment_admission::FragmentWorker for TranscodeManager {
     fn speech_capacity_available(&self, admission: &FragmentAdmission) -> bool {
         TranscodeManager::speech_capacity_available(self, admission)
     }
+
+    fn restart_admission_open(&self) -> bool {
+        self.serving_authority.try_restart_admission_now().is_some()
+    }
 }
 
 #[async_trait::async_trait]
@@ -1564,6 +1568,11 @@ impl TranscodeManager {
         &self,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Option<FragmentAdmission> {
+        // Upgrade preparation parks background work; a text slice is not
+        // playback, so it waits out the pause like the single try does.
+        if self.admissions.background_paused() {
+            return None;
+        }
         self.admit_viewer_captions(cancel, crate::subtitle_text_translation::engine::THREADS)
             .await
     }
