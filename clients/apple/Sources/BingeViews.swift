@@ -25,7 +25,7 @@ struct BingeStripLine: Equatable, Identifiable {
 /// identifier.
 struct BingeStripAction: Equatable, Identifiable {
     enum Kind: Equatable {
-        case start, withdraw, ask, leave, end
+        case start, withdraw, ask, join, leave, end
         case accept(BingeInvitation), decline(BingeInvitation)
         case pickUp(BingeEpisodeRef)
         case takeBack(BingeInvitation)
@@ -95,7 +95,9 @@ struct BingeStripContent: Equatable {
             out.actions.append(.init(id: "binge:accept", kind: .accept(invitation), label: BingeCopy.text("act.accept"), primary: true))
             out.actions.append(.init(id: "binge:decline", kind: .decline(invitation), label: BingeCopy.text("act.decline")))
         case .asked:
-            out.lines.append(.init(kind: .pending, text: BingeCopy.text("local.asked")))
+            // A join on a plan the owner opened is taken at once; the row reads
+            // as joining until the poller sees Curator show the person active.
+            out.lines.append(.init(kind: .pending, text: BingeCopy.text(bingeOpenToJoin(status) ? "local.joining" : "local.asked")))
             planLines()
             out.actions.append(.init(id: "binge:withdraw", kind: .withdraw, label: BingeCopy.text("act.withdraw")))
         case .member:
@@ -123,7 +125,11 @@ struct BingeStripContent: Equatable {
         case .outsider:
             planLines()
             chips()
-            out.actions.append(.init(id: "binge:ask", kind: .ask, label: BingeCopy.text("act.ask_join"), primary: true))
+            if bingeJoinKind(status) == .join {
+                out.actions.append(.init(id: "binge:join", kind: .join, label: BingeCopy.text("act.join"), primary: true))
+            } else {
+                out.actions.append(.init(id: "binge:ask", kind: .ask, label: BingeCopy.text("act.ask_join"), primary: true))
+            }
             if bingeCanEnd(status, viewer) {
                 out.actions.append(.init(id: "binge:end", kind: .end, label: BingeCopy.text("act.end")))
             }
@@ -275,6 +281,8 @@ struct BingeStrip: View {
             open(.init(kind: .start, showId: showId, showTitle: showTitle, status: status, opener: action.id))
         case .ask:
             open(.init(kind: .ask, showId: showId, showTitle: showTitle, status: status, opener: action.id))
+        case .join:
+            open(.init(kind: .open, showId: showId, showTitle: showTitle, status: status, opener: action.id))
         case .accept(let invitation):
             open(.init(kind: .accept(invitation), showId: showId, showTitle: showTitle, status: status, opener: action.id))
         case .leave:
@@ -433,7 +441,7 @@ struct BingeSkipControl: View {
 /// an episode page. `opener` is the control focus returns to.
 struct BingeDialogRequest: Identifiable, Equatable {
     enum Kind: Equatable {
-        case start, ask, accept(BingeInvitation), joinPlan, leave, end
+        case start, ask, accept(BingeInvitation), open, leave, end
     }
     let id = UUID()
     let kind: Kind
@@ -447,7 +455,7 @@ struct BingeDialogRequest: Identifiable, Equatable {
         switch kind {
         case .start: return BingeCopy.text("act.start")
         case .ask: return BingeCopy.text("act.ask_join")
-        case .accept, .joinPlan: return BingeCopy.text("act.join")
+        case .accept, .open: return BingeCopy.text("act.join")
         case .leave: return BingeCopy.text("act.leave")
         case .end: return BingeCopy.text("act.end")
         }
@@ -712,9 +720,10 @@ struct BingeDialog: View {
             note(BingeCopy.text("invite.received", ["name": bingePersonName(invitation.inviter, people: people), "show": request.showTitle]))
             startAtRow
             consentAndButtons
-        case .joinPlan:
-            note(BingeCopy.text("invite.join_plan", ["show": request.showTitle]))
+        case .open:
+            note(BingeCopy.text("invite.open_plan", ["show": request.showTitle]))
             startAtRow
+            note(BingeCopy.text("what_comes_back"))
             consentAndButtons
         }
     }
@@ -856,7 +865,7 @@ struct BingeDialog: View {
             if let approver = request.status?.approver, !approver.isEmpty { return BingeCopy.text("act.ask", ["approver": approver]) }
             return BingeCopy.text("act.start_submit")
         case .ask: return BingeCopy.text("act.ask_join")
-        case .accept, .joinPlan: return BingeCopy.text("act.join")
+        case .accept, .open: return BingeCopy.text("act.join")
         case .leave: return BingeCopy.text("act.leave")
         case .end: return BingeCopy.text("act.end")
         }
@@ -864,11 +873,11 @@ struct BingeDialog: View {
 
     private var secondary: (key: String, label: String) {
         switch request.kind {
-        case .ask: return ("binge-dialog:just-watch", BingeCopy.text("just_watch_title"))
+        case .ask, .open: return ("binge-dialog:just-watch", BingeCopy.text("just_watch_title"))
         case .accept: return ("binge-dialog:decline", BingeCopy.text("act.decline"))
         case .leave: return ("binge-dialog:safe", BingeCopy.text("act.stay"))
         case .end: return ("binge-dialog:safe", BingeCopy.text("act.keep"))
-        case .start, .joinPlan: return ("binge-dialog:cancel", BingeCopy.text("act.cancel"))
+        case .start: return ("binge-dialog:cancel", BingeCopy.text("act.cancel"))
         }
     }
 
@@ -1054,7 +1063,7 @@ struct BingeDialog: View {
 
     private func secondaryAction() {
         switch request.kind {
-        case .ask:
+        case .ask, .open:
             // No call, nothing stored: the hold notice and OK.
             step = .justWatch
         case .accept(let invitation):
@@ -1071,8 +1080,12 @@ struct BingeDialog: View {
         case .start:
             let invite = self.invite
             write(.start, message: BingeCopy.text("toast.asked")) { try await $0.bingeStart(showId: showId, from: from, invite: invite) }
-        case .ask, .joinPlan:
+        case .ask:
             write(.join, message: BingeCopy.text("toast.asked")) { try await $0.bingeJoin(showId: showId, from: from) }
+        case .open:
+            // Curator takes a join on an opened plan at once; the strip says
+            // Joining until the poller sees the person active.
+            write(.join, message: BingeCopy.text("local.joining")) { try await $0.bingeJoin(showId: showId, from: from) }
         case .accept(let invitation):
             write(.accept, message: BingeCopy.text("toast.asked")) { try await $0.bingeAccept(invitation: invitation.id, from: from) }
         case .leave:
@@ -1197,7 +1210,10 @@ struct BingeRail: View {
     @ViewBuilder
     private func cardView(_ card: BingeRailCard) -> some View {
         let key = Self.key(card)
-        let label = [card.item.title, card.line, card.next].compactMap { $0 }.joined(separator: ", ")
+        let label: String = {
+            if case .open = card.kind { return BingeCopy.text("invite.open_plan", ["show": card.item.title]) }
+            return [card.item.title, card.line, card.next].compactMap { $0 }.joined(separator: ", ")
+        }()
         switch card.kind {
         case .plan:
             NavigationLink(value: Route.item(card.item.id)) { cardBody(card) }
@@ -1206,7 +1222,7 @@ struct BingeRail: View {
                 .accessibilityLabel(label)
                 .accessibilityIdentifier(key)
                 .remoteControl(key, label: card.item.title) { navigation.navigate(to: .item(card.item.id)) }
-        case .invitation, .joinPlan:
+        case .invitation, .open:
             Button { open(card) } label: { cardBody(card) }
                 .posterButtonStyle()
                 .accessibilityElement(children: .ignore)

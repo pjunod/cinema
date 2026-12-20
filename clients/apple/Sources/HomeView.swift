@@ -602,13 +602,13 @@ private struct HomeDashboard: View {
         }
     }
 
-    /// An invitation card opens the accept card; an owner-started plan that
-    /// names this person opens the join card with no invitation.
+    /// An invitation card opens the accept card; a plan the owner opened
+    /// opens the join card with no invitation.
     private func openBingeCard(_ card: BingeRailCard) {
         let kind: BingeDialogRequest.Kind
         switch card.kind {
         case .invitation(let invitation): kind = .accept(invitation)
-        case .joinPlan: kind = .joinPlan
+        case .open: kind = .open
         case .plan: return
         }
         bingeDialogs.open(.init(kind: kind, showId: card.item.id, showTitle: card.item.title, status: nil,

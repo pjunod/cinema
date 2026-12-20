@@ -30,7 +30,7 @@ enum BingePlanState: String, BingeOpenEnum {
 
 enum BingeWaiting: String, BingeOpenEnum {
     case space, floor, approval, packOverBudget = "pack_over_budget"
-    case libraryBlocked = "library_blocked", group, invited, unknown
+    case libraryBlocked = "library_blocked", group, join, unknown
 }
 
 enum BingeMemberState: String, BingeOpenEnum {
@@ -197,8 +197,9 @@ struct BingeStatus: Decodable, Equatable {
     /// The caller's own user id.
     var me: Int? = nil
     var local: BingeLocal? = nil
-    /// An overview plan the owner started in Curator that names this person.
-    var invited: Bool? = nil
+    /// The owner opened this plan: anyone's join on it is accepted at once.
+    /// Such a plan has no requester (`requested_by` is null).
+    var open: Bool? = nil
 
     static let quietlyOff = BingeStatus(supported: false, reason: "no_show")
 }
@@ -208,6 +209,8 @@ struct BingeOverview: Decodable, Equatable {
     var supported: Bool? = nil
     var reason: String? = nil
     var plans: [BingeStatus]? = nil
+    /// Plans the owner opened that the person is not in, each with a local `show`.
+    var openPlans: [BingeStatus]? = nil
     var me: Int? = nil
     var local: BingeLocal? = nil
 }
@@ -291,6 +294,7 @@ enum BingeCopy {
         "state.active": "Binging · keeping {lookahead} ready",
         "state.caught_up": "Caught up · new episodes arrive as they air",
         "state.dormant": "Paused · nobody is watching right now",
+        "state.open": "Open binge · anyone can join",
         "state.complete": "Finished · everyone has watched the last episode",
         "state.ended": "This binge has ended",
         "state.declined": "{approver} declined this binge",
@@ -301,7 +305,7 @@ enum BingeCopy {
         "waiting.library_blocked": "Waiting: the library already has a copy that blocks this one",
         "waiting.group": "Waiting for {names} to catch up",
         "waiting.group_unknown": "Waiting for others to catch up",
-        "waiting.invited": "Waiting for invited people to join",
+        "waiting.join": "Waiting for someone to join",
         "member.you": "You",
         "member.next": "{name} · next S{s} E{e}",
         "member.paused": "{name} · paused",
@@ -310,6 +314,7 @@ enum BingeCopy {
         "local.starting": "Asked · waiting for an answer",
         "local.from": "Starting at S{s} E{e}",
         "local.asked": "Asked to join",
+        "local.joining": "Joining…",
         "local.leaving": "Leaving",
         "ep.ready": "Ready",
         "ep.downloading": "Downloading {pct}%",
@@ -361,9 +366,10 @@ enum BingeCopy {
         "toast.taken_back": "Invitation taken back",
         "invite.received": "{name} invited you to binge {show}",
         "invite.sent": "Invited {name}",
-        "invite.join_plan": "You're invited to binge {show}",
+        "invite.open_plan": "Open binge · join {show}",
         "rail.title": "Binging",
         "rail.next": "Next S{s} E{e}",
+        "rail.open": "Open to join",
         "upnext.kicker": "Up next",
         "upnext.ready": "Up next in {n}",
         "upnext.play": "Play now",
@@ -379,7 +385,7 @@ enum BingeCopy {
         "err.no_curator": "Binge plans need Curator to be connected.",
         "err.already_starting": "Your binge for this show is still being set up. Try again shortly.",
         "err.not_startable": "A binge can't be started on this show.",
-        "err.plan_exists": "This show already has a binge. You can ask to join it.",
+        "err.plan_exists": "This show already has a binge. You can join it from the show's page.",
         "err.no_open_plan": "The binge hasn't opened yet. Try again shortly.",
         "err.not_pending": "This invitation was already answered or has expired.",
         "err.curator_unreachable": "Curator can't be reached right now. Try again.",
@@ -450,6 +456,35 @@ func bingeDate(_ iso: String?) -> String {
 func bingePlanOpen(_ state: BingePlanState?) -> Bool {
     guard let state else { return false }
     return state != .none && state != .ended && state != .declined
+}
+
+/// Whether the owner opened this plan (Curator ADR 0033 §2): anyone joins it
+/// at once, with no one's OK.
+func bingeOpenToJoin(_ status: BingeStatus?) -> Bool {
+    guard let status else { return false }
+    return status.open == true && bingePlanOpen(status.state)
+}
+
+/// What an outsider is offered: `join` (accepted at once) or `ask`.
+enum BingeJoinKind: String, Equatable { case join, ask }
+
+func bingeJoinKind(_ status: BingeStatus?) -> BingeJoinKind { bingeOpenToJoin(status) ? .join : .ask }
+
+/// The plans the owner opened that the viewer may join, from the overview's
+/// `open_plans`. A read can be anonymous or a moment old, so a plan the viewer
+/// already asked to join, joined, is leaving, is in (`plans`), or is starting
+/// on the show is left out here.
+func bingeOpenPlans(_ overview: BingeOverview?) -> [BingeStatus] {
+    guard let overview, overview.supported != false, let open = overview.openPlans else { return [] }
+    let local = overview.local ?? BingeLocal()
+    var mine = Set((local.asked ?? []) + (local.joined ?? []) + (local.leaving ?? []))
+    for plan in overview.plans ?? [] { if let id = plan.planId { mine.insert(id) } }
+    let starting = Set((local.starting ?? []).compactMap(\.show))
+    return open.filter { plan in
+        guard let id = plan.planId, bingePlanOpen(plan.state), !mine.contains(id) else { return false }
+        if let show = plan.show, starting.contains(show) { return false }
+        return true
+    }
 }
 
 extension BingeStatus {
@@ -542,7 +577,7 @@ func bingeStatusLine(_ status: BingeStatus?, people: [BingePerson] = []) -> (sta
     case .pendingApproval?: state = BingeCopy.text("state.pending_approval", ["approver": approver])
     case .active?: state = BingeCopy.text("state.active", ["lookahead": bingeCount(status.lookahead ?? 0, "episode", "episodes")])
     case .caughtUp?: state = BingeCopy.text("state.caught_up")
-    case .dormant?: state = BingeCopy.text("state.dormant")
+    case .dormant?: state = BingeCopy.text(status.open == true ? "state.open" : "state.dormant")
     case .complete?: state = BingeCopy.text("state.complete")
     case .ended?: state = BingeCopy.text("state.ended")
     case .declined?: state = BingeCopy.text("state.declined", ["approver": approver])

@@ -304,8 +304,8 @@ struct BingeRailCard: Identifiable, Equatable {
     enum Kind: Equatable {
         /// An invitation from another person: opens the accept card.
         case invitation(BingeInvitation)
-        /// A plan the owner started in Curator that names this person.
-        case joinPlan(planId: Int)
+        /// A plan the owner opened that the person is not in: opens the join card.
+        case open(planId: Int)
         /// A plan the person is in: opens the show.
         case plan(planId: Int)
     }
@@ -347,11 +347,6 @@ final class BingeHomeModel: ObservableObject {
         }
         for plan in overview.plans ?? [] {
             guard let show = plan.show, let item = items[show], let planId = plan.planId else { continue }
-            if plan.invited == true {
-                out.append(BingeRailCard(id: "plan-\(planId)", kind: .joinPlan(planId: planId), item: item,
-                                         line: BingeCopy.text("invite.join_plan", ["show": item.title]), next: nil))
-                continue
-            }
             let line = bingeStatusLine(plan, people: people).state
             let own = (plan.members ?? []).first { $0.userId != nil && $0.userId == me }
             var next: String?
@@ -361,6 +356,12 @@ final class BingeHomeModel: ObservableObject {
                 next = BingeCopy.text("rail.next", ["s": ref.season, "e": ref.episode])
             }
             out.append(BingeRailCard(id: "plan-\(planId)", kind: .plan(planId: planId), item: item, line: line, next: next))
+        }
+        // Plans the owner opened that this person is not in: Join, taken at once.
+        for plan in bingeOpenPlans(overview) {
+            guard let show = plan.show, let item = items[show], let planId = plan.planId else { continue }
+            out.append(BingeRailCard(id: "open-\(planId)", kind: .open(planId: planId), item: item,
+                                     line: BingeCopy.text("rail.open"), next: nil))
         }
         return out
     }
@@ -383,7 +384,7 @@ final class BingeHomeModel: ObservableObject {
         }
         let local = answer.local ?? BingeLocal()
         var ids: [Int] = []
-        for id in (answer.plans ?? []).compactMap(\.show) + (local.invitations ?? []).compactMap(\.show) where !ids.contains(id) {
+        for id in (answer.plans ?? []).compactMap(\.show) + (local.invitations ?? []).compactMap(\.show) + bingeOpenPlans(answer).compactMap(\.show) where !ids.contains(id) {
             ids.append(id)
         }
         // A show's title and poster are read once, not on every poll; a card

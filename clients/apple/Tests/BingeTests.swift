@@ -32,6 +32,7 @@ final class BingeTests: XCTestCase {
         }
         struct Show: Decodable {
             let role: String
+            let joinKind: String
             let memberState: String?
             let canEnd: Bool
             let canSkip: Bool
@@ -78,11 +79,14 @@ final class BingeTests: XCTestCase {
     func testEverySharedFixtureDecodes() throws {
         for name in ["show-none", "show-member-active", "show-member-paused", "show-outsider", "show-invited",
                      "show-starting", "show-waiting-group", "show-pending-approval", "show-unsupported",
-                     "show-start-accepted", "show-waiting-group-outsider"] {
+                     "show-start-accepted", "show-waiting-group-outsider", "show-open", "show-open-joining"] {
             XCTAssertNoThrow(try Self.status(name), name)
         }
         let overview = try Self.decode(BingeOverview.self, "overview")
-        XCTAssertEqual(overview.plans?.count, 3)
+        XCTAssertEqual(overview.plans?.count, 2)
+        XCTAssertEqual(overview.openPlans?.map(\.planId), [42, 46, 47])
+        XCTAssertEqual(overview.openPlans?.first?.open, true)
+        XCTAssertNil(overview.openPlans?.first?.requestedBy, "an opened plan has no requester")
         XCTAssertEqual(overview.plans?.first?.members?.first?.pausesAt?.seconds, 1_765_772_800)
         XCTAssertEqual(overview.local?.invitations?.first?.id, "inv-3")
         let people = try Self.decode(BingePeopleAnswer.self, "people")
@@ -113,6 +117,7 @@ final class BingeTests: XCTestCase {
         for (name, show) in want.shows {
             let status = try Self.status(name)
             XCTAssertEqual(bingeRole(status, viewer).rawValue, show.role, "\(name): role")
+            XCTAssertEqual(bingeJoinKind(status).rawValue, show.joinKind, "\(name): join kind")
             if let memberState = show.memberState {
                 XCTAssertEqual(bingeMemberState(status, viewer).rawValue, memberState, "\(name): member state")
             }
@@ -251,6 +256,8 @@ final class BingeTests: XCTestCase {
         XCTAssertEqual(try keys("show-start-accepted"), ["binge:withdraw"], "an accepted start not yet absorbed offers only Withdraw")
         XCTAssertEqual(try keys("show-invited"), ["binge:accept", "binge:decline"])
         XCTAssertEqual(try keys("show-outsider"), ["binge:ask"])
+        XCTAssertEqual(try keys("show-open"), ["binge:join"], "an opened plan is joined, not asked for")
+        XCTAssertEqual(try keys("show-open-joining"), ["binge:withdraw"])
         XCTAssertEqual(try keys("show-outsider", admin: true), ["binge:ask", "binge:end"])
         XCTAssertEqual(try keys("show-member-active"), ["binge:take-back:inv-9", "binge:leave"])
         XCTAssertEqual(try keys("show-member-paused"), ["binge:pick-up", "binge:leave"])
@@ -260,6 +267,10 @@ final class BingeTests: XCTestCase {
                                             showTitle: "Show", now: 1_765_600_000)
         XCTAssertEqual(paused.actions.first?.label, "Pick up at S1 E3")
         XCTAssertEqual(paused.actions.first?.kind, .pickUp(BingeEpisodeRef(season: 1, episode: 3)))
+        let joining = BingeStripContent.make(try Self.status("show-open-joining"), viewer: BingeViewer(), people: [], showTitle: "Show", now: 0)
+        XCTAssertEqual(joining.lines.first?.text, "Joining…", "a join on an opened plan reads Joining, not Asked")
+        XCTAssertEqual(BingeStripContent.make(try Self.status("show-open"), viewer: BingeViewer(), people: [], showTitle: "Show", now: 0)
+            .actions.first?.label, "Join")
         let invited = BingeStripContent.make(try Self.status("show-invited"), viewer: BingeViewer(),
                                              people: [BingePerson(id: 3, username: "sam")], showTitle: "Severance", now: 0)
         XCTAssertEqual(invited.lines.first?.text, "sam invited you to binge Severance")
@@ -328,13 +339,26 @@ final class BingeTests: XCTestCase {
         let items = [100: Item(id: 100, kind: "show", title: "Show A"), 101: Item(id: 101, kind: "show", title: "Show B"),
                      102: Item(id: 102, kind: "show", title: "Show C")]
         let cards = BingeHomeModel.cards(overview, items: items, people: people, viewer: BingeViewer())
-        XCTAssertEqual(cards.map(\.id), ["inv-inv-3", "plan-41", "plan-42"], "a plan with no local show is left out")
+        XCTAssertEqual(cards.map(\.id), ["inv-inv-3", "plan-41", "open-42"], "a plan with no local show is left out")
         XCTAssertEqual(cards[0].line, "sam invited you to binge Show C")
         XCTAssertEqual(cards[1].line, "Binging · keeping 3 episodes ready")
         XCTAssertEqual(cards[1].next, "Next S1 E7")
-        XCTAssertEqual(cards[2].kind, .joinPlan(planId: 42))
-        XCTAssertEqual(cards[2].line, "You're invited to binge Show B")
+        XCTAssertEqual(cards[2].kind, .open(planId: 42))
+        XCTAssertEqual(cards[2].line, "Open to join")
         XCTAssertTrue(BingeHomeModel.cards(BingeOverview(supported: false), items: items, people: [], viewer: BingeViewer()).isEmpty)
+    }
+
+    func testOpenPlansAreOnlyThoseThePersonIsNotInOrStarting() throws {
+        let overview = try Self.decode(BingeOverview.self, "overview")
+        XCTAssertEqual(bingeOpenPlans(overview).map(\.planId), [42],
+                       "46 is asked for, 47 is on a show being started")
+        XCTAssertTrue(bingeOpenPlans(BingeOverview(supported: false, openPlans: overview.openPlans)).isEmpty)
+        XCTAssertTrue(bingeOpenPlans(nil).isEmpty)
+        var ended = overview
+        ended.openPlans = [BingeStatus(planId: 60, state: .ended, open: true), BingeStatus(planId: 61, state: .active, open: true)]
+        XCTAssertEqual(bingeOpenPlans(ended).map(\.planId), [61], "an ended plan is not offered")
+        XCTAssertEqual(bingeStatusLine(BingeStatus(state: .dormant, open: true)).state, "Open binge · anyone can join")
+        XCTAssertEqual(bingeStatusLine(BingeStatus(state: .dormant)).state, "Paused · nobody is watching right now")
     }
 
     func testHomeOrdersTheBingingRailWhereTheServerPutsIt() {
