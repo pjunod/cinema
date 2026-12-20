@@ -3,7 +3,7 @@
 //! The motion fixture's whole-frame mean within 24 levels says a graph *runs*
 //! and lands on BT.709; it cannot say the picture is exposed right. Intel's
 //! `vpp_qsv` driver curve passed it while rendering a stop dark (shadows 1.3 to
-//! 2.8 stops, midtones 1.0 to 1.4 stops under the CPU chain on an Iris Xe
+//! 2.4 stops and midtones 1.2 stops under the CPU chain on an Iris Xe
 //! node), which is what viewers on those nodes saw. So every candidate also
 //! renders the neutral 1,179-nit PQ clip, and its output is compared with the
 //! CPU chain's panel by panel (docs/streaming/TONE-MAP-NEUTRAL-GATE.md).
@@ -25,11 +25,17 @@
 //!   stay within [`MAX_BLACK_DELTA`] levels, which a crush does not.
 //! - **Highlights.** Shoulders differ by design (BT.2390 holds highlights about
 //!   a third of a stop brighter than Hable); each peak bin within
-//!   [`MAX_HIGHLIGHT_STOPS`] catches clipping and peak-unit errors.
+//!   [`MAX_HIGHLIGHT_STOPS`] catches peak-unit errors and a blown lower
+//!   ramp. Near peak a clip to white is under half a stop from either
+//!   shoulder, so clipping of the brightest bins is not something this rule
+//!   can see.
 //! - **A claim of the CPU curve.** A graph whose terms name the CPU chain's
 //!   Hable ([`Pipeline::tone_map_terms`]) claims the identical picture, so each
-//!   panel's mean Y/U/V must be within [`MAX_CLAIM_DELTA`] levels. This is the
-//!   contract that caught Metal's reference-white and peak-unit errors.
+//!   panel's mean Y/U/V must be within [`MAX_CLAIM_DELTA`] levels.
+//! - **Metal** keeps its qualified whole-frame contract (pooled Y/U/V within
+//!   [`MAX_CLAIM_DELTA`]), which caught its reference-white and peak-unit
+//!   errors; the rules above are logged for it, report-only, until measured
+//!   on Apple hardware ([`judge`]).
 //!
 //! Pure: layout, measurement and judgement are arithmetic over decoded bytes,
 //! checked by unit tests rather than on a production node.
@@ -82,8 +88,9 @@ impl Panel {
     }
 
     /// Luma rows measured, end exclusive. The authored panels are rows 0–42,
-    /// 43–85 and 86–127; the rows either side of each boundary are skipped so
-    /// a chroma-subsampled edge never lands in a mean. All bounds are even.
+    /// 43–85 and 86–127; rows 42–43 and 86–87 are skipped so a
+    /// chroma-subsampled edge never lands in a mean. All bounds are even, so
+    /// each covers whole chroma rows.
     fn rows(self) -> (usize, usize) {
         match self {
             Panel::Peak => (0, 42),
@@ -208,14 +215,68 @@ pub(super) fn claims_cpu_curve(candidate: Pipeline) -> bool {
         .is_some_and(|terms| terms.starts_with("tonemap=hable"))
 }
 
+/// The three panels' means pooled by measured rows: the whole-frame figure
+/// Metal was qualified against.
+fn pooled(m: &Measure) -> Yuv {
+    let mut acc = Yuv::default();
+    let mut rows = 0.0;
+    for panel in Panel::ALL {
+        let (top, bottom) = panel.rows();
+        let weight = (bottom - top) as f64;
+        let p = m.panels[panel.index()];
+        acc.y += p.y * weight;
+        acc.u += p.u * weight;
+        acc.v += p.v * weight;
+        rows += weight;
+    }
+    Yuv {
+        y: acc.y / rows,
+        u: acc.u / rows,
+        v: acc.v / rows,
+    }
+}
+
 /// Judge one candidate's neutral render against the CPU chain's. `Ok` carries
 /// a one-line summary for the log; `Err` names the first rule broken, where,
 /// and by how much.
+///
+/// Metal keeps the contract it was qualified against on Apple hardware: the
+/// pooled mean Y/U/V within [`MAX_CLAIM_DELTA`] levels. Its per-panel and
+/// exposure verdict is computed and logged but does not bind until it has been
+/// measured on a Mac (docs/streaming/TONE-MAP-NEUTRAL-GATE.md), because a
+/// false rejection there reroutes the sessions the macOS context exists for.
 pub(super) fn judge(
     candidate: Pipeline,
     sample: &Measure,
     reference: &Measure,
 ) -> Result<String, String> {
+    if candidate != Pipeline::VtToneMapMetal {
+        return rules(candidate, sample, reference);
+    }
+    let (s, r) = (pooled(sample), pooled(reference));
+    let delta = (s.y - r.y)
+        .abs()
+        .max((s.u - r.u).abs())
+        .max((s.v - r.v).abs());
+    if delta > MAX_CLAIM_DELTA {
+        return Err(format!(
+            "the whole frame differs from the CPU reference by {delta:.2} levels (Metal's \
+             qualified limit {MAX_CLAIM_DELTA:.0}; Y/U/V {:.1}/{:.1}/{:.1} vs \
+             {:.1}/{:.1}/{:.1})",
+            s.y, s.u, s.v, r.y, r.u, r.v
+        ));
+    }
+    let report = match rules(candidate, sample, reference) {
+        Ok(summary) => format!("would pass: {summary}"),
+        Err(why) => format!("would fail: {why}"),
+    };
+    Ok(format!(
+        "whole frame within {delta:.2} levels; per-panel rules (report-only) {report}"
+    ))
+}
+
+/// Every rule of the gate, first failure wins.
+fn rules(candidate: Pipeline, sample: &Measure, reference: &Measure) -> Result<String, String> {
     for panel in Panel::ALL {
         let p = panel.index();
         for (bin, (s, r)) in sample.bins[p].iter().zip(&reference.bins[p]).enumerate() {
@@ -386,6 +447,51 @@ mod tests {
 
     fn measured(table: [[u8; 4]; 3]) -> Measure {
         measure(&clip(|p, b| table[p.index()][b], (128, 128), 2)).expect("whole frames")
+    }
+
+    /// The measured rows come from the fixture as authored, not from this
+    /// module's own test frames: every row a panel measures is that panel's
+    /// ramp, so a misplaced boundary fails here.
+    #[test]
+    fn panels_measure_only_their_authored_ramp() {
+        let frame = super::super::neutral_peak_frame();
+        let row_bytes = WIDTH * 2;
+        let row = |r: usize| &frame[r * row_bytes..(r + 1) * row_bytes];
+        let mut firsts = Vec::new();
+        for panel in Panel::ALL {
+            let (top, bottom) = panel.rows();
+            assert!(top < bottom && top % 2 == 0 && bottom % 2 == 0, "{panel:?}");
+            for r in top..bottom {
+                assert_eq!(row(r), row(top), "{panel:?} row {r} is not its ramp");
+            }
+            firsts.push(row(top));
+        }
+        assert_ne!(firsts[0], firsts[1]);
+        assert_ne!(firsts[1], firsts[2]);
+        // The authored boundaries lie in the skipped rows.
+        assert_ne!(row(42), row(43));
+        assert_ne!(row(85), row(86));
+    }
+
+    /// Metal binds on its qualified whole-frame contract: panel errors that
+    /// cancel pass it (the per-panel verdict is only reported), while another
+    /// graph claiming the same curve fails on the first panel.
+    #[test]
+    fn metal_binds_on_its_qualified_whole_frame_contract() {
+        let reference = measured(NUC3_HABLE);
+        let mut split = reference.clone();
+        split.panels[Panel::Peak.index()].y += 3.0;
+        split.panels[Panel::Shadow.index()].y -= 3.0;
+        let summary = judge(Pipeline::VtToneMapMetal, &split, &reference).expect("pooled");
+        assert!(summary.contains("report-only) would fail:"), "{summary}");
+        let why = judge(Pipeline::TonemapOpencl, &split, &reference).expect_err("per panel");
+        assert!(why.contains("claims the CPU chain's curve"), "{why}");
+        let mut dim = reference.clone();
+        for panel in &mut dim.panels {
+            panel.y -= 3.0;
+        }
+        let why = judge(Pipeline::VtToneMapMetal, &dim, &reference).expect_err("whole frame");
+        assert!(why.contains("Metal's qualified limit 2"), "{why}");
     }
 
     #[test]

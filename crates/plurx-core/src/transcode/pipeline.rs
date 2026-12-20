@@ -107,11 +107,14 @@ pub enum Pipeline {
     ///
     /// Also the Intel QSV graph: on Linux QSV sits on a VA-API display, so the
     /// mapped VA-API output is mapped once more into QSV for the encoder
-    /// ([`Pipeline::encoder_handoff`]). An HDR source is first scaled on the
-    /// VA-API block (`scale_vaapi`, P010) so Vulkan maps the output raster
-    /// rather than the 4K source: measured on an Iris Xe node, 4K HDR10 to
-    /// 1080p ran 19.0 fps without the prescale and 28.2 fps with it, against
-    /// 7.6 fps for the CPU chain, with identical neutral-ramp output
+    /// ([`Pipeline::encoder_handoff`]). Every source is scaled on the VA-API
+    /// block first ([`Pipeline::scales_on_vaapi`]). HDR is scaled at P010 so
+    /// Vulkan maps the output raster rather than the 4K source: measured on an
+    /// Iris Xe node, 4K HDR10 to 1080p ran 19.0 fps without the prescale and
+    /// 28.2 fps with it, against 7.6 fps for the CPU chain, with identical
+    /// neutral-ramp output. SDR needs no tone-map, so libplacebo is skipped and
+    /// the scale is the whole graph: 4K SDR HEVC ran 44 fps that way, 12 fps
+    /// through libplacebo, and 42 fps on `vpp_qsv`, with SSIM 0.9998 against it
     /// (docs/streaming/TONE-MAP-NEUTRAL-GATE.md).
     LibplaceboVaapi,
     /// Vulkan, vendor-neutral. The likely answer for the AMD boxes, whose VCN
@@ -615,11 +618,11 @@ impl Pipeline {
         }
     }
 
-    /// Whether this graph scales on the VA-API block before it maps — a
-    /// different raster path from the same renderer's earlier spelling, so
+    /// Whether this graph scales on the VA-API block before anything else —
+    /// a different raster path from the same renderer's earlier spelling, so
     /// plan identity keys on it ([`super::decode`]'s `plan_digest`).
-    pub fn prescales_on_vaapi(self, hdr: bool) -> bool {
-        self == Pipeline::LibplaceboVaapi && hdr
+    pub fn scales_on_vaapi(self) -> bool {
+        self == Pipeline::LibplaceboVaapi
     }
 
     /// The scale + tone-map segment of the filter chain, for a source with
@@ -720,15 +723,16 @@ impl Pipeline {
                     ""
                 };
                 let renderer = format!("libplacebo=w={w}:h={height}{tm}:format=nv12");
-                if self.prescales_on_vaapi(hdr) {
+                if self.scales_on_vaapi() && hdr {
                     // Scale the 10-bit PQ surface on the VA-API block first;
                     // libplacebo then maps an output-sized raster.
                     format!(
                         "scale_vaapi=w={w}:h={height}:format=p010,{renderer},\
                          hwmap=derive_device=vaapi,format=vaapi"
                     )
-                } else if self == Pipeline::LibplaceboVaapi {
-                    format!("{renderer},hwmap=derive_device=vaapi,format=vaapi")
+                } else if self.scales_on_vaapi() {
+                    // Nothing to tone-map: the VA-API scale is the graph.
+                    format!("scale_vaapi=w={w}:h={height}:format=nv12")
                 } else {
                     format!("hwupload,{renderer},hwdownload,format=nv12")
                 }
@@ -1418,10 +1422,10 @@ mod tests {
         }
     }
 
-    /// HDR is prescaled on the VA-API block before the Vulkan map; SDR keeps
-    /// its spelling, and so does every other libplacebo graph.
+    /// HDR is prescaled on the VA-API block before the Vulkan map; SDR is the
+    /// VA-API scale alone. Every other libplacebo graph keeps its spelling.
     #[test]
-    fn libplacebo_vaapi_prescales_hdr_on_the_vaapi_block() {
+    fn libplacebo_vaapi_scales_on_the_vaapi_block() {
         let hdr = Pipeline::LibplaceboVaapi
             .filters(Some(1920), 1080, Some("hdr10"))
             .expect("graph");
@@ -1434,18 +1438,19 @@ mod tests {
         let sdr = Pipeline::LibplaceboVaapi
             .filters(Some(1920), 1080, None)
             .expect("graph");
-        assert_eq!(
-            sdr,
-            "libplacebo=w=1920:h=1080:format=nv12,hwmap=derive_device=vaapi,format=vaapi"
-        );
-        assert!(Pipeline::LibplaceboVaapi.prescales_on_vaapi(true));
-        assert!(!Pipeline::LibplaceboVaapi.prescales_on_vaapi(false));
+        assert_eq!(sdr, "scale_vaapi=w=1920:h=1080:format=nv12");
+        assert!(Pipeline::LibplaceboVaapi.scales_on_vaapi());
         for &other in CANDIDATES
             .iter()
             .filter(|p| **p != Pipeline::LibplaceboVaapi)
         {
-            assert!(!other.prescales_on_vaapi(true), "{other:?}");
+            assert!(!other.scales_on_vaapi(), "{other:?}");
         }
+        // SDR into QSV maps the scaled surface straight into the encoder.
+        assert_eq!(
+            Pipeline::LibplaceboVaapi.encoder_handoff(Encoder::Qsv, false),
+            Some("hwmap=derive_device=qsv,format=qsv")
+        );
     }
 
     /// A QSV node must get one filter device. Appending libplacebo's own

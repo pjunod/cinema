@@ -3377,15 +3377,18 @@ impl ResolvedTranscode {
         if let Some(terms) = options.pipeline.tone_map_terms(self.input_hdr_format()) {
             feed("renderer_tone_map_terms", terms.as_bytes());
         }
-        // The VA-API prescale moved the libplacebo VA-API graph's raster path
-        // under the same renderer name. Key only that graph on it, so a
+        // The VA-API scale moved the libplacebo VA-API graph's raster path
+        // under the same renderer name (HDR: scale_vaapi at P010, then
+        // libplacebo; SDR: scale_vaapi alone). Key only that graph on it, so a
         // rendition scaled by libplacebo is not served for one scaled on the
         // VA-API block; every other renderer keeps its key.
-        if options
-            .pipeline
-            .prescales_on_vaapi(self.input_hdr_format().is_some())
-        {
-            feed("renderer_prescale", b"scale_vaapi_p010");
+        if options.pipeline.scales_on_vaapi() {
+            let path: &[u8] = if self.input_hdr_format().is_some() {
+                b"scale_vaapi_p010"
+            } else {
+                b"scale_vaapi_nv12"
+            };
+            feed("renderer_prescale", path);
         }
         // Metal's explicit peak unit changed after real-title acceptance found
         // the 1,000-nit fixture masking a factor-of-ten conversion error. Bind

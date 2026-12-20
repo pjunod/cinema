@@ -1,7 +1,7 @@
 # Tone-map neutral gate — every GPU graph correctly exposed, Hable stays the reference
 
-**Status:** in review — PR 1 (zero-copy VA-API libplacebo graph for QSV) and
-PR 2 (universal neutral gate) · **Effort:** E-176B05E734 (decision
+**Status:** in review — noirr/plurx#2715 (the universal neutral gate and the
+zero-copy VA-API graph for QSV, one PR) · **Effort:** E-176B05E734 (decision
 A-FCF38806) · **Written:** 2026-12-19 against `main` @ `984ca64c6`
 · **Code:** `crates/plurxd-media/src/pipeprobe.rs`,
 `crates/plurxd-media/src/pipeprobe/neutral.rs`,
@@ -56,6 +56,23 @@ Throughput, the 4K HDR10 boot fixture looped to 288 frames, 1080p out:
 | m6 · `LibplaceboVaapi` (incumbent) | 62.8 |
 | m6 · `scale_vaapi` prescale + `LibplaceboVaapi` | 76.7 |
 
+The new graph also carries heavy SDR sessions on those nodes (any 4K HEVC
+source). 4K SDR HEVC (`testsrc2`, 144 frames) to 1080p on nuc3:
+
+| nuc3 · graph, 4K SDR HEVC | 8-bit fps | 10-bit fps |
+|---|---|---|
+| `vpp_qsv` scale (before) | 42.4 | 37.3 |
+| libplacebo on Vulkan → hwmap → `h264_qsv` | 12.2 | 13.2 |
+| `scale_vaapi` + libplacebo → hwmap → `h264_qsv` | 22.4 | 24.2 |
+| **`scale_vaapi=…:format=nv12` → hwmap → `h264_qsv`** | **44.4** | **38.3** |
+| CPU scale → `libx264` | 24.6 | — |
+
+The VA-API scale alone matched `vpp_qsv` at SSIM 0.9998 with the same mean
+luma, and a subtitle burn on it ran 38.4 fps. SDR has nothing to tone-map,
+so that is the graph's SDR spelling. It was not measured on m6, where the
+fleet refused a claim; `scale_vaapi` itself already runs there in the HDR
+prescale.
+
 OpenCL is not available in the Linux containers (no platform). nynuc was
 not measured: the fleet refused a claim there for lack of memory headroom.
 Raw results and scripts: `/Volumes/Untitled/agent/claude/neutral-gate-20261219/`.
@@ -64,7 +81,9 @@ Raw results and scripts: `/Volumes/Untitled/agent/claude/neutral-gate-20261219/`
 
 Options weighed (Fable reviewed, fresh context, twice):
 
-- **(A) per-operator tolerances.** Rejected: it encodes the symptom per graph.
+- **(A) keep Hable and widen one whole-frame tolerance per operator.**
+  Rejected: a whole-frame mean lets a crushed bottom and a lifted top
+  cancel, and a tolerance wide enough for BT.2390 admits `vpp_qsv`.
 - **(B) adopt BT.2390 as the reference and re-tune CUDA, OpenCL and Metal.**
   Rejected for this fix: it is ruling R2 (the house operator,
   [STARTUP-AND-TONE-MAP-BUILD-HANDOFF.md](STARTUP-AND-TONE-MAP-BUILD-HANDOFF.md)
@@ -85,8 +104,9 @@ behind a lifted top:
 | Midtone exposure | midtone panel mean | ±1/3 stop | BT.2390 ≤ 0.22; one stop under ≥ 0.88 |
 | Shadow exposure | shadow bins 2–4 (2.5–10 nits) | ±1/3 stop | BT.2390 ≤ 0.11; `vpp_qsv` ≥ 1.32 |
 | Black | shadow bin 1 (0–2.5 nits) | ±8 levels | a few code levels where toes and encoders differ (BT.2390 −5.1 on QSV); `vpp_qsv` −12.1 |
-| Highlights | peak bins | ±1/2 stop | shoulders differ by design (BT.2390 +0.34); catches clipping and peak-unit errors |
-| Claim of the CPU curve | graphs whose terms name the CPU's Hable (Metal, CUDA, OpenCL) | each panel's mean Y/U/V within 2 levels | the contract that caught Metal's 203-nit white and peak-unit errors |
+| Highlights | peak bins | ±1/2 stop | shoulders differ by design (BT.2390 +0.34); catches peak-unit errors and a blown lower ramp. A clip to white in the top bins is under half a stop from either shoulder, so it is not caught |
+| Claim of the CPU curve | graphs whose terms name the CPU's Hable (CUDA, OpenCL) | each panel's mean Y/U/V within 2 levels | a graph that claims the identical picture must deliver it |
+| Metal | `VtToneMapMetal` | pooled Y/U/V of the three panels within 2 levels (binding); every rule above logged, report-only | the contract Metal was qualified against on Apple hardware, which caught its 203-nit white and peak-unit errors. The per-panel rules were not measured on a Mac, and a false rejection there reroutes the sessions the macOS context exists for, so they bind only after an Apple measurement |
 
 The midtone ramp is narrow (20–21 nits), so its panel mean is the
 measurement; its bins only add edge noise. The neutral clip is blind to
@@ -96,32 +116,48 @@ check's 24 levels and the census cover those.
 **Never ship the gate alone.** On Intel the next candidate after `vpp_qsv`
 was `Libplacebo`, which fails the speed bar there, so the gate alone would
 trade "dark" for "stutters": the CPU chain runs 4K HDR at about 8 fps on
-Iris Xe. PR 1 therefore adds the graph Intel nodes fall to:
+Iris Xe. The same PR therefore adds the graph Intel nodes fall to:
 
 - `LibplaceboVaapi` pairs with the QSV encoder: VA-API decode, libplacebo on
   Vulkan, and a zero-copy `hwmap=derive_device=qsv` into the encoder
   (`Pipeline::encoder_handoff`, shared by the session builder and the boot
   probe so both run one graph).
-- HDR is prescaled on the VA-API block (`scale_vaapi=…:format=p010`) before
-  libplacebo maps it, on both encoders. One spelling for one renderer name;
-  it changes m6's incumbent string, and plan identity keys on it
-  (`renderer_prescale`) so older libplacebo-scaled renditions are not served
-  under it. `mode=hq` was not measured and is not used.
+- Every source is scaled on the VA-API block first, on both encoders. HDR is
+  scaled at P010 (`scale_vaapi=…:format=p010`) before libplacebo maps it;
+  SDR is the VA-API scale alone (`scale_vaapi=…:format=nv12`). One spelling
+  for one renderer name; it changes m6's incumbent strings, and plan
+  identity keys on it (`renderer_prescale`, distinct for HDR and SDR) so
+  older libplacebo-scaled renditions are not served under it.
+  `scale_vaapi` runs at its default quality mode, as measured.
 
-QSV candidate order is unchanged in spirit: `VppQsv` → `LibplaceboVaapi` →
-`Libplacebo` → `TonemapOpencl` → CPU. PR 1 alone changes no selection,
-because `VppQsv` still passes the old gate first.
+QSV candidate order: `VppQsv` → `LibplaceboVaapi` → `Libplacebo` →
+`TonemapOpencl` → CPU. `LibplaceboSoftware`, where it is a candidate, takes
+the gate too; it was not in the measured set.
 
-## What changes on each node after both land
+## What changes on each node
 
 | Node | Before | After |
 |---|---|---|
-| nuc3, nuc4 (Iris Xe, QSV) | `vpp_qsv` (a stop dark) | `libplacebo_vaapi` → QSV, BT.2390, ~28 fps at 4K |
+| nuc3, nuc4 (Iris Xe, QSV) | `vpp_qsv` (a stop dark) | `libplacebo_vaapi` → QSV: HDR BT.2390 at ~28 fps from 4K; SDR on the VA-API scale at ~44 fps |
 | nynuc (Arc, QSV) | `vpp_qsv` | expected `libplacebo_vaapi` → QSV (unmeasured; if it fails there the boot report says why and the node uses the CPU chain) |
-| m6 (AMD, VA-API) | `libplacebo_vaapi` | `libplacebo_vaapi` with the VA-API prescale |
-| Apple Silicon (Metal) | Metal, 2-level whole-frame neutral rule | Metal, 2-level per-panel rule plus the exposure rules; re-measure on hardware before PR 2 merges |
+| m6 (AMD, VA-API) | `libplacebo_vaapi` | `libplacebo_vaapi` with the VA-API prescale (HDR measured; SDR spelling unmeasured there) |
+| Apple Silicon (Metal) | Metal, 2-level whole-frame neutral rule | unchanged binding rule; the per-panel and exposure verdict is logged report-only until measured on a Mac, then promoted (owner ask on E-176B05E734) |
 | NVENC (CUDA), OpenCL nodes | broad motion check only | the full gate; **unqualified against it** (no fleet node to measure), and falls through if it fails |
 
 Dark `vpp_qsv` renditions already in the shared cache stay under the
 `vpp_qsv` renderer key and are never served for the new graph; they age out
 with the cache.
+
+## Known limits
+
+- The neutral fixture is 512 × 128. NVDEC's HEVC minimum height may be above
+  128 (from memory, not verified); if so, `tonemap_cuda` would fail the
+  neutral decode on NVIDIA nodes for a reason unrelated to the picture. No
+  fleet node is NVIDIA. A taller v2 fixture is the fix when one appears.
+- The stored census key (`pipeprobe/report.rs` `CensusKey`) is FFmpeg
+  version, encoder family and GPU, not the graph strings, so census results
+  stored before this change describe the earlier spellings until re-run.
+- Deploy one Intel node first and read its boot report before the rest: the
+  near-black margin (BT.2390 −5.1 levels on nuc3 against ±8) and the speed
+  margin of the 36-frame probe are the two places nynuc, unmeasured, could
+  differ.

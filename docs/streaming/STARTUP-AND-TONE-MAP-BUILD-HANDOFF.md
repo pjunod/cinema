@@ -198,7 +198,7 @@ S-07's scope in as many words and deferred operator changes to
    process-private (`transcode/session_request.rs:479-492`); a test
    asserts the snapshot is absent on the wire
    (`manager/candidates.rs:1518-1520`).
-9. **Do not widen `MAX_CHANNEL_DELTA`** (`pipeprobe.rs:52`), change the
+9. **Do not widen `MAX_CHANNEL_DELTA`** (`pipeprobe.rs:70`), change the
    existing gate's reference, or change which graph any node selects
    before R2. *Amended 2026-12-19, by the owner's commission to stop
    graphs that render a stop dark:* the neutral check

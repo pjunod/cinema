@@ -3324,6 +3324,72 @@ fn vulkan_vaapi_plan_preserves_hardware_frames_and_subtitle_boundaries() {
     }
 }
 
+/// SDR on the same graph has nothing to tone-map: the VA-API scale is the
+/// whole graph and its surface maps straight into QSV, as `vpp_qsv` scaled it
+/// before; libplacebo is not in the chain.
+#[test]
+fn vaapi_vulkan_graph_scales_sdr_on_vaapi_alone_into_qsv() {
+    let input = facts(video(
+        0,
+        Some("hevc"),
+        Some("main"),
+        3840,
+        2160,
+        Some("yuv420p"),
+        "24/1",
+        "24/1",
+        Some("bt709"),
+    ));
+    for burn in [None, Some(false), Some(true)] {
+        let mut media = options(Pipeline::LibplaceboVaapi);
+        media.subtitle_burn = burn.map(|bitmap| SubtitleBurn {
+            subtitle_index: 0,
+            bitmap,
+        });
+        let plan = resolve_transcode(
+            &TranscodeRequest::new(Encoder::Qsv, media),
+            &input,
+            &capabilities(vec![]),
+            &DecodePolicySnapshot::new(DecodePlanPolicy::Legacy, None),
+            &AttemptRestrictions::none(),
+        )
+        .expect("QSV Vulkan SDR plan");
+        assert_eq!(plan.decode().backend(), DecodeBackend::Vaapi);
+        let mut opts = execution_options();
+        opts.subtitle_burn = plan.options().subtitle_burn.clone();
+        let file = execution_file("/fixture/source.mkv");
+        let execution =
+            TranscodeExecution::from_options(&file, &opts, Pacing::unpaced(), "/fixture/out")
+                .expect("execution");
+        let args = hls_args(&plan, &execution);
+        let flag = if burn == Some(true) {
+            "-filter_complex"
+        } else {
+            "-vf"
+        };
+        let graph = &args[args.iter().position(|a| a == flag).expect("graph") + 1];
+        assert!(graph.contains("scale_vaapi="), "{graph}");
+        assert!(graph.contains(":format=nv12"), "{graph}");
+        assert!(!graph.contains("libplacebo"), "{graph}");
+        if burn.is_some() {
+            assert_eq!(graph.matches("hwdownload").count(), 1, "{graph}");
+            assert!(
+                graph.contains("hwupload=derive_device=qsv:extra_hw_frames=64,format=qsv"),
+                "{graph}"
+            );
+        } else {
+            assert!(
+                graph.ends_with(":format=nv12,hwmap=derive_device=qsv,format=qsv"),
+                "{graph}"
+            );
+            assert!(
+                !graph.contains("hwupload") && !graph.contains("hwdownload"),
+                "{graph}"
+            );
+        }
+    }
+}
+
 /// The Intel graph: the same VA-API Vulkan plan feeding the QSV encoder. The
 /// renderer's VA-API output is mapped into QSV with no upload; a subtitle
 /// composite downloads once and uploads through the derived QSV device.
