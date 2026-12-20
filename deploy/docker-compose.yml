@@ -73,7 +73,7 @@ services:
         # storage. Set PLURXD_VARIANT in .env to choose yourself. Unset stays
         # empty here: scripts/plurxd-variant reads this resolved argument as an
         # explicit choice, so a `standalone` default would override detection
-        # and build every cluster member standalone (2026-12-20, nynuc and m6).
+        # and build every cluster member standalone (2026-12-20: two voters).
         # The Dockerfile builds standalone for an empty value, so a bare
         # `docker compose up --build` without it still builds standalone, and
         # a standalone daemon given cluster configuration refuses to start.
