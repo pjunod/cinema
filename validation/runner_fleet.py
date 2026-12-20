@@ -199,7 +199,7 @@ def unreadable_container(options: str | None) -> str | None:
     not read (bytes, `GB`, an expression). A class check passes such a job only
     by refusing it, so it says why."""
     if options is None:
-        return "its container options are not one plain `options:` line"
+        return "its container options are not one plain `options:` line or a simple folded `>-` value"
     if "${{" in options:
         return "its container options use an expression"
     try:
@@ -207,9 +207,10 @@ def unreadable_container(options: str | None) -> str | None:
     except ValueError:
         return "its container options do not parse"
     read = container_limits(options)
-    for index, word in enumerate(words):
+    for word in words:
         flag = word.partition("=")[0]
-        if flag == "-m" or word.startswith("-m") and word[2:3].isdigit():
+        cluster = re.match(r"-([A-Za-z]+)", word) if not word.startswith("--") else None
+        if cluster and "m" in cluster[1]:
             return "its container options set memory with -m; write --memory"
         if flag == "--memory" and "memory_mib" not in read:
             return "its container --memory is not a whole number with an optional k, m or g"
@@ -243,12 +244,18 @@ def class_ceiling_breaches(workflows: list[Workflow], roster: dict) -> list[str]
            "in validation/runner-fleet.toml.")
     for row in label_classes(roster):
         label, ceiling = row["label"], (row["max_vcpus"], row["max_memory_mib"])
+        mention = re.compile(r"(?<![\w.-])" + re.escape(label) + r"(?![\w.-])")
         for workflow in workflows:
+            if mention.search(workflow.text) and not any(mention.search(job.block) for job in workflow.jobs):
+                # Named outside every job this reader parsed: CRLF line endings, another indent.
+                found.append(f"{workflow.file} names label class `{label}` outside any job this check can read "
+                             f"(it reads two-space job keys and LF line endings), so its jobs cannot be checked.")
+                continue
             for job in workflow.jobs:
                 named = (label,) in job.literal_label_sets
                 where = f"{workflow.file} job `{job.key}` ({job.name})"
                 if not named:
-                    if re.search(r"(?<![\w.-])" + re.escape(label) + r"(?![\w.-])", job.block):
+                    if mention.search(job.block):
                         found.append(f"{where} names label class `{label}` in a form this check cannot read. "
                                      f"Write `runs-on: {label}` (or `[{label}]`) so its container is checked.")
                     continue
@@ -324,6 +331,7 @@ class Workflow:
     file: str
     jobs: list[WorkflowJob] = field(default_factory=list)
     schedules: list[str] = field(default_factory=list)
+    text: str = field(default="", repr=False)  # the file as read
 
 
 def parse_workflow(file: str, text: str) -> Workflow:
@@ -334,7 +342,7 @@ def parse_workflow(file: str, text: str) -> Workflow:
     contract tests already rely on, so this reads it with the same regexes
     rather than adding a YAML dependency to the collector host.
     """
-    workflow = Workflow(file=file)
+    workflow = Workflow(file=file, text=text)
     workflow.schedules = re.findall(r"(?m)^\s*- cron: [\"']([^\"']+)[\"']", text)
     body = re.split(r"(?m)^jobs:\n", text, maxsplit=1)
     if len(body) != 2:
@@ -369,32 +377,86 @@ def parse_workflow(file: str, text: str) -> Workflow:
     return workflow
 
 
+# The keys a job container may set for the class check to read it; the nested ones hold mappings or lists.
+CONTAINER_KEYS = frozenset({"image", "options", "credentials", "env", "volumes", "ports"})
+NESTED_CONTAINER_KEYS = frozenset({"credentials", "env", "volumes", "ports"})
+
+
+def _plain_value(value: str) -> str | None:
+    """A one-line YAML value as written, unquoted, without a trailing comment;
+    None for anything else (an alias, anchor, tag, block or flow value)."""
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        inner = value[1:-1]
+        return None if value[0] in inner else inner
+    if not value or value[0] in "'\"*&!>|{[%@`":
+        return None
+    return re.sub(r"\s+#.*$", "", value)
+
+
 def _container_options(block: str) -> tuple[bool, str | None]:
     """`(has a container, its options)` for one job's text.
 
-    Options are the job container's one plain `options:` line, unquoted when
-    the whole value is quoted, or "" when the container sets none. A container
-    whose options cannot be read that way gives None: an inline mapping, a
-    folded or literal block (`>-`, `|`), or an expression for the container.
+    The class check reads one shape only, the one this repository writes: a
+    `container:` block whose children sit two spaces deeper, are keys from
+    CONTAINER_KEYS, and give `options:` on one plain line or as a folded
+    (`>` or `>-`) value whose lines share one deeper indent, joined by spaces.
+    Options are "" when the container sets none, and None for anything else
+    (an inline mapping, an alias or merge key, a literal or continued value,
+    another indent), which the check refuses rather than guess at.
     """
-    head = re.search(r"(?m)^    container:[ \t]*(.*?)[ \t]*(?:#.*)?$", block)
+    head = re.search(r"(?m)^    container:(.*)$", block)
     if not head:
         return False, ""
-    if head.group(1):
-        # `container: image` sets no options; an inline mapping or an expression cannot be read.
-        return True, None if head.group(1)[:1] in "{[" or "${{" in head.group(1) else ""
-    body = re.match(r"((?:[ \t]*(?:#.*)?\n|      .*\n)*)", block[head.end() + 1:])
-    lines = re.findall(r"(?m)^      options:[ \t]*(.*?)[ \t]*$", body.group(1) if body else "")
-    if not lines:
-        return True, ""
-    value = lines[0]
-    if len(lines) > 1 or not value or value[:1] in ">|":
-        return True, None
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-        value = value[1:-1]
-    elif value[:1] in "'\"":
-        return True, None
-    return True, value
+    inline = head.group(1).strip()
+    if inline and not inline.startswith("#"):
+        # `container: image` sets no options; anything else inline is not read.
+        image = _plain_value(inline)
+        return True, "" if image is not None and re.fullmatch(r"[A-Za-z0-9_./:@-]+", image) else None
+    options, nested = "", False
+    seen_options = False
+    folded: list[str] | None = None  # the lines of a folded (`>-`) options value being read
+    fold_indent = 0
+    for line in block[head.end():].splitlines()[1:]:
+        indent = len(line) - len(line.lstrip(" "))
+        if folded is not None:
+            if line.strip() and indent > 6 and (not folded or indent == fold_indent):
+                if line.lstrip().startswith("#") or "\t" in line:
+                    return True, None  # text, not a comment, inside a folded value: not read
+                fold_indent = indent
+                folded.append(line.strip())
+                continue
+            if not line.strip() or not folded:
+                return True, None  # a blank line keeps a newline in the value; an empty fold is not read
+            options, folded = " ".join(folded), None
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if indent <= 4 and line[indent:indent + 1] != "\t":
+            break
+        if indent == 6:
+            key = re.fullmatch(r"      ([a-z]+):(.*)", line)
+            if not key or key[1] not in CONTAINER_KEYS:
+                return True, None
+            nested = key[1] in NESTED_CONTAINER_KEYS
+            if key[1] == "options":
+                if seen_options:
+                    return True, None
+                seen_options = True
+                if re.fullmatch(r"\s*>-?\s*", key[2]):
+                    folded = []  # a folded value: its lines joined by spaces
+                    continue
+                value = _plain_value(key[2])
+                if value is None:
+                    return True, None
+                options = value
+            continue
+        if not nested:
+            return True, None  # a deeper line under image or options: a continued or block value
+    if folded is not None:
+        if not folded:
+            return True, None
+        options = " ".join(folded)
+    return True, options
 
 
 def _needs(block: str) -> tuple[str, ...]:

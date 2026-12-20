@@ -5877,7 +5877,7 @@ assert.equal(context.ACT_TIMER, null);
                 runs-on: ci-fleet-plurx-light-v1
                 container:
                   image: example
-                  options: >-
+                  options: |
                     --memory 64g
                 steps:
                   - run: true
