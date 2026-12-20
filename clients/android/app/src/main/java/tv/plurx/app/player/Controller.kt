@@ -328,7 +328,6 @@ class Controller internal constructor(
             }
 
             override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
-                if (pipeline === player) tunneling.clockStarted()
                 if (plan.videoCodec == null && pipeline === player &&
                     playbackControlBootstrapFence.isActive() && eventTime.timeline == pipeline.currentTimeline &&
                     eventTime.windowIndex == pipeline.currentMediaItemIndex
@@ -905,17 +904,24 @@ class Controller internal constructor(
     ).joinToString(" · ").ifEmpty { null }
 
     /** Tunnelled playback that cannot start falls back to ordinary playback ([TunnelingRecovery]). */
-    private val tunneling = TunnelingRecovery(TunnelingMemory.refused(context)) { kind ->
-        TunnelingMemory.remember(context, kind)
-        playbackTelemetry.report(
-            event = "playback_tunneling",
-            level = "info",
-            message = "Untunnelled playback started; tunnelling stays off for this kind of sound on this system build.",
-            detail = "action=remember kind=${kind.wire}",
-        )
-    }
+    private val tunneling = TunnelingRecovery(
+        remembered = { TunnelingMemory.refused(tunnelingRoute()) },
+        proved = { kind, evidence ->
+            val remembered = TunnelingMemory.record(context, tunnelingRoute(), kind, evidence)
+            playbackTelemetry.report(
+                event = "playback_tunneling",
+                level = "info",
+                message = if (remembered) "Untunnelled playback started; tunnelling stays off for this kind of sound on this output and system build."
+                    else "Untunnelled playback started after a sound track would not open; noted, not yet remembered.",
+                detail = "action=${if (remembered) "remember" else "suspect"} kind=${kind.wire} evidence=${evidence.wire}",
+            )
+        },
+    )
     /** The player whose tunnelling request this controller turned off, if any. */
     private var tunnelingWithheldOn: ExoPlayer? by mutableStateOf(null)
+
+    private fun tunnelingRoute(): String =
+        TunnelingMemory.routeKey(Caps.audioOutputRoute(context)?.devices?.map { it.type })
 
     private fun selectorTunneling(target: ExoPlayer = player): Boolean =
         (target.trackSelector as? DefaultTrackSelector)?.parameters?.tunnelingEnabled == true
@@ -926,10 +932,40 @@ class Controller internal constructor(
         if (!enabled) tunnelingWithheldOn = target else if (tunnelingWithheldOn === target) tunnelingWithheldOn = null
     }
 
-    /** A remembered or earlier refusal is applied as soon as the track shows what kind of sound it carries. */
+    private fun reportTunnelingWithheld(kind: AudioPathKind, stage: String) = playbackTelemetry.report(
+        event = "playback_tunneling",
+        level = "info",
+        message = "Tunnelled playback is known not to start this kind of sound here; playing without it.",
+        detail = "action=withhold kind=${kind.wire} stage=$stage",
+    )
+
+    /**
+     * Before the sound track opens: a refusal already known is applied to the
+     * kind of sound the selected track is expected to carry. The expectation
+     * is the sink's own rule (a coded format the output takes is passed
+     * through); [noteSoundTrackOpened] corrects it from the track itself.
+     */
+    private fun anticipateSoundTrack(tracks: Tracks) {
+        if (!selectorTunneling() || !tunneling.refusesAny()) return
+        val format = tracks.groups.firstOrNull { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }
+            ?.let { group -> (0 until group.length).firstOrNull(group::isTrackSelected)?.let(group::getTrackFormat) }
+            ?: return
+        val passthrough = format.sampleMimeType != androidx.media3.common.MimeTypes.AUDIO_RAW && runCatching {
+            androidx.media3.exoplayer.audio.AudioCapabilities
+                .getCapabilities(context, PLURX_MEDIA_AUDIO_ATTRIBUTES, null)
+                .isPassthroughPlaybackSupported(format, PLURX_MEDIA_AUDIO_ATTRIBUTES)
+        }.getOrDefault(false)
+        val kind = AudioPathKind.of(linearPcm = !passthrough)
+        if (!tunneling.anticipates(kind, selectorTunneling = true)) return
+        requestTunneling(player, false)
+        reportTunnelingWithheld(kind, "selected")
+    }
+
+    /** The track itself says what kind of sound it carries and whether it is tunnelled. */
     private fun noteSoundTrackOpened(config: AudioSink.AudioTrackConfig) {
         val kind = AudioPathKind.of(androidx.media3.common.util.Util.isEncodingLinearPcm(config.encoding))
         val request = tunneling.trackOpened(
+            owner = player,
             kind = kind,
             tunneled = config.tunneling,
             positionMs = player.currentPosition,
@@ -937,27 +973,26 @@ class Controller internal constructor(
             withheld = tunnelingWithheldOn === player,
         ) ?: return
         requestTunneling(player, request)
-        playbackTelemetry.report(
+        if (!request) reportTunnelingWithheld(kind, "opened") else playbackTelemetry.report(
             event = "playback_tunneling",
             level = "info",
-            message = if (request) "Tunnelled playback requested again for this kind of sound."
-                else "Tunnelled playback is known not to start this kind of sound here; playing without it.",
-            detail = "action=${if (request) "restore" else "withhold"} kind=${kind.wire}",
+            message = "Tunnelled playback requested again for this kind of sound.",
+            detail = "action=restore kind=${kind.wire}",
         )
     }
 
     /** The same media at the same position, without tunnelling: before any transcode. */
-    private fun retryUntunneled(kind: AudioPathKind?, cause: String, refusal: MediaRefusal?) {
+    private fun retryUntunneled(kind: AudioPathKind?, evidence: TunnelingEvidence, refusal: MediaRefusal?) {
         val position = realPosition()
-        tunneling.refuse(kind)
+        tunneling.refuse(kind, evidence)
         requestTunneling(player, false)
         playbackTelemetry.report(
             event = "playback_tunneling",
             level = "warn",
             message = "Tunnelled playback could not start; playing without it.",
-            detail = "action=untunneled_retry kind=${kind?.wire ?: "unknown"} cause=$cause position_ms=$position",
+            detail = "action=untunneled_retry kind=${kind?.wire ?: "unknown"} evidence=${evidence.wire} position_ms=$position",
         )
-        restartAt(position, "untunneled")
+        restartAt(position, UNTUNNELED_RETRY)
         raiseRecoveryStep(refusal, "Restarting the sound output.")
     }
     val currentSessionIsVod: Boolean get() = sessionIsVod
@@ -969,6 +1004,9 @@ class Controller internal constructor(
     private val mediaSession = MediaSession.Builder(context.applicationContext,
         mediaSessionTransport(player, null)).setId(playerMediaSessionId()).build()
     init {
+        // Remembered tunnelling refusals are read from disk once per process,
+        // off this thread; until then a refusal is found the slow way.
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) { TunnelingMemory.load(context) }
         if (plan.isAudioOnly) PlaybackService.attach(context, mediaSession)
     }
 
@@ -1472,6 +1510,9 @@ class Controller internal constructor(
             code = error.errorCode,
             detail = audioSinkDiagnostic(error, failure, action, currentRoute),
         )
+        // A sound track that fails again after the untunnelled retry proves
+        // nothing about tunnelling, whatever plays afterwards.
+        if (action != AudioSinkRecovery.UntunneledRetry) tunneling.abandonProof()
         when (action) {
             AudioSinkRecovery.ReSnapshotAndRetry -> {
                 sinkRetryUsed = true
@@ -1480,7 +1521,7 @@ class Controller internal constructor(
                 replan(realPosition(), "audio-route", playbackIntent.desiredQuality)
                 raiseRecoveryStep(refusal, "Checking the changed audio output.")
             }
-            AudioSinkRecovery.UntunneledRetry -> retryUntunneled(failedKind, "sink", refusal)
+            AudioSinkRecovery.UntunneledRetry -> retryUntunneled(failedKind, TunnelingEvidence.SinkFailure, refusal)
             AudioSinkRecovery.TranscodeRescue -> retryAsCompatibilityTranscode(refusal)
             AudioSinkRecovery.FailDisconnected ->
                 stopAndRaisePlaybackFailure(null, "Audio output disconnected.")
@@ -1496,6 +1537,7 @@ class Controller internal constructor(
         repeat(8) {
             val format = when (val current = cause) {
                 is AudioSink.InitializationException -> current.format
+                is AudioSink.ConfigurationException -> current.format
                 is AudioSink.WriteException -> current.format
                 null -> return null
                 else -> null
@@ -1795,6 +1837,7 @@ class Controller internal constructor(
         }
 
         override fun onTracksChanged(tracks: Tracks) {
+            anticipateSoundTrack(tracks)
             if (unreadablePictureAttachment !== player && pictureUnreadable(
                     deliveryMode = deliveryMode,
                     planHasPicture = plan.videoCodec != null && !plan.isAudioOnly,
@@ -2048,6 +2091,7 @@ class Controller internal constructor(
                 // Retrospective telemetry still records the final interruption
                 // duration, but recovery is owned by the open deadline below.
                 playbackTelemetry.sampleStall(establishedPlayback, observedAtMs)
+                tunneling.progress(player, player.currentPosition, player.isPlaying)
                 val mediaPositionMs = realPosition()
                 val openStall = openStallTracker.sample(
                     playbackRequested = player.playWhenReady && audible() &&
@@ -2977,6 +3021,7 @@ class Controller internal constructor(
         observedAtMs: Long = monotonicNowMs(),
     ) {
         if (!playbackControlBootstrapFence.isActive()) return
+        tunneling.reopened(untunneledRetry = reason == UNTUNNELED_RETRY)
         mediaMutationEpoch += 1
         attachSurfaceGeneration()
         // The client is opening a stream (§3.3 row 10). Every open reaches this
@@ -3316,9 +3361,9 @@ class Controller internal constructor(
         // producer verdict or reopen of the same pipeline can start it. Play
         // the same media untunnelled before any of that is spent.
         if (player.playWhenReady) {
-            tunneling.blamesStall(selectorTunneling(), player.currentPosition, player.bufferedPosition)?.let { kind ->
+            tunneling.blamesStall(player, selectorTunneling(), player.currentPosition, player.bufferedPosition)?.let { kind ->
                 openStallTracker.reset()
-                retryUntunneled(kind, "stall", null)
+                retryUntunneled(kind, TunnelingEvidence.Stall, null)
                 return
             }
         }
@@ -7327,6 +7372,9 @@ internal const val CREATE_RETRY_EXHAUSTED_SENTENCE =
  * position readout already run at.
  */
 internal const val SURFACE_EVIDENCE_INTERVAL_MS = 1_000L
+
+/** The reopen reason of [TunnelingRecovery]'s retry: the same recipe with tunnelling off. */
+internal const val UNTUNNELED_RETRY = "untunneled"
 
 /**
  * Whether this wait has crossed from supply into native presentation.

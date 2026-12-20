@@ -3,6 +3,6 @@
 id = "android.untunneled-retry"
 commits = ["f114eff3915ae2525be809c21630dae2241fca34"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/TunnelingRecovery.kt"
-source_anchor = "fun blamesStall(selectorTunneling: Boolean, positionMs: Long, bufferedPositionMs: Long): AudioPathKind? {"
+source_anchor = "fun blamesStall(owner: Any, selectorTunneling: Boolean, positionMs: Long, bufferedPositionMs: Long): AudioPathKind? {"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/TunnelingRecoveryTest.kt"
-test_anchor = "fun aTunnelledTrackWhoseClockNeverStartsIsRetriedUntunnelledAndThenRemembered()"
+test_anchor = "fun aTunnelledTrackWhosePlayheadNeverMovesIsRetriedUntunnelledAndProvedOnlyByThatRetryPlaying()"

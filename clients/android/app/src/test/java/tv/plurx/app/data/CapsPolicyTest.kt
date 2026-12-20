@@ -89,7 +89,11 @@ class CapsPolicyTest {
         val source = java.io.File("src/main/java/tv/plurx/app/data/Caps.kt").readText()
         val limits = source.substringAfter("private fun videoDecoderLimits(").substringBefore("    /**")
         assertTrue(limits.contains("admits(width, height, 30.0)"))
-        assertTrue(limits.contains("supports(it, 30.0)"))
+        // The largest rectangle is chosen by the same check, in the per-level
+        // rule the probe hands its `supports` to.
+        assertTrue(limits.contains("decoderLevelRectangles(sizes, ::supports, ::measuredRate)"))
+        assertTrue(source.substringAfter("internal fun decoderLevelRectangles(").substringBefore("    internal fun ")
+            .contains("supports(it, 30.0)"))
         assertTrue(limits.contains("admits(width, height, cadence)"))
         assertTrue(limits.contains("highestAcceptedRate(minOf("))
         assertTrue(limits.contains("supports(size, cadence)"))
@@ -262,29 +266,56 @@ class CapsPolicyTest {
     fun aDecoderThatTradesSizeForCadenceClaimsBothRectangles() {
         // The hardware AVC decoder of a Ugoos AM9 Pro (Android 14) vouches
         // for 3840x2160 at 30 and 1920x1080 at 60, in every profile. Claiming
-        // only the larger rectangle sent 1080p59.94 High to a transcode.
+        // only the larger rectangle sent 1080p59.94 High to a transcode. The
+        // rule takes no profile: it holds for High as for a constrained one.
         val uhd = 3840 to 2160
-        val qhd = 2560 to 1440
         val hd = 1920 to 1080
-        val sizes = listOf(uhd, qhd, hd, 1280 to 720, 854 to 480, 640 to 360)
+        val sizes = listOf(uhd, 2560 to 1440, hd, 1280 to 720, 854 to 480, 640 to 360)
         fun supports(size: Pair<Int, Int>, rate: Double) =
             if (size.second > 1080) rate <= 30.0 else rate <= 60.0
-        assertEquals(listOf(hd), Caps.fasterConstrainedAvcSizes(sizes, uhd, 30.0, ::supports))
-        val wire = videoCodecCaps(listOf(
-            VideoDecoderLimit("h264", uhd.second, hardwareAccelerated = true, profiles = listOf("high"),
-                maxWidth = uhd.first, maxFrameRate = Caps.measuredDecoderFrameRate(30.0) { it <= 30.0 }),
-            VideoDecoderLimit("h264", hd.second, hardwareAccelerated = true, profiles = listOf("high"),
-                maxWidth = hd.first, maxFrameRate = Caps.measuredDecoderFrameRate(60.0) { it <= 60.0 }),
-        )).videoEntries(emptyList(), emptyList())
+        fun measured(size: Pair<Int, Int>) =
+            Caps.measuredDecoderFrameRate(if (size.second > 1080) 30.0 else 60.0) { supports(size, it) }
+        val rectangles = Caps.decoderLevelRectangles(sizes, ::supports, ::measured)
+        assertEquals(listOf(uhd to DecoderFrameRate(30_000, 1000), hd to DecoderFrameRate(60_000, 1000)), rectangles)
+        val wire = videoCodecCaps(rectangles.mapIndexed { index, (size, rate) ->
+            VideoDecoderLimit("h264", size.second, hardwareAccelerated = true, profiles = listOf("high"),
+                maxWidth = size.first, maxFrameRate = rate, fasterRaster = index > 0)
+        }).videoEntries(emptyList(), emptyList())
         // Neither rectangle covers the other, so both survive to the wire.
         assertEquals(
             listOf(Triple(3840, 2160, DecoderFrameRate(30, 1)), Triple(1920, 1080, DecoderFrameRate(60, 1))),
             wire.map { Triple(it.max_width, it.max_height, it.max_frame_rate) },
         )
+        // A decoder whose largest rectangle already carries 60 adds nothing,
+        // and neither does a level with no measured rate (an unmapped profile):
+        // its one rectangle admits any rate.
+        assertEquals(listOf(uhd to DecoderFrameRate(60_000, 1000)),
+            Caps.decoderLevelRectangles(sizes, { _, rate -> rate <= 60.0 }) { DecoderFrameRate(60_000, 1000) })
+        assertEquals(listOf(uhd to null), Caps.decoderLevelRectangles(sizes, ::supports) { null })
+        assertEquals(emptyList<Any>(), Caps.decoderLevelRectangles(sizes, { _, _ -> false }) { null })
         // The exact broadcast cadence is kept for every profile, not rounded
         // down to 59.940, which would refuse a 60000/1001 source.
         val ntsc = 60_000.0 / 1001
         assertEquals(DecoderFrameRate(60_000, 1001), Caps.measuredDecoderFrameRate(ntsc) { it <= ntsc })
+    }
+
+    @Test
+    fun fasterRectanglesNeverPushTheDocumentPastTheEntryContract() {
+        // One level per profile name: distinct rows that compaction cannot merge.
+        fun levels(count: Int) = (0 until count).flatMap { index ->
+            listOf(
+                VideoDecoderLimit("h264", 2160, profiles = listOf("p$index"), maxWidth = 3840,
+                    maxFrameRate = DecoderFrameRate(30, 1)),
+                VideoDecoderLimit("h264", 1080, profiles = listOf("p$index"), maxWidth = 1920,
+                    maxFrameRate = DecoderFrameRate(60, 1), fasterRaster = true),
+            )
+        }
+        val within = videoCodecCaps(levels(MAX_CLIENT_DECODER_ENTRIES / 2)).videoEntries(emptyList(), emptyList())
+        assertEquals(MAX_CLIENT_DECODER_ENTRIES, within.size)
+        // One level more would be 66 rows: the additions go, every level's own claim stays.
+        val over = videoCodecCaps(levels(MAX_CLIENT_DECODER_ENTRIES / 2 + 1)).videoEntries(emptyList(), emptyList())
+        assertEquals(MAX_CLIENT_DECODER_ENTRIES / 2 + 1, over.size)
+        assertTrue(over.all { it.max_height == 2160 })
     }
 
     @Test
