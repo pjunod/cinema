@@ -165,6 +165,9 @@ class PlurxdVariantTests(unittest.TestCase):
         match = re.search(r"^\s*PLURXD_VARIANT:\s*\$\{PLURXD_VARIANT:-([^}]*)\}\s*$", compose_file, re.MULTILINE)
         self.assertIsNotNone(match, "deploy/docker-compose.yml no longer passes PLURXD_VARIANT")
         unset = match.group(1)
+        # The Dockerfile accepts only these; `auto` would detect here and then
+        # fail a bare `docker compose up --build`.
+        self.assertIn(unset, ("", "standalone", "cluster"))
         voter = self.compose_document(data=self.data("voter", "cluster"), args={"PLURXD_VARIANT": unset})
         self.assertEqual(self.compose(voter), "cluster")
         fresh = self.compose_document(data=self.data("fresh"), args={"PLURXD_VARIANT": unset})
