@@ -120,7 +120,24 @@ data class ClientInfo(
     val kind: String,
     val build: String,
     val ua: String,
+    /** The system-on-chip ([socName]); left off the wire when unknown. */
+    val soc: String = "",
 )
+
+/**
+ * The system-on-chip as the platform names it, for the device list and logs:
+ * "Amlogic S905X5", or empty when the platform does not say.
+ *
+ * It is reported, never consulted. Every ability this client claims comes
+ * from asking the decoders, the display and the audio route; a chip name
+ * would make a second, staler source of the same facts.
+ */
+internal fun socName(manufacturer: String?, model: String?): String =
+    listOfNotNull(manufacturer, model)
+        .map { it.trim() }
+        .filter { it.isNotEmpty() && !it.equals("unknown", ignoreCase = true) }
+        .joinToString(" ")
+        .take(64)
 
 @Serializable
 data class VideoEntry(

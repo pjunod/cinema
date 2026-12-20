@@ -124,6 +124,11 @@ object Caps {
             claimedProfiles = dolbyVisionProfiles,
         )
 
+        val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            socName(Build.SOC_MANUFACTURER, Build.SOC_MODEL)
+        } else {
+            ""
+        }
         val result = video.queryParams() + mapOf(
             "client" to "android",
             "device" to Build.MODEL,
@@ -135,7 +140,7 @@ object Caps {
         ) + legacyPresentationClaims(video, hdrTypes) + dolbyVision + diagnostics
         Log.i(
             LOG_TAG,
-            "model=${Build.MODEL} hdrTypes=${hdrTypes.sorted()} " +
+            "model=${Build.MODEL} soc=$soc hdrTypes=${hdrTypes.sorted()} " +
                 "audioSinks=${audioSinks.joinToString { "${it.codec}:${it.max_channels}${if (it.passthrough) "p" else ""}" }} " +
                 "dvDecoders=${dolbyVisionDecoderProbe.map { it.name }} " +
                 "dvLevels=${diagnostics["dvlevels"]} " +
@@ -156,6 +161,7 @@ object Caps {
                     kind = "android",
                     build = BuildConfig.VERSION_CODE.toString().take(48),
                     ua = Build.MODEL.take(160),
+                    soc = soc,
                 ),
                 audioSinks = audioSinks,
                 hlsHevcSampleEntries = hlsHevcSampleEntries(context, video),

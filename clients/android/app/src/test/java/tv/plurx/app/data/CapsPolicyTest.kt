@@ -278,6 +278,15 @@ class CapsPolicyTest {
     }
 
     @Test
+    fun socNameJoinsWhatThePlatformSaysAndLeavesOutPlaceholders() {
+        assertEquals("Amlogic S905X5", socName("Amlogic", "S905X5"))
+        assertEquals("S905X5", socName("unknown", " S905X5 "))
+        assertEquals("", socName("unknown", "UNKNOWN"))
+        assertEquals("", socName(null, ""))
+        assertEquals(64, socName("V".repeat(60), "M".repeat(60)).length)
+    }
+
+    @Test
     fun capabilityDiagnosticsExplainWhyDolbyVisionWasNotClaimed() {
         fun decoder(name: String) = DolbyVisionDecoderFacts(
             name = name,

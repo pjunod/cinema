@@ -23,7 +23,9 @@ use crate::store::playback_device_caps::MAX_STORED_DEVICE_CAPS_BYTES;
 /// resize or session, so keeping them would rewrite the record on every Play.
 /// They are dropped; the peak keeps only its HDR10 target bucket, and a
 /// learned limit keeps the identity it matches on and the time its retest
-/// clock runs from.
+/// clock runs from. The system-on-chip name is a diagnostic too, but it is
+/// fixed for the life of the device, so it stays and the device list can
+/// name the silicon.
 pub fn stored_caps(caps: &DeviceCaps) -> DeviceCaps {
     let mut caps = caps.clone();
     if let Some(client) = caps.client.as_mut() {
@@ -232,6 +234,7 @@ mod tests {
             kind: "web".into(),
             build: "1".into(),
             ua: "Mozilla/5.0 one".into(),
+            soc: "Vendor X1".into(),
         });
         a.display.as_mut().expect("display").max_nits = Some(1012);
         a.learned_limits = vec![LearnedLimit {
@@ -254,6 +257,11 @@ mod tests {
         );
         let stored = stored_caps(&a);
         assert_eq!(stored.client.as_ref().expect("client").kind, "web");
+        assert_eq!(
+            stored.client.as_ref().expect("client").soc,
+            "Vendor X1",
+            "the chip does not change between sessions, so the record keeps it"
+        );
         assert_eq!(
             stored.display.as_ref().expect("display").max_nits,
             Some(1000)
