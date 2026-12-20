@@ -799,6 +799,7 @@ fn source_summary(file: &MediaFile, probe_json: Option<&str>) -> SourceSummary {
         hdr_format: file.hdr_format.clone(),
         dv_profile: file.dolby_vision.profile,
         dv_el_present: file.dolby_vision.el_present,
+        hdr10plus_authored: file.hdr10plus_authored,
         bitrate: file.bitrate,
         duration_ms: file.duration_ms,
         frame_rate: source_frame_rate(probe_json),

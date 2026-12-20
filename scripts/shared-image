@@ -9,7 +9,11 @@ Forgejo, GHCR, Docker Hub), the first host to deploy a commit pushes its build
 there and the rest pull it:
 
     PLURX_IMAGE_REPOSITORY=registry.example:5000/you/plurxd
-    -> registry.example:5000/you/plurxd:build-<40-character commit>-<arch>
+    -> registry.example:5000/you/plurxd:build-<40-character commit>-<arch>-<variant>
+
+The variant is `standalone` (SQLite-only) or `cluster`, the PLURXD_VARIANT
+`make docker-up` exported from scripts/plurxd-variant; one commit builds two
+different daemons, so a host only ever pulls the one it would have built.
 
 Logging in to that registry (`docker login`) is the operator's job. With the
 setting absent this helper prints nothing and `make docker-up` is exactly the
@@ -166,8 +170,19 @@ def require_standard_image() -> None:
                    "override); building locally without sharing")
 
 
-def shared_ref(name: str, sha: str, arch: str) -> str:
-    return f"{name}:build-{sha}-{arch}"
+VARIANT_LABEL = "tv.plurx.plurxd-variant"
+VARIANTS = ("standalone", "cluster")
+
+
+def variant() -> str:
+    chosen = os.environ.get("PLURXD_VARIANT", "") or "standalone"
+    if chosen not in VARIANTS:
+        raise Skip(f"PLURXD_VARIANT={chosen!r} is not standalone or cluster; building locally without sharing")
+    return chosen
+
+
+def shared_ref(name: str, sha: str, arch: str, kind: str) -> str:
+    return f"{name}:build-{sha}-{arch}-{kind}"
 
 
 def inspect(ref: str, template: str) -> str:
@@ -177,11 +192,14 @@ def inspect(ref: str, template: str) -> str:
     return result.stdout.strip()
 
 
-def verify(ref: str, sha: str, arch: str) -> str:
+def verify(ref: str, sha: str, arch: str, kind: str) -> str:
     image_id = inspect(ref, "{{.Id}}")
     revision = inspect(image_id, "{{ index .Config.Labels \"%s\" }}" % REVISION_LABEL)
     if revision != sha:
         raise Skip(f"{ref} carries revision {revision or '(none)'}, not {sha}")
+    found_variant = inspect(image_id, "{{ index .Config.Labels \"%s\" }}" % VARIANT_LABEL)
+    if found_variant != kind:
+        raise Skip(f"{ref} carries plurxd variant {found_variant or '(none)'}, not {kind}")
     found = inspect(image_id, "{{.Os}}/{{.Architecture}}")
     if found != f"linux/{arch}":
         raise Skip(f"{ref} is {found}, not linux/{arch}")
@@ -190,7 +208,7 @@ def verify(ref: str, sha: str, arch: str) -> str:
 
 def pull() -> str:
     name = repository()
-    ref = shared_ref(name, sha := clean_head(), arch := architecture())
+    ref = shared_ref(name, sha := clean_head(), arch := architecture(), kind := variant())
     require_standard_image()
     share = f"share {sha}"
     result = run("docker", "pull", "--platform", f"linux/{arch}", ref, timeout=TRANSFER_TIMEOUT)
@@ -202,7 +220,7 @@ def pull() -> str:
         # Unreachable or not logged in: a push would only fail the same way.
         raise Skip(f"cannot reach {ref} ({detail}); building locally without sharing")
     try:
-        image_id = verify(ref, sha, arch)
+        image_id = verify(ref, sha, arch, kind)
     except Skip as skip:
         note(f"{skip}; building locally and replacing it")
         return share
@@ -224,10 +242,11 @@ def push(expected: str) -> None:
     if sha != expected:
         raise Skip(f"checkout moved from {expected} to {sha} during the build; not sharing it")
     arch = architecture()
-    ref = shared_ref(name, sha, arch)
+    kind = variant()
+    ref = shared_ref(name, sha, arch, kind)
     require_standard_image()
     (local,) = compose_images("plurxd")
-    image_id = verify(local, sha, arch)
+    image_id = verify(local, sha, arch, kind)
     tagged = run("docker", "tag", image_id, ref)
     if tagged.returncode != 0:
         raise Skip(f"cannot tag {ref}: {tagged.stderr.strip()}")

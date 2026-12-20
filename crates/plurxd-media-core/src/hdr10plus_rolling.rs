@@ -302,7 +302,7 @@ pub(crate) fn rolling_carriage(
     use plurx_core::transcode::{Pipeline, VideoCodec};
     if plan.options().pipeline != Pipeline::Hdr10Passthrough
         || plan.codec_contract().codec != VideoCodec::Hevc
-        || file.hdr_format.as_deref() != Some("HDR10+")
+        || !plurx_core::playback::is_hdr10plus(file)
     {
         return None;
     }

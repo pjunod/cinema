@@ -8,7 +8,7 @@ pending in the [release ledger](../../docs/clients/LINUX-PLAYER-CINEMA-UI.md).
 
 ## Install and run
 
-Install the package (see [Packaging](#packaging)), or run it from a checkout with a system mpv:
+Install the package (see [Packaging](#packaging)), or run it from a checkout with a system mpv 0.36 or newer (older releases lack the `user-data/` properties Cinema uses; the launcher refuses them by name):
 
 ```sh
 clients/linux-player/plurx-player 'plurx-player://play?server=http%3A%2F%2Fmedia1%3A8096&code=CODE'

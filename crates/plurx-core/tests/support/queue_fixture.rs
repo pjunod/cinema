@@ -1390,8 +1390,9 @@ pub(crate) fn remove_empty_post_migration_extensions(connection: &rusqlite::Conn
         }
     }
     // The family handlers depend on the encoded-output ledger that is
-    // removed below. Drop the unused unconfirmed binding columns (v165), the
-    // subtitle scheduling indexes (v164, v163), the empty native identity
+    // removed below. Drop the unused unconfirmed binding columns (v166), the
+    // waiter consumer index (v165), the subtitle scheduling indexes (v164,
+    // v163), the empty native identity
     // (v162) and then the DVR paging index (v161) with
     // the exact, empty dispatch catalogue (v160).
     source_extensions_fixture::rewind_empty_native_identity_to_v161(connection);
