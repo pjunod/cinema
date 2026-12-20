@@ -246,7 +246,7 @@ class CapsPolicyTest {
         })
         assertTrue(Caps.fasterConstrainedAvcSizes(sizes, hd, 60.0) { _, _ -> true }.isEmpty())
         val ntsc = 60_000.0 / 1001
-        val exactCadence = Caps.measuredDecoderFrameRate(ntsc, true) { it <= ntsc }
+        val exactCadence = Caps.measuredDecoderFrameRate(ntsc) { it <= ntsc }
         val fastRow = videoCodecCaps(listOf(
             VideoDecoderLimit("h264", fast.second, profiles = listOf("constrainedbaseline"),
                 maxWidth = fast.first, maxFrameRate = exactCadence),
@@ -255,7 +255,36 @@ class CapsPolicyTest {
         assertEquals(1280, fastRow.max_width)
         val roundedLimit = 59.94
         assertEquals(DecoderFrameRate(59_940, 1000),
-            Caps.measuredDecoderFrameRate(roundedLimit, true) { it <= roundedLimit })
+            Caps.measuredDecoderFrameRate(roundedLimit) { it <= roundedLimit })
+    }
+
+    @Test
+    fun aDecoderThatTradesSizeForCadenceClaimsBothRectangles() {
+        // The hardware AVC decoder of a Ugoos AM9 Pro (Android 14) vouches
+        // for 3840x2160 at 30 and 1920x1080 at 60, in every profile. Claiming
+        // only the larger rectangle sent 1080p59.94 High to a transcode.
+        val uhd = 3840 to 2160
+        val qhd = 2560 to 1440
+        val hd = 1920 to 1080
+        val sizes = listOf(uhd, qhd, hd, 1280 to 720, 854 to 480, 640 to 360)
+        fun supports(size: Pair<Int, Int>, rate: Double) =
+            if (size.second > 1080) rate <= 30.0 else rate <= 60.0
+        assertEquals(listOf(hd), Caps.fasterConstrainedAvcSizes(sizes, uhd, 30.0, ::supports))
+        val wire = videoCodecCaps(listOf(
+            VideoDecoderLimit("h264", uhd.second, hardwareAccelerated = true, profiles = listOf("high"),
+                maxWidth = uhd.first, maxFrameRate = Caps.measuredDecoderFrameRate(30.0) { it <= 30.0 }),
+            VideoDecoderLimit("h264", hd.second, hardwareAccelerated = true, profiles = listOf("high"),
+                maxWidth = hd.first, maxFrameRate = Caps.measuredDecoderFrameRate(60.0) { it <= 60.0 }),
+        )).videoEntries(emptyList(), emptyList())
+        // Neither rectangle covers the other, so both survive to the wire.
+        assertEquals(
+            listOf(Triple(3840, 2160, DecoderFrameRate(30, 1)), Triple(1920, 1080, DecoderFrameRate(60, 1))),
+            wire.map { Triple(it.max_width, it.max_height, it.max_frame_rate) },
+        )
+        // The exact broadcast cadence is kept for every profile, not rounded
+        // down to 59.940, which would refuse a 60000/1001 source.
+        val ntsc = 60_000.0 / 1001
+        assertEquals(DecoderFrameRate(60_000, 1001), Caps.measuredDecoderFrameRate(ntsc) { it <= ntsc })
     }
 
     @Test
