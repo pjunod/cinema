@@ -655,11 +655,12 @@ pub(crate) mod tests {
     async fn sharing_source_asset_library_removed_mid_request_refuses() {
         let fixture = source_fixture().await;
         let file = fixture.file().await;
-        let thumbs = fixture
-            .state
-            .runtime_cache_dir
-            .join("chapter-thumbs")
-            .join(format!("0-{}-{}", file.size, file.mtime));
+        let thumbs = chapter_thumbs::title_dir(
+            &fixture.state.runtime_cache_dir,
+            0,
+            file.size,
+            file.mtime,
+        );
         std::fs::create_dir_all(&thumbs).expect("thumbnail cache");
         std::fs::write(thumbs.join("1.jpg"), JPEG).expect("cached thumbnail");
         for suffix in [vtt_suffix(), "chapters/1/thumb".to_owned()] {
