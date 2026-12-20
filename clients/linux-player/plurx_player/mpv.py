@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import socket
 import subprocess
@@ -61,6 +62,16 @@ def _resolve_binary(explicit):
 
 
 NATIVE_DOVI_FEATURE = "native-dovi-api-1"
+
+# mpv 0.36 introduced the user-data/ properties that the launcher and the
+# Cinema script share. Keep in step with debian/control's Depends.
+MINIMUM_MPV = (0, 36)
+
+
+def mpv_release(version):
+    """(major, minor) from mpv's mpv-version, e.g. "mpv 0.35.1" or "mpv v0.40.0-1-gabc"."""
+    match = re.search(r"\bv?(\d+)\.(\d+)", version) if isinstance(version, str) else None
+    return (int(match.group(1)), int(match.group(2))) if match else None
 
 
 def loader_environment():
@@ -175,6 +186,22 @@ class Mpv:
                 time.sleep(0.02)
         self._sock = sock
         threading.Thread(target=self._read, name="mpv-ipc", daemon=True).start()
+        self._require_release()
+
+    def _require_release(self):
+        """Refuse an mpv without the user-data properties Cinema talks through.
+
+        The package depends on mpv 0.36, but a checkout run or an explicit
+        --mpv/PLURX_PLAYER_MPV renderer can still be older: without this, every
+        play fails later with "set_property: property not found".
+        """
+        version = self.get("mpv-version")
+        release = mpv_release(version)
+        if release is not None and release < MINIMUM_MPV:
+            self.kill()
+            raise MpvError(f"{self.binary} is {version}; plurx Player needs mpv "
+                           f"{MINIMUM_MPV[0]}.{MINIMUM_MPV[1]} or newer "
+                           "(install the plurx-cinema-jellyfin-runtime package or a newer mpv)")
 
     def _read(self):
         buffer = b""
