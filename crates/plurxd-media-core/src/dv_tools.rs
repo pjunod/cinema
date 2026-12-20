@@ -116,9 +116,17 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// Decoder evidence moved format selection into `dv_trace.h`. It still
 /// prefers VA-API, then planar ten-bit software, then refusal. The counters
 /// leave reconstruction and metadata acceptance unchanged.
+/// Re-pinned without a bump for glslang 16.6.0 and SPIRV-Tools in
+/// `PLURX_DV_DEPENDENCY_INPUTS`. The RPU parser and the shader sources are
+/// unchanged; only the SPIR-V optimizer now runs on Vulkan 1.4. On Intel ANV
+/// the 48-frame 4K Profile 7 FEL fixture exports byte-identical
+/// `pq-bilinear-yuv420p10-v1` frames. On llvmpipe, 311 chroma samples move by
+/// one 10-bit code value, less than llvmpipe already differs from hardware;
+/// the verdict key does not name the Vulkan device. NVIDIA and AMD were not
+/// measured.
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "dff4f66bd5f3ea74cf9d46fc7f841c4162cf05deb68e08dac38a5045471b6c71";
+    "aac3574b76dd13ae5a9741aab539a48b610c95e50c55aa70bd63c2940e44e12b";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the
