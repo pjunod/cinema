@@ -6390,7 +6390,9 @@ fn planning_binding_versions_capacity_without_mutating_recipe_or_raw_settings() 
 
 #[tokio::test]
 async fn original_copy_keeps_the_accepted_hdr10plus_peak_across_worker_handoff() {
-    let source = dolby_vision_p7_file();
+    let mut source = dolby_vision_p7_file();
+    // Checked to carry no HDR10+ of its own, so generation may join it.
+    source.hdr10plus_authored = Some(false);
     let state = resolver_state();
     let mut fingerprints = Vec::new();
     for peak in [None, Some(1000)] {

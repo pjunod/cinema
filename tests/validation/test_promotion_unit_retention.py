@@ -762,6 +762,32 @@ class RetainedUnitCase(unittest.TestCase):
         with self.assertRaisesRegex(receipts.ReceiptError, 'authenticated writer'):
             retention.verify(API(), raw, retention.digest(raw), binding, 'd' * 40, 1, '0' * 36)
 
+    def test_a_promotions_live_main_may_move_past_the_bound_base(self):
+        # #2734, 2026-12-20: retained units are re-verified at the final
+        # receipt; a main that moved during the run must not void an effort
+        # promotion there, while an ordinary pull request's base stays exact.
+        for ref, accepted in (('integration/test-into-main', True), ('effort/test', True), ('codex/task', False)):
+            proof = dict(fixture(), branch=ref)
+            raw = json.dumps(proof).encode()
+            binding = {'pull_request': 1, 'head_sha': 'd' * 40, 'base_sha': 'c' * 40, 'head_ref': ref}
+            class API:
+                def get(self, path):
+                    if path == '': return {'id': 1}
+                    return {'number': 1, 'state': 'open', 'merged': False,
+                        'head': {'repo': {'id': 1}, 'sha': 'd' * 40, 'ref': ref},
+                        'base': {'repo': {'id': 1}, 'sha': 'e' * 40, 'ref': 'main'}}
+                def pages(self, path): return []
+            with self.subTest(ref=ref), patch.object(retention, 'verify_attachment_attestation',
+                                                     return_value=['attested']):
+                if accepted:
+                    document = retention.verify_identity(API(), raw, retention.digest(raw), binding,
+                                                         'd' * 40, 1, '0' * 36)[0]
+                    self.assertEqual(document['base_sha'], 'c' * 40)
+                else:
+                    with self.assertRaisesRegex(receipts.ReceiptError, 'identity mismatch'):
+                        retention.verify_identity(API(), raw, retention.digest(raw), binding,
+                                                  'd' * 40, 1, '0' * 36)
+
 class PrivateAttachmentCase(unittest.TestCase):
     def test_metadata_origin_uuid_and_size_are_exact(self):
         raw = b'{"private": "evidence"}'

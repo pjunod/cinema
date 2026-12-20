@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-18, Cinema has 491 routes declared by the ordinary listener's
+As of 2026-12-19, Cinema has 494 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 491 routes across the registered routers.
+plurx has 494 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -624,6 +624,7 @@ No secret and no digest beyond an eight-character fingerprint is ever in it.
 | GET | `/api/v1/system/https` | admin | Addressed-node saved, desired and actually active HTTPS configuration, decimal-string revision, environment overrides and loaded public certificate facts; no-store |
 | PUT | `/api/v1/system/https` | admin | Saves restart-only node-local HTTPS intent with required node identity and revision guards; 16 KiB JSON, no forwarding or replicated settings |
 | GET | `/api/v1/system/https/certificate` | admin | Downloads only the loaded active public certificate chain as PEM; no-store, attachment, 404 when inactive |
+| GET | `/api/v1/system/io` | admin, or Curator's key (`monarr_api_key`) as `Authorization: Bearer` | How Cinema uses the library disks, in the shape Curator and Runner share: `devices` (one per NFS export, id in its `host:/path` form, `{device_id, label, kind:"nfs", state, stores:[{path, state, latency_ms, read_bps, write_bps, node, read_bytes_per_s, write_bytes_per_s, read_ms, write_ms}]}`, state `ok`/`strained`/`saturated`, the worst across nodes), `claims` (background reads, `{app, device_id, class, kind, bytes_est, started, ttl, node, title}`, `started` RFC 3339, `ttl` seconds), `generated_at` (RFC 3339) and `ttl_s` (60: older is unknown). Advisory; playback never waits on it |
 | GET | `/api/v1/system/logs` | admin | Tail of the in-memory log ring |
 | GET | `/api/v1/system/playback-events` | admin | Node-local playback observations |
 | GET | `/api/v1/system/library-shape` | admin | Codec and HDR census over the library |
@@ -653,6 +654,7 @@ No secret and no digest beyond an eight-character fingerprint is ever in it.
 | POST | `/api/v1/activity/retained/release` | admin | Body `{node_id, nonce}`. `DELETE /activity/retained/{nonce}` on the named node |
 | POST | `/api/v1/activity/offline/stop` | admin | Body `{node_id, id}`. `DELETE /activity/offline/{id}` on the named node |
 | POST | `/api/v1/activity/producer/skip` | admin | Optional body `{node_id}`. Abandons the title the pre-transcode pass is on (its job is cancelled) and moves on to the next; 404 when no title is in progress |
+| POST | `/api/v1/activity/disks/retry` | admin | Body `{node_id?, disk}`: the named node lifts its back-off on `disk` (an NFS `server:/export`) after a starved HDR10+ generation read, so the next title on it starts at once; 404 when that node holds no wait on the disk |
 | POST | `/api/v1/activity/producer/stop` | admin | Optional body `{node_id}`. `DELETE /activity/producer` on the named node: its pre-transcode pass stops after the current title and an output preparation it runs is cancelled; 404 when that node's pass is not running |
 
 Source readers (source-lease plan step 4) are configured per library root. `source_readers_per_root` (1–16, default 2) is the cluster-wide default maintenance budget for each root, plus one separate slot for live demand; playback is not counted. `source_readers_root_overrides` maps canonical `library_id/UPPERCASE_HEX_UTF8_ROOT_PATH` IDs to 1–16 or null (restore default). Numeric overrides name configured roots; null can clear a removed root. `storage_domain_source_readers` maps domain IDs to optional aggregate limits (1–16 or null); unset is unlimited, so merely mapping roots to one NAS does not serialize them. Lowering a limit saves without stopping existing readers; new admissions wait. `GET /api/v1/analysis/summary` reports `source_capacity` with `per_root`, `roots` (root ID, library/name/path, effective readers, override flag, occupancy and waiting-to-apply), informational `nodes` occupancy, and optional `domains` caps. `source_io_holders` identifies each lease/key, node, priority and live demand; `counts_against` is `root`, `domain`, `unrooted` or `none`. Current-root projection keeps existing readers and playback visible after root edits while retaining admitted physical scopes until they close.
@@ -1903,7 +1905,7 @@ verdict for the same hardware.
 | `delivered_dynamic_range` | What the plan actually delivers: `dolby_vision` · `hdr10` · `hlg` · `sdr` |
 | `delivered_dolby_vision_profile` | Omitted when the delivery carries no DV at all — which is not the same as unknown |
 | `delivered_hdr10plus` | What the delivery does with HDR10+ (ST 2094-40) dynamic metadata: `copied` · `carried` · `generated` · `not_carried`. An attribute of an `hdr10` delivery, as the profile is of `dolby_vision`: the grade stays `hdr10`, and a label composes HDR10+ from the two. Omitted when no HDR10+ is involved or a transcode's carriage is known only once its session starts — no answer, never `not_carried`. Shared decisions omit it |
-| `source` | Container, codec, profile, dimensions, bit depth, HDR format, DV profile, bitrate, duration |
+| `source` | Container, codec, profile, dimensions, bit depth, HDR format, DV profile, bitrate, duration. `hdr10plus_authored`: for a Dolby Vision title, whether its HDR10 base carries HDR10+ of its own (an `hdr10` delivery keeps it, reported as `delivered_hdr10plus: copied`); omitted until the server has checked the file's current version, and for non-Dolby-Vision titles, whose `hdr_format` already says HDR10+. Shared decisions omit it |
 | `audio[]`, `subtitles[]` | The selectable tracks |
 | `selection` | Present only when `audio=` or `subtitle=` was sent |
 | `markers[]` | Skippable regions |
@@ -2404,7 +2406,8 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   current, generation-matching `effective_processing` report; they clear with
   it on seek, fallback or replacement. Omitted for non-Dolby-Vision sources. A
   tone-mapped SDR play has no `active` badges, but its `details` still say what
-  the source carries and that none of it reaches an SDR picture.
+  the source carries and that none of it reaches an SDR picture; when processed
+  SDR was declined for the play, those rows also name the decline reason.
   `dv_metadata` (omitted for a non-DV source, and for a processed HDR10 or
   SDR delivery, whose rows ride `effective_processing`) is the Playback info
   `Dolby Vision metadata` row: `{in_file: {levels, cm_version, text},
@@ -4840,6 +4843,7 @@ streaming, and refuses a response signed for the wrong node or nonce.
 | GET | `/_internal/v1/clock` | — (empty exact request) | Signed `{node_id, received_unix_ms, sent_unix_ms}` for four-timestamp clock observation. Any exact committed member, including a learner; unchanged 30 s auth window. The prober captures the exact signed request timestamp and bounded-body receipt before verifying the response; 1 KiB response budget and 2 s peer deadline. The route itself only measures; since 2026-10-04 (#793) the observations it supplies feed the cluster clock guard, which refuses takeover, the expired-session scan, membership changes and readiness only while the Developer switch `cluster.clock_guard_enforced` is on (default off; see OPERATIONS.md). |
 | GET | `/api/v1/internal/cluster/operations-status` | — | This node's own operations status, for the aggregate |
 | GET | `/internal/v1/cluster/features/local` | — (signed exact member read) | This node's own cluster-feature cells and admission, for `/api/v1/cluster/features`. The response is signed; an older node without the route appears `reachable: false` |
+| POST | `/internal/cluster/sharing/node/key` | 1 KiB | Exact-request member-authenticated (401 unsigned otherwise); every other answer is signed. Open on learners and in maintenance. A malformed request is 400 `sharing_handoff_invalid_request` on every node; otherwise nodes without the key answer 404 `sharing_handoff_not_holder`, and each member may make each kind of request once per 20 s (429 `sharing_handoff_rate_limited`). The node holding the saved Tailscale API key acts for the requesting member's own device: `{"op":"join","public_key":<32-byte X25519, base64>}` deletes the member's earlier recorded device and returns `{public_key, sealed}` (a single-use auth key sealed to that key); `{"op":"keep"\|"remove","device":<id>}` disables key expiry for, or deletes, a non-external device named exactly `cinema-<server>-<member>` (409 `sharing_handoff_device_mismatch` otherwise). See [SHARING-OWN-NODE.md](features/SHARING-OWN-NODE.md) |
 | POST | `/api/v1/internal/auth/cache-revocation` | 256 B | Propagates one credential-revocation phase |
 | GET | `/internal/v1/media/snapshot` | — | This node's media-pool snapshot |
 | POST | `/internal/v1/media/offers` | 64 KiB | One placement bid; starts no work |

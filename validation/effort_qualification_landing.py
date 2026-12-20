@@ -10,9 +10,10 @@ that wrote it, and `verify` proves, from the forge alone, that the run:
 * is a successful first-attempt `ci.yml` `workflow_dispatch` on the promotion
   branch at exactly the head being landed;
 * was dispatched with `promotion_pr`, `promotion_head_sha` and
-  `promotion_base_sha` naming this pull request, that head and the `main`
-  `scripts/land` is about to merge into (which `landing._unchanged` re-reads
-  immediately before the merge);
+  `promotion_base_sha` naming this pull request, that head and a `main` the
+  head contains and the `main` `scripts/land` is about to merge into
+  (which `landing._unchanged` re-reads immediately before the merge) also
+  contains;
 * has one successful first-attempt `Main promotion gate` job; and
 * uploaded, from that gate job (its own log names the upload and the archive
   digest), one `effort-qualification-<pr>` archive whose recorded job results
@@ -20,16 +21,22 @@ that wrote it, and `verify` proves, from the forge alone, that the run:
   `qualification.build_receipt` rebuilds exactly from those facts, with the
   workflow ref computed here rather than read from the receipt.
 
-It also requires that `main` is an ancestor of the head, so the merge's tree is
-the tree the run tested. `publish_qualified_main` asks the same questions after
-the merge; this asks them before it, which is where a missing receipt can still
-stop anything.
+A `main` that moved past the qualified base does not void the receipt
+(AGENTS.md, effort rules): `scripts/land` merges the head into it only
+through a conflict-free merge tree, the same test-once rule every ordinary
+pull request lands under. Until 2026-12-20 the qualified base had to *be* the
+live `main` and live `main` had to be in the head, so every landing during the
+2.5-hour qualification voided it (#2734 was voided three times in one
+afternoon). `publish_qualified_main` asks the same questions after the merge;
+this asks them before it, which is where a missing receipt can still stop
+anything.
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import subprocess
 
 from validation import mirror_guard
@@ -41,6 +48,11 @@ WORKFLOW = "ci.yml"
 GATE_JOB = "Main promotion gate"
 RECEIPT_MEMBER = "qualification-receipt.json"
 CREATOR_TASK = "pr_gate"
+
+
+def _ancestor(root: Path, ancestor: str, descendant: str) -> bool:
+    return subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ancestor, descendant],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
 def artifact_name(number: int) -> str:
@@ -79,13 +91,14 @@ def verify(api, number: int, head: str, main: str, root: Path, run_id: int) -> d
     require(event.get("ref") == "refs/heads/" + branch and inputs.get("promotion_pr") == str(number)
             and inputs.get("promotion_head_sha") == head,
             f"run {run_id} was not dispatched for #{number} at {head}")
-    require(inputs.get("promotion_base_sha") == main,
-            f"run {run_id} qualified against main {inputs.get('promotion_base_sha')}, but main is now "
-            f"{main}; a moved main voids the exact-tree receipt: merge main into the effort, "
-            f"request the lane once, and dispatch qualification again")
-    ancestor = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", main, head],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-    require(ancestor, f"main {main} is not an ancestor of {head}; the merge would not be the tested tree")
+    base = inputs.get("promotion_base_sha")
+    require(isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base) is not None,
+            f"run {run_id} names no immutable promotion_base_sha")
+    require(_ancestor(root, base, main),
+            f"run {run_id} qualified against main {base}, which is not in the history of main {main}; "
+            f"merge main into the effort, request the lane once, and dispatch qualification again")
+    require(_ancestor(root, base, head),
+            f"the main {base} run {run_id} qualified against is not an ancestor of {head}")
     jobs = api.pages(f"/actions/runs/{run_id}/jobs")
     gates = [job for job in jobs if job.get("name") == GATE_JOB]
     require(len(gates) == 1 and gates[0].get("status") == "success" and gates[0].get("attempt") == 1
@@ -99,13 +112,13 @@ def verify(api, number: int, head: str, main: str, root: Path, run_id: int) -> d
             and record.get("binding_mode") == "authenticated-manual-promotion",
             f"{artifact_name(number)} of run {run_id} is not an authenticated effort qualification")
     workflow_path = mirror_guard.git_workflow_path(head, ".forgejo/workflows/" + WORKFLOW, root)
-    binding = dict(schema=1, repository=slug, pull_request=number, base_sha=main, head_sha=head,
+    binding = dict(schema=1, repository=slug, pull_request=number, base_sha=base, head_sha=head,
                    base_ref="main", head_ref=branch)
     environment = dict(GITHUB_REPOSITORY=slug, GITHUB_EVENT_NAME="workflow_dispatch",
                        GITHUB_RUN_ID=str(run_id), GITHUB_RUN_ATTEMPT="1", GITHUB_SHA=head,
                        GITHUB_WORKFLOW_REF=f"{slug}/{workflow_path}@refs/heads/{branch}",
                        PLURX_PROMOTION_PR=str(number), PLURX_PROMOTION_HEAD_SHA=head,
-                       PLURX_PROMOTION_BASE_SHA=main, PLURX_PROMOTION_BINDING=json.dumps(binding))
+                       PLURX_PROMOTION_BASE_SHA=base, PLURX_PROMOTION_BINDING=json.dumps(binding))
     # The recorded job results are the forge's own, not the receipt's word.
     surfaces.require_surfaces(jobs, record, run_id, repo_id, owner_id, record.get("retained_unit_evidence"),
                               rust_retainable=True)
@@ -117,6 +130,6 @@ def verify(api, number: int, head: str, main: str, root: Path, run_id: int) -> d
     except qualification.QualificationError as error:
         raise receipts.ReceiptError(f"{artifact_name(number)} of run {run_id}: {error}") from error
     require(record == expected,
-            f"{artifact_name(number)} of run {run_id} does not describe {head} (tree {tree}) against main {main}")
-    return {"run": run_id, "job": gates[0].get("id"), "tree": tree, "base": main, "head": head,
+            f"{artifact_name(number)} of run {run_id} does not describe {head} (tree {tree}) against main {base}")
+    return {"run": run_id, "job": gates[0].get("id"), "tree": tree, "base": base, "main": main, "head": head,
             "url": api.root.split("/api/v1/repos/")[0] + "/" + slug + "/actions/runs/" + str(run_id)}

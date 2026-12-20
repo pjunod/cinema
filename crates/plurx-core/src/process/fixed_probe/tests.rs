@@ -1006,12 +1006,12 @@ fn qualified_probe_identity_refuses_indirect_wrappers() {
     #[cfg(target_os = "linux")]
     assert!(matches!(
         require_direct_probe_executable(&wrapper),
-        Err(DecodeFactError::ProbeIdentity(_))
+        Err(DecodeFactError::ProbeImage(_))
     ));
     #[cfg(target_os = "macos")]
     assert!(matches!(
         require_direct_probe_executable(&wrapper),
-        Err(DecodeFactError::ProbeIdentity(_))
+        Err(DecodeFactError::ProbeImage(_))
     ));
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     assert_eq!(
@@ -1024,13 +1024,13 @@ fn qualified_probe_identity_refuses_indirect_wrappers() {
     #[cfg(target_os = "linux")]
     assert!(matches!(
         require_direct_probe_executable(&current),
-        Err(DecodeFactError::ProbeIdentity(reason))
+        Err(DecodeFactError::ProbeImage(reason))
             if reason.contains("statically linked")
     ));
     #[cfg(target_os = "macos")]
     assert!(matches!(
         require_direct_probe_executable(&current),
-        Err(DecodeFactError::ProbeIdentity(_))
+        Err(DecodeFactError::ProbeImage(_))
     ));
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     assert_eq!(
@@ -1119,7 +1119,7 @@ fn executable_classification_is_bound_to_the_sealed_snapshot() {
     let snapshot = snapshot_executable(&opened).expect("snapshot replacement bytes");
     assert!(matches!(
         require_direct_probe_executable(snapshot.as_file()),
-        Err(DecodeFactError::ProbeIdentity(reason)) if reason.contains("statically linked")
+        Err(DecodeFactError::ProbeImage(reason)) if reason.contains("statically linked")
     ));
 }
 

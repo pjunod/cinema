@@ -17,11 +17,12 @@ Two entry points share one definition of a landing message:
   message the retired merge train used; then reads the landed commit back.
   It never asks the head to contain current `main`: the gate qualifies the head,
   a clean merge of it lands, and a moved `main` is only reported, never a reason
-  to re-merge or rerun (AGENTS.md "Landing on main"). Only the exact-tree
-  proofs bind the current `main`: `--source-gate-run` for an ordinary pull
-  request, and `--qualification-run`, which an `effort/` or
-  `integration/*-into-main` promotion must name (its `ci.yml`
-  `effort-qualification-<pr>` receipt, `validation.effort_qualification_landing`).
+  to re-merge or rerun (AGENTS.md "Landing on main"). Only `--source-gate-run`,
+  an ordinary pull request's exact-tree proof, binds the current `main`.
+  `--qualification-run`, which an `effort/` or `integration/*-into-main`
+  promotion must name (its `ci.yml` `effort-qualification-<pr>` receipt,
+  `validation.effort_qualification_landing`), binds the head and a qualified
+  base that current `main` contains; a later `main` needs no new run.
 * `python3 -m validation.landing check` runs on every push to `main`
   (`.forgejo/workflows/landing-check.yml`) and fails, naming the pull request,
   when a landing lacks the lines its description carries. It is the same
@@ -555,13 +556,13 @@ def promotion_branch(pull: dict) -> str | None:
 def require_qualified(forge, pull: dict, number: int, head: str, main: str, root: Path,
                       qualification_run: int | None, untested: str | None,
                       say: Callable[[str], None]) -> bool:
-    """Refuse an effort promotion with no exact-tree qualification receipt for `main`.
+    """Refuse an effort promotion with no qualification receipt that `main` contains.
 
     True when `untested` (the owner's order) is what let it through. An effort
     or `integration/*-into-main` head merges only after its `ci.yml`
-    qualification wrote `effort-qualification-<pr>` for this head and this
-    `main` (AGENTS.md, effort rules; DEVELOPMENT_PIPELINE.md §5); the fast
-    lane's gate alone is not enough.
+    qualification wrote `effort-qualification-<pr>` for this head against a
+    base this `main` contains (AGENTS.md, effort rules; DEVELOPMENT_PIPELINE.md
+    §5); the fast lane's gate alone is not enough.
     """
 
     branch = promotion_branch(pull)
@@ -574,11 +575,12 @@ def require_qualified(forge, pull: dict, number: int, head: str, main: str, root
     if qualification_run is not None:
         proof = forge.effort_qualification(number, head, main, root, qualification_run)
         say(f"Verified ci / effort qualification: run {proof['run']}, '{GATE_JOB}' job {proof['job']}, "
-            f"tree {proof['tree'][:12]} against {TARGET} {main[:9]}, {proof['url']}")
+            f"tree {proof['tree'][:12]} against {TARGET} {str(proof.get('base') or main)[:9]}, landing on "
+            f"{TARGET} {main[:9]}, {proof['url']}")
         return False
     missing = (f"#{number} is the effort promotion {branch} and names no qualification receipt: it lands "
                f"only with the ci.yml effort-qualification-{number} receipt bound to head {head[:9]} and "
-               f"{TARGET} {main[:9]}")
+               f"a {TARGET} that {TARGET} {main[:9]} contains")
     if untested:
         say(f"WARNING: LANDING AN UNQUALIFIED EFFORT PROMOTION. {missing}.")
         say(f"WARNING: accepted with --accept-untested: {untested}")
@@ -826,8 +828,10 @@ def land(forge, number: int, head: str, root: Path = REPO_ROOT, *,
     try:
         fetch_commit(sha)
         if source_gate_run is not None or qualification_run is not None:
-            # An exact-tree proof binds both parents; main moving in the instant
-            # after `_unchanged` would make this a merge nobody qualified.
+            # The proof was checked against this main (`--source-gate-run`
+            # exactly, `--qualification-run` as containing its qualified base);
+            # main moving in the instant after `_unchanged` would make this a
+            # merge nobody checked.
             parents = _git(root, "show", "-s", "--format=%P", sha).split()
             if parents != [main_sha, head]:
                 wrong.append(f"its parents are {' '.join(parents) or 'unreadable'}, not the qualified "

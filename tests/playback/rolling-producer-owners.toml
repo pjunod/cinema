@@ -3221,7 +3221,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-admission/src/request_helpers.rs" = 2
 "crates/plurxd-admission/src/waitpool.rs" = 1
 "crates/plurxd-app/src/backup.rs" = 1
-"crates/plurxd-app/src/job_manager.rs" = 26
+# job_manager.rs 26 -> 27 (#2710 authored HDR10+): run_due_jobs spawns the
+# catalogue:hdr10plus-authored walk beside the HDR10+ frame walk; it runs under
+# the same JobManager lifetime and holds its own walk lease. No process.
+"crates/plurxd-app/src/job_manager.rs" = 27
 "crates/plurxd-app/src/library_search.rs" = 6
 "crates/plurxd-app/src/library_search/semantic.rs" = 3
 "crates/plurxd-app/src/library_search/semantic_work.rs" = 1
@@ -3402,7 +3405,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/media_sessions/tests.rs" = 11
 "crates/plurxd-media-core/src/offline.rs" = 8
 "crates/plurxd-media-core/src/pgs_overlay.rs" = 7
-"crates/plurxd-media-core/src/pipeprobe/census.rs" = 5
+"crates/plurxd-media-core/src/pipeprobe/census.rs" = 6
 "crates/plurxd-media-core/src/prodrun/owned.rs" = 2
 "crates/plurxd-media-core/src/prodrun/owned/tests.rs" = 1
 "crates/plurxd-media-core/src/prodrun/physical/tests.rs" = 1
@@ -4455,6 +4458,11 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # catalogue job (`catalogue:hdr10plus-frames`) with a node-local cursor, the
 # scanner's owned bounded frame read, and the lease released before return;
 # no producer and no timer.
+# DV packet-sample backfill (E-5738724726): +1 production, the Dolby Vision
+# packet-sample walk spawned beside the HDR10+ walk from the same maintenance
+# block. The same shape: a leased catalogue job (`catalogue:dv-packet-sample`)
+# with a node-local cursor, the scanner's owned bounded first-frame read and
+# packet sample, and the lease released before return; no producer, no timer.
 # K-04 browse authority bar (50ffc340e): +1 test-only, in
 # http::browse::tests::browse_routes_k04_bar. It spawns the replication
 # monitor's passive metrics sampler, the daemon's own bounded-read proof
@@ -5176,6 +5184,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # removes the driver obligation; the test bounds it with its own deadline. It
 # decides nothing and owns no task, timer task or process.
 # chunk_01.rs 8 -> 18 (#2393 terminal producer verdict): deadlines and polling sleeps in the verdict tests. Test-only; no production timer.
+# hls/preparation.rs 13 -> 14 (Safari prepared FEL decoder identity): one tokio::time::timeout
+# bounds the preparation gate's accepted-capabilities read by the existing PREPARATION_STORE_BUDGET
+# before staging. A timeout stages as before; it owns no task, timer task, retry or process.
 # Viewer AI subtitle quick wins (#2721): worker.rs extracts the existing loop wait into idle(), whose new wake test adds a test-only deadline (+1); subtitle_translation_tests.rs +1 test-only 5 ms sleep in the cue-lease reuse test. No production timer, task or process: http/subtitle_translation_tests.rs 1 -> 2, subtitle_translation_app/worker.rs 1 -> 2.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
@@ -5282,7 +5293,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/hls/playlist.rs" = 2
 # The private Android owner lookup, poll and fill share the prime deadline.
 # Cancelling the current preparation drops the bounded wait.
-"crates/plurxd-http/src/http/hls/preparation.rs" = 14
+"crates/plurxd-http/src/http/hls/preparation.rs" = 15
 "crates/plurxd-http/src/http/hls/prepared_link.rs" = 2
 "crates/plurxd-http/src/http/hls/processed_upgrade.rs" = 3
 "crates/plurxd-http/src/http/hls/processed_upgrade_qualification.rs" = 2
@@ -5417,9 +5428,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/dv_runtime.rs" = 8
 "crates/plurxd-media-core/src/dv_segment.rs" = 15
 "crates/plurxd-media-core/src/dv_segment/window_run.rs" = 13
-"crates/plurxd-media-core/src/ffmpeg.rs" = 11
+"crates/plurxd-media-core/src/ffmpeg.rs" = 12
 "crates/plurxd-media-core/src/ffmpeg/linux_dolby.rs" = 1
-"crates/plurxd-media-core/src/ffmpeg/tests.rs" = 18
+"crates/plurxd-media-core/src/ffmpeg/tests.rs" = 22
 "crates/plurxd-media-core/src/fontenv_tests.rs" = 6
 "crates/plurxd-media-core/src/fragindex.rs" = 7
 "crates/plurxd-media-core/src/fragindex/refit_acceptance_tests.rs" = 1
@@ -5428,7 +5439,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/fragment_index_cluster.rs" = 2
 "crates/plurxd-media-core/src/fragment_index_cluster/tests/legacy_opener.rs" = 3
 "crates/plurxd-media-core/src/fragment_index_cluster/tests/timed_opener.rs" = 5
-"crates/plurxd-media-core/src/hdr10plus_generation.rs" = 1
 "crates/plurxd-media-core/src/hdr10plus_rolling.rs" = 2
 "crates/plurxd-media-core/src/hevc_census.rs" = 2
 "crates/plurxd-media-core/src/live_tv.rs" = 42
@@ -5454,7 +5464,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/media_sessions/tests.rs" = 8
 "crates/plurxd-media-core/src/offline.rs" = 16
 "crates/plurxd-media-core/src/pgs_overlay.rs" = 8
-"crates/plurxd-media-core/src/pipeprobe/census.rs" = 12
+"crates/plurxd-media-core/src/pipeprobe/census.rs" = 17
 "crates/plurxd-media-core/src/prodrun.rs" = 8
 "crates/plurxd-media-core/src/prodrun/owned/tests.rs" = 2
 "crates/plurxd-media-core/src/prodrun/physical/tests.rs" = 3
@@ -5466,7 +5476,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/source_fence.rs" = 1
 "crates/plurxd-media-core/src/source_input.rs" = 2
 "crates/plurxd-media-core/src/source_input/tests.rs" = 14
-"crates/plurxd-media-core/src/source_probe.rs" = 17
+"crates/plurxd-media-core/src/source_probe.rs" = 18
 "crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 21
 "crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 2
 "crates/plurxd-media-core/src/source_probe/refit_work_tests.rs" = 6
@@ -5554,6 +5564,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/copy_preparation.rs" = 1
 "crates/plurxd-media-core/src/vod/driver.rs" = 6
 "crates/plurxd-media-core/src/vod/finite_finalizer.rs" = 4
+# Indexed AVC routing (#2699): one timeout_at bounds the copy executable and
+# engine capture by the request's own admission deadline; expiry routes the
+# request legacy. Awaited inline by the request, no task or retry.
+"crates/plurxd-media-core/src/vod/finite_indexed.rs" = 1
 "crates/plurxd-media-core/src/vod/finite_software.rs" = 15
 # Opening the prepared soundtrack shares the request deadline.
 "crates/plurxd-media-core/src/vod/generation.rs" = 4
@@ -7949,7 +7963,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/fragindex.rs" = 3
 "crates/plurxd-media-core/src/fragindex/refit_acceptance_tests.rs" = 1
 "crates/plurxd-media-core/src/fragindex/tests.rs" = 12
-"crates/plurxd-media-core/src/hdr10plus_generation.rs" = 3
+"crates/plurxd-media-core/src/hdr10plus_generation.rs" = 6
 "crates/plurxd-media-core/src/hdr10plus_rolling.rs" = 1
 "crates/plurxd-media-core/src/hevc_census.rs" = 7
 "crates/plurxd-media-core/src/live_tv.rs" = 2
@@ -7963,6 +7977,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/media_pool.rs" = 3
 "crates/plurxd-media-core/src/panics.rs" = 1
 "crates/plurxd-media-core/src/pgs_overlay.rs" = 6
+"crates/plurxd-media-core/src/pipeprobe/census.rs" = 1
 "crates/plurxd-media-core/src/prodrun.rs" = 3
 "crates/plurxd-media-core/src/scratch_put.rs" = 2
 "crates/plurxd-media-core/src/source_input/tests.rs" = 1
@@ -9156,7 +9171,7 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurx-core/src/process/mod.rs" = 5
 "crates/plurx-core/src/process/observation.rs" = 2
 "crates/plurx-core/src/process/priority.rs" = 10
-"crates/plurx-core/src/process/reaped.rs" = 6
+"crates/plurx-core/src/process/reaped.rs" = 8
 "crates/plurx-core/src/process/spawn_faults.rs" = 4
 "crates/plurx-core/src/scan/probe.rs" = 2
 "crates/plurxd-admission/src/admission.rs" = 3
@@ -9641,7 +9656,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 1
 "crates/plurx-core/src/process/mod.rs" = 5
 "crates/plurx-core/src/process/priority.rs" = 4
-"crates/plurx-core/src/process/reaped.rs" = 2
+"crates/plurx-core/src/process/reaped.rs" = 3
 "crates/plurx-core/src/scan/probe.rs" = 1
 "crates/plurxd-admission/src/waitpool.rs" = 2
 "crates/plurxd-http/src/background_jobs/daemon_tests.rs" = 1
@@ -9661,6 +9676,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurxd-media-core/src/macos_video.rs" = 1
 "crates/plurxd-media-core/src/media_sessions.rs" = 1
 "crates/plurxd-media-core/src/media_sessions/tests.rs" = 1
+"crates/plurxd-media-core/src/pipeprobe/census.rs" = 1
 "crates/plurxd-media-core/src/prodrun.rs" = 1
 "crates/plurxd-media-core/src/prodrun/physical.rs" = 2
 "crates/plurxd-media-core/src/producer_spawn.rs" = 1
@@ -9892,6 +9908,7 @@ pattern = "kill_on_drop\\s*\\("
 "crates/plurxd-media-core/src/live_tv/videotoolbox_tests.rs" = 1
 "crates/plurxd-media-core/src/media_pool.rs" = 1
 "crates/plurxd-media-core/src/pgs_overlay.rs" = 1
+"crates/plurxd-media-core/src/pipeprobe/census.rs" = 1
 "crates/plurxd-media-core/src/prodrun.rs" = 2
 "crates/plurxd-media-core/src/source_input/tests.rs" = 1
 "crates/plurxd-media-core/src/source_probe/dv_refit.rs" = 2
