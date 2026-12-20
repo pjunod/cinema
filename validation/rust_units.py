@@ -402,10 +402,23 @@ def devcheck_features(crates, named, excluded=()):
     `--features plurxd/cluster` is refused unless plurxd is selected, so a
     targeted check names, for each crate it selects, the crate's own features
     the lane's build turns on (plurxd-media-core/cluster, plurx-core/hiqlite-store,
-    plurx-core/fixtures, ...); Cargo carries each down to its dependencies.
+    plurx-core/fixtures, ...), and those of each member it depends on directly
+    (`dep/feature`, by its dependency key). A crate's own features reach only the
+    dependencies they forward to: plurxd-media, plurx-support and plurx-compat-plex
+    have no cluster feature, and without `plurx-core/hiqlite-store` their tests
+    would build plurx-core without the lane's store. Members further down get what
+    those forward, as in the lane. Build-dependencies are left alone: a
+    command-line `dep/feature` does not reach a host-built copy alone.
     """
     on = activated_features(crates, excluded=excluded)
-    return [f"{crate}/{feature}" for crate in named for feature in sorted(on.get(crate, ()))]
+    values = set()
+    for crate in named:
+        values.update(f"{crate}/{feature}" for feature in on.get(crate, ()))
+        direct = crates[crate].deps["normal"] | crates[crate].deps["dev"]
+        for key, member in crates[crate].aliases.items():
+            if member in direct:
+                values.update(f"{key}/{feature}" for feature in on.get(member, ()))
+    return sorted(values)
 
 
 def reverse_dependents(crates, name):
