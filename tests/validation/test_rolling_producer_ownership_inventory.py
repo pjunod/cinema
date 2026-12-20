@@ -596,6 +596,37 @@ class RollingProducerOwnershipInventoryTest(unittest.TestCase):
                     "ownership review and allowlist update",
                 )
 
+    def test_workspace_wide_shapes_have_reviewed_counts(self) -> None:
+        """Rows scanned over every Rust file under crates/, not module_roots."""
+
+        rows = self.catalog["workspace_structures"]
+        self.assertEqual({"raw-job-spawn"}, {row["id"] for row in rows})
+        crates = ROOT / "crates"
+        texts = {
+            self.relative(path): rust_structural_source(path.read_text(encoding="utf-8"))
+            for path in sorted(crates.rglob("*.rs"))
+        }
+        for row in rows:
+            with self.subTest(workspace_structure=row["id"]):
+                self.assertEqual({"id", "pattern", "must_catch", "occurrences"}, set(row))
+                self.assert_occurrence_table(row)
+                try:
+                    pattern = re.compile(row["pattern"])
+                except re.error as error:
+                    self.fail(f"invalid workspace pattern for {row['id']}: {error}")
+                self.assertTrue(row["must_catch"])
+                for source in row["must_catch"]:
+                    self.assertIsNotNone(
+                        pattern.search(rust_structural_source(source)),
+                        f"{row['id']} no longer catches {source!r}",
+                    )
+                self.assert_file_counts(
+                    row,
+                    self.count_by_file(pattern, texts),
+                    "every Rust file under crates/",
+                    "a new raw job spawn needs a reaping owner and a reviewed count change",
+                )
+
     def reviewed_containment_starts(self, pattern: re.Pattern) -> dict[str, int]:
         """Reviewed fixture and launch starts, per repository-relative file."""
         path = ROOT / "crates/plurx-core/src/process/contained_launch.rs"

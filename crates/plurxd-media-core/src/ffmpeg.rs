@@ -1129,15 +1129,15 @@ async fn held_source_packet_probe(
         }
         return Ok(output.stdout);
     }
-    let (mut child, _child_job) = crate::process_control::spawn_job_owned(
+    let mut child = plurx_core::process::spawn_job_reaped(
         &mut command,
         crate::process_control::ChildWork::background("fragment index packet probe"),
     )
     .map_err(|error| HeldPacketProbeError::Process(format!("spawning packet probe: {error}")))?;
-    let stdout = child.stdout.take().ok_or_else(|| {
+    let stdout = child.take_stdout().ok_or_else(|| {
         HeldPacketProbeError::Process("packet probe started without stdout".to_owned())
     })?;
-    let stderr = child.stderr.take().ok_or_else(|| {
+    let stderr = child.take_stderr().ok_or_else(|| {
         HeldPacketProbeError::Process("packet probe started without stderr".to_owned())
     })?;
     let collect = async {
@@ -1159,8 +1159,8 @@ async fn held_source_packet_probe(
         Err(_) => Err(HeldPacketProbeError::Timeout),
     };
     if result.is_err() {
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+        // A child still unreaped after this is left to the reaper.
+        let _ = tokio::time::timeout(Duration::from_secs(1), child.kill()).await;
     }
     #[cfg(windows)]
     {
@@ -3199,21 +3199,19 @@ async fn capture(
                 .map_err(|error| CaptureStop::Failed(error.to_string()))?
         })
     };
-    let (mut child, _child_job) = match &manifest {
+    let mut child = match &manifest {
         Some(manifest) => crate::producer_spawn::with_manifest(manifest, &mut command, |command| {
-            crate::process_control::spawn_job_owned(command, work)
+            plurx_core::process::spawn_job_reaped(command, work)
         }),
-        None => crate::process_control::spawn_job_owned(&mut command, work),
+        None => plurx_core::process::spawn_job_reaped(&mut command, work),
     }
     .map_err(|error| CaptureStop::Failed(error.to_string()))?;
     drop((command, manifest));
     let stdout = child
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| CaptureStop::Failed(format!("{label} has no stdout")))?;
     let stderr = child
-        .stderr
-        .take()
+        .take_stderr()
         .ok_or_else(|| CaptureStop::Failed(format!("{label} has no stderr")))?;
     // Bytes the child has written on either pipe: its progress.
     let delivered = std::sync::atomic::AtomicU64::new(0);
@@ -3245,9 +3243,8 @@ async fn capture(
             () = async { match cancel { Some(token) => token.cancelled().await, None => std::future::pending().await } } => CaptureStop::Failed(format!("{label} cancelled")),
         }
     };
-    let _ = child.start_kill();
     // Keep the caller's admission alive until the child is reaped.
-    child.wait().await.map_err(|error| {
+    child.kill().await.map_err(|error| {
         CaptureStop::Failed(format!(
             "{}; waiting for child: {error}",
             stopped.clone().into_message()
