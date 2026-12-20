@@ -263,6 +263,11 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # authenticate_observed refuses both, so a continuation never inherits one. The inputs
 # file changes only its comment; rust-units.yml only one summary line. No archive, shard, verdict
 # or merge-base command, filter, image, bound or outcome schema changes.
+# rust-units.yml re-reviewed for the merge-base listing's features: the merge-base check
+# reads `plurxd/cluster` from the checked-out merge-base's plurxd manifest once and gives
+# `cargo nextest list` the same feature arguments as `cargo nextest run`, which already had
+# them; a merge-base with no `cluster` feature gets none. No select, plan, shard, verdict,
+# report or archive step, command, filter, image or bound changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  # main-fast-lane.yml and rust-units.yml re-reviewed for the light class: their container
  # jobs that ran on `general` (preflight, paperwork, scope, structure, web_compile, the
@@ -277,7 +282,7 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # nonempty plan supplies the original shard list and runner steps.
  # The verdict job also publishes the new plurx-object-render crate's receipt, like every
  # other unit crate's. No other step changed.
- '.github/workflows/rust-units.yml': 'f4516e94f44ccc834b8f0126d424aba3531b23846989ab9869a260fc31a4d0d8',
+ '.github/workflows/rust-units.yml': '0f9926c71f7030797eca9c821c230afb975b47114e097330c616e666beb4cd3f',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
