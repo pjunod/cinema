@@ -667,19 +667,31 @@ class CatalogCase(unittest.TestCase):
             "tests/operations/test_plurxd_variant.py",
             "tests/operations/test_docs_index.py",
         )))
-        # Files Rust reads keep the lane, found from the sources themselves.
-        read = ci_scope.rust_read_paths()
+        # Files Rust reads keep the lane, found by the Rust unit selector's scanner.
+        read, tooling = ci_scope.rust_inputs()
         self.assertIn("scripts/mkpgs", read)
         self.assertIn("scripts/ffmpeg-support-matrix.json", read)
-        for path in sorted(read):
+        for path in sorted(
+            item for item in read
+            if matches(item, ci_scope.HELPER_TREES) and (ROOT / item).is_file()
+        ):
             with self.subTest(path=path):
                 self.assertTrue(needs_rust_gate((path,)))
         # So do the cargo jobs' own scripts, and anything outside the helper trees.
-        for path in ci_scope.RUST_GATE_TOOLING + ("crates/plurxd/src/main.rs", "validation/runner.py"):
+        for path in (
+            "scripts/ci-cargo-cache-prepare",  # unit selector harness
+            "scripts/ci-require-disk",
+            *ci_scope.RUST_GATE_ONLY_TOOLING,
+            "crates/plurxd/src/main.rs",
+            "validation/runner.py",
+        ):
             with self.subTest(path=path):
                 self.assertTrue(needs_rust_gate(("scripts/plurxd-variant", path)))
-        # Fail open: an unscannable tree exempts nothing.
-        with mock.patch.object(ci_scope, "rust_read_paths", return_value=None):
+        # A helper path gone from HEAD (deleted, or a rename's old side, which
+        # changed_paths reports with --no-renames) may still be named by Rust.
+        self.assertTrue(needs_rust_gate(("scripts/no-longer-here",)))
+        # Fail open: an unreadable tree exempts nothing.
+        with mock.patch.object(ci_scope, "rust_inputs", return_value=None):
             self.assertTrue(needs_rust_gate(("scripts/plurxd-variant",)))
 
     def test_rust_gate_tooling_names_every_script_the_cargo_jobs_run(self):
@@ -717,8 +729,8 @@ class CatalogCase(unittest.TestCase):
             if name in targets:
                 return
             targets.add(name)
-            rule = re.search(rf"^{re.escape(name)}:(?!=)([^\n]*)\n((?:\t[^\n]*\n)*)", makefile, re.M)
-            if rule:
+            # A target can have several `name:` lines (a wrapper, then the rule).
+            for rule in re.finditer(rf"^{re.escape(name)}:(?!=)([^\n]*)\n((?:\t[^\n]*\n)*)", makefile, re.M):
                 for dependency in rule.group(1).split("#")[0].split():
                     if re.fullmatch(r"[a-z][a-z0-9-]+", dependency):
                         walk_target(dependency)
@@ -745,7 +757,11 @@ class CatalogCase(unittest.TestCase):
             and not matches(path, ci_scope.RUST_EXEMPT_PATHS)
             and path not in mentioned_not_run
         )
-        self.assertEqual(missing, [], "add these to RUST_GATE_TOOLING in validation/ci_scope.py")
+        self.assertEqual(
+            missing, [],
+            "add these to the unit selector's harness (validation/rust-unit-inputs.toml) "
+            "or, if only the Clippy gate runs them, RUST_GATE_ONLY_TOOLING in validation/ci_scope.py",
+        )
         for path in mentioned_not_run:
             with self.subTest(stale_note=path):
                 self.assertIn(path, found, "drop this note: nothing names it any more")
