@@ -26,6 +26,24 @@ from .title_controls import TitleControls
 from .title_choices import embedded_ids
 
 PROTOCOL = "plurx-playback-control-v1"
+# The create "not yet" ladder every plurx client shares
+# (docs/clients/PLAYBACK-SURFACE-CONTRACT.md §3.3, `create_503_not_yet`;
+# the web's CREATE_RETRY, Apple's and Android's CreateRetry). A 503 with one
+# of these codes means "this server cannot start it yet", such as a rolling
+# copy waiting for the previous producer's capacity to come back: re-post
+# the same request after each step, never past the deadline from the first
+# attempt. tests/test_launcher.py checks these against the contract fixture.
+CREATE_RETRY_BACKOFF_MS = (1_000, 2_000, 4_000)
+CREATE_RETRY_DEADLINE_MS = 60_000
+CREATE_NOT_YET_CODES = frozenset({
+    "startup_timeout",
+    "media_owner_transition",
+    "vod_index_pending",
+    "vod_engine_unattested",
+    "transcode_capacity_pending",
+    "media_session_overloaded",
+    "quality_catalog_unavailable",
+})
 # How close to the end of what a growing session has produced a seek may land
 # before mpv would stall waiting for the encoder.
 SEEK_MARGIN_MS = 2000
@@ -256,6 +274,24 @@ class Playback:
             raise ServerStop("Signed out of plurx: playback stopped")
         return status, payload
 
+    def _create(self, url, body):
+        """POST a session create, retrying the shared "not yet" answers."""
+        first = self.clock()
+        for attempt in range(len(CREATE_RETRY_BACKOFF_MS) + 1):
+            status, created = self._call("POST", url, body)
+            code = created.get("code") if isinstance(created, dict) else None
+            if status != 503 or code not in CREATE_NOT_YET_CODES or attempt == len(CREATE_RETRY_BACKOFF_MS):
+                return status, created
+            spent_ms = max(0.0, self.clock() - first) * 1000
+            delay_ms = CREATE_RETRY_BACKOFF_MS[attempt]
+            # Absolute from the first attempt: a retry that could only start
+            # past the deadline is not scheduled.
+            if spent_ms + delay_ms >= CREATE_RETRY_DEADLINE_MS:
+                return status, created
+            self.log(f"the server cannot start the stream yet ({code}); retrying in {delay_ms // 1000} s")
+            self.sleep(delay_ms / 1000)
+        return status, created
+
     def apply_audio_route(self, route):
         """Set mpv's driver and local codec policy, remembering each after acknowledgment."""
         driver = audio_driver_for(route, self.pipewire_output)
@@ -425,7 +461,7 @@ class Playback:
             url = self.delivery.get("sessions_url")
             muxed_codec = self.muxed_source_audio_codec()
             if muxed_codec:
-                status, created = self._call("POST", url, {**body, "audio": self.audio, "split_audio": False})
+                status, created = self._create(url, {**body, "audio": self.audio, "split_audio": False})
                 if status in (200, 201) and isinstance(created, dict) and created.get("session_id"):
                     delivery = created.get("delivered_audio")
                     action = delivery.get("action") if isinstance(delivery, dict) else None
@@ -438,13 +474,13 @@ class Playback:
                 elif status not in (400, 422):
                     raise PlaybackError(f"plurx could not start the stream: {error_text(created, f'HTTP {status}')}")
                 body["request_id"] = str(uuid.uuid4())
-            status, created = self._call("POST", url, body)
+            status, created = self._create(url, body)
             if status == 422 and self.burn is not None and not self.changing:
                 self.burn = None
                 body.pop("subtitle_burn")
                 body["request_id"] = str(uuid.uuid4())
                 self.notice = "This image subtitle cannot be burned into HDR; playing without it"
-                status, created = self._call("POST", url, body)
+                status, created = self._create(url, body)
         except ApiError as error:
             raise PlaybackError(f"Could not start the stream: {error}") from None
         if status not in (200, 201) or not isinstance(created, dict) \

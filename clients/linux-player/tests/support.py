@@ -191,9 +191,11 @@ class FakePlurx:
             return 200, json.loads(payload)
         if path == f"/api/v1/files/{self.current_file_id}/hls/sessions" and method == "POST":
             if self.create_status:
+                # An entry is a status, or (status, code) for a typed refusal.
                 status = self.create_status.pop(0)
+                status, code = status if isinstance(status, tuple) else (status, "hdr_subtitle_burn_refused")
                 if status != 200:
-                    return status, {"code": "hdr_subtitle_burn_refused", "message": "refused"}
+                    return status, {"code": code, "message": "refused"}
             n = len(self.sessions) + 1
             sid = f"00000000-0000-4000-8000-{n:012d}"
             created = {"session_id": sid, "playlist_url": f"/api/v1/hls/{sid}/index.m3u8",

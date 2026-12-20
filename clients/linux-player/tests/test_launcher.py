@@ -6,6 +6,7 @@ exact: the fake server stamps every request with the virtual time.
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -433,6 +434,71 @@ class Delivery(LauncherCase):
         self.assertNotIn("subtitle_burn", creates[1]["body"])
         self.assertIn(["show-text", "This image subtitle cannot be burned into HDR; playing without it", 4000],
                       self.mpv.commands())
+
+
+class CreateNotYet(LauncherCase):
+    """A 503 "not yet" create takes the ladder every plurx client shares."""
+
+    PENDING = (503, "transcode_capacity_pending")
+
+    def creates(self):
+        return self.server.calls("POST", f"/api/v1/files/{FILE_ID}/hls/sessions")
+
+    def test_a_busy_node_is_retried_with_the_same_request_until_it_admits(self):
+        # The previous rolling copy's producer is still releasing: the server
+        # answers 503 transcode_capacity_pending with Retry-After.
+        self.server.create_status = [self.PENDING, self.PENDING, 200]
+        self.close_at(12)
+        self.assertEqual(self.run_launcher(), 0)
+        creates = self.creates()
+        self.assertEqual(len(creates), 3)
+        self.assertEqual(len({r["body"]["request_id"] for r in creates}), 1, "one request identity")
+        self.assertEqual([round(b["at"] - a["at"]) for a, b in zip(creates, creates[1:])], [1, 2])
+        self.assertEqual(self.errors, [])
+        self.assertEqual(len(self.server.sessions), 1)
+
+    def test_the_ladder_is_spent_after_its_third_retry(self):
+        self.server.create_status = [self.PENDING] * 5
+        self.close_at(30)
+        self.assertEqual(self.run_launcher(), launcher_module.EXIT_PLAYBACK)
+        self.assertEqual(len(self.creates()), 4)
+        shown = [c[1] for c in self.mpv.commands() if c[:1] == ["show-text"]]
+        self.assertTrue(any("could not start the stream" in text for text in shown), shown)
+
+    def test_a_503_that_is_not_a_not_yet_code_is_not_retried(self):
+        self.server.create_status = [(503, "media_tools_unavailable")]
+        self.close_at(10)
+        self.assertEqual(self.run_launcher(), launcher_module.EXIT_PLAYBACK)
+        self.assertEqual(len(self.creates()), 1)
+
+    def test_the_ladder_matches_the_contract_and_the_other_clients(self):
+        root = os.path.join(os.path.dirname(__file__), "..", "..", "..")
+        with open(os.path.join(root, "tests", "playback", "playback-surface-contract.json"), encoding="utf-8") as f:
+            contract = json.load(f)
+        rows = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                if node.get("id") == "create_503_not_yet" and "codes" in node:
+                    rows.append(node)
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    walk(value)
+
+        walk(contract)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(playback_module.CREATE_NOT_YET_CODES, frozenset(rows[0]["codes"]))
+        with open(os.path.join(root, "crates", "plurxd", "src", "web", "playback-policy.js"), encoding="utf-8") as f:
+            web = f.read()
+        backoff = re.search(r"backoff_ms: Object\.freeze\(\[([^\]]*)\]\)", web)
+        deadline = re.search(r"deadline_ms: ([\d_]+)", web)
+        self.assertIsNotNone(backoff)
+        self.assertIsNotNone(deadline)
+        self.assertEqual(tuple(int(v.replace("_", "")) for v in re.findall(r"\d[\d_]*", backoff.group(1))),
+                         playback_module.CREATE_RETRY_BACKOFF_MS)
+        self.assertEqual(int(deadline.group(1).replace("_", "")), playback_module.CREATE_RETRY_DEADLINE_MS)
 
 
 class PolicyDefaults(LauncherCase):
