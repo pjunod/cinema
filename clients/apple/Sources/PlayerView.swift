@@ -983,6 +983,8 @@ struct PlayerView: View {
                 pictureInPicture: pictureInPicture,
                 pgsOverlay: controller.pgsOverlayWindow,
                 captionWindow: controller.progressiveCaptions.window,
+                captionHint: controller.captionHintSource,
+                captionPlacementChanged: { controller.noteCaptionPlacement($0) },
                 allowsAutomaticPictureInPicture: !controller.progressiveCaptionOutputSelected,
                 allowsPictureInPicture: PlayerSurface.shouldAllowPictureInPicture(
                     isTearingDown: lifecycle.isTearingDown,
@@ -4310,7 +4312,8 @@ struct SharedPlayerSessionView: View {
         ZStack(alignment: .bottom) {
             Color.black.ignoresSafeArea()
             PlayerSurface(player: controller.player, pictureInPicture: sharedPictureInPicture,
-                          pgsOverlay: nil, captionWindow: controller.captions.window, allowsPictureInPicture: false).ignoresSafeArea()
+                          pgsOverlay: nil, captionWindow: controller.captions.window,
+                          captionHint: controller.captionHintSource, allowsPictureInPicture: false).ignoresSafeArea()
             #if os(tvOS)
             if !sharedChromeVisible && controller.failure == nil {
                 PlayerRevealSurface(state: sharedInputState, apply: applySharedInput, identifier: "shared-player-reveal")

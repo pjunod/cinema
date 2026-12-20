@@ -43,6 +43,10 @@ final class SharedCaptionReadSession: ObservableObject {
     private var context: PlaybackFileContext?
     private var audio: Int?
     private var clock: (() -> Int)?
+    /// The source time at item zero: the session's media origin. Cue times
+    /// and the Level 5 timeline are on the source timeline, so the window
+    /// maps them with it rather than assuming the stream starts at zero.
+    private var base: (() -> Int)?
     private var currentOwner: (() -> Bool)?
     private var generation = 0, windowGeneration = 0, renderRevision = 0
     private var loop: Task<Void,Never>?, refreshTask: Task<Void,Never>?, leaseExpiry: Task<Void,Never>?
@@ -55,11 +59,11 @@ final class SharedCaptionReadSession: ObservableObject {
     private var decoder: JSONDecoder { let value=JSONDecoder();value.keyDecodingStrategy = .convertFromSnakeCase;return value }
     var eligibleAssets: [SharedCaptionAsset] { assets.filter { $0.audioIndex == audio } }
 
-    func configure(client: SharedDecisionClient,context: PlaybackFileContext,audio: Int?,clock: @escaping () -> Int,current: @escaping () -> Bool) {
+    func configure(client: SharedDecisionClient,context: PlaybackFileContext,audio: Int?,clock: @escaping () -> Int,base: @escaping () -> Int = { 0 },current: @escaping () -> Bool) {
         if self.context?.sourceKey == context.sourceKey,self.audio == audio {
-            self.clock=clock;self.currentOwner=current;publish();return
+            self.clock=clock;self.base=base;self.currentOwner=current;publish();return
         }
-        retire();self.client=client;self.context=context;self.audio=audio;self.clock=clock;self.currentOwner=current
+        retire();self.client=client;self.context=context;self.audio=audio;self.clock=clock;self.base=base;self.currentOwner=current
         let captured=generation
         loop=Task { [weak self] in
             while let self,self.current(captured),self.selected == nil,!self.catalogLoaded {
@@ -103,7 +107,7 @@ final class SharedCaptionReadSession: ObservableObject {
         }
     }
     func deselect() { leaseExpiry?.cancel();leaseExpiry=nil;windowGeneration+=1;loop?.cancel();loop=nil;refreshTask?.cancel();refreshTask=nil;selected=nil;window=nil;cache=[:];cues=[];manifestRevision="0";requestedPosition=nil }
-    func retire() { generation+=1;deselect();client=nil;context=nil;audio=nil;clock=nil;currentOwner=nil;assets=[];nextAsset=nil;polling=false;catalogLoaded=false }
+    func retire() { generation+=1;deselect();client=nil;context=nil;audio=nil;clock=nil;base=nil;currentOwner=nil;assets=[];nextAsset=nil;polling=false;catalogLoaded=false }
     func mediaChanged(seekTo: Int? = nil) {
         if let seekTo { requestedPosition=seekTo;windowGeneration+=1;window=nil;cues=[];refresh() }
         if let requestedPosition,abs((clock?() ?? requestedPosition)-requestedPosition)<1000 { self.requestedPosition=nil }
@@ -167,8 +171,9 @@ final class SharedCaptionReadSession: ObservableObject {
     }
     private func publish() {
         guard current(generation),selected != nil else { window=nil;cues=[];cache=[:];return }
-        if window?.cues != cues || window?.offsetMs != offsetMs {
-            renderRevision+=1;window=CaptionRenderWindow(revision:renderRevision,baseMs:0,offsetMs:offsetMs,cues:cues)
+        let baseMs=base?() ?? 0
+        if window?.cues != cues || window?.offsetMs != offsetMs || window?.baseMs != baseMs {
+            renderRevision+=1;window=CaptionRenderWindow(revision:renderRevision,baseMs:baseMs,offsetMs:offsetMs,cues:cues)
         }
     }
     private func fail(_ error: Error,_ captured: Int) {

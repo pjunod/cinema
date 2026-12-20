@@ -697,6 +697,30 @@ final class PlayerController: ObservableObject {
     @Published private(set) var finished = false
     @Published private(set) var pgsOverlayWindow: PGSOverlayWindow?
     @Published private(set) var pgsOverlayStatus: PGSOverlayStatus = .off
+    /// How generated captions are placed: by the detector, or ahead of it
+    /// by a confirmed Dolby Vision Level 5 timeline (Playback Info,
+    /// docs/clients/DV-LEVEL5-CAPTION-HINT.md §6.5). Nil while none show.
+    @Published private(set) var captionPlacement: CaptionPlacementReport?
+    /// Timelines read for this player's files, for its lifetime (§6.4).
+    private let dvActiveAreaCache = DVActiveAreaCache()
+
+    func noteCaptionPlacement(_ report: CaptionPlacementReport?) {
+        if captionPlacement != report { captionPlacement = report }
+    }
+
+    /// The playing file's Level 5 timeline route. A downloaded copy plays
+    /// without the server, so it has none.
+    var captionHintSource: CaptionHintSource? {
+        #if os(iOS)
+        guard offlineId == nil else { return nil }
+        #endif
+        guard fileId > 0, let model, let context = fileContext,
+              (try? context.localID(expected: fileId)) != nil else { return nil }
+        let id = fileId
+        return CaptionHintSource(key: "local:\(id)", cache: dvActiveAreaCache) { tag in
+            try await model.dvActiveArea(fileId: id, fileContext: context, ifNoneMatch: tag)
+        }
+    }
     @Published private(set) var lastTTFFMs: Int?
     /// This attachment has presented a frame (or, without a local picture,
     /// progressed). Playback info's Starting phase reads this, not TTFF.

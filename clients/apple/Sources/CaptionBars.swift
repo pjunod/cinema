@@ -27,67 +27,128 @@ struct CaptionBars {
         last = time
     }
 
-    static func measure(_ pixels: CVPixelBuffer, aspect: CGFloat) -> CGFloat {
+    /// Locked luma access to a decoded, uncropped frame whose display aspect
+    /// matches `aspect` within 0.01. Nil when the frame cannot be read: an
+    /// unsupported pixel format, a clean-rect or aspect mismatch, or too small.
+    private struct LumaFrame {
+        let base: UnsafeMutableRawPointer
+        let pitch: Int, width: Int, height: Int, strideX: Int
         let black: UInt8
-        let format = CVPixelBufferGetPixelFormatType(pixels)
-        let bgra = format == kCVPixelFormatType_32BGRA
-        let strideX: Int
-        switch format {
-        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: (black, strideX) = (16, 1)
-        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: (black, strideX) = (0, 1)
-        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: (black, strideX) = (16, 2)
-        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange: (black, strideX) = (0, 2)
-        case kCVPixelFormatType_32BGRA: (black, strideX) = (0, 4)
-        default: return 0
-        }
-        let w = CVPixelBufferGetWidth(pixels)
-        let h = CVPixelBufferGetHeight(pixels)
-        let display = CVImageBufferGetDisplaySize(pixels)
-        guard w >= 128, h >= 128, display.height > 0,
-              abs(display.width / display.height - aspect) < 0.01,
-              CVImageBufferGetCleanRect(pixels) == CGRect(x: 0, y: 0, width: w, height: h),
-              CVPixelBufferLockBaseAddress(pixels, .readOnly) == kCVReturnSuccess else { return 0 }
-        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
-        guard let base = bgra ? CVPixelBufferGetBaseAddress(pixels) : CVPixelBufferGetBaseAddressOfPlane(pixels, 0) else { return 0 }
-        let pitch = bgra ? CVPixelBufferGetBytesPerRow(pixels) : CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
-        let step = max(1, h / 192)
-        // At most 96 rows per edge, 32 probes per row. The upper byte of
-        // little-endian high-aligned 10-bit luma is on the same 8-bit scale.
-        func edge(fromBottom: Bool) -> Int {
-            for distance in stride(from: 0, through: h / 4, by: step) {
-                let y = fromBottom ? h - 1 - distance : distance
-                let row = base.advanced(by: y * pitch).assumingMemoryBound(to: UInt8.self)
-                var bright = 0
-                var dark = true
-                for column in 0..<32 {
-                    let offset = (2 * column + 1) * w / 64 * strideX
-                    if bgra {
-                        // AVPlayer can deliver PQ as packed RGB. Require opaque
-                        // pixels and a clear transition across all three channels.
-                        guard row[offset + 3] == 255 else { return 0 }
-                        let b = row[offset], g = row[offset + 1], r = row[offset + 2]
-                        if max(b, g, r) > 3 { dark = false }
-                        if min(b, g, r) > 18 { bright += 1 }
-                    } else {
-                        let sample = row[offset + strideX - 1]
-                        if sample > black + 3 { dark = false }
-                        if sample > black + 18 { bright += 1 }
-                    }
+        let bgra: Bool
+
+        /// 32 probes across one row: how many are bright (`black + 18`) and
+        /// whether all are dark (`black + 3`). Nil for a packed pixel that is
+        /// not opaque. The upper byte of little-endian high-aligned 10-bit
+        /// luma is on the same 8-bit scale.
+        func probes(row y: Int) -> (bright: Int, dark: Bool)? {
+            let row = base.advanced(by: y * pitch).assumingMemoryBound(to: UInt8.self)
+            var bright = 0
+            var dark = true
+            for column in 0..<32 {
+                let offset = (2 * column + 1) * width / 64 * strideX
+                if bgra {
+                    // AVPlayer can deliver PQ as packed RGB. Require opaque
+                    // pixels and a clear transition across all three channels.
+                    guard row[offset + 3] == 255 else { return nil }
+                    let b = row[offset], g = row[offset + 1], r = row[offset + 2]
+                    if max(b, g, r) > 3 { dark = false }
+                    if min(b, g, r) > 18 { bright += 1 }
+                } else {
+                    let sample = row[offset + strideX - 1]
+                    if sample > black + 3 { dark = false }
+                    if sample > black + 18 { bright += 1 }
                 }
-                if !dark { return bright >= 8 ? distance : 0 }
             }
-            return 0
+            return (bright, dark)
         }
-        let lower = edge(fromBottom: true)
-        guard lower >= h / 24 else { return 0 }
-        let upper = edge(fromBottom: false)
-        guard abs(lower - upper) <= step else { return 0 }
-        return CGFloat(min(lower, upper) - step) / CGFloat(h)
+
+        static func read<T>(_ pixels: CVPixelBuffer, aspect: CGFloat, _ body: (LumaFrame) -> T) -> T? {
+            let black: UInt8
+            let format = CVPixelBufferGetPixelFormatType(pixels)
+            let bgra = format == kCVPixelFormatType_32BGRA
+            let strideX: Int
+            switch format {
+            case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: (black, strideX) = (16, 1)
+            case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: (black, strideX) = (0, 1)
+            case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: (black, strideX) = (16, 2)
+            case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange: (black, strideX) = (0, 2)
+            case kCVPixelFormatType_32BGRA: (black, strideX) = (0, 4)
+            default: return nil
+            }
+            let w = CVPixelBufferGetWidth(pixels)
+            let h = CVPixelBufferGetHeight(pixels)
+            let display = CVImageBufferGetDisplaySize(pixels)
+            guard w >= 128, h >= 128, display.height > 0,
+                  abs(display.width / display.height - aspect) < 0.01,
+                  CVImageBufferGetCleanRect(pixels) == CGRect(x: 0, y: 0, width: w, height: h),
+                  CVPixelBufferLockBaseAddress(pixels, .readOnly) == kCVReturnSuccess else { return nil }
+            defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+            guard let base = bgra ? CVPixelBufferGetBaseAddress(pixels) : CVPixelBufferGetBaseAddressOfPlane(pixels, 0) else { return nil }
+            let pitch = bgra ? CVPixelBufferGetBytesPerRow(pixels) : CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
+            return body(LumaFrame(base: base, pitch: pitch, width: w, height: h, strideX: strideX, black: black, bgra: bgra))
+        }
+    }
+
+    static func measure(_ pixels: CVPixelBuffer, aspect: CGFloat) -> CGFloat {
+        LumaFrame.read(pixels, aspect: aspect) { frame -> CGFloat in
+            let h = frame.height
+            let step = max(1, h / 192)
+            // At most 96 rows per edge, 32 probes per row.
+            func edge(fromBottom: Bool) -> Int {
+                for distance in stride(from: 0, through: h / 4, by: step) {
+                    guard let row = frame.probes(row: fromBottom ? h - 1 - distance : distance) else { return 0 }
+                    if !row.dark { return row.bright >= 8 ? distance : 0 }
+                }
+                return 0
+            }
+            let lower = edge(fromBottom: true)
+            guard lower >= h / 24 else { return 0 }
+            let upper = edge(fromBottom: false)
+            guard abs(lower - upper) <= step else { return 0 }
+            return CGFloat(min(lower, upper) - step) / CGFloat(h)
+        } ?? 0
+    }
+
+    /// The Level 5 cross-check on one frame (§6.3), against the run's claimed
+    /// area. Nil when the frame cannot be read, which is exactly when
+    /// `measure` reads nothing from it either; `aspect` is the timeline
+    /// frame's (§5). A row is bright by the detector's own rule: at least 8
+    /// of 32 probes above `black + 18`.
+    static func probe(_ pixels: CVPixelBuffer, aspect: CGFloat,
+                      area: DVActiveAreaTimeline.Area?) -> CaptionHintProbe? {
+        let result: CaptionHintProbe?? = LumaFrame.read(pixels, aspect: aspect) { frame -> CaptionHintProbe? in
+            guard let area, !area.isZero, area.top > 0 || area.bottom > 0 else { return .empty }
+            let h = frame.height
+            let step = max(1, h / 192)
+            // Soft matte edges and small offset errors stay out of the band.
+            let margin = Int((Double(h) * 0.01).rounded(.up))
+            let reach = Int((Double(h) * 0.05).rounded(.up))
+            var probe = CaptionHintProbe.empty
+            for (fraction, fromBottom) in [(area.bottom, true), (area.top, false)] where fraction > 0 {
+                let band = Int((fraction * Double(h)).rounded())
+                for distance in stride(from: 0, to: band - margin, by: step) {
+                    guard let row = frame.probes(row: fromBottom ? h - 1 - distance : distance) else { return nil }
+                    if row.bright >= 8 { probe.pictureInBand = true; break }
+                }
+                for distance in stride(from: band, to: min(h / 2, band + reach), by: step) {
+                    guard let row = frame.probes(row: fromBottom ? h - 1 - distance : distance) else { return nil }
+                    if row.bright >= 8 { probe.pictureAtEdge = true; break }
+                }
+            }
+            return probe
+        }
+        return result ?? nil
     }
 }
 
 /// Own a separate output while literal captions are scheduled. Pulling the
 /// controller's seek output here would consume its new-frame indication.
+///
+/// The single arbiter of generated caption placement. Besides the detector it
+/// owns the item's Level 5 timeline, its trust state and the cross-check
+/// (docs/clients/DV-LEVEL5-CAPTION-HINT.md §6.1): the hint's run boundaries
+/// are scheduled on the synchronized caption layer only while the picture
+/// confirms them, and the detector never stops.
 @MainActor
 final class CaptionBarMonitor: NSObject, AVPlayerItemOutputPullDelegate {
     private weak var item: AVPlayerItem?
@@ -99,13 +160,34 @@ final class CaptionBarMonitor: NSObject, AVPlayerItemOutputPullDelegate {
     private var lastAcquisition = 0.0
     private var lastRect = CGRect.zero
     private var pending: Task<Void, Never>?
+    private var timeline: DVActiveAreaTimeline?
+    private var baseMs = 0
+    private var hintKey: String?
+    private var load: Task<Void, Never>?
+    private var trust = CaptionHintTrust()
+    /// Distrust holds for the rest of the item, across rebinds.
+    private weak var trustItem: AVPlayerItem?
 
-    func bind(_ item: AVPlayerItem?, surface: PlayerSurfaceView) {
-        guard self.item !== item || (item == nil && link != nil) else { return }
+    /// `hint` reads the item's timeline; `baseMs` is the source time at item
+    /// zero, without the subtitle offset (§6.1).
+    func bind(_ item: AVPlayerItem?, surface: PlayerSurfaceView, hint: CaptionHintSource? = nil, baseMs: Int = 0) {
+        guard self.item !== item || (item == nil && link != nil) else {
+            if let item, self.baseMs != baseMs || hintKey != hint?.key {
+                self.baseMs = baseMs
+                trust.restart()
+                if hintKey != hint?.key { read(hint, for: item) }
+            }
+            return
+        }
         if link != nil { stop() }
         guard let item else { return }
         self.item = item
         self.surface = surface
+        self.baseMs = baseMs
+        if trustItem !== item {
+            trust = CaptionHintTrust()
+            trustItem = item
+        }
         output.setDelegate(self, queue: .main)
         item.add(output)
         lastAcquisition = CACurrentMediaTime()
@@ -114,6 +196,43 @@ final class CaptionBarMonitor: NSObject, AVPlayerItemOutputPullDelegate {
         self.link = link
         NotificationCenter.default.addObserver(self, selector: #selector(jumped(_:)),
                                                name: AVPlayerItem.timeJumpedNotification, object: item)
+        read(hint, for: item)
+    }
+
+    /// Fetched when the item binds and cancelled with it (§6.4).
+    private func read(_ hint: CaptionHintSource?, for item: AVPlayerItem) {
+        load?.cancel()
+        load = nil
+        hintKey = hint?.key
+        adopt(nil)
+        guard let hint else { return }
+        load = Task { [weak self, weak item] in
+            let timeline = await hint.load()
+            guard let self, !Task.isCancelled, let item, self.item === item, self.hintKey == hint.key else { return }
+            self.load = nil
+            self.adopt(timeline)
+        }
+    }
+
+    private func adopt(_ timeline: DVActiveAreaTimeline?) {
+        self.timeline = timeline
+        applyTrust()
+    }
+
+    /// Installs or removes the hint animations to match the trust state and
+    /// tells Playback Info.
+    private func applyTrust() {
+        guard let surface else { return }
+        surface.setCaptionHint(trust.installs ? timeline : nil)
+        let mode: CaptionPlacementReport.Mode
+        var distrust: String?
+        switch trust.state {
+        case .distrusted(let reason): mode = .distrusted; distrust = reason
+        case .confirmed where timeline != nil: mode = .confirmed
+        default: mode = .detector
+        }
+        surface.reportCaptionPlacement(CaptionPlacementReport(mode: mode, malformed: timeline?.malformed ?? 0,
+                                                              distrust: distrust))
     }
 
     private func stop() {
@@ -122,7 +241,13 @@ final class CaptionBarMonitor: NSObject, AVPlayerItemOutputPullDelegate {
         NotificationCenter.default.removeObserver(self)
         output.setDelegate(nil, queue: nil)
         if let item { item.remove(output) }
+        load?.cancel()
+        load = nil
+        hintKey = nil
+        timeline = nil
         reset()
+        surface?.setCaptionHint(nil)
+        surface?.reportCaptionPlacement(nil)
         item = nil
         surface = nil
     }
@@ -138,12 +263,17 @@ final class CaptionBarMonitor: NSObject, AVPlayerItemOutputPullDelegate {
         Task { @MainActor [weak self] in self?.reset() }
     }
 
+    /// A seek or a new video rect. The model inset returns to 0 so a stale
+    /// detector inset cannot show in an unknown span while the detector
+    /// rebuilds its evidence; installed hint animations still cover their
+    /// spans (§6.3).
     private func reset() {
         pending?.cancel()
         pending = nil
         lastFrameTime = nil
         bars = CaptionBars()
-        surface?.setCaptionInset(0)
+        trust.restart()
+        surface?.setCaptionInsets(.zero)
     }
 
     @objc private func sample(_ link: CADisplayLink) {
@@ -171,18 +301,57 @@ final class CaptionBarMonitor: NSObject, AVPlayerItemOutputPullDelegate {
               stamp.isNumeric, abs(stamp.seconds - time.seconds) <= 0.15 else { reset(); return }
         let displayTime = stamp.seconds
         lastFrameTime = displayTime
+        let timeline = timeline
+        let run = timeline?.run(atItemSeconds: displayTime, baseMs: baseMs)
+        let hint = timeline.map { (aspect: $0.aspect, area: run?.area) }
         pending = Task { [weak self, weak surface] in
-            let fraction = await Self.analyze(pixels, aspect: rect.width / rect.height)
+            let result = await Self.analyze(pixels, aspect: rect.width / rect.height, hint: hint)
             guard let self, !Task.isCancelled else { return }
             self.pending = nil
             guard let surface, surface.playerLayer.videoRect == rect,
                   surface.playerLayer.player?.currentItem === self.item else { self.reset(); return }
-            self.bars.observe(fraction, at: displayTime)
-            surface.setCaptionInset(self.bars.inset)
+            self.observe(fraction: result.fraction, run: run, probe: result.probe,
+                         hinted: timeline != nil && timeline?.generation == self.timeline?.generation, at: displayTime)
         }
     }
 
-    private nonisolated static func analyze(_ pixels: CVPixelBuffer, aspect: CGFloat) async -> CGFloat {
-        CaptionBars.measure(pixels, aspect: aspect)
+    /// One analysed frame: the detector first, then the cross-check against
+    /// the detector's stable inset.
+    private func observe(fraction: CGFloat, run: DVActiveAreaTimeline.Run?, probe: CaptionHintProbe?,
+                         hinted: Bool, at time: Double) {
+        bars.observe(fraction, at: time)
+        surface?.setCaptionInsets(CaptionInsets(uniform: bars.inset))
+        guard hinted else { return }
+        let before = trust
+        trust.observe(run: run, probe: probe, detector: bars.inset, at: time)
+        if trust.state != before.state { applyTrust() }
     }
+
+    private nonisolated static func analyze(
+        _ pixels: CVPixelBuffer, aspect: CGFloat, hint: (aspect: CGFloat, area: DVActiveAreaTimeline.Area?)?
+    ) async -> (fraction: CGFloat, probe: CaptionHintProbe?) {
+        let fraction = CaptionBars.measure(pixels, aspect: aspect)
+        guard let hint else { return (fraction, nil) }
+        return (fraction, CaptionBars.probe(pixels, aspect: hint.aspect, area: hint.area))
+    }
+
+    #if DEBUG
+    /// Test seam: one analysed frame, as `sample` delivers it.
+    func observeForTesting(_ pixels: CVPixelBuffer, aspect: CGFloat, at time: Double) {
+        let run = timeline?.run(atItemSeconds: time, baseMs: baseMs)
+        let probe = timeline.flatMap { CaptionBars.probe(pixels, aspect: $0.aspect, area: run?.area) }
+        observe(fraction: CaptionBars.measure(pixels, aspect: aspect), run: run, probe: probe,
+                hinted: timeline != nil, at: time)
+    }
+
+    /// Test seam: a timeline as the bind's read would adopt it.
+    func adoptForTesting(_ timeline: DVActiveAreaTimeline?) {
+        load?.cancel()
+        load = nil
+        adopt(timeline)
+    }
+
+    func resetForTesting() { reset() }
+    var trustStateForTesting: CaptionHintTrust.State { trust.state }
+    #endif
 }
