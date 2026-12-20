@@ -1,6 +1,6 @@
 # Adaptive resource custody — storage, startup and recovery limits
 
-**Status:** open · implementation active · updated 2026-12-14. Selected Linux
+**Status:** open · implementation active · updated 2026-12-20. Selected Linux
 owners use the retained journal and operation book; complete admission and
 recovery remain unfinished. The [implementation ledger](ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md)
 records source, execution evidence and remaining M0–M7 work separately. No
@@ -191,6 +191,21 @@ or competing legacy native work. Selected Linux owners and supported recovery
 paths do not establish complete selective reconciliation or unaffected serving.
 A successful root wait or file close alone does not establish descendant
 extinction. Keep the original unresolved owners and their full charge.
+
+**Amendment, 2026-12-20 — a joined rolling copy stops serializing admission.**
+A rolling-copy role whose original `CopyProcessClosure` is minted, with an
+entered terminal, every closed source fact matched and no cleanup hold, spends
+only its extinct-copy charge for admission: its process, CPU and unknown
+producer peak leave the live ledger; memory, handles and scratch stay charged
+while the output is protected. The closure is not a bare root wait. It exists
+only when the copy's own root was waited with exit status, its parser job
+joined, both pipes closed and the bootstrap and source jobs joined — the same
+one-root shape that restart reconciliation already projects to this charge.
+The change is ledger-only: the journal keeps full R and the unknown-peak claim
+until settlement, so restart re-derives the extinct-copy charge or full R as
+before, and settlement refunds whatever the entry holds. Uncontained nodes no
+longer refuse the next copy for the retired presentation's object grace.
+Contained roles, trial members, shared families and fenced ledgers keep full R.
 
 An existing namespace, including an empty directory, malformed file or dangling
 symlink, is Existing authority, not a reason to retry FirstInstallation. Missing,
