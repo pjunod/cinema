@@ -2809,6 +2809,106 @@ async fn absorbing_waits_for_another_persons_unsent_start() {
     .await;
 }
 
+/// A plan the owner opened (no requester) absorbs every start on its show
+/// that Curator already has, withdrawn ones included and with no
+/// `binge_leave`, and expires their unbound invitations; a start still
+/// waiting to be sent waits.
+#[tokio::test]
+async fn an_opened_plan_absorbs_delivered_starts_and_expires_their_invitations() {
+    for_each_backend(|store, backend| async move {
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        let cy = store.create_user("cy", "hash", false).await.expect("cy").id;
+        let dan = store
+            .create_user("dan", "hash", false)
+            .await
+            .expect("dan")
+            .id;
+        for user in [ada, bo, cy, dan] {
+            wire(store.as_ref(), user).await;
+        }
+        let (show_id, _) = show(store.as_ref(), "Opened", Some(95_396)).await;
+        let invitations = vec![("i_cy".to_owned(), cy)];
+        store
+            .binge_start(&start_of("s_ada", ada, show_id, &invitations, 100))
+            .await
+            .expect("ada starts");
+        store
+            .binge_start(&start_of("s_dan", dan, show_id, &[], 110))
+            .await
+            .expect("dan starts");
+        settle_all(store.as_ref(), "ok").await;
+        store
+            .binge_leave(dan, show_id, 120)
+            .await
+            .expect("dan withdraws");
+        settle_all(store.as_ref(), "ok").await;
+        store
+            .binge_start(&start_of("s_bo", bo, show_id, &[], 150))
+            .await
+            .expect("bo starts");
+        assert_eq!(
+            store.binge_invitation_list_for(cy).await.expect("cy").len(),
+            1,
+            "{backend}"
+        );
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 200)
+            .await
+            .expect("mirror");
+
+        assert_eq!(
+            store.binge_plan_opened(41, 200).await.expect("opened"),
+            2,
+            "{backend}: ada's and dan's starts"
+        );
+        assert!(store
+            .binge_start_intents(ada)
+            .await
+            .expect("ada")
+            .is_empty());
+        assert!(store
+            .binge_start_intents(dan)
+            .await
+            .expect("dan")
+            .is_empty());
+        assert!(
+            store
+                .binge_invitation_list_for(cy)
+                .await
+                .expect("cy")
+                .is_empty(),
+            "{backend}: no requester will ever bind ada's invitation"
+        );
+        assert_eq!(
+            store.binge_start_intents(bo).await.expect("bo").len(),
+            1,
+            "{backend}: bo's start is still waiting to be sent"
+        );
+        // Curator made nobody a member: nothing leaves.
+        let bodies = settle_all(store.as_ref(), "ok").await;
+        assert!(
+            bodies.iter().all(|body| body["event"] != "binge_leave"),
+            "{backend}: {bodies:?}"
+        );
+        assert!(
+            store.binge_members(41).await.expect("members").is_empty(),
+            "{backend}"
+        );
+        assert_eq!(
+            store.binge_plan_opened(41, 210).await.expect("opened"),
+            1,
+            "{backend}: bo's, once delivered"
+        );
+        assert!(store.binge_start_intents(bo).await.expect("bo").is_empty());
+    })
+    .await;
+}
+
 /// A row queued under a member's consent keeps it only while the person is
 /// an active member of that plan.
 #[tokio::test]

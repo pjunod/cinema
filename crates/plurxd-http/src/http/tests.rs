@@ -28004,9 +28004,14 @@ async fn binge_curator(
                 } else {
                     // Plan 41 names its show only in `plan_shows`; plan
                     // 42 carries ids of a show this server does not have.
+                    // Plan 43 is one the owner opened (no requester),
+                    // offered under `open_plans`; it names the seeded show
+                    // by its own ids, to check the overview maps it.
                     json!({"plans": [{"plan_id": 41,
                                       "requested_by": {"user_id": wire}},
                                      {"plan_id": 42, "imdb": "tt0000001"}],
+                           "open_plans": [{"plan_id": 43, "state": "dormant", "waiting": "join",
+                                           "open": true, "requested_by": null, "tmdb": 95_396}],
                            "plan_shows": [{"plan_id": 41, "tmdb": 95_396}]})
                 };
                 axum::Json(answer)
@@ -28563,6 +28568,9 @@ async fn binge_people_and_reads_carry_local_ids_only() {
         body["plans"][0].get("requested_by").is_none(),
         "not a member: {body}"
     );
+    assert_eq!(body["open_plans"][0]["plan_id"], 43, "{body}");
+    assert_eq!(body["open_plans"][0]["show"], seed.show, "{body}");
+    assert_eq!(body["open_plans"][0]["open"], true, "{body}");
     bodies.push(body.to_string());
 
     let (status, body) = call(&app, get("/api/v1/binge", Some(&admin))).await;
@@ -28584,6 +28592,142 @@ async fn binge_people_and_reads_carry_local_ids_only() {
         assert!(!body.contains("someone-elsewhere"), "{body}");
         assert!(!body.contains("curator-issuer"), "{body}");
     }
+}
+
+/// The shape of a JSON value, for comparing a route answer with a shared
+/// fixture: every object's key set and every leaf's type, element by element.
+/// A null on either side matches anything (the field is optional or unset).
+fn binge_shape_differences(path: &str, want: &Value, got: &Value, out: &mut Vec<String>) {
+    match (want, got) {
+        (Value::Null, _) | (_, Value::Null) => {}
+        (Value::Object(want), Value::Object(got)) => {
+            for key in want.keys().filter(|key| !got.contains_key(*key)) {
+                out.push(format!("{path}.{key}: in the fixture, not in the answer"));
+            }
+            for key in got.keys().filter(|key| !want.contains_key(*key)) {
+                out.push(format!("{path}.{key}: in the answer, not in the fixture"));
+            }
+            for (key, value) in want {
+                if let Some(other) = got.get(key) {
+                    binge_shape_differences(&format!("{path}.{key}"), value, other, out);
+                }
+            }
+        }
+        (Value::Array(want), Value::Array(got)) => {
+            for (index, (value, other)) in want.iter().zip(got.iter()).enumerate() {
+                binge_shape_differences(&format!("{path}[{index}]"), value, other, out);
+            }
+        }
+        (Value::Bool(_), Value::Bool(_))
+        | (Value::Number(_), Value::Number(_))
+        | (Value::String(_), Value::String(_)) => {}
+        _ => out.push(format!(
+            "{path}: {want} in the fixture, {got} in the answer"
+        )),
+    }
+}
+
+/// A Curator fake whose per-show read is `answer`, and whose overview is empty.
+async fn binge_curator_answering(answer: Value) -> String {
+    use axum::routing::post as axpost;
+    let router = axum::Router::new().route(
+        "/api/v1/webhooks/plurx",
+        axpost(move |axum::Json(body): axum::Json<Value>| {
+            let answer = answer.clone();
+            async move {
+                axum::Json(if body.get("kind").is_some() {
+                    answer
+                } else {
+                    json!({"plans": [], "plan_shows": []})
+                })
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://{addr}")
+}
+
+/// The shared binge fixtures (tests/contracts/binge), which the web, Apple
+/// and Android screens decode, cannot drift from what the show route sends:
+/// Curator's answer for `show-member-active.json`, with wire ids, an issuer
+/// and a holder, passes through `GET /binge/shows/{id}` to the fixture's
+/// shape, `supported`, `show`, `me` and `local` included.
+#[tokio::test]
+async fn binge_show_answer_keeps_the_shape_of_the_shared_fixture() {
+    const FIXTURE: &str = include_str!("../../../../tests/contracts/binge/show-member-active.json");
+    let fixture: Value = serde_json::from_str(FIXTURE).expect("fixture");
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    state
+        .store
+        .apply_metadata(
+            seed.show,
+            &plurx_core::domain::MetadataPatch {
+                tmdb_id: Some(95_396),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("tmdb");
+    let paul = state
+        .store
+        .get_user_by_username("paul")
+        .await
+        .expect("paul")
+        .expect("admin")
+        .id;
+    let (sam, _) = binge_user(&app, &state, &admin, "sam").await;
+    let paul_wire = binge_wire(&state, paul).await;
+    let sam_wire = binge_wire(&state, sam).await;
+
+    // What Curator sends for the fixture: its own people as wire ids (one
+    // this server does not know), with the fields the route must strip.
+    let wire = |id: &Value| match id.as_i64() {
+        Some(3) => Value::from(sam_wire.clone()),
+        Some(_) => Value::from(paul_wire.clone()),
+        None => Value::from("someone-elsewhere"),
+    };
+    let mut answer = fixture.clone();
+    let object = answer.as_object_mut().expect("object");
+    for key in ["supported", "show", "me", "local"] {
+        object.remove(key);
+    }
+    object.insert("issuer".into(), "curator-issuer".into());
+    object.insert("holder".into(), "curator-holder".into());
+    for member in object["members"].as_array_mut().expect("members") {
+        member["user_id"] = wire(&member["user_id"]);
+    }
+    object["requested_by"]["user_id"] = wire(&object["requested_by"]["user_id"]);
+    for episode in object["episodes"].as_array_mut().expect("episodes") {
+        if let Some(waiting) = episode.get_mut("waiting_for") {
+            *waiting = Value::Array(waiting.as_array().expect("ids").iter().map(&wire).collect());
+        }
+    }
+    let base = binge_curator_answering(answer).await;
+    pair_curator(&app, &admin, &base).await;
+
+    let (status, body) = call(
+        &app,
+        get(&format!("/api/v1/binge/shows/{}", seed.show), Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut differences = Vec::new();
+    binge_shape_differences("", &fixture, &body, &mut differences);
+    assert!(
+        differences.is_empty(),
+        "tests/contracts/binge/show-member-active.json has drifted from the route:\n{}\n{body}",
+        differences.join("\n")
+    );
+    assert_eq!(body["members"][0]["user_id"], paul, "{body}");
+    assert_eq!(body["members"][2]["user_id"], Value::Null, "{body}");
 }
 
 /// `call`, keeping each answer for the wire-id check.

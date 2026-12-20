@@ -1,0 +1,32 @@
+{
+  "matched": true,
+  "state": "none",
+  "defaults": {
+    "lookahead": 3,
+    "keep_after": 1,
+    "pause_days": 21
+  },
+  "supported": true,
+  "show": 100,
+  "me": 2,
+  "local": {
+    "starting": [
+      {
+        "show": 100,
+        "from": {
+          "season": 1,
+          "episode": 1
+        },
+        "at": 1765600000,
+        "accepted": false,
+        "leaving": false
+      }
+    ],
+    "asked": [],
+    "joined": [],
+    "leaving": [],
+    "invitations": [],
+    "invited": [],
+    "skips": []
+  }
+}

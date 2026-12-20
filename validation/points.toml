@@ -1995,6 +1995,9 @@ paths = [
   # (THIRD-PARTY-NOTICES §7).
   "tests/vendor/**",
   "tests/web/**",
+  # Binge screen fixtures and copy: the web tests read them today, and the
+  # native screens will be held to the same answers (PIPELINE-CONTRACT-BINGE.md).
+  "tests/contracts/binge/**",
   # TypeScript, pinned by lockfile for scripts/web-types and installed by it;
   # dev-only, never served or shipped (THIRD-PARTY-NOTICES §7).
   "tools/web-types/**",

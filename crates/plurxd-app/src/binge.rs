@@ -112,6 +112,10 @@ pub enum BingeStatus {
 #[derive(Deserialize)]
 struct ShowAnswer {
     plan_id: Option<i64>,
+    /// The owner opened the plan (Curator ADR 0033 §2, amended 2026-12-19):
+    /// it has no requester, and anyone joins it at once.
+    #[serde(default)]
+    open: bool,
     requested_by: Option<Requester>,
     #[serde(default)]
     members: Vec<Member>,
@@ -441,6 +445,15 @@ async fn refresh_plan(
         // Only an answer about this plan names its requester; a new plan on
         // the show waits for the next poll's mirror.
         let same_plan = answer.plan_id == Some(plan.plan_id);
+        // An opened plan names no requester, so no start of this server's
+        // can ever be resolved by one: the starts it absorbed and their
+        // unbound invitations are settled here instead.
+        if same_plan && answer.open && answer.requested_by.is_none() {
+            store
+                .binge_plan_opened(plan.plan_id, read_at)
+                .await
+                .map_err(|e| format!("settling the starts an opened plan absorbed: {e}"))?;
+        }
         let requester = answer
             .requested_by
             .and_then(|requester| requester.user_id)
