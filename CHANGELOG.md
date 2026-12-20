@@ -16,7 +16,6 @@ from the landing commits into the dated section below. -->
 <!-- changelog-through: e6f089eccf6244721373df1174b1841daffd4c12 -->
 
 ### Added
-- Settings › System shows an Admission capacity card: each of the six resource ceilings this node admits against, where it came from, whether the node can admit, and which playback paths an unknown ceiling blocks.
 - Settings › Cluster shows every cluster feature per node (state, counts, recent refusals) and a banner when an enabled feature refuses every request.
 - Cluster › Features now shows receiver forwarding, shared subtitles, local catalogue reads, the clock guard and Live TV ownership per node, instead of "not applicable".
 - Activity's Watching rows show each stream's cluster path: the viewer's node, how the work was placed (local, remote placement, takeover) and the node doing it, with the nodes asked before it when known
@@ -31,15 +30,12 @@ from the landing commits into the dated section below. -->
 - Play prepared Atmos speaker audio for Dolby Vision HLS titles in Cinema on supported ROG laptops.
 - Activity shows when a shared stream was forwarded from another node.
 - Activity → Starts shows the engine that served each start, its media kind, whether it was a cold start or a resume, and why a rolling start was not served from the index.
-- `scripts/start-matrix` reads start time by playback path from the fleet and compares it with a saved reading.
 - Activity → Starts shows how long the server took to have a first playlist on each rolling start, the startup window it filled and the published output rate
-- `scripts/start-matrix` splits rolling starts into server publication time and the remainder
 - Playback status responses (HLS VOD status, progressive remux status, Live TV session status, and direct-play decisions) carry an optional `sent_stream` describing what the server sends for that session, each value marked planned or sampled.
 - Rolling HLS sessions now carry `sent_stream` on `GET /hls/{session}/status`, as VOD sessions do, describing the planned codec, frame size, dynamic range and soundtrack.
 - Live AI subtitles start within seconds on large files; the full source hash finishes in the background and then stores the track.
 - Cinema for Android uses a foldable's hinge: a tabletop player and Live TV with the picture above the fold, a companion panel of episodes beside the controls when opened flat, series pages split at the fold, and two-page PDF reading.
 - Android clamshell foldables have their own layouts: half folded, the title sits above the hinge with controls and episodes below; the cover screen keeps the picture clear of a short set of controls; Live TV follows the hinge too.
-- A read-only shared-library qualifier reports copy startup results, refusal stages, and first-window timing for selected titles, clients, and positions.
 - Match downloaded subtitles to saved dialogue in web playback, adjust timing and restore the original.
 - Cinema Setup guides Linux viewers through speaker and picture checks with a private, optional results export.
 - Android: on a half-folded phone the lower half can be a touchpad for moving through the film, and the controls go dark while you watch
@@ -69,9 +65,8 @@ from the landing commits into the dated section below. -->
 - Analysis and Activity summaries use indexed lookups to reduce database work while polling.
 - Season and show pruning uses indexed child lookups during library reconciliation.
 - Home library previews use indexed per-library lookups and retain exact item totals.
-- Reduce replicated Store prepare time by dispatching background-job commands to separate handlers.
+- Cluster nodes spend less time preparing background-job writes to the replicated store.
 - The server builds as smaller Rust crates. Module-specific PLURX_LOG filters may need new targets. With M7 evaluation enabled, maintenance may revisit previously unsupported titles after the source identity changes.
-- Use exact catalogue and lease keys for session authority and retirement lookups.
 - HLS audio renditions are named by language, title and the sent codec and channel layout (for example "English · E-AC-3 5.1") instead of the bare track title or language code.
 - Playback info on iPhone, iPad and Apple TV is rebuilt as an Overview with Picture, Audio, Playback health, Live TV and Diagnostics pages, comparing the source with what the server sends
 - Web Playback info is now a set of pages: Overview with the playback method and what changed, then Picture, Audio and subtitles, Playback health, Live TV and Diagnostics. It docks beside a wide player and can be pinned as a one-line strip.
@@ -83,13 +78,11 @@ from the landing commits into the dated section below. -->
 - Seek DVR recording pages by airing time and recording ID.
 - Compute watched show progress once when choosing the next episode.
 - Bound the work done by channel-subject retention pruning.
-- Look up Jellyfin parent identities for the selected catalogue page.
-- when a title carries the same soundtrack in two formats (for example TrueHD Atmos and Dolby Digital Plus Atmos), Cinema measures that they match and sends the one your device plays untouched instead of re-encoding the other.
+- When a title carries the same soundtrack in two formats (for example TrueHD Atmos and Dolby Digital Plus Atmos), Cinema measures that they match and sends the one your device plays untouched instead of re-encoding the other.
 - Apple generated captions use available letterbox space, and PGS overlays have color, size and position controls.
 - Chapter thumbnails now share the server's CPU budget with playback and background work: while the server is fully busy, or a viewer is waiting to start, thumbnails are briefly unavailable and the page retries instead of slowing playback.
 - Android: a downloaded video pauses when you leave the app, like any other video
 - Background job admission and retry use indexed lookups for deduplication, cache repair, and artifact keys.
-- Seek fragment artifact labels by key on the Activity page.
 - Extracting embedded subtitles now shares the server's CPU budget with playback and background work. When the server is fully busy, a subtitle track briefly answers "still loading" and the player or download retries, instead of slowing everyone's playback.
 - **Docker sharing needs nothing on the host.** Cinema in Docker now joins Tailscale as its own device, signed in from the saved Tailscale API key (or a sign-in link), instead of a root helper installed on the Docker host. Hosts where the earlier helper was installed remove it once with `python3 scripts/uninstall-sharing-host`.
 - Playback info on any tone-mapped SDR Dolby Vision play whose processed SDR was declined now names the reason (for example the display-target setting being off, burned-in subtitles, or a client without HLS hvc1).
@@ -131,7 +124,7 @@ from the landing commits into the dated section below. -->
 - Direct play no longer occasionally fails with "direct source unavailable" on a busy server.
 - Safari chooses its playback path from the prepared stream’s format.
 - Apple clients can advertise supported HEVC HLS delivery.
-- compatible Linux sessions can upgrade their HDR10 picture while keeping audio continuous.
+- Compatible Linux sessions can upgrade their HDR10 picture while keeping audio continuous.
 - Live TV no longer refuses ATSC 3.0 channels whose main audio is AC-4 7.1.4 (or another three-part or named layout) with "the broadcast changed format"; a real format change now names what changed.
 - Keep Dolby Vision FEL video ready during split playback in Safari.
 - **Dolby Vision with newer metadata no longer fails conversion.** An RPU carrying CM4+ or unknown extension levels (L15, L18, an extended L11, …) is kept, block for block, through direct play, remux, HLS, seeking, the Profile 8.1 conversion and the F+ refit, instead of being refused.
@@ -143,13 +136,12 @@ from the landing commits into the dated section below. -->
 - **Shared playback on iPhone, iPad, Apple TV and Android explains a refusal.** A shared title the sharing host declines now shows the server's reason, in the same words as the web, instead of "Server returned 503". A shared start the host is still preparing is retried as on the web and now gives up within about a minute, where it could wait up to five minutes before.
 - A prepared quality or track change whose commit acknowledgement lost its response is resent instead of expiring.
 - Prepared handoffs in the web player work at playback speeds other than 1×, instead of failing and reopening.
-- failed personal access token activity updates are now reported at debug level, and the Maintenance API routes are included in settings telemetry.
 - Dolby Vision FEL qualification during playback is no longer cancelled whenever any stream starts, and a title asks the same qualification question whether or not a native split is in use, so a stored result is reused on the next play.
 - Linux Cinema keeps E-AC-3 audio synchronized through enhanced HDR10 picture switches.
 - Keep Dolby Vision FEL playing in Safari when the ordinary split HLS producer is time-held before the next video segment.
 - Playing the same title again no longer queues another complete-output preparation for the same output, and titles larger than the retained-output budget no longer queue a copy preparation that can never run.
 - Keep Dolby Vision FEL active in Safari when a rolling render needs longer than a blocking segment request.
-- prioritizing a Dolby Vision title that is already running no longer reports "could not be prioritized".
+- Prioritizing a Dolby Vision title that is already running no longer reports "could not be prioritized".
 - A Dolby Vision FEL enhancement is no longer abandoned for the whole play when the cluster database answers slowly; the upgrade retries on the next playback exchange.
 - Activity: node capacity and route bars no longer use the red accent colour, and Review controls are buttons.
 - Activity: a job that reports no bytes, such as a Dolby Vision title scan, no longer shows empty Read and Speed columns.
@@ -171,9 +163,9 @@ from the landing commits into the dated section below. -->
 - Switching to a prepared quality or soundtrack no longer reopens the player or stalls when the successor fails its checks; playback declines it at once and stays on the current stream.
 - Adaptive playback planning, ordinary VOD generation and DVR capture stay within bounded memory and no longer race native trials.
 - Cluster nodes apply replicated writes faster, so a busy node no longer briefly stops serving playback while prediction sync, file rescans or analysis claims apply.
-- macOS server: stopping the server now ends every media process it started (including ones in their own process group), a server that was killed has its leftovers ended at the next start, and an update refuses, naming them, while any process still runs from the installed runtime.
-- updated players are no longer refused by the server's stored audio-claim checks, and playback info reports the original soundtrack during a direct play.
-- a Dolby Vision FEL qualification window that stops short now logs why (each process's exit, the renderer log and FFmpeg's errors).
+- MacOS server: stopping the server now ends every media process it started (including ones in their own process group), a server that was killed has its leftovers ended at the next start, and an update refuses, naming them, while any process still runs from the installed runtime.
+- Updated players are no longer refused by the server's stored audio-claim checks, and playback info reports the original soundtrack during a direct play.
+- A Dolby Vision FEL qualification window that stops short now logs why (each process's exit, the renderer log and FFmpeg's errors).
 - Finishing or cancelling analysis requests no longer slows down as request history grows, and pruning expired Dolby Vision refit curves no longer scans every stored scene.
 - Use the shared video-only HDR10 enhancement switch in compatible Chrome sessions
 - The FFmpeg executable a node keeps using is no longer re-hashed after other tools fill the capture cache.
@@ -183,21 +175,20 @@ from the landing commits into the dated section below. -->
 - Tuning in to a Library channel starts playback instead of failing with "the channel session purpose could not be recorded".
 - An AI subtitle request that failed can be tried again a minute later instead of failing with "could not start" forever.
 - A Dolby Vision Profile 7 title whose metadata the FEL renderer cannot reconstruct is now recorded as refused with the renderer's reason, instead of being re-measured every few minutes and keeping its title scan from finishing.
-- starting playback that needs a live copy returning an internal server error while the server is busy encoding another title; it now asks the player to retry.
+- Starting playback that needs a live copy no longer fails with an internal server error while the server is busy encoding another title; the player is asked to retry instead.
 - Starting playback no longer waits for the server to finish checksumming an unrelated media tool.
 - Cinema on Linux recognizes HDMI passthrough formats advertised with PipeWire carrier-rate ranges.
 - Dolby Vision FEL titles whose layers do not pair are recorded and reported as pairing refusals instead of generic failures.
-- a Dolby Vision FEL title whose layers do not pair keeps its enhancement layer when queued for disk conversion.
+- A Dolby Vision FEL title whose layers do not pair keeps its enhancement layer when queued for disk conversion.
 - Dolby Vision Profile 7 MEL titles no longer decode the minimal enhancement layer for processed HDR10 and SDR playback.
 - UHD remuxes with short open GOPs no longer fail to start while their fast-start index is being built.
-- Dolby Vision FEL titles left without a verdict for a node's encoder are now measured again instead of their re-qualification lapsing behind the title-scan backlog.
 - Preserve qualified source audio when muxed HLS converts Dolby Vision video, including a split-capable client's muxed retry.
 - Dolby Vision Profile 8 titles whose metadata sets reserved mapping bits receive the HDR10-E enhancement instead of being declined, and a declined enhancement names the renderer's actual reason.
 - Background subtitle backfill no longer floods the job queue: it stops adding work once 32 background requests are waiting.
 - Large fragment-index passes are budgeted at the read rate the node actually measured, so they no longer time out partway and restart from the beginning.
 - A Dolby Vision title scan pauses while a viewer needs the CPU and resumes where it left off, instead of being killed and re-reading the whole file; it also waits for a pending index pass of the same file rather than reading it twice.
 - Activity: every kind of work can be drained or paused, failure causes and Retry all cover every kept failure and show which failures are already being retried, and the facts and controls the redesign dropped are back.
-- a playback whose stream failed to start no longer leaves the player retrying "retry shortly" for minutes; the session ends and the player stops so it can be reopened.
+- A playback whose stream failed to start no longer leaves the player retrying "retry shortly" for minutes; the session ends and the player stops so it can be reopened.
 - **Live TV fills the screen on Android.** Full-screen Live TV
   now hides the layout's tab bar and the phone's system bars, and picture-in-picture
   no longer shows the tab bar.
@@ -211,8 +202,7 @@ from the landing commits into the dated section below. -->
 - **Live TV controls come back on Android TV.** After the full-screen controls hide, any remote press brings them back again.
 - **Stop and Leave are easy to find in Android Live TV.** On tablets, Leave and Stop lead the Live TV toolbar, and full-screen controls show Stop beside Pause, instead of hiding both at the bottom of More.
 - Android TV shows the watched mark and full resolution side by side on small posters.
-- iPhone: showing the playback controls in portrait no longer widens the player past the screen and cuts off the close button, title and quality pills; the pills and option buttons wrap onto a second line instead.
-- Preserve slow apply attribution for the current analysis enqueue transaction.
+- IPhone: showing the playback controls in portrait no longer widens the player past the screen and cuts off the close button, title and quality pills; the pills and option buttons wrap onto a second line instead.
 - System recognizes validated Vulkan HDR tone mapping on AMD devices while retaining native VA-API diagnostics.
 - Automatic quality no longer refuses a 4K title on a device whose decoder stops at 1080p while the lower rungs are still warming up; it starts on the highest rung the device can decode.
 - Android devices report the decoder width for every H.264 profile, so wide (scope) encodes above the decoder's width are no longer offered, and a rendition the decoder refuses falls back to a compatible quality instead of failing.
@@ -220,7 +210,7 @@ from the landing commits into the dated section below. -->
 - An older page of Activity → Starts no longer shows its starts as unobserved once the node holds more than 2,000 newer reports.
 - Managed FFmpeg builds retain Dolby Vision 2 configuration flags when Cinema copies video into MP4 and HLS.
 - Prevent high-bitrate rolling streams from ending during startup when a segment exceeds the writer limit or remote Dolby Vision status needs additional memory.
-- Dolby Vision FEL titles left without a verdict for a node's encoder are now measured by that node instead of their re-qualification lapsing behind other background reads.
+- Dolby Vision FEL titles left without a verdict for a node's encoder are now measured by that node again, instead of their re-qualification lapsing behind the title-scan backlog and other background reads.
 - Linux Cinema now reports Dolby Digital Plus passthrough when the output advertises the 192 kHz carrier used by mpv.
 - Keep Dolby Vision FEL active through the end of supported Safari playback when the final enhancement segments are ready in time.
 - Stop retrying whole-title Dolby Vision refits when a base picture clearly lacks its enhancement picture.
@@ -260,18 +250,15 @@ from the landing commits into the dated section below. -->
 - Playback info on Apple no longer shows a playback address as the file name.
 - Live TV playback info on Apple shows the server as Running again while a channel is playing.
 - Live TV playback info on Android shows a channel whose plan is not yet confirmed as Running with a note, and draws no server state for a phase it does not know.
-- switching quality during a Dolby Atmos playback no longer silently drops Atmos; the player reopens the stream so the sound stays Atmos.
+- Switching quality during a Dolby Atmos playback no longer silently drops Atmos; the player reopens the stream so the sound stays Atmos.
 - A Curator upgrade or additional copy of a movie now joins the existing movie as another version instead of creating a duplicate.
 - On Linux, native FFprobe probes are no longer killed mid-probe when the worker thread that started them goes idle.
-- choosing a Dolby Atmos (E-AC-3) audio track no longer makes playback fail on players that use separate audio streams; the Atmos track now plays untouched and is announced as Atmos to the player.
-- a cluster node whose server crashed during a media probe no longer refuses to start forever once the crashed container's processes are provably gone.
-- the server no longer crashes with a worker stack overflow while analysing titles, which caused playback freezes and restarts on every node since the crate split.
+- Choosing a Dolby Atmos (E-AC-3) audio track no longer makes playback fail on players that use separate audio streams; the Atmos track now plays untouched and is announced as Atmos to the player.
+- A cluster node whose server crashed during a media probe no longer refuses to start forever once the crashed container's processes are provably gone.
 - Show Android playback transcoding as delivery information and wrap its explanation on narrow screens.
-- Keep a contained VOD producer’s paid replacement valid through playback seek recovery.
 - Build the bundled SQLite without process-wide memory statistics, removing a global lock taken on every SQLite allocation.
 - The macOS menu-bar icon returns after restart. The first launch after upgrading may re-enable the tray at login, even if you previously turned it off. Turning off Show tray app at login after upgrading keeps it off.
 - AI subtitles requested from an item page without playing now start at the next encoder turn instead of waiting indefinitely behind background pre-transcoding.
-- The server no longer crashes with a worker stack overflow when building a fragment index after a full source attestation, a regression in the plurxd crate split.
 - Cinema now accounts for fractional audio delays when matching a compatible soundtrack to the selected one.
 - AI subtitles can decode full DTS surround windows without dropping the timing records they need.
 - Preserve FEL qualification for titles with malformed enhancement-layer metadata.
@@ -333,9 +320,9 @@ from the landing commits into the dated section below. -->
 - The server log now says why an AI subtitle range failed, not only its error code.
 - AI subtitles from audio now finish for titles whose soundtrack ends slightly before the video.
 - Newly scanned or changed Dolby Vision HEVC files without a container configuration record are recognised from their own pictures; Profile 5 gets the RPU renderer and HDR10-compatible bases keep direct play.
-- after a server reboot, cached renditions that the previous run kept are now removed at startup instead of holding their storage reservation and blocking startup.
+- After a server reboot, cached renditions that the previous run kept are now removed at startup instead of holding their storage reservation and blocking startup.
 - The macOS server no longer refuses to start after a reboot changes the data volume's device number.
-- a Dolby Vision FEL title re-measurement queued for a node is no longer forgotten when that node restarts or finds its media readers busy; the node measures it once a reader frees.
+- A Dolby Vision FEL title re-measurement queued for a node is no longer forgotten when that node restarts or finds its media readers busy; the node measures it once a reader frees.
 - Dolby Vision FEL upgrades are no longer declined by Apple clients once the prepared successor's output capture seals.
 - Apple clients recover a reopen that named a quality candidate the server no longer has, instead of showing "Server returned 409".
 - The web player's quality control now says HDR10+ for a stream that carries HDR10+ metadata, instead of HDR10.
