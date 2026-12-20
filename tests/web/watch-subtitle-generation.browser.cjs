@@ -150,7 +150,20 @@ test('watch generation survives real controller ledger refresh and preserves att
   },initialWidth);
   await page.evaluate(()=>playerActivity());
   await page.locator('#pbfs').click();
-  await page.waitForFunction(()=>!!document.fullscreenElement&&document.querySelector('.pgs-overlay')?.hidden);
+  // The player's own fullscreen is #player, which holds the canvas, so the
+  // overlay stays drawn and fitted to the video there.
+  await page.waitForFunction(()=>{
+   const canvas=document.querySelector('.pgs-overlay'),video=document.getElementById('video');
+   if(document.fullscreenElement?.id!=='player'||!canvas||canvas.hidden) return false;
+   const box=canvas.getBoundingClientRect(),element=video.getBoundingClientRect();
+   return Math.abs(box.width/box.height-16/9)<0.01&&
+    Math.abs(box.left+box.width/2-element.left-element.width/2)<1;
+  });
+  // Fullscreen on the video element alone leaves the sibling canvas behind.
+  await page.evaluate(()=>document.exitFullscreen());
+  await page.waitForFunction(()=>!document.fullscreenElement);
+  await page.evaluate(()=>document.getElementById('video').requestFullscreen());
+  await page.waitForFunction(()=>document.fullscreenElement?.id==='video'&&document.querySelector('.pgs-overlay')?.hidden);
   await page.evaluate(()=>document.exitFullscreen());
   await page.waitForFunction(()=>!document.fullscreenElement&&!document.querySelector('.pgs-overlay')?.hidden);
   await page.evaluate(()=>{document.getElementById('video').currentTime=30;});

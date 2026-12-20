@@ -1466,7 +1466,9 @@ async function seekTo(targetSec, forceReopen=false, autoHeightOverride=null, vie
     v.onloadedmetadata=()=>{
       if(!attachment.current()) return;
       v.onloadedmetadata=null;
-      applyPlaybackAttachmentPosition(v,me,attachment,targetSec); };
+      applyPlaybackAttachmentPosition(v,me,attachment,targetSec);
+      // resetMediaSource tore the PGS overlay down with the old attachment.
+      reattachPgsOverlay(v,me); };
     setPlaybackMediaSource(v,url); markPlaybackControlSeekExecuted(me,targetSec);
     armStall(targetSec,20000); applyPlaybackTransportIntent(v,me);
     return;

@@ -415,9 +415,15 @@ let CAPS_Q=capsQuery(PLAY_CAPS);
 function pgsOverlaySupported(v=null){
   if(typeof HTMLVideoElement==="undefined"||typeof createImageBitmap!=="function"
     ||typeof ResizeObserver!=="function"||typeof HTMLVideoElement.prototype.requestVideoFrameCallback!=="function") return false;
-  const fullscreen=document.fullscreenElement
-    ||("webkitFullscreenElement" in document&&document.webkitFullscreenElement);
-  return !fullscreen
+  // The overlay canvas is the video's sibling inside #player. Element
+  // fullscreen on #player (the player's own fullscreen) keeps both on screen,
+  // so it is still an inline surface. Fullscreen on anything that does not
+  // contain the video, or the video element itself, leaves the canvas behind.
+  const prefixed=/** @type {{webkitFullscreenElement?: Element|null}} */ (/** @type {unknown} */ (document));
+  const fullscreen=document.fullscreenElement||prefixed.webkitFullscreenElement||null;
+  const host=v?.parentElement||null;
+  const covered=!!fullscreen&&!(host&&fullscreen!==v&&fullscreen.contains(host));
+  return !covered
     &&(!v||(document.pictureInPictureElement!==v&&!v.webkitDisplayingFullscreen
       &&(!v.webkitPresentationMode||v.webkitPresentationMode==="inline")
       &&!v.webkitCurrentPlaybackTargetIsWireless&&v.remote?.state!=="connected"));
@@ -466,7 +472,7 @@ function capsDocument(c, limits){
     audio:String(c.acodec||"").split(",").filter(Boolean),
     containers:String(c.container||"").split(",").filter(Boolean),
     transports:["progressive","hls","hls-bounded-range-v1","hls-split-av-v1"],
-    ...(typeof pgsOverlaySupported==="function"&&pgsOverlaySupported()?{subtitle_overlays:["pgs-v1"]}:{}),
+    ...(typeof pgsOverlaySupported==="function"&&pgsOverlaySupported(document.getElementById("video"))?{subtitle_overlays:["pgs-v1"]}:{}),
     hls_hevc_sample_entries:Array.isArray(c.hlsHevcSampleEntries)
       ?c.hlsHevcSampleEntries.filter(x=>x==="hvc1"||x==="hev1").filter((x,i,a)=>a.indexOf(x)===i).slice(0,2):[],
     progressive_hevc_sample_entries:Array.isArray(c.progressiveHevcSampleEntries)

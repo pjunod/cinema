@@ -190,7 +190,7 @@ function prePlayBurnNeeded(decision, index){
   const sel=decision.selection||{};
   const server=sel.subtitle_index===index && !!sel.subtitle_requires_burn_in;
   const track=(decision.subtitles||[]).find(s=>s.index===index);
-  const overlay=track?.overlay==="pgs-v1"&&pgsOverlaySupported();
+  const overlay=track?.overlay==="pgs-v1"&&pgsOverlaySupported(document.getElementById("video"));
   return server || (subNeedsBurn(track)&&!overlay);
 }
 // What a pre-play selection means for the cold start, decided in one place so

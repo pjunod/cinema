@@ -330,6 +330,15 @@ async function setSub(index){
 // Apply an existing subtitle choice to its current media element. A stream
 // handoff or offset change needs fresh rendition/track state without issuing
 // a viewer command that would supersede the handoff's reserved recipe.
+// A reopen that replaces the media attachment in place (the direct-play stall
+// restart) keeps the text <track>s on the element, but resetMediaSource tears
+// a PGS overlay down with the old attachment. Attach it to the new one.
+function reattachPgsOverlay(v,me){
+  if(!(me?.curSub>=0)||me.burnedSub!=null||me._pgsOverlayCleanup) return false;
+  if((me.subs||[]).find(s=>s.index===me.curSub)?.overlay!=="pgs-v1") return false;
+  void attachPlaybackSubtitle(v,me,me.curSub);
+  return true;
+}
 async function attachPlaybackSubtitle(v,me,index,loadedVtt=null,parsed=null){
   if(!v||!me||PLAYER!==me||me.curSub!==index||document.getElementById("video")!==v) return;
   const captionSerial=me.captionIntentSerial;
