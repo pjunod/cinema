@@ -1538,7 +1538,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     method:p.method,copyHls:p.copyHls,autoHeight:p.autoHeight,encoder:p.encoder,
     qualityCandidateId:p.qualityCandidateId,deliveredRange:p.deliveredRange,
     deliveredDvProfile:p.deliveredDvProfile,deliveredHdr10Plus:p.deliveredHdr10Plus,
-    qualityRange:p.mediaAttachment?.qualityRange,
+    qualityRange:p.mediaAttachment?.qualityRange,qualityHdr10Plus:p.mediaAttachment?.qualityHdr10Plus,
     nativeSubtitles:p.mediaAttachment?.nativeSubtitles,
     enhancement:p.enhancement||null,hdr10plus:p.hdr10plus||null,health:p.health,healthObservedAt:p.healthObservedAt,
     presentationAdvancedAt:p.presentationAdvancedAt,
@@ -1603,6 +1603,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   if(state.selection?.dynamic_range) p.deliveredRange=state.selection.dynamic_range;
   if(p.mediaAttachment){
     p.mediaAttachment.qualityRange=state.selection?.dynamic_range||null;
+    p.mediaAttachment.qualityHdr10Plus=state.selection?.dynamic_range?state.deliveredHdr10Plus??null:null;
     // A prepared index does not promise a subtitle group. On a master, embedded tracks
     // keep their ordinals. A saved track can move between the two manifests,
     // so use its stable file-scoped WebVTT URL for the successor.

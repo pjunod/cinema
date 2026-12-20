@@ -27,6 +27,7 @@ publish receipts under the same names, so ``adopt`` reuses those passes too.
 from __future__ import annotations
 
 import argparse
+import hashlib
 from dataclasses import dataclass, field
 import io
 import json
@@ -152,6 +153,34 @@ def read_json(path, limit=MAX_RECEIPT_BYTES):
 
 
 digest_lines = evidence.digest_lines
+
+
+def archive_identity(path):
+    """The archive's size and SHA-256, as the plan records them and a shard checks them."""
+    digest, size = hashlib.sha256(), 0
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+            size += len(block)
+    return {"bytes": size, "sha256": digest.hexdigest()}
+
+
+def require_archive(plan, archive):
+    """Refuse an archive that is not the one the plan was made from.
+
+    The plan is the archive job's statement of what it built. A shard runs nothing from bytes
+    that statement does not name: a cut-off download, or an archive from another build.
+    """
+    stated = plan.get("archive")
+    require(isinstance(stated, dict) and set(stated) == {"bytes", "sha256"}
+            and type(stated["bytes"]) is int and isinstance(stated["sha256"], str)
+            and HEX64.fullmatch(stated["sha256"]),
+            "the plan does not state its archive's size and SHA-256")
+    size = Path(archive).stat().st_size
+    require(size == stated["bytes"], f"the archive is {size} bytes; the plan states {stated['bytes']}")
+    found = archive_identity(archive)["sha256"]
+    require(found == stated["sha256"], f"the archive's SHA-256 is {found}; the plan states {stated['sha256']}")
+    return found
 
 
 # --------------------------------------------------------------------------
@@ -1179,14 +1208,15 @@ def run_shard(plan_path, archive, index, threads):
     plan = read_json(plan_path)
     count = plan["shards"]
     require(1 <= index <= count, f"shard {index} is outside 1..{count}")
+    checked = require_archive(plan, archive)
     test_tmp = use_checkout_test_tmp()
     try:
-        return run_shard_tests(plan, archive, index, count, threads, test_tmp)
+        return run_shard_tests(plan, archive, index, count, threads, test_tmp, checked=checked)
     finally:
         shutil.rmtree(test_tmp, ignore_errors=True)
 
 
-def run_shard_tests(plan, archive, index, count, threads, test_tmp):
+def run_shard_tests(plan, archive, index, count, threads, test_tmp, *, checked):
     require_test_disk(test_tmp)
     bound_cpus()
     outcomes = {}
@@ -1217,8 +1247,11 @@ def run_shard_tests(plan, archive, index, count, threads, test_tmp):
         results[crate] = {"passed": sorted(t for t, o in mine.items() if o == "PASS"),
                           "failed": sorted(t for t, o in mine.items() if o == "FAIL"),
                           "skipped": sorted(t for t, o in mine.items() if o == "SKIP")}
+    # `checked` is the digest run_shard measured and matched to the plan before any test ran; the
+    # receipt names it so the verdict can hold it to the plan it reads itself.
     receipt = {"schema": SCHEMA, "producer": "validation.rust_units", "run": plan["run"],
                "index": index, "shards": count, "head": plan["head"],
+               "archive": checked,
                "job": JOB_SHARD.format(index=index), "results": results}
     write_json(STATE / "shard" / "receipt.json", receipt)
     failed = sum(len(r["failed"]) for r in results.values())
@@ -1237,15 +1270,21 @@ def collect(plan, receipts):
 
     Complete means one receipt per shard and every planned test exactly once
     with a non-skipped outcome. Failed outcomes remain visible to the gate.
-    Integrity problems (a receipt from another plan, a test in two shards)
-    raise; a missing shard or test is returned so the passes that did run can
-    still be published.
+    Integrity problems (a receipt from another plan or archive, a test in two
+    shards) raise; a missing shard or test is returned so the passes that did
+    run can still be published.
     """
+    stated = plan.get("archive")
+    require(isinstance(stated, dict) and isinstance(stated.get("sha256"), str)
+            and HEX64.fullmatch(stated["sha256"]), "the plan does not state its archive's size and SHA-256")
     by_index = {}
     for receipt in receipts:
         require(receipt.get("schema") == SCHEMA and receipt.get("run") == plan["run"]
                 and receipt.get("shards") == plan["shards"] and receipt.get("head") == plan["head"],
                 "a shard receipt belongs to another plan")
+        require(receipt.get("archive") == stated["sha256"],
+                f"shard {receipt.get('index')} ran from archive {receipt.get('archive')}; "
+                f"the plan states {stated['sha256']}")
         index = receipt.get("index")
         require(index not in by_index, f"two receipts for shard {index}")
         by_index[index] = receipt
@@ -1397,6 +1436,7 @@ def command_plan(args):
     listing = read_json(args.listing, limit=256 * 1024 * 1024)
     plan = make_plan(selection_doc, pending, listing, config, int(os.environ.get("GITHUB_RUN_ID", "0")),
                      fanout=getattr(args, "fanout", False))
+    plan["archive"] = archive_identity(args.archive)
     write_json(args.output, plan)
     total = sum(len(c["remaining"]) + len(c["serial"]) for c in plan["crates"].values())
     adopted = sum(len(c["adopted"]) for c in plan["crates"].values())
@@ -1677,6 +1717,7 @@ def command_devcheck_plan(args):
     matching = filter_matches(read_json(args.matching, limit=256 * 1024 * 1024)) if args.matching else None
     plan = devcheck_plan(tree.commit, crates, keys, listing, config,
                          int(os.environ.get("GITHUB_RUN_ID", "0")), matching)
+    plan["archive"] = archive_identity(args.archive)
     write_json(args.output, plan)
     summarize([f"Rust units development check at {tree.commit[:12]}: "
                f"{sum(len(c['remaining']) + len(c['serial']) for c in plan['crates'].values())} tests."] +
@@ -1756,6 +1797,7 @@ def main(argv=None):
     p.add_argument("--selection", default=str(STATE / "selection.json"))
     p.add_argument("--pending", default=str(STATE / "pending.json"))
     p.add_argument("--listing", required=True)
+    p.add_argument("--archive", required=True, help="the archive the listing was read from")
     p.add_argument("--output", default=str(STATE / "plan.json"))
     p.add_argument("--fanout", action="store_true",
                    help="run a plan of two or more shards as one job on AWS spot VMs (validation/fanout/ci.py)")
@@ -1789,6 +1831,7 @@ def main(argv=None):
     p = sub.add_parser("devcheck-plan", help="a one-shard plan of a development check's tests")
     p.add_argument("--crates", required=True)
     p.add_argument("--listing", required=True)
+    p.add_argument("--archive", required=True, help="the archive the listing was read from")
     p.add_argument("--matching", help="the same listing filtered by the check's filterset")
     p.add_argument("--output", default=str(STATE / "plan.json"))
     p.set_defaults(func=command_devcheck_plan)

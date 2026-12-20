@@ -942,14 +942,7 @@ fn preparation_route_matches(
         && route.request_fingerprint == preparation.request_fingerprint
         && route.owner_node_id == preparation.owner_node_id
         && route.owner_epoch == 1
-        && ((route.recipe_json == preparation.recipe_json
-            && route.response_json == preparation.response_json)
-            || crate::store::prepared_output::sealed_reservation_matches(
-                &preparation.recipe_json,
-                &preparation.response_json,
-                &route.recipe_json,
-                &route.response_json,
-            ))
+        && crate::store::PreparedOutputSeal::reserved_json_matches(preparation, route)
         && route.media_origin_ms == preparation.media_origin_ms
         && route.state == "active"
         && route.publication_ready_at_ms == MEDIA_SESSION_PUBLICATION_BLOCKED

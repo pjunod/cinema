@@ -39,6 +39,7 @@
  * @property {boolean} [requestHdr10]      what `/decision` asked the session to preserve; survives reopens
  * @property {string|null} deliveredRange  the grade on the wire (decision, then each session's report)
  * @property {string|null} [sourceVideoRange] the server's range for the unchanged source video; null after a transcode decision
+ * @property {string|null} [sourceVideoHdr10Plus] that same answer's `delivered_hdr10plus`, the HDR10+ attribute of `sourceVideoRange`
  * @property {number|null} deliveredDvProfile
  * @property {string|null} deliveredHdr10Plus `delivered_hdr10plus` as the server sent it (copied · carried · generated · not_carried); the badge validates it
  * @property {any} [effectiveProcessing] the accepted current-generation DV processing report behind HDR10-E, or null

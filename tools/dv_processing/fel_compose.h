@@ -548,12 +548,15 @@ static struct {
   int32_t table_data[FEL_COMPOSE_TABLE_ROWS][FEL_COMPOSE_TABLE_WIDTH][2];
   struct fel_compose_params table_params;
   bool table_valid;
-  // Controls only: when set, each pass's GPU time (ns, from the previous
-  // frames; 0 until the GPU reports it) accumulates in timing_ns.
+  // Diagnostic only (the controls and the window helper's frame stage rows):
+  // when set, each pass's GPU time (ns, from earlier frames; a query the GPU
+  // has not answered yet reads 0) accumulates in timing_ns, and timing_samples
+  // counts the answered queries. Nothing reads them back to decide anything.
   bool timing;
   pl_gpu gpu_for_timing;
   pl_timer timer[4];
   uint64_t timing_ns[4];
+  unsigned timing_samples[4];
 } fel_compose_gpu;
 
 static inline pl_tex fel_compose_target(pl_gpu gpu, pl_tex *t, int w, int h, int comps) {
@@ -581,7 +584,11 @@ static inline bool fel_compose_pass(int index, pl_tex target, const struct fel_c
   pl_timer timer = NULL;
   if (fel_compose_gpu.timing) {
     timer = fel_compose_gpu.timer[index];
-    if (timer) fel_compose_gpu.timing_ns[index] += pl_timer_query(fel_compose_gpu.gpu_for_timing, timer);
+    if (timer) {
+      uint64_t ns = pl_timer_query(fel_compose_gpu.gpu_for_timing, timer);
+      fel_compose_gpu.timing_ns[index] += ns;
+      fel_compose_gpu.timing_samples[index] += ns != 0;
+    }
   }
   static const char *names[9] = {"bl0", "bl1", "bl2", "el0", "el1", "el2", "ev0", "ev1", "lut"};
   static const char *slots[9] = {"fct0", "fct1", "fct2", "fct3", "fct4", "fct5", "fct6", "fct7", "fct8"};
@@ -731,6 +738,17 @@ static inline struct pl_frame fel_compose_frame(pl_tex luma, pl_tex chroma, int 
       .repr = {.sys = PL_COLOR_SYSTEM_DOLBYVISION, .levels = PL_COLOR_LEVELS_FULL, .dovi = dovi,
                .bits = {.sample_depth = 16, .color_depth = hdr_bit_depth,
                         .bit_shift = 16 - hdr_bit_depth}}};
+}
+
+// Waits for the GPU, then collects every pass time it has not reported yet.
+static inline void fel_compose_timing_drain(pl_gpu gpu) {
+  if (!fel_compose_gpu.timing) return;
+  pl_gpu_finish(gpu);
+  for (int k = 0; k < 4; k++)
+    for (uint64_t ns; fel_compose_gpu.timer[k] && (ns = pl_timer_query(gpu, fel_compose_gpu.timer[k])); ) {
+      fel_compose_gpu.timing_ns[k] += ns;
+      fel_compose_gpu.timing_samples[k]++;
+    }
 }
 
 static inline void fel_compose_destroy(pl_gpu gpu) {

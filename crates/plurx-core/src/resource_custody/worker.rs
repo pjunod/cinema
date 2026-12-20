@@ -104,6 +104,8 @@ fn obligations(command: &Command) -> Vec<Uuid> {
         #[cfg(target_os = "linux")]
         Command::ClosePreviousPlanning { claim, .. } => vec![claim.obligation],
         #[cfg(target_os = "linux")]
+        Command::ClosePreviousBootEndedS { claim, .. } => vec![claim.obligation],
+        #[cfg(target_os = "linux")]
         Command::ClosePreviousRollingCopyReaders { claim, .. } => vec![claim.obligation],
         #[cfg(target_os = "linux")]
         Command::RecoverRetainedS { proof, .. } => vec![proof.obligation_id()],
@@ -172,6 +174,10 @@ impl CustodyJournal {
         // same-boot init proved the namespace destroyed (planning_exit.rs).
         #[cfg(target_os = "linux")]
         let snapshot = planning_exit::close_previous(&mut storage, &options, snapshot)?;
+        // Retained S output from an earlier kernel boot: the reboot ended its
+        // producers; identify it by inode and dispose (reboot_exit.rs).
+        #[cfg(target_os = "linux")]
+        let snapshot = reboot_exit::close_previous(&mut storage, &options, snapshot)?;
         #[cfg(target_os = "linux")]
         let snapshot = rolling_copy_reader_exit::close_previous(&mut storage, &options, snapshot)?;
         #[cfg(target_os = "linux")]
@@ -339,20 +345,13 @@ impl CustodyJournal {
     #[cfg(target_os = "linux")]
     pub(crate) fn take_recovery_candidates(
         &self,
-        indexed_quarantine: bool,
     ) -> Vec<(
         recovery::RetainedSImportClaim,
         recovery::PositivePreviousOwnerExit,
     )> {
         self.recovery_candidates
             .lock()
-            .map(|mut candidates| {
-                candidates
-                    .extract_if(.., |(claim, _)| {
-                        claim.is_indexed_quarantine() == indexed_quarantine
-                    })
-                    .collect()
-            })
+            .map(|mut candidates| std::mem::take(&mut *candidates))
             .unwrap_or_default()
     }
     #[cfg(target_os = "linux")]
@@ -649,6 +648,7 @@ impl CustodyJournal {
                 Command::RecoverActiveR { .. }
                 | Command::ClosePreviousDirect { .. }
                 | Command::ClosePreviousPlanning { .. }
+                | Command::ClosePreviousBootEndedS { .. }
                 | Command::ClosePreviousRollingCopyReaders { .. } => {
                     unreachable!("change constructs only a transition")
                 }

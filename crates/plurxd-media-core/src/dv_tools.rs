@@ -118,7 +118,7 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// leave reconstruction and metadata acceptance unchanged.
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "2fbf3690afb16af47bbc54b5e91d00c9d9c4f89ba302cfec4bfc9bbf3d62c277";
+    "dff4f66bd5f3ea74cf9d46fc7f841c4162cf05deb68e08dac38a5045471b6c71";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the
