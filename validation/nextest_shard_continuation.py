@@ -225,7 +225,7 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '704cca056d9f26bcd789e47c78315ce3ddf47ec9ef2f95d240b47ed062fdfb9f',
+ '.github/workflows/rust-units.yml': 'af5c5400ad2a48d06843e248ebc2f06b5df91f906198f86d2d89becafe884725',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
@@ -247,7 +247,7 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # The display-target test now reads the media runtime and the VOD refusal
 # census reads daemon callers. Both are dynamic inputs only.
 # The shared evidence ledger (validation/evidence.py) joins the manifest's harness.
-RELOCATED_RUST_INPUTS_SHA256 = '221383b3fd9b3795b83e82ae297f90ea4188c33a4494a05b0340fcfd8601b580'
+RELOCATED_RUST_INPUTS_SHA256 = 'c5ef56a8c7fa2324cbd2fc422d2cc545f7a5d3ea2ea33dec2a9ab23aed72538c'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
