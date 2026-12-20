@@ -23,9 +23,9 @@ step did not run), in `plurx_subtitle_ttfc_seconds{kind}` and
 and as `ttfc_ms` in `GET /api/v1/ai-subtitles/operations/{id}` when the
 answering node produced the cue. Quick wins inside this design: viewer
 progress wakes the worker loop at once, a viewer's heavy turn carries from
-preparation into its first range, viewer text translation preempts like
-speech (ten minutes per job), and cue polls reuse the held read lease until
-the manifest changes. The model identity was already cached per boot by
+preparation into its first range (not during a restart drain), viewer text
+translation preempts like speech for its first slice only, and cue polls
+reuse the held read lease until the manifest changes. The model identity was already cached per boot by
 file identity. A transient live session is a separate design change.
 
 Companion to [offline generation](SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md):
