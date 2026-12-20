@@ -3833,7 +3833,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertTrue(all(row.get("implicit_labels") is False for row in compile_pool))
         self.assertTrue(all((row["os"], row["arch"]) == ("Linux", "X64") for row in compile_pool))
         store = [row for row in fleet["runners"] if "ci-nonvoter-store" in row["labels"]]
-        self.assertCountEqual([row["host"] for row in store], ["lab1", "lab2", "jump1"])
+        self.assertCountEqual([row["host"] for row in store], ["lab1", "jump1"])
         self.assertTrue(all(row["host"] not in fleet["voter_hosts"] for row in store))
         self.assertTrue(all((row["os"], row["arch"]) == ("Linux", "X64") for row in store))
 
@@ -3852,20 +3852,25 @@ assert.equal(context.ACT_TIMER, null);
         backup = {**lab1, "name": "fixture-release-backup", "host": "jump1",
                   "labels": [label for label in lab1["labels"] if label != "incus"]}
 
-        def check_carriers(first, second, alternate=backup):
-            fixture = {"voter_hosts": protected, "runners": [first, second, alternate, compile_carrier]}
+        def check_carriers(first, second=None, alternate=backup):
+            # The dedicated lab2 Store slot retired on 2026-12-19, so
+            # lab1 and its jump1 backup are the whole Store pool; any extra
+            # Store-only carrier is unrostered capacity and must be refused.
+            runners = [first, alternate, compile_carrier] + ([second] if second else [])
+            fixture = {"voter_hosts": protected, "runners": runners}
             with mock.patch(__name__ + ".runner_fleet", return_value=fixture):
                 self.test_full_unit_suite_has_dedicated_bounded_resident_capacity()
-        check_carriers(lab1, store)
-        for first, second in (({**lab1, "host": "lab5"}, store),
+        check_carriers(lab1)
+        for first, second in (({**lab1, "host": "lab5"}, None),
+                              (lab1, store),
                               (lab1, {**store, "host": "lab5"}),
                               ({**lab1, "host": "lab2"}, {**store, "host": "lab1"}),
                               (lab1, {**store, "host": "lab1"})):
-            with self.subTest(primary=first["host"], store=second["host"]), self.assertRaises(AssertionError):
+            with self.subTest(primary=first["host"], store=second["host"] if second else None), self.assertRaises(AssertionError):
                 check_carriers(first, second)
         for host in ("lab1", "lab4"):
             with self.subTest(backup_host=host), self.assertRaises(AssertionError):
-                check_carriers(lab1, store, {**backup, "host": host})
+                check_carriers(lab1, alternate={**backup, "host": host})
 
     def test_publishing_jobs_use_the_qualified_release_pool(self):
         release = ("ci-nonvoter-release-amd64",)
