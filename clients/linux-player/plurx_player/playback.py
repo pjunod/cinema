@@ -756,14 +756,18 @@ class Playback:
         return _track(status.get("published_end_ms")) if status else None
 
     def available_range(self):
-        """The session's seekable end, and whether its producer has finished."""
+        """The session's seekable end, and whether it has stopped growing."""
         status = self.session_status(self.session)
         published = _track(status.get("published_end_ms")) if status else None
         duration = _number(self.mpv.get("duration"))
         ends = [end for end in (published, round(duration * 1000) if duration is not None else None)
                 if end is not None]
-        complete = status is not None and status.get("producer_state") == "complete"
-        return (max(ends) if ends else None), complete
+        # A finished producer is not enough: a native-split session can still
+        # be publishing its tail, so what it produced must all be published.
+        produced = _track(status.get("produced_end_ms")) if status else None
+        final = (status is not None and status.get("producer_state") == "complete"
+                 and published is not None and produced is not None and published >= produced)
+        return (max(ends) if ends else None), final
 
     def on_seek(self):
         self.speaker_atmos.seek()

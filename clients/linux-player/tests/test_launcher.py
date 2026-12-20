@@ -251,16 +251,18 @@ class Seeking(LauncherCase):
         self.assertEqual(len(seek_beat), 1, "one immediate progress report on seek")
         self.assertEqual(seek_beat[0]["body"]["position_ms"], 80_000, "progress on seek")
 
-    def seek_near_the_end_of_a_short_session(self, producer_state, local_seconds):
+    def seek_near_the_end_of_a_short_session(self, producer_state, local_seconds, produced_end_ms=None):
         # An 8 s source is shorter than the native startup window, so its
-        # first snapshot is the whole title (producer complete, ENDLIST).
+        # first snapshot is the whole title (producer complete, ENDLIST), and
+        # mpv reads that playlist's duration as 8 s.
         self.server.published_end_ms = 8_000
+        self.server.produced_end_ms = produced_end_ms
         self.server.producer_state = producer_state
         real_loop = playback_module.Playback.loop
 
         def loop(playback):
             def seek():
-                self.mpv.props(time_pos=local_seconds)
+                self.mpv.props(time_pos=local_seconds, duration=8.0)
                 self.assertTrue(playback.on_event({"event": "seek"}))
                 self.assertTrue(playback.on_event({"event": "playback-restart"}))
 
@@ -286,6 +288,16 @@ class Seeking(LauncherCase):
     def test_a_growing_session_still_recreates_near_its_published_edge(self):
         creates = self.seek_near_the_end_of_a_short_session("running", 7.0)
         self.assertEqual(len(creates), 2, "mpv would wait on the encoder inside the margin")
+
+    def test_a_growing_session_keeps_a_seek_at_the_margin(self):
+        creates = self.seek_near_the_end_of_a_short_session("running", 6.0)
+        self.assertEqual(len(creates), 1, "the margin's own edge is still inside")
+
+    def test_a_finished_producer_still_publishing_its_tail_keeps_the_margin(self):
+        # A native-split session can report its producer complete while the
+        # tail it produced is not yet published: mpv would wait at that edge.
+        creates = self.seek_near_the_end_of_a_short_session("complete", 7.0, produced_end_ms=12_000)
+        self.assertEqual(len(creates), 2, "unpublished production is still a growing edge")
 
 
 class ServerStop(LauncherCase):
