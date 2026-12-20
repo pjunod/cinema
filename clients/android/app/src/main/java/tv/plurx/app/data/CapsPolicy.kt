@@ -125,6 +125,29 @@ data class ClientInfo(
 )
 
 /**
+ * The document a shared-play request carries: this one without the fields a
+ * server may not know yet.
+ *
+ * A shared start is relayed as the client wrote it to the Source server,
+ * which may be older than the viewer's own and belong to someone else. Both
+ * servers close every field of the request against their own types, so one
+ * field either does not know fails the start. The chip name is diagnostic
+ * only and is left out here; on every other request an older server ignores
+ * it.
+ *
+ * `packaging` goes too, and with it every entry that carries one: without
+ * the field a packaging-bound codec ([PACKAGED_VIDEO]) would be claimed for
+ * every container. A shared title in such a codec is re-encoded by the
+ * Source, as it was before the codec could be claimed. What the viewer's own
+ * server advertises ([claimableDecoderLimits]) says nothing about the Source.
+ */
+internal fun DeviceCaps.forSharedPlay(): DeviceCaps {
+    val unpackaged = video.filter { it.packaging == null }
+    return if (client.soc.isEmpty() && unpackaged.size == video.size) this
+    else copy(client = client.copy(soc = ""), video = unpackaged)
+}
+
+/**
  * The system-on-chip as the platform names it, for the device list and logs:
  * "Amlogic S905X5", or empty when the platform does not say.
  *

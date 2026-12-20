@@ -794,4 +794,34 @@ class CapsPolicyTest {
         assertTrue(PACKAGED_VIDEO.values.flatten().all { it.track == "native" })
         assertTrue(Server().capability_features.isEmpty())
     }
+
+    @Test
+    fun aSharedPlayRequestCarriesNoFieldAnOlderServerWouldRefuse() {
+        // Both servers of a shared start close every provided field against
+        // their own types; the chip name is one a server before 2026-12 lacks.
+        // So is `packaging`, and without it a packaging-bound codec would be
+        // claimed for every container, so the codec goes with the field.
+        val document = capsDocument(
+            videoCodecCaps(listOf(VideoDecoderLimit("h264", 1080), VideoDecoderLimit("mpeg4", 360))),
+            listOf("aac"), emptySet(), emptyList(),
+            ClientInfo("android", "fixture", "fixture", soc = "Amlogic S905X5"),
+        )
+        val wire = Json.encodeToString(document)
+        assertTrue(wire.contains("\"soc\":\"Amlogic S905X5\""))
+        assertTrue(wire.contains("\"packaging\""))
+        val shared = document.forSharedPlay()
+        val sharedWire = Json.encodeToString(shared)
+        assertFalse(sharedWire.contains("soc"))
+        assertFalse(sharedWire.contains("packaging"))
+        assertEquals(listOf("h264"), shared.video.map { it.codec })
+        assertEquals(
+            document.copy(
+                client = document.client.copy(soc = ""),
+                video = document.video.filter { it.codec == "h264" },
+            ),
+            shared,
+        )
+        // Nothing else changes, and a document without the fields is itself.
+        assertTrue(shared.forSharedPlay() === shared)
+    }
 }
