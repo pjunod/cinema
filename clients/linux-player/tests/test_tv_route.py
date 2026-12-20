@@ -32,7 +32,11 @@ class ProbeTests(unittest.TestCase):
         self.bin.mkdir()
         self.sysfs = Path(self.dir, "sys")
         self.sysfs.mkdir()
-        self.status = {"lease_devices": [["HDMI-A-1"]], "saved_configuration": False}
+        # As at the desktop: Mutter offers no connector until one is marked
+        # for lease, so the candidates come from the monitors.
+        self.status = {"lease_devices": [[]], "saved_configuration": False,
+                       "monitors": {"eDP-1": {"desktop": True, "for_lease": False},
+                                    "HDMI-A-1": {"desktop": True, "for_lease": False}}}
         self.sink = dict(LLDV_RGB)
         self.options = "--drm-lease-fd\n--drm-vsif-metadata\n--drm-hdr-metadata\n"
         self.edid("HDMI-A-1")
@@ -74,7 +78,10 @@ class ProbeTests(unittest.TestCase):
         cases = [
             ("tools", lambda: (self.bin / "dv-vsif").unlink(), "not installed (dv-vsif)"),
             ("renderer", lambda: setattr(self, "options", "--vo\n"), "cannot drive a leased"),
-            ("lease", lambda: self.status.update(lease_devices=[]), "No television output is offered"),
+            ("lease", lambda: self.status.update(lease_devices=[], lease_error="no wp_drm_lease_device_v1"),
+             "offers no DRM lease"),
+            ("alone", lambda: self.status["monitors"].pop("eDP-1"), "No external display"),
+            ("laptop only", lambda: self.status["monitors"].pop("HDMI-A-1"), "No external display"),
             ("dolby", lambda: self.sink.update(status=0), "does not advertise Dolby Vision"),
             ("tv-led", lambda: self.sink.update(low_latency=False), "only TV-led"),
             ("4:2:2", lambda: self.sink.update(low_latency_444=False), "NVIDIA driver 621"),
@@ -95,13 +102,19 @@ class ProbeTests(unittest.TestCase):
                 self.assertIsNone(found.route)
                 self.assertIn(reason, found.reason)
 
+    def test_an_edid_attribute_reporting_size_zero_is_still_read(self):
+        # The kernel's edid sysfs attribute stats as 0 bytes whatever it holds.
+        with mock.patch("os.path.getsize", return_value=0):
+            self.assertIsNotNone(self.probe().route)
+
     def test_no_control_window_means_no_route(self):
         found = self.probe(controls=False)
         self.assertIsNone(found.route)
         self.assertIn("GTK 4", found.reason)
 
     def test_the_remembered_connector_is_preferred_and_one_without_edid_is_skipped(self):
-        self.status["lease_devices"] = [["DP-2", "HDMI-A-1", "HDMI-A-2"]]
+        for name in ("DP-2", "HDMI-A-2"):
+            self.status["monitors"][name] = {"desktop": True, "for_lease": False}
         self.edid("HDMI-A-2")
         self.assertEqual(self.probe().route.connector, "HDMI-A-1")  # DP-2 has no EDID
         self.assertEqual(self.probe("HDMI-A-2").route.connector, "HDMI-A-2")
@@ -117,14 +130,17 @@ class WrapTests(unittest.TestCase):
         args = tv_route.wrap(desktop, route)
         self.assertEqual(args[:7], ["/usr/bin/dv-hdmi-lease", "run", "--connector", "HDMI-A-1",
                                     "--reset-command", "/usr/bin/dv-hdmi-reset {lease_fd}", "--"])
+        spaced = tv_route.wrap(desktop, tv_route.TvRoute("HDMI-A-1", 1000, PAYLOAD, "/l", "/home/a b/dv-hdmi-reset"))
+        self.assertEqual(spaced[5], "'/home/a b/dv-hdmi-reset' {lease_fd}")
         mpv = args[7:]
         self.assertEqual(mpv[0], "/usr/bin/mpv")
         self.assertEqual([a for a in mpv if a.startswith(("--vo=", "--gpu-api=", "--gpu-context="))],
                          ["--vo=gpu-next", "--gpu-api=opengl", "--gpu-context=drm"])
         for option in ("--drm-lease-fd={lease_fd}", f"--drm-vsif-metadata={PAYLOAD}", "--drm-hdr-metadata=no",
                        "--target-prim=bt.2020", "--target-trc=pq", "--target-peak=1499.5",
-                       "--input-ipc-server=/run/s", "--hwdec=auto-safe", "--force-window=yes", "--osc=no"):
+                       "--input-ipc-server=/run/s", "--hwdec=auto-safe", "--force-window=immediate", "--osc=no"):
             self.assertIn(option, mpv)
+        self.assertNotIn("--force-window=yes", mpv)
         self.assertNotIn("--target-colorspace-hint=yes", mpv)
 
 

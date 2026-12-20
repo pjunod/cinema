@@ -246,13 +246,13 @@ How it works ([tv_route.py](plurx_player/tv_route.py)): the display-stack projec
 The entry is selectable only when every check passes, and otherwise shows why:
 - the display tools are installed;
 - this mpv maps Dolby Vision itself and has the lease options;
-- the desktop offers the connector for lease;
+- the desktop supports DRM leases (GNOME 48 or later), and an external display is connected beside the desktop's own screen;
 - the television advertises low-latency Dolby Vision over RGB. A television that takes it only as YCbCr 4:2:2 12-bit needs NVIDIA driver 621.
 - GTK 4 for Python is installed (`python3-gi`, `gir1.2-gtk-4.0`, which the package recommends).
 
 When a chosen television cannot be used, or its lease fails at start, playback opens on the desktop before capabilities go to the server. The menu then shows **TV not used** with the reason.
 
-On the television, mpv has no window and so no keyboard or mouse. The launcher opens a small **plurx Player · TV** window on the desktop ([control_window.py](plurx_player/control_window.py)). It forwards each key to Cinema's own bindings (space, arrows, Enter, the menus), keeps the laptop from idling or suspending, and stops playback when you close it. A remote in the web app would need the server to relay commands; that is a separate effort.
+On the television, mpv has no window and so no keyboard or mouse. The launcher opens a small **plurx Player · TV** window on the desktop ([control_window.py](plurx_player/control_window.py)). It forwards each key to Cinema's own bindings (space, arrows, Enter, the menus), keeps the laptop from idling or suspending, and stops playback when you close it. If the window goes away for any reason, the launcher stops playback, because nothing else could pause it. A start counts as good only once mpv reports its output open (`--force-window=immediate`), so a renderer that cannot drive the lease also falls back to the desktop. A remote in the web app would need the server to relay commands; that is a separate effort.
 
 The capabilities document is the desktop's native Dolby Vision claim plus `display.dolby_vision_mode: "lldv"`. The server reads that field as a diagnostic only (`caps.rs` `DolbyVisionMode`), because the player maps the same streams either way.
 

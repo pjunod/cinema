@@ -27,6 +27,7 @@ from dataclasses import dataclass
 import glob
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -118,11 +119,21 @@ def probe(binary, env, preferred=None, which=shutil.which, edid_glob=EDID_GLOB, 
         report = None
     if not isinstance(report, dict):
         return Probe(None, "The desktop's lease service did not answer")
-    offered = [name for device in report.get("lease_devices") or [] if isinstance(device, list)
-               for name in device if isinstance(name, str)]
+    # Mutter offers a connector over wp_drm_lease_v1 only once a
+    # configuration marks it for lease, which `dv-hdmi-lease run` does itself.
+    # Before that, the candidates are the connected monitors in the desktop
+    # that are not its only one; a lease device must merely exist.
+    if report.get("lease_error") or not isinstance(report.get("lease_devices"), list) \
+            or not report["lease_devices"]:
+        return Probe(None, "The desktop offers no DRM lease (GNOME 48 or later is needed)")
+    monitors = report.get("monitors")
+    if not isinstance(monitors, dict):
+        return Probe(None, "The desktop's monitor configuration could not be read")
+    desktop = sorted(name for name, m in monitors.items()
+                     if isinstance(m, dict) and (m.get("desktop") or m.get("for_lease")))
+    offered = [name for name in desktop if len(desktop) > 1 and not name.startswith(("eDP", "LVDS", "DSI"))]
     if not offered:
-        return Probe(None, report.get("lease_error") and "The desktop offers no output for lease"
-                     or "No television output is offered for lease")
+        return Probe(None, "No external display is connected beside the desktop's own screen")
     candidates = [preferred] if preferred in offered else offered
     reason = None
     for connector in candidates:
@@ -140,7 +151,13 @@ def probe(binary, env, preferred=None, which=shutil.which, edid_glob=EDID_GLOB, 
 def _sink(tool, connector, env, edid_glob):
     """The sink's maximum target luminance, or a reason it cannot be used."""
     paths = sorted(glob.glob(edid_glob.format(connector=connector)))
-    if not paths or not os.path.getsize(paths[0]):
+    try:
+        # The kernel's edid attribute reports size 0 whatever it holds: read it.
+        with open(paths[0], "rb") as handle:
+            present = bool(handle.read(128)) if paths else False
+    except (IndexError, OSError):
+        present = False
+    if not present:
         return f"{connector} reports no EDID"
     done = _run([tool, paths[0]], env)
     try:
@@ -171,8 +188,11 @@ def wrap(args, route):
     output.
     """
     binary, rest = args[0], [a for a in args[1:] if not a.startswith(DESKTOP_ONLY)]
+    # immediate: mpv opens the output at start and exits when it cannot,
+    # instead of idling with no picture on a leased, black television.
+    rest = [a for a in rest if not a.startswith("--force-window")] + ["--force-window=immediate"]
     video = ["--vo=gpu-next", "--gpu-api=opengl", "--gpu-context=drm", "--drm-lease-fd={lease_fd}",
              "--drm-format=xrgb2101010", f"--drm-vsif-metadata={route.payload}", "--drm-hdr-metadata=no",
              "--target-prim=bt.2020", "--target-trc=pq", f"--target-peak={route.max_nits:g}"]
     return [route.lease, "run", "--connector", route.connector,
-            "--reset-command", f"{route.reset} {{lease_fd}}", "--", binary, *video, *rest]
+            "--reset-command", f"{shlex.quote(route.reset)} {{lease_fd}}", "--", binary, *video, *rest]

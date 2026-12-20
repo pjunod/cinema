@@ -284,6 +284,10 @@ def _redeem_and_play(args, deps, handoff, http, gate):
             log(f"television route failed, using the desktop: {error}")
             picture.update(active="desktop", fallback="The TV output could not be started")
             tv = None
+            try:
+                os.unlink(socket_path)  # the stopped renderer's socket
+            except FileNotFoundError:
+                pass
             mpv = renderer(None)
             mpv.start()
         if tv is not None:
@@ -291,6 +295,9 @@ def _redeem_and_play(args, deps, handoff, http, gate):
                 controls = deps.tv_controls(socket_path, tv.connector, env)
             except OSError as error:
                 log(f"TV control window failed: {error}")
+            # Without the window, playback on the television has no input:
+            # stop it rather than leave a film running that cannot be paused.
+            _watch_controls(controls, mpv)
         while True:
             # All renderers follow PipeWire. Only the qualified renderer
             # advertises the extra HLS sample entries.
@@ -344,6 +351,19 @@ def _picture(deps, binary, native_dovi, env, preferences):
     if chosen and use is None:
         log(f"television route chosen but unavailable: {found.reason}")
     return picture, use
+
+
+def _watch_controls(controls, mpv):
+    def watch():
+        if controls is not None:
+            controls.wait()
+        if not mpv.closed and mpv.proc is not None and mpv.proc.poll() is None:
+            log("the TV control window closed; stopping playback on the TV")
+            try:
+                mpv.command("quit", timeout=2.0)
+            except MpvError:
+                pass
+    threading.Thread(target=watch, name="tv-controls", daemon=True).start()
 
 
 def _stop_controls(controls):

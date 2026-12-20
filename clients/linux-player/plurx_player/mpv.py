@@ -36,6 +36,8 @@ SAFETY_ARGS = ["--ytdl=no"]
 # environment without them.
 LOADER_OVERRIDES = ("LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT")
 CLOSED = "__closed__"
+# Seconds a television start may take to open its output (tv_route.py).
+TV_OUTPUT_TIMEOUT = 10.0
 CINEMA_SCRIPT = Path(__file__).resolve().parent / "scripts" / "cinema.lua"
 
 
@@ -204,6 +206,26 @@ class Mpv:
         self._sock = sock
         threading.Thread(target=self._read, name="mpv-ipc", daemon=True).start()
         self._require_release()
+        if self.tv_route is not None:
+            self._require_output()
+
+    def _require_output(self):
+        """On the television, a good start is one whose video output opened.
+
+        mpv answers IPC before --force-window=immediate opens the output, and
+        exits when it cannot; until then current-vo is empty.
+        """
+        deadline = time.monotonic() + TV_OUTPUT_TIMEOUT
+        while True:
+            if self.closed or self.proc.poll() is not None:
+                self.kill()
+                raise MpvError("mpv could not open the television output")
+            if self.get("current-vo"):
+                return
+            if time.monotonic() > deadline:
+                self.kill()
+                raise MpvError("mpv did not open the television output in time")
+            time.sleep(0.05)
 
     def _require_release(self):
         """Refuse an mpv without the user-data properties Cinema talks through.
@@ -213,6 +235,9 @@ class Mpv:
         play fails later with "set_property: property not found".
         """
         version = self.get("mpv-version")
+        if version is None and (self.closed or self.proc.poll() is not None):
+            self.kill()
+            raise MpvError(f"mpv exited with status {self.proc.returncode} before it was ready")
         release = mpv_release(version)
         if release is not None and release < MINIMUM_MPV:
             self.kill()
@@ -308,6 +333,9 @@ class Mpv:
 
     def quit(self, timeout=5.0):
         if self.proc is None:
+            return
+        if self._sock is None:
+            self.kill()  # never connected: nothing to ask, nothing to wait for
             return
         if self.proc.poll() is None and not self.closed:
             try:

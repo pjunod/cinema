@@ -97,10 +97,12 @@ def check():
 def run(ipc_path, connector):  # pragma: no cover - needs a desktop session
     import gi  # noqa: PLC0415
     gi.require_version("Gtk", "4.0")
-    from gi.repository import Gdk, GLib, Gtk  # noqa: PLC0415
+    from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: PLC0415
 
     ipc = Ipc(ipc_path)
-    app = Gtk.Application(application_id="org.plurx.Player.TvControls")
+    # NON_UNIQUE: a stale instance on the session bus must not take this
+    # activation and leave this playback without controls.
+    app = Gtk.Application(application_id="org.plurx.Player.TvControls", flags=Gio.ApplicationFlags.NON_UNIQUE)
     state = {"cookie": 0}
 
     def on_key(_controller, keyval, _keycode, modifiers):
@@ -110,7 +112,8 @@ def run(ipc_path, connector):  # pragma: no cover - needs a desktop session
                       ctrl=bool(modifiers & Gdk.ModifierType.CONTROL_MASK),
                       alt=bool(modifiers & Gdk.ModifierType.ALT_MASK),
                       shift=bool(modifiers & Gdk.ModifierType.SHIFT_MASK),
-                      meta=bool(modifiers & (Gdk.ModifierType.META_MASK | Gdk.ModifierType.SUPER_MASK)))
+                      # mpv's Meta is the Super key; GTK sets META_MASK with Alt.
+                      meta=bool(modifiers & Gdk.ModifierType.SUPER_MASK))
         if key is None:
             return False
         if not ipc.send("keypress", key):

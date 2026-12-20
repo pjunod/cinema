@@ -1004,6 +1004,7 @@ class TelevisionRoute(LauncherCase):
         self.route = launcher_module.tv_route.TvRoute("HDMI-A-1", 1000.0, "46d00003" + "00" * 23,
                                                       self.lease, "/usr/bin/dv-hdmi-reset")
         self.reason = None
+        self.mpv.props(current_vo="gpu-next")
 
     def choose_tv(self):
         from plurx_player.cinema import Preferences
@@ -1069,6 +1070,24 @@ class TelevisionRoute(LauncherCase):
         picture = self.picture()
         self.assertEqual((picture["chosen"], picture["active"]), ("tv", "desktop"))
         self.assertEqual(picture["fallback"], "The TV output could not be started")
+
+    def test_a_renderer_that_cannot_open_the_television_falls_back_to_the_desktop(self):
+        self.choose_tv()
+        self.mpv.props(current_vo=None)
+        with mock.patch.object(mpv_module, "TV_OUTPUT_TIMEOUT", 0.5):
+            self.assertEqual(self.play(), 0)
+        self.assertIn("--gpu-api=vulkan", self.mpv.argv())
+        self.assertNotIn("dolby_vision_mode", self.caps()["display"])
+        self.assertEqual(self.picture()["fallback"], "The TV output could not be started")
+
+    def test_playback_on_the_television_stops_when_its_control_window_dies(self):
+        self.choose_tv()
+        self.controls_window = lambda ipc, connector, env: (
+            self.controls.append(connector) or subprocess.Popen([sys.executable, "-c", "pass"]))
+        self.clock.at(30, self.mpv.close)
+        self.assertEqual(self.run_launcher(tv_restore=lambda env, log: None, tv_probe=self.probe,
+                                           tv_controls=self.controls_window), 0)
+        self.assertIn(["quit"], self.mpv.commands())
 
     def test_an_unavailable_television_says_why_and_plays_on_the_desktop(self):
         self.choose_tv()
