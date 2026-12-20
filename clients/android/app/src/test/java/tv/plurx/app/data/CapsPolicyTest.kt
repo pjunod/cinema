@@ -896,4 +896,25 @@ class CapsPolicyTest {
         // Nothing else changes, and a document without the fields is itself.
         assertTrue(shared.forSharedPlay() === shared)
     }
+
+    @Test
+    fun thePackagingRulesAreWiredWhereTheDocumentIsBuiltAndSent() {
+        // The rules above are pure; these are the three places that use them.
+        val data = "src/main/java/tv/plurx/app/data"
+        assertTrue(
+            java.io.File("$data/Caps.kt").readText()
+                .contains("videoCodecCaps(claimableDecoderLimits(videoLimits, Session.capabilityFeatures))"),
+        )
+        assertTrue(
+            java.io.File("$data/SharedDecisionClient.kt").readText()
+                .contains("Caps.snapshot(device).document.forSharedPlay()"),
+        )
+        // The no-picture rescue is spent only once the error handler is past
+        // the exits that decline it.
+        val handler = java.io.File("src/main/java/tv/plurx/app/player/Controller.kt").readText()
+            .substringAfter("private suspend fun handlePlayerError(")
+            .substringBefore("reportControlEvidence(")
+        assertTrue(handler.contains("paused error parked"))
+        assertTrue(handler.substringAfter("paused error parked").contains("unreadablePictureEpoch = failureEpoch"))
+    }
 }

@@ -274,6 +274,16 @@ impl DeviceProfile {
         })
     }
 
+    /// Whether `decision`'s video may be copied into a stream the server
+    /// builds: a remux, or a copy rendition of an HLS session. "Not a
+    /// transcode" is not enough. A direct play of a packaging-bound codec says
+    /// the file plays as it is, and every copy the server makes of it is the
+    /// fragmented MP4 nothing claimed.
+    pub fn admits_video_copy(&self, file: &MediaFile, decision: &Decision) -> bool {
+        decision.method != PlaybackMethod::Transcode
+            && !self.video_copy_needs_source_packaging(file)
+    }
+
     /// Whether the client can read this file's video track where it sits.
     /// Always true for a codec the client attached no packaging to.
     /// `tags_recorded` is [`RenderCaps::video_codec_tags_recorded`].
@@ -289,10 +299,14 @@ impl DeviceProfile {
         };
         // A row that cannot say how its track is carried is not readable
         // "as claimed"; neither is a kind this server does not know, even
-        // when the file's own kind is unknown too.
-        let Some(track) =
-            caps::VideoTrackKind::of(container, file.video_codec_tag.as_deref(), tags_recorded)
-        else {
+        // when the file's own kind is unknown too. The tag backfill reads a
+        // row's stored probe, so a row without one was never looked at,
+        // whatever the stamp says.
+        let Some(track) = caps::VideoTrackKind::of(
+            container,
+            file.video_codec_tag.as_deref(),
+            tags_recorded && file.probed,
+        ) else {
             return false;
         };
         readable.iter().any(|packaging| {
@@ -1688,6 +1702,27 @@ pub fn decide(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> D
         reasons.push(limit.reason(lost_range));
     }
 
+    // A manual A/V sync correction can only be applied by ffmpeg, so direct
+    // play is off the table for that file — remux at minimum.
+    let has_av_offset = file.audio_offset_ms != 0;
+
+    // A codec the client reads from named packagings only is never copied.
+    // The client vouched for files; a remux hands it the same stream in
+    // fragmented MP4, which nothing claimed. The file plays as it is or the
+    // video is re-encoded, as it was before the codec could be claimed. Decided
+    // here, before any reason below describes a copy that will not happen.
+    if !c.needs_transcode()
+        && (!c.container_ok || !c.audio_ok || has_av_offset)
+        && profile.video_copy_needs_source_packaging(file)
+    {
+        c.video_ok = false;
+        reasons.push(format!(
+            "{} video is claimed for whole files only on this client, so it is not copied \
+             into another container",
+            file.video_codec.as_deref().unwrap_or("unknown")
+        ));
+    }
+
     if stripped_dolby_vision {
         reasons.push(if c.needs_transcode() {
             // The strip was planned and then overtaken. Say what actually
@@ -1701,29 +1736,10 @@ pub fn decide(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> D
         });
     }
 
-    // A manual A/V sync correction can only be applied by ffmpeg, so direct
-    // play is off the table for that file — remux at minimum.
-    let has_av_offset = file.audio_offset_ms != 0;
     if has_av_offset {
         reasons.push(format!(
             "audio-sync correction {:+} ms",
             file.audio_offset_ms
-        ));
-    }
-
-    // A codec the client reads from named packagings only is never copied.
-    // The client vouched for files; a remux hands it the same stream in
-    // fragmented MP4, which nothing claimed. The file plays as it is or the
-    // video is re-encoded, as it was before the codec could be claimed.
-    if !c.needs_transcode()
-        && (!c.container_ok || !c.audio_ok || has_av_offset)
-        && profile.video_copy_needs_source_packaging(file)
-    {
-        c.video_ok = false;
-        reasons.push(format!(
-            "{} video is claimed for whole files only on this client, so it is not copied \
-             into another container",
-            file.video_codec.as_deref().unwrap_or("unknown")
         ));
     }
 
