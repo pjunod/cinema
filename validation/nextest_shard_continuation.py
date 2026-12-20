@@ -258,7 +258,9 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # The display-target test now reads the media runtime and the VOD refusal
 # census reads daemon callers. Both are dynamic inputs only.
 # The shared evidence ledger (validation/evidence.py) joins the manifest's harness.
-RELOCATED_RUST_INPUTS_SHA256 = '221383b3fd9b3795b83e82ae297f90ea4188c33a4494a05b0340fcfd8601b580'
+# #2701 (b497bd8e92) widens the daemon-wide census and inventory reads to
+# crates/plurxd*/src/** and declares their new walk sites: dynamic inputs only.
+RELOCATED_RUST_INPUTS_SHA256 = 'c5ef56a8c7fa2324cbd2fc422d2cc545f7a5d3ea2ea33dec2a9ab23aed72538c'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
