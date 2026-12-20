@@ -49,8 +49,12 @@ use uuid::Uuid;
 pub(crate) use worker::owned_operation_requested_bytes;
 pub use worker::{CustodyJournal, PendingOperation};
 
-// Numeric projection only. A caller must separately hold the validated
-// extinction proof for this exact local rolling-copy graph.
+// Numeric projection only. A caller must separately hold one of the two
+// accepted extinction proofs for this exact local rolling-copy graph:
+// restart's PID-namespace proof (`RollingCopyReadersExtinctV1`), or live,
+// kernel-denied process creation (the root's `process::no_fork_root` seccomp
+// filter) plus the root's wait with status, both pipes at EOF and its empty
+// process group (`runtime::operations::copy_vod::joined_copy_extinct`).
 pub(crate) fn extinct_rolling_copy_capacity(
     mut resources: ResourceVector,
 ) -> Option<ResourceVector> {

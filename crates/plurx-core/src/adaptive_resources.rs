@@ -508,15 +508,19 @@ impl State {
         }
     }
 
-    /// Spend only the extinct-copy charge for a rolling copy whose original
-    /// `CopyProcessClosure` the caller holds: root waited with status and job,
-    /// every pipe closed, bootstrap and source jobs joined. Memory, handles
+    /// Spend only the extinct-copy charge for an uncontained rolling copy
+    /// whose process tree the caller has shown extinct live: the root was
+    /// launched with kernel-denied process creation (the `no_fork_root`
+    /// seccomp filter), was waited with exit status, both its pipes reached
+    /// EOF, its own process group is empty, and the matched original
+    /// `CopyProcessClosure` and closed source facts are held. Memory, handles
     /// and scratch stay charged while the output remains protected; the
     /// process, its CPU and its unknown peak no longer serialize admission.
-    /// This is the restart path's projection (`restore_accounting`) taken
-    /// live. The durable record keeps full R until settlement, so recovery
-    /// re-derives this charge or full R exactly as before. Any other shape
-    /// keeps full R and returns false; a second call returns true unchanged.
+    /// The charge is the one restart projects, but restart rests on a
+    /// different proof (the PID-namespace `RollingCopyReadersExtinctV1`).
+    /// The durable record keeps full R until settlement, so recovery derives
+    /// its charge from its own proof exactly as before. Any other shape keeps
+    /// full R and returns false; a second call returns true unchanged.
     #[cfg(any(test, target_os = "linux"))]
     fn demote_extinct_copy(&mut self, binding: ReservationBinding) -> bool {
         const EXTINCT: MemoryClaim = MemoryClaim::KnownBounded {
@@ -1327,7 +1331,9 @@ impl ResourceLedger {
 
     /// Ledger-only demotion of a joined rolling copy to its extinct-copy
     /// charge; see `State::demote_extinct_copy`. The caller must hold the
-    /// role's matched original `CopyProcessClosure`.
+    /// role's matched original `CopyProcessClosure` and have established
+    /// kernel-denied process creation, a completed terminal and an empty
+    /// process group (`runtime::operations::copy_vod::joined_copy_extinct`).
     #[cfg(target_os = "linux")]
     pub(in crate::adaptive_resources) fn demote_extinct_copy(
         &self,

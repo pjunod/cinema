@@ -192,20 +192,27 @@ paths do not establish complete selective reconciliation or unaffected serving.
 A successful root wait or file close alone does not establish descendant
 extinction. Keep the original unresolved owners and their full charge.
 
-**Amendment, 2026-12-20 — a joined rolling copy stops serializing admission.**
-A rolling-copy role whose original `CopyProcessClosure` is minted, with an
-entered terminal, every closed source fact matched and no cleanup hold, spends
-only its extinct-copy charge for admission: its process, CPU and unknown
-producer peak leave the live ledger; memory, handles and scratch stay charged
-while the output is protected. The closure is not a bare root wait. It exists
-only when the copy's own root was waited with exit status, its parser job
-joined, both pipes closed and the bootstrap and source jobs joined — the same
-one-root shape that restart reconciliation already projects to this charge.
-The change is ledger-only: the journal keeps full R and the unknown-peak claim
-until settlement, so restart re-derives the extinct-copy charge or full R as
-before, and settlement refunds whatever the entry holds. Uncontained nodes no
-longer refuse the next copy for the retired presentation's object grace.
-Contained roles, trial members, shared families and fenced ledgers keep full R.
+**Amendment, 2026-12-20 — an extinct joined rolling copy stops serializing
+admission.** The rule above stands: a root wait and closed pipes alone are not
+descendant extinction. An uncontained rolling-copy root (no PID namespace) is
+therefore launched so that it can have no descendants: its last `pre_exec`
+hook sets `no_new_privs` and installs a seccomp-BPF filter that refuses
+`fork`, `vfork` and `clone` without `CLONE_THREAD` (`clone3` returns ENOSYS so
+libc falls back to `clone`), and the root leads its own process group. The
+live basis is kernel-denied process creation, plus the root waited with exit
+status, both pipes read to EOF (a completed entered terminal: parser
+`Completed` on stdout EOF, stderr drained, successful exit), its process group
+observed empty after the wait, the matched original `CopyProcessClosure`,
+every closed source fact and no cleanup hold. Only then does the role spend
+its extinct-copy charge: process, CPU and unknown producer peak leave the live
+ledger; memory, handles and scratch stay charged while the output is
+protected. This is not restart's proof: restart projects the same charge only
+from the PID-namespace `RollingCopyReadersExtinctV1`. The change is
+ledger-only: the journal keeps full R and the unknown-peak claim until
+settlement, so restart derives its charge from its own proof as before.
+A killed, failed or unfiltered copy (a kernel without seccomp errno filters
+spawns the root without the filter), a non-empty group, contained roles, trial
+members, shared families and fenced ledgers keep full R.
 
 An existing namespace, including an empty directory, malformed file or dangling
 symlink, is Existing authority, not a reason to retry FirstInstallation. Missing,

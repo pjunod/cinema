@@ -272,7 +272,7 @@ task-peak claim; process-free retained output has none. This derives from the
 existing durable vector and does not fabricate a numeric peak or rewrite frozen
 journal formats. Unknown task producers serialize against all other active
 process producers in either insertion order, with minimum root count checked
-against task headroom. Settlement, or a joined copy's closure
+against task headroom. Settlement, or an extinct joined copy
 ([2026-12-20](ADAPTIVE-RESOURCE-CUSTODY.md)), removes it.
 
 **Amendment, 2026-11-25 — contained native producers.** A finite producer whose
