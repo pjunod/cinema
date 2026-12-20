@@ -34,7 +34,9 @@ WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa872
 # Reviewed Main ff74993e3 requested-lane producer, waiting on the structural
 # gate instead of preflight; its steps are unchanged. The full shared-workflow
 # and original-execution checks still bind receipt reuse.
-CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b387942'
+# Then moved to the ci-fleet-plurx-light-v1 class: its container drops --memory-swap
+# and declares --memory 4g --cpus 3; runs-on and options only, steps unchanged.
+CURRENT_JOB_SHA256 = '7caf40b1e006a93814ef69f046ecbb2ad501b3016b8e47ca0f0fe43a2a28acc4'
 # The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
 # PR #2145 adds Rust tests to the separate cluster-wal-check recipe.
 # PR #2179 changes only the android and android-release recipes.

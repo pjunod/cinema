@@ -243,11 +243,16 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # LANE_FEATURES. Workspace member dependencies must not be optional. No select, plan,
 # shard, verdict, merge-base or archive command, filter, image or bound changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': '0ca8eda8814be345abc1104d9cdcb8592edbea8928a3e031fbfc6e2047cfd08e',
+ # main-fast-lane.yml and rust-units.yml re-reviewed for the light class: their container
+ # jobs that ran on `general` (preflight, paperwork, scope, structure, web_compile, the
+ # promotion gate; rust-units select, verdict and gate) run on ci-fleet-plurx-light-v1, whose
+ # VM has no swap, so --memory-swap goes and --memory/--cpus shrink. Every compile and test
+ # command, filter, image, needs edge and shard step is unchanged.
+ '.github/workflows/main-fast-lane.yml': 'c20505c099479824115a273cea5a84578dceb60c7e8f9129f49bb5a7350f9cef',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '15d7c7e0bec51b0a2bd46416814f5fc613c46cad8140704bc1e9a35c4f80cc16',
+ '.github/workflows/rust-units.yml': '44c410deeb7be0f0d59acf2c8e45192f836b34fcdb2a8f249845105cc4bbac2f',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',

@@ -539,6 +539,14 @@ COVERAGE_WORKFLOW_BASES = {
     '234a909788dc7657eda142a46091ac4561480b6b34589327d4bc0884c0d40686': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # Scheduling only: the container jobs that ran on `general` (preflight, scope,
+    # structure, pr_gate, badge and the other small gates) run on the
+    # ci-fleet-plurx-light-v1 Firecracker class, whose VM has no swap, so their
+    # container options drop --memory-swap and take a smaller --memory/--cpus.
+    # Every step, command, image and needs edge is the previous workflow's.
+    '97fd26462138378079007f1c8b0feb66d81c87f169a9213f860175faaaa3432c': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
 }
 
 
