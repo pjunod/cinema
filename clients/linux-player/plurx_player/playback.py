@@ -35,6 +35,11 @@ PROTOCOL = "plurx-playback-control-v1"
 # attempt. tests/test_launcher.py checks these against the contract fixture.
 CREATE_RETRY_BACKOFF_MS = (1_000, 2_000, 4_000)
 CREATE_RETRY_DEADLINE_MS = 60_000
+# What is left of the viewer's start, sent on every opening create so the
+# server can bound its own hold (crates/plurxd-http/src/http/hls/create.rs,
+# startup_allowance); a hold is at most 10 s, so the socket waits longer.
+STARTUP_REMAINING_HEADER = "X-Plurx-Startup-Remaining-Ms"
+CREATE_TIMEOUT_S = 15
 CREATE_NOT_YET_CODES = frozenset({
     "startup_timeout",
     "media_owner_transition",
@@ -44,6 +49,38 @@ CREATE_NOT_YET_CODES = frozenset({
     "media_session_overloaded",
     "quality_catalog_unavailable",
 })
+
+
+class CreateLadder:
+    """One start's ladder: every create of that start shares its deadline and rungs.
+
+    Like the other clients' createRetryStep, the deadline is absolute from the
+    first attempt and checked twice: for time already spent, and for a retry
+    that could only begin past it.
+    """
+
+    def __init__(self, now):
+        self.first = now
+        self.retries = 0
+        self.reason = None
+
+    def remaining_ms(self, now):
+        return max(0, round(CREATE_RETRY_DEADLINE_MS - max(0.0, now - self.first) * 1000))
+
+    def next_delay_ms(self, now):
+        spent = max(0.0, now - self.first) * 1000
+        if spent >= CREATE_RETRY_DEADLINE_MS:
+            self.reason = "deadline"
+            return None
+        if self.retries >= len(CREATE_RETRY_BACKOFF_MS):
+            self.reason = "ladder_spent"
+            return None
+        delay = CREATE_RETRY_BACKOFF_MS[self.retries]
+        if spent + delay >= CREATE_RETRY_DEADLINE_MS:
+            self.reason = "deadline"
+            return None
+        self.retries += 1
+        return delay
 # How close to the end of what a growing session has produced a seek may land
 # before mpv would stall waiting for the encoder.
 SEEK_MARGIN_MS = 2000
@@ -268,29 +305,39 @@ class Playback:
 
     # -- the server ---------------------------------------------------------
 
-    def _call(self, method, path, body=None, auth=True, timeout=None):
-        status, payload = self.http.request(method, path, body, auth=auth, timeout=timeout)
+    def _call(self, method, path, body=None, auth=True, timeout=None, headers=None):
+        status, payload = self.http.request(method, path, body, auth=auth, timeout=timeout, headers=headers)
         if status == 401 and auth:
             raise ServerStop("Signed out of plurx: playback stopped")
         return status, payload
 
-    def _create(self, url, body):
-        """POST a session create, retrying the shared "not yet" answers."""
-        first = self.clock()
-        for attempt in range(len(CREATE_RETRY_BACKOFF_MS) + 1):
-            status, created = self._call("POST", url, body)
+    def _create(self, url, body, ladder=None):
+        """POST a session create; while opening, take the shared "not yet" ladder."""
+        if ladder is None:
+            # Seeks and quality or audio changes keep their own handling, as
+            # on the other clients: the ladder belongs to the start.
+            return self._call("POST", url, body)
+        while True:
+            # The server holds a create at most 10 s, and less when the viewer
+            # has less of its start left; it answers startup_timeout so the
+            # re-post joins the same owner. The socket waits past that hold.
+            status, created = self._call(
+                "POST", url, body, timeout=CREATE_TIMEOUT_S,
+                headers={STARTUP_REMAINING_HEADER: str(ladder.remaining_ms(self.clock()))})
             code = created.get("code") if isinstance(created, dict) else None
-            if status != 503 or code not in CREATE_NOT_YET_CODES or attempt == len(CREATE_RETRY_BACKOFF_MS):
+            if status != 503 or code not in CREATE_NOT_YET_CODES:
                 return status, created
-            spent_ms = max(0.0, self.clock() - first) * 1000
-            delay_ms = CREATE_RETRY_BACKOFF_MS[attempt]
-            # Absolute from the first attempt: a retry that could only start
-            # past the deadline is not scheduled.
-            if spent_ms + delay_ms >= CREATE_RETRY_DEADLINE_MS:
-                return status, created
+            delay_ms = ladder.next_delay_ms(self.clock())
+            if delay_ms is None:
+                self.log(f"the server was not ready to start the stream ({code}); "
+                         f"create retries exhausted ({ladder.reason})")
+                raise PlaybackError("plurx could not start the stream: the server was not ready "
+                                    f"within {CREATE_RETRY_DEADLINE_MS // 1000} s. Try again shortly.")
             self.log(f"the server cannot start the stream yet ({code}); retrying in {delay_ms // 1000} s")
             self.sleep(delay_ms / 1000)
-        return status, created
+            if self.mpv.closed:
+                # The viewer left while the start waited: admit nothing more.
+                raise PlaybackError("plurx Player closed while the stream was starting")
 
     def apply_audio_route(self, route):
         """Set mpv's driver and local codec policy, remembering each after acknowledgment."""
@@ -441,7 +488,7 @@ class Playback:
             return codec
         return None
 
-    def create_session(self, start_ms):
+    def create_session(self, start_ms, *, opening=False):
         # Every session opened by this controller is consumed by the selected mpv.
         body = {"playback_id": self.playback_id, "request_id": str(uuid.uuid4()), "caps": self.caps,
                 "start": round(max(0, start_ms) / 1000, 3), "presentation": "vod",
@@ -457,11 +504,12 @@ class Playback:
                 body["height"] = int(self.quality)
         if self.burn is not None:
             body["subtitle_burn"] = self.burn
+        ladder = CreateLadder(self.clock()) if opening else None
         try:
             url = self.delivery.get("sessions_url")
             muxed_codec = self.muxed_source_audio_codec()
             if muxed_codec:
-                status, created = self._create(url, {**body, "audio": self.audio, "split_audio": False})
+                status, created = self._create(url, {**body, "audio": self.audio, "split_audio": False}, ladder)
                 if status in (200, 201) and isinstance(created, dict) and created.get("session_id"):
                     delivery = created.get("delivered_audio")
                     action = delivery.get("action") if isinstance(delivery, dict) else None
@@ -474,13 +522,13 @@ class Playback:
                 elif status not in (400, 422):
                     raise PlaybackError(f"plurx could not start the stream: {error_text(created, f'HTTP {status}')}")
                 body["request_id"] = str(uuid.uuid4())
-            status, created = self._create(url, body)
+            status, created = self._create(url, body, ladder)
             if status == 422 and self.burn is not None and not self.changing:
                 self.burn = None
                 body.pop("subtitle_burn")
                 body["request_id"] = str(uuid.uuid4())
                 self.notice = "This image subtitle cannot be burned into HDR; playing without it"
-                status, created = self._create(url, body)
+                status, created = self._create(url, body, ladder)
         except ApiError as error:
             raise PlaybackError(f"Could not start the stream: {error}") from None
         if status not in (200, 201) or not isinstance(created, dict) \
@@ -594,7 +642,7 @@ class Playback:
             self.origin_ms = 0
             url, start_local = self.http.url(self.delivery.get("url")), self.start_ms / 1000
         else:
-            self.session = self.create_session(self.start_ms)
+            self.session = self.create_session(self.start_ms, opening=True)
             self.origin_ms = max(0, _track(self.session.get("media_origin_ms")) or 0)
             url = self.http.url(self.session["playlist_url"])
             start_local = (self.start_ms - self.origin_ms) / 1000

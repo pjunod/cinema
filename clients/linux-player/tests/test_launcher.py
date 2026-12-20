@@ -437,16 +437,21 @@ class Delivery(LauncherCase):
 
 
 class CreateNotYet(LauncherCase):
-    """A 503 "not yet" create takes the ladder every plurx client shares."""
+    """A 503 "not yet" opening create takes the ladder every plurx client shares."""
 
     PENDING = (503, "transcode_capacity_pending")
 
     def creates(self):
         return self.server.calls("POST", f"/api/v1/files/{FILE_ID}/hls/sessions")
 
+    @staticmethod
+    def remaining(request):
+        return next((int(v) for k, v in request["headers"].items()
+                     if k.lower() == playback_module.STARTUP_REMAINING_HEADER.lower()), None)
+
     def test_a_busy_node_is_retried_with_the_same_request_until_it_admits(self):
-        # The previous rolling copy's producer is still releasing: the server
-        # answers 503 transcode_capacity_pending with Retry-After.
+        # The previous rolling copy's producer is still releasing its claim:
+        # the server answers 503 transcode_capacity_pending.
         self.server.create_status = [self.PENDING, self.PENDING, 200]
         self.close_at(12)
         self.assertEqual(self.run_launcher(), 0)
@@ -454,6 +459,8 @@ class CreateNotYet(LauncherCase):
         self.assertEqual(len(creates), 3)
         self.assertEqual(len({r["body"]["request_id"] for r in creates}), 1, "one request identity")
         self.assertEqual([round(b["at"] - a["at"]) for a, b in zip(creates, creates[1:])], [1, 2])
+        # Each attempt tells the server what is left of the one start.
+        self.assertEqual([self.remaining(r) for r in creates], [60_000, 59_000, 57_000])
         self.assertEqual(self.errors, [])
         self.assertEqual(len(self.server.sessions), 1)
 
@@ -463,13 +470,47 @@ class CreateNotYet(LauncherCase):
         self.assertEqual(self.run_launcher(), launcher_module.EXIT_PLAYBACK)
         self.assertEqual(len(self.creates()), 4)
         shown = [c[1] for c in self.mpv.commands() if c[:1] == ["show-text"]]
-        self.assertTrue(any("could not start the stream" in text for text in shown), shown)
+        self.assertTrue(any("the server was not ready within 60 s" in text for text in shown), shown)
 
     def test_a_503_that_is_not_a_not_yet_code_is_not_retried(self):
         self.server.create_status = [(503, "media_tools_unavailable")]
         self.close_at(10)
         self.assertEqual(self.run_launcher(), launcher_module.EXIT_PLAYBACK)
         self.assertEqual(len(self.creates()), 1)
+
+    def test_a_seek_create_keeps_its_own_handling(self):
+        # Like the other clients, only the start takes the ladder.
+        self.server.origins = [60_000, 559_000]
+        self.clock.at(6, lambda: (self.server.create_status.append(self.PENDING), self.mpv.seek(500.0)))
+        self.close_at(30)
+        self.run_launcher()
+        creates = self.creates()
+        self.assertEqual(len(creates), 2, "the seek's create is not re-posted")
+        self.assertIsNone(self.remaining(creates[1]))
+
+    def test_the_ladder_stops_when_the_viewer_closes_mpv(self):
+        self.server.create_status = [self.PENDING] * 5
+
+        def close():
+            # The ladder sleeps in real time; the fake clock does not, so let
+            # the fake mpv's socket actually close before the ladder looks.
+            self.mpv.close()
+            time.sleep(0.5)
+
+        self.clock.at(0.5, close)
+        self.run_launcher()
+        self.assertEqual(len(self.creates()), 1, "nothing is admitted for a closed player")
+
+    def test_one_start_shares_one_deadline(self):
+        ladder = playback_module.CreateLadder(100.0)
+        self.assertEqual(ladder.remaining_ms(100.0), 60_000)
+        self.assertEqual(ladder.next_delay_ms(100.0), 1_000)
+        self.assertEqual(ladder.next_delay_ms(158.5), None, "a retry that would start past the deadline")
+        self.assertEqual(ladder.reason, "deadline")
+        spent = playback_module.CreateLadder(0.0)
+        self.assertEqual([spent.next_delay_ms(0.0) for _ in range(4)], [1_000, 2_000, 4_000, None])
+        self.assertEqual(spent.reason, "ladder_spent")
+        self.assertEqual(playback_module.CreateLadder(0.0).remaining_ms(75.0), 0)
 
     def test_the_ladder_matches_the_contract_and_the_other_clients(self):
         root = os.path.join(os.path.dirname(__file__), "..", "..", "..")
@@ -492,8 +533,11 @@ class CreateNotYet(LauncherCase):
         self.assertEqual(playback_module.CREATE_NOT_YET_CODES, frozenset(rows[0]["codes"]))
         with open(os.path.join(root, "crates", "plurxd", "src", "web", "playback-policy.js"), encoding="utf-8") as f:
             web = f.read()
-        backoff = re.search(r"backoff_ms: Object\.freeze\(\[([^\]]*)\]\)", web)
-        deadline = re.search(r"deadline_ms: ([\d_]+)", web)
+        # Only inside the frozen CREATE_RETRY object.
+        block = re.search(r"CREATE_RETRY = Object\.freeze\(\{(.*?)\n  \}\);", web, re.S)
+        self.assertIsNotNone(block)
+        backoff = re.search(r"backoff_ms: Object\.freeze\(\[([^\]]*)\]\)", block.group(1))
+        deadline = re.search(r"deadline_ms: ([\d_]+)", block.group(1))
         self.assertIsNotNone(backoff)
         self.assertIsNotNone(deadline)
         self.assertEqual(tuple(int(v.replace("_", "")) for v in re.findall(r"\d[\d_]*", backoff.group(1))),
