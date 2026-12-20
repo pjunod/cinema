@@ -17,7 +17,7 @@ internal enum class AudioPathKind(val wire: String) {
     }
 }
 
-/** How a tunnelled start failed. A frozen clock is stronger evidence than a track that would not open. */
+/** How a tunnelled start failed: its clock never ran, or its sound track would not open or write. */
 internal enum class TunnelingEvidence(val wire: String) { Stall("stall"), SinkFailure("sink") }
 
 /** What a sound track that failed to open or write says about tunnelling. */
@@ -289,12 +289,14 @@ internal class TunnelingRecovery(
  *   learned on and counts only while the device still runs it.
  * * The fault belongs to an output path, so an entry is for one audio route
  *   (HDMI, Bluetooth, the device's own speaker).
- * * A frozen clock that the untunnelled retry cured is remembered at once. A
- *   track that would not open can be a passing fault (an output renegotiating
- *   after a display mode change), which any reopen cures. That is remembered
- *   only the second time it is cured, on a later playback, with no tunnelled
- *   start of that kind of sound in between ([worked]): a device that tunnels
- *   it between two failures does not refuse it.
+ * * One cured failure is a suspicion, not a memory. Either form can be a
+ *   passing fault that any reopen cures (a picture decoder that hung once, an
+ *   output renegotiating after a display mode change), and a wrong memory is
+ *   silent and lasts until a system update that many devices never get. A
+ *   kind is remembered the second time it is cured, on a later playback, with
+ *   no tunnelled start of that kind of sound in between ([worked]): a device
+ *   that tunnels it between two failures does not refuse it. The price is a
+ *   second freeze, once, on a device that really cannot.
  *
  * Reads come from memory: [load] fills it off the main thread.
  */
@@ -326,9 +328,9 @@ internal object TunnelingMemory {
     fun refused(route: String): Set<AudioPathKind> = refusedOn(Build.FINGERPRINT) { entries[key(REFUSED, it, route)] }
 
     /** Records a cured failure; returns whether [kind] is now remembered for [route]. */
-    fun record(context: Context, route: String, kind: AudioPathKind, evidence: TunnelingEvidence): Boolean {
+    fun record(context: Context, route: String, kind: AudioPathKind): Boolean {
         val build = Build.FINGERPRINT?.takeIf { it.isNotBlank() } ?: return false
-        val remember = remembersAfter(evidence, suspectedBefore = entries[key(SUSPECTED, kind, route)] == build)
+        val remember = remembersAfter(suspectedBefore = entries[key(SUSPECTED, kind, route)] == build)
         val entry = key(if (remember) REFUSED else SUSPECTED, kind, route)
         synchronized(this) { entries = entries + (entry to build) }
         runCatching {
@@ -345,8 +347,8 @@ internal object TunnelingMemory {
         runCatching { context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit().remove(entry).apply() }
     }
 
-    internal fun remembersAfter(evidence: TunnelingEvidence, suspectedBefore: Boolean): Boolean =
-        evidence == TunnelingEvidence.Stall || suspectedBefore
+    /** A cured failure is remembered only when an earlier one on this build and route is still suspected. */
+    internal fun remembersAfter(suspectedBefore: Boolean): Boolean = suspectedBefore
 
     /** The kinds whose stored build is [build]; a blank build remembers nothing. */
     internal fun refusedOn(build: String?, stored: (AudioPathKind) -> String?): Set<AudioPathKind> =

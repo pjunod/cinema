@@ -314,10 +314,11 @@ Policy, each rule with its reason:
   - A refusal lasts for the playback and is proved only when the untunnelled
     reopen itself moves the playhead. Any other playback attempt in between
     (`beginPlaybackAttempt`: a stall reopen, a lower rung, a seek, a
-    transcode) ends the wait for proof. A proved frozen clock is remembered
-    at once; a track that would not open is remembered the second time it is
-    cured, with no tunnelled start of that kind in between (`TunnelingMemory`,
-    per system build and per audio route).
+    transcode) ends the wait for proof. One proved failure of either form is
+    a suspicion; the kind is remembered the second time it is cured, with no
+    tunnelled start of that kind in between (`TunnelingMemory`, per system
+    build and per audio route). A wrong memory is silent, so a device that
+    really cannot tunnel pays one more freeze instead.
   - A remembered kind is withheld when the tracks are selected (predicted from
     the selected format and the output's passthrough support) and again when
     the track opens (from the track). A tunnelled open already under way

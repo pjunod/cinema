@@ -183,7 +183,7 @@ class TunnelingRecoveryTest {
     }
 
     @Test
-    fun memoryIsPerSystemBuildAndAnUnopenedTrackMustBeCuredTwice() {
+    fun memoryIsPerSystemBuildAndAFailureMustBeCuredTwice() {
         val build = "vendor/box/box:14/UP1A/1:userdebug/test-keys"
         val stored = mapOf(AudioPathKind.Decoded to build)
         assertEquals(setOf(AudioPathKind.Decoded), TunnelingMemory.refusedOn(build, stored::get))
@@ -192,11 +192,15 @@ class TunnelingRecoveryTest {
             TunnelingMemory.refusedOn("vendor/box/box:14/UP1A/2:userdebug/test-keys", stored::get))
         assertEquals(emptySet<AudioPathKind>(), TunnelingMemory.refusedOn("", stored::get))
         assertEquals(emptySet<AudioPathKind>(), TunnelingMemory.refusedOn(null, stored::get))
-        // A frozen clock cured by the retry is remembered at once; a track that
-        // would not open can be a passing fault and needs a second playback.
-        assertTrue(TunnelingMemory.remembersAfter(TunnelingEvidence.Stall, suspectedBefore = false))
-        assertFalse(TunnelingMemory.remembersAfter(TunnelingEvidence.SinkFailure, suspectedBefore = false))
-        assertTrue(TunnelingMemory.remembersAfter(TunnelingEvidence.SinkFailure, suspectedBefore = true))
+        // One cured failure, a frozen clock or a track that would not open,
+        // can be a passing fault that any reopen cures. It takes a second.
+        assertFalse(TunnelingMemory.remembersAfter(suspectedBefore = false))
+        assertTrue(TunnelingMemory.remembersAfter(suspectedBefore = true))
+        // The kind of evidence does not shorten it: nothing here takes one.
+        val memory = java.io.File("src/main/java/tv/plurx/app/player/TunnelingRecovery.kt").readText()
+            .substringAfter("internal object TunnelingMemory")
+        assertFalse(memory.contains("TunnelingEvidence"))
+        assertTrue(memory.contains("remembersAfter(suspectedBefore = entries[key(SUSPECTED, kind, route)] == build)"))
         // An entry is for one output path.
         assertEquals("9", TunnelingMemory.routeKey(listOf(9)))
         assertEquals("8-9", TunnelingMemory.routeKey(listOf(9, 8, 9)))

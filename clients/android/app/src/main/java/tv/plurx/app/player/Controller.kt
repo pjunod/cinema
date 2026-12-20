@@ -913,12 +913,12 @@ class Controller internal constructor(
     private val tunneling = TunnelingRecovery(
         remembered = { TunnelingMemory.refused(tunnelingRoute()) },
         proved = { kind, evidence ->
-            val remembered = TunnelingMemory.record(context, tunnelingRoute(), kind, evidence)
+            val remembered = TunnelingMemory.record(context, tunnelingRoute(), kind)
             playbackTelemetry.report(
                 event = "playback_tunneling",
                 level = "info",
                 message = if (remembered) "Untunnelled playback started; tunnelling stays off for this kind of sound on this output and system build."
-                    else "Untunnelled playback started after a sound track would not open; noted, not yet remembered.",
+                    else "Untunnelled playback started after a tunnelled start failed; noted, and remembered if it happens again before a tunnelled start of this kind plays.",
                 detail = "action=${if (remembered) "remember" else "suspect"} kind=${kind.wire} evidence=${evidence.wire}",
             )
         },
