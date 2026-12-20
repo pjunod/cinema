@@ -777,8 +777,17 @@ jobs:
           # Which test binaries the merge-base builds: nextest rejects the
           # whole invocation (exit 94) when one filter names a binary that
           # does not exist there, such as a crate or target new at head.
+          # The lane's features (rust_units.LANE_FEATURES) where the merge-base
+          # has them, read from the merge-base tree checked out here. The
+          # listing and the run select the same ones: a listing built without
+          # them is not the run's, and its feature-gated test targets fail to
+          # compile (plurxd-media-core without plurxd/cluster).
+          features=()
+          if grep -q '^cluster =' crates/plurxd/Cargo.toml; then
+            features=(--features plurxd/cluster)
+          fi
           set +e
-          cargo nextest list --locked --workspace --exclude plurx-cluster-check \
+          cargo nextest list --locked --workspace --exclude plurx-cluster-check "${features[@]}" \
             --config-file "$RUST_UNITS_TOOLS/nextest.toml" --profile ci --run-ignored all \
             --message-format json > "$listing"
           listed=$?
@@ -812,11 +821,8 @@ jobs:
             # unfiltered run would run everything instead.
             echo "no failing test's binary exists at the merge-base" | tee "$output"
           else
-            if grep -q '^cluster =' crates/plurxd/Cargo.toml; then
-              args+=(--features plurxd/cluster)
-            fi
             set +e
-            cargo nextest run --locked --workspace --exclude plurx-cluster-check \
+            cargo nextest run --locked --workspace --exclude plurx-cluster-check "${features[@]}" \
               --config-file "$RUST_UNITS_TOOLS/nextest.toml" --profile ci --no-fail-fast \
               --color never --run-ignored all --test-threads 2 "${args[@]}" 2>&1 | tee "$output"
             echo "merge-base nextest exited ${PIPESTATUS[0]}"
