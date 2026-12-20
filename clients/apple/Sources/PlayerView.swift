@@ -1051,7 +1051,8 @@ struct PlayerView: View {
                     failureView
                 } else {
                     if overlayVisibility.controls {
-                        playerChrome
+                        // Drawn as its own view: see `PlayerChromeLayer`.
+                        PlayerChromeLayer { playerChrome }
                         #if os(iOS)
                         // The transport stays live beside the panel, clear of it.
                         .padding(playbackInfoChromeInsets)
@@ -3234,203 +3235,63 @@ struct PlayerView: View {
     }
     #endif
 
-    private func seekArrows(count: Int, backward: Bool) -> some View {
-        Path { path in
-            let start = count == 2 ? 7.0 : 2.0
-            for index in 0..<count {
-                let x = start + Double(index) * 10
-                path.move(to: CGPoint(x: x, y: 5))
-                path.addLine(to: CGPoint(x: x + 8, y: 12))
-                path.addLine(to: CGPoint(x: x, y: 19))
-                path.closeSubpath()
-            }
-        }
-        .fill(.primary)
-        .frame(width: 32, height: 24)
-        .scaleEffect(x: backward ? -1 : 1, y: 1)
-        .accessibilityHidden(true)
-    }
+    private var skipBackButton: some View { transportButton(.back10) }
 
-    private var skipBackButton: some View {
-        Button {
-            controller.skip(seconds: -10)
-            revealControls()
-        } label: {
-            #if os(tvOS)
-            HStack(spacing: 8) { seekArrows(count: 2, backward: true); Text("10") }
-            #else
-            seekArrows(count: 2, backward: true)
-            #endif
-        }
-        .accessibilityLabel("Back 10 seconds")
-        .accessibilityIdentifier("player-skip-back")
-        #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .focused($focusedControl, equals: .skipBack)
-        #endif
-    }
+    private var skipBack30Button: some View { transportButton(.back30) }
 
-    private var skipBack30Button: some View {
-        Button {
-            controller.skip(seconds: -30)
-            revealControls()
-        } label: {
-            #if os(tvOS)
-            HStack(spacing: 8) { seekArrows(count: 3, backward: true); Text("30") }
-            #else
-            seekArrows(count: 3, backward: true)
-            #endif
-        }
-        .accessibilityLabel("Back 30 seconds")
-        .accessibilityIdentifier("player-skip-back-30")
-        #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .focused($focusedControl, equals: .skipBack30)
-        #endif
-    }
+    private var playPauseButton: some View { transportButton(.playPause) }
 
-    private var playPauseButton: some View {
-        Button {
-            controller.togglePlayPause()
-            revealControls()
-        } label: {
-            #if os(tvOS)
-            tvControlLabel(controller.isPlaying ? "pause.fill" : "play.fill",
-                           controller.isPlaying ? "Pause" : "Play")
-            #else
-            Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                .frame(minWidth: 20)
-            #endif
-        }
-        .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
-        .accessibilityIdentifier("player-play-pause")
-        #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .focused($focusedControl, equals: .playPause)
-        .remoteControl("player:play", label: controller.isPlaying ? "Pause" : "Play") {
-            controller.togglePlayPause()
-            revealControls()
-        }
-        #endif
-    }
+    private var skipForwardButton: some View { transportButton(.forward10) }
 
-    private var skipForwardButton: some View {
-        Button {
-            controller.skip(seconds: 10)
-            revealControls()
-        } label: {
-            #if os(tvOS)
-            HStack(spacing: 8) { Text("10"); seekArrows(count: 2, backward: false) }
-            #else
-            seekArrows(count: 2, backward: false)
-            #endif
-        }
-        .accessibilityLabel("Forward 10 seconds")
-        .accessibilityIdentifier("player-skip-forward")
-        #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .focused($focusedControl, equals: .skipForward)
-        #endif
-    }
+    private var skipForward30Button: some View { transportButton(.forward30) }
 
-    private var skipForward30Button: some View {
-        Button {
-            controller.skip(seconds: 30)
-            revealControls()
-        } label: {
-            #if os(tvOS)
-            HStack(spacing: 8) { Text("30"); seekArrows(count: 3, backward: false) }
-            #else
-            seekArrows(count: 3, backward: false)
-            #endif
-        }
-        .accessibilityLabel("Forward 30 seconds")
-        .accessibilityIdentifier("player-skip-forward-30")
+    private func transportButton(_ action: PlayerTransportButton.Action) -> PlayerTransportButton {
         #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .focused($focusedControl, equals: .skipForward30)
+        PlayerTransportButton(
+            action: action,
+            controller: controller,
+            revealControls: revealControls,
+            focus: $focusedControl
+        )
+        #else
+        PlayerTransportButton(action: action, controller: controller, revealControls: revealControls)
         #endif
     }
 
     private var pictureInPictureButton: some View {
-        let controlState = pictureInPicture.controlState
-        return Button {
-            if controller.progressiveCaptionOutputSelected && !pictureInPicture.isActive {
-                confirmingCaptionPiP = true
-                return
-            }
-            guard controller.allowsPictureInPictureCommand() else { return }
-            pictureInPicture.toggle()
-            revealControls()
-        } label: {
-            #if os(tvOS)
-            Image(systemName: pictureInPicture.isActive ? "pip.exit" : "pip.enter")
-                .font(.system(size: TVPlayerControlButtonStyle.iconSize, weight: .semibold))
-            #else
-            Image(systemName: pictureInPicture.isActive ? "pip.exit" : "pip.enter")
-                .foregroundStyle(pictureInPicture.isActive ? Palette.accent : .white)
-            #endif
-        }
-        .disabled(!controlState.isButtonEnabled)
-        .confirmationDialog("Progressive captions are displayed on this device.", isPresented: $confirmingCaptionPiP, titleVisibility: .visible) {
-            Button("Turn captions Off and start Picture in Picture") {
-                controller.selectSubtitle(nil)
-                pictureInPicture.toggle()
-            }
-            Button("Keep captions on this device", role: .cancel) { }
-        } message: {
-            Text("Published captions stay available. You can also choose an original caption track before starting Picture in Picture.")
-        }
-        .accessibilityLabel(pictureInPicture.isActive
-                            ? "Stop Picture in Picture"
-                            : "Start Picture in Picture")
         #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .focused($focusedControl, equals: .pictureInPicture)
+        PlayerPictureInPictureButton(
+            controller: controller,
+            pictureInPicture: pictureInPicture,
+            confirmingCaptionPiP: $confirmingCaptionPiP,
+            revealControls: revealControls,
+            focus: $focusedControl
+        )
+        #else
+        PlayerPictureInPictureButton(
+            controller: controller,
+            pictureInPicture: pictureInPicture,
+            confirmingCaptionPiP: $confirmingCaptionPiP,
+            revealControls: revealControls
+        )
         #endif
     }
 
     private var statsButton: some View {
-        Button {
-            if showStats { dismissPlaybackInfo() } else { openPlaybackInfo() }
-        } label: {
-            #if os(tvOS)
-            Image(systemName: "info.circle")
-                .font(.system(size: TVPlayerControlButtonStyle.iconSize, weight: .semibold))
-            #else
-            Image(systemName: "info.circle.fill")
-                .foregroundStyle(showStats ? Palette.accent : .white)
-            #endif
-        }
-        .accessibilityLabel("Playback info")
-        .accessibilityIdentifier("player-playback-info")
         #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
-        .focusEffectDisabled()
-        .focused($focusedControl, equals: .stats)
+        PlayerStatsButton(showStats: showStats, toggle: toggleStats, focus: $focusedControl)
+        #else
+        PlayerStatsButton(showStats: showStats, toggle: toggleStats)
         #endif
+    }
+
+    private func toggleStats() {
+        if showStats { dismissPlaybackInfo() } else { openPlaybackInfo() }
     }
 
     private var settingsMenu: some View {
         #if os(iOS)
-        Button {
-            presentOptionMenu(.settings)
-        } label: {
-            Image(systemName: "gearshape.fill")
-        }
-        .accessibilityLabel("Playback settings")
-        .popover(isPresented: optionMenuBinding(.settings), arrowEdge: .bottom) {
-            optionMenuPanel("Playback settings") {
-                autoplaySettingsButton
-                retainOutputButton
-            }
-        }
+        optionMenu(.settings)
         #else
         Button {
             menuOpener = .settings
@@ -3465,45 +3326,22 @@ struct PlayerView: View {
         #endif
     }
 
+    #if os(tvOS)
+    // The More sheet's settings. The touch menu builds its own, which also
+    // close the menu (PlayerOptionMenuControl, `.settings`).
     private var retainOutputButton: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Button {
-                controller.setRetainOutput(!controller.retainOutput)
-                revealControls()
-            } label: {
-                Label("Keep a reusable copy of this playback",
-                      systemImage: controller.retainOutput ? "checkmark.circle.fill" : "circle")
-            }
-            .accessibilityIdentifier("player-retain-output")
-            if controller.retainOutputFailed {
-                Text("Could not update this playback. Playback continues.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-        }
+        PlayerRetainOutputSetting(controller: controller, revealControls: revealControls)
     }
 
     private var autoplaySettingsButton: some View {
-        Button {
-            model.setAutoplay(!model.autoplay)
-            #if os(iOS)
-            dismissOptionMenu()
-            #endif
-            revealControls()
-        } label: {
-            Label(model.autoplay ? "Turn off autoplay" : "Turn on autoplay",
-                  systemImage: "play.square.stack.fill")
-        }
+        PlayerAutoplaySettingButton(model: model, afterChange: revealControls)
     }
+    #endif
 
     #if os(tvOS)
     /// An icon and a word, for the labelled player pills.
     private func tvControlLabel(_ systemImage: String, _ text: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: systemImage)
-                .font(.system(size: TVPlayerControlButtonStyle.iconSize, weight: .semibold))
-            Text(text)
-        }
+        TVPlayerControlLabel(systemImage: systemImage, text: text)
     }
 
     /// "Buttons say their value": the control name, then its current value.
@@ -3655,7 +3493,7 @@ struct PlayerView: View {
         switch kind {
         case .audio:
             return controller.audioTracks.map { track in
-                RemoteChoice(id: String(track.index), label: audioLabel(track), selected: controller.selectedAudio == track.index) { controller.selectAudio(track.index) }
+                RemoteChoice(id: String(track.index), label: Self.audioLabel(track), selected: controller.selectedAudio == track.index) { controller.selectAudio(track.index) }
             }
         case .subtitles:
             return [RemoteChoice(id: "off", label: "Off", selected: controller.captionIntent == .off) { controller.selectSubtitle(nil) }] + controller.subtitles.map { track in
@@ -3763,15 +3601,7 @@ struct PlayerView: View {
 
     private var audioMenu: some View {
         #if os(iOS)
-        Button {
-            presentOptionMenu(.audio)
-        } label: {
-            Image(systemName: "speaker.wave.2.fill")
-        }
-        .accessibilityLabel("Audio track")
-        .popover(isPresented: optionMenuBinding(.audio), arrowEdge: .bottom) {
-            optionMenuPanel("Audio") { audioChoices }
-        }
+        optionMenu(.audio)
         #else
         Button { openRemoteTracks(.audio) } label: {
             tvValueLabel("Audio", value: tvAudioValue)
@@ -3786,17 +3616,7 @@ struct PlayerView: View {
 
     private var subtitleMenu: some View {
         #if os(iOS)
-        Button {
-            presentOptionMenu(.subtitles)
-        } label: {
-            Image(systemName: "captions.bubble.fill")
-                .foregroundStyle(controller.selectedSubtitle == nil ? .white : Palette.accent)
-        }
-        .accessibilityLabel("Subtitles")
-        .popover(isPresented: optionMenuBinding(.subtitles), arrowEdge: .bottom) {
-            optionMenuPanel("Subtitles") { subtitleChoices }
-                .onDisappear { if pendingCaptionTools { pendingCaptionTools = false; showingCaptionTools = true } }
-        }
+        optionMenu(.subtitles)
         #else
         Button { openRemoteTracks(.subtitles) } label: {
             tvValueLabel("Subtitles", value: tvSubtitleValue)
@@ -3817,15 +3637,7 @@ struct PlayerView: View {
 
     private var qualityMenu: some View {
         #if os(iOS)
-        Button {
-            presentOptionMenu(.quality)
-        } label: {
-            Image(systemName: "slider.horizontal.3")
-        }
-        .accessibilityLabel("Playback quality")
-        .popover(isPresented: optionMenuBinding(.quality), arrowEdge: .bottom) {
-            optionMenuPanel("Playback quality") { qualityChoices }
-        }
+        optionMenu(.quality)
         #else
         Button { openRemoteTracks(.quality) } label: {
             tvValueLabel("Quality", value: tvQualityValue)
@@ -3839,22 +3651,421 @@ struct PlayerView: View {
         }
 
     #if os(iOS)
-    private func optionMenuBinding(_ menu: PlayerOptionMenu) -> Binding<Bool> {
-        Binding(
-            get: { activeOptionMenu == menu },
-            set: { presented in
-                activeOptionMenu = presented ? menu : nil
-            }
+    private func optionMenu(_ menu: PlayerOptionMenu) -> some View {
+        PlayerOptionMenuControl(
+            menu: menu,
+            controller: controller,
+            model: model,
+            activeMenu: $activeOptionMenu,
+            choosingAISpokenLanguage: $choosingAISpokenLanguage,
+            pendingCaptionTools: $pendingCaptionTools,
+            showingCaptionTools: $showingCaptionTools,
+            aiSubtitleOptions: aiSubtitleRemoteOptions,
+            revealControls: revealControls
         )
-    }
-
-    private func presentOptionMenu(_ menu: PlayerOptionMenu) {
-        activeOptionMenu = menu
-        revealControls()
     }
 
     private func dismissOptionMenu() {
         activeOptionMenu = nil
+    }
+    #endif
+
+    static func audioLabel(_ track: AudioTrack) -> String {
+        [track.title, Self.languageName(track.language), track.codec.uppercased(),
+         track.channels.map { "\($0) ch" }]
+            .compactMap { $0 }
+            .joined(separator: "  ")
+    }
+
+    static func subtitleLabel(_ track: SubtitleTrack) -> String {
+        if track.ai == true { return (languageName(track.language) ?? "English") + " · AI" }
+        var parts = [track.title, languageName(track.language), track.codec.uppercased()]
+            .compactMap { $0 }
+        if track.forced { parts.append("Forced") }
+        if track.isPGSOverlay {
+            parts.append("Overlay")
+        } else if !track.isNativeHLS {
+            parts.append("Burn-in")
+        }
+        return parts.joined(separator: "  ")
+    }
+
+    fileprivate static func languageName(_ code: String?) -> String? {
+        guard let code else { return nil }
+        let names = [
+            "eng": "English", "en": "English", "jpn": "Japanese", "ja": "Japanese",
+            "spa": "Spanish", "es": "Spanish", "fre": "French", "fr": "French",
+            "ger": "German", "de": "German", "ita": "Italian", "por": "Portuguese",
+            "kor": "Korean", "chi": "Chinese", "rus": "Russian",
+        ]
+        return names[code.lowercased()] ?? code.uppercased()
+    }
+}
+
+// MARK: - Player chrome controls
+//
+// Each transport and option control is its own `View`, and `PlayerView`'s
+// control properties build one small value of it. Built inline, every control
+// was a long chain of modifier values, and the touch rows build the transport
+// and the options three times over (wide row, expanded row, compact row). An
+// unoptimised build keeps every intermediate view value of a body getter in
+// that getter's stack frame, so opening the player in a Debug iPhone build took
+// about 1.2 MiB of main-thread stack (more than the thread has; it crashed in
+// `swift_getTypeByMangledName` under `playbackControls`).
+// `PlayerChromeStackTests` holds the first frame to a budget.
+
+/// The player's chrome, evaluated as its own view body. `PlayerView.body`
+/// carries some twenty-five modifiers, and an unoptimised build copies the
+/// body's whole view value at each of them; with the chrome inline that value
+/// was most of the body and the body getter's frame alone took ~280 KiB. Here
+/// the body holds one closure. The closure is new each time the body runs, so
+/// the chrome is drawn whenever the body would have drawn it, and the state it
+/// reads, bindings and presentations behave as they did inline.
+private struct PlayerChromeLayer<Chrome: View>: View {
+    @ViewBuilder let chrome: () -> Chrome
+
+    var body: some View {
+        chrome()
+    }
+}
+
+/// The ±10 s, ±30 s and play/pause buttons of the player's transport.
+private struct PlayerTransportButton: View {
+    enum Action {
+        case back30, back10, playPause, forward10, forward30
+    }
+
+    let action: Action
+    @ObservedObject var controller: PlayerController
+    let revealControls: () -> Void
+    #if os(tvOS)
+    let focus: FocusState<PlayerControl?>.Binding
+    #endif
+
+    var body: some View {
+        if action == .playPause {
+            playPauseButton
+        } else {
+            seekButton
+        }
+    }
+
+    private var playPauseButton: some View {
+        Button {
+            controller.togglePlayPause()
+            revealControls()
+        } label: {
+            #if os(tvOS)
+            TVPlayerControlLabel(
+                systemImage: controller.isPlaying ? "pause.fill" : "play.fill",
+                text: controller.isPlaying ? "Pause" : "Play"
+            )
+            #else
+            Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                .frame(minWidth: 20)
+            #endif
+        }
+        .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
+        .accessibilityIdentifier("player-play-pause")
+        #if os(tvOS)
+        .buttonStyle(TVPlayerControlButtonStyle())
+        .focusEffectDisabled()
+        .focused(focus, equals: .playPause)
+        .remoteControl("player:play", label: controller.isPlaying ? "Pause" : "Play") {
+            controller.togglePlayPause()
+            revealControls()
+        }
+        #endif
+    }
+
+    private var seekButton: some View {
+        let seek = Self.seek(action)
+        return Button {
+            controller.skip(seconds: seek.seconds)
+            revealControls()
+        } label: {
+            #if os(tvOS)
+            HStack(spacing: 8) {
+                if seek.seconds < 0 {
+                    Self.seekArrows(count: seek.arrows, backward: true)
+                    Text(seek.text)
+                } else {
+                    Text(seek.text)
+                    Self.seekArrows(count: seek.arrows, backward: false)
+                }
+            }
+            #else
+            Self.seekArrows(count: seek.arrows, backward: seek.seconds < 0)
+            #endif
+        }
+        .accessibilityLabel(seek.label)
+        .accessibilityIdentifier(seek.identifier)
+        #if os(tvOS)
+        .buttonStyle(TVPlayerControlButtonStyle())
+        .focusEffectDisabled()
+        .focused(focus, equals: seek.control)
+        #endif
+    }
+
+    private struct Seek {
+        let seconds: Double
+        let arrows: Int
+        let text: String
+        let label: String
+        let identifier: String
+        let control: PlayerControl
+    }
+
+    private static func seek(_ action: Action) -> Seek {
+        switch action {
+        case .back30:
+            Seek(seconds: -30, arrows: 3, text: "30", label: "Back 30 seconds",
+                 identifier: "player-skip-back-30", control: .skipBack30)
+        case .playPause:
+            preconditionFailure("play/pause is not a seek")
+        case .back10:
+            Seek(seconds: -10, arrows: 2, text: "10", label: "Back 10 seconds",
+                 identifier: "player-skip-back", control: .skipBack)
+        case .forward10:
+            Seek(seconds: 10, arrows: 2, text: "10", label: "Forward 10 seconds",
+                 identifier: "player-skip-forward", control: .skipForward)
+        case .forward30:
+            Seek(seconds: 30, arrows: 3, text: "30", label: "Forward 30 seconds",
+                 identifier: "player-skip-forward-30", control: .skipForward30)
+        }
+    }
+
+    private static func seekArrows(count: Int, backward: Bool) -> some View {
+        Path { path in
+            let start = count == 2 ? 7.0 : 2.0
+            for index in 0..<count {
+                let x = start + Double(index) * 10
+                path.move(to: CGPoint(x: x, y: 5))
+                path.addLine(to: CGPoint(x: x + 8, y: 12))
+                path.addLine(to: CGPoint(x: x, y: 19))
+                path.closeSubpath()
+            }
+        }
+        .fill(.primary)
+        .frame(width: 32, height: 24)
+        .scaleEffect(x: backward ? -1 : 1, y: 1)
+        .accessibilityHidden(true)
+    }
+}
+
+#if os(tvOS)
+/// An icon and a word, for the labelled player pills.
+private struct TVPlayerControlLabel: View {
+    let systemImage: String
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: systemImage)
+                .font(.system(size: TVPlayerControlButtonStyle.iconSize, weight: .semibold))
+            Text(text)
+        }
+    }
+}
+#endif
+
+/// Opens and closes Playback info.
+private struct PlayerStatsButton: View {
+    let showStats: Bool
+    let toggle: () -> Void
+    #if os(tvOS)
+    let focus: FocusState<PlayerControl?>.Binding
+    #endif
+
+    var body: some View {
+        Button(action: toggle) {
+            #if os(tvOS)
+            Image(systemName: "info.circle")
+                .font(.system(size: TVPlayerControlButtonStyle.iconSize, weight: .semibold))
+            #else
+            Image(systemName: "info.circle.fill")
+                .foregroundStyle(showStats ? Palette.accent : .white)
+            #endif
+        }
+        .accessibilityLabel("Playback info")
+        .accessibilityIdentifier("player-playback-info")
+        #if os(tvOS)
+        .buttonStyle(TVPlayerControlButtonStyle())
+        .focusEffectDisabled()
+        .focused(focus, equals: .stats)
+        #endif
+    }
+}
+
+private struct PlayerPictureInPictureButton: View {
+    @ObservedObject var controller: PlayerController
+    @ObservedObject var pictureInPicture: PictureInPictureController
+    @Binding var confirmingCaptionPiP: Bool
+    let revealControls: () -> Void
+    #if os(tvOS)
+    let focus: FocusState<PlayerControl?>.Binding
+    #endif
+
+    var body: some View {
+        let controlState = pictureInPicture.controlState
+        return Button {
+            if controller.progressiveCaptionOutputSelected && !pictureInPicture.isActive {
+                confirmingCaptionPiP = true
+                return
+            }
+            guard controller.allowsPictureInPictureCommand() else { return }
+            pictureInPicture.toggle()
+            revealControls()
+        } label: {
+            #if os(tvOS)
+            Image(systemName: pictureInPicture.isActive ? "pip.exit" : "pip.enter")
+                .font(.system(size: TVPlayerControlButtonStyle.iconSize, weight: .semibold))
+            #else
+            Image(systemName: pictureInPicture.isActive ? "pip.exit" : "pip.enter")
+                .foregroundStyle(pictureInPicture.isActive ? Palette.accent : .white)
+            #endif
+        }
+        .disabled(!controlState.isButtonEnabled)
+        .confirmationDialog("Progressive captions are displayed on this device.", isPresented: $confirmingCaptionPiP, titleVisibility: .visible) {
+            Button("Turn captions Off and start Picture in Picture") {
+                controller.selectSubtitle(nil)
+                pictureInPicture.toggle()
+            }
+            Button("Keep captions on this device", role: .cancel) { }
+        } message: {
+            Text("Published captions stay available. You can also choose an original caption track before starting Picture in Picture.")
+        }
+        .accessibilityLabel(pictureInPicture.isActive
+                            ? "Stop Picture in Picture"
+                            : "Start Picture in Picture")
+        #if os(tvOS)
+        .buttonStyle(TVPlayerControlButtonStyle())
+        .focusEffectDisabled()
+        .focused(focus, equals: .pictureInPicture)
+        #endif
+    }
+}
+
+/// Playback settings: autoplay. On the touch menu `afterChange` also closes it.
+private struct PlayerAutoplaySettingButton: View {
+    @ObservedObject var model: AppModel
+    let afterChange: () -> Void
+
+    var body: some View {
+        Button {
+            model.setAutoplay(!model.autoplay)
+            afterChange()
+        } label: {
+            Label(model.autoplay ? "Turn off autoplay" : "Turn on autoplay",
+                  systemImage: "play.square.stack.fill")
+        }
+    }
+}
+
+/// Playback settings: keep a reusable copy of this playback.
+private struct PlayerRetainOutputSetting: View {
+    @ObservedObject var controller: PlayerController
+    let revealControls: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                controller.setRetainOutput(!controller.retainOutput)
+                revealControls()
+            } label: {
+                Label("Keep a reusable copy of this playback",
+                      systemImage: controller.retainOutput ? "checkmark.circle.fill" : "circle")
+            }
+            .accessibilityIdentifier("player-retain-output")
+            if controller.retainOutputFailed {
+                Text("Could not update this playback. Playback continues.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+#if os(iOS)
+/// A touch option button and the popover menu it opens: audio, subtitles,
+/// quality or playback settings. At most one menu is open (`activeMenu`).
+private struct PlayerOptionMenuControl: View {
+    let menu: PlayerOptionMenu
+    @ObservedObject var controller: PlayerController
+    let model: AppModel
+    @Binding var activeMenu: PlayerOptionMenu?
+    @Binding var choosingAISpokenLanguage: Bool
+    @Binding var pendingCaptionTools: Bool
+    @Binding var showingCaptionTools: Bool
+    let aiSubtitleOptions: [RemoteChoice]
+    let revealControls: () -> Void
+
+    var body: some View {
+        Button {
+            activeMenu = menu
+            revealControls()
+        } label: {
+            icon
+        }
+        .accessibilityLabel(accessibilityLabel)
+        .popover(isPresented: isPresented, arrowEdge: .bottom) {
+            panel
+        }
+    }
+
+    @ViewBuilder
+    private var icon: some View {
+        switch menu {
+        case .audio:
+            Image(systemName: "speaker.wave.2.fill")
+        case .subtitles:
+            Image(systemName: "captions.bubble.fill")
+                .foregroundStyle(controller.selectedSubtitle == nil ? .white : Palette.accent)
+        case .quality:
+            Image(systemName: "slider.horizontal.3")
+        case .settings:
+            Image(systemName: "gearshape.fill")
+        }
+    }
+
+    private var accessibilityLabel: String {
+        switch menu {
+        case .audio: "Audio track"
+        case .subtitles: "Subtitles"
+        case .quality: "Playback quality"
+        case .settings: "Playback settings"
+        }
+    }
+
+    private var isPresented: Binding<Bool> {
+        let menu = menu
+        return Binding(
+            get: { activeMenu == menu },
+            set: { presented in
+                activeMenu = presented ? menu : nil
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var panel: some View {
+        switch menu {
+        case .audio:
+            optionMenuPanel("Audio") { audioChoices }
+        case .subtitles:
+            optionMenuPanel("Subtitles") { subtitleChoices }
+                .onDisappear { if pendingCaptionTools { pendingCaptionTools = false; showingCaptionTools = true } }
+        case .quality:
+            optionMenuPanel("Playback quality") { qualityChoices }
+        case .settings:
+            optionMenuPanel("Playback settings") {
+                PlayerAutoplaySettingButton(model: model) {
+                    activeMenu = nil
+                    revealControls()
+                }
+                PlayerRetainOutputSetting(controller: controller, revealControls: revealControls)
+            }
+        }
     }
 
     private func optionMenuPanel<Content: View>(
@@ -3879,34 +4090,20 @@ struct PlayerView: View {
         .presentationCompactAdaptation(.popover)
     }
 
-    private func optionMenuSection<Content: View>(
-        _ title: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        Group {
-            Text(title.uppercased())
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Color(uiColor: PlayerOptionMenuPalette.secondaryForeground))
-                .padding(.horizontal, 10)
-                .padding(.top, 4)
-            content()
-            Divider()
-        }
+    private func choose(_ select: () -> Void) {
+        select()
+        activeMenu = nil
+        revealControls()
     }
-    #endif
 
     @ViewBuilder
     private var audioChoices: some View {
         ForEach(controller.audioTracks) { track in
             Button {
-                controller.selectAudio(track.index)
-                #if os(iOS)
-                dismissOptionMenu()
-                #endif
-                revealControls()
+                choose { controller.selectAudio(track.index) }
             } label: {
                 Label(
-                    audioLabel(track),
+                    PlayerView.audioLabel(track),
                     systemImage: controller.selectedAudio == track.index
                         ? "checkmark"
                         : "speaker.wave.2"
@@ -3918,11 +4115,7 @@ struct PlayerView: View {
     @ViewBuilder
     private var subtitleChoices: some View {
         Button {
-            controller.selectSubtitle(nil)
-            #if os(iOS)
-            dismissOptionMenu()
-            #endif
-            revealControls()
+            choose { controller.selectSubtitle(nil) }
         } label: {
             Label(
                 "Off",
@@ -3933,14 +4126,10 @@ struct PlayerView: View {
         }
         ForEach(controller.subtitles) { track in
             Button {
-                controller.selectSubtitle(track.index)
-                #if os(iOS)
-                dismissOptionMenu()
-                #endif
-                revealControls()
+                choose { controller.selectSubtitle(track.index) }
             } label: {
                 Label(
-                    Self.subtitleLabel(track),
+                    PlayerView.subtitleLabel(track),
                     systemImage: controller.selectedSubtitle == track.index
                         ? "checkmark"
                         : "captions.bubble"
@@ -3948,13 +4137,13 @@ struct PlayerView: View {
             }
         }
         if controller.progressiveCaptions.selected {
-            ForEach(aiSubtitleRemoteOptions) { choice in
+            ForEach(aiSubtitleOptions) { choice in
                 Button(choice.label, action: choice.choose)
             }
             Button("Wrong language?") { choosingAISpokenLanguage.toggle() }
             if choosingAISpokenLanguage {
                 ForEach(["en", "de", "es", "fr", "it", "pt", "ja", "ko", "zh", "ar", "tr"], id: \.self) { language in
-                    Button(Self.languageName(language) ?? language) {
+                    Button(PlayerView.languageName(language) ?? language) {
                         choosingAISpokenLanguage = false
                         controller.selectAISubtitles(route: "audio", language: language)
                         revealControls()
@@ -3964,11 +4153,7 @@ struct PlayerView: View {
         }
         if controller.progressiveCaptions.selected || controller.progressiveCaptions.aiOptions?.canStart == true {
             Button {
-                controller.selectAISubtitles()
-                #if os(iOS)
-                dismissOptionMenu()
-                #endif
-                revealControls()
+                choose { controller.selectAISubtitles() }
             } label: {
                 VStack(alignment: .leading) {
                     Text(controller.progressiveCaptions.selected ? "Stop AI subtitles" : "AI subtitles")
@@ -3988,11 +4173,7 @@ struct PlayerView: View {
             Button("Apply requested quality with restart") { controller.applyRetainedQualityWithRestart(); revealControls() }
         }
         Button {
-            controller.selectQuality(nil)
-            #if os(iOS)
-            dismissOptionMenu()
-            #endif
-            revealControls()
+            choose { controller.selectQuality(nil) }
         } label: {
             Label(
                 "Auto",
@@ -4002,11 +4183,7 @@ struct PlayerView: View {
             )
         }
         Button {
-            controller.selectOriginalQuality()
-            #if os(iOS)
-            dismissOptionMenu()
-            #endif
-            revealControls()
+            choose { controller.selectOriginalQuality() }
         } label: {
             Label(
                 "Original",
@@ -4017,11 +4194,7 @@ struct PlayerView: View {
         }
         ForEach(controller.qualityRungs) { rung in
             Button {
-                controller.selectQuality(rung.height)
-                #if os(iOS)
-                dismissOptionMenu()
-                #endif
-                revealControls()
+                choose { controller.selectQuality(rung.height) }
             } label: {
                 Label(
                     "\(rung.height)p  \(rung.totalKbps / 1000) Mb/s",
@@ -4032,38 +4205,8 @@ struct PlayerView: View {
             }
         }
     }
-
-    private func audioLabel(_ track: AudioTrack) -> String {
-        [track.title, Self.languageName(track.language), track.codec.uppercased(),
-         track.channels.map { "\($0) ch" }]
-            .compactMap { $0 }
-            .joined(separator: "  ")
-    }
-
-    static func subtitleLabel(_ track: SubtitleTrack) -> String {
-        if track.ai == true { return (languageName(track.language) ?? "English") + " · AI" }
-        var parts = [track.title, languageName(track.language), track.codec.uppercased()]
-            .compactMap { $0 }
-        if track.forced { parts.append("Forced") }
-        if track.isPGSOverlay {
-            parts.append("Overlay")
-        } else if !track.isNativeHLS {
-            parts.append("Burn-in")
-        }
-        return parts.joined(separator: "  ")
-    }
-
-    private static func languageName(_ code: String?) -> String? {
-        guard let code else { return nil }
-        let names = [
-            "eng": "English", "en": "English", "jpn": "Japanese", "ja": "Japanese",
-            "spa": "Spanish", "es": "Spanish", "fre": "French", "fr": "French",
-            "ger": "German", "de": "German", "ita": "Italian", "por": "Portuguese",
-            "kor": "Korean", "chi": "Chinese", "rus": "Russian",
-        ]
-        return names[code.lowercased()] ?? code.uppercased()
-    }
 }
+#endif
 
 struct PlaybackWaitPresentation: Equatable {
     let title: String

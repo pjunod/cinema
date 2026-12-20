@@ -733,6 +733,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/activity/offline/stop"
         | "/api/v1/activity/producer/skip"
         | "/api/v1/activity/producer/stop"
+        | "/api/v1/activity/disks/retry"
         | "/api/v1/cluster/nodes/{node_id}/intake"
         | "/api/v1/trakt/status"
         | "/api/v1/trakt/link"
@@ -744,6 +745,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/system/playback-events"
         | "/api/v1/system/library-shape"
         | "/api/v1/system/storage"
+        | "/api/v1/system/io"
         | "/api/v1/system/transcoder"
         | "/api/v1/system/tone-map/census"
         | "/api/v1/system/tone-map/census/stop"
@@ -1727,6 +1729,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/trakt/status", get(trakt::status))
         .route("/system", get(system::system_info))
+        .route("/system/io", get(system::system_io))
         .route("/system/logs", get(system::logs))
         .route("/system/playback-events", get(system::playback_events))
         .route("/cluster/nodes", get(cluster::nodes))
@@ -2154,6 +2157,7 @@ pub fn router(state: AppState) -> Router {
             "/activity/producer/stop",
             post(activity_controls::stop_producer),
         )
+        .route("/activity/disks/retry", post(activity_controls::retry_disk))
         .route(
             "/cluster/nodes/{node_id}/intake",
             post(activity_controls::set_intake),
