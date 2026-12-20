@@ -5552,6 +5552,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/copy_preparation.rs" = 1
 "crates/plurxd-media-core/src/vod/driver.rs" = 6
 "crates/plurxd-media-core/src/vod/finite_finalizer.rs" = 4
+# Indexed AVC routing (#2699): one timeout_at bounds the copy executable and
+# engine capture by the request's own admission deadline; expiry routes the
+# request legacy. Awaited inline by the request, no task or retry.
+"crates/plurxd-media-core/src/vod/finite_indexed.rs" = 1
 "crates/plurxd-media-core/src/vod/finite_software.rs" = 15
 # Opening the prepared soundtrack shares the request deadline.
 "crates/plurxd-media-core/src/vod/generation.rs" = 4
