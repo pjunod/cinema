@@ -396,3 +396,26 @@ async fn dv_active_area_miss_enqueues_one_levels_job_and_answers_202() {
     fixture.record(file.id, file.size, file.mtime, &letterboxed());
     assert_eq!(fixture.get(file.id, None, true).await.0, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn dv_active_area_miss_answers_202_when_the_levels_enqueue_fails() {
+    let fixture = fixture().await;
+    let file = fixture.file("film.mkv", dolby_vision()).await;
+    // The queue is gone: the lookup and the enqueue both fail in the store.
+    rusqlite::Connection::open(&fixture.db)
+        .expect("writer")
+        .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE background_jobs;")
+        .expect("drop the queue");
+    let (status, headers, body) = fixture.get(file.id, None, true).await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(json(&body), serde_json::json!({"state": "preparing"}));
+    // The durable outcome is still served once it lands.
+    fixture.record(file.id, file.size, file.mtime, &letterboxed());
+    assert_eq!(fixture.get(file.id, None, true).await.0, StatusCode::OK);
+}

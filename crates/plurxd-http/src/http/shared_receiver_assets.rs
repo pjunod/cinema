@@ -500,29 +500,18 @@ pub(crate) fn project_manifest(
     serde_json::to_vec(&projected).map_err(|_| unavailable())
 }
 
-/// The Source's served timeline, relayed whole with its generation as the
-/// `ETag`; this viewer's `If-None-Match` on that generation is a `304`, as on
-/// the Local route.
+/// The Source's served timeline, read closed as a document `serve` could
+/// have written and re-serialized (never relayed as received bytes), with
+/// its generation as the `ETag`; this viewer's `If-None-Match` on that
+/// generation is a `304`, as on the Local route. The relay then sets
+/// `Cache-Control: no-store`, as it does for every shared asset.
 pub(crate) fn active_area_response(
     bytes: &[u8],
     request: &axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
-    #[derive(serde::Deserialize)]
-    struct Served<'a> {
-        format: &'a str,
-        generation: &'a str,
-    }
-    let served: Served = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
-    if served.format != plurx_core::scan::dv_active_area::FORMAT
-        || served.generation.len() != 64
-        || !served
-            .generation
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(unavailable());
-    }
-    let response = dv_active_area::timeline_response(bytes.to_vec(), served.generation)?;
+    let served = plurx_core::scan::dv_active_area::relayed(bytes).map_err(|_| unavailable())?;
+    let bytes = serde_json::to_vec(&served).map_err(|_| unavailable())?;
+    let response = dv_active_area::timeline_response(bytes, &served.generation)?;
     Ok(dv_active_area::conditional(response, request))
 }
 
@@ -1188,8 +1177,8 @@ mod tests {
     /// The receiver relays the Source's served timeline whole, with the
     /// same generation as its `ETag` and the Local `304` for this viewer's
     /// `If-None-Match`; a body that is not a served timeline is refused.
-    #[test]
-    fn sharing_receiver_dv_active_area_keeps_the_generation_and_answers_304() {
+    #[tokio::test]
+    async fn sharing_receiver_dv_active_area_keeps_the_generation_and_answers_304() {
         use plurx_core::scan::dv_active_area::{
             build, serve, Frame, Level5, Picture, StoredOutcome, TimeBase,
         };
@@ -1244,9 +1233,23 @@ mod tests {
             )
             .into_bytes(),
             b"not json".to_vec(),
+            // A served document with a field `serve` never writes.
+            {
+                let mut document: serde_json::Value =
+                    serde_json::from_slice(&bytes).expect("served JSON");
+                document["origin_us"] = 0.into();
+                document.to_string().into_bytes()
+            },
         ] {
             assert!(active_area_response(&bad, &none).is_err());
         }
+        // What leaves is the re-serialized document, byte for byte the
+        // Local one.
+        let relayed = active_area_response(&bytes, &none).expect("relayed");
+        let relayed = to_bytes(relayed.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        assert_eq!(relayed.as_ref(), bytes.as_slice());
         // The Source's refusal codes come back as the Local ones.
         for kind in [
             plurx_core::scan::dv_active_area::StoredKind::NoActiveArea,

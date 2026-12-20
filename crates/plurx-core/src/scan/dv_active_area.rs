@@ -580,12 +580,33 @@ pub fn serve(body: &str) -> Result<Served, ServeError> {
     }
     let origin =
         origin_ticks(stored.origin_us, stored.time_base).ok_or_else(|| refuse("no time base"))?;
-    if stored.runs.is_empty() {
+    let runs = shifted_runs(&stored.runs, origin)?;
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(SERVED_REVISION.as_bytes());
+    hash.update(b"\n");
+    hash.update(body.as_bytes());
+    Ok(Served {
+        format: FORMAT,
+        generation: hex::encode(hash.finalize()),
+        frame: stored.frame,
+        time_base: stored.time_base,
+        runs,
+        malformed: stored.malformed,
+    })
+}
+
+/// The runs of a body [`build`] could have made, moved by `-origin` ticks:
+/// at least one, each with a span and a step within it, in order and not
+/// overlapping, each area in exact 1/10000 of the frame.
+fn shifted_runs(stored: &[StoredRun], origin: i64) -> Result<Vec<Run>, ServeError> {
+    let refuse = |why: &str| ServeError(why.to_owned());
+    if stored.is_empty() {
         return Err(refuse("no runs"));
     }
-    let mut runs = Vec::with_capacity(stored.runs.len());
+    let mut runs = Vec::with_capacity(stored.len());
     let mut previous_end = i64::MIN;
-    for run in &stored.runs {
+    for run in stored {
         if run.start >= run.end || run.step <= 0 || run.step > run.end - run.start {
             return Err(refuse("a run has no span"));
         }
@@ -607,18 +628,55 @@ pub fn serve(body: &str) -> Result<Served, ServeError> {
             area,
         });
     }
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(SERVED_REVISION.as_bytes());
-    hash.update(b"\n");
-    hash.update(body.as_bytes());
+    Ok(runs)
+}
+
+/// A served document as another node sent it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelayedTimeline {
+    format: String,
+    generation: String,
+    frame: Frame,
+    time_base: TimeBase,
+    runs: Vec<StoredRun>,
+    malformed: u64,
+}
+
+/// Reads a served document another node sent (a Cinema Sharing Source) as
+/// exactly what [`serve`] produces, for a receiver to re-serialize rather
+/// than relay bytes it has not understood: the same fields and no others, a
+/// 64-hex generation, a frame and time base, and runs [`serve`] could have
+/// written. The runs are already on the source timeline and stay there.
+pub fn relayed(bytes: &[u8]) -> Result<Served, ServeError> {
+    let refuse = |why: &str| ServeError(why.to_owned());
+    let relayed: RelayedTimeline =
+        serde_json::from_slice(bytes).map_err(|error| ServeError(error.to_string()))?;
+    if relayed.format != FORMAT {
+        return Err(refuse("unknown format"));
+    }
+    if relayed.generation.len() != 64
+        || !relayed
+            .generation
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(refuse("the generation is not a content hash"));
+    }
+    if relayed.frame.width == 0 || relayed.frame.height == 0 {
+        return Err(refuse("no frame size"));
+    }
+    if relayed.time_base.num == 0 || relayed.time_base.den == 0 {
+        return Err(refuse("no time base"));
+    }
+    let runs = shifted_runs(&relayed.runs, 0)?;
     Ok(Served {
         format: FORMAT,
-        generation: hex::encode(hash.finalize()),
-        frame: stored.frame,
-        time_base: stored.time_base,
+        generation: relayed.generation,
+        frame: relayed.frame,
+        time_base: relayed.time_base,
         runs,
-        malformed: stored.malformed,
+        malformed: relayed.malformed,
     })
 }
 
@@ -1102,6 +1160,62 @@ mod tests {
                 format!("{SERVED_REVISION}\n{}", body(0)).as_bytes()
             ))
         );
+    }
+
+    /// The served bytes and generation of one fixed stored body, pinned. A
+    /// change to `serve` or to the served serialization fails here: bump
+    /// [`SERVED_REVISION`] with it, so every client's cached `ETag` moves.
+    #[test]
+    fn the_served_bytes_are_pinned_to_the_served_revision() {
+        const STORED: &str = r#"{"format":"dv-active-area-v1","frame":{"width":3840,"height":2160},"time_base":{"num":1,"den":90000},"origin_us":10000000,"runs":[{"start":945000,"end":956262,"step":3754,"area":{"top":0.1204,"bottom":0.1204,"left":0.0,"right":0.0}},{"start":956262,"end":967524,"step":3754,"area":null}],"malformed":0}"#;
+        const SERVED: &str = r#"{"format":"dv-active-area-v1","generation":"deeccca50c8b891757b31656d2aaa5b8bc7bda9b2304b20db7a49408bbd18804","frame":{"width":3840,"height":2160},"time_base":{"num":1,"den":90000},"runs":[{"start":45000,"end":56262,"step":3754,"area":{"top":0.1204,"bottom":0.1204,"left":0.0,"right":0.0}},{"start":56262,"end":67524,"step":3754,"area":null}],"malformed":0}"#;
+        assert_eq!(
+            SERVED_REVISION, "dv-active-area-served-1",
+            "a new revision re-pins the bytes below"
+        );
+        let served = serve(STORED).expect("served");
+        assert_eq!(serde_json::to_string(&served).expect("JSON"), SERVED);
+        // A receiver re-serializes exactly the bytes the Source sent.
+        let relayed = relayed(SERVED.as_bytes()).expect("relayed");
+        assert_eq!(relayed, served);
+        assert_eq!(serde_json::to_string(&relayed).expect("JSON"), SERVED);
+    }
+
+    /// A relayed document is only one `serve` could have written.
+    #[test]
+    fn a_relayed_document_is_read_closed() {
+        let good: serde_json::Value = serde_json::from_str(r#"{"format":"dv-active-area-v1","generation":"deeccca50c8b891757b31656d2aaa5b8bc7bda9b2304b20db7a49408bbd18804","frame":{"width":1920,"height":1080},"time_base":{"num":1,"den":1000},"runs":[{"start":-42,"end":0,"step":42,"area":null}],"malformed":0}"#).expect("JSON");
+        assert!(relayed(good.to_string().as_bytes()).is_ok());
+        let with = |path: &[&str], value: serde_json::Value| {
+            let mut document = good.clone();
+            let mut at = &mut document;
+            for key in &path[..path.len() - 1] {
+                at = match key.parse::<usize>() {
+                    Ok(index) => &mut at[index],
+                    Err(_) => &mut at[*key],
+                };
+            }
+            at[path[path.len() - 1]] = value;
+            document.to_string()
+        };
+        for bad in [
+            with(&["format"], "pgs-v1".into()),
+            with(&["generation"], "A".repeat(64).into()),
+            with(&["generation"], "ab".into()),
+            with(&["origin_us"], 0.into()),
+            with(&["frame", "width"], 0.into()),
+            with(&["time_base", "den"], 0.into()),
+            with(&["runs"], serde_json::json!([])),
+            with(&["runs", "0", "step"], 0.into()),
+            with(&["runs", "0", "end"], (-42).into()),
+            with(
+                &["runs", "0", "area"],
+                serde_json::json!({"top":0.33333,"bottom":0.0,"left":0.0,"right":0.0}),
+            ),
+            with(&["runs", "0", "extra"], true.into()),
+        ] {
+            assert!(relayed(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 
     /// Ticks round to the nearest; a negative start and a tick-exact one are
