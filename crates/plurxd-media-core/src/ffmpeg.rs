@@ -559,55 +559,9 @@ impl EncodedExecutable {
         &self,
     ) -> Result<plurx_core::adaptive_resources::runtime::finite_vod::SoftwareAvcExecutable, String>
     {
-        use plurx_core::source_identity::SourceIdentity;
-
-        // Seven bounded decimal fields fit in at most 146 bytes, including
-        // separators and the sign on the two signed timestamps.
-        if self.object_version.len() > 146 {
-            return Err("invalid cached executable object version".to_owned());
-        }
-        let mut fields = self.object_version.split(':');
-        let dev = fields
-            .next()
-            .ok_or("invalid cached executable object version")?
-            .parse::<u64>()
-            .map_err(|_| "invalid cached executable object version")?;
-        let ino = fields
-            .next()
-            .ok_or("invalid cached executable object version")?
-            .parse::<u64>()
-            .map_err(|_| "invalid cached executable object version")?;
-        let size = fields
-            .next()
-            .ok_or("invalid cached executable object version")?
-            .parse::<u64>()
-            .map_err(|_| "invalid cached executable object version")?;
-        let mtime = fields
-            .next()
-            .ok_or("invalid cached executable object version")?
-            .parse::<i64>()
-            .map_err(|_| "invalid cached executable object version")?;
-        let mtime_nsec = fields
-            .next()
-            .ok_or("invalid cached executable object version")?
-            .parse::<i64>()
-            .map_err(|_| "invalid cached executable object version")?;
-        let ctime = fields
-            .next()
-            .ok_or("invalid cached executable object version")?
-            .parse::<i64>()
-            .map_err(|_| "invalid cached executable object version")?;
-        let ctime_nsec = fields
-            .next()
-            .ok_or("invalid cached executable object version")?
-            .parse::<i64>()
-            .map_err(|_| "invalid cached executable object version")?;
-        if fields.next().is_some() {
-            return Err("invalid cached executable object version".to_owned());
-        }
-
         let identity =
-            SourceIdentity::from_fields(dev, ino, size, mtime, mtime_nsec, ctime, ctime_nsec);
+            plurx_core::source_identity::SourceIdentity::parse_fields(&self.object_version)
+                .ok_or("invalid cached executable object version")?;
         plurx_core::adaptive_resources::runtime::finite_vod::SoftwareAvcExecutable::new(
             self.path.clone(),
             identity,

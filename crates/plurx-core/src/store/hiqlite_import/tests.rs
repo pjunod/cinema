@@ -230,8 +230,8 @@ fn v14_outbox_projection_supplies_unleased_claim_deadline() {
         .expect("watched_outbox plan");
     let v14 = value_projection(table, 14, false);
     let current = value_projection(table, SQLITE_SCHEMA_VERSION, false);
-    // v14 has no claim deadline and nothing from the v165 watch signals or
-    // the v166 binge plans.
+    // v14 has no claim deadline and nothing from the v166 watch signals or
+    // the v167 binge plans.
     assert!(v14.ends_with("updated_at, 0, 'watched', NULL, NULL, NULL, 0, NULL, 'setting', NULL"));
     assert!(current.ends_with(
         "updated_at, claim_until, event, user_ref, show_ref, seq, plan_show, plan_ref, consent, anon_user"
@@ -632,10 +632,10 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // cues, progress and receipts originated in v112 and v119. Finished
     // stored tracks, server finish demand and revision exclusions arrived in v147.
     // 130 with personal access tokens and API-key end dates (SQLite v152).
-    // 131 with the per-(user, show) watch signal counter (SQLite v165).
-    // 134 with binge members, invitations and skips (SQLite v166).
-    // 135 with the queued binge joins (SQLite v168), 136 with the binge
-    // start intents (SQLite v169).
+    // 131 with the per-(user, show) watch signal counter (SQLite v166).
+    // 134 with binge members, invitations and skips (SQLite v167).
+    // 135 with the queued binge joins (SQLite v169), 136 with the binge
+    // start intents (SQLite v170).
     assert_eq!(names.len(), 136, "review every imported durable table");
     assert!(names.contains(&"watched_seq"));
     // The watch-signal object-set marker is installed by the target itself.

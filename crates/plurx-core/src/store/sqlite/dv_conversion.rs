@@ -1852,23 +1852,26 @@ mod tests {
             // fixture rewind drops both before the native identity table.
             "CREATE INDEX live_subtitle_translation_operations",
             "CREATE INDEX background_jobs_subtitle_operation",
-            // v165 installs the watch signals. The shared subtitle-index
+            // v165 adds only the waiter consumer index; the fixture rewind
+            // drops it with the subtitle scheduling indexes.
+            "CREATE INDEX background_job_waiters_consumer",
+            // v166 installs the watch signals. The shared subtitle-index
             // rewind removes their triggers, indexes, empty counter and
             // columns first.
             "CREATE TABLE IF NOT EXISTS watched_seq",
-            // v166 adds the binge-plan tables. The shared watch-signal rewind
+            // v167 adds the binge-plan tables. The shared watch-signal rewind
             // removes them, their trigger and the outbox columns first.
             "CREATE TABLE IF NOT EXISTS binge_plan_show",
-            // v167 replaces three watch-signal triggers and adds the
+            // v168 replaces three watch-signal triggers and adds the
             // user-delete leave. The shared binge rewind steps it back first.
             "CREATE TRIGGER IF NOT EXISTS watch_signal_user_leave",
-            // v168 adds the queued-join table. The shared watch-signal v2
+            // v169 adds the queued-join table. The shared watch-signal v2
             // rewind steps it back first.
             "CREATE TABLE IF NOT EXISTS binge_join_queued",
-            // v169 adds the start intents. The shared binge v2 rewind steps
+            // v170 adds the start intents. The shared binge v2 rewind steps
             // it back first.
             "CREATE TABLE IF NOT EXISTS binge_start_intent",
-            // v170 replaces two watch-signal triggers. The shared binge v3
+            // v171 replaces two watch-signal triggers. The shared binge v3
             // rewind steps it back first.
             "INSERT INTO watch_signal_schema(singleton, version) VALUES (1, 3)",
         ];

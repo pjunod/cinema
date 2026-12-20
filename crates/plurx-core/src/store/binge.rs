@@ -69,7 +69,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 /// The SQLite migration that introduces the binge tables.
-pub(crate) const SQLITE_INTRODUCED_SCHEMA: i64 = 166;
+pub(crate) const SQLITE_INTRODUCED_SCHEMA: i64 = 167;
 
 /// A pending invitation with no plan to join expires this long after it was
 /// made (Fable D2).
@@ -196,7 +196,7 @@ macro_rules! join_queued_table {
 /// A deleted user's binge rows go with the user: the id can be reused, and
 /// the rows name someone who is no longer there. It touches only binge
 /// tables, so the firing order of the other user-delete triggers does not
-/// matter. Version 1, as v166 published it.
+/// matter. Version 1, as v167 published it.
 macro_rules! user_delete_trigger_v1 {
     () => {
         "CREATE TRIGGER IF NOT EXISTS binge_user_delete AFTER DELETE ON users BEGIN\n\
@@ -208,7 +208,7 @@ macro_rules! user_delete_trigger_v1 {
          END"
     };
 }
-/// Version 2, as v168 published it: also the user's queued-join records.
+/// Version 2, as v169 published it: also the user's queued-join records.
 macro_rules! user_delete_trigger_v2 {
     () => {
         "CREATE TRIGGER IF NOT EXISTS binge_user_delete AFTER DELETE ON users BEGIN\n\
@@ -327,8 +327,8 @@ pub(crate) const COLUMN_PRESENT_SQL: &str = "SELECT 'watched_outbox.' || name AS
 
 /// The version of the object set below. A release that changes any object
 /// raises it (and, for SQLite, ships a migration that installs the new set).
-/// Version 2 adds `binge_join_queued` (SQLite v168); version 3 the start
-/// intents (SQLite v169).
+/// Version 2 adds `binge_join_queued` (SQLite v169); version 3 the start
+/// intents (SQLite v170).
 pub(crate) const OBJECT_SET_VERSION: i64 = 3;
 macro_rules! object_set_version {
     () => {
@@ -424,7 +424,7 @@ pub(crate) const SET: super::object_set::ObjectSet = super::object_set::ObjectSe
     shape_sql: SHAPE_SQL,
 };
 
-/// The SQLite migration step that introduced the set (v166, version 1).
+/// The SQLite migration step that introduced the set (v167, version 1).
 /// Published: its text never changes.
 pub(crate) const SQLITE_MIGRATION: &str = concat!(
     "ALTER TABLE watched_outbox ADD COLUMN plan_ref INTEGER;\n",
@@ -452,9 +452,9 @@ pub(crate) const SQLITE_MIGRATION: &str = concat!(
 );
 
 /// The SQLite migration that installs version 2 over version 1.
-pub(crate) const SQLITE_V2_SCHEMA: i64 = 168;
+pub(crate) const SQLITE_V2_SCHEMA: i64 = 169;
 
-/// The v168 step: the queued-join table, the user-delete trigger replaced,
+/// The v169 step: the queued-join table, the user-delete trigger replaced,
 /// the marker raised.
 pub(crate) const SQLITE_V2_MIGRATION: &str = concat!(
     join_queued_table!(),
@@ -469,9 +469,9 @@ pub(crate) const SQLITE_V2_MIGRATION: &str = concat!(
 );
 
 /// The SQLite migration that installs version 3 over version 2.
-pub(crate) const SQLITE_V3_SCHEMA: i64 = 169;
+pub(crate) const SQLITE_V3_SCHEMA: i64 = 170;
 
-/// The v169 step: the start intents, their index and triggers, the
+/// The v170 step: the start intents, their index and triggers, the
 /// user-delete trigger replaced, the marker raised.
 pub(crate) const SQLITE_V3_MIGRATION: &str = concat!(
     start_intent_table!(),
@@ -2692,8 +2692,8 @@ mod tests {
     }
 
     #[test]
-    /// v166 carries the columns and every object version 3 kept; v168 and
-    /// v169 the ones each added or changed.
+    /// v167 carries the columns and every object version 3 kept; v169 and
+    /// v170 the ones each added or changed.
     fn the_sqlite_migration_carries_every_column_and_object() {
         for (_, _, column) in super::COLUMNS {
             assert!(super::SQLITE_MIGRATION.contains(column), "{column}");

@@ -692,7 +692,33 @@ pub struct RuntimeFrameRate {
     pub denominator: u32,
 }
 
+/// Whether two optional snapshots describe the same decoder constraints.
+/// Absence on either side is unknown, never a match.
+pub fn same_decoder_constraints(
+    left: Option<&DecoderCapsSnapshot>,
+    right: Option<&DecoderCapsSnapshot>,
+) -> bool {
+    matches!((left, right), (Some(left), Some(right)) if left.same_constraints(right))
+}
+
+/// Like [`same_decoder_constraints`], but two absent snapshots agree.
+pub fn equivalent_decoder_caps(
+    left: Option<&DecoderCapsSnapshot>,
+    right: Option<&DecoderCapsSnapshot>,
+) -> bool {
+    (left.is_none() && right.is_none()) || same_decoder_constraints(left, right)
+}
+
 impl DecoderCapsSnapshot {
+    /// Identity of what the decoder can do. `revision` orders snapshots only
+    /// within one control stream: create derives its snapshot from the create
+    /// request while control numbers its own observations, so revisions from
+    /// different sources are not comparable. Currency checks compare these
+    /// constraints; only the control merge compares whole snapshots.
+    pub fn same_constraints(&self, other: &Self) -> bool {
+        self.video == other.video
+    }
+
     pub fn from_device_caps(
         caps: &plurx_core::playback::DeviceCaps,
         revision: u64,
@@ -2854,12 +2880,24 @@ pub type StagedObservationAnswer<'a> = std::pin::Pin<
 pub type ClientPlatformAnswer<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Option<ClientPlatform>> + Send + 'a>>;
 
+pub type CapabilitiesAnswer<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<DynamicCapabilities>> + Send + 'a>>;
+
 pub trait PreparationGate: Send + Sync {
     fn accepted_client_platform<'a>(
         &'a self,
         _generation: String,
         _owner_epoch: i64,
     ) -> ClientPlatformAnswer<'a> {
+        Box::pin(async { None })
+    }
+
+    /// The merged capabilities accepted for this owner epoch and generation.
+    fn accepted_capabilities<'a>(
+        &'a self,
+        _generation: String,
+        _owner_epoch: i64,
+    ) -> CapabilitiesAnswer<'a> {
         Box::pin(async { None })
     }
 
@@ -2971,6 +3009,24 @@ impl PreparationGate for RollingControlHandle {
         Box::pin(async move {
             let response = self
                 .request_command(|reply| RollingControlCommand::AcceptedClientPlatform {
+                    generation,
+                    owner_epoch,
+                    reply,
+                })
+                .await
+                .ok()?;
+            response.await.ok().flatten()
+        })
+    }
+
+    fn accepted_capabilities<'a>(
+        &'a self,
+        generation: String,
+        owner_epoch: i64,
+    ) -> CapabilitiesAnswer<'a> {
+        Box::pin(async move {
+            let response = self
+                .request_command(|reply| RollingControlCommand::AcceptedCapabilities {
                     generation,
                     owner_epoch,
                     reply,
@@ -3984,6 +4040,21 @@ impl ControlState {
         ))
     }
 
+    /// The latest merged capabilities for the named owner and generation.
+    pub fn accepted_capabilities_for_owner(
+        &self,
+        generation: &str,
+        owner_epoch: i64,
+    ) -> Option<&DynamicCapabilities> {
+        if self.generation.as_deref() != Some(generation)
+            || u64::try_from(owner_epoch).ok() != Some(self.owner_epoch)
+        {
+            return None;
+        }
+        self.last_accepted_at?;
+        self.last_capabilities.as_ref()
+    }
+
     /// The typed platform accepted for this session's current control epoch.
     pub fn client_platform(&self) -> Option<ClientPlatform> {
         self.client_platform
@@ -4984,6 +5055,9 @@ impl ControlState {
     fn preparation_quality_current(&self) -> bool {
         self.preparation_capabilities.as_ref().is_none_or(|staged| {
             self.last_capabilities.as_ref().is_some_and(|latest| {
+                // Both snapshots come from this control stream, so revision
+                // order is meaningful here: any newer accepted snapshot
+                // revokes the plan, even if its constraints match.
                 latest.decoder_caps == staged.decoder_caps
                     && latest.presentation_target == staged.presentation_target
             })
@@ -9014,6 +9088,11 @@ enum RollingControlCommand {
         owner_epoch: i64,
         reply: tokio::sync::oneshot::Sender<Option<ClientPlatform>>,
     },
+    AcceptedCapabilities {
+        generation: String,
+        owner_epoch: i64,
+        reply: tokio::sync::oneshot::Sender<Option<DynamicCapabilities>>,
+    },
     StagedObservationIsCurrent {
         fence: AcceptedControlFence,
         incarnation: String,
@@ -9246,6 +9325,7 @@ impl RollingControlCommand {
             Self::CommitGenerationMetadata { .. } => Some(14),
             Self::Snapshot { .. } => Some(6),
             Self::AcceptedClientPlatform { .. }
+            | Self::AcceptedCapabilities { .. }
             | Self::AcceptedObservation { .. }
             | Self::ObservationIsCurrent { .. }
             | Self::StagedObservationIsCurrent { .. } => None,
@@ -13710,6 +13790,21 @@ impl RollingControlActor {
                         })
                         .flatten();
                     let _ = reply.send(platform);
+                }
+                RollingControlCommand::AcceptedCapabilities {
+                    generation,
+                    owner_epoch,
+                    reply,
+                } => {
+                    let capabilities = (!self.retired
+                        && published_at < self.snapshot_at(published_at).deadline)
+                        .then(|| {
+                            self.control
+                                .accepted_capabilities_for_owner(&generation, owner_epoch)
+                                .cloned()
+                        })
+                        .flatten();
+                    let _ = reply.send(capabilities);
                 }
                 RollingControlCommand::AcceptedObservation { identity, reply } => {
                     let lifetime = self.payload_lifetime();

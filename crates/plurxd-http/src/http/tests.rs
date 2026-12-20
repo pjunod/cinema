@@ -1652,6 +1652,8 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         (Method::POST, crate::shared_cache::CANARY_PATH),
         (Method::POST, internal_auth_revocation::PATH),
         (Method::POST, internal_activity::SOURCE_STOP_PATH),
+        // A key holder answers its members whatever its own role.
+        (Method::POST, crate::sharing_handoff::PATH),
         // Peer hydration of a fragment index. `media_peers()` names
         // learners, so refusing this at the route matrix made the
         // directory point at a closed door.
@@ -1735,6 +1737,8 @@ fn maintenance_route_matrix_keeps_admin_and_existing_sessions_but_blocks_new_wor
         (Method::GET, internal_activity::PATH),
         (Method::POST, internal_auth_revocation::PATH),
         (Method::POST, internal_activity::SOURCE_STOP_PATH),
+        // A key holder answers its members whatever its own role.
+        (Method::POST, crate::sharing_handoff::PATH),
         (Method::POST, "/api/v1/auth/login"),
         (Method::POST, "/api/v1/auth/logout"),
         // Read beside /me so a client signed in to a node under

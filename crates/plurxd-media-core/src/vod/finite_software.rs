@@ -152,6 +152,10 @@ pub(crate) struct FiniteSoftwareProducer {
     // entry separately and transfers the exact original task handle here.
     driver_activated: AtomicBool,
     trial: Option<FiniteTrialRun>,
+    /// The recipe/source binding of an indexed producer, `None` for the
+    /// encoded one. A failure of this producer records it so routing builds
+    /// the legacy copy for that source (`finite_indexed::IndexedFailures`).
+    indexed_binding: Option<String>,
     installed_driver: Mutex<OriginalDriver>,
     collector_slot: std::sync::Mutex<
         Option<plurx_core::adaptive_resources::runtime::ordinary_finite_collector::OrdinarySlot>,
@@ -207,8 +211,9 @@ impl FiniteSoftwareProducer {
     pub(crate) fn new(
         owner: SoftwareVodOwner,
         cache_grant: crate::playback_cache::FiniteCacheReservation,
-        compatibility: crate::vodencode::FiniteSoftwareCompatibility,
+        compatibility: Option<crate::vodencode::FiniteSoftwareCompatibility>,
         trial: Option<FiniteTrialRun>,
+        indexed_binding: Option<String>,
     ) -> Self {
         Self {
             control: owner.control(),
@@ -217,7 +222,7 @@ impl FiniteSoftwareProducer {
             owner_heap_bound: owner.requested_heap_bytes(),
             owner: Mutex::new(owner),
             cache_grant: std::sync::Mutex::new(Some(cache_grant)),
-            compatibility: std::sync::Mutex::new(Some(compatibility)),
+            compatibility: std::sync::Mutex::new(compatibility),
             stage: AtomicU8::new(PREPARED),
             produced_through: AtomicU64::new(0),
             suspended: AtomicBool::new(false),
@@ -225,6 +230,7 @@ impl FiniteSoftwareProducer {
             driver_change: Notify::new(),
             driver_activated: AtomicBool::new(false),
             trial,
+            indexed_binding,
             installed_driver: Mutex::new(OriginalDriver::NeverInstalled),
             collector_slot: std::sync::Mutex::new(None),
             #[cfg(all(test, feature = "cluster-integration-tests"))]
@@ -921,8 +927,9 @@ fn projected_driver_future_bytes_for(collected_ordinary: bool) -> usize {
     // frame, compatibility wait, finalized u32 and same-grant locals. Count
     // that actual layout once, beside the original driver future. Plain tuple
     // fields add no heap; private executor/timer/allocator peaks remain Unknown.
+    // The encoded and the indexed builder share one tail; charge the larger.
     frame_bytes(run)
-        .checked_add(build_frame_bytes(build_inner))
+        .checked_add(build_frame_bytes(build_inner).max(super::finite_indexed::build_frame_bytes()))
         .and_then(|bytes| {
             bytes.checked_add(if collected_ordinary {
                 0
@@ -1029,6 +1036,58 @@ pub(super) async fn build_attempt(
         rendition,
         lease.expect("attempt build takes its application lease"),
     ))
+}
+
+/// A compiled one-entry indexed copy request and the admission facts it was
+/// compiled against (see `finite_indexed`).
+pub(super) struct IndexedBuild {
+    pub(super) request: plurx_core::adaptive_resources::runtime::finite_vod::SoftwareVodRequest,
+    pub(super) epoch: u64,
+    pub(super) admission_deadline: Instant,
+    pub(super) original_policy_cutoff: Instant,
+    /// Rendition metadata projected for the `.ix1` output directory.
+    pub(super) projected_metadata: usize,
+}
+
+/// Admit, install and publish an indexed copy request through the same tail
+/// as the encoded producer. It holds no encoder compatibility claim, takes
+/// no trial and is never a successor: its one entry starts at zero. A
+/// refusal before any effect leaves the caller free to build the legacy copy.
+pub(super) async fn build_indexed(
+    shared: &Arc<Shared>,
+    key: &str,
+    index: Option<FragmentIndex>,
+    recipe: Recipe,
+    plan: SegmentPlan,
+    settings: &VodSettings,
+    build: IndexedBuild,
+) -> Result<Arc<Rendition>, FiniteBuildFailure> {
+    let mut ignored_cleanup = None;
+    let mut ignored_trial_refusal = None;
+    build_tail(
+        shared,
+        key,
+        index,
+        recipe,
+        plan,
+        settings,
+        None,
+        None,
+        &mut ignored_cleanup,
+        &mut ignored_trial_refusal,
+        CompiledFiniteBuild {
+            request: build.request,
+            epoch: build.epoch,
+            admission_deadline: build.admission_deadline,
+            original_policy_cutoff: build.original_policy_cutoff,
+            projected_metadata: build.projected_metadata,
+            successor_profile: None,
+            handover: None,
+            compatibility: None,
+        },
+    )
+    .await
+    .map(|(rendition, _)| rendition)
 }
 
 async fn software_pool_threads(shared: &Shared) -> Result<u64, String> {
@@ -1330,7 +1389,7 @@ async fn build_inner(
     request.continuous_entry_deadline = continuous_entry_deadline;
     // A successor generation inherits its predecessor's compatibility share,
     // cache grant and (rebound) R instead of admitting new ones.
-    let mut handover = admission
+    let handover = admission
         .successor
         .as_ref()
         .map(|build| {
@@ -1342,10 +1401,9 @@ async fn build_inner(
                 .ok_or("finite successor handover was already consumed")
         })
         .transpose()?;
-    let successor_generation = handover.is_some();
     // Keep the handed-over parts under their known-closed guard across
     // anything that can refuse or cancel before the new role enters.
-    let mut compatibility = if handover
+    let compatibility = if handover
         .as_ref()
         .is_some_and(|handover| handover.compatibility.is_some())
     {
@@ -1381,6 +1439,103 @@ async fn build_inner(
                 })?,
         )
     };
+    build_tail(
+        shared,
+        key,
+        index,
+        recipe,
+        plan,
+        settings,
+        application_owner_bytes,
+        trial_claim,
+        failed_attempt_cleanup,
+        failed_attempt_trial_refusal,
+        CompiledFiniteBuild {
+            request,
+            epoch,
+            admission_deadline,
+            original_policy_cutoff,
+            projected_metadata,
+            successor_profile,
+            handover,
+            compatibility,
+        },
+    )
+    .await
+    .map_err(|failure| failure.message)
+}
+
+/// The compiled request and the pre-entry claims a finite build hands to its
+/// shared admission, installation and publication tail.
+struct CompiledFiniteBuild<'a> {
+    request: plurx_core::adaptive_resources::runtime::finite_vod::SoftwareVodRequest,
+    epoch: u64,
+    admission_deadline: Instant,
+    original_policy_cutoff: Instant,
+    projected_metadata: usize,
+    successor_profile: Option<&'a SuccessorProfile>,
+    handover: Option<super::succession::SuccessorHandover>,
+    /// The encoded producer's pre-entry compatibility claim. An indexed copy
+    /// request carries none: it takes no encoder pool share and no trial lane.
+    compatibility: Option<crate::vodencode::FiniteSoftwareCompatibility>,
+}
+
+/// A refused finite build. `before_effect` is true only when nothing was
+/// reserved, installed or published: the caller may still choose another
+/// producer for the same request.
+pub(super) struct FiniteBuildFailure {
+    pub(super) message: String,
+    pub(super) before_effect: bool,
+}
+
+fn not_entered(message: String) -> FiniteBuildFailure {
+    FiniteBuildFailure {
+        message,
+        before_effect: true,
+    }
+}
+
+fn entered(message: String) -> FiniteBuildFailure {
+    FiniteBuildFailure {
+        message,
+        before_effect: false,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The shared tail keeps the fixed recipe, immutable plan and original failed-attempt cleanup selector in the one admitted construction frame."
+)]
+async fn build_tail(
+    shared: &Arc<Shared>,
+    key: &str,
+    index: Option<FragmentIndex>,
+    recipe: Recipe,
+    plan: SegmentPlan,
+    settings: &VodSettings,
+    application_owner_bytes: Option<usize>,
+    trial_claim: Option<&AttemptClaim>,
+    failed_attempt_cleanup: &mut Option<super::shared::PreparedAttemptCleanup>,
+    failed_attempt_trial_refusal: &mut Option<plurx_core::resource_policy::TrialRefusal>,
+    compiled: CompiledFiniteBuild<'_>,
+) -> Result<(Arc<Rendition>, Option<FiniteApplicationLease>), FiniteBuildFailure> {
+    let runtime = shared
+        .resource_runtime
+        .as_ref()
+        .ok_or_else(|| not_entered("finite resource runtime unavailable".to_owned()))?;
+    let CompiledFiniteBuild {
+        mut request,
+        epoch,
+        admission_deadline,
+        original_policy_cutoff,
+        projected_metadata,
+        successor_profile,
+        mut handover,
+        mut compatibility,
+    } = compiled;
+    let successor_generation = handover.is_some();
+    let encoded = request.encoded_process_marker;
+    let indexed_binding = (!encoded).then(|| request.recipe_source_binding.clone());
     // Reserve before the cleanup-map lock: global pressure calls back into
     // owners. No R/output IO exists while this borrowed await is pending.
     let reserved_cache = if handover
@@ -1393,13 +1548,15 @@ async fn build_inner(
             tokio::time::timeout_at(
                 admission_deadline.into(),
                 crate::playback_cache::reserve_finite(
-                    &shared.base.join(&request.rendition_id),
+                    &shared.base.join(request.output_directory_name()),
                     request.output.reserved_storage_bytes,
                 ),
             )
             .await
-            .map_err(|_| "finite operator cache quota deadline elapsed".to_owned())?
-            .map_err(|error| format!("reserving finite operator cache quota: {error}"))?,
+            .map_err(|_| not_entered("finite operator cache quota deadline elapsed".to_owned()))?
+            .map_err(|error| {
+                not_entered(format!("reserving finite operator cache quota: {error}"))
+            })?,
         )
     };
     // No selected source/root/marker has been opened. Core synchronously
@@ -1412,16 +1569,19 @@ async fn build_inner(
         shared.reserve_finite_build_slot(key),
     )
     .await
-    .map_err(|_| "finite build cleanup slot deadline elapsed".to_owned())??;
+    .map_err(|_| not_entered("finite build cleanup slot deadline elapsed".to_owned()))?
+    .map_err(not_entered)?;
     let collected_ordinary =
         application_owner_bytes.is_none() && build_slot.collector_slot().is_some();
     if let Some(profile) = successor_profile {
         if profile.collected_ordinary != collected_ordinary {
-            return Err("finite successor collector mode changed after pricing".into());
+            return Err(not_entered(
+                "finite successor collector mode changed after pricing".to_owned(),
+            ));
         }
     }
     if collected_ordinary {
-        use_ordinary_collector_partition(key, &mut request)?;
+        use_ordinary_collector_partition(key, &mut request).map_err(not_entered)?;
     }
     // Compatibility, quota and the cleanup slot can each take longer than
     // the capacity sample remains valid. Preserve the epoch used to compile
@@ -1441,6 +1601,9 @@ async fn build_inner(
             return Err(
                 "a successor generation keeps its predecessor's ordinary charge".to_owned(),
             );
+        }
+        if compatibility.is_none() {
+            return Err("this request carries no compatibility lane to trial on".to_owned());
         }
         let Some(authority) = crate::admission::CONSIDER_LOCAL_PLAYBACK_TRIAL
             .try_with(Clone::clone)
@@ -1472,7 +1635,7 @@ async fn build_inner(
             .ok_or("capture exclusion unavailable before startup cutoff")?;
         let stop = compatibility
             .as_mut()
-            .expect("ordinary trial has its own pre-entry compatibility")
+            .ok_or("ordinary trial has no pre-entry compatibility")?
             .try_acquire_trial_lane(capture)
             .ok_or("playback trial lane unavailable")?;
         Ok((permit, stop))
@@ -1508,7 +1671,7 @@ async fn build_inner(
                     .await
             {
                 *failed_attempt_trial_refusal = Some(reason);
-                return Err(message);
+                return Err(entered(message));
             }
             // Replicated exclusion can outlive the earlier local sample.
             // Recheck the same compiled epoch under the original trial clock
@@ -1523,11 +1686,15 @@ async fn build_inner(
             };
             if let Err(reason) = refreshed {
                 *failed_attempt_trial_refusal = Some(reason);
-                return Err(format!("refreshing held finite trial capacity: {reason:?}"));
+                return Err(entered(format!(
+                    "refreshing held finite trial capacity: {reason:?}"
+                )));
             }
             if stop.is_cancelled() {
                 *failed_attempt_trial_refusal = Some(TrialRefusal::UnprotectedIncumbent);
-                return Err("durable trial lost capture exclusion during capacity refresh".into());
+                return Err(entered(
+                    "durable trial lost capture exclusion during capacity refresh".to_owned(),
+                ));
             }
             tracing::debug!(
                 target: "plurxd::vodserve::finite_startup",
@@ -1538,10 +1705,10 @@ async fn build_inner(
     }
     if trial.is_none() && !successor_generation {
         refresh_compiled_epoch().await.map_err(|refusal| {
-            crate::transcode::vod_refusal_error(
+            not_entered(crate::transcode::vod_refusal_error(
                 "vod_family_capacity",
                 format!("finite software admission refused: {refusal:?}"),
-            )
+            ))
         })?;
     }
     let handover_cache = handover
@@ -1555,9 +1722,11 @@ async fn build_inner(
     let handover_compatibility = handover
         .as_mut()
         .and_then(|handover| handover.compatibility.take());
-    let compatibility = handover_compatibility
-        .or(compatibility)
-        .expect("claimed unless handed over");
+    let compatibility = handover_compatibility.or(compatibility);
+    assert!(
+        compatibility.is_some() || !encoded,
+        "an encoded request claimed compatibility unless handed over"
+    );
     request.rebound = handover.and_then(|mut handover| handover.grant.take());
     let trial_run = trial.as_ref().map(|(permit, stop)| FiniteTrialRun {
         allocation: permit.allocation(),
@@ -1572,12 +1741,13 @@ async fn build_inner(
     // work. Adaptive Prepared may open inputs before the driver is authorized.
     let qualification = if trial.is_none() {
         compatibility
-            .idle_trial_qualification_window()
+            .as_ref()
+            .and_then(|compatibility| compatibility.idle_trial_qualification_window())
             .map(|scope| (scope, Instant::now()))
     } else {
         None
     };
-    let compatibility = compatibility.enter();
+    let compatibility = compatibility.map(crate::vodencode::FiniteSoftwareCompatibility::enter);
     // This is only a refusal candidate. Successful conservative admission
     // below ignores it; policy cannot turn unknown peaks into a trial permit.
     let speculative_refusal = application_owner_bytes
@@ -1598,9 +1768,12 @@ async fn build_inner(
     let owner = match prepared {
         Ok(owner) => owner,
         Err(error) => {
-            if error.definitely_before_reservation() {
+            let before_reservation = error.definitely_before_reservation();
+            if before_reservation {
                 cache_grant.known_closed();
-                compatibility.known_retired();
+                if let Some(compatibility) = compatibility {
+                    compatibility.known_retired();
+                }
                 if error
                     .admission_refusal()
                     .is_some_and(speculative_capacity_refusal)
@@ -1608,13 +1781,16 @@ async fn build_inner(
                     *failed_attempt_trial_refusal = speculative_refusal;
                 }
             }
-            return Err(if let Some(refusal) = error.admission_refusal() {
-                crate::transcode::vod_refusal_error(
-                    "vod_family_capacity",
-                    format!("finite software admission refused: {refusal:?}"),
-                )
-            } else {
-                format!("preparing finite software VOD: {error}")
+            return Err(FiniteBuildFailure {
+                message: if let Some(refusal) = error.admission_refusal() {
+                    crate::transcode::vod_refusal_error(
+                        "vod_family_capacity",
+                        format!("finite software admission refused: {refusal:?}"),
+                    )
+                } else {
+                    format!("preparing finite software VOD: {error}")
+                },
+                before_effect: before_reservation,
             });
         }
     };
@@ -1650,7 +1826,13 @@ async fn build_inner(
     let application_lease = application_owner_bytes
         .map(|bytes| owner.take_application_lease(bytes))
         .transpose();
-    let dir = build_slot.install(owner, cache_grant, compatibility, trial_run);
+    let dir = build_slot.install(
+        owner,
+        cache_grant,
+        compatibility,
+        trial_run,
+        indexed_binding,
+    );
     let output = dir
         .finite_output()
         .expect("installed original finite output");
@@ -1669,7 +1851,9 @@ async fn build_inner(
         Ok(lease) => lease,
         Err(error) => {
             record_cleanup(failed_attempt_cleanup);
-            return Err(format!("taking adaptive attempt owner lease: {error}"));
+            return Err(entered(format!(
+                "taking adaptive attempt owner lease: {error}"
+            )));
         }
     };
     // These are the same allocations already projected before complete R
@@ -1687,7 +1871,9 @@ async fn build_inner(
     })();
     let Some(projected_metadata) = projection else {
         record_cleanup(failed_attempt_cleanup);
-        return Err("finite owner metadata projection overflowed".into());
+        return Err(entered(
+            "finite owner metadata projection overflowed".to_owned(),
+        ));
     };
     let (metadata_lease, client_lease) = match reserve_metadata_until(
         shared,
@@ -1702,7 +1888,7 @@ async fn build_inner(
         Ok(leases) => leases,
         Err(error) => {
             record_cleanup(failed_attempt_cleanup);
-            return Err(error);
+            return Err(entered(error));
         }
     };
 
@@ -1724,10 +1910,12 @@ async fn build_inner(
     // Continuous/family attachment adopts this SAME entitlement, rather than
     // charging another compatibility permit. The producer retains its worker
     // claim so this alias cannot enter a second native generation.
-    let compatibility_alias = producer
-        .compatibility_reservation()
-        .expect("fresh finite producer retains original compatibility claim");
-    let same_compatibility = {
+    // An indexed copy producer holds no encoder compatibility claim; only
+    // the encoded producer binds its original entitlement here.
+    let same_compatibility = !encoded || {
+        let compatibility_alias = producer
+            .compatibility_reservation()
+            .expect("fresh finite producer retains original compatibility claim");
         let mut binding = rendition.retained_admission.lock_binding();
         binding.current().is_none()
             && binding
@@ -1743,7 +1931,9 @@ async fn build_inner(
                     .expect("failed fresh finite binding retains original cleanup arm"),
             );
         }
-        return Err("fresh finite compatibility entitlement is not the original claim".into());
+        return Err(entered(
+            "fresh finite compatibility entitlement is not the original claim".to_owned(),
+        ));
     }
     match attach_metadata_partitions_for(
         rendition,
@@ -1762,7 +1952,7 @@ async fn build_inner(
                 );
             }
             // Final directory Drop arms the already installed original owner.
-            Err(error)
+            Err(entered(error))
         }
     }
 }
@@ -2343,6 +2533,9 @@ fn fail(
     cause: String,
 ) {
     producer.stage.store(FAILED, Release);
+    if let Some(binding) = producer.indexed_binding.as_deref() {
+        shared.indexed_failures.record(&rendition.key, binding);
+    }
     note_resource_phase(
         rendition,
         plurx_core::resource_observation::WorkPhase::Retiring,

@@ -826,6 +826,7 @@ fn http_route_group(path: &str) -> usize {
         | internal_clock::PATH
         | cluster_operations::INTERNAL_PATH
         | cluster_features::INTERNAL_PATH
+        | crate::sharing_handoff::PATH
         | internal_auth_revocation::PATH
         | crate::subtitle_ranges::PATH
         | crate::media_pool::SNAPSHOT_PATH
@@ -2625,6 +2626,12 @@ pub fn router(state: AppState) -> Router {
             get(cluster_features::local),
         )
         .route(
+            crate::sharing_handoff::PATH,
+            post(crate::sharing_handoff::receive).layer(DefaultBodyLimit::max(
+                crate::sharing_handoff::MAX_REQUEST_BYTES,
+            )),
+        )
+        .route(
             internal_auth_revocation::PATH,
             post(internal_auth_revocation::receive).layer(DefaultBodyLimit::max(
                 internal_auth_revocation::MAX_REQUEST_BYTES,
@@ -2906,6 +2913,11 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
     if method == Method::POST && path == internal_auth_revocation::PATH {
         return true;
     }
+    // The sharing key holder answers members whatever its own role, so a
+    // member never falls back to a sign-in link while a holder is reachable.
+    if method == Method::POST && path == crate::sharing_handoff::PATH {
+        return true;
+    }
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
         return true;
     }
@@ -3067,6 +3079,11 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
         return true;
     }
     if method == Method::POST && path == internal_auth_revocation::PATH {
+        return true;
+    }
+    // The sharing key holder answers members whatever its own role, so a
+    // member never falls back to a sign-in link while a holder is reachable.
+    if method == Method::POST && path == crate::sharing_handoff::PATH {
         return true;
     }
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
