@@ -817,6 +817,13 @@ impl TranscodeManager {
         let attempt_returned = self.adaptive_attempts.task_returned_signal();
         #[cfg(not(target_os = "linux"))]
         let attempt_returned = Arc::new(tokio::sync::Notify::new());
+        // Each range request of a direct play holds one of a fixed number of
+        // owner slots until it is reconciled. Waiting for the tick let a
+        // quick run of ranges hold every slot and refuse the next with 503.
+        #[cfg(target_os = "linux")]
+        let local_direct_returned = self.local_direct_returned_signal();
+        #[cfg(not(target_os = "linux"))]
+        let local_direct_returned = Arc::new(tokio::sync::Notify::new());
         loop {
             tokio::select! {
                 _ = ticker.tick() => {}
@@ -834,10 +841,15 @@ impl TranscodeManager {
                     self.reconcile_adaptive_attempt_tasks().await;
                     continue;
                 }
+                () = local_direct_returned.notified() => {
+                    #[cfg(target_os = "linux")]
+                    self.settle_returned_local_direct().await;
+                    continue;
+                }
             }
             #[cfg(target_os = "linux")]
             {
-                self.reconcile_local_direct_owners();
+                self.reconcile_local_direct_owners(true);
                 // Drop the daemon's settled Start aliases before reconciling
                 // the workers.
                 compact_source_starts();

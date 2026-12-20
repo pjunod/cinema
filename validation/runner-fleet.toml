@@ -167,6 +167,19 @@ labels = ["maintenance-lab1-exclusive"]
 
 # Release carriers are capacity-one workers on independent nonvoters. Keep
 # the publishing role separate from general and heavy-test eligibility.
+#
+# Until 2026-12-18 lab1 was the only carrier, under the rule "a release image
+# must not change build host with queue order". The rule protected nothing:
+# every publisher builds only from the repository and forge secrets, publishes
+# by immutable digest and refuses to reuse a version, and the APT package is
+# built twice in pinned-snapshot containers and compared byte for byte (its
+# attach job still refuses a reused version with different bytes). It cost
+# releases instead: lab1's outages stalled them for a week in late November
+# and stalled Cinema Player 0.5.16-1 six hours (run 16914). Keep two or more
+# carriers. A carrier needs the disk an image build takes, so a host joins by
+# its own row here, not by being in the heavy pool (x1e's live registration
+# advertises the heavy label on a 13 GB root disk). jump1 is also the SSH jump
+# host; heavy and release jobs run host mode there, as they do on lab1.
 [[runners]]
 name = "gha-lab1-plurx-heavy-01"
 host = "lab1"

@@ -1471,6 +1471,10 @@ async fn run_admitted(
                     .await;
             } else {
                 let reason = safe_reason(&message);
+                // The settled code is deliberately coarse (one of a fixed
+                // set); the raw message is the only record of which check
+                // refused, so keep it in the node log.
+                tracing::warn!(job_id = %candidate.id, reason, error = %message, "subtitle work failed");
                 let _ = fence
                     .settle(JobSettlement::Fail {
                         error_code: reason.into(),
@@ -1482,7 +1486,7 @@ async fn run_admitted(
     active.finish().await;
     Ok(true)
 }
-fn safe_reason(message: &str) -> &'static str {
+pub(crate) fn safe_reason(message: &str) -> &'static str {
     if message.contains("engine") {
         return "engine_unavailable";
     }

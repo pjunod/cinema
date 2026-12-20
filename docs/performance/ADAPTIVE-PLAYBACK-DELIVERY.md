@@ -241,7 +241,8 @@ custom broker. Trusted owned-workload cleanup and crash accounting remain;
 completed exact PID-namespace teardown can close its process domain, but a restart
 request/new namespace cannot. No service/security/configuration/deployment change.
 Same-host restart target means same-kernel-boot daemon restart with proven original
-object/owner continuity; reboot/rollback/foreign-domain recovery remains unsupported.
+object/owner continuity; reboot/rollback/foreign-domain recovery remains unsupported,
+except that [reboot disposal](ADAPTIVE-PLAYBACK-REBOOT-DISPOSAL.md) removes earlier-boot retained S.
 
 ## Why Windows LIVE advanced before Linux/restart
 

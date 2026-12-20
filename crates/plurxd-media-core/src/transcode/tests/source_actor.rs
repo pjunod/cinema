@@ -4991,6 +4991,7 @@ fn delivery_policy_file(
             bl_compat_id,
             el_present: Some(profile == Some(7)),
             rpu_present: profile.map(|_| true),
+            in_band_only: false,
         },
     }
 }

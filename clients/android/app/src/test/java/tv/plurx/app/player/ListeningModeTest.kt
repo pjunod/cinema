@@ -68,7 +68,21 @@ class ListeningModeTest {
         assertEquals(androidx.compose.ui.unit.Dp(64f), nightOptionSlot(androidx.compose.ui.unit.Dp(430f)))
         assertEquals(androidx.compose.ui.unit.Dp(56f), nightOptionSlot(androidx.compose.ui.unit.Dp(392f)))
         assertEquals(androidx.compose.ui.unit.Dp(48f), nightOptionSlot(androidx.compose.ui.unit.Dp(376f)))
-        assertEquals(androidx.compose.ui.unit.Dp(48f), nightOptionSlot(androidx.compose.ui.unit.Dp(300f)))
+        // Under 376 dp the buttons leave out their ±30 s skips, which frees the options' full width again.
+        assertEquals(androidx.compose.ui.unit.Dp(64f), nightOptionSlot(androidx.compose.ui.unit.Dp(375f)))
+        assertEquals(androidx.compose.ui.unit.Dp(64f), nightOptionSlot(androidx.compose.ui.unit.Dp(300f)))
+    }
+
+    @Test fun theTransportLeavesOutItsThirtySecondSkipsOnlyWhereTheyCannotFit() {
+        val dp = { v: Float -> androidx.compose.ui.unit.Dp(v) }
+        assertEquals(dp(280f), transportButtonsWidth(1f))
+        assertEquals(dp(168f), transportButtonsWidth(1f, compact = true))
+        assertFalse(transportCompact(dp(376f), sides = 2))
+        assertTrue(transportCompact(dp(375f), sides = 2))
+        assertFalse(transportCompact(dp(280f), sides = 0))
+        assertTrue(transportCompact(dp(279f), sides = 0))
+        // A compact row with both options still fits the narrowest phone width.
+        assertTrue(transportButtonsWidth(1f, compact = true) + nightOptionSlot(dp(296f)) * 2 <= dp(296f))
     }
 
     @Test fun bedsideFromTheTransportIsRememberedOnlyWhenPropped() {

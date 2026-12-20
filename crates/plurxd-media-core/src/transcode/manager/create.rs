@@ -4640,7 +4640,14 @@ impl TranscodeManager {
         };
         if let Some((handle, stream)) = split_copy_audio {
             if !encoding
-                .prefer_split_source_audio(&handle, &held_probe, stream)
+                .prefer_split_source_audio(
+                    &handle,
+                    &held_probe,
+                    stream,
+                    self,
+                    file,
+                    &clock_reporter.digest,
+                )
                 .await
                 && matches!(req.vod_copy_layout, Some(VodCopyLayout::SplitV1 { .. }))
             {

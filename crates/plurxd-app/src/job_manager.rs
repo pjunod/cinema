@@ -5574,6 +5574,7 @@ impl JobManager {
                     JobKind::FragmentIndexBuild,
                     JobKind::ArtifactHydrate,
                     JobKind::SplitTrueHdPrepare,
+                    JobKind::AudioPacketPrepare,
                 ];
                 let before = crate::background_jobs::accepted_claims(&kinds);
                 #[cfg(unix)]
@@ -5592,7 +5593,7 @@ impl JobManager {
                         )
                         .await
                         {
-                            tracing::warn!(%error, "claiming split TrueHD preparation");
+                            tracing::warn!(%error, "claiming soundtrack preparation");
                         }
                     });
                 }
