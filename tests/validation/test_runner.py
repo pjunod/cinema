@@ -5,6 +5,7 @@ import dataclasses
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import signal
@@ -487,7 +488,12 @@ class CatalogCase(unittest.TestCase):
         ):
             with self.subTest(store_shard_path=store_shard_path):
                 shard_scope = scope_for_paths(catalog, (store_shard_path,))
-                self.assertTrue(shard_scope["rust"])
+                # The shard suite itself runs in preflight and no cargo job
+                # reads it; the Store lanes it guards need only scope and
+                # preflight, so they run without the Rust fan-out.
+                self.assertEqual(
+                    shard_scope["rust"], not store_shard_path.startswith("tests/validation/")
+                )
                 self.assertTrue(shard_scope["cluster_auth"])
 
         topology_schema = scope_for_paths(
@@ -658,9 +664,215 @@ class CatalogCase(unittest.TestCase):
         for routing in ("Makefile", ".forgejo/workflows/main-fast-lane.yml"):
             with self.subTest(path=routing):
                 self.assertTrue(scope_for_paths(catalog, ("scripts/paperwork", routing))["rust"])
-        # The Python suites are not exempt: some guard cargo lanes themselves.
-        self.assertTrue(needs_rust_gate(("tests/operations/test_docs_index.py",)))
+        # Scripts a cargo job runs stay forced.
         self.assertTrue(needs_rust_gate(("scripts/ci-require-disk",)))
+
+    def test_validation_and_suite_files_no_cargo_job_reads_skip_the_cargo_lane(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        # A runner-roster change and its contract test: preflight runs the
+        # suite on every pull request, and no cargo job reads either file.
+        roster = scope_for_paths(
+            catalog,
+            (
+                "tests/operations/test_contracts.py",
+                "tests/validation/test_runner.py",
+                "validation/runner-fleet.toml",
+                "validation/runner_fleet.py",
+            ),
+        )
+        self.assertFalse(roster["rust"])
+        for forced in (
+            # Read by a Rust-gated job, directly or through an import.
+            "validation/rust_units.py",
+            "validation/qualification.py",
+            # Imported by every validation module.
+            "validation/__init__.py",
+            # Routing paths stay forced even beside an unread file.
+            "validation/ci_scope.py",
+            "validation/runner.py",
+            # A data file a reachable module reads.
+            "validation/rust-unit-inputs.toml",
+            # Fixtures cargo tests read live outside the unread suites.
+            "tests/contracts/native-api.json",
+        ):
+            with self.subTest(path=forced):
+                self.assertTrue(
+                    needs_rust_gate(("validation/runner_fleet.py", forced))
+                )
+
+    def test_rust_unread_validation_stays_unread(self):
+        """No cargo job reaches a file RUST_UNREAD_PATHS lists.
+
+        Only a pull-request workflow can skip a job on scope (a dispatched
+        one resolves every output to true). The closure starts at each of its
+        jobs whose condition reads a scope Rust output (`needs.scope.outputs.rust*`), and every job that needs one and
+        is skipped with it (no always(), !cancelled() or failure() in its
+        condition). It follows the reusable workflows, composite actions,
+        scripts and Makefile targets they call, then every validation module
+        (subpackages included) those reach by name or import. A listed file
+        inside it means a cargo job now runs it: drop it from the list.
+        """
+
+        workflows = (
+            ".forgejo/workflows/ci.yml",
+            ".forgejo/workflows/effort-ci.yml",
+            ".forgejo/workflows/main-fast-lane.yml",
+        )
+        gate = re.compile(r"needs\.scope\.outputs\.rust\w*")
+        texts = []
+        for workflow in workflows:
+            trigger = re.search(r"^on:\n((?:[ #].*\n|\n)*)", (ROOT / workflow).read_text(), re.M)
+            if "pull_request" not in trigger.group(1):
+                # A dispatch-only workflow resolves every scope output to true
+                # (resolve_scope), so the selector never skips its jobs.
+                continue
+            blocks = {}
+            current = None
+            in_jobs = False
+            for line in (ROOT / workflow).read_text().splitlines():
+                if line.startswith("jobs:"):
+                    in_jobs = True
+                    continue
+                if not in_jobs:
+                    continue
+                header = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+                if header:
+                    current = header.group(1)
+                    blocks[current] = []
+                elif current is not None:
+                    blocks[current].append(line)
+            bodies = {name: "\n".join(lines) for name, lines in blocks.items()}
+            conditions = {
+                name: (re.search(r"^    if:(.*(?:\n      .*)*)", body, re.M) or [None, ""])[1]
+                for name, body in bodies.items()
+            }
+            gated = {name for name, condition in conditions.items() if gate.search(condition)}
+            self.assertNotIn("scope", gated)
+            if workflow == ".forgejo/workflows/main-fast-lane.yml":
+                self.assertIn("rust_compile", gated, "the job splitter is stale")
+            grew = True
+            while grew:
+                grew = False
+                for name, body in bodies.items():
+                    if name in gated or re.search(
+                        r"always\(\)|!cancelled\(\)|failure\(\)", conditions[name]
+                    ):
+                        continue
+                    needs = re.search(r"^    needs:(.*(?:\n      - .*)*)", body, re.M)
+                    if needs and any(
+                        re.search(rf"\b{re.escape(g)}\b", needs.group(1)) for g in gated
+                    ):
+                        gated.add(name)
+                        grew = True
+            texts.extend(bodies[name] for name in gated)
+
+        makefile = (ROOT / "Makefile").read_text()
+        recipes = {}
+        for match in re.finditer(r"^([A-Za-z0-9_.-]+):[^=\n]*\n((?:\t.*\n?)*)", makefile, re.M):
+            recipes[match.group(1)] = match.group(0)
+        modules = {
+            ".".join(path.relative_to(ROOT / "validation").with_suffix("").parts)
+            for path in (ROOT / "validation").rglob("*.py")
+        }
+        reference = re.compile(r"validation[./]([A-Za-z_][A-Za-z0-9_./-]*)")
+        called = re.compile(
+            r"(?:uses:\s*\./)((?:\.forgejo|\.github)/[^\s@'\"]+)|\b(scripts/[A-Za-z0-9_./-]+)"
+        )
+        reached = set()
+        named = set()
+        seen = set()
+        followed_targets = set()
+        queue = list(texts)
+
+        def module_of(name):
+            parts = name.replace("/", ".").removesuffix(".py").split(".")
+            for size in range(len(parts), 0, -1):
+                candidate = ".".join(parts[:size])
+                if candidate in modules:
+                    return candidate
+            return None
+
+        while queue:
+            # Whole-line comments name files without running them.
+            text = "\n".join(
+                line for line in queue.pop().splitlines() if not line.lstrip().startswith("#")
+            )
+            if not text.startswith("\0module\n"):
+                # Steps, actions, scripts and recipes: what they name, they run.
+                # Validation modules name suite paths as data (receipts,
+                # inventories), so they feed the module closure only.
+                named.add(text)
+            names = {match.group(1).rstrip(".") for match in reference.finditer(text)}
+            for match in re.finditer(r"from\s+validation\s+import\s+([A-Za-z0-9_, ()\n]+)", text):
+                names.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", match.group(1)))
+            for match in re.finditer(r"from\s+validation\.([A-Za-z0-9_.]+)\s+import", text):
+                names.add(match.group(1))
+            for match in re.finditer(r"^\s*from\s+\.([A-Za-z0-9_.]*)\s+import\s+([A-Za-z0-9_, ()]+)", text, re.M):
+                names.add(match.group(1) or match.group(2).split(",")[0].strip("() "))
+            for name in names:
+                reached.add(name)
+                module = module_of(name)
+                if module is not None:
+                    path = ROOT / "validation" / (module.replace(".", "/") + ".py")
+                    if path not in seen:
+                        seen.add(path)
+                        source = path.read_text()
+                        if module == "ci_scope":
+                            # The selector names paths as match patterns, never
+                            # to run them (this list among them): follow imports.
+                            source = "\n".join(
+                                line for line in source.splitlines()
+                                if line.startswith(("from validation", "import validation"))
+                            )
+                        queue.append("\0module\n" + source)
+            for match in called.finditer(text):
+                target = ROOT / (match.group(1) or match.group(2))
+                if target.is_dir():
+                    target = target / "action.yml"
+                if target.is_file() and target not in seen:
+                    seen.add(target)
+                    queue.append(target.read_text(errors="replace"))
+            dependencies = []
+            if text.startswith("\0recipe\n"):
+                first = text.split("\n", 2)[1]
+                dependencies = [first.split(":", 1)[1]] if ":" in first else []
+            for target in re.findall(r"\bmake\s+(?:-[A-Za-z]+\s+)*([A-Za-z0-9_.-]+)", text) + dependencies:
+                for name in target.split():
+                    if name in recipes and name not in followed_targets:
+                        followed_targets.add(name)
+                        queue.append("\0recipe\n" + recipes[name])
+
+        reached_files = set()
+        for name in reached:
+            module = module_of(name)
+            if module is not None:
+                reached_files.add("validation/" + module.replace(".", "/") + ".py")
+            reached_files.add(f"validation/{name}")
+        self.assertIn("validation/rust_units.py", reached_files)
+        self.assertNotIn("operations-check", followed_targets)
+        self.assertIn("fast-rust-gate", followed_targets)
+        listed = [path for path in ci_scope.RUST_UNREAD_PATHS if path.startswith("validation/")]
+        self.assertTrue(listed)
+        self.assertEqual(
+            [path for path in listed if path in reached_files],
+            [],
+            "a Rust-gated job now reaches these: remove them from RUST_UNREAD_PATHS",
+        )
+        # The two suite trees: no cargo job names them, and no crate does.
+        suites = [path.removesuffix("/**") for path in ci_scope.RUST_UNREAD_PATHS if path.endswith("/**")]
+        self.assertEqual(suites, ["tests/operations", "tests/validation"])
+        for suite in suites:
+            with self.subTest(suite=suite):
+                self.assertFalse(any(suite in text for text in named), f"a cargo job names {suite}")
+                crate_hits = [
+                    str(path.relative_to(ROOT))
+                    for path in (ROOT / "crates").rglob("*.rs")
+                    if any(
+                        suite in line and not line.lstrip().startswith(("//", "///", "//!"))
+                        for line in path.read_text(errors="replace").splitlines()
+                    )
+                ]
+                self.assertEqual(crate_hits, [], f"a crate reads {suite}")
 
     def test_qualification_and_release_events_fail_open_into_the_full_fan_out(self):
         for event in ("effort_qualification", "merge_group", "push"):

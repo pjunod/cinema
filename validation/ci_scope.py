@@ -187,7 +187,8 @@ WEB_LAYOUT_PATHS = (
 # The cargo gate cannot be affected by native-client sources: a Kotlin or
 # Swift diff compiles nothing under crates/. Everything else — scripts,
 # deploy, validation, vendor — keeps the Rust lane, because those trees feed
-# build, packaging, or selection behavior the workspace suite pins.
+# build, packaging, or selection behavior the workspace suite pins, except the
+# validation and Python-suite files no cargo job reads (RUST_UNREAD_PATHS).
 #
 # Agent tooling is the other exemption: these files are read by people and
 # agents, or by the paperwork job, and nothing under crates/, vendor/ or the
@@ -208,6 +209,47 @@ RUST_EXEMPT_PATHS = (
     "scripts/ci-failures.fleet.example.json",
     # Lowering a doc's size ceiling is a docs change; it must not cost a cargo run.
     "tests/operations/doc-size-allowlist.txt",
+)
+
+# Validation and Python-suite files no cargo job reads. Preflight runs the
+# Python suites, and the cargo jobs never execute, import or include these
+# files: no crate's `include_str!` or path reaches tests/operations,
+# tests/validation or validation/. Forcing the fast Rust gate (fmt and Clippy
+# on a compile runner) for such an edit proves nothing about it. The unit
+# fan-out has its own selector (validation/rust-unit-inputs.toml), which
+# already ignores these trees.
+#
+# The validation modules listed here are the ones outside the import closure
+# of everything a Rust-gated job runs: the workflow steps of those jobs, the
+# reusable workflows, composite actions and scripts they call, and every
+# validation module those reach. `test_rust_unread_validation_stays_unread`
+# recomputes that closure and fails if a listed file enters it, so wiring one
+# of these into a cargo job forces this list to shrink in the same change.
+# `validation/__init__.py`, the routing paths and every data file a reachable
+# module reads stay forced.
+RUST_UNREAD_PATHS = (
+    "tests/operations/**",
+    "tests/validation/**",
+    "validation/apple_build.py",
+    "validation/attempt_census.py",
+    "validation/cfg_test_census.py",
+    "validation/coverage_publication.py",
+    "validation/doc_status_audit.py",
+    "validation/doc_versions.py",
+    "validation/hiqlite_upstream_fixture.py",
+    "validation/jellyfin_identity_guard.py",
+    "validation/known_red.py",
+    "validation/media_export.py",
+    "validation/mobile_channels.py",
+    "validation/publish_qualified_main.py",
+    "validation/release_aliases.py",
+    "validation/release_evidence.py",
+    "validation/release_manifest.py",
+    "validation/release_pdb.py",
+    "validation/runner_fleet.py",
+    "validation/runner-fleet.toml",
+    "validation/rust_modules.py",
+    "validation/web_unit_receipts.py",
 )
 
 # Device tests prove Android UI, focus, and packaging behavior. Server-only
@@ -321,6 +363,7 @@ def needs_rust_gate(paths: tuple[str, ...]) -> bool:
         return True
     return not all(
         matches(path, RUST_EXEMPT_PATHS)
+        or matches(path, RUST_UNREAD_PATHS)
         or (
             matches(path, DOCS_ONLY_PATHS)
             and not matches(path, SHIPPED_SOURCE_PATHS)

@@ -251,7 +251,10 @@ The impact graph selects browser and native unit suites. Explicit path owners
 select the narrower environment checks: Android application and build files
 justify an emulator; root Cargo manifests and the pinned toolchain justify
 cross-target release builds; image, Compose, runtime configuration, and
-lifecycle files justify the container smoke test. Ordinary `crates/**`
+lifecycle files justify the container smoke test. Validation modules and
+Python suites no cargo job reads (`RUST_UNREAD_PATHS` in
+`validation/ci_scope.py`, kept honest by a closure test) skip the fast Rust
+gate; preflight runs the suites. Ordinary `crates/**`
 changes run the fast Rust lane, plus the four cluster verdicts when they touch a
 cluster contract. CI routing changes deliberately run those same four Rust
 lanes and the static workflow contracts, not every unrelated platform. Final
