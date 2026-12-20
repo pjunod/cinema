@@ -125,6 +125,20 @@ data class ClientInfo(
 )
 
 /**
+ * The document a shared-play request carries: this one without the fields a
+ * server may not know yet.
+ *
+ * A shared start is relayed as the client wrote it to the Source server,
+ * which may be older than the viewer's own and belong to someone else. Both
+ * servers close every field of the request against their own types, so one
+ * field either does not know fails the start. The chip name is diagnostic
+ * only and is left out here; on every other request an older server ignores
+ * it.
+ */
+internal fun DeviceCaps.forSharedPlay(): DeviceCaps =
+    if (client.soc.isEmpty()) this else copy(client = client.copy(soc = ""))
+
+/**
  * The system-on-chip as the platform names it, for the device list and logs:
  * "Amlogic S905X5", or empty when the platform does not say.
  *

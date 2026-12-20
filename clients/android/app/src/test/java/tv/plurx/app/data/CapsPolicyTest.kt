@@ -746,4 +746,20 @@ class CapsPolicyTest {
         assertEquals(listOf("h264", "mpeg2video"), hardware.codecs)
         assertEquals(1080, hardware.maxHeights["mpeg2video"])
     }
+
+    @Test
+    fun aSharedPlayRequestCarriesNoFieldAnOlderServerWouldRefuse() {
+        // Both servers of a shared start close every provided field against
+        // their own types; the chip name is one a server before 2026-12 lacks.
+        val document = capsDocument(
+            videoCodecCaps(listOf(VideoDecoderLimit("h264", 1080))), listOf("aac"), emptySet(), emptyList(),
+            ClientInfo("android", "fixture", "fixture", soc = "Amlogic S905X5"),
+        )
+        assertTrue(Json.encodeToString(document).contains("\"soc\":\"Amlogic S905X5\""))
+        val shared = document.forSharedPlay()
+        assertFalse(Json.encodeToString(shared).contains("soc"))
+        assertEquals(document.copy(client = document.client.copy(soc = "")), shared)
+        // Nothing else changes, and a document without the field is itself.
+        assertTrue(shared.forSharedPlay() === shared)
+    }
 }
