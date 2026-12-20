@@ -423,14 +423,24 @@ async fn queue_range(
 /// Enqueue one missing core, serving any playhead window before finishing a
 /// track in the background.
 async fn schedule(state: &Manager<'_>) -> Result<bool, StoreError> {
-    let after = state
-        .worker
-        .models
-        .translation
-        .operation_cursor
-        .read()
-        .await
-        .clone();
+    schedule_operations(state, None).await
+}
+
+/// [`schedule`], or with `only` the viewer window of that one operation: it
+/// reads the first page of this node's operations without moving the
+/// cursor or the rotation, and never queues a finish core.
+async fn schedule_operations(state: &Manager<'_>, only: Option<&str>) -> Result<bool, StoreError> {
+    let after = match only {
+        Some(_) => None,
+        None => state
+            .worker
+            .models
+            .translation
+            .operation_cursor
+            .read()
+            .await
+            .clone(),
+    };
     let mut ops = read(
         state.worker.store.as_ref(),
         TranslationQuery::WorkerOperations {
@@ -439,22 +449,26 @@ async fn schedule(state: &Manager<'_>) -> Result<bool, StoreError> {
         },
     )
     .await?;
-    let next = (ops.len() > 32).then(|| {
-        ops[31]["operation_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
-    });
-    *state
-        .worker
-        .models
-        .translation
-        .operation_cursor
-        .write()
-        .await = next;
+    if let Some(operation_id) = only {
+        ops.retain(|op| op["operation_id"] == operation_id);
+    } else {
+        let next = (ops.len() > 32).then(|| {
+            ops[31]["operation_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        });
+        *state
+            .worker
+            .models
+            .translation
+            .operation_cursor
+            .write()
+            .await = next;
+    }
     ops.truncate(32);
     let demanded = !ops.is_empty();
-    if !ops.is_empty() {
+    if only.is_none() && !ops.is_empty() {
         let turn = state
             .worker
             .models
@@ -590,7 +604,7 @@ async fn schedule(state: &Manager<'_>) -> Result<bool, StoreError> {
                 return Ok(true);
             }
         }
-        if finish.is_none() {
+        if finish.is_none() && only.is_none() {
             let next = tokio::time::timeout(
                 Duration::from_secs(2),
                 state.worker.store.next_translation_finish_core(
@@ -1122,10 +1136,28 @@ pub async fn worker_pass(
                 let Some(admission) = admission else {
                     continue;
                 };
-                let ran = run_admitted(
-                    state, shutdown, &authority, &candidate, &source, admission, true,
+                let admission = Arc::new(admission);
+                let mut ran = run_admitted(
+                    state,
+                    shutdown,
+                    &authority,
+                    &candidate,
+                    &source,
+                    Arc::clone(&admission),
+                    true,
                 )
                 .await?;
+                if ran == Ran::Progressed
+                    && matches!(source, JobPayload::SubtitleTranslationPrepare { .. })
+                {
+                    if let Some(range) = first_range_on_prepared_turn(
+                        state, shutdown, &authority, &source, admission,
+                    )
+                    .await?
+                    {
+                        ran = range;
+                    }
+                }
                 if ran != Ran::Refused {
                     wake_after_viewer_progress(
                         &state.worker.models.translation.wake,
@@ -1286,10 +1318,87 @@ async fn finish_on_heavy_turn(
         return Ok(true);
     };
     tracing::info!(job_id = %job.id, "requested subtitle finish claimed its heavy turn");
-    Ok(
-        run_admitted(state, shutdown, authority, &job, &source, *admission, false).await?
-            != Ran::Refused,
+    Ok(run_admitted(
+        state,
+        shutdown,
+        authority,
+        &job,
+        &source,
+        Arc::from(admission),
+        false,
     )
+    .await?
+        != Ran::Refused)
+}
+
+/// Whether a viewer's admission may carry on into its next job: the node is
+/// not stopping, and live playback or an offline download is not waiting for
+/// the capacity it holds (the same test that preempts running speech).
+fn carry_viewer_turn<W: crate::fragment_admission::FragmentWorker + ?Sized>(
+    worker: &W,
+    shutdown: &CancellationToken,
+    admission: &crate::fragment_admission::FragmentAdmission,
+) -> bool {
+    !shutdown.is_cancelled() && worker.speech_capacity_available(admission)
+}
+
+/// A viewer's preparation just bound its source on `admission`. Run the
+/// first window core that binding made due on the same admission, in this
+/// pass, instead of releasing the heavy turn between the two jobs for
+/// background work to retake and then be asked to yield again. Bounded to
+/// that one range of that operation: it carries only while
+/// [`carry_viewer_turn`] holds, and the next core contends as usual.
+/// Returns how the range ended, or `None` when none ran (the turn is
+/// released when `admission` drops).
+async fn first_range_on_prepared_turn(
+    state: &Manager<'_>,
+    shutdown: &CancellationToken,
+    authority: &Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
+    prepared: &JobPayload,
+    admission: Arc<crate::fragment_admission::FragmentAdmission>,
+) -> Result<Option<Ran>, StoreError> {
+    let Some((operation_id, epoch, _)) = traced(prepared) else {
+        return Ok(None);
+    };
+    if !carry_viewer_turn(state.worker.transcode, shutdown, &admission) {
+        return Ok(None);
+    }
+    schedule_operations(state, Some(operation_id)).await?;
+    let candidates = state
+        .worker
+        .store
+        .job_candidates(CandidateQuery {
+            node_id: state.worker.node_id.to_owned(),
+            kinds: vec![JobKind::SubtitleTranslationRange],
+            after: None,
+            now_ms: crate::clock::clock_ms(),
+            limit: 32,
+            admissible_only: false,
+        })
+        .await?;
+    for candidate in candidates.jobs {
+        let Ok(JobPayload::SubtitleTranslationRange { recipe, .. }) = candidate.supported_payload()
+        else {
+            continue;
+        };
+        if recipe.operation_id != operation_id || recipe.operation_epoch != epoch {
+            continue;
+        }
+        let Some((source, SpeechDemand::Viewer)) =
+            ready_candidate(state, shutdown, authority, &candidate).await?
+        else {
+            continue;
+        };
+        if !carry_viewer_turn(state.worker.transcode, shutdown, &admission) {
+            return Ok(None);
+        }
+        let ran = run_admitted(
+            state, shutdown, authority, &candidate, &source, admission, true,
+        )
+        .await?;
+        return Ok((ran != Ran::Refused).then_some(ran));
+    }
+    Ok(None)
 }
 
 /// How one admitted candidate ended.
@@ -1436,10 +1545,9 @@ async fn run_admitted(
     authority: &Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
     candidate: &plurx_core::store::background_jobs::BackgroundJob,
     source: &JobPayload,
-    admission: crate::fragment_admission::FragmentAdmission,
+    admission: Arc<crate::fragment_admission::FragmentAdmission>,
     viewer: bool,
 ) -> Result<Ran, StoreError> {
-    let admission = std::sync::Arc::new(admission);
     let now = crate::clock::clock_ms();
     let kind = source.kind();
     let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
@@ -1654,6 +1762,72 @@ mod tests {
         assert!(
             wake.notified().now_or_never().is_none(),
             "one pass per step"
+        );
+    }
+
+    /// A viewer's admission carries from its bound preparation into the first
+    /// range without ever releasing the node's heavy turn, so background work
+    /// cannot retake it in between. It does not carry once playback waits
+    /// for the capacity or the node stops; dropping it frees the turn.
+    #[tokio::test]
+    async fn a_viewer_turn_carries_into_its_first_range_unless_playback_waits() {
+        use crate::fragment_admission::{FragmentAdmission, FragmentWorker};
+        use plurx_core::transcode::{EncoderCaps, Pipeline};
+        struct PlaybackWaiting<'a>(&'a crate::transcode::TranscodeManager);
+        #[async_trait::async_trait]
+        impl FragmentWorker for PlaybackWaiting<'_> {
+            fn background_park_refused(&self) -> bool {
+                FragmentWorker::background_park_refused(self.0)
+            }
+            fn park_fragment(&self, admission: &FragmentAdmission) -> bool {
+                FragmentWorker::park_fragment(self.0, admission)
+            }
+            async fn try_unpark_fragment(&self, admission: &FragmentAdmission) -> bool {
+                FragmentWorker::try_unpark_fragment(self.0, admission).await
+            }
+            fn fragment_worker_idle(&self, admission: &FragmentAdmission) -> bool {
+                FragmentWorker::fragment_worker_idle(self.0, admission)
+            }
+            fn speech_capacity_available(&self, _: &FragmentAdmission) -> bool {
+                false
+            }
+        }
+        let store: Arc<dyn Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let work = crate::test_tempdir().expect("work");
+        let manager = crate::transcode::TranscodeManager::new(
+            Arc::clone(&store),
+            work.path().to_path_buf(),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        let gate = manager.background_heavy_gate();
+        let shutdown = CancellationToken::new();
+        let admission = Arc::new(
+            manager
+                .admit_progressive_speech(&shutdown)
+                .await
+                .expect("viewer preparation admission"),
+        );
+        let range = Arc::clone(&admission);
+        assert!(carry_viewer_turn(&manager, &shutdown, &range));
+        assert!(
+            Arc::clone(&gate).try_acquire_owned().is_err(),
+            "background work cannot take the turn between preparation and range"
+        );
+        assert!(!carry_viewer_turn(
+            &PlaybackWaiting(&manager),
+            &shutdown,
+            &range
+        ));
+        let stopping = CancellationToken::new();
+        stopping.cancel();
+        assert!(!carry_viewer_turn(&manager, &stopping, &range));
+        drop(range);
+        drop(admission);
+        assert!(
+            Arc::clone(&gate).try_acquire_owned().is_ok(),
+            "an uncarried turn is released"
         );
     }
 
