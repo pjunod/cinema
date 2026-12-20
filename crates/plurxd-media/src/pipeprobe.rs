@@ -2052,8 +2052,7 @@ mod tests {
             why.starts_with("neutral PQ check failed: midtones -1."),
             "{why}"
         );
-        let calls = tools.ffmpeg_args.borrow();
-        assert!(calls[3]
+        assert!(tools.ffmpeg_args.borrow()[3]
             .iter()
             .any(|arg| arg.contains("vpp_qsv=w=-1:h=128:tonemap=1")));
 

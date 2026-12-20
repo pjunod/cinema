@@ -131,7 +131,7 @@ pub(super) fn frame_bytes() -> usize {
 /// truncated decode must not read as a crushed picture.
 pub(super) fn measure(raw: &[u8]) -> Result<Measure, String> {
     let frame = frame_bytes();
-    if raw.is_empty() || raw.len() % frame != 0 {
+    if raw.is_empty() || !raw.len().is_multiple_of(frame) {
         return Err(format!(
             "decoded neutral output is {} bytes, not whole {WIDTH}x{HEIGHT} frames",
             raw.len()
@@ -460,7 +460,10 @@ mod tests {
         let mut firsts = Vec::new();
         for panel in Panel::ALL {
             let (top, bottom) = panel.rows();
-            assert!(top < bottom && top % 2 == 0 && bottom % 2 == 0, "{panel:?}");
+            assert!(
+                top < bottom && top.is_multiple_of(2) && bottom.is_multiple_of(2),
+                "{panel:?}"
+            );
             for r in top..bottom {
                 assert_eq!(row(r), row(top), "{panel:?} row {r} is not its ramp");
             }
@@ -511,7 +514,9 @@ mod tests {
         assert!(measure(&[]).is_err());
         let mut raw = clip(|_, _| 100, (128, 128), 1);
         raw.pop();
-        assert!(measure(&raw).unwrap_err().contains("not whole"));
+        assert!(measure(&raw)
+            .expect_err("a ragged decode is refused")
+            .contains("not whole"));
     }
 
     #[test]
