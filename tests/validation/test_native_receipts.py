@@ -109,10 +109,29 @@ class NativeReceiptTests(unittest.TestCase):
             with self.subTest(log=log), self.assertRaises(ReceiptError):
                 native.verify_desktop(log)
 
+    def test_origin_rejects_non_pr_runs_and_invalid_pr_numbers(self):
+        artifact = {'id': 3, 'name': 'tv-navigation-10-1', 'run_id': 10, 'expired': False}
+        for event, payload, reason in [
+            ('workflow_dispatch', {'inputs': {}, 'ref': 'effort/example'}, 'Origin run is not a pull request'),
+            ('pull_request_target', {'number': 12}, 'Origin run is not a pull request'),
+            ('pull_request', {}, 'Origin PR event lacks an integer pull request number'),
+            ('pull_request', {'number': '12'}, 'Origin PR event lacks an integer pull request number'),
+            ('pull_request', {'number': True}, 'Origin PR event lacks an integer pull request number'),
+            ('pull_request', [], 'Origin PR event lacks an integer pull request number'),
+        ]:
+            class API:
+                def get(self, path):
+                    return {'id': 10, 'repository': {'id': 1}, 'event': event,
+                            'event_payload': json.dumps(payload)}
+
+            with self.subTest(event=event, payload=payload), self.assertRaisesRegex(ReceiptError, reason):
+                native.origin(API(), artifact, {'repository': 1, 'pr': 13}, 'current', 20)
+
     def test_origin_api_binds_ready_event_job_publication_and_merge_ancestry(self):
         commit = 'a' * 40
         event = {'number': 12}
-        run = {'id': 10, 'repository': {'id': 1}, 'event_payload': json.dumps(event), 'commit_sha': commit}
+        run = {'id': 10, 'repository': {'id': 1}, 'event': 'pull_request',
+               'event_payload': json.dumps(event), 'commit_sha': commit}
         pull = {'merged': True, 'state': 'closed', 'head': {'sha': commit, 'repo': {'id': 1}},
                 'base': {'repo': {'id': 1}, 'ref': 'main'}, 'merge_commit_sha': 'b' * 40}
         job = {'id': 8, 'run_id': 10, 'repo_id': 1, 'attempt': 1, 'status': 'success',
