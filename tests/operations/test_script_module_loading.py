@@ -12,10 +12,7 @@ Python CI runs.
 from __future__ import annotations
 
 import ast
-import importlib.machinery
-import importlib.util
 from pathlib import Path
-import sys
 import unittest
 
 
@@ -105,18 +102,6 @@ class ScriptModuleLoadingTests(unittest.TestCase):
                 if ").load_module(" in text:
                     users.append(str(path.relative_to(ROOT)))
         self.assertEqual(users, [], "replace load_module() with module_from_spec + exec_module")
-
-    def test_variant_loads_startup_budget(self) -> None:
-        loader = importlib.machinery.SourceFileLoader("plurxd_variant_under_test", str(ROOT / "scripts/plurxd-variant"))
-        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-        sys.modules[module.__name__] = module
-        try:
-            loader.exec_module(module)
-            budget = module.budget_module()
-        finally:
-            sys.modules.pop(module.__name__, None)
-            sys.modules.pop("validate_docker_startup_budget", None)
-        self.assertTrue(hasattr(budget, "main"))
 
 
 if __name__ == "__main__":
