@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Cinema Setup
+Comment=Check speakers and picture with local Cinema playback
+Exec=/usr/bin/plurx-player --check-setup
+Icon=video-display
+Terminal=false
+StartupNotify=false
+Categories=AudioVideo;Video;Player;

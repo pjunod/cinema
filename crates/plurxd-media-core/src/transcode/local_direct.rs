@@ -24,18 +24,31 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 
 const MAX_LOCAL_DIRECT_OWNERS: usize = 64;
-type SharedTicket = Arc<AsyncMutex<DirectSourceRetirementTicket>>;
+type SharedTicket = Arc<SettlingTicket>;
+
+/// The retirement ticket a settling slot finishes, with the flag its settle
+/// task sets on success before it wakes the manager.
+struct SettlingTicket {
+    ticket: AsyncMutex<DirectSourceRetirementTicket>,
+    returned: AtomicBool,
+    wake: Arc<Notify>,
+}
 
 pub(crate) struct LocalDirectOwners {
     // Fixed inline controller slots do not grow or retain refundable heap.
     entries: Mutex<[Option<LocalDirectRecord>; MAX_LOCAL_DIRECT_OWNERS]>,
     last_service_generation: AtomicU64,
+    // Woken when an original worker or settle task returns, so its slot is
+    // reconciled at once instead of on the next maintenance tick. Every
+    // range request of a direct play holds a slot until it is reconciled.
+    returned: Arc<Notify>,
 }
 impl Default for LocalDirectOwners {
     fn default() -> Self {
         Self {
             entries: Mutex::new(std::array::from_fn(|_| None)),
             last_service_generation: AtomicU64::new(0),
+            returned: Arc::new(Notify::new()),
         }
     }
 }
@@ -60,6 +73,11 @@ struct LocalDirectPayload {
     changed: Notify,
     service_generation: Option<u64>,
     service: Mutex<DirectDeliveryService>,
+    // Set by the original worker just before it returns its ticket. A woken
+    // reconcile can run before Tokio marks that task finished; the flag says
+    // to look again rather than wait for the next tick.
+    returned: AtomicBool,
+    wake: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -128,8 +146,10 @@ pub enum LocalDirectFailure {
     NotFound,
     LengthMismatch,
 }
-/// A refused direct read is logged with the refusal and every capacity
-/// dimension the node could not measure, so a 503 names its cause.
+/// A refused direct read is logged with the refusal, the dimension it was
+/// classified under (the same label and unknown flag the admission-refusal
+/// metric records), and every capacity dimension the node could not
+/// measure, so a 503 names its cause even when several are Unknown.
 fn admission_refused(
     runtime: &plurx_core::adaptive_resources::runtime::NodeResourceRuntime,
     stage: &'static str,
@@ -155,15 +175,37 @@ fn admission_refused(
             )
         },
     );
+    log_admission_refused(
+        stage,
+        refusal,
+        dimension,
+        unknown_ceiling,
+        &unknown,
+        &observation_age_ms,
+    );
+    LocalDirectFailure::Unavailable
+}
+
+/// The warning `admission_refused` emits, given the classification the
+/// admission-refusal metric recorded for the same refusal.
+fn log_admission_refused(
+    stage: &'static str,
+    refusal: &str,
+    dimension: crate::cluster_features::AdmissionDimension,
+    unknown_ceiling: bool,
+    unknown: &str,
+    observation_age_ms: &str,
+) {
     tracing::warn!(
         target: "plurxd::transcode",
         stage,
         refusal,
+        dimension = dimension.label(),
+        unknown_ceiling,
         unknown_capacity = %unknown,
         capacity_observation_age_ms = %observation_age_ms,
         "local direct read refused by resource admission"
     );
-    LocalDirectFailure::Unavailable
 }
 
 /// Every other step of a local direct open that refuses logs which step it
@@ -206,7 +248,7 @@ impl TranscodeManager {
             u64,
         )>();
         let bytes = arc_layout::<LocalDirectEntry>()?
-            .checked_add(arc_layout::<AsyncMutex<DirectSourceRetirementTicket>>()?)?
+            .checked_add(arc_layout::<SettlingTicket>()?)?
             .checked_add(size_of_val(&original))?
             .checked_add(size_of_val(&finalizer))?
             .checked_add(size_of::<
@@ -347,6 +389,8 @@ impl TranscodeManager {
                         changed: Notify::new(),
                         service_generation,
                         service: Mutex::new(DirectDeliveryService::default()),
+                        returned: AtomicBool::new(false),
+                        wake: Arc::clone(&self.local_direct_owners.returned),
                     })
                     .expect("one original local direct payload"),
             );
@@ -410,7 +454,11 @@ impl TranscodeManager {
                 .prepare_retirement(Instant::now() + Duration::from_secs(305))
                 .await
             {
-                Ok(ticket) => return Ok(ticket),
+                Ok(ticket) => {
+                    entry.returned.store(true, Ordering::Release);
+                    entry.wake.notify_one();
+                    return Ok(ticket);
+                }
                 Err(_) => {
                     // A bounded waiter timing out does not replace the actual
                     // original worker. It keeps its payload and native owner
@@ -424,11 +472,45 @@ impl TranscodeManager {
     async fn finish_local_retirement(
         ticket: Option<SharedTicket>,
     ) -> Result<(), DirectSourceError> {
-        let ticket = ticket.expect("registered local direct retirement");
-        let mut ticket = ticket.lock().await;
-        ticket
-            .finish_retirement(Instant::now() + Duration::from_secs(305))
+        let cell = ticket.expect("registered local direct retirement");
+        let result = cell
+            .ticket
+            .lock()
             .await
+            .finish_retirement(Instant::now() + Duration::from_secs(305))
+            .await;
+        // Only a settled ticket wakes the manager: a failed settle is retried
+        // on the maintenance tick, not in a loop of wakeups.
+        if result.is_ok() {
+            cell.returned.store(true, Ordering::Release);
+            cell.wake.notify_one();
+        }
+        result
+    }
+
+    /// The signal `reap_loop` waits on to reconcile local direct slots as
+    /// soon as one of their tasks returns.
+    pub(super) fn local_direct_returned_signal(&self) -> Arc<Notify> {
+        Arc::clone(&self.local_direct_owners.returned)
+    }
+
+    /// Reconcile after a wakeup until no slot is left whose task has
+    /// returned but is not yet finished. That gap is normally the few
+    /// instructions between a future's return and Tokio completing its task,
+    /// but a preempted worker thread can stretch it, so after a few yields the
+    /// loop waits in 1 ms steps (about 50 ms in all) before leaving any
+    /// remainder to the maintenance tick.
+    pub(super) async fn settle_returned_local_direct(self: &Arc<Self>) {
+        for attempt in 0..64 {
+            if self.reconcile_local_direct_owners(false) == 0 {
+                return;
+            }
+            if attempt < 8 {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
     }
 
     /// Sample only active bodies from the existing fixed owner table.
@@ -478,12 +560,15 @@ impl TranscodeManager {
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_drive_local_direct(self: &Arc<Self>) {
-        self.reconcile_local_direct_owners();
+        self.reconcile_local_direct_owners(true);
     }
 
     /// Existing manager maintenance joins only completed original workers.
     /// Unknown results keep the same owner or ticket for another pass.
-    pub(super) fn reconcile_local_direct_owners(self: &Arc<Self>) {
+    /// Returns how many slots have a task that has returned but that Tokio
+    /// has not yet marked finished. A failed settle is respawned only on the
+    /// maintenance `tick`, never from a wakeup.
+    pub(super) fn reconcile_local_direct_owners(self: &Arc<Self>, tick: bool) -> usize {
         enum Transition {
             None,
             HoldUnknown,
@@ -496,6 +581,7 @@ impl TranscodeManager {
             .entries
             .lock()
             .expect("local direct owners");
+        let mut returning = 0;
         for slot in entries.iter_mut() {
             let transition = match slot.as_mut() {
                 Some(LocalDirectRecord::Active { worker, .. }) if worker.is_finished() => {
@@ -505,14 +591,33 @@ impl TranscodeManager {
                         None => Transition::None,
                     }
                 }
-                Some(LocalDirectRecord::Settling { worker, .. }) if worker.is_finished() => {
+                // A finished settle is joined on the maintenance tick, or on a
+                // wakeup only once it has reported success. Joining a failed
+                // settle on a wakeup would consume its output while the spent
+                // handle stays in the slot, and the next poll would panic.
+                Some(LocalDirectRecord::Settling { worker, ticket, .. })
+                    if worker.is_finished()
+                        && (tick || ticket.returned.load(Ordering::Acquire)) =>
+                {
                     match worker.now_or_never() {
                         Some(Ok(Ok(()))) => Transition::Remove,
                         Some(_) => Transition::RetrySettle,
                         None => Transition::None,
                     }
                 }
-                _ => Transition::None,
+                Some(LocalDirectRecord::Active { entry, .. }) => {
+                    if entry.returned.load(Ordering::Acquire) {
+                        returning += 1;
+                    }
+                    Transition::None
+                }
+                Some(LocalDirectRecord::Settling { ticket, .. }) => {
+                    if ticket.returned.load(Ordering::Acquire) {
+                        returning += 1;
+                    }
+                    Transition::None
+                }
+                None => Transition::None,
             };
             match transition {
                 Transition::None => {}
@@ -526,7 +631,11 @@ impl TranscodeManager {
                     let Some(LocalDirectRecord::Active { protection, .. }) = slot.take() else {
                         unreachable!("only joined direct readers prepare a retirement ticket");
                     };
-                    let ticket = Arc::new(AsyncMutex::new(ticket));
+                    let ticket = Arc::new(SettlingTicket {
+                        ticket: AsyncMutex::new(ticket),
+                        returned: AtomicBool::new(false),
+                        wake: Arc::clone(&self.local_direct_owners.returned),
+                    });
                     let worker =
                         tokio::spawn(Self::finish_local_retirement(Some(Arc::clone(&ticket))));
                     *slot = Some(LocalDirectRecord::Settling {
@@ -548,6 +657,56 @@ impl TranscodeManager {
                     protection.known_finished();
                 }
             }
+        }
+        returning
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cluster_features::AdmissionDimension;
+    use std::sync::Arc;
+
+    /// A refused direct read names the dimension and unknown flag the
+    /// admission-refusal metric records, besides every Unknown dimension, so
+    /// a 503 on a node with several Unknown dimensions still says which one
+    /// refused.
+    #[test]
+    fn admission_refusal_log_names_the_refusing_dimension() {
+        let buffer = Arc::new(crate::logbuf::LogBuffer::new(8));
+        {
+            let _capture = crate::logbuf::capture_for_test(&buffer);
+            super::log_admission_refused(
+                "prepare",
+                "InsufficientEvidence",
+                AdmissionDimension::Memory,
+                true,
+                "memory=Inaccessible, handles=Unbounded",
+                "Some(12)",
+            );
+        }
+        let entries = buffer.tail("warn", 8);
+        let entry = entries
+            .iter()
+            .find(|entry| {
+                entry
+                    .message
+                    .contains("local direct read refused by resource admission")
+            })
+            .expect("the refusal is logged");
+        assert_eq!(entry.target, "plurxd::transcode");
+        for field in [
+            "stage=\"prepare\"",
+            "refusal=\"InsufficientEvidence\"",
+            "dimension=\"memory\"",
+            "unknown_ceiling=true",
+            "unknown_capacity=memory=Inaccessible, handles=Unbounded",
+        ] {
+            assert!(
+                entry.message.contains(field),
+                "{field} missing from {}",
+                entry.message
+            );
         }
     }
 }

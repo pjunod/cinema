@@ -17,6 +17,10 @@ since = "86335e8ec3f9b118d08566c41401c0c05e96a84a"  # main before the plurxd cra
 watch = ["crates/plurxd/**", "crates/plurxd-*/**"]
 
 [[moves]]
+from = "crates/plurxd/src/disk_io.rs"
+to = "crates/plurxd-http/src/disk_io.rs"
+
+[[moves]]
 from = "crates/plurxd/src/http/auth/state.rs"
 to = "crates/plurxd-app/src/auth_state.rs"
 
@@ -75,6 +79,10 @@ to = "crates/plurxd-base/src/rolling_output.rs"
 [[moves]]
 from = "crates/plurxd/src/schedule.rs"
 to = "crates/plurxd-base/src/schedule.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_probe/hdr10plus_work.rs"
+to = "crates/plurxd-media-core/src/source_probe/hdr10plus_work.rs"
 
 [[moves]]
 from = "crates/plurxd/src/store_result.rs"
@@ -343,6 +351,10 @@ to = "crates/plurxd-media-core/src/ai_subtitles/settings.rs"
 [[moves]]
 from = "crates/plurxd/src/ai_subtitles/timing.rs"
 to = "crates/plurxd-media-core/src/ai_subtitles/timing.rs"
+
+[[moves]]
+from = "crates/plurxd/src/ai_subtitles/timing/external.rs"
+to = "crates/plurxd-media-core/src/ai_subtitles/timing/external.rs"
 
 [[moves]]
 from = "crates/plurxd/src/availability.rs"
@@ -2921,3 +2933,13 @@ to = "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs"
 [[moves]]
 from = "crates/plurxd/src/http/shared_start_qualifier/clients/"
 to = "crates/plurxd-http/src/http/shared_start_qualifier/clients/"
+
+# Docker sharing no longer installs a host component (SHARING-OWN-NODE.md);
+# the installer and its tests are replaced by the one-time uninstaller.
+[[moves]]
+from = "scripts/install-sharing-host"
+to = "scripts/uninstall-sharing-host"
+
+[[moves]]
+from = "tests/operations/test_sharing_host.py"
+to = "tests/operations/test_uninstall_sharing_host.py"

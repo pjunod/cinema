@@ -30,6 +30,9 @@ use crate::state::{AppState, IntegrationMetrics, ScanStatus, StoreMetricsCache, 
 
 #[derive(Serialize)]
 pub struct ServerInfo {
+    /// Additive capability-document features this server reads
+    /// ([`plurx_core::playback::CAPABILITY_FEATURES`]).
+    pub capability_features: &'static [&'static str],
     pub decoder_compaction_contract: &'static str,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_aware_auto_protocol: Option<String>,
@@ -93,6 +96,7 @@ pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInf
         .await?
         .is_some_and(|value| value.trim() == "1");
     Ok(Json(ServerInfo {
+        capability_features: plurx_core::playback::CAPABILITY_FEATURES,
         decoder_compaction_contract: plurx_core::playback::DECODER_COMPACTION_CONTRACT,
         display_aware_auto_protocol: Some("route-v1".to_owned()),
         name,
@@ -2657,8 +2661,6 @@ pub struct SettingsDto {
     pub decoder_health_qualified_artifacts: bool,
     /// Explicit operator override, applied to new copy starts.
     pub hevc_unverified_copy: bool,
-    /// Advisory engine observation, never used to authorize a settings save.
-    pub hevc_header_trace_available: Option<bool>,
     /// What this node measured about itself, and the identity it therefore
     /// plans into. Read-only.
     pub decoder_health_qualification: DecoderHealthQualification,
@@ -3173,7 +3175,6 @@ async fn settings_dto(
             setting(keys::HEVC_UNVERIFIED_COPY).as_deref(),
             false,
         ),
-        hevc_header_trace_available: crate::ffmpeg::hevc_header_trace_available().await,
         decoder_health_qualification: DecoderHealthQualification::of(
             &state.transcode.published_artifact_qualification(),
             decoder_health_requested,
@@ -4776,7 +4777,7 @@ pub async fn update_settings(
     }
     if let Some(on) = req.hevc_unverified_copy {
         // The saved preference is authoritative. No readiness condition is
-        // consulted here, including on a node without trace_headers.
+        // consulted here.
         state
             .store
             .put_setting(keys::HEVC_UNVERIFIED_COPY, if on { "1" } else { "0" })
@@ -5717,7 +5718,189 @@ pub(super) async fn local_node_work(state: &AppState) -> super::internal_activit
         producing: producing_row(state).await,
         offline: json_rows(&offline).unwrap_or_default(),
         scans: scan_rows(state).await.unwrap_or_default(),
+        disk_work: Some(disk_work()),
     }
+}
+
+/// GET /api/v1/system/io — how Cinema is using the library disks, in the
+/// shape Curator and Runner publish too: `devices` (each NFS export a node
+/// reads, its mount paths and how it is answering) and `claims` (the
+/// background reads holding one).
+///
+/// An admin may read it, and so may Curator with the key Cinema already
+/// shares with it (`monarr_api_key`, sent as `Authorization: Bearer`).
+///
+/// Advisory and short-lived: a reader treats it as unknown after `ttl_s`, and
+/// nothing in Cinema waits on a peer's answer. Playback is not a claim here;
+/// it is never admitted against this view.
+pub async fn system_io(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    admin: Result<AdminUser, ApiError>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !curator_key_presented(&state, &headers).await? {
+        admin?;
+    }
+    let mut nodes = vec![(state.node_id.clone(), disk_work())];
+    if let PeerActivityRead::Peers(outcomes) = &peer_activity(&state).await {
+        for (node_id, outcome) in outcomes.iter() {
+            if let PeerActivityOutcome::Answered(snapshot) = outcome {
+                if let Some(work) = snapshot
+                    .node_work
+                    .as_ref()
+                    .and_then(|work| work.disk_work.clone())
+                {
+                    nodes.push((node_id.clone(), work));
+                }
+            }
+        }
+    }
+    Ok(Json(system_io_document(&nodes, crate::state::clock_ms())))
+}
+
+/// Whether the request carries Curator's key as a bearer token. An empty
+/// key matches nothing.
+///
+/// It reads the key from the store, not the node's applied settings view: a
+/// read that decides authentication stays a quorum read, so a node that has
+/// not yet applied a rotated key never admits the old one
+/// (`applied_settings_inventory`).
+async fn curator_key_presented(state: &AppState, headers: &HeaderMap) -> Result<bool, ApiError> {
+    let Some(presented) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(false);
+    };
+    let key = state
+        .store
+        .get_setting(keys::MONARR_API_KEY)
+        .await?
+        .unwrap_or_default();
+    let key = key.trim();
+    Ok(!key.is_empty() && constant_time_eq(presented.as_bytes(), key.as_bytes()))
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
+            == 0
+}
+
+/// Unix milliseconds as an RFC 3339 UTC time, as the shared `/system/io`
+/// shape carries every time.
+fn rfc3339(ms: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+/// Claims and readings stay fresh this long; a reader treats them as unknown after.
+const SYSTEM_IO_TTL_S: u64 = 60;
+
+/// The `/system/io` document from each node's [`disk_work`]. One device per
+/// NFS export, merged across the nodes that mount it: every mount path is a
+/// store, and the device answers with its worst state.
+pub(crate) fn system_io_document(
+    nodes: &[(String, serde_json::Value)],
+    now_ms: i64,
+) -> serde_json::Value {
+    fn rank(state: &str) -> u8 {
+        match state {
+            "saturated" => 2,
+            "strained" => 1,
+            _ => 0,
+        }
+    }
+    let mut claims = Vec::new();
+    let mut devices: Vec<serde_json::Value> = Vec::new();
+    for (node, work) in nodes {
+        if let Some(scan) = work.get("scan").filter(|scan| scan.is_object()) {
+            claims.push(serde_json::json!({
+                "app": "cinema",
+                "device_id": scan.get("disk"),
+                "class": "scan",
+                "kind": "hdr10plus_generation",
+                "bytes_est": serde_json::Value::Null,
+                "started": scan
+                    .get("started_ms")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(rfc3339),
+                "ttl": SYSTEM_IO_TTL_S,
+                "node": node,
+                "title": scan.get("title"),
+            }));
+        }
+        for reading in work
+            .get("disks")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(source) = reading.get("source").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let state = reading
+                .get("pressure")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("ok");
+            let store = serde_json::json!({
+                "path": reading.get("mount_point"),
+                "state": state,
+                "latency_ms": reading.get("read_ms"),
+                "read_bps": reading.get("read_bytes_per_s"),
+                "write_bps": reading.get("write_bytes_per_s"),
+                "node": node,
+                "read_bytes_per_s": reading.get("read_bytes_per_s"),
+                "write_bytes_per_s": reading.get("write_bytes_per_s"),
+                "read_ms": reading.get("read_ms"),
+                "write_ms": reading.get("write_ms"),
+            });
+            match devices
+                .iter_mut()
+                .find(|device| device["device_id"].as_str() == Some(source))
+            {
+                Some(device) => {
+                    if rank(state) > rank(device["state"].as_str().unwrap_or("ok")) {
+                        device["state"] = serde_json::Value::from(state);
+                    }
+                    if let Some(stores) = device["stores"].as_array_mut() {
+                        stores.push(store);
+                    }
+                }
+                None => devices.push(serde_json::json!({
+                    "device_id": source,
+                    "label": source.rsplit(['/', ':']).find(|part| !part.is_empty()).unwrap_or(source),
+                    "kind": "nfs",
+                    "state": state,
+                    "stores": [store],
+                })),
+            }
+        }
+    }
+    serde_json::json!({
+        "app": "cinema",
+        "generated_at": rfc3339(now_ms),
+        "ttl_s": SYSTEM_IO_TTL_S,
+        "devices": devices,
+        "claims": claims,
+    })
+}
+
+/// This node's background disk reads, for the Activity page's Work and
+/// Disks views: the HDR10+ generation scan it runs, the disks it is leaving
+/// alone after a starved read, and how each NFS export is answering.
+pub(crate) fn disk_work() -> serde_json::Value {
+    serde_json::json!({
+        "scan": crate::hdr10plus_generation::scan_status(),
+        "waits": crate::hdr10plus_generation::disk_waits(),
+        "disks": crate::disk_io::readings(),
+    })
 }
 
 async fn offline_work(state: &AppState) -> Result<Vec<OfflineWork>, ApiError> {
@@ -5922,34 +6105,30 @@ fn running_jobs_activity(
     })
 }
 
-/// One capture, in the words an operator needs: which channel, why it is
-/// running, how much longer, how big it has got, and where it is going.
+/// One capture, as the header pill says it to anyone signed in: the channel
+/// and how much longer. The label already carries the title.
+///
+/// Nothing here names the machine or the file. `GET /activity` answers every
+/// household member, and the recording routes already keep a capture's path
+/// and its tuner's node out of what they publish (`PublicDvrRecording`); the
+/// owner is in the recording's diagnostics for those allowed to read them.
+/// The web client builds the same sentence from a recording row
+/// (`dvrRecordingDetail` in `live-tv.js`) while Activity is open, so the two
+/// must stay word for word alike.
 fn dvr_activity_detail(recording: &crate::live_tv::dvr::DvrActivity) -> String {
-    let mut parts = vec![format!(
-        "{} {}",
-        recording.channel_number, recording.channel_name
-    )];
-    if let Some(rule) = &recording.rule_name {
-        parts.push(format!("rule \"{rule}\""));
-    }
-    parts.push(format!("tuner held on {}", recording.owner_node_id));
-    parts.push(format!("{} min left", recording.seconds_left / 60));
-    parts.push(format!(
-        "{:.1} GB",
-        recording.bytes as f64 / 1_000_000_000.0
-    ));
-    if let Some(path) = &recording.path {
-        parts.push(format!("→ {path}"));
-    }
-    parts.join(" · ")
+    let channel = format!("{} {}", recording.channel_number, recording.channel_name);
+    // Rounded like the client's sentence, so the pill does not change its
+    // number when the reader opens Activity.
+    let minutes = (recording.seconds_left.max(0) + 30) / 60;
+    format!("{} · {minutes} min left", channel.trim())
 }
 
 async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
     let mut activities = Vec::new();
 
     // Anything holding a tuner and writing to a disk has to be attributable
-    // from inside the product: what it is, why it chose that work, and a way
-    // to stop it.
+    // from inside the product. The pill says what it is; Activity and
+    // Recordings say why, where and how to stop it, to those allowed to know.
     for recording in state.live_tv.recording_activities() {
         activities.push(Activity {
             kind: "record",
@@ -6418,6 +6597,7 @@ pub async fn activity_detail(
         producing: producing.clone(),
         offline: json_rows(&offline)?,
         scans: scans.clone(),
+        disk_work: user.0.is_admin.then(disk_work),
     };
     nodes.insert(
         state.node_id.clone(),
@@ -6488,6 +6668,20 @@ pub async fn activity_detail(
     if clustered && user.0.is_admin {
         response["node_hostnames"] = serde_json::to_value(&hostnames)
             .map_err(|error| ApiError::Internal(error.to_string()))?;
+    }
+    // The HDR10+ generation tally for the Work tab's background-read card.
+    // An unavailable read leaves the card without its tally, never the page.
+    if user.0.is_admin {
+        if let Ok(counts) = state
+            .store
+            .hdr10plus_generation_counts(
+                plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION,
+            )
+            .await
+        {
+            response["hdr10plus_generation"] = serde_json::to_value(counts)
+                .map_err(|error| ApiError::Internal(error.to_string()))?;
+        }
     }
     // Analysis is an operator concern: keep it out of ordinary household
     // responses, but make it a first-class part of the admin Activity page.

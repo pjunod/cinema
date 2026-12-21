@@ -317,6 +317,7 @@ struct SettingsView: View {
                 NavigationLink("Subtitle preferences and AI subtitles") { AISubtitleSettingsView() }
                     .accessibilityIdentifier("settings-ai-subtitles")
                     .focused($focusedEntry, equals: .subtitles)
+                NavigationLink("Picture subtitles (PGS)") { PGSAppearanceSettings() }
             } header: {
                 Text("Subtitles")
             }
@@ -625,5 +626,53 @@ private extension View {
         #else
         self
         #endif
+    }
+}
+
+private struct PGSAppearanceSettings: View {
+    @AppStorage(PGSAppearance.sizeKey) private var size = 100
+    @AppStorage(PGSAppearance.liftKey) private var lift = 0
+    @AppStorage(PGSAppearance.brightnessKey) private var brightness = 100
+    @AppStorage(PGSAppearance.saturationKey) private var saturation = 100
+
+    private func positionLabel(_ value: Int) -> String {
+        if value == 0 { return "Original" }
+        return value > 0 ? "Up \(value)%" : "Down \(-value)%"
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                SettingsPicker("Brightness", value: "\(brightness)%", selection: $brightness) {
+                    ForEach(PGSAppearance.brightnessOptions, id: \.self) { Text("\($0)%").tag($0) }
+                }
+                SettingsPicker("Saturation", value: "\(saturation)%", selection: $saturation) {
+                    ForEach(PGSAppearance.saturationOptions, id: \.self) { Text("\($0)%").tag($0) }
+                }
+                Button("Restore original colors") {
+                    brightness = 100
+                    saturation = 100
+                }
+            } footer: {
+                Text("Applies to PGS overlays on this device the next time you open a video. Brightness adjusts SDR colors up to white, even on HDR video. Video colors stay the same.")
+            }
+            Section {
+                SettingsPicker("Size", value: "\(size)%", selection: $size) {
+                    ForEach(PGSAppearance.sizeOptions, id: \.self) { Text("\($0)%").tag($0) }
+                }
+                SettingsPicker("Position", value: positionLabel(lift), selection: $lift) {
+                    ForEach(PGSAppearance.liftOptions, id: \.self) { Text(positionLabel($0)).tag($0) }
+                }
+                Button("Restore original layout") {
+                    size = 100
+                    lift = 0
+                }
+            } header: {
+                Text("Bottom-center images")
+            } footer: {
+                Text("Adjusts short, single images that share a common position at the bottom center. Signs in that same position may move too. Forced tracks keep their layout. Position uses a percentage of the subtitle canvas height.")
+            }
+        }
+        .navigationTitle("Picture subtitles")
     }
 }

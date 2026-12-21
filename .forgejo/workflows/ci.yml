@@ -2262,12 +2262,22 @@ jobs:
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
+          # Reuse needs the receipt and transcript only.
+          path: |
+            ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/receipt.json
+            ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/xcodebuild.log
           if-no-files-found: error
-          # About 300 MB per run. Held 90 days, they reached 29 GB on the forge's
-          # disk and kept growing; 14 is the server default every other evidence
-          # artifact uses. Native receipts adopt journeys from the last 14 days.
           retention-days: 14
+      - name: Preserve short-lived TV diagnostics
+        if: always() && needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: tv-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/screenshots
+            ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/navigation.xcresult
+          if-no-files-found: warn
+          retention-days: 3
       - name: Delete the run's simulators
         if: always() && needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
         run: |
@@ -3126,6 +3136,21 @@ jobs:
           output="$GITHUB_WORKSPACE/target/qualification-coverage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           scripts/unit-coverage --qualification --image "$IMAGE" --cache-root "$CACHE_ROOT" --output "$output"
           python3 -m validation.coverage_report stamp "$output/coverage.lcov" workspace
+      # A failed campaign names only its retained run root on the runner,
+      # which no one can read from the forge (run 17940 failed this way), so
+      # keep its log and host receipt with the run. The name stays outside
+      # `rust-coverage-*`, which the report merges as profiles.
+      - name: Keep the failed coverage campaign's log
+        if: failure()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: unit-coverage-campaign-failure
+          path: |
+            target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/run-*/campaign.log
+            target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/run-*/host.json
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 14
       - name: Keep the workspace profile and its receipt
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:

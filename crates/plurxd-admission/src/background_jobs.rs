@@ -1944,6 +1944,7 @@ impl JobFence {
     pub async fn publish_dv_levels(
         &self,
         record: &plurx_core::scan::dv_levels::DvLevelsRecord,
+        active_area: &plurx_core::scan::dv_active_area::StoredOutcome,
     ) -> Result<bool, StoreError> {
         let mut state = self.0.state.lock().await;
         if !self.may_publish() || !self.0.authority.may_execute_job(self.0.kind).await {
@@ -1955,7 +1956,32 @@ impl JobFence {
         let published = self
             .0
             .store
-            .publish_dv_levels_job(token.clone(), record, unix_ms()?)
+            .publish_dv_levels_job(token.clone(), record, active_area, unix_ms()?)
+            .await?;
+        if published {
+            state.logical_closed |= original_claim_binding(&token) == self.0.claim_binding;
+            state.token = None;
+        }
+        Ok(published)
+    }
+
+    /// Record a title's generated HDR10+ (or its verdict) and complete the
+    /// job, only while this claim still holds it.
+    pub async fn publish_hdr10plus_generation(
+        &self,
+        generation: &plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration,
+    ) -> Result<bool, StoreError> {
+        let mut state = self.0.state.lock().await;
+        if !self.may_publish() || !self.0.authority.may_execute_job(self.0.kind).await {
+            return Ok(false);
+        }
+        let Some(token) = state.token.clone() else {
+            return Ok(false);
+        };
+        let published = self
+            .0
+            .store
+            .publish_hdr10plus_generation_job(token.clone(), generation, unix_ms()?)
             .await?;
         if published {
             state.logical_closed |= original_claim_binding(&token) == self.0.claim_binding;
@@ -2246,7 +2272,7 @@ impl JobFence {
     }
 
     #[cfg(unix)]
-    pub async fn publish_split_truehd(
+    pub async fn publish_soundtrack(
         &self,
         source_object_version: &str,
         demand_key: &str,
@@ -2255,10 +2281,13 @@ impl JobFence {
         use plurx_core::store::background_jobs::JobKind;
         let mut state = self.0.state.lock().await;
         let kind = self.0.kind;
-        if kind != JobKind::SplitTrueHdPrepare
-            || !self.0.authority.may_execute_job(kind).await
-            || !self.may_publish()
-        {
+        use plurx_core::store::background_jobs::SoundtrackProof;
+        let proof = match kind {
+            JobKind::SplitTrueHdPrepare => SoundtrackProof::TrueHd,
+            JobKind::AudioPacketPrepare => SoundtrackProof::Packets,
+            _ => return Ok(false),
+        };
+        if !self.0.authority.may_execute_job(kind).await || !self.may_publish() {
             metrics::event(kind, Event::FencedPublication);
             return Ok(false);
         }
@@ -2268,7 +2297,8 @@ impl JobFence {
         let publish = || async {
             self.0
                 .store
-                .publish_split_truehd(
+                .publish_soundtrack(
+                    proof,
                     &token,
                     source_object_version,
                     demand_key,
@@ -2590,7 +2620,7 @@ impl JobFence {
 /// the whole budget until that argv is bounded and measured.
 const COPY_PREPARATION_THREADS: usize = crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS;
 /// A fragment index pass runs the shared index argv with subtitle
-/// ride-along outputs, and for HEVC parses `trace_headers` in process. Its
+/// ride-along outputs, and for HEVC scans the source tap in process. Its
 /// cost is unmeasured and the argv is part of every cluster cache key, so it
 /// stays charged the whole budget. The same claim covers artifact hydrates.
 const FRAGMENT_JOB_THREADS: usize = crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS;

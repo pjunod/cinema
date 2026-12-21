@@ -96,26 +96,31 @@ struct Daemon {
     log: PathBuf,
 }
 
+enum SchedulerCadence {
+    Production,
+    Accelerated,
+}
+
 impl Daemon {
     fn spawn(config: &Path, log: PathBuf, hostname: &str) -> Self {
-        Self::spawn_with(config, log, hostname, |_| {})
+        Self::spawn_with(config, log, hostname, SchedulerCadence::Production, |_| {})
     }
 
     fn spawn_with(
         config: &Path,
         log: PathBuf,
         hostname: &str,
+        cadence: SchedulerCadence,
         configure: impl FnOnce(&mut Command),
     ) -> Self {
         let output = File::create(&log).expect("daemon log");
         let errors = output.try_clone().expect("clone daemon log");
         let mut command = Command::new(env!("CARGO_BIN_EXE_plurxd"));
         configure(&mut command);
-        let child = command
+        command
             .args(["--config", config.to_str().expect("config path"), "run"])
             // Keep process diagnostics readable when a test fails.
             .env("NO_COLOR", "1")
-            .env("PLURX_TEST_SCHEDULER_TICK_MS", "250")
             // Both daemons share one machine, so without this they would share
             // one machine name — and on a container runner they would have
             // none at all, because `short_hostname` rejects a Docker container
@@ -124,9 +129,15 @@ impl Daemon {
             .env("PLURX_NODE_HOSTNAME", hostname)
             .stdin(Stdio::null())
             .stdout(Stdio::from(output))
-            .stderr(Stdio::from(errors))
-            .spawn()
-            .expect("spawn plurxd");
+            .stderr(Stdio::from(errors));
+        // Membership cases need the ordinary background workload while voters
+        // join and probe their media runtime. Media cases that wait on scheduled
+        // work can opt into the shorter tick.
+        match cadence {
+            SchedulerCadence::Production => command.env_remove("PLURX_TEST_SCHEDULER_TICK_MS"),
+            SchedulerCadence::Accelerated => command.env("PLURX_TEST_SCHEDULER_TICK_MS", "250"),
+        };
+        let child = command.spawn().expect("spawn plurxd");
         Self { child, log }
     }
 
@@ -738,14 +749,38 @@ async fn prepare_fragment_index_on_voter(
     item_id: i64,
     file_id: i64,
 ) {
-    let request = client
-        .post(format!("{base}/api/v1/files/{file_id}/analysis"))
-        .bearer_auth(token)
-        .json(&json!({"components":["fragment_index"]}))
-        .send()
-        .await
-        .expect("request analysis on the playback voter");
-    assert_eq!(request.status(), StatusCode::ACCEPTED);
+    // The serving gate can refuse this setup request before it creates an
+    // analysis job. Wait for the voter to regain authority and keep every
+    // other rejection fatal.
+    let setup_deadline = Instant::now() + Duration::from_secs(30);
+    let retry_delay = Duration::from_secs(1);
+    let request = loop {
+        daemon.assert_running("requesting an index on the playback voter");
+        let response = client
+            .post(format!("{base}/api/v1/files/{file_id}/analysis"))
+            .bearer_auth(token)
+            .json(&json!({"components":["fragment_index"]}))
+            .timeout(setup_deadline.saturating_duration_since(Instant::now()))
+            .send()
+            .await
+            .expect("request analysis on the playback voter");
+        let status = response.status();
+        if status == StatusCode::ACCEPTED {
+            break response;
+        }
+        let gate_retry = positive_retry_after(response.headers()).is_some();
+        let body = response.text().await.expect("read analysis refusal");
+        let fenced = status == StatusCode::SERVICE_UNAVAILABLE
+            && gate_retry
+            && serde_json::from_str::<Value>(&body)
+                .is_ok_and(|error| error["code"] == "serving_fenced");
+        assert!(
+            fenced && setup_deadline.saturating_duration_since(Instant::now()) > retry_delay,
+            "fragment-index request on the playback voter returned {status}: {body}\n{}",
+            daemon.diagnostics(),
+        );
+        tokio::time::sleep(retry_delay).await;
+    };
     let request = request
         .json::<Value>()
         .await
@@ -4048,6 +4083,7 @@ async fn single_voter_create_publishes_its_local_route() {
         &config,
         root.path().join("node-a.log"),
         "plurx-node-a",
+        SchedulerCadence::Accelerated,
         |command| {
             if needs_whole_planner {
                 // Use a private path outside cgroupfs so startup cannot
@@ -4321,6 +4357,22 @@ async fn node_a_forwards_intake_and_node_b_enters_and_leaves_maintenance() {
             );
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+        if accepting {
+            // Resuming is complete when it answers: node B's own readiness
+            // must not still report the fence it just lifted, with no wait.
+            let readiness = client
+                .get(format!("{b_base}/readyz"))
+                .send()
+                .await
+                .expect("node B readiness after resuming");
+            let readiness = readiness.text().await.unwrap_or_default();
+            assert_ne!(
+                readiness.trim(),
+                "maintenance",
+                "node B still reports maintenance after resuming\n{}",
+                cluster.diagnostics()
+            );
+        }
         let settled_by = Instant::now() + Duration::from_secs(30);
         loop {
             cluster.daemon(1).assert_running("after the intake change");
@@ -4350,4 +4402,168 @@ async fn node_a_forwards_intake_and_node_b_enters_and_leaves_maintenance() {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
+    // A Stop names the node that runs the stream. Sent to node A, a Stop for
+    // node B is carried over the signed control path and comes back as B's
+    // own answer (nothing by that id is playing there: 404 not_found), while
+    // the same Stop for a node no member knows is refused by A itself
+    // (node_not_found). A node that ran every Stop locally would answer both
+    // alike; a broken forward would answer 401, 502 or 503.
+    let missing = format!("direct-{}", "0".repeat(64));
+    for (node, expected) in [
+        (b_id.as_str(), "not_found"),
+        ("no-such-node", "node_not_found"),
+    ] {
+        let response = client
+            .post(format!("{a_base}/api/v1/activity/streams/stop"))
+            .bearer_auth(&token)
+            .timeout(Duration::from_secs(60))
+            .json(&json!({"node_id": node, "kind": "direct", "id": missing}))
+            .send()
+            .await
+            .expect("stop through node A");
+        let status = response.status();
+        let body: Value = response.json().await.unwrap_or_default();
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some(expected)),
+            "a stop for {node} through node A: {body}\n{}",
+            cluster.diagnostics()
+        );
+    }
+
+    // Job control is a replicated-store write: a job queued through node A is
+    // moved to the front, pinned to node C and cancelled through node B, and
+    // node A's own list shows each change. Library work is paused first so
+    // the scan stays queued while it is controlled.
+    let c_base = cluster.bases[2].clone();
+    let c_id = client
+        .get(format!("{c_base}/api/v1/cluster/nodes"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("node C roster")
+        .json::<Value>()
+        .await
+        .expect("node C roster JSON")["local_node_id"]
+        .as_str()
+        .expect("node C id")
+        .to_owned();
+    let paused = client
+        .post(format!("{b_base}/api/v1/cluster/jobs/pause"))
+        .bearer_auth(&token)
+        .json(&json!({"group": "library", "paused": true}))
+        .send()
+        .await
+        .expect("pause library work through node B");
+    let paused_status = paused.status();
+    let paused_body = paused.text().await.unwrap_or_default();
+    assert_eq!(
+        paused_status,
+        StatusCode::OK,
+        "pause through node B: {paused_body}"
+    );
+    let media = root.path().join("control-media");
+    std::fs::create_dir_all(&media).expect("control media directory");
+    let library = client
+        .post(format!("{a_base}/api/v1/libraries"))
+        .bearer_auth(&token)
+        .json(
+            &json!({"name": "Control proof", "kind": "movies", "paths": [media.to_string_lossy()]}),
+        )
+        .send()
+        .await
+        .expect("create library through node A");
+    assert_eq!(library.status(), StatusCode::OK);
+    let library_id = library.json::<Value>().await.expect("library JSON")["id"]
+        .as_i64()
+        .expect("library id");
+    let scan = client
+        .post(format!("{a_base}/api/v1/libraries/{library_id}/scan"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("scan through node A");
+    assert!(scan.status().is_success(), "scan through node A refused");
+    // What node A lists for library work, read from A itself.
+    let a_jobs = |client: reqwest::Client, base: String, token: String| async move {
+        client
+            .get(format!(
+                "{base}/api/v1/cluster/jobs?group=library&state=all&q=Control%20proof&limit=100"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("node A jobs")
+            .json::<Value>()
+            .await
+            .expect("node A jobs JSON")["jobs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let job_id = {
+        let by = Instant::now() + Duration::from_secs(30);
+        loop {
+            let jobs = a_jobs(client.clone(), a_base.clone(), token.clone()).await;
+            if let Some(id) = jobs
+                .iter()
+                .find(|job| job["state"] == "queued")
+                .and_then(|job| job["id"].as_str())
+            {
+                break id.to_owned();
+            }
+            assert!(
+                Instant::now() < by,
+                "node A never listed the queued scan: {jobs:?}\n{}",
+                cluster.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    for (verb, body, field, expected) in [
+        ("front", json!({}), "front", json!(true)),
+        (
+            "run-on",
+            json!({"node_id": c_id}),
+            "target_node_id",
+            json!(c_id),
+        ),
+        ("cancel", json!({}), "state", json!("cancelled")),
+    ] {
+        let response = client
+            .post(format!("{b_base}/api/v1/cluster/jobs/{job_id}/{verb}"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .expect("job control through node B");
+        let status = response.status();
+        let answer: Value = response.json().await.unwrap_or_default();
+        assert_eq!(status, StatusCode::OK, "{verb} through node B: {answer}");
+        let by = Instant::now() + Duration::from_secs(30);
+        loop {
+            let jobs = a_jobs(client.clone(), a_base.clone(), token.clone()).await;
+            let row = jobs
+                .iter()
+                .find(|job| job["id"] == job_id.as_str())
+                .cloned();
+            if row.as_ref().is_some_and(|row| row[field] == expected) {
+                break;
+            }
+            assert!(
+                Instant::now() < by,
+                "node A never showed {verb} ({field} = {expected}): {row:?}\n{}",
+                cluster.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    let resumed = client
+        .post(format!("{b_base}/api/v1/cluster/jobs/pause"))
+        .bearer_auth(&token)
+        .json(&json!({"group": "library", "paused": false}))
+        .send()
+        .await
+        .expect("resume library work");
+    assert_eq!(resumed.status(), StatusCode::OK, "resume through node B");
 }

@@ -91,6 +91,23 @@ pub struct StartResponse {
     /// session the decision never promised.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivered_dolby_vision_profile: Option<u8>,
+    /// Whether *this session's* bytes carry HDR10+ dynamic metadata: copied,
+    /// carried into a re-encode, generated from a Dolby Vision title, or not
+    /// carried. The attribute beside `delivered_dynamic_range` that the
+    /// profile above is for `"dolby_vision"`: HDR10+ is an `"hdr10"` delivery
+    /// with dynamic metadata, and a client composes its label from the two.
+    /// It overrides the decision's answer for the same reason the range does,
+    /// and it is derived with the `hdr10plus` row above, so the two agree.
+    ///
+    /// Absent means no answer — no HDR10+ involved, or a re-encode owned by
+    /// another node, whose carriage this one cannot know — never "not
+    /// carried". Shared Start omits it, as it omits that row, because an
+    /// older receiver round-trips the Start strictly. Unlike the row it is a
+    /// fact of the plan, not a live reading or an authority, so a durable
+    /// replay and a staged successor's `Prepare` action read it back from the
+    /// persisted response, as they read the range beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_hdr10plus: Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered>,
     /// Optional behavior-neutral v1 control capability. It is persisted with
     /// the idempotent create result so a setting change cannot mutate the wire
     /// contract of an already-open session.
@@ -198,6 +215,14 @@ pub struct SourceSummary {
     /// merely stripping.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dv_el_present: Option<bool>,
+    /// Does this Dolby Vision title's HDR10 base carry HDR10+ (ST 2094-40) of
+    /// its own? Its label stays Dolby Vision. Absent until the server has
+    /// checked the file's current identity, and for every non-Dolby-Vision
+    /// title, whose `hdr_format` already says "HDR10+". It is what lets a
+    /// client offer the title's own HDR10+ as an output choice (an `hdr10`
+    /// delivery). Never sent to a peer: the shared wire is closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hdr10plus_authored: Option<bool>,
     /// Overall bitrate in bits/sec, if the container reported one.
     pub bitrate: Option<i64>,
     pub duration_ms: Option<i64>,

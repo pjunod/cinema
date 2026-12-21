@@ -38,12 +38,31 @@ patch --fuzz=0 --directory="$root/sources/FFmpeg-$ffmpeg_revision" -p1 < "$sourc
 cargo rustc --locked --release --jobs "$jobs" --manifest-path "$dovi/Cargo.toml" \
     -p dolby_vision --features dolby_vision/capi --crate-type staticlib
 cp "$dovi/target/release/libdolby_vision.a" "$root/lib/libdovi.a"
+# The shader compiler libplacebo embeds, static and position independent,
+# with its SPIRV-Tools optimizer (fetch_renderer_sources.py pins all three).
+cmake -S "$root/sources/glslang-16.6.0" -B "$root/glslang-build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$root/glslang" \
+    -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DENABLE_OPT=ON -DGLSLANG_TESTS=OFF -DENABLE_GLSLANG_BINARIES=OFF \
+    -DSPIRV_SKIP_TESTS=ON -DSPIRV_SKIP_EXECUTABLES=ON -DSPIRV_WERROR=OFF
+cmake --build "$root/glslang-build" -j "$jobs"
+cmake --install "$root/glslang-build"
+# libplacebo finds glslang with the compiler's own search paths; only its static
+# search (prefer_static) adds the SPIRV-Tools optimizer libraries to the link.
+LIBRARY_PATH="$root/glslang/lib" CPATH="$root/glslang/include" \
 meson setup "$root/placebo-build" "$root/sources/libplacebo-v7.387.0" \
     --prefix="$root/placebo" --buildtype=release -Dvulkan=enabled -Dopengl=disabled \
     -Dd3d11=disabled -Dglslang=enabled -Dshaderc=disabled -Ddovi=enabled \
-    -Dlibdovi=disabled -Ddemos=false -Dtests=false -Dxxhash=enabled
+    -Dlibdovi=disabled -Ddemos=false -Dtests=false -Dxxhash=enabled -Dprefer_static=true
+LIBRARY_PATH="$root/glslang/lib" CPATH="$root/glslang/include" \
 meson compile -C "$root/placebo-build" -j "$jobs"
 meson install -C "$root/placebo-build"
+# The pinned compiler, never a distribution copy, is what libplacebo linked.
+if ! grep -q "$root/glslang/lib/libSPIRV-Tools-opt.a" "$root/placebo-build/build.ninja" ||
+    grep -Eq '/usr/lib/[^ ]*lib(glslang|SPIRV)' "$root/placebo-build/build.ninja"; then
+    echo 'libplacebo did not link the pinned glslang and SPIRV-Tools' >&2
+    exit 1
+fi
 mkdir "$root/ffmpeg-build"
 cd "$root/ffmpeg-build"
 "$root/sources/FFmpeg-$ffmpeg_revision/configure" --prefix="$root/ffmpeg" \

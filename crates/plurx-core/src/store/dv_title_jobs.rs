@@ -1239,31 +1239,50 @@ WHERE f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json) AND ((",
    WHERE CASE WHEN r.type='object' THEN COALESCE(json_extract(r.value,'$.recipe_version'),0)<4 ELSE 1 END))"#
 );
 
-/// Settled, complete Profile 7 FEL titles under `scanner` whose stored
+/// The most of `node`'s own queued sweep reopens one listing returns, so a
+/// pile of them cannot crowd out titles not yet reopened.
+const OWN_REOPEN_LISTING: u32 = 32;
+
+/// The titles `node`'s `Requalify` turns should take, oldest generation
+/// first within each part, bounded by `limit`:
+///
+/// - first, titles `node`'s stale sweep already reopened: a queued title job
+///   carrying `node`'s pending `fel_requalification` waiter, on the current
+///   demand, that `node` may claim now (no viewer's live head has joined it,
+///   which is served first). The waiter is durable, so this listing is too:
+///   a turn the reader cap refused, or a restart, does not lose the title to
+///   the maintenance walk.
+/// - then settled titles with no title job in flight.
+///
+/// Both are complete Profile 7 FEL titles under `scanner` whose stored
 /// verdict was measured under another FEL identity (reconstruction, recipe
-/// or encoder class), with no title job in flight: what a head measurement
-/// on the existing aggregate can re-qualify (the same conditions its enqueue
-/// admits). Bounded, oldest generation first.
+/// or encoder class): what a head measurement on the existing aggregate can
+/// re-qualify (the same conditions its enqueue admits).
 pub(super) async fn stale_fel_titles<T: QueueSql>(
     store: &T,
     identity: &str,
     scanner: &str,
+    node: &str,
+    now_ms: i64,
     limit: u32,
 ) -> Result<Vec<i64>, StoreError> {
-    if !digest(identity) || !digest(scanner) || limit == 0 || limit > 128 {
+    if !digest(identity)
+        || !digest(scanner)
+        || node.is_empty()
+        || node.len() > 128
+        || node.chars().any(char::is_control)
+        || now_ms < 0
+        || limit == 0
+        || limit > 128
+    {
         return Err(StoreError::Task("invalid FEL staleness query".into()));
     }
     #[derive(Deserialize)]
     struct Title {
         file_id: i64,
     }
-    let rows = store
-        .queue_sql(
-            format!(
-                "SELECT json_object('file_id',f.id) AS result_json
-FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
-WHERE d.terminal=1 AND d.scanner_digest=json_extract($1,'$.scanner')
- AND f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
+    let stale = format!(
+        "f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
  AND json_extract(f.probe_json,'$.plurx_dv_title_v1.complete')=1
  AND NOT {rules_out}
  AND (json_type(f.probe_json,'$.{key}')='object' OR json_type(f.probe_json,'$.plurx_dv_fel_variants_v3')='object')
@@ -1271,15 +1290,56 @@ WHERE d.terminal=1 AND d.scanner_digest=json_extract($1,'$.scanner')
  AND NOT EXISTS(SELECT 1 FROM json_each(CASE WHEN json_type(f.probe_json,'$.plurx_dv_fel_variants_v3')='object'
  THEN json_extract(f.probe_json,'$.plurx_dv_fel_variants_v3') ELSE '{{}}' END) variant
  WHERE json_extract(variant.value,'$.request.backend_identity')=json_extract($1,'$.identity')
- AND json_extract(variant.value,'$.verdict.source_size')=f.size AND json_extract(variant.value,'$.verdict.source_mtime')=f.mtime)
- AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='dv_title_scan'
-  AND job.state IN ('queued','running','cancelling')
-  AND json_extract(job.payload_json,'$.file_id')=f.id)
-ORDER BY d.revision LIMIT json_extract($1,'$.limit')",
-                key = crate::transcode::dv_fel_qualification::PROBE_KEY,
-                rules_out = TITLE_SCAN_RULES_OUT_FEL,
+ AND json_extract(variant.value,'$.verdict.source_size')=f.size AND json_extract(variant.value,'$.verdict.source_mtime')=f.mtime)",
+        key = crate::transcode::dv_fel_qualification::PROBE_KEY,
+        rules_out = TITLE_SCAN_RULES_OUT_FEL,
+    );
+    use super::background_jobs_observation::job_paused_sql;
+    let claim = claim_state!();
+    let rows = store
+        .queue_sql(
+            format!(
+                "SELECT json_object('file_id',id) AS result_json FROM (
+ SELECT * FROM (SELECT f.id,0 AS part,d.revision AS revision
+  FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
+  WHERE d.terminal=0 AND d.scanner_digest=json_extract($1,'$.scanner') AND {stale}
+   AND EXISTS(SELECT 1 FROM background_jobs job JOIN background_job_waiters w ON w.job_id=job.id
+    WHERE job.kind='dv_title_scan' AND job.payload_version=1 AND job.state='queued'
+     AND json_extract(job.payload_json,'$.file_id')=f.id
+     AND json_extract(job.payload_json,'$.probe_revision')=d.revision
+     AND json_extract(job.payload_json,'$.scanner_digest')=d.scanner_digest
+     AND json_extract(job.payload_json,'$.source_size')=f.size
+     AND json_extract(job.payload_json,'$.source_mtime')=f.mtime
+     AND w.consumer_kind='fel_requalification' AND w.state='pending'
+     AND w.target_node_id=json_extract($1,'$.node')
+     AND NOT EXISTS(SELECT 1 FROM background_job_waiters v WHERE v.job_id=job.id
+      AND v.consumer_kind='native_fel_head' AND v.state IN ('pending','awaiting_hydration')
+      AND v.deadline_ms>json_extract($1,'$.now'))
+     -- The claim's own job gates (pause, retry backoff and deadline,
+     -- attempt budget, this node's membership): a reopen they refuse is not
+     -- offered, or its turn would retry every backoff until they lift.
+     AND EXISTS(SELECT 1 FROM background_jobs WHERE background_jobs.id=job.id AND {claim}))
+  ORDER BY d.revision LIMIT json_extract($1,'$.own'))
+ UNION ALL
+ SELECT * FROM (SELECT f.id,1 AS part,d.revision AS revision
+  FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
+  WHERE d.terminal=1 AND d.scanner_digest=json_extract($1,'$.scanner') AND {stale}
+   AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='dv_title_scan'
+    AND job.state IN ('queued','running','cancelling')
+    AND json_extract(job.payload_json,'$.file_id')=f.id)
+  ORDER BY d.revision LIMIT json_extract($1,'$.limit'))
+) ORDER BY part,revision LIMIT json_extract($1,'$.limit')"
             ),
-            encode(&serde_json::json!({"identity": identity, "scanner": scanner, "limit": limit}))?,
+            encode(&serde_json::json!({
+                "identity": identity,
+                "scanner": scanner,
+                "node": node,
+                "now": now_ms,
+                "node_id": node,
+                "now_ms": now_ms,
+                "own": limit.min(OWN_REOPEN_LISTING),
+                "limit": limit,
+            }))?,
             false,
             true,
         )
@@ -1607,7 +1667,7 @@ pub(super) async fn attach_viewer<T: QueueSql>(
     input: TitleViewerRequest,
 ) -> Result<bool, StoreError> {
     use super::background_jobs::{
-        BackgroundJobStore, EnqueueJob, EnqueueOutcome, JobPayload, JobRequest,
+        enqueue_body, EnqueueJob, EnqueueOutcome, JobPayload, JobRequest, ENQUEUE_SQL,
     };
     if input.file_id <= 0
         || input.viewer.is_empty()
@@ -1678,35 +1738,47 @@ ORDER BY j.created_at_ms,j.id LIMIT 1
         decode::<String>(row)?
     } else {
         let episode = uuid::Uuid::new_v4().to_string();
-        let outcome = store
-            .enqueue_job(EnqueueJob {
-                id: episode.clone(),
-                payload: JobPayload::DvTitleScan {
-                    file_id: input.file_id,
-                    source_size: input.request.source_size,
-                    source_mtime: input.request.source_mtime,
-                    probe_revision: revision,
-                    scanner_digest: input.scanner_digest.clone(),
-                },
-                dedupe_key: format!(
-                    "dv-title-generation:{}:{}:{}",
-                    input.file_id, revision, input.scanner_digest
-                ),
-                priority: 0,
-                not_before_ms: input.now_ms,
-                now_ms: input.now_ms,
-                request: JobRequest {
-                    scope: "dv-title-maintenance".into(),
-                    request_id: episode,
-                    request_digest: input.request.identity.clone(),
-                    consumer_kind: "dv_title_scan".into(),
-                    consumer_ref: input.file_id.to_string(),
-                    target_node_id: None,
-                    deadline_ms: None,
-                    retain_identity: false,
-                },
-            })
+        let enqueue = EnqueueJob {
+            id: episode.clone(),
+            payload: JobPayload::DvTitleScan {
+                file_id: input.file_id,
+                source_size: input.request.source_size,
+                source_mtime: input.request.source_mtime,
+                probe_revision: revision,
+                scanner_digest: input.scanner_digest.clone(),
+            },
+            dedupe_key: format!(
+                "dv-title-generation:{}:{}:{}",
+                input.file_id, revision, input.scanner_digest
+            ),
+            priority: 0,
+            not_before_ms: input.now_ms,
+            now_ms: input.now_ms,
+            request: JobRequest {
+                scope: "dv-title-maintenance".into(),
+                request_id: episode,
+                request_digest: input.request.identity.clone(),
+                consumer_kind: "dv_title_scan".into(),
+                consumer_ref: input.file_id.to_string(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        };
+        enqueue.validate()?;
+        // A viewer waits on this scan, so a draining group never declines
+        // it: drain holds back new background work, never a waiting viewer.
+        // Its playback waiter is attached below in a separate statement; if
+        // that writes nothing (the source or request moved on), the scan is
+        // left as ordinary title maintenance.
+        let mut body = enqueue_body(store, &enqueue).await?;
+        body["viewer_waited"] = 1.into();
+        let rows = store
+            .queue_sql(ENQUEUE_SQL.to_owned(), encode(&body)?, true, true)
             .await?;
+        let outcome: EnqueueOutcome = decode(rows.first().ok_or_else(|| {
+            StoreError::Task("title viewer admission returned no verdict".into())
+        })?)?;
         match outcome {
             EnqueueOutcome::Accepted { job_id, .. }
             | EnqueueOutcome::Existing {

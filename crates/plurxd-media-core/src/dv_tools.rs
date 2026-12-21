@@ -93,7 +93,7 @@ pub(crate) const REFIT_MODE_SOURCES: &str =
 /// [`FEL_RECONSTRUCTION_SOURCES`] makes any change to its sources fail a test
 /// until someone decides which.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v2";
+pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v3";
 
 /// The reviewed FEL reconstruction's identity, whichever bundle carries it:
 /// what a reader with no captured tool set (the Picture row) keys a stored
@@ -106,16 +106,31 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 }
 /// Source hash reviewed for [`FEL_RECONSTRUCTION_VERSION`], over
 /// `fel_renderer.h`, `fel_compose.h`, `nlq_clipping.h`, `dv_metadata.h`,
-/// `rgb48.h`, `yuv420p10.h`, `base_dv_renderer.h` and
+/// `rgb48.h`, `yuv420p10.h`, `base_dv_renderer.h`, `dv_trace.h` and
 /// `segment_decode_render.c`, then the `PLURX_DV_DEPENDENCY_INPUTS` line of
 /// `Dockerfile` (the parser the renderer links) and
 /// `tools/dv_quality/bt2020_pq_rgb48.filter`. A change that renders the same
 /// `pq-bilinear` bytes and refuses the same metadata is re-pinned without a
 /// bump. Re-pinned without a bump for the EL pairing exit status (4): the
 /// same bytes render and the same windows refuse, only with that status.
+/// Decoder evidence moved format selection into `dv_trace.h`. It still
+/// prefers VA-API, then planar ten-bit software, then refusal. The counters
+/// leave reconstruction and metadata acceptance unchanged.
+/// Bumped to v3 for glslang 16.6.0 and SPIRV-Tools in
+/// `PLURX_DV_DEPENDENCY_INPUTS`: the RPU parser and the shader sources are
+/// unchanged, but libplacebo's SPIR-V optimizer now runs on Vulkan 1.4, so
+/// the driver compiles different code. On Intel ANV the 48-frame 4K Profile 7
+/// FEL fixture exports byte-identical `pq-bilinear-yuv420p10-v1` frames; on
+/// llvmpipe, which renders verdicts too (`allow_software`), 311 chroma
+/// samples move by one 10-bit code value; radv, NVIDIA and arm64 were not
+/// measured. The served p99 may not exceed the EL-dropped p99 at all
+/// (`P99_NOISE_TOLERANCE`), so a title on that boundary could change verdict:
+/// the bytes are not shown to be the same, and every title is measured again.
+/// The DM, CM4 and base controls printed identical output with both
+/// dependency images on ANV and lavapipe.
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "dbdae736424a3aaf57afce8c82d2c3904c249e4efe37f2bcd90a2958548e72dc";
+    "aac3574b76dd13ae5a9741aab539a48b610c95e50c55aa70bd63c2940e44e12b";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the
@@ -125,7 +140,7 @@ pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
 /// waits for an executable no node has. [`TITLE_SCANNER_SOURCE_HISTORY`]
 /// holds one reviewed source hash per generation, so re-pinning the sources
 /// forces the advance.
-pub const TITLE_SCANNER_GENERATION: i64 = 3;
+pub const TITLE_SCANNER_GENERATION: i64 = 4;
 
 /// Title scanner digests whose settled verdicts the scanner built from this
 /// tree reproduces exactly. Title demand holding a complete aggregate such a
@@ -146,6 +161,13 @@ pub(crate) const TITLE_SCANNER_PREDECESSORS: &[&str] = &[
     // a title's valid and invalid L1 counts, its peak and its mastering
     // observations, and carry-forward cannot tell which aggregates they
     // touched, so every title is read once more by the new scanner.
+    // Generation 4 adds nothing. Its sources moved only because
+    // `build-dependencies.sh` and the dependency identity now build glslang
+    // for libplacebo, and `scan_title` links neither: it links FFmpeg, whose
+    // build disables autodetection, and libdovi, both unchanged. The bundle
+    // built in each dependency image held the same `scan_title` bytes
+    // (`84523fa5…` on amd64), so the digest is unchanged and binding at
+    // generation 4 keeps each title's revision without a reread.
 ];
 /// One sha256 per generation, oldest first, of the scanner's whole input:
 /// `scan_title.c` and every local header it compiles in (`m7_title_census.h`,
@@ -169,6 +191,10 @@ pub(crate) const TITLE_SCANNER_SOURCE_HISTORY: &[&str] = &[
     // Generation 3: libdovi built from the vendored, patched parser, whose
     // identity this generation adds to the hash.
     "a587821cda2654543483112b5bc0cda52138fe456b46975de9932bba09eec7a8",
+    // Generation 4: glslang 16.6.0 and SPIRV-Tools join the dependency build
+    // for libplacebo; the scanner's own bytes are unchanged (see the
+    // predecessor list).
+    "8a9596976141eb839fe88d3badc30006bbd1656f31091eeff38ae6f9593a0e5a",
 ];
 
 #[cfg(any(test, feature = "test-support"))]
@@ -861,6 +887,8 @@ mod title_scanner_identity_tests {
 
     /// A renderer, shader or libplacebo change must not re-queue every title;
     /// only a different scanner may.
+    // The digests exist where the Dolby Vision tools run.
+    #[cfg(unix)]
     #[test]
     fn title_demand_is_keyed_by_the_scanner_alone() {
         let directory = tempfile::tempdir().expect("scratch");
@@ -888,6 +916,7 @@ mod title_scanner_identity_tests {
     /// Decision G: an F+ fit is keyed by the refit mode and the decoder ABI,
     /// so a rebuilt bundle (another renderer, shaders, libplacebo) keeps
     /// every stored fit, and a changed refit mode or decoder ABI does not.
+    #[cfg(unix)]
     #[test]
     fn refit_identity_is_the_refit_mode_and_the_decoder_abi() {
         let one = ToolSet::lifecycle_fixture(backend(b"renderer one"));
@@ -920,6 +949,7 @@ mod title_scanner_identity_tests {
     /// exports, so any change to its sources must decide whether that picture
     /// changed (bump the version, every title is measured again) or not
     /// (re-pin, every verdict is kept).
+    #[cfg(unix)]
     #[test]
     fn fel_reconstruction_version_is_reviewed_against_its_sources() {
         use sha2::{Digest, Sha256};
@@ -932,6 +962,7 @@ mod title_scanner_identity_tests {
             include_bytes!("../../../tools/dv_processing/rgb48.h"),
             include_bytes!("../../../tools/dv_processing/yuv420p10.h"),
             include_bytes!("../../../tools/dv_processing/base_dv_renderer.h"),
+            include_bytes!("../../../tools/dv_processing/dv_trace.h"),
             include_bytes!("../../../tools/dv_processing/segment_decode_render.c"),
         ] {
             sources.update(bytes);

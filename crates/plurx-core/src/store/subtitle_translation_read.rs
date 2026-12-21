@@ -8,15 +8,32 @@ use serde_json::{json, Value};
 // finish outside the set waits for capacity and retains its accepted cores.
 // Creation time and the operation ID give every reader and replica the same
 // order. Explicit requests precede unattended service requests.
+//
+// The slots drive from live operations through the covering partial index
+// `live_subtitle_translation_operations` (v163) and seek each demand and user
+// by primary key, whatever `sqlite_stat1` says. Demands are kept after
+// completion (settlement, the completed-track read and `finish_requested` read
+// them), so driving from the demands was linear in demand history. Unpinned,
+// standalone SQLite (no statistics) also scanned every operation for this
+// join, and statistics taken while the tables were small (the retained
+// production copy: three operations, one user, eight ranges) made the
+// contention scan below loop over every operation and probe the slots, scan
+// the users, and scan every range. So the operation joins are `CROSS JOIN`,
+// the admin flag is a primary-key subquery (the user is unique, so it equals
+// the former LEFT JOIN), and the contention scan names the range and job keys
+// with `INDEXED BY`. The operation filter below is the live index's `WHERE`
+// verbatim. No index is named here: a replica without v163 plans the same rows
+// by scanning operations. `finish_slot_plans_do_not_depend_on_statistics` pins
+// the plans.
 macro_rules! finish_slots {
     () => {
         concat!(
             r#"SELECT operation_id,requested_by FROM (
- SELECT finish.operation_id,finish.requested_by,slot_op.created_at_ms,slot_user.is_admin,
+ SELECT finish.operation_id,finish.requested_by,slot_op.created_at_ms,
+        (SELECT slot_user.is_admin FROM users slot_user WHERE slot_user.id=finish.requested_by) AS is_admin,
         row_number() OVER (PARTITION BY finish.requested_by ORDER BY slot_op.created_at_ms,finish.operation_id) AS owner_rank
- FROM subtitle_translation_finish_demands finish
- JOIN subtitle_translation_operations slot_op ON slot_op.id=finish.operation_id
- LEFT JOIN users slot_user ON slot_user.id=finish.requested_by
+ FROM subtitle_translation_operations slot_op
+ CROSS JOIN subtitle_translation_finish_demands finish ON finish.operation_id=slot_op.id
  WHERE slot_op.stopped=0 AND slot_op.state NOT IN ('failed','complete') AND "#,
             $crate::store::ai_subtitles::finish_owner_authorized!(),
             r#")
@@ -670,4 +687,399 @@ pub(super) async fn maintain<T: QueueSql>(store: &T, now_ms: i64) -> Result<(), 
         (super::subtitle_translation_mutation::REAP_RECEIPTS.into(),body)
     ]).await?;
     Ok(())
+}
+
+// Work from the bounded finish slots, then primary keys, never job history.
+// Unknown sources share capacity only on the same node. A domain mapping
+// without a reader limit does not make independent roots compete.
+const SCAN_CONTENTION: &str = concat!(
+    "WITH slots AS MATERIALIZED (",
+    finish_slots!(),
+    r#"),
+ due AS MATERIALIZED (
+ SELECT op.file_id,op.target_node_id FROM slots
+ CROSS JOIN subtitle_translation_operations op ON op.id=slots.operation_id
+ WHERE slots.requested_by>0 AND EXISTS (
+ SELECT 1 FROM background_jobs j INDEXED BY sqlite_autoindex_background_jobs_1 WHERE j.id IN (
+ SELECT op.preparation_job_id UNION ALL
+ SELECT r.job_id FROM subtitle_translation_ranges r INDEXED BY sqlite_autoindex_subtitle_translation_ranges_1
+ WHERE r.operation_id=op.id AND r.operation_epoch=op.operation_epoch AND r.state='queued')
+ AND j.state='queued' AND j.not_before_ms<=json_extract($1,'$.now')
+ AND j.failed_attempts<j.attempt_limit
+ AND (j.retry_deadline_ms=0 OR j.retry_deadline_ms>json_extract($1,'$.now'))
+ AND j.target_node_id=op.target_node_id)),
+ busy AS MATERIALIZED (
+ SELECT DISTINCT src.resource_key FROM due CROSS JOIN source_lease_file_resources src
+ JOIN source_lease_limits cap ON cap.resource_key=src.resource_key
+ WHERE src.file_id=due.file_id AND cap.readers IS NOT NULL
+ AND (src.resource_key!='source_io' OR due.target_node_id=json_extract($1,'$.node')))
+ SELECT CAST(scan.value AS TEXT) AS result_json FROM json_each($1,'$.files') scan
+ WHERE EXISTS (SELECT 1 FROM busy)
+ AND EXISTS (SELECT 1 FROM source_lease_file_resources candidate
+ WHERE candidate.file_id=scan.value AND candidate.resource_key IN (SELECT resource_key FROM busy))"#
+);
+
+// Keep one maintenance window longer than the 30-second maximum idle
+// poll so even an unavailable producer cannot indefinitely defer scans.
+fn prefer_requested_audio(now_ms: i64) -> bool {
+    now_ms.rem_euclid(120_000) >= 35_000
+}
+
+pub(super) async fn scans_behind_subtitles<T: QueueSql>(
+    store: &T,
+    files: &[i64],
+    node: &str,
+    now_ms: i64,
+) -> Result<Vec<i64>, StoreError> {
+    if files.is_empty() || !prefer_requested_audio(now_ms) {
+        return Ok(Vec::new());
+    }
+    let body = encode(&json!({"files": files, "node": node, "now": now_ms}))?;
+    let rows = store
+        .local_replica_sql(SCAN_CONTENTION.to_owned(), body)
+        .await?;
+    rows.unwrap_or_default()
+        .iter()
+        .map(|row| decode(row))
+        .collect()
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn scan_turn_survives_a_full_idle_poll() {
+        assert!(prefer_requested_audio(119_999));
+        assert!(!prefer_requested_audio(120_000));
+        assert!(!prefer_requested_audio(150_000));
+        assert!(prefer_requested_audio(155_000));
+    }
+
+    /// The finish-slot plans are the same with and without `sqlite_stat1`:
+    /// they read live operations from `live_subtitle_translation_operations`
+    /// (v163) and reach demands, users, jobs and ranges only by key. The
+    /// statistics are the retained production copy's (`dispatch-census.db`,
+    /// December 12): taken while three operations existed, the shape history
+    /// leaves behind as it grows. The control is the statements as they were
+    /// before the pins and the indexes: without statistics their slot join
+    /// scans every operation, and with these statistics it scans every
+    /// demand, every user and every range, so this test fails if the fixture
+    /// stops provoking the regression as well as if a pin or index goes. The
+    /// contention scan's operation pin is no longer provoked here (driving
+    /// from live operations changed the estimates), but the copy's statistics
+    /// provoked it under the former slot order; the assertions below still
+    /// refuse `SCAN op`.
+    #[test]
+    fn finish_slot_plans_do_not_depend_on_statistics() {
+        use crate::store::sqlite::SqliteStore;
+        const STALE_STATISTICS: &str = "ANALYZE;
+            DELETE FROM sqlite_stat1;
+            INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES
+                ('subtitle_translation_operations', 'sqlite_autoindex_subtitle_translation_operations_1', '3 1'),
+                ('subtitle_translation_operations', 'sqlite_autoindex_subtitle_translation_operations_2', '3 1'),
+                ('subtitle_translation_operations', 'subtitle_translation_operation_file', '3 1'),
+                ('subtitle_translation_finish_demands', 'sqlite_autoindex_subtitle_translation_finish_demands_1', '1 1'),
+                ('subtitle_translation_ranges', 'sqlite_autoindex_subtitle_translation_ranges_1', '8 8 8 1'),
+                ('users', 'sqlite_autoindex_users_1', '1 1'),
+                ('settings', 'sqlite_autoindex_settings_1', '182 1'),
+                ('files', 'idx_files_item', '5688 1'),
+                ('background_jobs', 'sqlite_autoindex_background_jobs_1', '8970 1');
+            ANALYZE sqlite_master;";
+        let directory = tempfile::tempdir().expect("owned plan fixture");
+        let path = directory.path().join("store.db");
+        drop(SqliteStore::open(&path).expect("current standalone schema"));
+        let conn = rusqlite::Connection::open(&path).expect("plan connection");
+        let pinned = [
+            ("finish slots", finish_slots!().to_owned()),
+            ("scan contention", SCAN_CONTENTION.to_owned()),
+        ];
+        // The statements exactly as they were before the pins.
+        let unpinned = pinned.clone().map(|(name, sql)| {
+            let sql = sql
+                .replace(
+                    "\n        (SELECT slot_user.is_admin FROM users slot_user WHERE slot_user.id=finish.requested_by) AS is_admin,",
+                    "slot_user.is_admin,",
+                )
+                .replace(
+                    " FROM subtitle_translation_operations slot_op\n CROSS JOIN subtitle_translation_finish_demands finish ON finish.operation_id=slot_op.id\n",
+                    " FROM subtitle_translation_finish_demands finish\n JOIN subtitle_translation_operations slot_op ON slot_op.id=finish.operation_id\n LEFT JOIN users slot_user ON slot_user.id=finish.requested_by\n",
+                )
+                .replace(
+                    "CROSS JOIN subtitle_translation_operations op",
+                    "JOIN subtitle_translation_operations op",
+                )
+                .replace(" INDEXED BY sqlite_autoindex_background_jobs_1", "")
+                .replace(" INDEXED BY sqlite_autoindex_subtitle_translation_ranges_1", "");
+            assert!(
+                !sql.contains("CROSS JOIN subtitle_translation_")
+                    && !sql.contains("INDEXED BY")
+                    && sql.contains("LEFT JOIN users slot_user"),
+                "{name}: the control no longer reconstructs the unpinned statement"
+            );
+            (name, sql)
+        });
+        let plans = |statements: &[(&'static str, String)]| -> Vec<(&'static str, Vec<String>)> {
+            statements
+                .iter()
+                .map(|(name, sql)| {
+                    let mut stmt = conn
+                        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                        .expect("plan");
+                    let arity = stmt.parameter_count();
+                    let details = stmt
+                        .query_map(
+                            rusqlite::params_from_iter((0..arity).map(|_| "{}")),
+                            |row| row.get::<_, String>(3),
+                        )
+                        .expect("plan rows")
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .expect("plan details");
+                    (*name, details)
+                })
+                .collect()
+        };
+        let scans = |plans: &[(&'static str, Vec<String>)], table: &str| {
+            plans
+                .iter()
+                .all(|(_, lines)| lines.iter().any(|line| line == table))
+        };
+        let scans_growing_tables = |plans: &[(&'static str, Vec<String>)]| {
+            plans.iter().any(|(_, lines)| {
+                lines.iter().any(|line| {
+                    ["SCAN op", "SCAN slot_op", "SCAN r"].contains(&line.as_str())
+                        || line.starts_with("SCAN slot_user")
+                        || line.starts_with("SCAN finish")
+                })
+            })
+        };
+        // The control is main before the pins and before the v163 and v164
+        // indexes, so plan it with both indexes dropped and restored after.
+        let control_plans = || {
+            conn.execute_batch(
+                "SAVEPOINT control;
+                 DROP INDEX live_subtitle_translation_operations;
+                 DROP INDEX background_jobs_subtitle_operation;",
+            )
+            .expect("plan the control without the v163 and v164 indexes");
+            let control = plans(&unpinned);
+            conn.execute_batch("ROLLBACK TO control; RELEASE control;")
+                .expect("restore the indexes");
+            control
+        };
+
+        let without = plans(&pinned);
+        let control_without = control_plans();
+        conn.execute_batch(STALE_STATISTICS)
+            .expect("load the copy's statistics");
+        let with = plans(&pinned);
+        let control_with = control_plans();
+
+        assert!(
+            scans(&control_without, "SCAN slot_op"),
+            "without statistics the control no longer scans every operation, so \
+             this test proves nothing about the pins: {control_without:?}"
+        );
+        // Each pin and the live index need their own provocation, or they
+        // could lose their guard silently.
+        let control_contention = &control_with[1].1;
+        assert!(
+            scans(&control_with, "SCAN finish")
+                && control_contention.iter().any(|line| line == "SCAN r")
+                && control_contention
+                    .iter()
+                    .any(|line| line.starts_with("SCAN slot_user")),
+            "with statistics the control no longer scans demand history, users \
+             and ranges: {control_with:?}"
+        );
+        assert_eq!(without, with, "a finish-slot plan changed with statistics");
+        assert!(
+            !scans_growing_tables(&with),
+            "a scan of a growing table returned: {with:?}"
+        );
+        for (name, lines) in &with {
+            for seek in [
+                "SCAN slot_op USING COVERING INDEX live_subtitle_translation_operations",
+                "SEARCH finish USING INDEX sqlite_autoindex_subtitle_translation_finish_demands_1 (operation_id=?)",
+                "SEARCH slot_user USING INTEGER PRIMARY KEY (rowid=?)",
+            ] {
+                assert!(
+                    lines.iter().any(|line| line == seek),
+                    "{name} no longer plans `{seek}`: {lines:?}"
+                );
+            }
+        }
+        for seek in [
+            "SEARCH op USING INDEX sqlite_autoindex_subtitle_translation_operations_1 (id=?)",
+            "SEARCH j EXISTS USING INDEX sqlite_autoindex_background_jobs_1 (id=?)",
+            "SEARCH r USING INDEX sqlite_autoindex_subtitle_translation_ranges_1 (operation_id=? AND operation_epoch=?)",
+        ] {
+            assert!(
+                with[1].1.iter().any(|line| line == seek),
+                "the contention scan no longer plans `{seek}`: {with:?}"
+            );
+        }
+    }
+
+    /// Every committed stop, retry and retarget trigger cancels an operation's
+    /// active subtitle jobs through `background_jobs_subtitle_operation`
+    /// (v164), with and without the retained production copy's statistics.
+    /// The statements come from the trigger SQL itself, so a later trigger
+    /// version is covered too. Without v164 they walked every subtitle job by
+    /// kind; the control plans them with the index dropped and must still show
+    /// that, or the test proves nothing.
+    #[test]
+    fn subtitle_job_cancellation_seeks_the_operation_index() {
+        use crate::store::sqlite::SqliteStore;
+        const COPY_STATISTICS: &str = "ANALYZE;
+            DELETE FROM sqlite_stat1;
+            INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES
+                ('background_jobs', 'background_jobs_file_source', '8970 1001 1001 1001 1001 1'),
+                ('background_jobs', 'background_verification_locator', '8970 1001 401 19 1'),
+                ('background_jobs', 'background_jobs_probe_coordinator', '0 0 0'),
+                ('background_jobs', 'background_jobs_embedding_identity', '35 3 1 1 1 1 1'),
+                ('background_jobs', 'background_jobs_owner', '8970 2001 2001 501'),
+                ('background_jobs', 'background_jobs_due', '8970 501 1 1 1 1'),
+                ('background_jobs', 'background_jobs_active_key', '12 1'),
+                ('background_jobs', 'sqlite_autoindex_background_jobs_1', '8970 1');
+            ANALYZE sqlite_master;";
+        const CANCEL: &str = "UPDATE background_jobs SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancelling' END";
+        let mut statements = Vec::new();
+        for source in [
+            include_str!("subtitle_translation.sql"),
+            include_str!("subtitle_translation_continuity.sql"),
+            include_str!("subtitle_translation_finish.sql"),
+            include_str!("subtitle_translation_retarget.sql"),
+        ] {
+            let mut rest = source;
+            while let Some(start) = rest.find(CANCEL) {
+                let tail = &rest[start..];
+                let end = tail.find(';').expect("cancellation statement ends");
+                statements.push(
+                    tail[..end]
+                        .replace("json_extract(NEW.result_json,'$.operation_id')", "?1")
+                        .replace("json_extract(NEW.request_json,'$.now_ms')", "?2")
+                        .replace("json_extract(NEW.request_json,'$.action.action')", "?3"),
+                );
+                rest = &tail[end..];
+            }
+        }
+        assert_eq!(
+            statements.len(),
+            7,
+            "the committed cancellation statements changed"
+        );
+        assert!(
+            statements.iter().all(|sql| !sql.contains("NEW.")),
+            "a cancellation statement reads a trigger column this test does not bind: {statements:?}"
+        );
+        let directory = tempfile::tempdir().expect("owned plan fixture");
+        let path = directory.path().join("store.db");
+        drop(SqliteStore::open(&path).expect("current standalone schema"));
+        let conn = rusqlite::Connection::open(&path).expect("plan connection");
+        let plans = || -> Vec<Vec<String>> {
+            statements
+                .iter()
+                .map(|sql| {
+                    conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                        .expect("plan")
+                        .query_map(rusqlite::params!["op", 1, "stop"], |row| {
+                            row.get::<_, String>(3)
+                        })
+                        .expect("plan rows")
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .expect("plan details")
+                })
+                .collect()
+        };
+        let control = || {
+            conn.execute_batch("SAVEPOINT control; DROP INDEX background_jobs_subtitle_operation;")
+                .expect("plan the control without v164");
+            let control = plans();
+            conn.execute_batch("ROLLBACK TO control; RELEASE control;")
+                .expect("restore v164");
+            control
+        };
+        const SEEK: &str =
+            "SEARCH background_jobs USING INDEX background_jobs_subtitle_operation (<expr>=? AND state=?)";
+        let without = plans();
+        let control_without = control();
+        conn.execute_batch(COPY_STATISTICS)
+            .expect("load the copy's statistics");
+        let with = plans();
+        let control_with = control();
+        for control in [&control_without, &control_with] {
+            assert!(
+                control
+                    .iter()
+                    .all(|lines| lines.iter().all(|line| !line.contains("<expr>"))),
+                "without v164 a cancellation already seeks by operation, so this test \
+                 proves nothing about the index: {control:?}"
+            );
+        }
+        assert_eq!(without, with, "a cancellation plan changed with statistics");
+        for lines in &with {
+            assert_eq!(
+                lines,
+                &[SEEK],
+                "a cancellation no longer seeks by operation"
+            );
+        }
+    }
+
+    #[test]
+    fn only_due_requested_audio_defers_competing_automatic_scans() -> rusqlite::Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(r#"
+            CREATE TABLE users(id INTEGER PRIMARY KEY,is_admin INTEGER);
+            INSERT INTO users VALUES(42,1);
+            CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
+            INSERT INTO settings VALUES('subtitles.ai.v1','{"version":1,"from_audio":true,"ahead_of_time":true}');
+            CREATE TABLE subtitle_translation_finish_demands(operation_id TEXT,requested_by INTEGER);
+            INSERT INTO subtitle_translation_finish_demands VALUES('op',42);
+            CREATE TABLE subtitle_translation_operations(id TEXT PRIMARY KEY, file_id INTEGER, target_node_id TEXT,
+                stopped INTEGER,state TEXT,created_at_ms INTEGER,operation_epoch INTEGER,preparation_job_id TEXT);
+            INSERT INTO subtitle_translation_operations VALUES('op',1,'a',0,'working',0,3,'prep');
+            CREATE TABLE subtitle_translation_ranges(operation_id TEXT,operation_epoch INTEGER,state TEXT,job_id TEXT,
+                PRIMARY KEY(operation_id,operation_epoch,job_id));
+            INSERT INTO subtitle_translation_ranges VALUES('op',3,'queued','range');
+            CREATE TABLE background_jobs(id TEXT PRIMARY KEY,state TEXT,not_before_ms INTEGER,failed_attempts INTEGER,
+                attempt_limit INTEGER,retry_deadline_ms INTEGER,target_node_id TEXT);
+            INSERT INTO background_jobs VALUES('range','queued',40000,0,5,0,'a');
+            CREATE TABLE source_lease_file_resources(file_id INTEGER,resource_key TEXT);
+            INSERT INTO source_lease_file_resources VALUES (1,'root1'),(1,'domain'),(2,'root1'),(3,'root2'),(3,'domain'),(4,'root3');
+            CREATE TABLE source_lease_limits(resource_key TEXT,readers INTEGER);
+            INSERT INTO source_lease_limits VALUES ('root1',2),('domain',NULL),('root2',2),('root3',2);
+        "#)?;
+        let blocked = |now, node: &str| -> rusqlite::Result<Vec<i64>> {
+            let body = json!({"node":node,"files":[2,3,4],"now":now}).to_string();
+            db.prepare(SCAN_CONTENTION)?
+                .query_map([body], |row| {
+                    let value: String = row.get(0)?;
+                    Ok(value.parse::<i64>().expect("file id"))
+                })?
+                .collect()
+        };
+        assert!(blocked(39999, "b")?.is_empty());
+        assert_eq!(blocked(40000, "b")?, [2]);
+        db.execute_batch("UPDATE source_lease_limits SET readers=2 WHERE resource_key='domain'")?;
+        assert_eq!(blocked(40000, "b")?, [2, 3]);
+        db.execute_batch("UPDATE subtitle_translation_finish_demands SET requested_by=0")?;
+        assert!(blocked(40000, "b")?.is_empty());
+        db.execute_batch(
+            "UPDATE subtitle_translation_finish_demands SET requested_by=42;
+            UPDATE subtitle_translation_operations SET operation_epoch=4",
+        )?;
+        assert!(blocked(40000, "b")?.is_empty());
+        db.execute_batch(
+            "UPDATE background_jobs SET id='prep';
+            UPDATE source_lease_file_resources SET resource_key='source_io' WHERE file_id IN (1,2);
+            INSERT INTO source_lease_limits VALUES ('source_io',2)",
+        )?;
+        assert_eq!(blocked(40000, "a")?, [2]);
+        assert!(blocked(40000, "b")?.is_empty());
+        db.execute_batch("UPDATE background_jobs SET state='running'")?;
+        assert!(blocked(40000, "a")?.is_empty());
+        Ok(())
+    }
 }

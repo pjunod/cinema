@@ -438,6 +438,7 @@ mod tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             bitrate: None,
             audio_streams: vec![],
             subtitle_streams: vec![SubtitleStream {
@@ -757,6 +758,7 @@ mod tests {
             0,
             400,
             200,
+            None,
             |_tmp, _file, _index, _anchor, _span| async {
                 std::future::pending::<Result<(), String>>().await
             },

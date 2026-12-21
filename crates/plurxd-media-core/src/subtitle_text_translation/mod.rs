@@ -162,7 +162,8 @@ pub async fn input_bytes(
         file,
         index,
         &state.source.open_access(),
-        crate::process_control::ChildWork::background("existing subtitle translation input"),
+        // Read while a person's translation request waits on the answer.
+        crate::process_control::ChildWork::realtime("existing subtitle translation input"),
     )
     .await?;
     if bytes.len() > MAX_INPUT {
@@ -285,6 +286,7 @@ mod tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             bitrate: None,
             audio_streams: vec![],
             subtitle_streams: vec![plurx_core::domain::SubtitleStream {

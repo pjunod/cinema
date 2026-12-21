@@ -26,7 +26,7 @@ async fn login(app: &Router, device: &str) -> String {
 
 fn fel_player_caps() -> Value {
     json!({"caps": {"v": 2,
-        "client": {"kind": "linux-player", "build": "test", "ua": "test"},
+        "client": {"kind": "linux-player", "build": "test", "ua": "test", "soc": "Vendor X1"},
         "video": [{"codec": "hevc", "profiles": ["main10"], "dv_profiles": [5, 7, 8],
                    "present": ["pq", "hlg"]}, {"codec": "h264"}],
         "audio": ["aac", "truehd"], "containers": ["mkv", "mp4"],
@@ -65,9 +65,11 @@ async fn a_devices_reported_capabilities_are_listed_for_its_account() {
     decide(&app, &living_room, seed.file, fel_player_caps()).await;
     let first = listed(&app, &living_room).await[0]["recorded_at"].clone();
     // The same abilities again, from another build and user agent, write
-    // nothing new: the record keeps only what changes a verdict.
+    // nothing new: the record keeps what changes a verdict and the chip's
+    // name, and both are the same here.
     let mut again = fel_player_caps();
-    again["caps"]["client"] = json!({"kind": "linux-player", "build": "next", "ua": "other"});
+    again["caps"]["client"] =
+        json!({"kind": "linux-player", "build": "next", "ua": "other", "soc": "Vendor X1"});
     decide(&app, &living_room, seed.file, again).await;
     assert_eq!(fixture.fixture_device_caps_rows().await.expect("rows"), 1);
 
@@ -77,6 +79,7 @@ async fn a_devices_reported_capabilities_are_listed_for_its_account() {
     let d = &devices[0];
     assert_eq!(d["device"], "Living room");
     assert_eq!(d["client"], "linux-player");
+    assert_eq!(d["soc"], "Vendor X1", "the chip the device named is listed");
     assert_eq!(d["user"], "paul");
     assert_eq!(
         d["recorded_at"], first,
@@ -88,6 +91,20 @@ async fn a_devices_reported_capabilities_are_listed_for_its_account() {
     assert_eq!(d["hdr"]["dv_profiles"], json!([5, 7, 8]));
     assert_eq!(d["hdr"]["hlg"], true);
     assert_eq!(d["hdr"]["hdr10plus"], Value::Null);
+
+    // A device that names no chip lists none.
+    let bedroom = login(&app, "Bedroom").await;
+    let mut unnamed = fel_player_caps();
+    unnamed["caps"]["client"] = json!({"kind": "linux-player", "build": "test", "ua": "test"});
+    decide(&app, &bedroom, seed.file, unnamed).await;
+    let both = listed(&app, &bedroom).await;
+    let unnamed = both
+        .as_array()
+        .expect("devices")
+        .iter()
+        .find(|d| d["device"] == "Bedroom")
+        .expect("the second device is listed");
+    assert_eq!(unnamed["soc"], Value::Null, "{unnamed}");
 
     // The title page names no device: how this version plays here is the
     // decision's Picture row, never a list of every signed-in device.
@@ -333,6 +350,7 @@ async fn the_picture_row_reads_the_verdict_play_reaches_for_a_4k_profile_7_on_a_
                     bl_compat_id: Some(1),
                     el_present: Some(true),
                     rpu_present: Some(true),
+                    in_band_only: false,
                 },
                 bitrate: Some(60_000_000),
                 audio_streams: vec![AudioStream {

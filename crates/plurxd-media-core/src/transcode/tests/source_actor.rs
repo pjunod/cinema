@@ -4972,6 +4972,7 @@ fn delivery_policy_file(
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(20_000_000),
         audio_streams: vec![],
         subtitle_streams: vec![],
@@ -4984,6 +4985,7 @@ fn delivery_policy_file(
             bl_compat_id,
             el_present: Some(profile == Some(7)),
             rpu_present: profile.map(|_| true),
+            in_band_only: false,
         },
     }
 }

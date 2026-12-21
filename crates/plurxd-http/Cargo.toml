@@ -84,6 +84,8 @@ sha2 = { workspace = true, features = ["compress"] }
 hmac = { workspace = true }
 base64 = "0.22"
 hex = { workspace = true }
+# X25519 + HKDF + ChaCha20-Poly1305 seal a cluster member's Tailscale join key.
+ring = { workspace = true }
 flate2 = { workspace = true }
 quick-xml = { workspace = true }
 zip = { workspace = true }
@@ -92,6 +94,8 @@ tempfile = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rcgen = { version = "0.14.8", default-features = false, features = ["ring", "pem"] }
+# RFC 3339 times on the shared /system/io shape.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 time = "0.3"
 x509-parser = { version = "0.18", default-features = false, features = ["verify"] }
 zeroize = { workspace = true }

@@ -211,16 +211,52 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # job's runs-on (ci-fleet-plurx-shards-v1), its container options (7168m, no swap, 3 CPUs,
 # cpuset 0-2) and the matching first-step cgroup bounds check change, plus comments. The image,
 # every select, shard, verdict, merge-base and archive command, filter and partition are unchanged.
+# rust-units.yml re-reviewed for measured shard VM sizing: only the shard job's container options
+# (4096m, no swap, 2 CPUs, cpuset 0-1), the matching cgroup bounds check and comments change.
+# Test threads (2), the image and every command, filter and partition are unchanged.
+# TV diagnostics upload separately. Rust compile and test steps are unchanged.
+# main-fast-lane.yml re-reviewed for scope-selected worker_control_proof: scope now decides
+# whether the proof's inputs changed (validation/worker_control_scope.py), so the job's own
+# input-selection step and its steps' `affected` conditions go, and the promotion gate takes
+# scope's `worker_control` to require success when selected and skipped otherwise. No Rust
+# compile or test command, filter, image or resource bound changes.
+# rust_units.py and rust-units.yml re-reviewed for the archive statement
+# (docs/ci/RUST-UNIT-BURST.md section 1): `plan` takes the archive it listed and
+# writes its size and SHA-256 into plan.json, and a shard (and the fan-out job)
+# refuses an archive the plan does not state before it runs anything. A shard
+# receipt names the digest it checked as `archive`, and the verdict's census
+# refuses a receipt whose digest is not the one its own plan states. The
+# workflow only passes `--archive` to the plan step (compile.yml's development
+# check does the same for `devcheck-plan`). No select, build, shard,
+# verdict or report command, image or bound changes, and the plan's other
+# fields are as before (`archive` is accepted beside `executor` below, and in
+# a shard receipt beside its other fields).
+# rust-units.yml re-reviewed for short-lived archives (validation/rust_unit_archives.py): the
+# archive job's new first-of-upload step sweeps rust-units archives older than two hours whose
+# run has finished, and the verdict's new last-but-one step drops its own run's archive when
+# every shard job succeeded and the verdict found no failure. Both are continue-on-error and
+# use the job token; no select, build, shard, verdict, report or merge-base command, filter,
+# image or bound changes, and the archive itself, its name and retention-days are unchanged.
+# rust_units.py re-reviewed for lane-featured development checks: `devcheck-features`
+# derives, from the workspace manifests, the features the lane's `plurxd/cluster` build
+# turns on for each crate a targeted compile.yml check names, and `local` passes
+# LANE_FEATURES. Workspace member dependencies must not be optional. No select, plan,
+# shard, verdict, merge-base or archive command, filter, image or bound changes.
+# rust_units.py re-reviewed for targeted dev checks naming direct member dependencies:
+# devcheck_features also gives each named crate's direct member dependencies the lane's
+# features (plurx-core/hiqlite-store for crates with no cluster feature). It feeds only
+# compile.yml's targeted units check; every lane select, shard, verdict, merge-base and
+# archive command, filter, image, bound and the continuation schema are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': '73b9a3bbcc2aad573541cf6477c7942d29322f540bf791e114b3f0b4a7307e48',
+ '.github/workflows/main-fast-lane.yml': '0ca8eda8814be345abc1104d9cdcb8592edbea8928a3e031fbfc6e2047cfd08e',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '064b7be2833bb63f3b8a56dba3aea851de905c230d28f716d9f49c47fdf0b81b',
+ '.github/workflows/rust-units.yml': '15d7c7e0bec51b0a2bd46416814f5fc613c46cad8140704bc1e9a35c4f80cc16',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': '14f4c5627e81edf969c7433c1dc6a46d5f1329cba0dfd04a3c93824f6f2ef93a'}
+ 'validation/rust_units.py': 'f335495c825af9b50978baec0267d7f48915513eac48002e76ec3d4c61c9ca30'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
@@ -238,7 +274,9 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # The display-target test now reads the media runtime and the VOD refusal
 # census reads daemon callers. Both are dynamic inputs only.
 # The shared evidence ledger (validation/evidence.py) joins the manifest's harness.
-RELOCATED_RUST_INPUTS_SHA256 = '221383b3fd9b3795b83e82ae297f90ea4188c33a4494a05b0340fcfd8601b580'
+# #2701 (b497bd8e92) widens the daemon-wide census and inventory reads to
+# crates/plurxd*/src/** and declares their new walk sites: dynamic inputs only.
+RELOCATED_RUST_INPUTS_SHA256 = 'c5ef56a8c7fa2324cbd2fc422d2cc545f7a5d3ea2ea33dec2a9ab23aed72538c'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
@@ -682,7 +720,7 @@ def authenticate_observed(api, record, repository, prior, run_id, selected, *, c
     plan = artifact(api, plan_meta, 'plan.json')
     plan_fields = {'schema', 'run', 'head', 'base', 'shards', 'crates',
                    'filters', 'serial_filters'}
-    r.require(set(plan) in (plan_fields, plan_fields | {'executor'}),
+    r.require(set(plan) - {'executor', 'archive'} == plan_fields,
               'Unknown original nextest plan fields')
     # This continuation authenticates the runner's local execution. A fan-out
     # controller's log does not authenticate the separate executor runtime.
@@ -740,7 +778,7 @@ def authenticate_observed(api, record, repository, prior, run_id, selected, *, c
         name = f'rust-units-shard-{run_id}-{index}'
         r.require(meta['run_id'] == run_id and meta['name'] == name, 'Foreign shard JSON artifact')
         shard = artifact(api, meta, 'receipt.json')
-        r.require(set(shard) == {'schema', 'producer', 'run', 'index', 'shards', 'head', 'job', 'results'},
+        r.require(set(shard) == {'schema', 'producer', 'run', 'index', 'shards', 'head', 'archive', 'job', 'results'},
                   'Unknown original nextest shard fields')
         job = auth.job(run_id, units.JOB_SHARD.format(index=index), {'success', 'failure'}, 'shard')
         r.require(shard['producer'] == 'validation.rust_units' and shard['job'] == units.JOB_SHARD.format(index=index)

@@ -168,6 +168,13 @@ site fails, `:271-331`) and `d/http/applied_settings_inventory.rs`
 - Exempt: `cluster.rs`, `cluster/**`, `serving_fence.rs`,
   `http/peer_transport.rs`, and the wiring in `state.rs` and `main.rs`,
   each listed with a reason.
+- Scope (since the crate split): the census lives in
+  `crates/plurxd-http/src/cluster/census.rs` and counts every `plurxd*`
+  workspace crate, found on disk, except those `UNCOUNTED` names (none),
+  so it covers what the whole daemon covered. Another crate's files are keyed
+  `<crate>/<path>`, and the facade's files are exempt as
+  `plurxd-cluster/cluster.rs` and `plurxd-cluster/serving_fence.rs`. The
+  ratchet refuses a crate the base counted that HEAD does not.
 - `REACH_AROUNDS: &[(file, class, count)]` is pinned exactly: a file
   that gains a site fails, and one that loses a site fails until its
   entry drops. A file with no entry must have zero. `CEILING` must equal
@@ -434,11 +441,13 @@ should-fix findings, all taken.
   (class `manager`), read from plurx-core's source less five shared names
   (`NOT_CLUSTER`). Its module doc lists what it still cannot see.
 - **S2** The ratchet compares the whole census with the base: `CEILING`,
-  every (file, class) pin, `EXEMPT`, the name lists and `NOT_CLUSTER`.
+  every (file, class) pin, `EXEMPT`, the name lists, `NOT_CLUSTER` and the
+  crates it counts. An exemption gained in a crate the base did not count
+  is not a loosening: it comes with counting the rest of that crate.
 - **S3** It fails, not passes, when CI or a named base cannot resolve the
   base, and it is a paperwork rule: the fast lane's `paperwork` job runs it
-  against the pull request's base (`--base "$PR_BASE_SHA"`). A branch
-  behind a `main` whose pins fell since reads as loosened: rebase it.
+  against the merge base, and checks that the merge with `main`'s tip is no
+  looser than the tip. A branch behind a `main` that tightened since passes.
 - **S4** Migrated code asks `role().is_clustered()` instead of
   `state.membership.is_replicated()`, and fixtures replace the manager and
   the facade together (`AppState::replace_membership`).

@@ -29,7 +29,10 @@ use uuid::Uuid;
 /// whether it lands in a Source's own planning, a background job, or the
 /// middle of a session whose every resource request re-checks the revision.
 /// Every whole-probe write (a rescan, the probe job) also writes
-/// `scanned_at`, so a rescan still makes a new revision.
+/// `scanned_at`, so a rescan still makes a new revision. So does the one
+/// graft that re-classifies a row, the Dolby Vision packet-sample backfill
+/// (`set_file_packet_sample_dolby_vision`), whose label and DV columns change
+/// the revision in any case.
 ///
 /// `chapters` is projected in SQLite's canonical (minified, order-kept) text
 /// whatever the stored text's layout. The `CASE` fences the JSON functions
@@ -682,6 +685,72 @@ mod tests {
             .await
             .expect("malformed probe");
         assert!(current(&store, grant).await.playable_file(&key).is_err());
+    }
+
+    /// A Dolby Vision title found only in its own pictures (the packet-sample
+    /// graft, no record) crosses the shared wire in the closed shape every
+    /// receiver version decodes. The in-band-only fact stays on the Source,
+    /// whose planning snapshot projects it and which plans every shared
+    /// decision and Start; the receiver gets the same labels a Local client
+    /// does and no fact it could take for a record to preserve.
+    #[tokio::test]
+    async fn an_in_band_only_title_crosses_the_shared_wire_in_its_closed_shape() {
+        use crate::store::MediaStore;
+        let sampled = r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","color_transfer":"smpte2084"}],"plurx_dv_packet_sample_v1":{"origin":"source_packet_sample","stream_index":0,"sampled_profile":8,"packets":16,"base_transfer":"smpte2084"}}"#;
+        let (store, grant, key) = exported_hevc_file(sampled).await;
+        // The columns the scanner writes for a sampled Profile 8.
+        store
+            .sharing_txn(vec![(
+                "UPDATE files SET hdr='dolby_vision',hdr_format='Dolby Vision · Profile 8 (HDR10-compatible)',dv_profile=8,dv_el_present=NULL,dv_rpu_present=1".into(),
+                vec![],
+            )])
+            .await
+            .expect("sampled columns");
+        let local = store
+            .get_file(9223372036854775807)
+            .await
+            .expect("local read")
+            .expect("local file");
+        assert!(local.dolby_vision.in_band_only);
+
+        let facts = current(&store, grant)
+            .await
+            .playable_file(&key)
+            .expect("receiver facts");
+        assert_eq!(facts.dolby_vision.profile, Some(8));
+        assert_eq!(facts.dolby_vision.rpu_present, Some(true));
+        assert_eq!(facts.dolby_vision.level, None);
+        assert_eq!(facts.dolby_vision.bl_compat_id, None);
+        assert_eq!(facts.dolby_vision.el_present, None);
+        // Label parity: the shared file says what the Local file says.
+        assert_eq!(facts.hdr, local.hdr);
+        assert_eq!(facts.hdr_format, local.hdr_format);
+
+        // The pre-#2679 closed shape: exactly the five record-shaped fields,
+        // nothing a receiver would refuse under `deny_unknown_fields`.
+        let wire = serde_json::to_value(&facts).expect("wire JSON");
+        let mut dolby = wire["dolby_vision"]
+            .as_object()
+            .expect("dolby_vision object")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        dolby.sort();
+        assert_eq!(
+            dolby,
+            [
+                "bl_compat_id",
+                "el_present",
+                "level",
+                "profile",
+                "rpu_present"
+            ]
+        );
+        assert!(!wire.to_string().contains("in_band"));
+        assert!(!wire.to_string().contains("plurx_dv_packet_sample_v1"));
+        let decoded: crate::sharing_catalogue_details::SourcePlayableFile =
+            serde_json::from_value(wire).expect("a receiver's closed decode");
+        decoded.validate().expect("valid receiver facts");
     }
 
     #[tokio::test]

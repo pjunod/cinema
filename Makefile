@@ -1746,6 +1746,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/dv-provenance-rows.test.js
 	# The HDR10+ metadata row shows the server's two sub-rows, or nothing.
 	@node --test tests/web/hdr10plus-row.test.js
+	@node --test tests/web/hdr10plus-delivered.test.js
 	# Playback info's page model: applies_to, no placeholder rows, folds, Data availability, sent_stream binding.
 	@node --test tests/web/playback-info-panel.test.js
 	@node --test tests/web/hdr-display-peak.test.js
@@ -1831,11 +1832,17 @@ version: ## Print the version and git build stamp a build would report
 .PHONY: docker
 # Media tools and drivers are published separately. Application builds always
 # consume the immutable runtime base committed in Dockerfile.
+# plurx/plurxd:latest is the image the Compose stack runs, so on a configured
+# Compose host (deploy/.env) `make docker` builds the variant `make docker-up` would.
 docker: ## Build the application on its pinned media runtime
 	@set -eu; platform="$${DOCKER_DEFAULT_PLATFORM:-linux/$$(uname -m)}"; \
 	case "$$platform" in linux/amd64|linux/x86_64) arch=amd64 ;; linux/arm64|linux/aarch64) arch=arm64 ;; \
 	*) echo "Unsupported container platform $$platform" >&2; exit 1 ;; esac; \
-	docker build --target runtime --platform "linux/$$arch" --build-arg PLURX_MEDIA_RUNTIME_REPOSITORY="$(PLURX_MEDIA_RUNTIME_REPOSITORY)" --build-arg PLURX_BUILD_REF="$(BUILD_REF)" --build-arg PLURX_BUILD_SHA="$(BUILD_SHA)" --build-arg SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" -t plurx/plurxd:latest .
+	variant="$${PLURXD_VARIANT:-}"; \
+	if [ -z "$$variant" ] && [ -f deploy/.env ]; then \
+	  variant="$$(cd deploy && python3 ../scripts/plurxd-variant --compose)" || variant=cluster; \
+	fi; \
+	docker build --target runtime --platform "linux/$$arch" --build-arg PLURXD_VARIANT="$${variant:-standalone}" --build-arg PLURX_MEDIA_RUNTIME_REPOSITORY="$(PLURX_MEDIA_RUNTIME_REPOSITORY)" --build-arg PLURX_BUILD_REF="$(BUILD_REF)" --build-arg PLURX_BUILD_SHA="$(BUILD_SHA)" --build-arg SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" -t plurx/plurxd:latest .
 
 .PHONY: container-smoke
 container-smoke: docker ## Build, start, probe, restart, re-probe, then back up and restore the container
@@ -1924,6 +1931,8 @@ docker-up: ## Build + (re)start Compose after its startup budget passes
 	  && period="$$(python3 ../scripts/validate-docker-startup-budget --emit-start-period)" \
 	  && compose_files="$$(python3 ../scripts/docker-hardware --prepare-pi --output "$$hardware")" \
 	  && export COMPOSE_FILE="$$compose_files" COMPOSE_PATH_SEPARATOR=: \
+	  && variant="$$(python3 ../scripts/plurxd-variant --compose)" \
+	  && export PLURXD_VARIANT="$$variant" \
 	  && shared="$$(python3 ../scripts/shared-image pull)" \
 	  && case "$$shared" in "use "*) export PLURX_IMAGE="$${shared#use }" ;; esac \
 	  && PLURX_HEALTH_START_PERIOD="$$period" python3 ../scripts/validate-docker-startup-budget \

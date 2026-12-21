@@ -65,6 +65,8 @@ fn kind_slot(kind: JobKind) -> usize {
         JobKind::SplitTrueHdPrepare => 23,
         JobKind::DvLevelsScan => 24,
         JobKind::AudioEquivalenceScan => 25,
+        JobKind::AudioPacketPrepare => 26,
+        JobKind::Hdr10plusGeneration => 27,
     }
 }
 
