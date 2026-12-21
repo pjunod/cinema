@@ -302,9 +302,9 @@ def _redeem_and_play(args, deps, handoff, http, gate):
             # All renderers follow PipeWire. Only the qualified renderer
             # advertises the extra HLS sample entries.
             playback = Playback(http, mpv, redeemed, caps_for(routes.current), deps.clock, deps.sleep,
-                                deps.timing, log, preferences,
+                                deps.timing, log, preferences, picture=picture,
                                 pipewire_output=pipewire, audio_driver=audio_driver,
-                                routes=routes, caps_for=caps_for, picture=picture)
+                                routes=routes, caps_for=caps_for)
             code = playback.run()
             audio_driver = playback.audio_driver
             if playback.next_handoff is None or mpv.closed:

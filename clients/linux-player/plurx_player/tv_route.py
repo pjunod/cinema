@@ -1,6 +1,6 @@
 """Picture output on a television over HDMI with low-latency Dolby Vision.
 
-The display-stack project (rog_hdr_dv, docs/DV_HDMI.md) provides the tools:
+The display-stack project (rog_hdr_dv, its DV_HDMI.md) provides the tools:
 
 * ``dv-hdmi-lease`` takes the television's connector out of the GNOME
   desktop, leases it to the player through wp_drm_lease_v1, and restores the

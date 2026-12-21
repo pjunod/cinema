@@ -1,0 +1,11 @@
+# The TV route has to be offered on real hardware and fall back safely
+# (E-90A3817DCA, S6 review). The kernel's edid attribute stats as 0 bytes,
+# so the probe reads it; a renderer that cannot open the lease falls back
+# to the desktop; losing the control window stops playback.
+[[fixes]]
+id = "linux-player.tv-route-edid-read-not-sized"
+commits = ["d24000b7ca0492cededaf9d53dc8925ba52b10e0"]
+source = "clients/linux-player/plurx_player/tv_route.py"
+source_anchor = "present = bool(handle.read(128)) if paths else False"
+test = "clients/linux-player/tests/test_tv_route.py"
+test_anchor = "def test_an_edid_attribute_reporting_size_zero_is_still_read(self):"
