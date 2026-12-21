@@ -78,22 +78,6 @@ data class AudioPath(
 )
 
 /**
- * The source layouts one proven DTS passthrough track stands for.
- *
- * The proof is by channel count: the player opens the same six-channel
- * passthrough track for a 5.1 source however its surround pair is named, and
- * the receiver decodes the bitstream. The server matches a source layout
- * exactly, and ffprobe names ordinary DTS 5.1 `5.1(side)`, so a six-channel
- * row is written under both names. Without the second, every such track was
- * converted instead of passed through.
- */
-internal fun dtsPassthroughLayouts(channels: Int, hdMa: Boolean): List<String> = when {
-    channels == 6 -> listOf("5.1", "5.1(side)")
-    channels == 8 && hdMa -> listOf("7.1")
-    else -> emptyList()
-}
-
-/**
  * How this device reproduces one codec on the current route
  * (`AudioSinkEvidence` in plurx-core). No defaults on purpose: kotlinx omits
  * a property equal to its default, and every field is a statement.

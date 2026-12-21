@@ -1,8 +1,0 @@
-# A six-channel DTS passthrough row was claimed as "5.1" only; ffprobe names DTS 5.1 "5.1(side)".
-[[fixes]]
-id = "android.dts-passthrough-side-layout"
-commits = ["7cc1e47f2b9927e5b190e5e530f37953390f8e1e"]
-source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
-source_anchor = "internal fun dtsPassthroughLayouts("
-test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
-test_anchor = "fun aSixChannelDtsPassthroughRowIsWrittenForBothSurroundNames()"

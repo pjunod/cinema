@@ -852,18 +852,6 @@ class CapsPolicyTest {
     }
 
     @Test
-    fun aSixChannelDtsPassthroughRowIsWrittenForBothSurroundNames() {
-        // ffprobe reports ordinary DTS 5.1 as "5.1(side)"; the server matches
-        // layouts exactly, so "5.1" alone left every such track converted.
-        assertEquals(listOf("5.1", "5.1(side)"), dtsPassthroughLayouts(6, hdMa = false))
-        assertEquals(listOf("5.1", "5.1(side)"), dtsPassthroughLayouts(6, hdMa = true))
-        assertEquals(listOf("7.1"), dtsPassthroughLayouts(8, hdMa = true))
-        // The DTS core carries at most 5.1; an eight-channel mask proves nothing for it.
-        assertEquals(emptyList<String>(), dtsPassthroughLayouts(8, hdMa = false))
-        assertEquals(emptyList<String>(), dtsPassthroughLayouts(2, hdMa = false))
-    }
-
-    @Test
     fun aPackagingBoundCodecIsClaimedOnlyToAServerThatReadsPackaging() {
         val limits = listOf(VideoDecoderLimit("h264", 1080), VideoDecoderLimit("mpeg4", 360))
         // A server that predates the field ignores it on `/decision` and
