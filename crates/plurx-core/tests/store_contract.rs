@@ -24006,11 +24006,17 @@ async fn fresh_index_files_follow_publication_and_settle_fenced() {
         // Settled once examined.
         let read = fresh(16).await;
         assert!(
-            store.settle_fragment_index_fresh(read[0]).await.unwrap(),
+            store
+                .settle_fragment_index_fresh(read[0])
+                .await
+                .expect("settle"),
             "{backend}: settle a"
         );
         assert!(
-            !store.settle_fragment_index_fresh(read[0]).await.unwrap(),
+            !store
+                .settle_fragment_index_fresh(read[0])
+                .await
+                .expect("settle"),
             "{backend}: settled once"
         );
         assert_eq!(
@@ -24027,7 +24033,10 @@ async fn fresh_index_files_follow_publication_and_settle_fenced() {
             .expect("b");
         assert_eq!(publish("/fresh/b.mkv", 11).await, b, "{backend}: same file");
         assert!(
-            !store.settle_fragment_index_fresh(before).await.unwrap(),
+            !store
+                .settle_fragment_index_fresh(before)
+                .await
+                .expect("settle"),
             "{backend}: a newer publication stays"
         );
         let after = fresh(16)
@@ -24037,7 +24046,10 @@ async fn fresh_index_files_follow_publication_and_settle_fenced() {
             .expect("b still fresh");
         assert!(after.revision > before.revision, "{backend}: revision rose");
         assert!(
-            store.settle_fragment_index_fresh(after).await.unwrap(),
+            store
+                .settle_fragment_index_fresh(after)
+                .await
+                .expect("settle"),
             "{backend}: settle the current one"
         );
 

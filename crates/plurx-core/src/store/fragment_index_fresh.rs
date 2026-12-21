@@ -142,28 +142,29 @@ mod tests {
         install_sqlite(&conn).expect("idempotent");
         let oldest = |conn: &rusqlite::Connection| -> Vec<(i64, i64)> {
             conn.prepare(OLDEST)
-                .unwrap()
+                .expect("prepare")
                 .query_map([16], |row| Ok((row.get(0)?, row.get(1)?)))
-                .unwrap()
+                .expect("query")
                 .collect::<Result<_, _>>()
-                .unwrap()
+                .expect("rows")
         };
         conn.execute_batch(
             "INSERT INTO files VALUES(2, 1, 200); INSERT INTO files VALUES(1, 1, 100);",
         )
-        .unwrap();
+        .expect("insert");
         assert_eq!(oldest(&conn), vec![(1, 1), (2, 1)]);
         // A write that is not a publication leaves the row alone.
         conn.execute("UPDATE files SET size = 9 WHERE id = 1", [])
-            .unwrap();
+            .expect("graft");
         assert_eq!(oldest(&conn), vec![(1, 1), (2, 1)]);
         // Published again in the same second: a settle read before it misses.
         conn.execute("UPDATE files SET scanned_at = 100 WHERE id = 1", [])
-            .unwrap();
-        assert_eq!(conn.execute(SETTLE, [1, 1]).unwrap(), 0);
-        assert_eq!(conn.execute(SETTLE, [1, 2]).unwrap(), 1);
+            .expect("republish");
+        assert_eq!(conn.execute(SETTLE, [1, 1]).expect("stale settle"), 0);
+        assert_eq!(conn.execute(SETTLE, [1, 2]).expect("settle"), 1);
         assert_eq!(oldest(&conn), vec![(2, 1)]);
-        conn.execute("DELETE FROM files WHERE id = 2", []).unwrap();
+        conn.execute("DELETE FROM files WHERE id = 2", [])
+            .expect("delete");
         assert!(oldest(&conn).is_empty());
     }
 }
