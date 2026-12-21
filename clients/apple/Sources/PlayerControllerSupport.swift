@@ -672,6 +672,27 @@ func executableQuality(_ quality: QualitySelection, candidates: [QualityCandidat
     return .auto
 }
 
+/// The standing Auto candidate, if the playback may still name it. A
+/// compatibility transcode withdraws one that is not an encoded route.
+func standingAutoCandidate(_ desired: QualityCandidate?, compatibilityTranscode: Bool) -> QualityCandidate? {
+    desired.flatMap { autoCandidatesFor([$0], compatibilityTranscode: compatibilityTranscode).first }
+}
+
+/// The quality every create and control exchange carries: the viewer's own
+/// choice first, then Auto, named by candidate only where the route protocol
+/// names candidates. No selection leaves the player naming a route the
+/// playback gave up, wherever its identity came from.
+func sessionQualitySelection(retained: QualitySelection?, selectedHeight: Int?, original: Bool,
+                             namesCandidates: Bool, desired: QualityCandidate?, installedId: String?,
+                             catalog: [QualityCandidate]?, compatibilityTranscode: Bool) -> QualitySelection {
+    let candidates = catalog.map { autoCandidatesFor($0, compatibilityTranscode: compatibilityTranscode) }
+    let chosen = retained ?? selectedHeight.map { .manual(height: $0) } ?? (original ? .original :
+        (namesCandidates ? autoControlQualitySelection(
+            desired: standingAutoCandidate(desired, compatibilityTranscode: compatibilityTranscode),
+            installedId: installedId, candidates: candidates) : .auto))
+    return executableQuality(chosen, candidates: candidates, compatibilityTranscode: compatibilityTranscode)
+}
+
 /// A settled or abandoned proposal leaves the installed Auto route in force.
 /// Sending unnamed Auto here asks the server to plan again from the source.
 func autoControlQualitySelection(desired: QualityCandidate?, installedId: String?,

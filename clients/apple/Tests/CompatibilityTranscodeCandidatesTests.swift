@@ -53,6 +53,38 @@ final class CompatibilityTranscodeCandidatesTests: XCTestCase {
                        .autoCandidate(height: 1_080, candidateId: encode1080.id))
     }
 
+    /// The selection the controller sends, composed as `playbackControlSelection`
+    /// composes it, from the state the field failure had: the raw catalog, the
+    /// remux row both desired and installed.
+    func testTheRescueSelectionIsPlainAutoWhateverStateNamedTheCopyRoute() {
+        func sent(retained: QualitySelection? = nil, desired: QualityCandidate?, installed: String?,
+                  rescue: Bool) -> QualitySelection {
+            sessionQualitySelection(retained: retained, selectedHeight: nil, original: false,
+                namesCandidates: true, desired: desired, installedId: installed,
+                catalog: catalog, compatibilityTranscode: rescue)
+        }
+        let copy = QualitySelection.autoCandidate(height: 2_160, candidateId: remux.id)
+        XCTAssertEqual(sent(desired: remux, installed: remux.id, rescue: false), copy)
+        XCTAssertEqual(sent(desired: remux, installed: remux.id, rescue: true), .auto)
+        XCTAssertEqual(sent(desired: nil, installed: remux.id, rescue: true), .auto)
+        XCTAssertEqual(sent(retained: copy, desired: nil, installed: nil, rescue: true), .auto,
+                       "a retained incumbent is narrowed like any other identity")
+        XCTAssertEqual(sent(desired: encode720, installed: remux.id, rescue: true),
+                       .autoCandidate(height: 720, candidateId: encode720.id))
+        XCTAssertEqual(sent(retained: .manual(height: 720), desired: remux, installed: remux.id, rescue: true),
+                       .manual(height: 720))
+    }
+
+    /// The candidate the create takes its height from, and the one the rescue
+    /// keeps standing: a copy route is withdrawn, an encoded one survives.
+    func testTheRescueWithdrawsAStandingCopyCandidate() {
+        XCTAssertEqual(standingAutoCandidate(remux, compatibilityTranscode: false), remux)
+        XCTAssertNil(standingAutoCandidate(remux, compatibilityTranscode: true))
+        XCTAssertNil(standingAutoCandidate(original, compatibilityTranscode: true))
+        XCTAssertEqual(standingAutoCandidate(encode1080, compatibilityTranscode: true), encode1080)
+        XCTAssertNil(standingAutoCandidate(nil, compatibilityTranscode: true))
+    }
+
     /// A selection built elsewhere (a retained incumbent, for one) passes the
     /// same rule on its way out of the controller.
     func testASelectionLeavingTheControllerIsNarrowedToExecutableRoutes() {

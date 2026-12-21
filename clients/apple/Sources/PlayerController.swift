@@ -87,11 +87,15 @@ final class PlayerController: ObservableObject {
             // The standing Auto candidate may name the bytes this device just
             // refused. `autoCatalog` drops the copy routes from here on; the
             // withdrawn candidate leaves the encoded route to the server.
-            if autoDesiredCandidate?.route != "encode" {
+            // A successor already staged for a copy route is given up too: left
+            // alone it could commit beside the rescue's own reopen.
+            if standingAutoCandidate(autoDesiredCandidate, compatibilityTranscode: true) == nil {
+                preparedReplacement.abandonWithoutFallback(.aborted)
                 autoDesiredCandidate = nil
                 autoPreparing = false
                 autoUpgradeSinceMs = nil
             }
+            autoBoundaryAttempt = nil
             autoBoundaryReplan.clear()
         }
         recipeRevision.change()
@@ -3857,7 +3861,8 @@ final class PlayerController: ObservableObject {
             if !attached, isCurrentLifecycle(lifecycle), player.currentItem === item, sessionId == nil {
                 decision = previous
                 decisionCaps = previousCaps
-                autoDesiredCandidate = candidate
+                autoDesiredCandidate = standingAutoCandidate(
+                    candidate, compatibilityTranscode: forceCompatibilityTranscode)
                 autoActiveCandidateId = active
                 autoRouteProtocol = policy
                 refused = !Task.isCancelled && !player.isExternalPlaybackActive &&
@@ -4754,9 +4759,9 @@ final class PlayerController: ObservableObject {
                     recipeRevision: autoRecipeRevision, destinationRevision: autoDestinationRevision,
                     transportRevision: autoTransportRevision, selection: envelopeSelection)
                 Self.applyNativeRoute(to: &body, target: presentationTarget, envelope: envelope,
-                    candidate: autoDesiredCandidate.flatMap {
-                        autoCandidatesFor([$0], compatibilityTranscode: forceCompatibilityTranscode).first
-                    }, selectedHeight: selectedHeight, original: selectedQualityIsOriginal)
+                    candidate: standingAutoCandidate(
+                        autoDesiredCandidate, compatibilityTranscode: forceCompatibilityTranscode),
+                    selectedHeight: selectedHeight, original: selectedQualityIsOriginal)
             }
             // The rung this open is stepping down *from*, read before the
             // successor overwrites it. Only a strictly lower answer proves the
@@ -10571,16 +10576,14 @@ extension PlayerController {
     }
 
     func playbackControlSelection() -> ClientSelection {
-        // No selection leaves this controller naming a route the playback gave up.
         Self.sessionControlSelection(
-            quality: executableQuality(
-                manualQualityRetention.retained?.incumbent ?? selectedHeight.map { .manual(height: $0) }
-                ?? (selectedQualityIsOriginal ? .original :
-                    (model?.displayAwareAuto == true &&
-                     model?.displayAwareAutoProtocol == "route-v1" && autoRouteProtocol == "route-v1"
-                        ? autoControlQualitySelection(desired: autoDesiredCandidate,
-                            installedId: autoActiveCandidateId, candidates: autoCatalog) : .auto)),
-                candidates: autoCatalog, compatibilityTranscode: forceCompatibilityTranscode),
+            quality: sessionQualitySelection(
+                retained: manualQualityRetention.retained?.incumbent, selectedHeight: selectedHeight,
+                original: selectedQualityIsOriginal,
+                namesCandidates: model?.displayAwareAuto == true &&
+                    model?.displayAwareAutoProtocol == "route-v1" && autoRouteProtocol == "route-v1",
+                desired: autoDesiredCandidate, installedId: autoActiveCandidateId,
+                catalog: decision?.qualityCandidates, compatibilityTranscode: forceCompatibilityTranscode),
             audio: selectedAudio, subtitleMode: playbackControlSubtitleMode(), subtitle: selectedSubtitle
         )
     }
