@@ -55,10 +55,11 @@ class AISubtitlePlaybackTest {
     }
 
     @Test fun aViewerWaitingForTheFirstCaptionPollsEverySecond() {
-        assertEquals(1_000L, aiCuePollMs("queued", 0, 600_000))
-        assertEquals(1_000L, aiCuePollMs("working", 600_000, 600_000))
-        assertEquals(2_000L, aiCuePollMs("working", 640_000, 600_000))
-        assertEquals(2_000L, aiCuePollMs("complete", 0, 600_000))
+        assertEquals(1_000L, aiCuePollMs("queued", null, 0, 600_000))
+        assertEquals(1_000L, aiCuePollMs("working", null, 600_000, 600_000))
+        assertEquals(2_000L, aiCuePollMs("working", null, 640_000, 600_000))
+        assertEquals(1_000L, aiCuePollMs("working", 620_000, 640_000, 600_000))
+        assertEquals(2_000L, aiCuePollMs("complete", null, 0, 600_000))
     }
 
     @Test fun transientRenewalStillReadsCuesAndASlowSeekWindowDoesNotPinThePlayhead() = runBlocking {

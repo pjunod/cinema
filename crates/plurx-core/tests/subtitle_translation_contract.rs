@@ -160,6 +160,9 @@ async fn ai_intent_pins_the_route_and_viewer_release_is_scoped_to_its_playback()
         stored_track_id: None,
         text_input_sha256: None,
         viewer_released: false,
+        preparation: None,
+        preparation_failed: None,
+        audio_fallback: None,
     };
     let reserved = store
         .ai_subtitle_intent(
@@ -227,6 +230,148 @@ async fn ai_intent_pins_the_route_and_viewer_release_is_scoped_to_its_playback()
         .expect("read remaining active viewers");
     assert_eq!(demands.len(), 1);
     assert_eq!(demands[0]["playback_id"], second);
+}
+#[tokio::test]
+async fn a_text_request_is_prepared_by_one_owner_counted_and_settled_durably() {
+    use plurx_core::store::ai_subtitles::{AudioFallback, Intent, IntentAccess, IntentRoute};
+    let (_dir, store, _) = fixture();
+    let TranslationAction::Create { source, .. } = create(1000).action else {
+        unreachable!()
+    };
+    let uuid = || uuid::Uuid::new_v4().to_string();
+    let now = 20_000;
+    let access = |now, access| store.ai_subtitle_intent(1, now, access);
+    let reserve = || {
+        access(
+            now,
+            IntentAccess::Reserve {
+                request_id: uuid(),
+                intent: Intent {
+                    id: uuid(),
+                    digest: "f".repeat(64),
+                    source: source.clone(),
+                    route: IntentRoute::Text,
+                    track_index: 2,
+                    language: Some("de".into()),
+                    speech_profile_id: None,
+                    playback_id: Some(uuid()),
+                    position_ms: 0,
+                    issued_at_ms: now,
+                    producer_id: None,
+                    stored_track_id: None,
+                    text_input_sha256: None,
+                    viewer_released: false,
+                    preparation: None,
+                    preparation_failed: None,
+                    audio_fallback: Some(AudioFallback {
+                        track_index: 1,
+                        speech_profile_id: "a".repeat(64),
+                    }),
+                },
+            },
+        )
+    };
+    let active = || store.ai_subtitle_active_work(1, None, now);
+    let first = reserve().await.expect("reserve").expect("first receipt");
+    let second = reserve().await.expect("reserve").expect("second receipt");
+    let third = reserve().await.expect("reserve").expect("third receipt");
+    assert_eq!(active().await.expect("active"), 3);
+
+    // One owner at a time, until its claim lapses.
+    let (one, other) = (uuid(), uuid());
+    let claim = |owner: &str, now| {
+        access(
+            now,
+            IntentAccess::PrepareText {
+                id: first.id.clone(),
+                owner: owner.into(),
+                until_ms: now + 1_000,
+            },
+        )
+    };
+    let owner = |receipt: Option<Intent>| {
+        receipt
+            .and_then(|receipt| receipt.preparation)
+            .expect("claimed receipt")
+            .owner
+    };
+    assert_eq!(owner(claim(&one, now).await.expect("claim")), one);
+    let held = claim(&other, now + 500)
+        .await
+        .expect("held")
+        .expect("receipt");
+    assert!(!held.needs_text_preparation(now + 500));
+    assert_eq!(owner(Some(held)), one);
+    assert_eq!(owner(claim(&one, now + 900).await.expect("renew")), one);
+    assert_eq!(
+        owner(claim(&other, now + 1_500).await.expect("renewed")),
+        one
+    );
+    assert_eq!(
+        owner(claim(&other, now + 1_900).await.expect("lapsed")),
+        other
+    );
+
+    // A viewer who leaves holds no place.
+    access(
+        now,
+        IntentAccess::ReleaseTextViewer {
+            id: first.id.clone(),
+            playback_id: first.playback_id.clone().expect("playback"),
+        },
+    )
+    .await
+    .expect("release");
+    assert_eq!(active().await.expect("active"), 2);
+
+    // A failure is final for every reader, and holds no place either.
+    let failed = access(
+        now,
+        IntentAccess::FailText {
+            id: second.id.clone(),
+            code: "subtitle_unavailable".into(),
+        },
+    )
+    .await
+    .expect("fail")
+    .expect("failed receipt");
+    assert_eq!(
+        failed.preparation_failed.as_deref(),
+        Some("subtitle_unavailable")
+    );
+    assert!(!failed.needs_text_preparation(now));
+    let unclaimed = access(
+        now,
+        IntentAccess::PrepareText {
+            id: second.id,
+            owner: uuid(),
+            until_ms: now + 1_000,
+        },
+    )
+    .await
+    .expect("claim a failed receipt")
+    .expect("receipt");
+    assert!(unclaimed.preparation.is_none());
+    assert_eq!(active().await.expect("active"), 1);
+
+    // An unusable subtitle leaves the request with its audio producer.
+    let producer_id = uuid();
+    let audio = access(
+        now,
+        IntentAccess::FallBackToAudio {
+            id: third.id,
+            producer_id: producer_id.clone(),
+        },
+    )
+    .await
+    .expect("fall back")
+    .expect("audio receipt");
+    assert_eq!(audio.route, IntentRoute::Audio);
+    assert_eq!(audio.track_index, 1);
+    assert_eq!(audio.language, None);
+    assert_eq!(audio.speech_profile_id, Some("a".repeat(64)));
+    assert_eq!(audio.producer_id, Some(producer_id));
+    assert_eq!(active().await.expect("active"), 0);
 }
 #[tokio::test]
 async fn durable_preparation_stop_and_exact_replay_never_resurrect_work() {

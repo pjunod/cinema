@@ -46,8 +46,8 @@ final class ProgressiveCaptionSession: ObservableObject {
     var waitForAIPoll: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     /// A viewer still waiting for a caption at the playhead asks every second,
     /// so a finished cue is not held back by the poll.
-    static func aiPollDelay(active: Bool, readyToMs: Int, position: Int) -> Duration {
-        active && readyToMs <= position ? .seconds(1) : .seconds(2)
+    static func aiPollDelay(active: Bool, readyFromMs: Int?, readyToMs: Int, position: Int) -> Duration {
+        active && !((readyFromMs ?? 0) <= position && readyToMs > position) ? .seconds(1) : .seconds(2)
     }
     var aiRoute: String? { aiOperation?.route }
     private(set) var aiPlaybackId: String?
@@ -288,7 +288,7 @@ final class ProgressiveCaptionSession: ObservableObject {
                                           startMs: cue.startMs, endMs: cue.endMs, text: cue.text)
                     }
                     delay = Self.aiPollDelay(active: result.state == "queued" || result.state == "working",
-                                             readyToMs: result.readyToMs, position: position)
+                                             readyFromMs: result.readyFromMs, readyToMs: result.readyToMs, position: position)
                     ranges = result.readyFromMs.map { [CaptionRange(startMs: $0, endMs: result.readyToMs)] } ?? []
                     publishWindow()
                     if result.state == "complete", let track = result.trackId, canOfferStored() {

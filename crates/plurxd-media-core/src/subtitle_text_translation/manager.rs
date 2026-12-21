@@ -478,19 +478,17 @@ fn next_slice(
     translated: &std::collections::BTreeMap<usize, text::TextCue>,
     playheads: &[i64],
 ) -> Vec<usize> {
-    let start = if playheads.is_empty() {
+    let playhead = if playheads.is_empty() {
         0
     } else {
-        let playhead = playheads[translated.len().div_ceil(SLICE_CUES) % playheads.len()];
-        cues.iter()
-            .position(|cue| cue.end_ms > playhead)
-            .unwrap_or(0)
+        playheads[translated.len().div_ceil(SLICE_CUES) % playheads.len()]
     };
-    (start..cues.len())
-        .chain(0..start)
+    // Judge each cue, not a starting index: a sign that stays up for most of
+    // the film ends after every playhead without marking where the viewer is.
+    let (ahead, behind): (Vec<_>, Vec<_>) = (0..cues.len())
         .filter(|index| !translated.contains_key(index))
-        .take(SLICE_CUES)
-        .collect()
+        .partition(|index| cues[*index].end_ms > playhead);
+    ahead.into_iter().chain(behind).take(SLICE_CUES).collect()
 }
 
 /// The request of each viewer waiting on this translation: where they are
@@ -815,6 +813,20 @@ mod tests {
             translated.extend(slice.into_iter().map(|index| (index, cues[index].clone())));
         }
         assert_eq!(firsts, vec![0, 40, 8, 48]);
+    }
+
+    #[test]
+    fn a_cue_that_stays_up_does_not_hold_the_work_at_its_start() {
+        let mut cues = (0..40).map(cue).collect::<Vec<_>>();
+        cues[1].end_ms = 400_000;
+        let mut translated = std::collections::BTreeMap::new();
+        let mut run = || {
+            let slice = next_slice(&cues, &translated, &[205_000]);
+            translated.extend(slice.iter().map(|index| (*index, cues[*index].clone())));
+            slice
+        };
+        assert_eq!(run(), vec![1, 20, 21, 22, 23, 24, 25, 26]);
+        assert_eq!(run(), (27..35).collect::<Vec<_>>());
     }
 
     #[test]

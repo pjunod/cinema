@@ -309,8 +309,11 @@ async function aiCaptionPoll(session){
 // A viewer still waiting for a caption here is asked for every second, so a
 // finished cue is not held back by the poll. Once captions cover the playhead
 // the window already reaches ahead of it, and the usual pace is enough.
+function aiCaptionCovers(result,position){
+  return (result.ready_from_ms??0)<=position&&result.ready_to_ms>position;
+}
 function aiCaptionPollDelay(result,position){
-  return result&&aiCaptionActive(result)&&!(result.ready_to_ms>position)?1000:2500;
+  return result&&aiCaptionActive(result)&&!aiCaptionCovers(result,position)?1000:2500;
 }
 async function aiCaptionPollWindow(session){
   clearTimeout(session.timer);
@@ -342,7 +345,7 @@ async function aiCaptionPollWindow(session){
     }
     const saved=result.state==="complete"&&(result.track_id||download&&result.track_index!=null);
     if(!download&&(!saved||result.cues?.length)){
-      session.status=result.ready_to_ms>pos?"Working":"Preparing…";
+      session.status=aiCaptionCovers(result,pos)?"Working":"Preparing…";
       delay=aiCaptionPollDelay(result,pos);
       aiCaptionCoverage(session,result);
       aiCaptionPaint(session,result.cues);

@@ -503,8 +503,6 @@ pub struct JobManager {
     /// Where the retired-engine reconciler resumes, and when it last ran.
     analysis_reconcile_cursor: tokio::sync::Mutex<String>,
     last_analysis_reconcile_ms: AtomicI64,
-    /// Engines reported lately, for retiring work of the ones that are gone.
-    recent_engines: std::sync::Mutex<crate::background_jobs::analysis_reconcile::RecentEngines>,
     /// High-frequency worker progress is deliberately node-local. Replicating
     /// every fragment would turn one long media read into sustained Raft load;
     /// the bounded peer Activity snapshot carries these rows to an ingress.
@@ -2454,7 +2452,6 @@ impl JobManager {
             peer_activity: None,
             analysis_reconcile_cursor: tokio::sync::Mutex::new(String::new()),
             last_analysis_reconcile_ms: AtomicI64::new(0),
-            recent_engines: Default::default(),
             analysis_progress: std::sync::Mutex::new(HashMap::new()),
             analysis_progress_epoch: AtomicU64::new(0),
             analysis_metrics: Arc::new(AnalysisRuntimeMetrics::default()),
@@ -2552,31 +2549,19 @@ impl JobManager {
         // node to move to, so they are cancelled and asked for again.
         let mut subtitles_retired = 0;
         if !own_targets_only {
-            if let Some(live) = crate::background_jobs::analysis_reconcile::live_engines_snapshot()
+            let recent = crate::background_jobs::analysis_reconcile::recent_engine_digests();
+            match self
+                .store
+                .retire_superseded_subtitle_sources(&recent, now)
+                .await
             {
-                let recent = self
-                    .recent_engines
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .observe(
-                        live.digests(),
-                        now,
-                        plurx_core::store::background_jobs_subtitle::SUPERSEDED_ENGINE_GRACE_MS,
-                    )
-                    .unwrap_or_default();
-                match self
-                    .store
-                    .retire_superseded_subtitle_sources(&recent, now)
-                    .await
-                {
-                    Ok(0) => {}
-                    Ok(count) => {
-                        subtitles_retired = count;
-                        tracing::info!(count, "retired subtitle extractions of an old engine");
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "retiring subtitle extractions of an old engine");
-                    }
+                Ok(0) => {}
+                Ok(count) => {
+                    subtitles_retired = count;
+                    tracing::info!(count, "retired subtitle extractions of an old engine");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "retiring subtitle extractions of an old engine");
                 }
             }
         }

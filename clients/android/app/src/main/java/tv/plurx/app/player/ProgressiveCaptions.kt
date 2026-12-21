@@ -298,8 +298,12 @@ internal suspend fun captionPollingLifecycle(current: () -> Boolean, read: suspe
 }
 
 /** A viewer still waiting for a caption at the playhead asks every second, so a finished cue is not held back. */
-internal fun aiCuePollMs(state: String, readyToMs: Long, positionMs: Long): Long =
-    if ((state == "queued" || state == "working") && readyToMs <= positionMs) 1_000 else 2_000
+/** Whether the finished cues include this position. After a seek they can all lie ahead of it. */
+internal fun aiCuesCover(readyFromMs: Long?, readyToMs: Long, positionMs: Long): Boolean =
+    (readyFromMs ?: 0L) <= positionMs && readyToMs > positionMs
+
+internal fun aiCuePollMs(state: String, readyFromMs: Long?, readyToMs: Long, positionMs: Long): Long =
+    if ((state == "queued" || state == "working") && !aiCuesCover(readyFromMs, readyToMs, positionMs)) 1_000 else 2_000
 
 /** Immutable segments stay inside a bounded source window. No whole-film cue list. */
 internal class CaptionWindow {
@@ -524,10 +528,10 @@ internal class ProgressiveCaptions(
                 if (!ownsAI(choice)) return
                 if (traversal == aiTraversal) {
                     if (finishAIIfTerminal(reply.state)) return
-                    pause = aiCuePollMs(reply.state, reply.ready_to_ms, at)
+                    pause = aiCuePollMs(reply.state, reply.ready_from_ms, reply.ready_to_ms, at)
                     if (reply.state != "complete" || reply.cues.isNotEmpty()) window.replaceAI(reply.cues)
                     status = if (reply.state == "complete") "Loading stored subtitles…"
-                        else if (reply.ready_to_ms > at) "Working" else "Preparing AI subtitles…"
+                        else if (aiCuesCover(reply.ready_from_ms, reply.ready_to_ms, at)) "Working" else "Preparing AI subtitles…"
                     reconcile()
                     if (reply.state == "complete" && reply.track_id != null && complete(choice, reply.track_id, null)) return
                 }

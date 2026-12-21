@@ -515,10 +515,11 @@ final class ProgressiveCaptionTests: XCTestCase {
     }
 
     func testAViewerWaitingForTheFirstCaptionPollsEverySecond() {
-        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: true, readyToMs: 0, position: 600_000), .seconds(1))
-        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: true, readyToMs: 600_000, position: 600_000), .seconds(1))
-        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: true, readyToMs: 640_000, position: 600_000), .seconds(2))
-        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: false, readyToMs: 0, position: 600_000), .seconds(2))
+        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: true, readyFromMs: nil, readyToMs: 0, position: 600_000), .seconds(1))
+        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: true, readyFromMs: nil, readyToMs: 600_000, position: 600_000), .seconds(1))
+        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: true, readyFromMs: nil, readyToMs: 640_000, position: 600_000), .seconds(2))
+        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: true, readyFromMs: 620_000, readyToMs: 640_000, position: 600_000), .seconds(1))
+        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: false, readyFromMs: nil, readyToMs: 0, position: 600_000), .seconds(2))
     }
 
     func testDownloadRouteHandsOffWithoutStartingAViewerLoop() async throws {
