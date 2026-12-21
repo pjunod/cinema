@@ -8058,7 +8058,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/native_fel.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 4
-"crates/plurxd-media-core/src/transcode/media_origin.rs" = 2
+# Source-clock fixtures synchronously reap three FFmpeg or FFprobe children.
+"crates/plurxd-media-core/src/transcode/media_origin.rs" = 5
 "crates/plurxd-media-core/src/transcode/source_actor/test_api.rs" = 2
 "crates/plurxd-media-core/src/transcode/source_preparation.rs" = 2
 "crates/plurxd-media-core/src/transcode/source_subtitles.rs" = 1
@@ -8347,7 +8348,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/transcode/manager/publication.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/retained_recovery_tests.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/start.rs" = 2
-"crates/plurxd-media-core/src/transcode/media_origin.rs" = 1
+# Source-clock fixtures synchronously reap three FFmpeg or FFprobe children.
+"crates/plurxd-media-core/src/transcode/media_origin.rs" = 4
 "crates/plurxd-media-core/src/transcode/producer/attempt_child.rs" = 1
 "crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs" = 1
 "crates/plurxd-media-core/src/transcode/rolling/flow.rs" = 2
