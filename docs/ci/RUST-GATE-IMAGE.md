@@ -20,14 +20,14 @@ registry.
    in the checkout and fails with the bump instructions when they differ.
 4. **Sizes Cargo from the container.** `scripts/ci-cargo-jobs --profile check`
    reads the job's own `cpu.max` and `memory.max` and sets
-   `CARGO_BUILD_JOBS`: up to 4 in 20 GiB, the point measured for the unit
-   archive build of the same split workspace
-   ([RUST-UNIT-ARCHIVE-VM.md](RUST-UNIT-ARCHIVE-VM.md)). Until 2026-12-21 the
-   gate ran one job, because concurrent Clippy drivers had exhausted a shared
-   carrier's memory; each gate now has a VM of its own. A step after the
-   build, failed or not, prints its jobs, peak memory, OOM kills and memory
-   stall time.
-   Full CI (`ci.yml`) still pins one job.
+   `CARGO_BUILD_JOBS`. Where the container has at least 90% of the machine's
+   memory, as in a leased VM, that is up to 4 jobs in 20 GiB, the point
+   measured for the unit archive build of the same split workspace
+   ([RUST-UNIT-ARCHIVE-VM.md](RUST-UNIT-ARCHIVE-VM.md)). On a runner that
+   shares its machine or slice it stays at one job per 12 GiB, so one:
+   concurrent Clippy drivers have exhausted a shared carrier's memory. A step
+   after the build, failed or not, prints its jobs, peak memory (page cache
+   included), OOM kills and memory stall time. Full CI (`ci.yml`) pins one job.
 5. **Type-checks once.** The fast gate runs `make fast-rust-gate`: format and
    spike-lock checks, one all-target Clippy pass with `-D warnings`, and the
    vendored hiqlite Clippy. It used to run `cargo check --all-targets` first

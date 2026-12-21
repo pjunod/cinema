@@ -276,12 +276,26 @@ class RustGateTests(unittest.TestCase):
                 (root / "memory.max").write_text(memory + "\n")
                 self.assertEqual(jobs.archive_jobs(root)[0], expected)
                 # The profile is the command line's, and every other caller's rule is untouched.
-                for argv, said in ((["--profile", "archive"], expected), (["--profile", "check"], expected),
-                                   ([], default)):
+                for argv, said in ((["--profile", "archive"], expected), ([], default)):
                     out, err = io.StringIO(), io.StringIO()
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                         self.assertEqual(jobs.main(["--cgroup", str(root), *argv]), 0)
                     self.assertEqual(out.getvalue(), f"CARGO_BUILD_JOBS={said}\n")
+        # The gates' profile takes the archive's counts only in a machine of its own.
+        check_cases = [
+            (str(20 * gib), f"MemTotal: {22 * 1024**2 - 500000} kB\n", 4),  # the leased VM
+            (str(20 * gib), f"MemTotal: {24 * 1024**2 - 500000} kB\n", 1),  # a slice shared with the runner
+            (str(20 * gib), f"MemTotal: {31 * 1024**2} kB\n", 1),           # a shared carrier
+            (str(20 * gib), "unreadable\n", 1),
+            (str(19 * gib), f"MemTotal: {20 * 1024**2} kB\n", 1),           # below the measured point
+        ]
+        for memory, meminfo, expected in check_cases:
+            with self.subTest(profile="check", meminfo=meminfo), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "cpu.max").write_text("400000 100000\n")
+                (root / "memory.max").write_text(memory + "\n")
+                (root / "meminfo").write_text(meminfo)
+                self.assertEqual(jobs.check_jobs(root, root / "meminfo")[0], expected)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "cpu.max").write_text("1600000 100000\n")
