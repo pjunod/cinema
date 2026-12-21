@@ -140,6 +140,10 @@ pub(crate) struct PlanningNamespaceExit {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PlanningNamespaceExitKind {
     PlanningPidNamespaceExtinctV1,
+    /// A rolling-copy graph whose original daemon exited after its scratch
+    /// was durably retired and closed but before the graph's final
+    /// settlement committed. See [`PlanningScope::RetiredRollingCopy`].
+    RollingCopyPidNamespaceExtinctV1,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +154,14 @@ pub(crate) enum PlanningScope {
     Probe,
     /// The companion M graph: daemon-resident metadata memory only.
     Metadata,
+    /// A rolling-copy graph: one fixed process root, its output task, its
+    /// source copies and one scratch member. The root, task and sources are
+    /// processes, descriptors and tasks of the original daemon's process
+    /// graph. The scratch is the only member that can outlive that graph, so
+    /// it qualifies only after its own journal fold reached RetiredClosed
+    /// with no directory, files, readers or jobs; the journal command checks
+    /// that against history before settling.
+    RetiredRollingCopy,
 }
 
 fn fixed_planning_root(plan: &super::super::PlannedMember) -> bool {
@@ -204,7 +216,16 @@ pub(crate) fn validate_planning_namespace_exit(
     manifest: &Manifest,
     record: &PlanningNamespaceExit,
 ) -> Result<PlanningScope, CustodyError> {
-    let scope = planning_namespace_scope(manifest)?;
+    let scope = match record.kind {
+        PlanningNamespaceExitKind::PlanningPidNamespaceExtinctV1 => {
+            planning_namespace_scope(manifest)?
+        }
+        PlanningNamespaceExitKind::RollingCopyPidNamespaceExtinctV1 => {
+            validate_manifest(manifest)?;
+            super::scratch::bootstrap::rolling_copy_scratch(manifest).ok_or_else(codec::invalid)?;
+            PlanningScope::RetiredRollingCopy
+        }
+    };
     if record.version != 1
         || record.owner_id != manifest.owner_id
         || record.graph_id != manifest.graph_id
@@ -289,7 +310,7 @@ pub(crate) fn decode_settlement(json: &str) -> Result<SettlementDocument, Custod
             }
             Ok(SettlementDocument::DirectDaemonExit(value))
         }
-        Some("planning_pid_namespace_extinct_v1") => {
+        Some("planning_pid_namespace_extinct_v1" | "rolling_copy_pid_namespace_extinct_v1") => {
             let value: PlanningNamespaceExit = codec::decode(json)?;
             if value.version != 1 {
                 return Err(codec::invalid());

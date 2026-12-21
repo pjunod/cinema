@@ -1836,6 +1836,18 @@ An unrecognized `present` value deserializes to `Unknown` and matches nothing
 rather than failing the whole document. Empty `containers` defaults to
 `mp4,webm,mov`; empty `audio` to `aac,mp3`.
 
+The body may also carry `"overrides": {"compatible_hdr_base": true}`, the same
+named override HLS create accepts ([PLAYBACK.md](PLAYBACK.md)). It is a
+per-title choice to play the HDR10-compatible base instead of Dolby Vision; for
+example, a hybrid's authored HDR10+ (`source.hdr10plus_authored`). It only
+lowers the plan. A copy or direct play that would keep Dolby Vision answers
+`preserve_dolby_vision: false`, `delivered_dynamic_range: "hdr10"` (or `"hlg"`)
+and the base's `delivered_hdr10plus`, and the server still picks the method. A
+plan that was not Dolby Vision, a transcode, a title without an
+HDR10-compatible base, or a remux on a node that cannot strip Dolby Vision is
+unchanged apart from a `reasons` note. `caps` stays the device's own report. The shared-title decision
+ignores the override.
+
 `progressive_hevc_sample_entries` is an additive, bounded progressive
 packaging constraint. Missing or `null` preserves legacy behavior; `[]`
 explicitly admits no progressive HEVC sample entry. A present list contains at
@@ -3778,7 +3790,12 @@ characters; `limit=` defaults to 25 and is echoed back clamped to `10..=100`;
 in.
 
 Each row carries, among others, `job_attempt_errors` — the code each charged
-attempt ended with, oldest first. That field exists because the terminal
+attempt ended with, oldest first. A row with an attached worker job takes it
+from the job; any other request row (one that failed before it resolved to a
+job, or an older generation) takes it from its own claims in
+`analysis_attempts`, the last claim at each attempt number, capped at the
+last 32. Uncharged waits are not listed; the detail view's `attempt_history`
+shows every claim. That field exists because the terminal
 `job_error_code` for an exhausted budget is always `attempt_limit`, which
 names no cause. Fragment-index rows may also include `index_diagnostic`,
 `index_retry_deadline_ms`, `effective_retry_at_ms`, and `terminal_reason`.
