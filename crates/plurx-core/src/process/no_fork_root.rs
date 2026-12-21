@@ -324,8 +324,8 @@ mod tests {
 
     #[test]
     fn the_numbers_match_this_target() {
-        assert_eq!(i64::from(arch::CLONE), i64::from(libc::SYS_clone));
-        assert_eq!(i64::from(arch::CLONE3), i64::from(libc::SYS_clone3));
+        assert_eq!(i64::from(arch::CLONE), libc::SYS_clone);
+        assert_eq!(i64::from(arch::CLONE3), libc::SYS_clone3);
         #[cfg(target_arch = "x86_64")]
         assert_eq!(
             arch::FORK_LIKE,
