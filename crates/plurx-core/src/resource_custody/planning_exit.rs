@@ -186,6 +186,7 @@ pub(super) fn recorded_owners(
 
 #[cfg(target_os = "linux")]
 pub(super) struct Claim {
+    pub(super) kind: codec_v2::PlanningNamespaceExitKind,
     pub(super) obligation: Uuid,
     pub(super) graph: Uuid,
     pub(super) prior_operation: Uuid,
@@ -225,7 +226,7 @@ pub(super) fn close_previous(
         .iter()
         .all(|scope| in_scope(&snapshot, *scope).is_empty())
     {
-        return Ok(snapshot);
+        return close_previous_retired_rolling_copies(storage, options, snapshot);
     }
     // The caller's image predates the current owner's registration.
     snapshot = transaction::snapshot(&storage.connection, &storage.witness)?;
@@ -269,6 +270,7 @@ pub(super) fn close_previous(
                 deadline: Instant::now() + std::time::Duration::from_secs(30),
                 command: Command::ClosePreviousPlanning {
                     claim: Claim {
+                        kind: codec_v2::PlanningNamespaceExitKind::PlanningPidNamespaceExtinctV1,
                         obligation,
                         graph: record.graph_id,
                         prior_operation: codec::uuid_from_bytes(&prior_operation)?,
@@ -290,7 +292,135 @@ pub(super) fn close_previous(
             snapshot = transaction::snapshot(&storage.connection, &storage.witness)?;
         }
     }
+    close_previous_retired_rolling_copies(storage, options, snapshot)
+}
+
+/// A rolling-copy graph whose scratch member's own fold already reached
+/// RetiredClosed with nothing left on disk, whose daemon then exited before
+/// the graph's final settlement committed. Copy close commits those two steps
+/// separately, so any daemon exit between them (a restart, redeploy or crash)
+/// leaves exactly this state. Every other member is process-local to the
+/// original daemon's PID namespace, so a proven init exit closes them; the
+/// journal command re-derives the scratch fold before it settles.
+#[cfg(target_os = "linux")]
+fn close_previous_retired_rolling_copies(
+    storage: &mut storage::Storage,
+    options: &OpenOptions,
+    snapshot: RecoverySnapshot,
+) -> Result<RecoverySnapshot, CustodyError> {
+    let candidates: Vec<Uuid> = snapshot
+        .obligations
+        .iter()
+        .filter(|record| {
+            record.phase != Phase::Settled
+                && record.trial_group_id.is_none()
+                && record.owner_id != options.owner.owner_id
+                && retired_rolling_copy_candidate(record, &snapshot)
+        })
+        .map(|record| record.obligation_id)
+        .collect();
+    if candidates.is_empty() {
+        return Ok(snapshot);
+    }
+    // The caller's image may predate the current owner's registration.
+    let mut snapshot = transaction::snapshot(&storage.connection, &storage.witness)?;
+    for obligation in candidates {
+        let Some(record) = snapshot
+            .obligations
+            .iter()
+            .find(|r| r.obligation_id == obligation && r.phase != Phase::Settled)
+        else {
+            continue;
+        };
+        let Ok(proof) = recovery::prove_previous_namespace_extinction(
+            options,
+            &storage.connection,
+            &snapshot,
+            record.owner_id,
+        ) else {
+            // Unproven: this one graph stays charged and held. It never
+            // blocks other closures or the daemon's startup.
+            continue;
+        };
+        let prior_operation: Vec<u8> = storage.connection.query_row(
+            "SELECT last_operation_id FROM obligations WHERE obligation_id=?1",
+            [obligation.as_bytes()],
+            |row| row.get(0),
+        )?;
+        let operation = QueuedOperation {
+            id: Uuid::new_v4(),
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+            command: Command::ClosePreviousPlanning {
+                claim: Claim {
+                    kind: codec_v2::PlanningNamespaceExitKind::RollingCopyPidNamespaceExtinctV1,
+                    obligation,
+                    graph: record.graph_id,
+                    prior_operation: codec::uuid_from_bytes(&prior_operation)?,
+                    prior_sequence: record.sequence,
+                },
+                proof,
+            },
+        };
+        let OperationResult::Changed(ack) =
+            transaction::execute(storage, &operation, options.owner.owner_id)?
+        else {
+            return Err(codec::invalid());
+        };
+        if ack.obligation_id != obligation || ack.phase != Phase::Settled {
+            return Err(codec::invalid());
+        }
+        snapshot = transaction::snapshot(&storage.connection, &storage.witness)?;
+    }
     Ok(snapshot)
+}
+
+/// Snapshot pre-filter only; the journal command re-checks everything,
+/// including the scratch fold from original history.
+#[cfg(target_os = "linux")]
+fn retired_rolling_copy_candidate(record: &ObligationRecord, snapshot: &RecoverySnapshot) -> bool {
+    let ObligationInventory::TypedV2 { manifest, members } = &record.inventory else {
+        return false;
+    };
+    let Some(owner) = snapshot
+        .owners
+        .iter()
+        .find(|owner| owner.owner_id == record.owner_id)
+    else {
+        return false;
+    };
+    if snapshot
+        .recovered_r_holders
+        .iter()
+        .any(|holder| holder.obligation_id == record.obligation_id)
+        || snapshot
+            .recovered_s_holders
+            .iter()
+            .any(|holder| holder.obligation_id == record.obligation_id)
+        || snapshot
+            .retained_assets
+            .iter()
+            .any(|asset| asset.obligation_id == record.obligation_id)
+        || recovery::rolling_copy_local_output(
+            manifest,
+            owner,
+            record.graph_id,
+            snapshot.installation_id,
+        )
+        .is_none()
+    {
+        return false;
+    }
+    let Some((scratch, _)) =
+        codec_v2::scratch::bootstrap::rolling_copy_scratch(manifest)
+    else {
+        return false;
+    };
+    members.iter().any(|member| {
+        member.envelope.planned.member_id() == scratch.uuid()
+            && matches!(&member.envelope.observed,
+                Some(codec_v2::Observed::ScratchAssetsV3 { state })
+                if transaction::scratch_retired_closed(state))
+    })
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ use crate::resource_custody::codec_v2 as v2;
 use crate::resource_custody::planning_exit::{previous_init_exited, registration_rank};
 
 fn request_fingerprint(
+    kind: &v2::PlanningNamespaceExitKind,
     obligation: Uuid,
     graph: Uuid,
     owner: Uuid,
@@ -14,11 +15,78 @@ fn request_fingerprint(
     prior_operation: Uuid,
     prior_sequence: i64,
 ) -> serde_json::Value {
-    serde_json::json!({"close_previous_planning_v1": {
+    let body = serde_json::json!({
         "obligation": obligation, "graph": graph, "owner": owner,
         "witness": witness, "closing_owner": closing_owner,
         "prior_operation": prior_operation, "prior_sequence": prior_sequence,
-    }})
+    });
+    match kind {
+        v2::PlanningNamespaceExitKind::PlanningPidNamespaceExtinctV1 => {
+            serde_json::json!({ "close_previous_planning_v1": body })
+        }
+        v2::PlanningNamespaceExitKind::RollingCopyPidNamespaceExtinctV1 => {
+            serde_json::json!({ "close_previous_rolling_copy_v1": body })
+        }
+    }
+}
+
+/// The scratch member reached its terminal state: retired, closed and empty,
+/// with no bootstrap directory in flight.
+pub(in crate::resource_custody) fn scratch_retired_closed(
+    state: &v2::scratch::bootstrap::ScratchStateV3,
+) -> bool {
+    state.asset.lifecycle == v2::scratch::ScratchLifecycleV1::RetiredClosed
+        && state.asset.directory.is_none()
+        && state.asset.totals == v2::scratch::AssetTotalsV1::default()
+        && state.bootstrap.phase == v2::scratch::bootstrap::BootstrapPhase::Closed
+        && state.bootstrap.current.is_none()
+        && state.bootstrap.parent.is_none()
+        && state.bootstrap.possible_child.is_none()
+        && !state.bootstrap.retained_parent_synced
+}
+
+#[cfg(target_os = "linux")]
+fn rolling_copy_scratch_state<'a>(
+    manifest: &'a v2::Manifest,
+    members: &'a [TypedMemberRecord],
+) -> Result<
+    (
+        v2::Id,
+        &'a v2::scratch::bootstrap::ScratchPlanV3,
+        &'a v2::scratch::bootstrap::ScratchStateV3,
+    ),
+    CustodyError,
+> {
+    let (member, plan) =
+        v2::scratch::bootstrap::rolling_copy_scratch(manifest).ok_or_else(codec::invalid)?;
+    let state = members
+        .iter()
+        .find(|record| record.envelope.planned.member_id() == member.uuid())
+        .and_then(|record| match &record.envelope.observed {
+            Some(v2::Observed::ScratchAssetsV3 { state }) => Some(state),
+            _ => None,
+        })
+        .ok_or_else(codec::invalid)?;
+    Ok((member, plan, state))
+}
+
+/// Rebuild the scratch member from its original journal operations, not from
+/// the envelope projection, and require the terminal empty state.
+#[cfg(target_os = "linux")]
+fn require_retired_scratch(
+    connection: &Connection,
+    obligation: Uuid,
+    graph: Uuid,
+    manifest: &v2::Manifest,
+    members: &[TypedMemberRecord],
+) -> Result<(), CustodyError> {
+    let (member, plan, state) = rolling_copy_scratch_state(manifest, members)?;
+    let fold = scratch::bootstrap::restore(connection, obligation, graph, member, plan, Some(state))?;
+    let closed = fold.state();
+    if closed != *state || !scratch_retired_closed(&closed) || !fold.files().is_empty() {
+        return Err(codec::invalid());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -27,6 +95,7 @@ pub(super) fn fingerprint(
     proof: &crate::resource_custody::recovery::PositivePreviousNamespaceExtinction,
 ) -> serde_json::Value {
     request_fingerprint(
+        &claim.kind,
         claim.obligation,
         claim.graph,
         proof.owner_id(),
@@ -44,6 +113,23 @@ pub(super) fn validate_audit(
     audit: &v2::PlanningNamespaceExit,
 ) -> Result<(), CustodyError> {
     v2::validate_planning_namespace_exit(manifest, audit)?;
+    if audit.kind == v2::PlanningNamespaceExitKind::RollingCopyPidNamespaceExtinctV1 {
+        // The close re-derived the scratch fold before committing; history
+        // keeps that terminal envelope beside the closed members.
+        let (member, _) =
+            v2::scratch::bootstrap::rolling_copy_scratch(manifest).ok_or_else(codec::invalid)?;
+        let json: String = connection.query_row(
+            "SELECT identity_json FROM members WHERE obligation_id=?1 AND member_id=?2",
+            params![obligation.as_bytes(), member.uuid().as_bytes()],
+            |row| row.get(0),
+        )?;
+        let envelope: v2::Envelope = codec::decode(&json)?;
+        if !matches!(&envelope.observed,
+            Some(v2::Observed::ScratchAssetsV3 { state }) if scratch_retired_closed(state))
+        {
+            return Err(codec::invalid());
+        }
+    }
     let old = super::direct_exit::owner_for_audit(connection, audit.owner_id.uuid())?;
     let witness = super::direct_exit::owner_for_audit(connection, audit.witness_owner_id.uuid())?;
     let closing = super::direct_exit::owner_for_audit(connection, audit.closing_owner_id.uuid())?;
@@ -80,6 +166,7 @@ pub(super) fn validate_audit(
     // The close's immutable request fingerprint must describe this exact
     // original head and witness. Edited audit fields cannot match history.
     let expected = request_fingerprint(
+        &audit.kind,
         obligation,
         graph,
         old.owner_id,
@@ -140,9 +227,31 @@ pub(super) fn close(
     let ObligationInventory::TypedV2 { manifest, members } = &record.inventory else {
         return Err(codec::invalid());
     };
+    if claim.kind == v2::PlanningNamespaceExitKind::RollingCopyPidNamespaceExtinctV1 {
+        let old_owner = recovered
+            .owners
+            .iter()
+            .find(|owner| owner.owner_id == record.owner_id)
+            .ok_or_else(codec::invalid)?;
+        if recovered
+            .retained_assets
+            .iter()
+            .any(|asset| asset.obligation_id == claim.obligation)
+            || crate::resource_custody::recovery::rolling_copy_local_output(
+                manifest,
+                old_owner,
+                record.graph_id,
+                recovered.installation_id,
+            )
+            .is_none()
+        {
+            return Err(codec::invalid());
+        }
+        require_retired_scratch(tx, claim.obligation, graph, manifest, members)?;
+    }
     let audit = v2::PlanningNamespaceExit {
         version: 1,
-        kind: v2::PlanningNamespaceExitKind::PlanningPidNamespaceExtinctV1,
+        kind: claim.kind.clone(),
         owner_id: manifest.owner_id,
         graph_id: manifest.graph_id,
         operation_id: v2::Id::new(operation)?,
