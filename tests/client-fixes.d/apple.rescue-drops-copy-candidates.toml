@@ -1,8 +1,8 @@
 # The compatibility rescue asked for a transcode while still naming the direct-play decision's remux candidate; the server refuses that create with 409 and the rescue would never play.
 [[fixes]]
 id = "apple.rescue-drops-copy-candidates"
-commits = ["8606cc0cc08d7eac3dfda2c595a4c25ef63ea435"]
+commits = ["8606cc0cc08d7eac3dfda2c595a4c25ef63ea435", "0d031bc0b91219aa09572d701693886fc8f5da36"]
 source = "clients/apple/Sources/PlayerControllerSupport.swift"
-source_anchor = "func executableQuality(_ quality: QualitySelection, candidates: [QualityCandidate]?,"
+source_anchor = "func sessionQualitySelection(retained: QualitySelection?, selectedHeight: Int?, original: Bool,"
 test = "clients/apple/Tests/CompatibilityTranscodeCandidatesTests.swift"
-test_anchor = "func testARescueCreateNeverNamesACopyRouteCandidate() {"
+test_anchor = "func testTheRescueSelectionIsPlainAutoWhateverStateNamedTheCopyRoute() {"
