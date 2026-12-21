@@ -597,29 +597,33 @@ impl OwnedContainedChild {
 /// process. Unavailable or rejected syscalls leave the trusted route selected
 /// before any factory/domain ownership is acquired.
 pub(crate) fn finite_native_startup_available() -> io::Result<()> {
-    let clone3 =
-        unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0usize) };
-    let clone3_errno = if clone3 == -1 {
-        io::Error::last_os_error().raw_os_error()
-    } else {
-        None
-    };
     finite_native_startup_verdict(
         cfg!(target_arch = "x86_64"),
         unsafe { libc::geteuid() },
-        sandbox::available_abi(),
-        clone3_errno,
+        sandbox::available_abi,
+        || {
+            let status = unsafe {
+                libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0usize)
+            };
+            if status == -1 {
+                io::Error::last_os_error().raw_os_error()
+            } else {
+                None
+            }
+        },
     )
 }
 
-/// The rule behind [`finite_native_startup_available`], over observed facts.
+/// The rule behind [`finite_native_startup_available`]. Each probe runs only
+/// once every earlier requirement holds, so a refused host is not asked for
+/// syscalls it may forbid.
 /// The kernel answers EINVAL to the empty clone3 request when the syscall is
 /// usable; a container seccomp profile that blocks it answers ENOSYS.
 fn finite_native_startup_verdict(
     x86_64: bool,
     euid: libc::uid_t,
-    landlock_abi: libc::c_long,
-    clone3_errno: Option<i32>,
+    landlock_abi: impl FnOnce() -> libc::c_long,
+    clone3_errno: impl FnOnce() -> Option<i32>,
 ) -> io::Result<()> {
     if !x86_64 {
         return Err(io::Error::other("native containment supports x86_64 only"));
@@ -629,13 +633,19 @@ fn finite_native_startup_verdict(
             "native containment requires a daemon that does not run as root",
         ));
     }
+    let landlock_abi = landlock_abi();
+    if landlock_abi < 0 {
+        return Err(io::Error::other(
+            "native containment requires Landlock, which is unavailable here",
+        ));
+    }
     if landlock_abi < sandbox::MIN_ABI {
         return Err(io::Error::other(format!(
             "native containment requires Landlock ABI {}, this kernel offers {landlock_abi}",
             sandbox::MIN_ABI
         )));
     }
-    match clone3_errno {
+    match clone3_errno() {
         Some(libc::EINVAL) => Ok(()),
         Some(errno) => Err(io::Error::other(format!(
             "clone3 is unavailable, a container seccomp profile may block it: {}",
@@ -1007,7 +1017,9 @@ mod tests {
     #[test]
     fn startup_refusal_names_the_missing_native_facility() {
         let abi = sandbox::MIN_ABI;
-        let verdict = finite_native_startup_verdict;
+        let verdict = |x86_64, euid, abi, errno| {
+            finite_native_startup_verdict(x86_64, euid, || abi, || errno)
+        };
         assert!(verdict(true, 1000, abi, Some(libc::EINVAL)).is_ok());
         for (refused, named) in [
             (verdict(false, 1000, abi, Some(libc::EINVAL)), "x86_64"),
@@ -1016,6 +1028,10 @@ mod tests {
                 verdict(true, 1000, abi - 1, Some(libc::EINVAL)),
                 "Landlock ABI",
             ),
+            (
+                verdict(true, 1000, -1, Some(libc::EINVAL)),
+                "Landlock, which is unavailable",
+            ),
             // Docker's default seccomp profile.
             (verdict(true, 1000, abi, Some(libc::ENOSYS)), "seccomp"),
             (verdict(true, 1000, abi, None), "empty request"),
@@ -1023,6 +1039,16 @@ mod tests {
             let message = refused.unwrap_err().to_string();
             assert!(message.contains(named), "{message:?} should name {named:?}");
         }
+    }
+
+    #[test]
+    fn a_refused_startup_runs_no_later_probe() {
+        let no_landlock = || -> libc::c_long { panic!("Landlock probed after a refusal") };
+        let no_clone3 = || -> Option<i32> { panic!("clone3 probed after a refusal") };
+        assert!(finite_native_startup_verdict(false, 1000, no_landlock, no_clone3).is_err());
+        assert!(finite_native_startup_verdict(true, 0, no_landlock, no_clone3).is_err());
+        let old = || sandbox::MIN_ABI - 1;
+        assert!(finite_native_startup_verdict(true, 1000, old, no_clone3).is_err());
     }
 
     #[test]

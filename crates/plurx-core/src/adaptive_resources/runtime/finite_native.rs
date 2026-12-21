@@ -149,7 +149,7 @@ impl NodeResourceRuntime {
         });
         let candidate_path = candidate.clone();
         let inspected = candidate
-            .ok_or_else(|| std::io::Error::other("the daemon's own cgroup v2 path is unreadable"))
+            .ok_or_else(|| std::io::Error::other("the daemon has no usable cgroup v2 membership"))
             .and_then(|path| {
                 crate::process::contained_launch::finite_native_startup_available()?;
                 let (identity, limits) = NativeDomainRoot::probe_finite_startup(&path)?;
