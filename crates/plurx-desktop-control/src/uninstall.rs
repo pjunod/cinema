@@ -30,6 +30,11 @@ pub fn uninstall(i: &InstallationV1, record: &Path) -> Result<ControlResultV1> {
     }
     controller::require_owner(i)?;
     let home = home_for(i.owner_uid)?;
+    // A daemon running under an unfinished restart or upgrade needs that
+    // journal settled before it can be stopped through its own.
+    if supervisor::observe(i)?.process.is_some() {
+        crate::native::settle_unfinished(i)?;
+    }
     let store = TransactionStore::locked(i)?;
     stop(i, &store)?;
     let mut removed = Vec::new();

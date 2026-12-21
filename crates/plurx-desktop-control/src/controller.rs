@@ -772,29 +772,9 @@ pub fn recover(i: &InstallationV1, id: &str) -> Result<()> {
     let store = TransactionStore::locked(i)?;
     let mut j = store.recovery_target(i, id)?;
     if j.phase == Phase::ShutdownCommitted {
-        if i.current_version != j.old_version {
-            return Err(Error::new(
-                ErrorCode::RecoveryRequired,
-                "old binary identity changed; explicit repair required",
-            ));
-        }
-        let retained: InstallationV1 = store.dir(id)?.json("installation-before.json")?;
-        retained.validate()?;
-        if retained.installation_id != i.installation_id
-            || retained.current_commit != i.current_commit
-            || retained.current_version != j.old_version
-            || retained.owner_uid != i.owner_uid
-            || retained.service_uid != i.service_uid
-        {
-            return Err(Error::new(
-                ErrorCode::RecoveryRequired,
-                "retained installation identity changed; explicit repair required",
-            ));
-        }
+        transaction::verify_unchanged(i, &store, &j)?;
         transaction::revalidate_policy(i, &j)?;
-        let receipt: ShutdownReceiptV1 = i
-            .receipt_dir()?
-            .json(&format!("{}.json", j.transaction_id))?;
+        let receipt = transaction::shutdown_receipt(i, &j)?;
         let expected = j.process.as_ref().ok_or_else(|| {
             Error::new(
                 ErrorCode::UnsafeShutdown,
@@ -823,8 +803,12 @@ pub fn recover(i: &InstallationV1, id: &str) -> Result<()> {
             transaction::revalidate_policy(i, &j)?;
             if i.current_version != j.old_version { return Err(Error::new(ErrorCode::RecoveryRequired, "old binary identity changed; explicit repair required")); }
             j.transition(Phase::Restoring)?;
-            if j.initial_running && j.operation != Operation::Stop { authorize_start(&store, &mut j)?; supervisor::start(i)?; wait_ready(i, &j, None)?; }
-            j.transition(Phase::Committed)?; j.start_permit_expires = None; store.save(&j)
+            restart_unchanged(i, &store, &mut j)
+        }
+        Phase::Restoring if transaction::restores_unchanged(i, &j) => {
+            transaction::verify_unchanged(i, &store, &j)?;
+            transaction::revalidate_policy(i, &j)?;
+            restart_unchanged(i, &store, &mut j)
         }
         Phase::Restoring if i.method == InstallMethod::MacosNative && j.operation == Operation::Upgrade => {
             let result = restore_promoted_native(i, &store, &mut j);
@@ -846,6 +830,30 @@ pub fn recover(i: &InstallationV1, id: &str) -> Result<()> {
         }
         _ => Err(Error::new(ErrorCode::RecoveryRequired, format!("transaction at {:?} requires explicit exact package/closure repair and identity verification; no forced stop or automatic DB/Raft restore", j.phase))),
     }
+}
+
+/// Finish a restoration that changed no files: start the daemon if it was
+/// meant to run and is not already up, then commit once it is ready.
+fn restart_unchanged(
+    i: &InstallationV1,
+    store: &TransactionStore,
+    j: &mut JournalV1,
+) -> Result<()> {
+    let result = (|| {
+        if j.initial_running && j.operation != Operation::Stop {
+            authorize_start(store, j)?;
+            supervisor::request_start(i)?;
+            wait_ready(i, j, None)?;
+        }
+        j.transition(Phase::Committed)?;
+        j.start_permit_expires = None;
+        j.detail = None;
+        store.save(j)
+    })();
+    if let Err(error) = &result {
+        record_failure(store, j, error)?;
+    }
+    result
 }
 
 fn restore_promoted_native(

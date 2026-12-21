@@ -37,7 +37,16 @@ impl BoundDaemon {
             .ok_or_else(|| Error::new(ErrorCode::InvalidInstallation, "socket parent"))?;
         // Ancestor protection is independent of the record. No desktop-writable Linux socket parent.
         crate::secure_fs::open_dir(parent, i.service_uid)?;
-        let m = std::fs::symlink_metadata(&i.paths.socket)?;
+        let m = std::fs::symlink_metadata(&i.paths.socket).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "the daemon is running but has not opened its control socket yet; it is still starting, so wait for it and retry",
+                )
+            } else {
+                e.into()
+            }
+        })?;
         if !m.file_type().is_socket()
             || m.uid() != i.service_uid
             || (cfg!(target_os = "macos") && m.mode() & 0o077 != 0)
