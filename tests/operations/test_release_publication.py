@@ -324,6 +324,8 @@ class ReleasePublicationContractCase(unittest.TestCase):
             step = re.split(r"\n(?:      - |  \S)", step, maxsplit=1)[0]
             name = re.search(r"(?m)^          name: (\S.*)$", step).group(1)
             days = re.search(r"(?m)^          retention-days: (\d+)$", step)
+            if days is None:
+                self.assertNotIn("retention-days:", step, name)
             retained[name] = int(days.group(1)) if days else None
         self.assertIn("release-image-digest-${{ matrix.arch }}", retained)
         self.assertIn("verified-release-index-${{ matrix.arch }}", retained)
@@ -331,6 +333,18 @@ class ReleasePublicationContractCase(unittest.TestCase):
             with self.subTest(artifact=name):
                 # No value means the forge's default (90 days unless set).
                 self.assertTrue(days is None or days >= 2, days)
+
+    def test_alias_job_never_starts_an_emulated_image(self):
+        # plurxd cannot start under QEMU, so an existing alias whose arm64
+        # image was started on the X64 alias runner could never be advanced.
+        publish = WORKFLOW.read_text(encoding="utf-8").split("\n  publish:\n", 1)[1]
+        self.assertIn("runs-on: [self-hosted, Linux, X64, ", publish)
+        self.assertEqual(publish.count("scripts/container-smoke"), 1)
+        self.assertRegex(
+            publish,
+            r'if \[ "\$arch" = amd64 \]; then\n'
+            r' +scripts/container-smoke "\$image_ref" >&2\n +fi\n',
+        )
 
     def test_release_aliases_advance_monotonically(self):
         self.assertEqual(alias_action("minor", "0.2.7", None), "advance")
