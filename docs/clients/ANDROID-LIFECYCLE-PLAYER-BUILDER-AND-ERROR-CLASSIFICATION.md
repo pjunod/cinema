@@ -317,11 +317,9 @@ Policy, each rule with its reason:
     open still failing 500 ms after the report, with no track opened and no
     attempt begun since (`openStillFailing`), is handed to this same ladder
     as `ERROR_CODE_AUDIO_TRACK_INIT_FAILED`, tunnelled or not.
-  - None of this ran before 2026-12-20: the sink listener wrapper in
-    `PreparedFrameRenderersFactory` was a Kotlin `by` delegation, which
-    forwards only abstract members, and dropped the eight notices Media3
-    declares as Java default methods (track opened, sink error, position
-    advancing, …). `forwardingSinkListener` writes all twelve out.
+  - The notices this rests on reach the app through `forwardingSinkListener`,
+    which writes out all twelve; a Kotlin `by` delegation drops the eight
+    that Media3 declares as Java default methods.
   - A refusal lasts for the playback and is proved only when the untunnelled
     reopen itself moves the playhead. Any other playback attempt in between
     (`beginPlaybackAttempt`: a stall reopen, a lower rung, a seek, a
@@ -340,10 +338,9 @@ Policy, each rule with its reason:
   - Media3 failing the playback takes a reported open over (`playbackFailed`
     in `onPlayerError`), so the wait never answers a failure the ladder has
     already answered with a route check, a rescue or a stop.
-  - No device name is read. Seen on one Android 14 television box on
-    2026-12-21: 5.1 AAC refused tunnelled, played untunnelled, and the
-    refusal was remembered; E-AC-3 played tunnelled. TrueHD passthrough on
-    that box hangs its audio service, which no retry here can cure.
+  - No device name is read. Seen on one Android 14 television box
+    (2026-12-21); TrueHD passthrough hangs its audio service, which no
+    retry here can cure.
 - Otherwise `InitFailed` / `OffloadInitFailed` with `!transcodeRescueAlreadyUsed`
   → `TranscodeRescue`: the existing `compatibilityTranscodeUsed` budget, the
   existing path. `WriteFailed` after playback was established with the route
