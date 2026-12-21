@@ -38,17 +38,20 @@ single-track source does. The access units tell them apart: a layer that
 carries the other one inside it (NAL type 63) is refused.
 
 **Seek.** A demuxer seek positions one stream. It can drop the other's packets
-before that point, even in the same cluster. So no seek point is trusted. Each
+before that point, even in the same cluster, and in a transport stream it goes
+by decode time and lands on any packet. So no seek point is trusted. Each
 candidate is read forward until both layers have shown a random-access picture
-at or before the target, and one that has not is replaced by an earlier one.
-The base's cue is tried first, then the enhancement's. A candidate outside the
-look-back (30 s) is dropped, because a track without cues can send its seek to
-the start of the file. Each decoder then starts at its own random-access
-picture, and pictures before the later of the two are preroll.
+at or before the target and inside the look-back (30 s). One that has not is
+replaced by an earlier one, each time twice as far back. The base's cue is
+tried first, then the enhancement's. A position more than another look-back too
+early is dropped, because a track without cues can send its seek to the start
+of the file. One packet budget covers the whole seek. Each decoder then starts
+at its own random-access picture, and pictures before the later of the two are
+preroll.
 
-A transport stream has no index, and a seek to a time at its beginning can
-land behind the first keyframes. When every cue candidate has failed, the start
-of the file is tried too. The look-back bounds it like any other.
+**Damage.** A packet the demuxer marks as damaged is refused, because the
+decoder conceals the loss. A refusal holds until the next seek. A pair that
+was complete before it is still returned.
 
 **Reserved bits.** Some transport streams, FATE's among them, set the bits
 behind the compatibility ID to ones. libavformat reads two of them as a
@@ -58,8 +61,9 @@ reading before it opens the decoder.
 
 **Pairing.** Heads must have equal presentation times and durations. Times
 must also rise in each decoder's output order. While neither layer resets its
-picture order, both must advance by the same count, which catches a layer that
-lost a picture and had its times closed up. Exactly one picture of a pair
+picture order, both must advance by the same count. That catches a layer that
+lost a picture and had its times closed up, if the reader decodes across the
+gap and no keyframe resets the order there. Exactly one picture of a pair
 carries the RPU, and an RPU the decoder rejected is refused as that. Anything
 else is refused. No picture goes out alone.
 
@@ -81,7 +85,8 @@ picture, and its RPU identifies its place in a cycle of six.
   also replaces one in flight. Eight run in a fresh process.
 - The same holds with the EL as the first track, the RPU on the BL, one
   cluster, no cues, cues for the BL only, and MP4 with a track reference.
-- And for a transport stream at every picture's time, from its first keyframe on.
+- And for a transport stream at every picture's time, from its first keyframe on,
+  and at chosen times when the start of the file is out of reach.
   FFmpeg's muxer leaves out the Dolby Vision descriptor, so the test adds it to
   the program map, with the bits behind the compatibility ID as zeros and as
   ones.
@@ -97,8 +102,15 @@ picture, and its RPU identifies its place in a cycle of six.
   The test skips there. Timestamp wraps and 192-byte packets are not tested.
 - A packet without a presentation time is refused. FATE's `dovi-p7.ts` ends with
   one in each layer, so its last pictures are never returned.
-- A whole-track shift of the EL by a constant number of pictures. The
-  container's times are the only claim there, and the reader believes them.
+- A shift of the EL by a constant number of pictures, over the whole track or
+  after a closed-up gap that lies before the seek's start or at a keyframe. The
+  container's times are the only claim there, and the reader believes them. A
+  test pins this: such a seek returns wrong pairs.
+- A transport stream's loss in the first picture after opening or a seek.
+  FFmpeg logs it and does not mark the packet, so the picture is returned
+  damaged.
+- More than eight decoder threads. More are not used, as their delay would
+  outgrow the pair window.
 - MP4 whose clock rounds picture times. Durations there follow decode order,
   so layers with different coded orders can disagree and are refused.
 - An MP4 enhancement track with an ordinary `hvc1` or `hev1` entry was refused

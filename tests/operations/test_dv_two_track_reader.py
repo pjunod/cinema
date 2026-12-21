@@ -37,7 +37,7 @@ X265 = ("qp=12:pools=none:frame-threads=1:b-adapt=0:b-pyramid=0:scenecut=0:rc-lo
         "ref=2:repeat-headers=1:info=0:log-level=error:open-gop=0:keyint=250:min-keyint=1")
 KEYS = {"bl": (0, 1, 2), "el": (0, 1.25, 3)}
 B_FRAMES = {"bl": 3, "el": 2}
-ASSOCIATION, PAIRING, SEEK = 3, 4, 5
+ASSOCIATION, PAIRING, SEEK, FAILED = 3, 4, 5, 6
 
 
 def lacking():
@@ -208,8 +208,8 @@ class TwoTrackReader(unittest.TestCase):
         source = self.work / "base-cues.mkv"
         source.write_bytes(data)
         # The enhancement's own seek now lands at 0 s, as it would at the
-        # start of a whole film. Outside the look-back, that is no start.
-        for operation in ("seek:2/1:0", "seek:2/1:0:3/2"):
+        # start of a whole film. Far before the look-back, that is no start.
+        for operation in ("seek:2/1:0", "seek:2/1:0:4/5"):
             (pairs,), (summary,) = self.read(source, operation)
             self.assertEqual(pairs, linear[24:])
             self.assertEqual((summary["bl_start"], summary["el_start"]), (2000, 1250))
@@ -255,8 +255,7 @@ class TwoTrackReader(unittest.TestCase):
         ticks = 90000 // RATE
         self.assertEqual([row["pts"] - start for row in linear],
                          [n * ticks for n in range(PICTURES)])
-        # The demuxer's own seek lands behind the first keyframes, so targets
-        # before the second ones need the start of the file.
+        # The demuxer's own seek to the first keyframes lands behind them.
         targets = [(n, start + n * ticks + late) for n in reversed(range(PICTURES))
                    for late in (0, ticks - 1)]
         pairs, summaries = self.read(source, *(f"seek:{at}/90000:3" for _, at in targets))
@@ -267,6 +266,21 @@ class TwoTrackReader(unittest.TestCase):
                     90000 * key for key in KEYS["bl"] if key * RATE <= n))
                 self.assertEqual(summary["el_start"] - start, max(
                     90000 * key for key in KEYS["el"] if key * RATE <= n))
+        # Here the start of the file is too far back to be read from, as it is
+        # for most of a film. The demuxer seeks by decode time and lands on any
+        # packet, so the reader has to step back to the keyframes.
+        operations = [f"seek:{start + n * ticks + late}/90000:3:13/12"
+                      for n, late in ((27, ticks - 1), (28, 0), (36, ticks - 1), (37, 0))]
+        pairs, _ = self.read(source, *operations)
+        self.assertEqual(pairs, [linear[n:n + 3] for n in (27, 28, 36, 37)])
+        # One lost packet: the decoder conceals it, so the pixels would be wrong.
+        whole = source.read_bytes()
+        lost = [at for at in range(0, len(whole), 188)
+                if whole[at + 1] & 0x5f == 1 and whole[at + 2] == 1]  # EL, inside a picture
+        damaged = self.work / "damaged.ts"
+        at = lost[len(lost) // 2]
+        damaged.write_bytes(whole[:at] + whole[at + 188:])
+        self.refused(damaged, "all", FAILED, "damaged packet")
         # Outside the look-back the start of the file is no candidate.
         self.refused(source, f"seek:{start + 11 * ticks}/90000:0:1/2", SEEK,
                      "no random-access picture at or before the target in both layers")
@@ -286,6 +300,9 @@ class TwoTrackReader(unittest.TestCase):
                 with self.subTest(threads=threads, at=at):
                     self.assertEqual(got, linear[n:n + 3])
                     self.assertLessEqual(summary["peak_frames"], 32)
+        # More threads than the window has room for are not used.
+        (got,), _ = self.read(source, "all", threads=32)
+        self.assertEqual(got, linear)
         # A fresh process has no earlier state to hide behind.
         for n in (0, 14, 15, 23, 24, 35, 36, 47):
             (got,), _ = self.read(source, f"seek:{picture_time(n)}/1000:0")
@@ -342,6 +359,32 @@ class TwoTrackReader(unittest.TestCase):
                 ("both.mkv", "rpu=both", "all", "a pair needs exactly one picture's metadata")):
             with self.subTest(name, operation=operation):
                 self.refused(self.staggered(name, option), operation, PAIRING, reason)
+
+    def test_a_refusal_keeps_the_pair_before_it(self):
+        source = self.staggered("drop.mkv", "el_drop=31")
+        done = subprocess.run([str(self.work / "read_pairs"), str(source), "1",
+                               f"seek:{picture_time(30)}/1000:0"],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stderr.strip()),
+                         (PAIRING, "a picture has no partner at its presentation time"))
+        self.assertEqual([self.check_identity(json.loads(line))
+                          for line in done.stdout.splitlines()], [30])
+        # The picture asked for is the missing one: 30 is not an answer.
+        done = subprocess.run([str(self.work / "read_pairs"), str(source), "1",
+                               f"seek:{picture_time(31)}/1000:0"],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (PAIRING, ""))
+
+    def test_a_gap_closed_before_the_start_is_not_seen(self):
+        """A limit, not a feature: once times are closed up, only the picture
+        order across the gap shows it. A seek past the gap never reads that."""
+        source = self.staggered("slip.mkv", "el_slip=31")
+        done = subprocess.run([str(self.work / "read_pairs"), str(source), "1", "seek:3/1:3"],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0)
+        first = json.loads(done.stdout.splitlines()[0])
+        self.assertEqual(round((first["bl_luma"] - LUMA["bl"](0)) / 16), 36)
+        self.assertEqual(round((first["el_luma"] - LUMA["el"](0)) / -16), 37)
 
     def test_seeks_without_a_start_for_both_layers_are_refused(self):
         # The enhancement track begins after its first keyframe.

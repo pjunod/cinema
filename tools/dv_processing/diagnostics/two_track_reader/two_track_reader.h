@@ -19,7 +19,8 @@ enum { TTR_BL, TTR_EL, TTR_LAYERS };
 enum {
   TTR_WINDOW = 16,          // decoded pictures one layer may hold for its partner
   TTR_LOOK_BACK_SECONDS = 30,
-  TTR_SCAN_PACKETS = 8192,  // packets one seek may read to find its starts
+  TTR_SCAN_PACKETS = 65536,  // packets one seek may read, over all its attempts
+  TTR_THREADS = 8,          // more would hold back more pictures than the window
   TTR_PACKET_BYTES = 16 * 1024 * 1024,
 };
 
@@ -68,13 +69,15 @@ struct ttr_reader {
   bool have_last;
   struct ttr_tag last_pair[TTR_LAYERS];
   const char *reason;
+  enum ttr_status refused;  // holds until the next seek
   // Measurements since the last seek.
-  int seek_attempts, packets, first_pair_packets, peak_frames;
+  int seek_attempts, scanned, packets, first_pair_packets, peak_frames;
 };
 
 static enum ttr_status ttr_refuse(struct ttr_reader *r, enum ttr_status status,
                                   const char *reason) {
   r->reason = reason;
+  r->refused = status;
   return status;
 }
 
@@ -248,7 +251,7 @@ static enum ttr_status ttr_open(struct ttr_reader *r, const char *path, int thre
       return ttr_refuse(r, TTR_FAILED, "decoder parameters");
     ttr_reserved_bits(r, decoder);
     decoder->pkt_timebase = r->stream[k]->time_base;
-    decoder->thread_count = threads;
+    decoder->thread_count = threads > TTR_THREADS ? TTR_THREADS : threads;
     decoder->thread_type = FF_THREAD_FRAME;
     decoder->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
     decoder->err_recognition = AV_EF_CAREFUL | AV_EF_EXPLODE;
@@ -270,19 +273,19 @@ static int ttr_layer(const struct ttr_reader *r, const AVPacket *packet) {
 // random-access picture in decode order may precede an earlier one in
 // output, so a layer is settled once one of its pictures lies past the target.
 //
-// A track the cues leave out can send its seek to the start of the file. A
-// position before the limit is therefore no candidate, and neither is one that
-// spends the packet budget: the scan ends there with nothing found.
+// Only a picture inside the look-back is a start. Reading may begin up to one
+// more look-back before it, because a demuxer lands where it can. A track the
+// cues leave out can send its seek to the start of the file, and a position
+// that early is no candidate: the scan ends there with nothing found.
 static enum ttr_status ttr_scan(struct ttr_reader *r, int64_t limit, int64_t *earliest) {
   bool past[TTR_LAYERS] = {false, false};
   memset(r->start, 0, sizeof(r->start));
   *earliest = INT64_MAX;
   int result = 0;
-  for (int n = 0; !(past[TTR_BL] && past[TTR_EL]); n++) {
-    if (n == TTR_SCAN_PACKETS) {
-      memset(r->start, 0, sizeof(r->start));
-      break;
-    }
+  int64_t floor = limit - (r->target - limit);
+  while (!(past[TTR_BL] && past[TTR_EL])) {
+    if (r->scanned++ == TTR_SCAN_PACKETS)
+      return ttr_refuse(r, TTR_SEEK, "packet budget spent before both layers showed a start");
     result = av_read_frame(r->input, r->packet);
     if (result < 0)
       break;
@@ -293,20 +296,20 @@ static enum ttr_status ttr_scan(struct ttr_reader *r, int64_t limit, int64_t *ea
         av_packet_unref(r->packet);
         return ttr_refuse(r, TTR_SEEK, "packet without a presentation time");
       }
-      int order = av_compare_ts(p->pts, r->stream[layer]->time_base, r->target,
-                                r->stream[TTR_BL]->time_base);
-      if (order > 0)
-        past[layer] = true;
-      else if (p->flags & AV_PKT_FLAG_KEY)
-        r->start[layer] = (struct ttr_start){true, p->pts, p->pos};
       int64_t at = av_rescale_q_rnd(p->pts, r->stream[layer]->time_base,
                                     r->stream[TTR_BL]->time_base, AV_ROUND_DOWN);
-      if (at < limit) {
+      if (at < floor) {
         memset(r->start, 0, sizeof(r->start));
         *earliest = INT64_MAX;
         av_packet_unref(r->packet);
         return TTR_OK;
       }
+      int order = av_compare_ts(p->pts, r->stream[layer]->time_base, r->target,
+                                r->stream[TTR_BL]->time_base);
+      if (order > 0)
+        past[layer] = true;
+      else if (at >= limit && p->flags & AV_PKT_FLAG_KEY)
+        r->start[layer] = (struct ttr_start){true, p->pts, p->pos};
       if (at < *earliest)
         *earliest = at;
     }
@@ -317,11 +320,7 @@ static enum ttr_status ttr_scan(struct ttr_reader *r, int64_t limit, int64_t *ea
   return TTR_OK;
 }
 
-// Where one seek starts reading: at a layer's cue or, for TTR_LAYERS, at the
-// start of the file.
 static int ttr_demux_seek(struct ttr_reader *r, int layer, int64_t at) {
-  if (layer == TTR_LAYERS)
-    return av_seek_frame(r->input, -1, 0, AVSEEK_FLAG_BYTE);
   AVStream *stream = r->stream[layer];
   int64_t ts = av_rescale_q_rnd(at, r->stream[TTR_BL]->time_base, stream->time_base,
                                 AV_ROUND_DOWN);
@@ -342,6 +341,7 @@ static enum ttr_status ttr_reset(struct ttr_reader *r) {
     r->sequence[k] = 0;
     r->last_output[k] = AV_NOPTS_VALUE;
   }
+  r->refused = TTR_OK;
   r->draining = r->drained = r->have_last = false;
   r->packets = r->first_pair_packets = r->peak_frames = 0;
   return TTR_OK;
@@ -369,7 +369,7 @@ static enum ttr_status ttr_try(struct ttr_reader *r, int layer, int64_t at, int6
 // replaced by an earlier one.
 static enum ttr_status ttr_seek(struct ttr_reader *r, struct AVRational target) {
   r->positioned = false;
-  r->seek_attempts = 0;
+  r->seek_attempts = r->scanned = 0;
   enum ttr_status status = ttr_reset(r);
   if (status)
     return status;
@@ -377,8 +377,13 @@ static enum ttr_status ttr_seek(struct ttr_reader *r, struct AVRational target) 
   r->target = av_rescale_q_rnd(target.num, (AVRational){1, target.den}, clock, AV_ROUND_DOWN);
   r->targeted = true;
   int64_t limit = r->target - av_rescale_q(r->look_back.num, (AVRational){1, r->look_back.den}, clock);
-  for (int64_t at = r->target; at >= limit;) {
-    int64_t earliest = INT64_MAX;
+  // A demuxer may seek by decode time, or land on any packet, so the pictures an
+  // attempt shows do not say how far back the next must go. Each goes twice as
+  // far as the last. The final one starts half a look-back before the limit, as
+  // a seek to the limit's own time can land behind a keyframe there.
+  int64_t at = r->target, step = av_rescale_q(1, (AVRational){1, 1}, clock);
+  for (;;) {
+    int64_t earliest = at;
     for (int layer = 0; layer < TTR_LAYERS; layer++) {
       int64_t seen;
       if ((status = ttr_try(r, layer, at, limit, &seen)) || r->positioned)
@@ -386,16 +391,13 @@ static enum ttr_status ttr_seek(struct ttr_reader *r, struct AVRational target) 
       if (seen < earliest)
         earliest = seen;
     }
-    if (earliest == INT64_MAX || earliest > at)
+    if (at < limit)
       break;
-    at = earliest - 1;
+    at = at > limit && earliest - step > limit ? earliest - step
+         : at > limit                          ? limit
+                                               : limit - (r->target - limit) / 2 - 1;
+    step *= 2;
   }
-  // A transport stream has no index, and a seek to a time at its beginning can
-  // land behind the first pictures. Only reading from the first byte shows them.
-  int64_t seen;
-  if (ttr_transport(r) &&
-      ((status = ttr_try(r, TTR_LAYERS, 0, limit, &seen)) || r->positioned))
-    return status;
   return ttr_refuse(r, TTR_SEEK, "no random-access picture at or before the target in both layers");
 }
 
@@ -489,6 +491,9 @@ static enum ttr_status ttr_send(struct ttr_reader *r, int layer) {
   AVPacket *packet = r->packet;
   if (packet->pts == AV_NOPTS_VALUE)
     return ttr_refuse(r, TTR_PAIRING, "packet without a presentation time");
+  // The decoder conceals a transport stream's lost packets without a word.
+  if (packet->flags & AV_PKT_FLAG_CORRUPT)
+    return ttr_refuse(r, TTR_FAILED, "damaged packet");
   if (packet->size <= 0 || packet->size > TTR_PACKET_BYTES)
     return ttr_refuse(r, TTR_FAILED, "packet size");
   uint8_t *parsed;
@@ -593,6 +598,8 @@ static enum ttr_status ttr_next_pair(struct ttr_reader *r, AVFrame *pair[TTR_LAY
 // Returns the next pair, which the caller frees. After a seek the first is
 // the last pair at or before the target; earlier ones are preroll.
 static enum ttr_status ttr_pair(struct ttr_reader *r, AVFrame *pair[TTR_LAYERS]) {
+  if (r->refused)
+    return r->refused;
   if (!r->positioned) {
     // From the beginning, as opened.
     if (r->generation)
@@ -626,6 +633,8 @@ static enum ttr_status ttr_pair(struct ttr_reader *r, AVFrame *pair[TTR_LAYERS])
     }
     if (status == TTR_OK)
       memcpy(r->held, next, sizeof(next));
+    else if (status != TTR_END && r->target < pair[TTR_BL]->pts + pair[TTR_BL]->duration)
+      status = TTR_OK;  // the refusal concerns a later pair; the next call returns it
     else if (status == TTR_END && r->target >= pair[TTR_BL]->pts + pair[TTR_BL]->duration)
       status = ttr_refuse(r, TTR_SEEK, "target past the last picture");
     break;

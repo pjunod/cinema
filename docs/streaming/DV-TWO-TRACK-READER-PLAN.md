@@ -135,7 +135,12 @@ whether the right pictures were paired.
 - The transport stream first failed in two ways, both fixed in the reader. Its
   descriptor sets reserved bits to ones, which FFmpeg reads as metadata
   compression, so the strict decoder dropped every RPU. And a seek to the first
-  keyframe landed at byte 2068, past the BL's keyframe at byte 752.
+  keyframe landed at byte 2068, past the BL's keyframe at byte 752, because the
+  demuxer seeks by decode time.
+- Authored transport streams of 90 s with frequent keyframes, and of 35 s with
+  keyframes 25 to 29 s apart, were sought at 239 targets. Every result equalled
+  the linear decode, in at most 11 attempts. The same targets passed in
+  Matroska.
 - The shipped helper's FFmpeg is built without transport streams
   (`tools/dv_processing/build-dependencies.sh`). Product use of a dual-PID
   source needs that demuxer, and the helper sets the same strict flags.

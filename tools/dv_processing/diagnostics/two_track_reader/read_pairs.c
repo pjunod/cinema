@@ -87,6 +87,12 @@ int main(int argc, char **argv) {
   }
   if (status)
     fprintf(stderr, "%s\n", reader.reason);
+  // A refusal holds until the next seek.
+  AVFrame *after[TTR_LAYERS];
+  if (status && reader.generation && ttr_pair(&reader, after) != status) {
+    fprintf(stderr, "read_pairs: a pair followed the refusal\n");
+    status = TTR_FAILED;
+  }
   ttr_close(&reader);
   return (int)status;
 }
