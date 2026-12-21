@@ -1019,6 +1019,19 @@ pub(crate) async fn held_source_audio_packets(
     .await
 }
 
+/// A payload census authorizes copying the whole track, and the packets
+/// before a break are still contiguous. Like the durable census, accept it
+/// only when FFprobe reported no error on the way.
+fn whole_payload_census(stderr: &[u8]) -> Result<(), HeldPacketProbeError> {
+    if stderr.trim_ascii().is_empty() {
+        return Ok(());
+    }
+    let reason: String = String::from_utf8_lossy(stderr).chars().take(512).collect();
+    Err(HeldPacketProbeError::Source(format!(
+        "the packet census is incomplete: {reason}"
+    )))
+}
+
 async fn held_source_packet_probe(
     source: &std::fs::File,
     request: HeldPacketProbeRequest,
@@ -1110,7 +1123,16 @@ async fn held_source_packet_probe(
     if let Some(input) = input {
         let cap = usize::try_from(max_stdout_bytes.saturating_add(1))
             .map_err(|error| HeldPacketProbeError::Process(error.to_string()))?;
+        #[cfg(unix)]
+        let opened = input.source_object_version();
         let output = brokered_packet_probe_output(&mut command, timeout, cap).await;
+        // FFprobe exits successfully when its input ends early, so a failed
+        // read leaves a shorter census that looks complete.
+        #[cfg(unix)]
+        let changed = input.source_object_version() != opened;
+        #[cfg(not(unix))]
+        let changed = false;
+        let interrupted = input.source_read_failed() || changed;
         input.close_and_wait().await.map_err(|error| {
             HeldPacketProbeError::Source(format!("joining packet source input: {error}"))
         })?;
@@ -1126,6 +1148,14 @@ async fn held_source_packet_probe(
         }
         if !output.status.success() {
             return Err(HeldPacketProbeError::exited(output.status, &output.stderr));
+        }
+        if interrupted {
+            return Err(HeldPacketProbeError::Source(
+                "the source could not be read through the packet probe".to_owned(),
+            ));
+        }
+        if payload_hash {
+            whole_payload_census(&output.stderr)?;
         }
         return Ok(output.stdout);
     }
@@ -1153,7 +1183,13 @@ async fn held_source_packet_probe(
     };
     let collected = tokio::time::timeout(timeout, collect).await;
     let result = match collected {
-        Ok(Ok((stdout, _stderr, status))) if status.success() => Ok(stdout),
+        Ok(Ok((stdout, stderr, status))) if status.success() => {
+            if payload_hash {
+                whole_payload_census(&stderr).map(|()| stdout)
+            } else {
+                Ok(stdout)
+            }
+        }
         Ok(Ok((_stdout, stderr, status))) => Err(HeldPacketProbeError::exited(status, &stderr)),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(HeldPacketProbeError::Timeout),

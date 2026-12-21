@@ -1547,7 +1547,7 @@ async fn encoded_vod_copies_a_native_44100_soundtrack_on_its_own_clock() {
 }
 
 #[test]
-fn an_issued_layout_proves_its_soundtrack_on_the_requests_own_deadline() {
+fn a_fresh_start_proves_its_soundtrack_in_a_short_window() {
     use crate::transcode::VodCopyLayout;
     let window = |layout: Option<&VodCopyLayout>| {
         crate::vodencode::source_audio_probe_window(layout)
@@ -1556,10 +1556,6 @@ fn an_issued_layout_proves_its_soundtrack_on_the_requests_own_deadline() {
     assert_eq!(window(None), fresh);
     assert_eq!(window(Some(&VodCopyLayout::PendingV1)), fresh);
     assert_eq!(window(Some(&VodCopyLayout::PendingEncodedV1)), fresh);
-    assert_eq!(
-        window(Some(&VodCopyLayout::Muxed)),
-        crate::media_sessions::START_DEADLINE
-    );
 }
 
 #[tokio::test]
@@ -1945,7 +1941,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         EncoderCaps::default(),
         Pipeline::Cpu,
     )
-    .with_cache(base.path().join("cache"), engine, "packet-node".into());
+    .with_cache(base.path().join("cache"), engine.clone(), "packet-node".into());
     let mut contract = Contract {
         stream: 1,
         ordinal: 0,
@@ -1961,7 +1957,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
     let window = std::time::Duration::from_secs(2);
     // The caller's deadline expires before the two-second foreground probe.
     // Its durable request must survive.
-    let slow = std::future::pending();
+    let slow = |_| std::future::pending();
     assert!(tokio::time::timeout(
         std::time::Duration::from_millis(1500),
         foreground(
@@ -1979,7 +1975,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
     // A queued job never replaces the bounded probe: a census the probe can
     // finish still answers, so an issued layout is not refused meanwhile.
     let polled = std::sync::atomic::AtomicBool::new(false);
-    let bounded = async {
+    let bounded = |_| async {
         polled.store(true, std::sync::atomic::Ordering::SeqCst);
         Err(crate::ffmpeg::HeldPacketProbeError::Process(
             "bounded".into(),
@@ -1997,8 +1993,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
     .await
     .is_none());
     assert!(polled.load(std::sync::atomic::Ordering::SeqCst));
-    let forbidden =
-        || async { panic!("verified prepared evidence must not start another packet census") };
+    let forbidden = |_| async { panic!("verified prepared evidence must not start another packet census") };
     work_one(
         Arc::clone(&store),
         Arc::new(UnclusteredJobAuthority),
@@ -2014,7 +2009,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         &version,
         contract.clone(),
         window,
-        forbidden(),
+        forbidden,
     )
     .await
     .expect("published source packets");
@@ -2030,7 +2025,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         cursor = next;
     }
     assert_eq!(cursor, raw.len());
-    let refused = || async { Err(crate::ffmpeg::HeldPacketProbeError::Process("miss".into())) };
+    let refused = |_| async { Err(crate::ffmpeg::HeldPacketProbeError::Process("miss".into())) };
     contract.origin += 32000;
     assert!(foreground(
         &manager,
@@ -2039,7 +2034,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         &version,
         contract.clone(),
         window,
-        refused()
+        refused
     )
     .await
     .is_none());
@@ -2051,14 +2046,14 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         "different-version",
         contract.clone(),
         window,
-        refused()
+        refused
     )
     .await
     .is_none());
     let mut other = contract.clone();
     other.clock_reporter = "different clock".into();
     assert!(
-        foreground(&manager, store.as_ref(), &file, &version, other, window, refused())
+        foreground(&manager, store.as_ref(), &file, &version, other, window, refused)
             .await
             .is_none()
     );
@@ -2075,14 +2070,23 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         b"truncated",
     )
     .expect("packet preparation fixture");
+    // The running process still holds the proof it verified. One that has only
+    // the damaged file cannot use it.
+    let restarted = TranscodeManager::new(
+        Arc::clone(&store),
+        base.path().join("manager"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    )
+    .with_cache(base.path().join("cache"), engine, "packet-node".into());
     assert!(foreground(
-        &manager,
+        &restarted,
         store.as_ref(),
         &file,
         &version,
         contract.clone(),
         window,
-        refused()
+        refused
     )
     .await
     .is_none());
@@ -2104,14 +2108,47 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
     )
     .await
     .expect("whole soundtrack census");
+    // A source that breaks part way leaves a contiguous prefix and a clean
+    // exit. It proves nothing, and must not poison the next attempt.
+    let broken = base.path().join("broken.mkv");
+    let whole = std::fs::read(&source).expect("packet preparation fixture");
+    std::fs::write(&broken, &whole[..whole.len() / 2]).expect("packet preparation fixture");
+    assert!(foreground(
+        &starter,
+        store.as_ref(),
+        &file,
+        &version,
+        contract.clone(),
+        crate::media_sessions::START_DEADLINE,
+        |remaining| async move {
+            let result = crate::ffmpeg::held_source_audio_packets(
+                &std::fs::File::open(&broken).expect("packet preparation fixture"),
+                1,
+                remaining,
+                64 * 1024 * 1024,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(crate::ffmpeg::HeldPacketProbeError::Source(_))),
+                "a broken read cannot be a census: {:?}",
+                result.map(|bytes| bytes.len())
+            );
+            result
+        },
+    )
+    .await
+    .is_none());
     let started = foreground(
         &starter,
         store.as_ref(),
         &file,
         &version,
         contract.clone(),
-        window,
-        async { Ok(census) },
+        crate::media_sessions::START_DEADLINE,
+        |remaining| async move {
+            assert!(remaining > std::time::Duration::from_secs(40));
+            Ok(census)
+        },
     )
     .await
     .expect("foreground proof");
@@ -2122,7 +2159,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         &version,
         contract.clone(),
         window,
-        forbidden(),
+        forbidden,
     )
     .await
     .expect("retained foreground proof");
@@ -2134,12 +2171,47 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         store.as_ref(),
         &file,
         "different-version",
-        contract,
+        contract.clone(),
         window,
-        refused(),
+        refused,
     )
     .await
     .is_none());
+
+    // Requests that arrive together read the source once.
+    let together = TranscodeManager::new(
+        Arc::clone(&store),
+        base.path().join("together"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let attach = || {
+        foreground(
+            &together,
+            store.as_ref(),
+            &file,
+            &version,
+            contract.clone(),
+            crate::media_sessions::START_DEADLINE,
+            |remaining| {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let source = std::fs::File::open(&source).expect("packet preparation fixture");
+                async move {
+                    crate::ffmpeg::held_source_audio_packets(
+                        &source,
+                        1,
+                        remaining,
+                        64 * 1024 * 1024,
+                    )
+                    .await
+                }
+            },
+        )
+    };
+    let (a, b, c) = tokio::join!(attach(), attach(), attach());
+    assert!(a.is_some() && b.is_some() && c.is_some());
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: bool) {
@@ -2393,6 +2465,12 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
     };
     assert!(soundtrack.source_copy);
     assert_eq!(soundtrack.source_index, i64::from(two_tracks));
+    // The issued layout has no other form, so its replay may use a start's
+    // whole deadline to prove the track again.
+    assert_eq!(
+        crate::vodencode::source_audio_probe_window(start.vod_copy_layout.as_ref()),
+        crate::media_sessions::START_DEADLINE
+    );
     let facts = manager
         .vod
         .hls_facts(&start.session_id)

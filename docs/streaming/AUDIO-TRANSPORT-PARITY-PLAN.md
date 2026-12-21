@@ -167,9 +167,12 @@ normal 64 MiB per-title proof allowance still applies.
 **Issued layouts reproduce.** A layout that promises a source copy is sealed
 to that proof, so recovery has no other form to deliver. The process keeps
 each census it proves in the foreground (least recently used first out,
-32 MiB in all), and a replay on the same node reads it back. A replay
-without a kept proof reads the packets within its own request deadline, not
-the two seconds a fresh start allows itself before falling back. A long-form
+64 MiB in all), and a replay on the same node reads it back. A replay
+without a kept proof loads the prepared one, or reads the packets, within its
+own request deadline, not the two seconds a fresh start allows itself before
+falling back. Requests for one track take turns, so they share one read. A
+read that fails part way proves nothing, even when the probe exits cleanly.
+A long-form
 layout replayed on a node without prepared proof can still be refused.
 
 A later start checks the completed job, source object, stream ordinal and
