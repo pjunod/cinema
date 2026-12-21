@@ -697,6 +697,9 @@ pub(crate) struct RuntimeRecipe {
     pub(crate) destination: plurx_core::transcode::dv_processing::DvDestination,
     pub(crate) hdr10_splice_video: bool,
     pub(crate) mode: plurx_core::transcode::dv_processing::DvProcessingMode,
+    /// The title's scan-time pairing record, cited by every receipt that
+    /// composes the enhancement layer. It never decides whether one does.
+    pub(crate) title_pairing: plurx_core::transcode::dv_processing::DvTitlePairing,
     /// Where the renderer was admitted to decode; it sized the graph's CPU debit.
     pub(crate) decode: crate::dv_segment::RendererDecode,
     /// The node's live FEL reconstruction slot, held for this graph's life
@@ -979,6 +982,7 @@ impl RuntimeRecipe {
         if owners.mark_report_logged(physical_owner, &generation) {
             tracing::info!(target: "plurxd::vodserve",
                 effective_processing = %serde_json::to_string(&report).expect("bounded processing report"),
+                title_pairing = %serde_json::to_string(&receipt.title_pairing()).expect("bounded pairing record"),
                 "accepted DV processing report");
         }
         Some(report)
@@ -1580,7 +1584,8 @@ impl RuntimeRecipe {
                         &durations,
                         &source_rpus,
                     )
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| e.to_string())?
+                    .with_title_pairing(self.title_pairing.clone()),
                 );
                 trace_window_stage(entry.index, "receipt", &mut stage_started);
                 Ok(WindowOutcome::Completed((verified, selected)))

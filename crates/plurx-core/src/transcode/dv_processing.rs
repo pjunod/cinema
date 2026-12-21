@@ -1146,6 +1146,46 @@ pub fn el_pairing_refusal_message(reason: &str) -> Option<&str> {
         .filter(|message| !message.is_empty())
 }
 
+/// What the catalogue's whole-title pass over this exact source proved about
+/// its layer pairing, recorded in an enhancement-layer receipt.
+///
+/// The F+ pass (`segment_decode_render --refit-stats`) applies the renderer's
+/// own strict rule to every picture of the title, so its record is that rule's
+/// answer, not a prediction of it. It never decides whether a window composes:
+/// the rule each window runs under does, and a window can refuse in a proven
+/// title (a start the layers do not share) or pair in a refused one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DvTitlePairing {
+    /// No complete whole-title pass for this source, stream and helper.
+    Unproven,
+    /// Every picture of the title paired. `identity` names that pass.
+    Proven { identity: DvDigest },
+    /// The pass refused the title because its layers do not pair.
+    Refused { reason: String },
+}
+
+/// The identity of one complete whole-title pairing pass.
+pub(crate) fn dv_title_pairing_identity(
+    source_size: i64,
+    source_mtime: i64,
+    video_index: i64,
+    helper_identity: &str,
+    frames: i64,
+    curve_digest: &str,
+) -> DvDigest {
+    let mut digest = Sha256::new();
+    digest.update(b"plurx.dv.title-pairing.v1\0");
+    for value in [source_size, source_mtime, video_index, frames] {
+        digest.update(value.to_be_bytes());
+    }
+    for text in [helper_identity, curve_digest] {
+        digest.update((text.len() as u64).to_be_bytes());
+        digest.update(text.as_bytes());
+    }
+    DvDigest(hex::encode(digest.finalize()))
+}
+
 impl DvFallbackReason {
     /// The fallback a classified refusal code names, if it names one.
     pub fn from_refusal_code(code: &str) -> Option<Self> {
@@ -3089,8 +3129,23 @@ pub struct DvProcessingReceipt {
     observation_complete: bool,
     terminal_failure: Option<DvFallbackReason>,
     scope: DvEvidenceScope,
+    /// The title's scan-time pairing record; `None` when this window used no
+    /// enhancement layer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title_pairing: Option<DvTitlePairing>,
 }
 impl DvProcessingReceipt {
+    /// Record what the whole-title pass proved. A receipt that composed no
+    /// enhancement layer has no pairing to cite and keeps none.
+    pub fn with_title_pairing(mut self, pairing: DvTitlePairing) -> Self {
+        if self.title_pairing.is_some() {
+            self.title_pairing = Some(pairing);
+        }
+        self
+    }
+    pub fn title_pairing(&self) -> Option<&DvTitlePairing> {
+        self.title_pairing.as_ref()
+    }
     /// Bind completed private-window evidence to the publication that actually
     /// consumed it. This is called only after the existing sink commits bytes.
     pub fn bind_publication(
@@ -3363,6 +3418,7 @@ pub fn dv_receipt_completed_window(
         observation_complete: true,
         terminal_failure: None,
         scope: DvEvidenceScope::ProductionRoute,
+        title_pairing: requires_el.then_some(DvTitlePairing::Unproven),
     })
 }
 
@@ -3775,6 +3831,8 @@ impl DvIntervalObserver {
             observation_complete,
             terminal_failure: self.terminal_failure,
             scope: self.plan.capability.scope,
+            title_pairing: (self.plan.graph.strategy != DvStrategy::BaseRpuToHdr10)
+                .then_some(DvTitlePairing::Unproven),
         })
     }
 }

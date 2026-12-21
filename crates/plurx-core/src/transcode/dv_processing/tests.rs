@@ -1436,6 +1436,25 @@ fn completed_window_report_binds_publication_without_pixel_checksum_authority() 
         report.fel_contributed,
         "actual paired-layer custody does not depend on diagnostic pixel SHA"
     );
+    // The receipt cites the title's pairing record; the record changes
+    // nothing about what the window's own evidence reports.
+    assert_eq!(receipt.title_pairing(), Some(&DvTitlePairing::Unproven));
+    for pairing in [
+        DvTitlePairing::Proven {
+            identity: digest('e'),
+        },
+        DvTitlePairing::Refused {
+            reason: "duplicate or missing EL".into(),
+        },
+    ] {
+        let cited = receipt.clone().with_title_pairing(pairing.clone());
+        assert_eq!(cited.title_pairing(), Some(&pairing));
+        let cited = cited
+            .hdr10_effective_report(&DvProductionRegistry, &plan, session, &shape)
+            .expect("valid focused control")
+            .expect("the same published window");
+        assert_eq!(cited.owner_wire_json(), report.owner_wire_json());
+    }
     assert!(receipt
         .hdr10_effective_report(
             &DvProductionRegistry,
@@ -1548,6 +1567,16 @@ fn completed_base_window_receipt_keeps_display_mapping_and_source_operations() {
         assert_eq!(receipt.counts().operations_applied, counts);
         assert_eq!(receipt.counts().el_accepted, 0);
         assert_eq!(receipt.counts().el_not_required, 2);
+        // A window that used no enhancement layer has no pairing to cite.
+        assert_eq!(
+            receipt
+                .clone()
+                .with_title_pairing(DvTitlePairing::Proven {
+                    identity: digest('e'),
+                })
+                .title_pairing(),
+            None
+        );
         assert!(
             dv_receipt_completed_window(&completed, &keys, &durations, &[vec![], vec![]]).is_err()
         );

@@ -450,3 +450,73 @@ fn expired_scenes_are_deleted_by_key_under_any_statistics() {
         }
     }
 }
+
+/// A whole-title pass proves pairing only for the exact source, stream and
+/// helper it ran on, and only when it paired every picture the title scan
+/// counted. A pairing refusal is the title's recorded refusal; a content
+/// refusal says nothing about pairing.
+#[test]
+fn a_title_record_proves_pairing_only_for_its_own_complete_source() {
+    let helper = "a".repeat(64);
+    let title = RefitTitle {
+        file_id: 7,
+        source_size: 100,
+        source_mtime: 200,
+        video_index: 0,
+        probe_revision: 3,
+        helper_identity: helper.clone(),
+        fit_version: crate::transcode::dv_refit::FIT_VERSION.into(),
+        curve_digest: "b".repeat(64),
+        verdict: RefitVerdict::Identity,
+        reason: Some("under the floor".into()),
+        gain: None,
+        scene_count: 1,
+        frames: 48,
+    };
+    let proven = title.pairing(100, 200, 0, &helper, Some(48));
+    assert!(matches!(proven, DvTitlePairing::Proven { .. }));
+    let mut fitted = title.clone();
+    fitted.verdict = RefitVerdict::Fitted;
+    fitted.reason = None;
+    assert_eq!(fitted.pairing(100, 200, 0, &helper, Some(48)), proven);
+    for (size, mtime, stream, identity, frames) in [
+        (101, 200, 0, helper.as_str(), Some(48)),
+        (100, 201, 0, helper.as_str(), Some(48)),
+        (100, 200, 1, helper.as_str(), Some(48)),
+        (100, 200, 0, "other helper", Some(48)),
+        (100, 200, 0, helper.as_str(), Some(49)),
+        (100, 200, 0, helper.as_str(), None),
+    ] {
+        assert_eq!(
+            title.pairing(size, mtime, stream, identity, frames),
+            DvTitlePairing::Unproven,
+            "{size} {mtime} {stream} {identity} {frames:?}"
+        );
+    }
+    let mut other = title.clone();
+    other.curve_digest = "c".repeat(64);
+    assert_ne!(other.pairing(100, 200, 0, &helper, Some(48)), proven);
+
+    let mut refused = title;
+    refused.verdict = RefitVerdict::Refused;
+    refused.scene_count = 0;
+    refused.frames = 0;
+    refused.reason = Some(crate::transcode::dv_processing::el_pairing_refusal(
+        "duplicate or missing EL",
+    ));
+    assert_eq!(
+        refused.pairing(100, 200, 0, &helper, Some(48)),
+        DvTitlePairing::Refused {
+            reason: "duplicate or missing EL".into()
+        }
+    );
+    assert_eq!(
+        refused.pairing(101, 200, 0, &helper, Some(48)),
+        DvTitlePairing::Unproven
+    );
+    refused.reason = Some("not FEL".into());
+    assert_eq!(
+        refused.pairing(100, 200, 0, &helper, Some(48)),
+        DvTitlePairing::Unproven
+    );
+}

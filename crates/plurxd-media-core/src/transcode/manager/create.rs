@@ -2515,6 +2515,53 @@ impl TranscodeManager {
         self.caps.vaapi_hdr_policy
     }
 
+    /// What the catalogue's whole-title pass proved about this source's layer
+    /// pairing, for the receipts of the windows about to be rendered. It only
+    /// describes the title: a missing, late or unreadable record is unproven
+    /// and changes nothing else about the start.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn title_pairing(
+        &self,
+        file: &plurx_core::domain::MediaFile,
+        mode: plurx_core::transcode::dv_processing::DvProcessingMode,
+        video_stream: u32,
+        tools: &crate::vodencode::dv_runtime::ToolSet,
+        probe_json: Option<&str>,
+    ) -> plurx_core::transcode::dv_processing::DvTitlePairing {
+        use plurx_core::transcode::dv_processing::{DvProcessingMode, DvTitlePairing};
+        if mode != DvProcessingMode::Fel {
+            return DvTitlePairing::Unproven;
+        }
+        let read = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            self.store.dv_refit_title(file.id),
+        );
+        let title = match read.await {
+            Ok(Ok(title)) => title,
+            Ok(Err(error)) => {
+                tracing::warn!(target: "plurxd::dv", file_id = file.id, %error,
+                    "title pairing record unavailable");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(target: "plurxd::dv", file_id = file.id,
+                    "title pairing record did not answer in time");
+                None
+            }
+        };
+        title.map_or(DvTitlePairing::Unproven, |title| {
+            title.pairing(
+                file.size,
+                file.mtime,
+                i64::from(video_stream),
+                &tools.refit_helper_identity(),
+                probe_json
+                    .and_then(plurx_core::scan::dv_title::DvTitleStats::from_probe_json)
+                    .map(|stats| stats.decoded_frames),
+            )
+        })
+    }
+
     /// The title's FEL qualification verdict for this renderer and recipe:
     /// `Ok` admits the reconstruction; every other answer is the reason the
     /// play keeps the plain conversion. A missing verdict asks for the title
@@ -4993,7 +5040,9 @@ impl TranscodeManager {
                             return Err("complete-title display-target scan changed during preparation".into());
                         }
                     }
-                    let mut runtime = RuntimeRecipe { adaptive_terminal: std::sync::OnceLock::new(), tools, source, source_offsets, source_frame_probe,
+                    let title_pairing = self.title_pairing(file, mode, retained.0.decode().input_video_stream(),
+                        &tools, planning.probe_json.as_deref()).await;
+                    let mut runtime = RuntimeRecipe { title_pairing, adaptive_terminal: std::sync::OnceLock::new(), tools, source, source_offsets, source_frame_probe,
                         source_tick, source_origin, native_bl, source_clock, preferences,
                         display_target,
                         display: processed_work.and_then(|work| work.ask.canonical_caps.as_ref()).or_else(|| request_ask.as_ref().and_then(|ask| ask.canonical_caps.as_ref())).and_then(|caps| caps.display.clone()),

@@ -3140,6 +3140,7 @@ async fn graph_holding(
         materialize_budget: std::time::Duration::from_secs(30),
         report_revision: std::sync::atomic::AtomicU64::new(0),
         published_receipt: std::sync::Mutex::new(None),
+        title_pairing: plurx_core::transcode::dv_processing::DvTitlePairing::Unproven,
     }
 }
 

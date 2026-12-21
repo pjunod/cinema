@@ -1913,6 +1913,7 @@ printf '%s\n' '{}'
         materialize_budget: Duration::from_secs(30),
         report_revision: AtomicU64::new(0),
         published_receipt: std::sync::Mutex::new(None),
+        title_pairing: plurx_core::transcode::dv_processing::DvTitlePairing::Unproven,
     });
     let mut resources = TranscodeResourceEstimate::of(&plan, &Workload::of(file, 64));
     resources.hardware_slot = true;
