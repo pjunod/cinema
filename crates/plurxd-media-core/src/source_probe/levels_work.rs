@@ -1578,6 +1578,7 @@ mod tests {
             bit_depth: Some(10),
             hdr: None,
             hdr_format: None,
+            hdr10plus_authored: None,
             max_cll: None,
             max_fall: None,
             mastering_max_luminance: None,

@@ -1358,11 +1358,13 @@ mod tests {
 
     /// Records, as the census releases it, whether the step's child was
     /// already reaped: an unreaped child (even a zombie) answers signal 0.
+    #[cfg(unix)]
     struct ReapRecorder {
         pid: Arc<std::sync::atomic::AtomicI32>,
         released_after_reap: Arc<AtomicBool>,
     }
 
+    #[cfg(unix)]
     impl Drop for ReapRecorder {
         fn drop(&mut self) {
             let pid = self.pid.load(Ordering::SeqCst);
@@ -1372,12 +1374,14 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     struct RecordingSlot {
         pid: Arc<std::sync::atomic::AtomicI32>,
         released_after_reap: Arc<AtomicBool>,
         admitted: AtomicBool,
     }
 
+    #[cfg(unix)]
     impl CensusSlot for RecordingSlot {
         type Permit = ReapRecorder;
         fn try_admit(&self) -> Option<ReapRecorder> {

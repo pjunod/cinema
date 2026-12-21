@@ -126,6 +126,8 @@ pub struct PermitKeeper<T: Send + Sync + 'static> {
     cleanup_unknown: AtomicBool,
     /// Whether `bounded` children under this keeper must prove their whole
     /// process group quiescent (Linux). Only a helper permit asks for it.
+    /// Only the Linux `requires_group_quiescence` reads it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     group_quiescence: bool,
 }
 

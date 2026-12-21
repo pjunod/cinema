@@ -284,7 +284,32 @@ async fn record_census(
 pub enum IndexCensus {
     Ready,
     Deferred,
-    Failed,
+    Failed(IndexCensusFailure),
+}
+
+/// Why an index census run is charged to its claim. Each cause has its own
+/// retry code in the request's attempt history, so an exhausted request says
+/// which one spent its budget rather than one code for all three.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexCensusFailure {
+    /// The source could not be opened for the census read.
+    SourceUnreadable,
+    /// The moment stopped the run; nothing about the revision was recorded.
+    Interrupted,
+    /// The run was recorded inconclusive and counted against
+    /// [`hevc_census::INDEX_ATTEMPTS`].
+    Inconclusive,
+}
+
+impl IndexCensusFailure {
+    /// The retry code the analysis claim records for this cause.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::SourceUnreadable => "hevc_census_source_unreadable",
+            Self::Interrupted => "hevc_census_interrupted",
+            Self::Inconclusive => "hevc_census_inconclusive",
+        }
+    }
 }
 
 /// Resolve the HEVC recipe prerequisite under an admitted index source
@@ -331,8 +356,8 @@ async fn index_census_for(store: &dyn Store, file: &MediaFile) -> Result<IndexCe
         let census = match measure_for_index(file).await {
             Ok(run) => run,
             Err(reason) => {
-                tracing::debug!(file_id = file.id, %reason, "index census source unavailable");
-                return Ok(IndexCensus::Failed);
+                tracing::info!(file_id = file.id, %reason, "index census source unavailable");
+                return Ok(IndexCensus::Failed(IndexCensusFailure::SourceUnreadable));
             }
         };
         // Never finished: cancelled with the claim, or the source changed
@@ -367,14 +392,14 @@ async fn settle_index_run(
             file_id = file.id,
             "HEVC census claim stopped by the moment; the claim's attempt limit retries it"
         );
-        return Ok(IndexCensus::Failed);
+        return Ok(IndexCensus::Failed(IndexCensusFailure::Interrupted));
     }
     let previous = hevc_census::stored(file, probe.as_deref());
     let census = run.census.counted_for_index(previous.as_ref());
     let recorded = record_census(store, file, probe, census, started).await?;
     Ok(
         if hevc_census::needs_conclusive_census(file, recorded.as_deref()) {
-            IndexCensus::Failed
+            IndexCensus::Failed(IndexCensusFailure::Inconclusive)
         } else {
             IndexCensus::Ready
         },
@@ -956,6 +981,7 @@ mod tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             bitrate: None,
             audio_streams: vec![],
             subtitle_streams: vec![],
@@ -990,6 +1016,7 @@ mod tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             bitrate: None,
             audio_streams: vec![],
             subtitle_streams: vec![],
@@ -1670,7 +1697,7 @@ mod tests {
                 .await
                 .expect("settle");
             assert!(
-                matches!(answer, IndexCensus::Failed),
+                matches!(answer, IndexCensus::Failed(IndexCensusFailure::Interrupted)),
                 "run {run}: {answer:?}"
             );
             let probe = store.get_file_probe_json(file.id).await.expect("probe");
@@ -1710,7 +1737,10 @@ mod tests {
             let probe = store.get_file_probe_json(file.id).await.expect("probe");
             let expected_failed = attempt < hevc_census::INDEX_ATTEMPTS;
             assert_eq!(
-                matches!(answer, IndexCensus::Failed),
+                matches!(
+                    answer,
+                    IndexCensus::Failed(IndexCensusFailure::Inconclusive)
+                ),
                 expected_failed,
                 "attempt {attempt}: {answer:?}, stored probe {probe:?}"
             );

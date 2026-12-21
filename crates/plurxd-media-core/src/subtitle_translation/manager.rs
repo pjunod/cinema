@@ -1657,6 +1657,8 @@ mod receipt_tests {
     /// receipt: a node with only a current-boot receipt for `small` (no
     /// per-profile capability row exists any more) is verified for both
     /// speech tasks, and the same receipt is refused after a reboot.
+    // Builds a Unix FileIdentity; Windows identities carry more fields.
+    #[cfg(unix)]
     #[test]
     fn progressive_profiles_accept_the_model_receipt_and_refuse_it_after_reboot() {
         let spec = profile::model_spec();

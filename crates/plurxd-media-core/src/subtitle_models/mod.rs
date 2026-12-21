@@ -2892,6 +2892,7 @@ mod tests {
 
     /// A cached model with no accepted receipt (a cancelled install) gets a
     /// self-install, never an automatic verification.
+    #[cfg(unix)]
     #[tokio::test]
     async fn unverified_cache_is_repaired_by_a_self_install_not_an_automatic_verify() {
         use std::os::unix::fs::PermissionsExt;

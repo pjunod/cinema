@@ -215,6 +215,14 @@ pub struct SourceSummary {
     /// merely stripping.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dv_el_present: Option<bool>,
+    /// Does this Dolby Vision title's HDR10 base carry HDR10+ (ST 2094-40) of
+    /// its own? Its label stays Dolby Vision. Absent until the server has
+    /// checked the file's current identity, and for every non-Dolby-Vision
+    /// title, whose `hdr_format` already says "HDR10+". It is what lets a
+    /// client offer the title's own HDR10+ as an output choice (an `hdr10`
+    /// delivery). Never sent to a peer: the shared wire is closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hdr10plus_authored: Option<bool>,
     /// Overall bitrate in bits/sec, if the container reported one.
     pub bitrate: Option<i64>,
     pub duration_ms: Option<i64>,

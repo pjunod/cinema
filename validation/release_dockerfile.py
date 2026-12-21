@@ -84,6 +84,17 @@ SUPPORTED_BINARY_COPIES = (
         "/usr/local/bin/plurx-cluster-check",
     ),
 )
+# The runtime copies the cluster tools as a directory the build stage fills
+# only for a cluster build. A release is compiled once per version and serves
+# every installation, cluster members and in-app updates included, so release
+# and CI artifacts are one full cluster-capable build; it opens native SQLite
+# wherever no cluster is configured (E-1E278B9432). `--variant standalone`
+# renders the SQLite-only set.
+CLUSTER_TOOLS_COPY = "COPY --from=build /cluster-tools/ /usr/local/bin/"
+CLUSTER_TOOLS = ("plurx-cluster-check",)
+VARIANT_ARG = "ARG PLURXD_VARIANT=standalone"
+VARIANTS = ("standalone", "cluster")
+RELEASE_VARIANT = "cluster"
 SUPPORTED_DEBUG_COPIES = tuple(
     (name, f"COPY --from=build /{name}.dwp /usr/local/bin/{name}.dwp",
      f"COPY --chmod=0644 release-bin/{name}.dwp /usr/local/bin/{name}.dwp")
@@ -292,11 +303,25 @@ def _runtime(source: str) -> str:
     return assets + final_stage + final
 
 
-def required_binaries(source: str) -> tuple[str, ...]:
+def _variant(variant: str) -> str:
+    if variant not in VARIANTS:
+        raise ValueError(f"plurxd variant must be one of {', '.join(VARIANTS)}")
+    return variant
+
+
+def _cluster_tools(runtime: str, variant: str) -> tuple[str, ...]:
+    count = runtime.count(CLUSTER_TOOLS_COPY)
+    if count > 1:
+        raise ValueError("tagged runtime copies the cluster tools more than once")
+    return CLUSTER_TOOLS if count and _variant(variant) == "cluster" else ()
+
+
+def required_binaries(source: str, variant: str = RELEASE_VARIANT) -> tuple[str, ...]:
     """Return the exact supported binary set copied by the tagged runtime."""
 
     runtime = _runtime(source)
-    unrecognized = runtime
+    tools = _cluster_tools(runtime, variant)
+    unrecognized = runtime.replace(CLUSTER_TOOLS_COPY, "")
     binaries: list[str] = []
     for name, source_copy, _artifact_copy in SUPPORTED_BINARY_COPIES:
         count = runtime.count(source_copy)
@@ -304,7 +329,9 @@ def required_binaries(source: str) -> tuple[str, ...]:
             raise ValueError("tagged runtime must copy one /plurxd build artifact")
         if count > 1:
             raise ValueError(f"tagged runtime copies /{name} more than once")
-        if count == 1:
+        if count == 1 or name in tools:
+            if count == 1 and name in tools:
+                raise ValueError(f"tagged runtime copies /{name} twice")
             binaries.append(name)
         unrecognized = unrecognized.replace(source_copy, "")
     for _name, source_copy, _artifact_copy in SUPPORTED_DEBUG_COPIES:
@@ -314,26 +341,30 @@ def required_binaries(source: str) -> tuple[str, ...]:
     return tuple(binaries)
 
 
-def required_debug_binaries(source: str) -> tuple[str, ...]:
+def required_debug_binaries(source: str, variant: str = RELEASE_VARIANT) -> tuple[str, ...]:
     """Historical tags have no DWP; profile C must retain the whole binary set."""
     runtime = _runtime(source)
-    binaries = required_binaries(source)
+    binaries = required_binaries(source, variant)
+    tools = _cluster_tools(runtime, variant)
     debug = []
     for name, source_copy, _ in SUPPORTED_DEBUG_COPIES:
         count = runtime.count(source_copy)
         if count > 1:
             raise ValueError("tagged runtime copies packed debug more than once")
-        if count:
+        # The cluster tools directory carries each tool's packed debug beside it.
+        if count or name in tools:
             debug.append(name)
     if debug and tuple(debug) != binaries:
         raise ValueError("tagged runtime must retain packed debug for every binary")
     return tuple(debug)
 
 
-def render(source: str, runtime_image: str | None = None, linux_dolby_package: bool = False) -> str:
+def render(source: str, runtime_image: str | None = None, linux_dolby_package: bool = False,
+           variant: str = RELEASE_VARIANT) -> str:
     runtime = _runtime(source)
-    binaries = required_binaries(source)
-    debug = required_debug_binaries(source)
+    binaries = required_binaries(source, variant)
+    debug = required_debug_binaries(source, variant)
+    tools = _cluster_tools(runtime, variant)
     if runtime_image is not None:
         if not IMMUTABLE_IMAGE.fullmatch(runtime_image):
             raise ValueError("media runtime image must have an immutable sha256 digest")
@@ -374,6 +405,11 @@ def render(source: str, runtime_image: str | None = None, linux_dolby_package: b
     for name, source_copy, artifact_copy in SUPPORTED_DEBUG_COPIES:
         if name in debug:
             runtime = runtime.replace(source_copy, artifact_copy)
+    if CLUSTER_TOOLS_COPY in runtime:
+        artifacts = [copy for name, _, copy in SUPPORTED_BINARY_COPIES if name in tools]
+        artifacts += [copy for name, _, copy in SUPPORTED_DEBUG_COPIES if name in tools and name in debug]
+        runtime = runtime.replace(CLUSTER_TOOLS_COPY, "\n".join(artifacts))
+        runtime = runtime.replace(VARIANT_ARG, f"ARG PLURXD_VARIANT={variant}")
     # A runtime that copies prebuilt private assets keeps the stages producing
     # them; the published runtime image of a digest-bound release already
     # contains them, so that form keeps none.
@@ -404,11 +440,12 @@ def render(source: str, runtime_image: str | None = None, linux_dolby_package: b
     return generated
 
 
-def render_binary_export(source: str) -> str:
+def render_binary_export(source: str, variant: str = RELEASE_VARIANT) -> str:
     """Keep the tagged build stage and export only its runtime binaries."""
 
-    binaries = required_binaries(source)
-    debug = required_debug_binaries(source)
+    binaries = required_binaries(source, variant)
+    debug = required_debug_binaries(source, variant)
+    tools = _cluster_tools(_runtime(source), variant)
     runtime_start = _runtime_start(source)
     stages = _stages(source)
     if not any(stage.name == BUILD_STAGE and stage.start < runtime_start for stage in stages):
@@ -429,10 +466,16 @@ def render_binary_export(source: str) -> str:
             "ENV PLURX_BUILD_SHA=${PLURX_BUILD_SHA}\n"
             + marker,
         )
+    # The build stage builds what its variant argument names; export it as
+    # the default so the exported binaries match the set copied below.
+    if VARIANT_ARG in build_stage:
+        build_stage = build_stage.replace(VARIANT_ARG, f"ARG PLURXD_VARIANT={variant}")
+    def built(name: str) -> str:
+        return f"/cluster-tools/{name}" if name in tools else f"/{name}"
     copies = "\n".join(
-        f"COPY --from=build /{name} /{name}" for name in binaries
+        f"COPY --from=build {built(name)} /{name}" for name in binaries
     )
-    copies += "".join(f"\nCOPY --from=build /{name}.dwp /{name}.dwp" for name in debug)
+    copies += "".join(f"\nCOPY --from=build {built(name)}.dwp /{name}.dwp" for name in debug)
     return (
         build_stage
         + "\nRUN rustc -Vv > /rustc-version\n\n"
@@ -453,6 +496,8 @@ def main() -> int:
     parser.add_argument("--media-repository", help="explicit full mirror repository")
     parser.add_argument("--runtime-image")
     parser.add_argument("--linux-dolby-package", action="store_true")
+    parser.add_argument("--variant", choices=VARIANTS, default=RELEASE_VARIANT,
+                        help="plurxd build the artifacts carry (default: %(default)s)")
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path, nargs="?")
     args = parser.parse_args()
@@ -473,15 +518,16 @@ def main() -> int:
     if args.list_binaries or args.list_debug_binaries:
         if args.output is not None:
             parser.error("--list-binaries does not accept an output path")
-        for name in (required_debug_binaries(source) if args.list_debug_binaries else required_binaries(source)):
+        for name in (required_debug_binaries(source, args.variant) if args.list_debug_binaries
+                     else required_binaries(source, args.variant)):
             print(name)
         return 0
     if args.output is None:
         parser.error("output is required unless --list-binaries is used")
     generated = (
-        render_binary_export(source)
+        render_binary_export(source, args.variant)
         if args.binary_export
-        else render(source, args.runtime_image, args.linux_dolby_package)
+        else render(source, args.runtime_image, args.linux_dolby_package, args.variant)
     )
     args.output.write_text(generated, encoding="utf-8")
     return 0

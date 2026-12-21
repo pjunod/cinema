@@ -156,6 +156,29 @@ labels = ["ci-nonvoter-archive-amd64"]
 workflow = ".forgejo/workflows/rust-units.yml"
 job = "rust_units_archive"
 
+# CI Fleet label classes (FIRECRACKER_LABEL_CLASSES.md in the noirr/ci-fleet repository):
+# every job whose `runs-on` is exactly a class's label runs in a one-job
+# Firecracker VM no larger than the class's `max_profile`, which is set in the
+# ci-fleet controller config. ci-fleet refuses a job that needs more, and the
+# job then waits under `catalog_misses` in its scheduler view. A row here
+# repeats that ceiling so tests/operations/test_contracts.py
+# (`runner_fleet.class_ceiling_breaches`) refuses the workflow change that
+# outgrows its class on its own pull request. A job's need is whole vCPUs for
+# its container's `--cpus` and its `--memory` plus `guest_overhead_mib` (what
+# the guest keeps for itself); write them on one plain `options:` line, or the
+# check refuses the job because it cannot read them. To give a job more,
+# shrink its container, move it to a larger class, or raise the class: the
+# ci-fleet config first (a reviewed ci-fleet change), then the row here.
+# ci-fleet's drift blocks when a row allows more than the controller runs.
+# Rows are added when a class is served, in the change that moves jobs to it:
+#
+#   [[label_classes]]
+#   label = "ci-fleet-plurx-light-v1"
+#   max_vcpus = 3
+#   max_memory_mib = 9216
+#   max_disk_gib = 16
+#   guest_overhead_mib = 2048
+
 # --- lab1: Incus guest host, non-voter -------------------------------------
 [[runners]]
 name = "gha-lab1-general-01"

@@ -1932,9 +1932,11 @@ struct IndexPass {
     /// ([`transcode::copy_index_shared_args_with_input`]). One read of the
     /// source, one index per output.
     outputs: Vec<IndexOutput>,
-    /// Whether the argv ends with the HEVC source tap
-    /// ([`transcode::hevc_source_tap_args`]) on inherited fd
-    /// `3 + outputs.len()`: the packets the decoder-configuration proof reads.
+    /// Whether the child also writes the HEVC source tap, the packets the
+    /// decoder-configuration proof reads: one more output of the same child,
+    /// after every other one, so the pass still reads the source once. Its
+    /// argv is not in `args`: [`with_source_tap`] appends it at the spawn,
+    /// when its [`crate::producer_spawn::ExtraOutput`] names it.
     source_tap: bool,
     expectation: VideoCompletionExpectation,
     refit_origin: Option<RefitPacketOrigin>,
@@ -2308,18 +2310,12 @@ fn shared_index_pass(
         .iter()
         .map(|output| output.video)
         .collect::<Vec<_>>();
-    let mut args =
+    let args =
         crate::subtitle_ride_along::shared_index_argv(file, &videos, input, ride_along.as_ref());
-    // The tap is one more output of the same child, after every other one:
-    // the pass still reads the source once.
+    // The tap's output is made with the child, so its argv is appended then
+    // ([`with_source_tap`]).
     let source_tap = matches!(file.video_codec.as_deref(), Some("hevc" | "h265"))
         && transcode::HevcProofReader::NATIVE == transcode::HevcProofReader::SourceTap;
-    if source_tap {
-        args.extend(transcode::hevc_source_tap_args(&format!(
-            "pipe:{}",
-            source_tap_fd(outputs.len())
-        )));
-    }
     IndexPass {
         args,
         outputs,
@@ -3701,20 +3697,26 @@ async fn build_with_args_owned(
             "this platform builds one identity per index pass".into(),
         ));
     }
-    // The HEVC source tap's pipe, on the fd after the siblings'.
-    #[cfg(unix)]
-    let tap_pipe = match source_tap.then(sibling_pipe).transpose() {
-        Ok(pipe) => pipe,
+    // The HEVC source tap's output: on Unix the fd after the siblings'.
+    let tap = match source_tap
+        .then(|| crate::producer_spawn::ExtraOutput::create(source_tap_fd(outputs.len())))
+        .transpose()
+    {
+        Ok(tap) => tap,
         Err(error) => {
             return all(IndexOutcome::Failed(Box::new(
                 IndexFailure::new(
                     IndexFailureCode::IndexProcessFailed,
-                    format!("creating the HEVC source tap's pipe: {error}"),
+                    format!("creating the HEVC source tap's output: {error}"),
                     0,
                 )
                 .transient(true),
             )));
         }
+    };
+    let args = match &tap {
+        Some(tap) => with_source_tap(args, tap.url()),
+        None => args,
     };
     let mut command = tokio::process::Command::new(ffmpeg_bin());
     if ride_along.is_some() {
@@ -3735,15 +3737,16 @@ async fn build_with_args_owned(
         for (at, (_, writer)) in sibling_pipes.iter().enumerate() {
             mappings.push((writer.as_raw_fd(), 4 + at as SourceFd));
         }
-        if let Some((_, writer)) = &tap_pipe {
-            mappings.push((writer.as_raw_fd(), source_tap_fd(outputs.len())));
-        }
         crate::producer_spawn::Descriptors::from_mappings(&mappings, None)
     };
     #[cfg(not(unix))]
     let descriptors = {
         let _ = source_fd;
         crate::producer_spawn::Descriptors::default()
+    };
+    let descriptors = match &tap {
+        Some(tap) => descriptors.with_extra_output(tap),
+        None => descriptors,
     };
     command
         .args(&args)
@@ -3877,13 +3880,7 @@ async fn build_with_args_owned(
             tokio::net::unix::pipe::Receiver::from_owned_fd(reader)
         })
         .collect::<Result<Vec<_>, _>>();
-    #[cfg(unix)]
-    let tap_reader = tap_pipe
-        .map(|(reader, writer)| {
-            drop(writer);
-            tokio::net::unix::pipe::Receiver::from_owned_fd(reader)
-        })
-        .transpose();
+    let tap_reader = tap.map(|tap| tap.into_reader(&child)).transpose();
     if let Some(execution) = source_owned {
         execution
             .hooks
@@ -3899,10 +3896,10 @@ async fn build_with_args_owned(
         _ => (None, None),
     };
     #[cfg(not(unix))]
-    let sibling_readers: Option<Vec<tokio::process::ChildStdout>> = stdout.is_some().then(Vec::new);
-    // No source tap here: `HevcProofReader::NATIVE` is the trace.
-    #[cfg(not(unix))]
-    let tap_reader: Option<Option<tokio::process::ChildStdout>> = Some(None);
+    let (sibling_readers, tap_reader) = match (stdout.is_some(), tap_reader) {
+        (true, Ok(tap)) => (Some(Vec::<tokio::process::ChildStdout>::new()), Some(tap)),
+        _ => (None, None),
+    };
     let (Some(stdout), Some(sibling_readers), Some(tap_reader)) =
         (stdout, sibling_readers, tap_reader)
     else {
@@ -4469,10 +4466,23 @@ fn finish_header_scan(
     );
 }
 
-/// The fd the HEVC source tap writes to in a pass of `outputs` identities:
-/// the one after the siblings' (`4 .. 3 + outputs`).
+/// The fd the HEVC source tap writes to in a pass of `outputs` identities on
+/// Unix: the one after the siblings' (`4 .. 3 + outputs`).
 fn source_tap_fd(outputs: usize) -> SourceFd {
     3 + outputs as SourceFd
+}
+
+/// A pass's argv with its HEVC source tap written to `url`: the global
+/// options an extra output needs first, the tap as the last output.
+fn with_source_tap(mut args: Vec<String>, url: &str) -> Vec<String> {
+    args.splice(
+        0..0,
+        crate::producer_spawn::ExtraOutput::FFMPEG_GLOBAL_ARGS
+            .iter()
+            .map(|arg| (*arg).to_owned()),
+    );
+    args.extend(transcode::hevc_source_tap_args(url));
+    args
 }
 
 /// Bounds of the source tap's reader. `hevc_source_tap_args` cuts a fragment
