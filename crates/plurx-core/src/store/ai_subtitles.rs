@@ -57,6 +57,14 @@ pub enum IntentAccess {
         request_id: String,
         intent: Intent,
     },
+    /// Move a watching text viewer's playhead, which the worker translates
+    /// from. Only the receipt's own playback moves it, and only while that
+    /// viewer still waits on the work.
+    MoveTextViewer {
+        id: String,
+        playback_id: String,
+        position_ms: i64,
+    },
     ReleaseTextViewer {
         id: String,
         playback_id: String,
@@ -322,6 +330,31 @@ pub(super) async fn intent<T: QueueSql>(
                 encode(&body)?, true, false,
             ).await?;
             "request_id=json_extract($1,'$.request_id')"
+        }
+        IntentAccess::MoveTextViewer {
+            id,
+            playback_id,
+            position_ms,
+        } if uuid(&id) && uuid(&playback_id) && (0..=14_400_000).contains(&position_ms) => {
+            body["id"] = id.into();
+            body["playback"] = playback_id.into();
+            body["position_ms"] = position_ms.into();
+            store.queue_sql(format!(
+                "UPDATE subtitle_translation_requests
+                 SET outcome_json=json_set(outcome_json,'$.intent.position_ms',json_extract($1,'$.position_ms'))
+                 WHERE {INTENT_RECEIPT} AND user_id=json_extract($1,'$.user_id')
+                 AND expires_at_ms>json_extract($1,'$.now_ms')
+                 AND json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id')
+                 AND json_extract(outcome_json,'$.intent.route')='text'
+                 AND json_extract(outcome_json,'$.intent.position_ms')<>json_extract($1,'$.position_ms')
+                 AND COALESCE(json_extract(outcome_json,'$.intent.playback_id'),json_extract($1,'$.id'))=json_extract($1,'$.playback')
+                 AND EXISTS(SELECT 1 FROM background_job_waiters w
+                   WHERE w.request_scope='subtitle-text-user:' || json_extract($1,'$.user_id')
+                     AND w.request_id=json_extract($1,'$.id')
+                     AND w.job_id=json_extract(outcome_json,'$.intent.producer_id')
+                     AND w.consumer_kind='subtitle_text_translation' AND w.state='pending')"
+            ), encode(&body)?, true, false).await?;
+            "json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id')"
         }
         IntentAccess::ReleaseTextViewer { id, playback_id } if uuid(&id) && uuid(&playback_id) => {
             body["id"] = id.into();

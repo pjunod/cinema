@@ -538,12 +538,49 @@ async fn operation(
         .0)
 }
 
+/// What a text translation's partial cues are read with.
+struct TextProgress {
+    payload: JobPayload,
+    /// Known once the first slice is published.
+    total_cues: Option<u64>,
+}
+
+/// The time range around a window whose cues are all translated. Text is
+/// translated from the viewer's playhead, so the finished cues can start
+/// anywhere: this is the unbroken run of them that reaches into the window.
+/// It reaches the start of the film only from the first cue, and its end only
+/// from the last; a gap between runs is never reported as ready.
+fn text_coverage(
+    cues: &[plurx_core::store::subtitle_text_translation::TextTranslationCue],
+    total_cues: Option<u64>,
+    duration_ms: i64,
+    from: i64,
+    to: i64,
+) -> Option<(i64, i64)> {
+    cues.chunk_by(|a, b| a.cue_index + 1 == b.cue_index)
+        .filter_map(|run| {
+            let (first, last) = (run.first()?, run.last()?);
+            let start = if first.cue_index == 0 {
+                0
+            } else {
+                first.start_ms
+            };
+            let end = if total_cues == Some(u64::from(last.cue_index) + 1) {
+                duration_ms.max(last.end_ms)
+            } else {
+                last.end_ms
+            };
+            Some((start, end))
+        })
+        .find(|(start, end)| *start < to && *end > from)
+}
+
 async fn operation_with_text_payload(
     state: &AppState,
     user: &User,
     file: &MediaFile,
     intent: &Intent,
-) -> Result<(Value, Option<JobPayload>), ApiError> {
+) -> Result<(Value, Option<TextProgress>), ApiError> {
     let mut text_payload = None;
     let producer = || {
         intent
@@ -619,7 +656,10 @@ async fn operation_with_text_payload(
             .await?
             {
                 Some((row, payload)) => {
-                    text_payload = Some(payload);
+                    text_payload = Some(TextProgress {
+                        payload,
+                        total_cues: row["progress"]["total"].as_u64().filter(|total| *total > 0),
+                    });
                     row
                 }
                 None => json!({"state":"failed","reason":"job_expired"}),
@@ -826,16 +866,15 @@ pub(crate) async fn cues(
                 }
             }
             IntentRoute::Text => {
-                let cues = match text_payload {
-                    Some(payload) => state.store.read_text_translation_cues(payload).await?,
-                    None => Vec::new(),
+                let (cues, total_cues) = match text_payload {
+                    Some(text) => (
+                        state.store.read_text_translation_cues(text.payload).await?,
+                        text.total_cues,
+                    ),
+                    None => (Vec::new(), None),
                 };
-                let ready = cues
-                    .iter()
-                    .enumerate()
-                    .take_while(|(i, cue)| *i as u32 == cue.cue_index)
-                    .last()
-                    .map(|(_, cue)| (0, cue.end_ms));
+                let duration_ms = summary["duration_ms"].as_i64().unwrap_or(0);
+                let ready = text_coverage(&cues, total_cues, duration_ms, from, to);
                 let visible = cues
                     .into_iter()
                     .filter(|cue| cue.start_ms < to && cue.end_ms > from)
@@ -892,7 +931,21 @@ pub(crate) async fn update_viewer(
     }
     ai_subtitles::may_start(state.store.as_ref(), &user).await?;
     let (intent, file) = resolved_intent(&state, &user, id).await?;
-    if intent.route == IntentRoute::Audio {
+    if intent.route == IntentRoute::Text {
+        // The worker translates onwards from here.
+        state
+            .store
+            .ai_subtitle_intent(
+                user.id,
+                now(),
+                IntentAccess::MoveTextViewer {
+                    id: intent.id.clone(),
+                    playback_id: playback(&intent, input.playback_id)?,
+                    position_ms: input.position_ms,
+                },
+            )
+            .await?;
+    } else if intent.route == IntentRoute::Audio {
         let playback_id = playback(&intent, input.playback_id)?;
         let operation_id = intent
             .producer_id
@@ -1261,4 +1314,61 @@ pub(crate) async fn describe(
         "alternatives":alternatives,
         "operation":progress,
     })))
+}
+
+#[cfg(test)]
+mod text_coverage_tests {
+    use super::text_coverage;
+    use plurx_core::store::subtitle_text_translation::TextTranslationCue;
+
+    /// Ten-second cues with ten-second pauses: cue 3 runs from 1:00 to 1:10.
+    fn cues(indexes: &[u32]) -> Vec<TextTranslationCue> {
+        indexes
+            .iter()
+            .map(|index| TextTranslationCue {
+                cue_index: *index,
+                input_sha256: String::new(),
+                id: index.to_string(),
+                start_ms: i64::from(*index) * 20_000,
+                end_ms: i64::from(*index) * 20_000 + 10_000,
+                text: "Text".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn translated_text_is_ready_only_in_the_unbroken_run_around_the_window() {
+        let film = 1_000_000;
+        // Translated around 10:00, with nothing before it.
+        let ahead = cues(&[30, 31, 32]);
+        assert_eq!(
+            text_coverage(&ahead, Some(50), film, 590_000, 635_000),
+            Some((600_000, 650_000))
+        );
+        assert_eq!(text_coverage(&ahead, Some(50), film, 0, 45_000), None);
+        // Two runs: each window sees its own, never the gap between them.
+        let two = cues(&[0, 1, 30, 31]);
+        assert_eq!(
+            text_coverage(&two, Some(50), film, 0, 45_000),
+            Some((0, 30_000))
+        );
+        assert_eq!(
+            text_coverage(&two, Some(50), film, 600_000, 645_000),
+            Some((600_000, 630_000))
+        );
+        assert_eq!(text_coverage(&two, Some(50), film, 100_000, 145_000), None);
+        // A pause between two finished cues is ready.
+        assert_eq!(
+            text_coverage(&ahead, Some(50), film, 611_000, 619_000),
+            Some((600_000, 650_000))
+        );
+        // The last cue reaches the end of the film, once the count is known.
+        let tail = cues(&[48, 49]);
+        assert_eq!(
+            text_coverage(&tail, Some(50), film, 992_000, 999_000),
+            Some((960_000, film))
+        );
+        assert_eq!(text_coverage(&tail, None, film, 992_000, 999_000), None);
+        assert_eq!(text_coverage(&[], None, film, 0, 45_000), None);
+    }
 }

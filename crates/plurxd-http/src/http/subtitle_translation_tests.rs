@@ -2314,6 +2314,43 @@ async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quot
                     .store
                     .ai_subtitle_active_work(user, None, crate::clock::clock_ms())
             };
+            let watch = |user: &User, id: &str, playback: &Value, position_ms: i64| {
+                routes::update_viewer(
+                    AuthUser(user.clone()),
+                    State(f.state.clone()),
+                    ApiPath(id.to_owned()),
+                    Json(input(json!({"playback_id":playback,"position_ms":position_ms,"playback_rate":1.0}))),
+                )
+            };
+            let position = |user: i64, id: String| {
+                let store = Arc::clone(&f.state.store);
+                async move {
+                    store
+                        .ai_subtitle_intent(
+                            user,
+                            crate::clock::clock_ms(),
+                            IntentAccess::Operation { id },
+                        )
+                        .await
+                        .expect("read the viewer's receipt")
+                        .expect("receipt")
+                        .position_ms
+                }
+            };
+            let joined_id = joined["id"].as_str().expect("joined operation").to_owned();
+            watch(&f.viewer, id, &first_request["playback_id"], 42_000)
+                .await
+                .expect("a text viewer reports its playhead");
+            assert_eq!(position(f.viewer.id, id.to_owned()).await, 42_000);
+            assert_eq!(
+                position(f.viewer.id, joined_id.clone()).await,
+                0,
+                "another playback of the same work keeps its own playhead"
+            );
+            watch(&f.viewer, id, &second_playback["playback_id"], 7_000)
+                .await
+                .expect("wrong playback is a no-op");
+            assert_eq!(position(f.viewer.id, id.to_owned()).await, 42_000);
             stop(&f.viewer, id, &second_playback["playback_id"])
                 .await
                 .expect("wrong playback is a no-op");
@@ -2328,6 +2365,14 @@ async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quot
                     .await
                     .expect("same account still watches"),
                 2
+            );
+            watch(&f.viewer, id, &first_request["playback_id"], 9_000)
+                .await
+                .expect("a released viewer may still report");
+            assert_eq!(
+                position(f.viewer.id, id.to_owned()).await,
+                42_000,
+                "a released viewer no longer steers the work"
             );
             stop(
                 &f.viewer,

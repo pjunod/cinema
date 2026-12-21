@@ -228,6 +228,7 @@ All routes are under `/api/v1`. All take a signed-in user, and `who` decides whe
 - **`Operation`** is `{id, route, state: "queued"|"working"|"complete"|"failed"|"stopped",
   ready_to_ms, duration_ms, progress, reason, track_index: n|null, spoken_language}`.
   - `ready_to_ms` is how far ahead the cues are ready. It draws the green mark on the timeline.
+  - On the text route, work starts at the viewer's position, follows each heartbeat, and wraps to the beginning once it reaches the end. In a cues response, `ready_from_ms`–`ready_to_ms` is the unbroken run of finished cues that reaches into the requested window, so it can start mid-film. Several viewers of one job take turns, a slice each.
   - `track_index` is set once the stored track exists. Clients then select that index as an ordinary subtitle track and stop reading cues.
 - **`PUT /ai-subtitles/operations/{id}/viewer`** with `{position_ms, playback_rate}` is the viewer heartbeat (the demand), sent every 10 s while the entry is selected. A seek past `ready_to_ms` moves the work to the new position. `DELETE` on the same route releases it.
 - **`GET /ai-subtitles/operations/{id}`** reads the current account’s exact operation independently of its subtitle-language preference.

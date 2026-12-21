@@ -296,10 +296,8 @@ async fn execute(
                     },
                 );
             }
-            let missing = (0..cues.len())
-                .filter(|index| !translated.contains_key(index))
-                .take(8)
-                .collect::<Vec<_>>();
+            let playheads = viewer_playheads(state, job_id).await?;
+            let missing = next_slice(&cues, &translated, &playheads);
             if !missing.is_empty() {
                 let chunk = missing
                     .iter()
@@ -464,10 +462,76 @@ fn first_slice(candidate: &plurx_core::store::background_jobs::BackgroundJob) ->
         == 0
 }
 
-/// Whether a viewer still waits on this text translation: a pending live
-/// request, not one whose player released it into a background finish
-/// (`IntentAccess::ReleaseTextViewer`).
+/// Cues translated and published together.
+const SLICE_CUES: usize = 8;
+
+/// The next cues to translate: the untranslated ones from a viewer's playhead
+/// onwards, then the ones before it. Each cue is translated on its own, so any
+/// order gives the same track. Viewers at different places take turns; with
+/// nobody watching, the work runs from the first cue.
+fn next_slice(
+    cues: &[text::TextCue],
+    translated: &std::collections::BTreeMap<usize, text::TextCue>,
+    playheads: &[i64],
+) -> Vec<usize> {
+    let start = if playheads.is_empty() {
+        0
+    } else {
+        let playhead = playheads[translated.len().div_ceil(SLICE_CUES) % playheads.len()];
+        cues.iter()
+            .position(|cue| cue.end_ms > playhead)
+            .unwrap_or(0)
+    };
+    (start..cues.len())
+        .chain(0..start)
+        .filter(|index| !translated.contains_key(index))
+        .take(SLICE_CUES)
+        .collect()
+}
+
+/// Where each viewer waiting on this translation is watching.
+async fn viewer_playheads(state: &TextWorker<'_>, job_id: &str) -> Result<Vec<i64>, StoreError> {
+    use plurx_core::store::ai_subtitles::IntentAccess;
+    let now = crate::clock::clock_ms();
+    let mut playheads = Vec::new();
+    for waiter in waiting_viewers(state, job_id).await? {
+        let Some(user) = waiter
+            .scope
+            .strip_prefix("subtitle-text-user:")
+            .and_then(|user| user.parse().ok())
+        else {
+            continue;
+        };
+        // A request made outside the AI subtitle API has no receipt here.
+        if let Some(intent) = state
+            .local
+            .store
+            .ai_subtitle_intent(
+                user,
+                now,
+                IntentAccess::Operation {
+                    id: waiter.request_id,
+                },
+            )
+            .await?
+        {
+            playheads.push(intent.position_ms);
+        }
+    }
+    Ok(playheads)
+}
+
+/// Whether a viewer still waits on this text translation.
 async fn viewer_waiting(state: &TextWorker<'_>, job_id: &str) -> Result<bool, StoreError> {
+    Ok(!waiting_viewers(state, job_id).await?.is_empty())
+}
+
+/// The pending live requests on this text translation, not those whose player
+/// released them into a background finish (`IntentAccess::ReleaseTextViewer`).
+async fn waiting_viewers(
+    state: &TextWorker<'_>,
+    job_id: &str,
+) -> Result<Vec<plurx_core::store::background_jobs::JobWaiter>, StoreError> {
     let now = crate::clock::clock_ms();
     Ok(state
         .local
@@ -479,12 +543,13 @@ async fn viewer_waiting(state: &TextWorker<'_>, job_id: &str) -> Result<bool, St
         })
         .await?
         .waiters
-        .iter()
-        .any(|waiter| {
+        .into_iter()
+        .filter(|waiter| {
             waiter.consumer_kind == "subtitle_text_translation"
                 && waiter.state == "pending"
                 && waiter.deadline_ms.is_none_or(|deadline| deadline > now)
-        }))
+        })
+        .collect())
 }
 
 pub async fn worker_pass(
@@ -691,6 +756,60 @@ pub(crate) fn safe_reason(message: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ten-second cues, back to back.
+    fn cue(index: usize) -> text::TextCue {
+        text::TextCue {
+            id: index.to_string(),
+            start_ms: index as i64 * 10_000,
+            end_ms: (index as i64 + 1) * 10_000,
+            text: "Text".into(),
+        }
+    }
+
+    #[test]
+    fn a_text_translation_starts_at_its_viewers_playhead_and_follows_a_seek() {
+        let cues = (0..40).map(cue).collect::<Vec<_>>();
+        let mut translated = std::collections::BTreeMap::new();
+        let mut run = |playheads: &[i64]| {
+            let slice = next_slice(&cues, &translated, playheads);
+            translated.extend(slice.iter().map(|index| (*index, cues[*index].clone())));
+            slice
+        };
+        // The cue on screen at 3:25 is the 21st.
+        assert_eq!(run(&[205_000]), (20..28).collect::<Vec<_>>());
+        assert_eq!(run(&[215_000]), (28..36).collect::<Vec<_>>());
+        // A seek back is served next; what is already translated is skipped.
+        assert_eq!(run(&[50_000]), (5..13).collect::<Vec<_>>());
+        // Past the last cue still missing, it wraps to the beginning.
+        assert_eq!(run(&[390_000]), vec![39, 0, 1, 2, 3, 4, 13, 14]);
+        // Nobody watching: finish in film order.
+        assert_eq!(run(&[]), vec![15, 16, 17, 18, 19, 36, 37, 38]);
+        assert!(run(&[0]).is_empty());
+        assert!(translated.into_keys().eq(0..40), "every cue, in film order");
+    }
+
+    #[test]
+    fn viewers_at_different_places_take_turns() {
+        let cues = (0..80).map(cue).collect::<Vec<_>>();
+        let mut translated = std::collections::BTreeMap::new();
+        let mut firsts = Vec::new();
+        for _ in 0..4 {
+            let slice = next_slice(&cues, &translated, &[0, 400_000]);
+            firsts.push(slice[0]);
+            translated.extend(slice.into_iter().map(|index| (index, cues[index].clone())));
+        }
+        assert_eq!(firsts, vec![0, 40, 8, 48]);
+    }
+
+    #[test]
+    fn a_playhead_after_the_last_cue_works_from_the_beginning() {
+        let cues = (0..10).map(cue).collect::<Vec<_>>();
+        assert_eq!(
+            next_slice(&cues, &Default::default(), &[900_000]),
+            (0..8).collect::<Vec<_>>()
+        );
+    }
 
     /// A background producer holds the node's one heavy turn. The single
     /// try a background text translation makes loses to it; a translation a
