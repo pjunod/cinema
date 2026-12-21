@@ -409,6 +409,14 @@ fn a_pairing_refusal_declines_with_its_own_reason_code() {
         status.reason.as_deref(),
         Some("renderer could not pair the base and enhancement layers frame for frame")
     );
+    // Playback info's FEL row reads `processing_skip`: the same sentence, and
+    // never the internal refusal tag.
+    assert_eq!(
+        processing_skip(&session, &generation)
+            .expect("the refusal explains the unused enhancement")
+            .reason,
+        "renderer could not pair the base and enhancement layers frame for frame"
+    );
 
     let (_, session, generation) = waiting(92);
     let (_, run) = take_on_first_frame(92, &session).expect("first frame");
@@ -416,6 +424,26 @@ fn a_pairing_refusal_declines_with_its_own_reason_code() {
     drop(run);
     let status = enhancement_status(&session, &generation).expect("declined status");
     assert_eq!(status.reason_code.as_deref(), Some("declined"));
+
+    // A refusal that names no Dolby Vision fallback stays a generic decline,
+    // and is untagged in both places too.
+    let (_, session, generation) = waiting(93);
+    let (_, run) = take_on_first_frame(93, &session).expect("first frame");
+    run.skipped(&crate::transcode::vod_refusal_error(
+        "vod_dv_planning_invalid",
+        "the Dolby Vision plan does not fit this source",
+    ));
+    drop(run);
+    let status = enhancement_status(&session, &generation).expect("declined status");
+    assert_eq!(status.reason_code.as_deref(), Some("declined"));
+    assert_eq!(
+        status.reason.as_deref(),
+        Some("the Dolby Vision plan does not fit this source")
+    );
+    assert_eq!(
+        processing_skip(&session, &generation).map(|skip| skip.reason),
+        status.reason
+    );
 }
 
 #[test]

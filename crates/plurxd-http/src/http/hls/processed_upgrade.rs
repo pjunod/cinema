@@ -232,7 +232,22 @@ fn lock() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, En
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The sentence a viewer reads for a recorded reason. A classified refusal is
+/// kept tagged (`vod_refusal`) so [`enhancement_status`] can name its code; the
+/// tag is the daemon's own and never part of the explanation.
+fn viewer_reason(reason: &str) -> &str {
+    crate::transcode::vod_refusal(reason).map_or(reason, |(_, message)| message)
+}
+
 pub(in crate::http) fn processing_skip(session: &str, generation: &str) -> Option<ProcessingSkip> {
+    let recorded = recorded_skip(session, generation)?;
+    Some(ProcessingSkip {
+        reason: viewer_reason(&recorded.reason).to_owned(),
+        generation: recorded.generation,
+    })
+}
+
+fn recorded_skip(session: &str, generation: &str) -> Option<ProcessingSkip> {
     match lock().get(session) {
         Some(
             Entry::Skipped { report, .. }
@@ -312,7 +327,12 @@ pub(in crate::http) fn enhancement_status(
             // A classified refusal names its own code (an EL pairing refusal:
             // the layers did not pair, so nothing was FEL-composed).
             Some((code, message)) => status("declined", Some(code), Some(message), None),
-            None => status("declined", Some("declined"), Some(&report.reason), None),
+            None => status(
+                "declined",
+                Some("declined"),
+                Some(viewer_reason(&report.reason)),
+                None,
+            ),
         },
     })
 }
