@@ -297,6 +297,10 @@ internal suspend fun captionPollingLifecycle(current: () -> Boolean, read: suspe
     finally { renewal.cancelAndJoin() }
 }
 
+/** A viewer still waiting for a caption at the playhead asks every second, so a finished cue is not held back. */
+internal fun aiCuePollMs(state: String, readyToMs: Long, positionMs: Long): Long =
+    if ((state == "queued" || state == "working") && readyToMs <= positionMs) 1_000 else 2_000
+
 /** Immutable segments stay inside a bounded source window. No whole-film cue list. */
 internal class CaptionWindow {
     var cues: List<CaptionCue> = emptyList(); private set
@@ -496,6 +500,7 @@ internal class ProgressiveCaptions(
         while (ownsAI(choice)) {
             val at = aiPosition().coerceIn(0, 14_399_999)
             val traversal = aiTraversal
+            var pause = 2_000L
             try {
                 val began = SystemClock.elapsedRealtime()
                 if (lastHeartbeat == 0L || began - lastHeartbeat >= 10_000) {
@@ -519,6 +524,7 @@ internal class ProgressiveCaptions(
                 if (!ownsAI(choice)) return
                 if (traversal == aiTraversal) {
                     if (finishAIIfTerminal(reply.state)) return
+                    pause = aiCuePollMs(reply.state, reply.ready_to_ms, at)
                     if (reply.state != "complete" || reply.cues.isNotEmpty()) window.replaceAI(reply.cues)
                     status = if (reply.state == "complete") "Loading stored subtitles…"
                         else if (reply.ready_to_ms > at) "Working" else "Preparing AI subtitles…"
@@ -531,7 +537,7 @@ internal class ProgressiveCaptions(
                 if (terminalAIOperationError(e)) { off(); return }
                 status = "Reconnecting to AI subtitles…"
             }
-            withTimeoutOrNull(2_000) { renewalWake.receive() }
+            withTimeoutOrNull(pause) { renewalWake.receive() }
         }
     }
 

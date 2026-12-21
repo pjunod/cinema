@@ -306,6 +306,12 @@ async function aiCaptionPoll(session){
     }
   }
 }
+// A viewer still waiting for a caption here is asked for every second, so a
+// finished cue is not held back by the poll. Once captions cover the playhead
+// the window already reaches ahead of it, and the usual pace is enough.
+function aiCaptionPollDelay(result,position){
+  return result&&aiCaptionActive(result)&&!(result.ready_to_ms>position)?1000:2500;
+}
 async function aiCaptionPollWindow(session){
   clearTimeout(session.timer);
   const windowId=++session.window;
@@ -315,6 +321,7 @@ async function aiCaptionPollWindow(session){
   const canSelect=()=>current()&&PLAYER===session.player&&!(typeof play==="function"&&play.pendingIntent);
   const pos=aiCaptionPosition(session),path=aiCaptionOperationPath(session.operation.id);
   const download=session.operation.route==="download";
+  let delay=2500;
   try{
     if(!download&&Date.now()>=session.heartbeat&&(aiCaptionActive(session.operation)||session.operation.state==="complete")){
       const operation=await api(path+"/viewer",{method:"PUT",signal:session.controller.signal,body:{
@@ -336,6 +343,7 @@ async function aiCaptionPollWindow(session){
     const saved=result.state==="complete"&&(result.track_id||download&&result.track_index!=null);
     if(!download&&(!saved||result.cues?.length)){
       session.status=result.ready_to_ms>pos?"Working":"Preparing…";
+      delay=aiCaptionPollDelay(result,pos);
       aiCaptionCoverage(session,result);
       aiCaptionPaint(session,result.cues);
     }
@@ -351,7 +359,7 @@ async function aiCaptionPollWindow(session){
     }
     session.status="Reconnecting…";
   }
-  if(current())session.timer=setTimeout(()=>void aiCaptionPoll(session),2500);
+  if(current())session.timer=setTimeout(()=>void aiCaptionPoll(session),delay);
 }
 
 async function aiCaptionUseStored(session,result,current){

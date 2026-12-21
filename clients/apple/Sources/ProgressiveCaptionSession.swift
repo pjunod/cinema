@@ -43,7 +43,12 @@ final class ProgressiveCaptionSession: ObservableObject {
     @Published private(set) var aiOptions: AISubtitleOptions?
     private var aiOperation: AISubtitleOperation?
     private var offeredStoredAI = false
-    var waitForAIPoll: () async throws -> Void = { try await Task.sleep(for: .seconds(2)) }
+    var waitForAIPoll: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    /// A viewer still waiting for a caption at the playhead asks every second,
+    /// so a finished cue is not held back by the poll.
+    static func aiPollDelay(active: Bool, readyToMs: Int, position: Int) -> Duration {
+        active && readyToMs <= position ? .seconds(1) : .seconds(2)
+    }
     var aiRoute: String? { aiOperation?.route }
     private(set) var aiPlaybackId: String?
     @Published private(set) var status = "Choose a spoken language and caption action."
@@ -184,7 +189,7 @@ final class ProgressiveCaptionSession: ObservableObject {
                                                    captured: captured, playback: playback, complete: complete)
                                 return
                             }
-                            try? await self.waitForAIPoll()
+                            try? await self.waitForAIPoll(.seconds(2))
                             guard self.current(captured), self.aiPlaybackId == playback else { return }
                             do {
                                 let update: CaptionHTTPReply<AISubtitleOperation> = try await api.caption(
@@ -246,6 +251,7 @@ final class ProgressiveCaptionSession: ObservableObject {
             let position = min(14_399_999, max(0, seekDemandPosition ?? sample.position))
             let traversal = windowGeneration
             let began = ProcessInfo.processInfo.systemUptime
+            var delay = Duration.seconds(2)
             do {
                 if aiOperation?.active == true, began - lastHeartbeat >= 10 {
                     do {
@@ -281,6 +287,8 @@ final class ProgressiveCaptionSession: ObservableObject {
                         return CaptionCue(cueId: "\(cue.startMs)-\(cue.endMs)-\(index)",
                                           startMs: cue.startMs, endMs: cue.endMs, text: cue.text)
                     }
+                    delay = Self.aiPollDelay(active: result.state == "queued" || result.state == "working",
+                                             readyToMs: result.readyToMs, position: position)
                     ranges = result.readyFromMs.map { [CaptionRange(startMs: $0, endMs: result.readyToMs)] } ?? []
                     publishWindow()
                     if result.state == "complete", let track = result.trackId, canOfferStored() {
@@ -295,7 +303,7 @@ final class ProgressiveCaptionSession: ObservableObject {
                 }
                 status = "Reconnecting to AI subtitles…"
             }
-            try? await waitForAIPoll()
+            try? await waitForAIPoll(delay)
         }
     }
 

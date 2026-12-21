@@ -329,3 +329,28 @@ test("an expired item operation frees the control for another explicit request",
   assert.equal(options.has(file), false);
   assert.equal(status.textContent, "Operation expired");
 });
+
+test("a viewer waiting for the first caption polls every second", async () => {
+  const pauses = [];
+  let window;
+  const player = {}, session = { player, playbackId: "p", video: { playbackRate: 1 }, window: 0,
+    heartbeat: Number.MAX_SAFE_INTEGER, controller: new AbortController(),
+    operation: { id: "o", route: "text", state: "queued" } };
+  const c = vm.createContext({
+    PLAYER: player, URLSearchParams, clearTimeout() {},
+    setTimeout: (_, delay) => { pauses.push(delay); return 1; },
+    aiCaptionPlaybackCurrent: () => true, aiCaptionPosition: () => 600_000,
+    aiCaptionOperationPath: id => id, aiCaptionTerminalError: () => false,
+    aiCaptionCoverage() {}, aiCaptionPaint() {}, aiCaptionPoll() {},
+    api: async () => { if (window) return window; throw Error("offline"); },
+  });
+  for (const fn of ["aiCaptionActive", "aiCaptionPollDelay", "aiCaptionPollWindow"]) vm.runInContext(source(fn), c);
+  for (window of [
+    { state: "queued", cues: [], ready_to_ms: 0 },
+    { state: "working", cues: [], ready_to_ms: 600_000 },
+    { state: "working", cues: [], ready_to_ms: 640_000 },
+    { state: "complete", cues: [], ready_to_ms: 0 },
+    null,
+  ]) await c.aiCaptionPollWindow(session);
+  assert.deepEqual(pauses, [1000, 1000, 2500, 2500, 2500]);
+});
