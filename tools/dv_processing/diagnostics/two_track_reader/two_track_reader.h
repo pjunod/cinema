@@ -37,6 +37,7 @@ struct ttr_tag {
   uint64_t generation;
   int64_t sequence;  // coded video sequence: changes where picture order resets
   int poc;
+  bool rpu;  // the access unit carries one, whatever the decoder made of it
 };
 
 struct ttr_queue {
@@ -175,6 +176,24 @@ static enum ttr_status ttr_associate(struct ttr_reader *r) {
   return TTR_OK;
 }
 
+static bool ttr_transport(const struct ttr_reader *r) {
+  return !strcmp(r->input->iformat->name, "mpegts");
+}
+
+// A transport stream's descriptor may set the bits behind the compatibility ID
+// to ones, as reserved bits are. libavformat reads two of them as extended
+// metadata compression, which Profile 7 does not have, and the strict decoder
+// then drops every RPU. The RPU's own checks stay in force.
+static void ttr_reserved_bits(const struct ttr_reader *r, AVCodecContext *decoder) {
+  const AVPacketSideData *side = av_packet_side_data_get(
+      decoder->coded_side_data, decoder->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF);
+  if (!ttr_transport(r) || !side || side->size < sizeof(AVDOVIDecoderConfigurationRecord))
+    return;
+  AVDOVIDecoderConfigurationRecord *config = (void *)side->data;
+  if (config->dv_profile == 7 && config->dv_md_compression == AV_DOVI_COMPRESSION_EXTENDED)
+    config->dv_md_compression = AV_DOVI_COMPRESSION_NONE;
+}
+
 // --- open and close --------------------------------------------------------
 
 static void ttr_clear(struct ttr_reader *r) {
@@ -227,6 +246,7 @@ static enum ttr_status ttr_open(struct ttr_reader *r, const char *path, int thre
         avcodec_parameters_to_context(decoder, r->stream[k]->codecpar) < 0 ||
         avcodec_parameters_to_context(r->parse[k], r->stream[k]->codecpar) < 0)
       return ttr_refuse(r, TTR_FAILED, "decoder parameters");
+    ttr_reserved_bits(r, decoder);
     decoder->pkt_timebase = r->stream[k]->time_base;
     decoder->thread_count = threads;
     decoder->thread_type = FF_THREAD_FRAME;
@@ -297,7 +317,11 @@ static enum ttr_status ttr_scan(struct ttr_reader *r, int64_t limit, int64_t *ea
   return TTR_OK;
 }
 
+// Where one seek starts reading: at a layer's cue or, for TTR_LAYERS, at the
+// start of the file.
 static int ttr_demux_seek(struct ttr_reader *r, int layer, int64_t at) {
+  if (layer == TTR_LAYERS)
+    return av_seek_frame(r->input, -1, 0, AVSEEK_FLAG_BYTE);
   AVStream *stream = r->stream[layer];
   int64_t ts = av_rescale_q_rnd(at, r->stream[TTR_BL]->time_base, stream->time_base,
                                 AV_ROUND_DOWN);
@@ -323,6 +347,21 @@ static enum ttr_status ttr_reset(struct ttr_reader *r) {
   return TTR_OK;
 }
 
+static enum ttr_status ttr_try(struct ttr_reader *r, int layer, int64_t at, int64_t limit,
+                               int64_t *earliest) {
+  *earliest = INT64_MAX;
+  if (ttr_demux_seek(r, layer, at) < 0)
+    return TTR_OK;
+  r->seek_attempts++;
+  enum ttr_status status = ttr_scan(r, limit, earliest);
+  if (status || !r->start[TTR_BL].found || !r->start[TTR_EL].found)
+    return status;
+  if (ttr_demux_seek(r, layer, at) < 0)
+    return ttr_refuse(r, TTR_FAILED, "repeat of a proven seek");
+  r->positioned = true;
+  return TTR_OK;
+}
+
 // A demuxer seek positions one stream and may drop the other's packets that
 // precede it, in the same cluster as well as in an earlier one. So no seek
 // point is trusted: each is read forward until it has shown a random-access
@@ -341,18 +380,9 @@ static enum ttr_status ttr_seek(struct ttr_reader *r, struct AVRational target) 
   for (int64_t at = r->target; at >= limit;) {
     int64_t earliest = INT64_MAX;
     for (int layer = 0; layer < TTR_LAYERS; layer++) {
-      if (ttr_demux_seek(r, layer, at) < 0)
-        continue;
-      r->seek_attempts++;
       int64_t seen;
-      if ((status = ttr_scan(r, limit, &seen)))
+      if ((status = ttr_try(r, layer, at, limit, &seen)) || r->positioned)
         return status;
-      if (r->start[TTR_BL].found && r->start[TTR_EL].found) {
-        if (ttr_demux_seek(r, layer, at) < 0)
-          return ttr_refuse(r, TTR_FAILED, "repeat of a proven seek");
-        r->positioned = true;
-        return TTR_OK;
-      }
       if (seen < earliest)
         earliest = seen;
     }
@@ -360,6 +390,12 @@ static enum ttr_status ttr_seek(struct ttr_reader *r, struct AVRational target) 
       break;
     at = earliest - 1;
   }
+  // A transport stream has no index, and a seek to a time at its beginning can
+  // land behind the first pictures. Only reading from the first byte shows them.
+  int64_t seen;
+  if (ttr_transport(r) &&
+      ((status = ttr_try(r, TTR_LAYERS, 0, limit, &seen)) || r->positioned))
+    return status;
   return ttr_refuse(r, TTR_SEEK, "no random-access picture at or before the target in both layers");
 }
 
@@ -412,11 +448,11 @@ static enum ttr_status ttr_receive(struct ttr_reader *r, int layer) {
 }
 
 struct ttr_units {
-  bool idr, wrapped_layer;
+  bool idr, wrapped_layer, rpu;
 };
 
 static struct ttr_units ttr_inspect(const AVPacket *packet, const AVCodecParameters *parameters) {
-  struct ttr_units units = {false, false};
+  struct ttr_units units = {false, false, false};
   bool sliced = false;
   bool prefixed = parameters->extradata_size >= 23 && parameters->extradata[0] == 1;
   int length_size = prefixed ? (parameters->extradata[21] & 3) + 1 : 0;
@@ -444,6 +480,7 @@ static struct ttr_units ttr_inspect(const AVPacket *packet, const AVCodecParamet
     }
     // A single track carries the other layer's units as unspecified type 63.
     units.wrapped_layer |= type == 63;
+    units.rpu |= type == 62;
   }
   return units;
 }
@@ -467,7 +504,8 @@ static enum ttr_status ttr_send(struct ttr_reader *r, int layer) {
   if (!(packet->opaque_ref = av_buffer_alloc(sizeof(struct ttr_tag))))
     return ttr_refuse(r, TTR_FAILED, "packet identity");
   *(struct ttr_tag *)packet->opaque_ref->data = (struct ttr_tag){
-      r->generation, r->sequence[layer], r->parser[layer]->output_picture_number};
+      r->generation, r->sequence[layer], r->parser[layer]->output_picture_number,
+      units.rpu};
   if (avcodec_send_packet(r->decoder[layer], packet) < 0)
     return ttr_refuse(r, TTR_FAILED, "decoder send");
   return ttr_receive(r, layer);
@@ -525,6 +563,8 @@ static enum ttr_status ttr_match(struct ttr_reader *r, AVFrame *pair[TTR_LAYERS]
       tag[TTR_EL].sequence == r->last_pair[TTR_EL].sequence &&
       tag[TTR_BL].poc - r->last_pair[TTR_BL].poc != tag[TTR_EL].poc - r->last_pair[TTR_EL].poc)
     return ttr_refuse(r, TTR_PAIRING, "layers advance by different picture counts");
+  if ((tag[TTR_BL].rpu && !ttr_has_rpu(bl)) || (tag[TTR_EL].rpu && !ttr_has_rpu(el)))
+    return ttr_refuse(r, TTR_PAIRING, "the decoder rejected a picture's metadata");
   if (ttr_has_rpu(bl) == ttr_has_rpu(el))
     return ttr_refuse(r, TTR_PAIRING, "a pair needs exactly one picture's metadata");
   memcpy(r->last_pair, tag, sizeof(tag));

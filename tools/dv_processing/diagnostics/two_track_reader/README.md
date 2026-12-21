@@ -46,11 +46,22 @@ look-back (30 s) is dropped, because a track without cues can send its seek to
 the start of the file. Each decoder then starts at its own random-access
 picture, and pictures before the later of the two are preroll.
 
+A transport stream has no index, and a seek to a time at its beginning can
+land behind the first keyframes. When every cue candidate has failed, the start
+of the file is tried too. The look-back bounds it like any other.
+
+**Reserved bits.** Some transport streams, FATE's among them, set the bits
+behind the compatibility ID to ones. libavformat reads two of them as a
+metadata compression mode, which Profile 7 does not have, and the strict
+decoder then drops every RPU without failing. The reader clears that one
+reading before it opens the decoder.
+
 **Pairing.** Heads must have equal presentation times and durations. Times
 must also rise in each decoder's output order. While neither layer resets its
 picture order, both must advance by the same count, which catches a layer that
 lost a picture and had its times closed up. Exactly one picture of a pair
-carries the RPU. Anything else is refused. No picture goes out alone.
+carries the RPU, and an RPU the decoder rejected is refused as that. Anything
+else is refused. No picture goes out alone.
 
 The helper's window rule needs its first pair to be a keyframe in both layers.
 A source with staggered keyframes may have no such pair near the target, so
@@ -70,6 +81,10 @@ picture, and its RPU identifies its place in a cycle of six.
   also replaces one in flight. Eight run in a fresh process.
 - The same holds with the EL as the first track, the RPU on the BL, one
   cluster, no cues, cues for the BL only, and MP4 with a track reference.
+- And for a transport stream at every picture's time, from its first keyframe on.
+  FFmpeg's muxer leaves out the Dolby Vision descriptor, so the test adds it to
+  the program map, with the bits behind the compatibility ID as zeros and as
+  ones.
 - A missing EL picture, a closed-up gap, exchanged times, RPUs on both layers,
   an unprovable association, an EL that starts after its keyframe, and a
   target past the end are each refused, with no wrong pair before the refusal.
@@ -78,11 +93,10 @@ picture, and its RPU identifies its place in a cycle of six.
 
 - Real media, the VAAPI decoder, layers of different size, open groups, and
   sources over HTTP.
-- Transport streams. FFmpeg's muxer writes no dependency, so none is authored
-  here. On FATE's `dovi-p7.ts` a target before the second keyframe is refused,
-  because the demuxer's seek cannot reach the first one.
-- RPUs with metadata compression. The strict decoder drops them, and the
-  refusal then says only that neither picture has metadata.
+- Transport streams on the helper's FFmpeg, which is built without that format.
+  The test skips there. Timestamp wraps and 192-byte packets are not tested.
+- A packet without a presentation time is refused. FATE's `dovi-p7.ts` ends with
+  one in each layer, so its last pictures are never returned.
 - A whole-track shift of the EL by a constant number of pictures. The
   container's times are the only claim there, and the reader believes them.
 - MP4 whose clock rounds picture times. Durations there follow decode order,

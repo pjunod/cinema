@@ -12,7 +12,9 @@ timestamps. The faults are authored too: the reader must refuse each with the
 status and reason named here, never return a wrong pair.
 
 Needs an ffmpeg with a 10-bit libx265 and libavformat 63 development files. A
-host without them skips; PLURX_DV_TWO_TRACK=required fails instead.
+host without them skips; PLURX_DV_TWO_TRACK=required fails instead. The
+transport stream test alone skips on a libavformat without that format, such as
+the one the helper ships with.
 """
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -48,6 +50,47 @@ def lacking():
     if subprocess.run(["pkg-config", "--atleast-version=63", "libavformat"]).returncode:
         return "no libavformat 63 development files"
     return None
+
+
+def mpeg_crc(data):
+    crc = 0xffffffff
+    for byte in data:
+        crc ^= byte << 24
+        for _ in range(8):
+            crc = (crc << 1 ^ (0x04c11db7 if crc >> 31 else 0)) & 0xffffffff
+    return crc
+
+
+def tie_transport_layers(data, base, enhancement, reserved):
+    """Adds the Dolby Vision descriptor, which FFmpeg's muxer leaves out, to the
+    enhancement PID in every program map: profile 7, level 1, RPU and EL without
+    a BL, the base's PID as the dependency, compatibility 6, then four bits that older
+    writers reserve as ones and libavformat reads as compression."""
+    descriptor = bytes.fromhex("b00701000e0e") + struct.pack(
+        ">HB", base << 3 | 7, 6 << 4 | reserved)
+    data, tables = bytearray(data), 0
+    for at in range(0, len(data), 188):
+        packet = data[at:at + 188]
+        start = 5 + packet[4]  # behind the pointer field
+        if packet[1] & 0x40 == 0 or packet[3] >> 4 & 3 != 1 or packet[start] != 2:
+            continue
+        length = struct.unpack_from(">H", packet, start + 1)[0] & 0xfff
+        section = packet[start:start + 3 + length - 4]
+        entry = 12 + (struct.unpack_from(">H", section, 10)[0] & 0xfff)
+        while struct.unpack_from(">H", section, entry + 1)[0] & 0x1fff != enhancement:
+            entry += 5 + (struct.unpack_from(">H", section, entry + 3)[0] & 0xfff)
+        info = struct.unpack_from(">H", section, entry + 3)[0]
+        struct.pack_into(">H", section, entry + 3, info + len(descriptor))
+        end = entry + 5 + (info & 0xfff)
+        section[end:end] = descriptor
+        struct.pack_into(">H", section, 1, 0xb000 | length + len(descriptor))
+        section += struct.pack(">I", mpeg_crc(section))
+        packet[start:start + len(section)] = section
+        assert len(packet) == 188, "program map outgrew its packet"
+        data[at:at + 188] = packet
+        tables += 1
+    assert tables
+    return bytes(data)
 
 
 def picture_time(n):
@@ -196,6 +239,38 @@ class TwoTrackReader(unittest.TestCase):
         (inverse, pairs), _ = self.read(source, "seek:3/1:0", "seek:2/1:0")
         self.assertEqual((inverse, pairs), (linear[36:], linear[24:]))
 
+    def test_transport_stream(self):
+        try:
+            source = self.source("tied.ts", f"rate={RATE}")
+        except subprocess.CalledProcessError as failure:
+            if failure.returncode != 2:
+                raise
+            self.skipTest("this libavformat has no transport streams")
+        untied = source.read_bytes()
+        source.write_bytes(tie_transport_layers(untied, 0x100, 0x101, 0))
+        linear = self.linear(source)
+        source.write_bytes(tie_transport_layers(untied, 0x100, 0x101, 15))
+        self.assertEqual(self.linear(source), linear)
+        start = linear[0]["pts"]
+        ticks = 90000 // RATE
+        self.assertEqual([row["pts"] - start for row in linear],
+                         [n * ticks for n in range(PICTURES)])
+        # The demuxer's own seek lands behind the first keyframes, so targets
+        # before the second ones need the start of the file.
+        targets = [(n, start + n * ticks + late) for n in reversed(range(PICTURES))
+                   for late in (0, ticks - 1)]
+        pairs, summaries = self.read(source, *(f"seek:{at}/90000:3" for _, at in targets))
+        for (n, at), got, summary in zip(targets, pairs, summaries):
+            with self.subTest(at=at):
+                self.assertEqual(got, linear[n:n + 3])
+                self.assertEqual(summary["bl_start"] - start, max(
+                    90000 * key for key in KEYS["bl"] if key * RATE <= n))
+                self.assertEqual(summary["el_start"] - start, max(
+                    90000 * key for key in KEYS["el"] if key * RATE <= n))
+        # Outside the look-back the start of the file is no candidate.
+        self.refused(source, f"seek:{start + 11 * ticks}/90000:0:1/2", SEEK,
+                     "no random-access picture at or before the target in both layers")
+
     def test_every_target_matches_the_linear_decode(self):
         source = self.staggered()
         linear = self.linear(source)
@@ -262,6 +337,8 @@ class TwoTrackReader(unittest.TestCase):
                 # The layers agree with each other and not with their coding.
                 ("both-swap.mkv", "swap=31", "seek:2/1:0",
                  "presentation times contradict picture order"),
+                ("damaged.mkv", "rpu_damage=31", "seek:2/1:0",
+                 "the decoder rejected a picture's metadata"),
                 ("both.mkv", "rpu=both", "all", "a pair needs exactly one picture's metadata")):
             with self.subTest(name, operation=operation):
                 self.refused(self.staggered(name, option), operation, PAIRING, reason)

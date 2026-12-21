@@ -5,6 +5,7 @@
 //
 // Usage: mux_two_track BL.mkv EL.mkv RPU_DIR OUT [KEY=VALUE...]
 //   rpu=el|bl|both     which track carries the RPUs (default el)
+//   rpu_damage=N       flip a bit in the RPU of presentation index N
 //   order=el           write the EL as the first track
 //   config=0           no Dolby Vision configuration records
 //   el_claims_base=1   the EL's record also declares a base layer
@@ -18,6 +19,7 @@
 //   el_swap=N          exchange the times of EL pictures N and N+1
 //   swap=N             the same in both layers
 //   anything else is an option of the output format
+// Exits 2 when this libavformat was built without the output format.
 #include <libavformat/avformat.h>
 #include <libavutil/dovi_meta.h>
 #include <libavutil/intreadwrite.h>
@@ -96,7 +98,8 @@ static AVStream *add(AVFormatContext *out, const struct layer *layer, int enhanc
   return stream;
 }
 
-static AVPacket *with_rpu(const AVPacket *packet, const char *directory, int index) {
+static AVPacket *with_rpu(const AVPacket *packet, const char *directory, int index,
+                          int damage) {
   char path[4096];
   uint8_t nal[4096];
   snprintf(path, sizeof(path), "%s/p7-frame%d.nal", directory, index % RPUS);
@@ -105,6 +108,8 @@ static AVPacket *with_rpu(const AVPacket *packet, const char *directory, int ind
   size_t size = fread(nal, 1, sizeof(nal), file);
   fclose(file);
   require(size > 2 && size < sizeof(nal), "RPU size");
+  if (damage)
+    nal[size / 2] ^= 1;
   AVPacket *out = av_packet_alloc();
   require(out && av_new_packet(out, packet->size + 4 + (int)size) >= 0 &&
               av_packet_copy_props(out, packet) >= 0, "packet with RPU");
@@ -119,13 +124,14 @@ int main(int argc, char **argv) {
   av_log_set_level(AV_LOG_ERROR);
   const char *rpu = "el";
   const char *el_tag = NULL;
-  int config = 1, claims = 0, extra = 0, rate = 0, el_order = 0, el_first = 0, el_drop = -1, el_slip = -1, el_swap = -1, bl_swap = -1;
+  int config = 1, claims = 0, extra = 0, rate = 0, el_order = 0, el_first = 0, rpu_damage = -1, el_drop = -1, el_slip = -1, el_swap = -1, bl_swap = -1;
   AVDictionary *options = NULL;
   for (int i = 5; i < argc; i++) {
     char *value = strchr(argv[i], '=');
     require(value != NULL, "KEY=VALUE");
     *value++ = 0;
     if (!strcmp(argv[i], "rpu")) rpu = value;
+    else if (!strcmp(argv[i], "rpu_damage")) rpu_damage = atoi(value);
     else if (!strcmp(argv[i], "order")) el_order = !strcmp(value, "el");
     else if (!strcmp(argv[i], "config")) config = atoi(value);
     else if (!strcmp(argv[i], "rate")) rate = atoi(value);
@@ -145,6 +151,10 @@ int main(int argc, char **argv) {
   load(&layer[1], argv[2]);
   require(layer[0].count == layer[1].count, "equal layer lengths");
   AVFormatContext *out = NULL;
+  if (!av_guess_format(NULL, argv[4], NULL)) {
+    fprintf(stderr, "mux_two_track: this libavformat has no such output\n");
+    return 2;
+  }
   require(avformat_alloc_output_context2(&out, NULL, NULL, argv[4]) >= 0, "output");
   AVStream *stream[2];
   for (int i = 0; i < 2; i++) {
@@ -175,7 +185,7 @@ int main(int argc, char **argv) {
     if (swap >= 0 && (index == swap || index == swap + 1))
       at = 2 * swap + 1 - index;
     for (int copy = 0; copy < (k || !extra ? 1 : 2); copy++) {
-      AVPacket *packet = carries[k] && !copy ? with_rpu(source, argv[3], index)
+      AVPacket *packet = carries[k] && !copy ? with_rpu(source, argv[3], index, index == rpu_damage)
                                              : av_packet_clone(source);
       AVStream *to = copy ? unrelated : stream[k];
       require(packet != NULL, "packet");
