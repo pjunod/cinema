@@ -1,6 +1,13 @@
 # macOS: cold parser compile exceeds the identity deadline
 
-**Status:** paused (Paul, 2026-10-17) · **Backlog:** P28 · **Verified against:** v0.7.0 `9241ae064` · **Blocks:** the v0.7.1 GitHub release
+**Status:** partly fixed (compile budget, parallel compilation, dev-profile compiler optimization); re-discovery open · **Backlog:** P28 · **Verified against:** v0.7.0 `9241ae064` · **Blocks:** the v0.7.1 GitHub release
+
+## Update 2026-12-20: development builds
+
+- The compile now has its own budget (`COLD_PARSER_COMPILE_DEADLINE`, 30 s, `crates/plurx-core/src/process/fixed_probe.rs`), and `plurx-core` enables wasmtime's `parallel-compilation`. The parser compiles with `cranelift_opt_level(None)` on two dedicated threads.
+- A `dev`-profile plurxd still missed that budget every time. Cranelift itself was unoptimized there, and the packaged parser took 43-49 s to compile on an M-series Mac; with the compiler crates optimized it took 3.2 s. A QA plurxd built that way logged `bound FFprobe exceeded its deadline` 30 s into startup. From then on it refused every candidate-bound encode (the iOS SDR-display request, `quality_auto` + `height`) with HTTP 500 `candidate_geometry_unavailable: no bound FFprobe identity`, while plain encodes fell back to catalog facts.
+- Fix: the workspace `Cargo.toml` optimizes the Cranelift/wasmtime runtime-compile crates in the dev profile, as it already does for `sha2`. `crates/plurx-core/tests/dev_profile_parser_compiler.rs` keeps that list in step with `Cargo.lock`. The deadline is unchanged.
+- Still open: an identity that misses its deadline stays `None` until restart, and a node without one still advertises normalized-geometry candidates that session create then refuses.
 
 ## Summary
 

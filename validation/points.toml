@@ -1636,6 +1636,7 @@ paths = [
   "crates/plurx-core/src/process/bounded.rs",
   "crates/plurx-core/src/process/fixed_probe.rs",
   "crates/plurx-core/src/process/fixed_probe/**",
+  "crates/plurx-core/tests/dev_profile_parser_compiler.rs",
   "crates/plurx-core/src/copy_segmenter.rs",
   "crates/plurxd-media/src/pipeprobe.rs",
   "crates/plurxd-media/src/pipeprobe/**",
