@@ -401,19 +401,22 @@ impl NodeResourceRuntime {
     pub async fn reconcile_startup_recovery(&self) -> Result<(), RuntimeOpenError> {
         #[cfg(target_os = "linux")]
         {
-            self.reconcile_recovered_s_imports(Instant::now() + std::time::Duration::from_secs(30))
-                .await?;
-            self.dispose_cleanup_only_recovered_s(
-                Instant::now() + std::time::Duration::from_secs(30),
-            )
-            .await?;
-            self.reconcile_recovered_r_imports(Instant::now() + std::time::Duration::from_secs(30))
-                .await?;
-            self.cleanup_recovered_r_outputs(Instant::now() + std::time::Duration::from_secs(30))
-                .await?;
+            // Every phase runs even when an earlier one failed for some job;
+            // a later phase skips only the jobs that are not ready for it.
+            let window = || Instant::now() + std::time::Duration::from_secs(30);
+            let results = [
+                self.reconcile_recovered_s_imports(window()).await,
+                self.dispose_cleanup_only_recovered_s(window()).await,
+                self.reconcile_recovered_r_imports(window()).await,
+                self.cleanup_recovered_r_outputs(window()).await,
+            ];
+            if let Some(error) = results.into_iter().find_map(Result::err) {
+                return Err(error);
+            }
         }
         Ok(())
     }
+
 
     /// The daemon's startup step after open: reconcile every supported exact
     /// recovery. A recovered job that stays unreconciled never stops the
