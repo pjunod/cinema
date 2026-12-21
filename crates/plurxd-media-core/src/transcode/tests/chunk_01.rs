@@ -428,13 +428,36 @@ async fn normalized_vod_plan_without_bound_probe_matches_the_catalog_plan() {
     use plurx_core::transcode::PlanSourceBinding;
 
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    let file_id = seed_file(&store).await;
-    let mut file = store
+    // The scanner's stored probe of an HDR10 HEVC 2160p title, as the QA
+    // files carry: square samples, no rotation, progressive 24 fps.
+    let probe = serde_json::json!({"streams":[{"index":0,"codec_type":"video",
+        "codec_name":"hevc","profile":"Main 10","width":3840,"height":2160,
+        "pix_fmt":"yuv420p10le","color_transfer":"smpte2084","color_primaries":"bt2020",
+        "color_space":"bt2020nc","color_range":"tv","field_order":"progressive",
+        "sample_aspect_ratio":"1:1","avg_frame_rate":"24/1","r_frame_rate":"24/1",
+        "side_data_list":[{"side_data_type":"Display Matrix","rotation":0,
+        "displaymatrix":"00000000: 65536 0 0\n00000001: 0 65536 0\n00000002: 0 0 1073741824\n"}],
+        "disposition":{"attached_pic":0}}]});
+    let file_id = seed_file_with_probe_at(
+        &store,
+        placeholder_source(),
+        plurx_core::domain::ProbeResult {
+            duration_ms: Some(6_000_000),
+            container: Some("mkv".into()),
+            video_codec: Some("hevc".into()),
+            width: Some(3840),
+            height: Some(2160),
+            hdr: Some("hdr10".into()),
+            raw_json: Some(probe.to_string()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let file = store
         .get_file(file_id)
         .await
         .expect("get file")
         .expect("media file");
-    file.hdr = Some("hdr10".into());
     let (manager, _work, _cache) = cached_manager(&store);
     assert!(
         manager.decode_probe_identity.is_none(),
@@ -458,10 +481,9 @@ async fn normalized_vod_plan_without_bound_probe_matches_the_catalog_plan() {
         .get_file_probe_json(file.id)
         .await
         .expect("stored probe");
-    let probe = match stored.as_deref() {
-        Some(encoded) => serde_json::from_str(encoded).expect("stored probe json"),
-        None => TranscodeManager::catalog_plan_probe(&file),
-    };
+    let probe: serde_json::Value =
+        serde_json::from_str(stored.as_deref().expect("the scan stored its probe"))
+            .expect("stored probe json");
     let facts = TranscodeManager::quality_facts_from_probe(&file, &probe).expect("stored facts");
     let catalog = manager
         .resolve_movie_plan_with_facts(
