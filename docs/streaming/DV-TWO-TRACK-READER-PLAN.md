@@ -84,9 +84,30 @@ and the first video stream on the iPhone sample.
 | [FATE dual-PID TS](https://fate-suite.ffmpeg.org/mpegts/) (`dovi-p7.ts`) | HEVC PIDs `0x1011` and `0x1015`. Profile 7 configuration is on the second PID only. FFprobe groups the two as split Dolby Vision layers. |
 | [FATE Profile 7 Matroska](https://fate-suite.ffmpeg.org/mkv/) (`dovi-p7-hvce.mkv`) | Single video track with BL, EL, RPU and an enhancement-layer configuration. Useful as a single-track control. |
 | [iPhone 13 Pro capture](https://www.photographyblog.com/reviews/apple_iphone_13_pro_review) (`4K60p.mov`) | HEVC, BT.2020, HLG transfer, Profile 8 configuration with compatibility ID 4 and no EL. Establishes an HLG sample for route verification. |
+| [Public AV1 test encode](https://github.com/jellyfin/jellyfin-androidtv/issues/3578) (`awaken-girl.4K.HDR.DV.AV1.Profile10.6.mkv`) | AV1, 3840×2160, PQ and a Profile 10 configuration with RPU and BL present, EL absent and compatibility ID 6. This records the file's signaling. |
 
 The MP4 and TS fixtures establish that inspecting only the first video
 stream misses the Dolby Vision configuration in those files. The probes
-establish container metadata and stream layout. Seek, pairing and playback
-evidence remain open, as do separate-track Matroska, Profile 10 AV1 and
-SDR-base probes.
+establish container metadata and stream layout. Real-media seek, pairing and
+playback evidence remain open, as do separate-track Matroska and SDR-base
+source probes.
+
+### Authored Matroska seek probe
+
+Created a four-second Matroska file with two HEVC tracks at four pictures per
+second, B pictures disabled and a 240 ms cluster time limit. The first track
+has forced keyframes at 0 and 2 s and the second at 0, 1 and 3 s. These are
+authored seek controls without Dolby Vision metadata.
+
+| Demux operation with libavformat 63.16.100 | Keyframes seen on readback at the target |
+|---|---|
+| Read from the beginning | EL at 1 s in cluster 15435, then BL at 2 s in cluster 23463. |
+| Seek on BL at 2 s | Starts at BL at 2 s. The next EL keyframe seen is at 3 s. |
+| Seek on EL at 1 s, then read both tracks | Starts at EL at 1 s and later reaches BL at 2 s. FFmpeg also reports a keyframe indexing warning. |
+
+Each seek used `avformat_seek_file` with the chosen stream, a lower bound of
+`INT64_MIN`, both target and upper bound set to the requested stream tick,
+and `AVSEEK_FLAG_BACKWARD`. The probe temporarily discarded the other stream
+during the seek and restored it before reading. This demonstrates which
+packets the two seek points expose. Decoder-safe preroll and pair parity
+still need to be verified through the two-track reader.
