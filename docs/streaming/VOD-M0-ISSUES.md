@@ -150,6 +150,12 @@ bad case every time. Whether today's `media_origin` correction is also wrong on
 some real seeks was **not** established — today's seeks are arbitrary user
 times, which is the case that agrees. Worth a look; not claimed as a live bug.
 
+Resolved 2026-12-20: the media-origin probe is now the copy's own seek
+(`copy_origin_probe_args`: `copy_input_seek_args`, one copied video packet,
+`framecrc`), so it lands where the session lands. It also fixed a live bug:
+`-read_intervals` read the raw container clock, not the source timeline FFmpeg's
+`-ss` uses, so sources whose format start is not zero got a wrong origin.
+
 ### B3. The audio tail changes `TARGETDURATION` and only a fixture with one shows it
 
 `audiotail-2397` (25 s of audio past the video) plans 4 video entries plus **2

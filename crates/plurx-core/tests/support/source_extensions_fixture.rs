@@ -1901,14 +1901,14 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
-/// Step v166 (unconfirmed AI subtitle source bindings) back to v165. Only a
+/// Step v167 (unconfirmed AI subtitle source bindings) back to v166. Only a
 /// catalogue whose every binding and core is confirmed can rewind: neither an
-/// unconfirmed binding nor an unproved core has a v165 form.
-fn rewind_confirmed_bindings_to_v165(conn: &rusqlite::Connection) {
+/// unconfirmed binding nor an unproved core has a v166 form.
+fn rewind_confirmed_bindings_to_v166(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("unconfirmed binding ordinal");
-    if version != 166 {
+    if version != 167 {
         return;
     }
     let unconfirmed: i64 = conn
@@ -1935,9 +1935,36 @@ fn rewind_confirmed_bindings_to_v165(conn: &rusqlite::Connection) {
          ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_boot;
          ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_node;
          ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed;
-         PRAGMA user_version=165;",
+         PRAGMA user_version=166;",
     )
     .expect("rewind unconfirmed source binding schema");
+}
+
+/// Remove the v166 Dolby Vision active-area table and its file trigger from a
+/// historical Store fixture. An outcome cannot be rewound, so the fixture
+/// must hold none.
+fn rewind_empty_dv_active_area_to_v165(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("active-area ordinal");
+    if version != 166 {
+        return;
+    }
+    within_fixture_savepoint(conn, || {
+        let outcomes: i64 = conn
+            .query_row("SELECT count(*) FROM dv_active_area", [], |r| r.get(0))
+            .expect("active-area row count");
+        assert_eq!(
+            outcomes, 0,
+            "historical fixture must not discard an active-area outcome"
+        );
+        conn.execute_batch(
+            "DROP TRIGGER dv_active_area_file_delete; \
+             DROP TABLE dv_active_area; \
+             PRAGMA user_version=165;",
+        )
+        .expect("rewind the empty active-area extension");
+    });
 }
 
 /// Remove the v163 and v164 subtitle scheduling indexes and the v165 waiter
@@ -1969,7 +1996,8 @@ fn rewind_subtitle_indexes_to_v162(conn: &rusqlite::Connection) {
 /// fixture, after the newer unconfirmed binding columns and subtitle indexes.
 pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) {
     within_fixture_savepoint(conn, || {
-        rewind_confirmed_bindings_to_v165(conn);
+        rewind_confirmed_bindings_to_v166(conn);
+        rewind_empty_dv_active_area_to_v165(conn);
         rewind_subtitle_indexes_to_v162(conn);
     });
     let version = conn
@@ -1995,8 +2023,9 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
     // Rewind appended extensions in reverse order: unconfirmed bindings
-    // (v166) are the newest, then the waiter consumer index (v165) and the
-    // subtitle scheduling indexes (v164, v163), then native identity (v162), then DVR paging (v161) and dispatch (v160), the Activity
+    // (v167), the DV active-area table (v166), the waiter consumer index
+    // (v165), the subtitle scheduling indexes (v164, v163), native identity
+    // (v162), then DVR paging (v161) and dispatch (v160), the Activity
     // later-run indexes (v159), then terminal history sweep version 2 (v158),
     // then provisional subtitle source proofs (v157), then F+ retention by key
     // (v156), then the terminal history sweep (v155), then the apply-path

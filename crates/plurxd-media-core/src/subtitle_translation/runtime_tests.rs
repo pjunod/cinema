@@ -1726,3 +1726,105 @@ async fn a_promotion_the_store_would_refuse_is_not_hashed_again() {
         assert!(operation_row(&f).await["content_sha256"].is_null());
     }
 }
+
+struct NoOwners;
+#[async_trait::async_trait]
+impl super::super::TranslationOwners for NoOwners {
+    async fn owner(
+        &self,
+        _: &str,
+    ) -> Result<
+        Option<crate::subtitle_models::OwnerAvailability>,
+        plurxd_cluster::cluster::ClusterError,
+    > {
+        Ok(None)
+    }
+}
+
+/// After a viewer's preparation binds, the carried turn schedules only that
+/// operation's viewer window: its first core, at viewer priority. It leaves
+/// the shared operation cursor and demand rotation as the pass left them and
+/// queues no finish core. Of the queued ranges it may run only those of the
+/// prepared operation and epoch.
+#[tokio::test]
+async fn a_carried_turn_schedules_only_its_operations_viewer_window() {
+    let mut f = registered_fixture().await;
+    assert!(prepare(&mut f).await, "the preparation bound its source");
+    let owners = NoOwners;
+    let manager = super::super::Manager {
+        worker: f.state.local_worker(),
+        owners: &owners,
+    };
+    let translation = &f.state.subtitle_models.translation;
+    // A shared pass's page cursor, ordered before every operation.
+    const SHARED_CURSOR: &str = "00000000-0000-4000-8000-000000000000";
+    *translation.operation_cursor.write().await = Some(SHARED_CURSOR.into());
+    let turn = translation.turn.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        super::super::manager::schedule_operations(&manager, Some(&f.operation))
+            .await
+            .expect("carried scheduling"),
+        "the prepared operation is demanded"
+    );
+    assert_eq!(
+        translation.operation_cursor.read().await.as_deref(),
+        Some(SHARED_CURSOR)
+    );
+    assert_eq!(
+        translation.turn.load(std::sync::atomic::Ordering::Relaxed),
+        turn
+    );
+    let candidates = f
+        .state
+        .store
+        .job_candidates(CandidateQuery {
+            node_id: f.state.node_id.clone(),
+            kinds: vec![JobKind::SubtitleTranslationRange],
+            after: None,
+            now_ms: crate::clock::clock_ms(),
+            limit: 32,
+            admissible_only: false,
+        })
+        .await
+        .expect("queued ranges")
+        .jobs;
+    assert_eq!(candidates.len(), 1, "one viewer core and no finish core");
+    assert_eq!(candidates[0].priority, 1, "viewer priority");
+    let JobPayload::SubtitleTranslationRange { recipe, .. } =
+        candidates[0].supported_payload().expect("range payload")
+    else {
+        panic!("range payload")
+    };
+    assert_eq!(recipe.core_index, 0);
+
+    let variant = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut job = candidates[0].clone();
+        edit(&mut job.payload);
+        job.id = uuid::Uuid::new_v4().to_string();
+        job
+    };
+    let mut ranges = vec![
+        variant(&|payload| {
+            payload["recipe"]["operation_epoch"] = json!(recipe.operation_epoch + 1);
+        }),
+        variant(&|payload| {
+            payload["recipe"]["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+        }),
+    ];
+    for other in &ranges {
+        assert!(other.supported_payload().is_ok(), "{}", other.payload);
+    }
+    ranges.push(candidates[0].clone());
+    let carried: Vec<_> =
+        super::super::manager::carried_ranges(&ranges, &f.operation, recipe.operation_epoch)
+            .map(|job| job.id.clone())
+            .collect();
+    assert_eq!(carried, [candidates[0].id.clone()]);
+
+    // The shared pass, by contrast, moves the cursor and the rotation.
+    super::super::manager::schedule_operations(&manager, None)
+        .await
+        .expect("shared scheduling");
+    assert_eq!(translation.operation_cursor.read().await.as_deref(), None);
+    assert!(translation.turn.load(std::sync::atomic::Ordering::Relaxed) > turn);
+}

@@ -163,6 +163,10 @@ The explicit public-release workflow still builds its Windows archive with
 `cargo-xwin`; that packaging job does not run the workspace compilation check.
 A release build proves MSVC type and linkage compatibility for the packaged
 server, including its long-path-aware manifest. It is not runtime evidence.
+Its `windows_tests_build` and `windows_tests` jobs cross-build a fixed set of
+library tests (`WINDOWS_TEST_PACKAGES`) and run them on windows-2022 in dry
+runs and releases, for code that runs only on Windows. They are evidence, not
+a gate: no job waits on them, so publication still needs no Windows result.
 
 `scripts/windows-smoke.ps1` is the native runtime harness. On a Windows x64
 host with the pinned Rust toolchain and FFmpeg 6, build the release workspace
