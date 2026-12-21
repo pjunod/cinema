@@ -427,7 +427,8 @@ jobs:
           path: release-source/release-bin
           if-no-files-found: error
           compression-level: 0
-          retention-days: 1
+          # Forgejo keeps an artifact one day less than it is asked to.
+          retention-days: 2
       - name: Bind release packaging to the selected runtime digest
         env:
           RUNTIME_REF: ${{ steps.runtime.outputs.ref }}
@@ -517,7 +518,10 @@ jobs:
           name: release-image-digest-${{ matrix.arch }}
           path: digests
           if-no-files-found: error
-          retention-days: 1
+          # The alias job reads both digests after the slower platform finishes.
+          # Forgejo keeps an artifact one day less than it is asked to, so one
+          # day expired the faster platform's digest as it was uploaded.
+          retention-days: 14
 
   reuse:
     name: verify existing release (${{ matrix.arch }})
