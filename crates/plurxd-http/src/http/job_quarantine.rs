@@ -146,16 +146,21 @@ mod tests {
                         .method(method)
                         .uri(path)
                         .body(Body::empty())
-                        .unwrap(),
+                        .expect("quarantine route request"),
                 )
                 .await
-                .unwrap();
+                .expect("quarantine route response");
             assert_eq!(response.status(), expected, "{path}");
             if expected == StatusCode::SERVICE_UNAVAILABLE {
                 assert_eq!(response.headers()[header::RETRY_AFTER], "5");
-                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let body = response
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("quarantine body");
                 assert_eq!(
-                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                    serde_json::from_slice::<serde_json::Value>(&body.to_bytes())
+                        .expect("quarantine JSON")["code"],
                     "local_job_quarantine"
                 );
             }

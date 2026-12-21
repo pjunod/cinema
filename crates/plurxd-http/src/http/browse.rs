@@ -1251,13 +1251,18 @@ mod tests {
         let app = crate::http::router(page.state);
         let shell = app
             .clone()
-            .oneshot(Request::builder().uri("/web/").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/web/")
+                    .body(Body::empty())
+                    .expect("web shell request"),
+            )
             .await
-            .unwrap();
+            .expect("web shell response");
         assert_eq!(shell.status(), StatusCode::OK);
         assert!(shell.headers()["content-type"]
             .to_str()
-            .unwrap()
+            .expect("web shell content type")
             .starts_with("text/html"));
         let item = format!("/api/v1/items/{}", page.item);
         let unauthenticated = app
@@ -1266,10 +1271,10 @@ mod tests {
                 Request::builder()
                     .uri(item.as_str())
                     .body(Body::empty())
-                    .unwrap(),
+                    .expect("unauthenticated detail request"),
             )
             .await
-            .unwrap();
+            .expect("unauthenticated detail response");
         assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
         let response = app
             .oneshot(
@@ -1277,13 +1282,14 @@ mod tests {
                     .uri(item)
                     .header("authorization", format!("Bearer {token}"))
                     .body(Body::empty())
-                    .unwrap(),
+                    .expect("authenticated detail request"),
             )
             .await
-            .unwrap();
+            .expect("authenticated detail response");
         assert_eq!(response.status(), StatusCode::OK);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let detail: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let body = response.into_body().collect().await.expect("detail body");
+        let detail: serde_json::Value =
+            serde_json::from_slice(&body.to_bytes()).expect("detail JSON");
         assert_eq!(detail["item"]["title"], "detail fixture");
         assert_eq!(detail["files"][0]["availability"], "unknown");
     }
