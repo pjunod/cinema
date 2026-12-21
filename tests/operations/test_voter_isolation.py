@@ -446,7 +446,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                                              "publish_main"})
                     if (path, name) in self.SIZED_JOBS:
                         self.assertNotIn("CARGO_BUILD_JOBS:", header)
-                        profile = " --profile archive" if (path, name) == self.ARCHIVE_JOB else ""
+                        profile = (" --profile archive" if (path, name) == self.ARCHIVE_JOB
+                                   else " --profile check" if name == "rust_compile" else "")
                         self.assertIn("      - name: Size Cargo parallelism from the container's limits\n"
                                       f"        run: python3 scripts/ci-cargo-jobs{profile} >> \"$GITHUB_ENV\"\n", job)
                     elif name not in {"publish_main", "worker_control_proof"}:

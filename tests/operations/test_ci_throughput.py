@@ -276,7 +276,8 @@ class RustGateTests(unittest.TestCase):
                 (root / "memory.max").write_text(memory + "\n")
                 self.assertEqual(jobs.archive_jobs(root)[0], expected)
                 # The profile is the command line's, and every other caller's rule is untouched.
-                for argv, said in ((["--profile", "archive"], expected), ([], default)):
+                for argv, said in ((["--profile", "archive"], expected), (["--profile", "check"], expected),
+                                   ([], default)):
                     out, err = io.StringIO(), io.StringIO()
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                         self.assertEqual(jobs.main(["--cgroup", str(root), *argv]), 0)
@@ -288,23 +289,36 @@ class RustGateTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"CARGO_BUILD_JOBS": "16"}):
                 self.assertEqual(jobs.report(root, 640),
                                  "ci-cargo-jobs: build took 640 s with CARGO_BUILD_JOBS=16; "
-                                 "container memory peak unknown of 56.0 GiB")
+                                 "container memory peak unknown of 56.0 GiB, OOM kills unknown, "
+                                 "stalled on memory unknown")
                 (root / "memory.peak").write_text(str(38 * gib + gib // 2) + "\n")
+                (root / "memory.events").write_text("low 0\nhigh 0\nmax 7\noom 1\noom_kill 2\noom_group_kill 0\n")
+                (root / "memory.pressure").write_text(
+                    "some avg10=0.00 avg60=0.00 avg300=0.00 total=9000000\n"
+                    "full avg10=0.00 avg60=0.00 avg300=0.00 total=3000000\n")
                 self.assertEqual(jobs.report(root, 640),
                                  "ci-cargo-jobs: build took 640 s with CARGO_BUILD_JOBS=16; "
-                                 "container memory peak 38.5 GiB of 56.0 GiB")
+                                 "container memory peak 38.5 GiB of 56.0 GiB, OOM kills 2, stalled on memory 3 s")
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     self.assertEqual(jobs.main(["--cgroup", str(root), "--report", "640"]), 0)
                 self.assertEqual(out.getvalue(), jobs.report(root, 640) + "\n")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(jobs.main(["--cgroup", str(root), "--report"]), 0)
+                self.assertEqual(out.getvalue(),
+                                 "ci-cargo-jobs: build ran with CARGO_BUILD_JOBS=16; "
+                                 "container memory peak 38.5 GiB of 56.0 GiB, OOM kills 2, stalled on memory 3 s\n")
                 # It is the last command of a finished build: what it cannot read is "unknown",
                 # never a failure.
                 (root / "memory.max").unlink()
-                (root / "memory.peak").write_text("not a number\n")
+                for name in ("memory.peak", "memory.events", "memory.pressure"):
+                    (root / name).write_text("not a number\n")
                 for missing in (root, root / "absent", None):
                     self.assertEqual(jobs.report(missing, 640),
                                      "ci-cargo-jobs: build took 640 s with CARGO_BUILD_JOBS=16; "
-                                     "container memory peak unknown of unknown")
+                                     "container memory peak unknown of unknown, OOM kills unknown, "
+                                     "stalled on memory unknown")
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     self.assertEqual(jobs.main(["--cgroup", str(root / "absent"), "--report", "640"]), 0)
@@ -318,7 +332,11 @@ class RustGateTests(unittest.TestCase):
             with self.subTest(workflow=path.name):
                 self.assertNotIn("CARGO_BUILD_JOBS", header(path, "rust_compile").split("    runs-on:", 1)[1])
                 sized = steps(path, "rust_compile")["Size Cargo parallelism from the container's limits"]
-                self.assertEqual(run_text(sized), 'python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"')
+                self.assertEqual(run_text(sized), 'python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV"')
+                # Also after a failed build: an OOM kill is what it must show.
+                reported = steps(path, "rust_compile")["Report the build's memory use"]
+                self.assertEqual(run_text(reported), "python3 scripts/ci-cargo-jobs --report")
+                self.assertIn("if: always()", reported)
 
     def test_the_fast_gate_type_checks_the_workspace_once(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")

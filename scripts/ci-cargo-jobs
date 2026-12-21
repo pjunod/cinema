@@ -26,13 +26,20 @@ does not interpolate: 56 GiB or more uses every CPU up to 16, 20 GiB or more up
 to 4, and anything smaller one job. The default rule would give a 24 GiB container two,
 and two were OOM-killed in 20 GiB on 2026-12-04 (effort E-8982542C21).
 
-Usage: ``scripts/ci-cargo-jobs [--profile archive] [--cgroup DIR] >> "$GITHUB_ENV"``
+``--profile check`` is the fast and effort gates' `cargo clippy` / `cargo check`
+of the same split workspace. It generates no test code, so it needs no more than
+the archive build does in the same container and takes the same job counts. The
+12 GiB budget came from Clippy on a shared runner; each gate now has a VM of its own.
+
+Usage: ``scripts/ci-cargo-jobs [--profile archive|check] [--cgroup DIR] >> "$GITHUB_ENV"``
 prints ``CARGO_BUILD_JOBS=<n>`` on stdout and how it was derived on stderr. Without
 ``--cgroup`` it reads the unified cgroup of this process from /proc/self/cgroup.
 
 ``scripts/ci-cargo-jobs --report SECONDS`` prints one line after a build: how
-long it took, with how many jobs, and the container's peak memory (the
-kernel's ``memory.peak``, page cache included). Every build so re-measures the
+long it took, with how many jobs, the container's peak memory (the kernel's
+``memory.peak``, page cache included), its OOM kills, and how long all its tasks
+stood still waiting for memory (``memory.pressure``). Without SECONDS, as in a later
+step that also runs after a failed build, it leaves out the time. Every build so re-measures the
 rule that sized it. It is the last command of a finished build, so it prints
 ``unknown`` for what it cannot read and always exits 0.
 """
@@ -41,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -107,10 +115,15 @@ def archive_jobs(root: Path) -> tuple[int, str]:
                    f"so every CPU up to {ARCHIVE_MAX_JOBS}) -> {count} jobs")
 
 
-PROFILES = {"default": jobs, "archive": archive_jobs}
+def check_jobs(root: Path) -> tuple[int, str]:
+    count, why = archive_jobs(root)
+    return count, why.replace("archive profile", "check profile", 1)
 
 
-def report(root: Path | None, seconds: int) -> str:
+PROFILES = {"default": jobs, "archive": archive_jobs, "check": check_jobs}
+
+
+def report(root: Path | None, seconds: int | None) -> str:
     """One line a build prints about itself: its time, its jobs and the container's peak memory.
 
     `root` is None when this process's cgroup could not be found. Nothing here may fail the build.
@@ -122,9 +135,20 @@ def report(root: Path | None, seconds: int) -> str:
         except (OSError, ValueError, TypeError):
             return "unknown"
 
+    def field(name: str, pattern: str) -> int | None:
+        try:
+            return int(re.search(pattern, (root / name).read_text(encoding="utf-8"), re.MULTILINE)[1])
+        except (OSError, ValueError, TypeError):
+            return None
+
     peak, limit = gib("memory.peak"), gib("memory.max")
-    return (f"ci-cargo-jobs: build took {seconds} s with CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS', 'unset')}; "
-            f"container memory peak {peak} of {limit}")
+    kills = field("memory.events", r"^oom_kill (\d+)$")
+    stalled = field("memory.pressure", r"^full .*\btotal=(\d+)$")
+    took = "build ran" if seconds is None else f"build took {seconds} s"
+    return (f"ci-cargo-jobs: {took} with CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS', 'unset')}; "
+            f"container memory peak {peak} of {limit}, "
+            f"OOM kills {'unknown' if kills is None else kills}, "
+            f"stalled on memory {'unknown' if stalled is None else f'{stalled / 1e6:.0f} s'}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -132,15 +156,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cgroup", type=Path, help="cgroup directory to read (default: this process's)")
     parser.add_argument("--profile", choices=sorted(PROFILES), default="default",
                         help="the build being sized (default: one job per 12 GiB)")
-    parser.add_argument("--report", type=int, metavar="SECONDS",
-                        help="print the finished build's time, jobs and peak memory instead")
+    parser.add_argument("--report", type=int, nargs="?", const=-1, metavar="SECONDS",
+                        help="print the finished build's time (when given), jobs and memory use instead")
     args = parser.parse_args(argv)
     if args.report is not None:
         try:
             root = args.cgroup or own_cgroup()
         except (OSError, SystemExit):
             root = None
-        print(report(root, args.report))
+        print(report(root, None if args.report < 0 else args.report))
         return 0
     root = args.cgroup or own_cgroup()
     count, why = PROFILES[args.profile](root)
