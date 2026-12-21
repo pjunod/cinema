@@ -772,6 +772,7 @@ async fn published_cues(
             row["profile"]["core_ms"].as_i64().unwrap_or(0),
             original_from,
             original_to,
+            None,
         )
         .await?;
         cues.into_iter()
@@ -850,6 +851,7 @@ pub(crate) async fn cues(
                         row["profile"]["core_ms"].as_i64().unwrap_or(0),
                         from,
                         to,
+                        Some(producer()?),
                     )
                     .await?;
                     (cues.into_iter().map(|cue| json!({"start_ms":cue.start_ms,"end_ms":cue.end_ms,"text":cue.text})).collect(), coverage)

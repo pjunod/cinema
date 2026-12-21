@@ -6,6 +6,7 @@ pub mod profile;
 mod promotion;
 mod read_attestation;
 pub(crate) use read_attestation::ReadPreparationSlot;
+pub mod head;
 pub mod runtime;
 pub mod sweep;
 pub mod ttfc;
@@ -45,6 +46,8 @@ pub struct Runtime {
     pub wake: Notify,
     /// Time to first cue of this boot's viewer work, audio and text.
     pub ttfc: ttfc::Ttfc,
+    /// First captions shown until the real range at the playhead lands.
+    pub heads: head::Heads,
     /// Cue read leases this node holds, reused across a viewer's polls.
     pub cue_leases: cue_lease::CueLeases,
     operation_cursor: RwLock<Option<String>>,
@@ -70,6 +73,7 @@ impl Runtime {
             maintenance_at: std::sync::atomic::AtomicI64::new(0),
             wake: Notify::new(),
             ttfc: ttfc::Ttfc::default(),
+            heads: head::Heads::default(),
             cue_leases: cue_lease::CueLeases::default(),
         }
     }

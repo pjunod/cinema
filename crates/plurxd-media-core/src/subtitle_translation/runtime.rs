@@ -1539,6 +1539,15 @@ pub(crate) struct LanguageProbe {
     pub threads: usize,
     pub use_vad: bool,
     pub playhead_ms: Option<i64>,
+    pub task: SpeechTask,
+}
+
+/// What the preparation's recognizer pass found out.
+pub(crate) struct SpokenLanguage {
+    pub language: String,
+    /// Captions at the playhead in `language`'s output, when the pass that
+    /// settled the language also produced them.
+    pub head: Vec<TranslationCue>,
 }
 
 #[cfg(unix)]
@@ -1583,6 +1592,132 @@ fn language_probe_windows(
         .collect()
 }
 
+/// The owned span of the provisional head around the playhead: long enough
+/// to last until the first real range is expected, short enough to keep the
+/// pass inside one acoustic block. A little context is decoded either side.
+#[cfg(unix)]
+fn head_window(audio_start_ms: i64, duration_ms: i64, playhead_ms: i64) -> Option<(i64, i64)> {
+    const LEAD_MS: i64 = 2_000;
+    const AHEAD_MS: i64 = 15_000;
+    let begin = (playhead_ms - LEAD_MS).max(audio_start_ms).max(0);
+    let end = (playhead_ms + AHEAD_MS).min(duration_ms);
+    (end - begin >= 5_000).then_some((begin, end))
+}
+
+/// Detect the language of the speech at the playhead and caption it in the
+/// same recognizer run. `None` when the run did not settle both, which leaves
+/// the answer to the detection windows.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn caption_head(
+    source: &VerifiedSource,
+    clock: &super::SourceClock,
+    span: (i64, i64),
+    audio_index: i64,
+    task: SpeechTask,
+    threads: usize,
+    engine: &Engine,
+    model: &ManagedModel,
+    vad: Option<&ManagedModel>,
+    program: &Path,
+    scratch: &Path,
+    fence: &JobFence,
+    cancel: &CancellationToken,
+) -> Result<Option<(String, Vec<TranslationCue>)>, StoreError> {
+    use plurx_core::store::background_jobs_transcription::SubtitlePhase;
+    const CONTEXT_MS: i64 = 2_000;
+    phase(fence, SubtitlePhase::Decoding, cancel).await?;
+    let window = Window {
+        purpose: Purpose::Range,
+        core_begin_ms: span.0,
+        core_end_ms: span.1,
+        begin_ms: (span.0 - CONTEXT_MS).max(0),
+        end_ms: (span.1 + CONTEXT_MS).min(clock.duration_ms),
+        audio_index,
+        audio_start_samples: clock.audio_start_samples,
+        input_tolerance_samples: clock.input_tolerance_samples,
+        source_end_ms: Some(clock.duration_ms),
+    };
+    let decoded = decode_window(
+        &source.fence.handle,
+        window,
+        scratch,
+        &crate::ffmpeg::ffmpeg_bin(),
+        cancel,
+    )
+    .await?;
+    if !decoded.has_signal {
+        return Ok(None);
+    }
+    phase(fence, SubtitlePhase::Transcribing, cancel).await?;
+    crate::subtitle_transcription::managed_artifacts_unchanged(engine, model)?;
+    rewind(&decoded.file)?;
+    rewind(&model.handle)?;
+    let output_base = scratch.join("head");
+    let mut whisper = tokio::process::Command::new(program);
+    // Greedy and without retries: the real range words these captions with
+    // the profile's own settings a few seconds later.
+    whisper
+        .args([
+            "--threads",
+            &threads.to_string(),
+            "--processors",
+            "1",
+            "--no-gpu",
+            "--language",
+            "auto",
+            "--beam-size",
+            "1",
+            "--best-of",
+            "1",
+            "--no-fallback",
+            "--output-vtt",
+            "--model",
+            "/dev/fd/5",
+            "--file",
+            "/dev/fd/3",
+            "--output-file",
+        ])
+        .arg(&output_base);
+    if task.is_translation() {
+        whisper.arg("--translate");
+    }
+    constrain_child_file(&mut whisper, 256 * 1024);
+    configure_recognizer(&mut whisper, &decoded, model, engine, vad)?;
+    let output = child_output(&mut whisper, Duration::from_secs(30), 256 * 1024, true).await?;
+    check_vad(vad)?;
+    crate::subtitle_transcription::managed_artifacts_unchanged(engine, model)?;
+    if local_file_identity(&decoded.file).ok() != Some(decoded.identity) {
+        return Err(failure("artifact_changed"));
+    }
+    let Some((language, probability)) =
+        detected_language(&output.stderr).or_else(|| detected_language(&output.stdout))
+    else {
+        return Ok(None);
+    };
+    if probability < CONFIDENT_LANGUAGE {
+        return Ok(None);
+    }
+    let bytes = read_bounded(&output_base.with_extension("vtt"), 256 * 1024).await?;
+    let vtt = std::str::from_utf8(&bytes)
+        .map_err(|_| failure("output_invalid"))?
+        .replace("\r\n", "\n");
+    let owned = owned_cues(
+        &vtt,
+        source.local_key(),
+        0,
+        decoded.clock.anchor_sample,
+        decoded.clock.samples,
+        span.0,
+        span.1,
+    )?;
+    Ok(Some((language.to_owned(), owned.cues)))
+}
+
+/// How sure the recognizer must be of a window's language to stop there.
+#[cfg(unix)]
+const CONFIDENT_LANGUAGE: f32 = 0.7;
+
 // A detector deadline leaves no confident answer. Only a supported tag
 // from the selected soundtrack can substitute for that missing evidence.
 #[cfg(unix)]
@@ -1612,13 +1747,14 @@ pub(crate) async fn detect_spoken_language(
     spec: &artifacts::CatalogModel,
     fence: &JobFence,
     cancel: &CancellationToken,
-) -> Result<String, StoreError> {
+) -> Result<SpokenLanguage, StoreError> {
     use plurx_core::store::background_jobs_transcription::{whisper_language, SubtitlePhase};
     let LanguageProbe {
         audio_index,
         threads,
         use_vad,
         playhead_ms,
+        task,
     } = probe;
     let hint = file
         .audio_streams
@@ -1665,6 +1801,39 @@ pub(crate) async fn detect_spoken_language(
         .map_err(|_| failure("output_invalid"))?;
     let invocation =
         crate::subtitle_transcription::engine_invocation(&engine, scratch.path(), cancel).await?;
+    if let Some(span) = playhead_ms.and_then(|playhead| {
+        head_window(clock.audio_start_samples / 16, clock.duration_ms, playhead)
+    }) {
+        source.recheck(execution.store, file, cancel).await?;
+        let head = caption_head(
+            source,
+            &clock,
+            span,
+            audio_index,
+            task,
+            threads,
+            &engine,
+            &model,
+            vad.as_ref(),
+            &invocation.program,
+            scratch.path(),
+            fence,
+            cancel,
+        )
+        .await;
+        interrupted(cancel)?;
+        if !invocation.unchanged() {
+            return Err(failure("artifact_changed"));
+        }
+        source.recheck(execution.store, file, cancel).await?;
+        match head {
+            Ok(Some((language, head))) => return Ok(SpokenLanguage { language, head }),
+            Ok(None) => {}
+            // The head is a shortcut. Detection below decides on its own
+            // evidence whether this source can be captioned at all.
+            Err(error) => tracing::info!(%error, "no provisional captions at the playhead"),
+        }
+    }
     let mut best = None;
     for (begin, end) in language_probe_windows(
         clock.audio_start_samples / 16,
@@ -1735,8 +1904,11 @@ pub(crate) async fn detect_spoken_language(
         if let Some((language, probability)) =
             detected_language(&output.stderr).or_else(|| detected_language(&output.stdout))
         {
-            if probability >= 0.7 {
-                return Ok(language.to_owned());
+            if probability >= CONFIDENT_LANGUAGE {
+                return Ok(SpokenLanguage {
+                    language: language.to_owned(),
+                    head: Vec::new(),
+                });
             }
             if best
                 .as_ref()
@@ -1748,6 +1920,10 @@ pub(crate) async fn detect_spoken_language(
     }
     source.recheck(execution.store, file, cancel).await?;
     hint.or_else(|| best.map(|(language, _)| language))
+        .map(|language| SpokenLanguage {
+            language,
+            head: Vec::new(),
+        })
         .ok_or_else(|| failure("spoken_language_unknown"))
 }
 
@@ -1760,7 +1936,7 @@ pub(crate) async fn detect_spoken_language(
     _spec: &artifacts::CatalogModel,
     _fence: &JobFence,
     _cancel: &CancellationToken,
-) -> Result<String, StoreError> {
+) -> Result<SpokenLanguage, StoreError> {
     Err(failure("engine_unavailable"))
 }
 
@@ -2299,6 +2475,23 @@ mod tests {
             language_probe_windows(0, 600_000, Some(599_999))[0],
             (570_000, 600_000)
         );
+    }
+
+    #[test]
+    fn the_provisional_head_surrounds_the_playhead_and_needs_enough_audio() {
+        assert_eq!(head_window(0, 600_000, 240_000), Some((238_000, 255_000)));
+        assert_eq!(head_window(0, 600_000, 0), Some((0, 15_000)));
+        assert_eq!(head_window(10_000, 600_000, 0), Some((10_000, 15_000)));
+        assert_eq!(head_window(20_000, 600_000, 0), None, "audio starts later");
+        assert_eq!(head_window(0, 600_000, 599_000), None, "at the end");
+    }
+
+    #[test]
+    fn a_captioning_run_names_the_language_it_detected() {
+        let log = b"whisper_full_with_state: auto-detected language: ja (p = 0.974113)\n";
+        let (language, probability) = detected_language(log).expect("language line");
+        assert_eq!(language, "ja");
+        assert!(probability >= CONFIDENT_LANGUAGE);
     }
 
     #[test]

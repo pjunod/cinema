@@ -1492,6 +1492,9 @@ struct Coverage {
 
 /// One bounded cue read on the snapshot used by the existing progressive
 /// reader. Empty published cores still advance contiguous coverage.
+/// Published cues in the window, and the unbroken published range at `from`.
+/// `head` names a running operation whose provisional first captions fill the
+/// parts no published range covers yet; they never count as coverage.
 pub(crate) async fn ai_cue_window(
     state: &AppState,
     user_id: i64,
@@ -1499,6 +1502,7 @@ pub(crate) async fn ai_cue_window(
     core_ms: i64,
     from: i64,
     to: i64,
+    head: Option<&str>,
 ) -> Result<
     (
         Vec<plurx_core::store::subtitle_translation::TranslationCue>,
@@ -1552,6 +1556,19 @@ pub(crate) async fn ai_cue_window(
     }
     if lease.expires <= crate::clock::clock_ms() {
         return Err(expired());
+    }
+    if let Some(operation_id) = head {
+        let covered: Vec<_> = coverage
+            .iter()
+            .map(|range| (range.start_ms, range.end_ms))
+            .collect();
+        cues.extend(state.subtitle_models.translation.heads.uncovered(
+            operation_id,
+            &covered,
+            from,
+            end,
+        ));
+        cues.sort_by_key(|cue| cue.start_ms);
     }
     Ok((cues, covering))
 }

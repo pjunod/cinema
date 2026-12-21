@@ -885,7 +885,12 @@ pub(super) async fn execute(
             operation_epoch,
             ..
         } => {
-            let resolved_language = if spoken_language == "auto" {
+            worker
+                .models
+                .translation
+                .heads
+                .set(operation_id, Vec::new());
+            let spoken = if spoken_language == "auto" {
                 let spec = profile::model_spec_for(selected)?;
                 let playhead_ms = read(
                     worker.store.as_ref(),
@@ -907,6 +912,7 @@ pub(super) async fn execute(
                         threads: admission.cpu_threads(),
                         use_vad: profile::uses_vad(selected),
                         playhead_ms,
+                        task: selected.task,
                     },
                     &spec,
                     fence,
@@ -940,6 +946,8 @@ pub(super) async fn execute(
                 }
                 PrepareProof::Discarded => return Ok(false),
             };
+            let (resolved_language, head) =
+                spoken.map(|spoken| (spoken.language, spoken.head)).unzip();
             let bound = fence
                 .bind_translation_source(
                     source.clone(),
@@ -951,6 +959,11 @@ pub(super) async fn execute(
                 )
                 .await?;
             if bound {
+                worker
+                    .models
+                    .translation
+                    .heads
+                    .set(operation_id, head.unwrap_or_default());
                 match proof {
                     PrepareProof::Promoted { key } => worker.models.translation.adopt(&held, &key),
                     PrepareProof::Local => {
@@ -1665,6 +1678,11 @@ async fn run_admitted(
                 let now = crate::clock::clock_ms();
                 if matches!(source, JobPayload::SubtitleTranslationPrepare { .. }) {
                     ttfc.prepared(operation_id, epoch, now);
+                    if state.worker.models.translation.heads.contains(operation_id) {
+                        if let Some(report) = ttfc.provisional(operation_id, epoch, now) {
+                            super::ttfc::log(&report, state.worker.node_id);
+                        }
+                    }
                 } else if let Some(report) = ttfc.published(
                     super::ttfc::Kind::Audio,
                     operation_id,

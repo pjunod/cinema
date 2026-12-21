@@ -1011,7 +1011,17 @@ async fn cue_polls_reuse_the_held_lease_until_a_new_core_is_published() {
     let recipe = bound(&f, "de").await;
     authorize(&f, &recipe.asset_id).await;
     publish(&f, &recipe, "first core").await;
-    let poll = || ai_cue_window(&f.state, f.viewer.id, &recipe.asset_id, 30_000, 0, 60_000);
+    let poll = || {
+        ai_cue_window(
+            &f.state,
+            f.viewer.id,
+            &recipe.asset_id,
+            30_000,
+            0,
+            60_000,
+            None,
+        )
+    };
     let connection = rusqlite::Connection::open(f._root.path().join("store.db"))
         .expect("owned fixture connection");
     let last_read = || {
@@ -1069,6 +1079,53 @@ async fn cue_polls_reuse_the_held_lease_until_a_new_core_is_published() {
     );
 }
 
+/// Until a range covers the playhead, a viewer reads the preparation's
+/// provisional captions; they are not coverage, and a published range
+/// replaces exactly the part it covers.
+#[tokio::test]
+async fn provisional_captions_fill_the_wait_and_give_way_to_a_published_range() {
+    let f = fixture().await;
+    let recipe = bound(&f, "de").await;
+    authorize(&f, &recipe.asset_id).await;
+    let cue =
+        |start_ms, end_ms, text: &str| plurx_core::store::subtitle_translation::TranslationCue {
+            cue_id: "a".repeat(64),
+            start_ms,
+            end_ms,
+            text: text.into(),
+        };
+    f.state.subtitle_models.translation.heads.set(
+        &recipe.operation_id,
+        vec![cue(27_000, 29_000, "early"), cue(31_000, 33_000, "later")],
+    );
+    let poll = |head: Option<&'static str>| {
+        let operation = head.map(|_| recipe.operation_id.as_str());
+        ai_cue_window(
+            &f.state,
+            f.viewer.id,
+            &recipe.asset_id,
+            30_000,
+            0,
+            60_000,
+            operation,
+        )
+    };
+    let texts = |cues: &[plurx_core::store::subtitle_translation::TranslationCue]| {
+        cues.iter().map(|cue| cue.text.clone()).collect::<Vec<_>>()
+    };
+    let (cues, covered) = poll(Some("head")).await.expect("provisional poll");
+    assert_eq!(texts(&cues), ["early", "later"]);
+    assert_eq!(covered, None, "provisional captions are not coverage");
+    assert!(
+        poll(None).await.expect("saved-track poll").0.is_empty(),
+        "a reader that does not ask for them never sees them"
+    );
+    publish(&f, &recipe, "published").await;
+    let (cues, covered) = poll(Some("head")).await.expect("poll after the range");
+    assert_eq!(texts(&cues), ["published", "later"]);
+    assert_eq!(covered, Some((0, 30_000)));
+}
+
 /// A held lease the store has since removed (cleanup, or a discarded
 /// asset) is acquired again, not served as an empty poll.
 #[tokio::test]
@@ -1077,7 +1134,17 @@ async fn a_cue_poll_reacquires_a_held_lease_the_store_removed() {
     let recipe = bound(&f, "de").await;
     authorize(&f, &recipe.asset_id).await;
     publish(&f, &recipe, "first core").await;
-    let poll = || ai_cue_window(&f.state, f.viewer.id, &recipe.asset_id, 30_000, 0, 60_000);
+    let poll = || {
+        ai_cue_window(
+            &f.state,
+            f.viewer.id,
+            &recipe.asset_id,
+            30_000,
+            0,
+            60_000,
+            None,
+        )
+    };
     assert_eq!(poll().await.expect("first poll").0.len(), 1);
     let connection = rusqlite::Connection::open(f._root.path().join("store.db"))
         .expect("owned fixture connection");
@@ -1136,10 +1203,17 @@ async fn leased_segments_and_pages_are_bound_to_account_asset_revision_and_actua
     );
     let decoded: Value = serde_json::from_slice(&bytes).expect("segment JSON");
     assert_eq!(decoded["cues"][0]["text"], "Raw <b> text & punctuation");
-    let (cues, coverage_range) =
-        ai_cue_window(&f.state, f.viewer.id, &recipe.asset_id, 30_000, 0, 30_000)
-            .await
-            .expect("unified cue window");
+    let (cues, coverage_range) = ai_cue_window(
+        &f.state,
+        f.viewer.id,
+        &recipe.asset_id,
+        30_000,
+        0,
+        30_000,
+        None,
+    )
+    .await
+    .expect("unified cue window");
     assert_eq!(coverage_range, Some((0, 30_000)));
     assert_eq!(cues.len(), 1);
     assert_eq!(cues[0].text, "Raw <b> text & punctuation");
@@ -1252,7 +1326,16 @@ async fn leased_segments_and_pages_are_bound_to_account_asset_revision_and_actua
         )
         .expect("corrupted stored bytes");
     assert!(matches!(
-        ai_cue_window(&f.state, f.viewer.id, &recipe.asset_id, 30_000, 0, 30_000).await,
+        ai_cue_window(
+            &f.state,
+            f.viewer.id,
+            &recipe.asset_id,
+            30_000,
+            0,
+            30_000,
+            None
+        )
+        .await,
         Err(ApiError::Internal(_))
     ));
     refused(

@@ -3,9 +3,11 @@
 //! write. The demand time is the creation of the work the viewer's request
 //! queued (an audio operation's current preparation job, or a text
 //! translation job), and the first cue is the first viewer-window segment
-//! (audio) or slice (text) whose fenced publication was accepted.
+//! (audio) or slice (text) whose fenced publication was accepted, or before
+//! it the provisional head an audio preparation read at the playhead.
 //!
-//! One INFO line per traced operation (target `plurxd::subtitle_ttfc`)
+//! One INFO line per traced operation, and a second for the published range
+//! when a provisional head came first (target `plurxd::subtitle_ttfc`)
 //! splits the wait into its steps; `/metrics` carries the TTFC and
 //! heavy-permit-wait histograms; the ai-subtitles operation status carries
 //! the producer's latest `ttfc_ms`.
@@ -62,6 +64,8 @@ struct Trace {
     decoded_at_ms: Option<i64>,
     inferred_at_ms: Option<i64>,
     permit_wait_ms: i64,
+    /// The provisional head became readable, before any published range.
+    provisional_ms: Option<i64>,
     ttfc_ms: Option<i64>,
 }
 
@@ -73,6 +77,8 @@ pub struct Report {
     pub key: String,
     pub file_id: i64,
     pub ttfc_ms: i64,
+    /// The cue is the preparation's provisional head, not a published range.
+    pub provisional: bool,
     /// Audio: preparation job created to claimed.
     pub demand_to_prepare_claim_ms: Option<i64>,
     /// Audio: the preparation's run (source proof and binding).
@@ -197,6 +203,34 @@ impl Ttfc {
         });
     }
 
+    /// The preparation's provisional head became readable: the viewer's
+    /// first cue. The first published range still reports its own time.
+    pub fn provisional(&self, key: &str, epoch: i64, now_ms: i64) -> Option<Report> {
+        let report = self.with(Kind::Audio, key, epoch, false, |trace| {
+            let demand = trace
+                .demand_at_ms
+                .filter(|_| trace.ttfc_ms.is_none() && trace.provisional_ms.is_none())?;
+            let ttfc_ms = now_ms.saturating_sub(demand).max(0);
+            trace.provisional_ms = Some(ttfc_ms);
+            Some(Report {
+                kind: Kind::Audio,
+                key: trace.key.clone(),
+                file_id: trace.file_id,
+                ttfc_ms,
+                provisional: true,
+                demand_to_prepare_claim_ms: span(trace.demand_at_ms, trace.prepare_claimed_at_ms),
+                prepare_run_ms: span(trace.prepare_claimed_at_ms, Some(now_ms)),
+                queue_wait_ms: None,
+                decode_ms: None,
+                inference_ms: None,
+                publish_ms: None,
+                heavy_permit_wait_ms: trace.permit_wait_ms,
+            })
+        })??;
+        observe_first(&report);
+        Some(report)
+    }
+
     /// A step inside the running range or slice. Only a traced operation
     /// still waiting for its first cue records it; the latest attempt wins.
     pub fn stage(&self, kind: Kind, key: &str, epoch: i64, stage: Stage, now_ms: i64) {
@@ -214,7 +248,7 @@ impl Ttfc {
     /// of a traced operation returns its report and observes the histogram;
     /// later ones, and untraced work, return `None`.
     pub fn published(&self, kind: Kind, key: &str, epoch: i64, job: FirstJob) -> Option<Report> {
-        let report = self.with(kind, key, epoch, false, |trace| {
+        let (report, first) = self.with(kind, key, epoch, false, |trace| {
             // Only a trace whose demand this boot saw claimed reports: work
             // resumed from an earlier boot has no first cue to measure here.
             let demand = trace.demand_at_ms.filter(|_| trace.ttfc_ms.is_none())?;
@@ -227,11 +261,12 @@ impl Ttfc {
                 Kind::Audio => trace.prepare_finished_at_ms,
                 Kind::Text => trace.demand_at_ms,
             };
-            Some(Report {
+            let report = Report {
                 kind,
                 key: trace.key.clone(),
                 file_id: trace.file_id,
                 ttfc_ms,
+                provisional: false,
                 demand_to_prepare_claim_ms: match kind {
                     Kind::Audio => span(trace.demand_at_ms, trace.prepare_claimed_at_ms),
                     Kind::Text => None,
@@ -242,11 +277,13 @@ impl Ttfc {
                 inference_ms: span(decoded, inferred),
                 publish_ms: span(inferred, Some(job.published_at_ms)),
                 heavy_permit_wait_ms: trace.permit_wait_ms,
-            })
+            };
+            Some((report, trace.provisional_ms.is_none()))
         })??;
-        TTFC[kind.slot()].observe(Duration::from_millis(
-            u64::try_from(report.ttfc_ms).unwrap_or(0),
-        ));
+        // One observation per viewer wait: a provisional head ended it.
+        if first {
+            observe_first(&report);
+        }
         Some(report)
     }
 
@@ -257,11 +294,17 @@ impl Ttfc {
             .iter()
             .rev()
             .filter(|trace| trace.key == key)
-            .find_map(|trace| trace.ttfc_ms)
+            .find_map(|trace| trace.provisional_ms.or(trace.ttfc_ms))
     }
 }
 
-/// Log a first-cue report: one INFO line per operation.
+fn observe_first(report: &Report) {
+    TTFC[report.kind.slot()].observe(Duration::from_millis(
+        u64::try_from(report.ttfc_ms).unwrap_or(0),
+    ));
+}
+
+/// Log a first-cue report.
 pub fn log(report: &Report, node_id: &str) {
     let ms = |value: Option<i64>| value.unwrap_or(-1);
     tracing::info!(
@@ -271,6 +314,7 @@ pub fn log(report: &Report, node_id: &str) {
         kind = report.kind.label(),
         node = %node_id,
         ttfc_ms = report.ttfc_ms,
+        provisional = report.provisional,
         demand_to_prepare_claim_ms = ms(report.demand_to_prepare_claim_ms),
         prepare_run_ms = ms(report.prepare_run_ms),
         queue_wait_ms = ms(report.queue_wait_ms),
@@ -400,6 +444,7 @@ mod tests {
                 key: op.into(),
                 file_id: 42,
                 ttfc_ms: 12_400,
+                provisional: false,
                 demand_to_prepare_claim_ms: Some(500),
                 prepare_run_ms: Some(500),
                 queue_wait_ms: Some(2_000),
@@ -422,6 +467,36 @@ mod tests {
         ttfc.waited(Kind::Audio, op, 5, Duration::from_millis(1));
         assert_eq!(ttfc.published(Kind::Audio, op, 5, job), None);
         assert_eq!(ttfc.traces().len(), 1);
+    }
+
+    /// A provisional head is the viewer's first cue. The first published
+    /// range still reports its own steps, and the wait counts once.
+    #[test]
+    fn a_provisional_head_is_the_first_cue_and_the_range_still_reports() {
+        let ttfc = Ttfc::default();
+        let op = "0b8f7a52-6f0e-4b52-8c39-5e6b7a1c2d03";
+        assert_eq!(ttfc.provisional(op, 1, 9_000), None, "untraced");
+        ttfc.claimed(Kind::Audio, op, 1, 42, 1_000, 1_600);
+        ttfc.prepared(op, 1, 5_600);
+        let head = ttfc.provisional(op, 1, 5_600).expect("head report");
+        assert!(head.provisional);
+        assert_eq!((head.ttfc_ms, head.prepare_run_ms), (4_600, Some(4_000)));
+        assert_eq!(ttfc.provisional(op, 1, 5_700), None, "once");
+        ttfc.stage(Kind::Audio, op, 1, Stage::Decoded, 6_500);
+        let range = ttfc
+            .published(
+                Kind::Audio,
+                op,
+                1,
+                FirstJob {
+                    claimed_at_ms: 5_700,
+                    published_at_ms: 14_000,
+                },
+            )
+            .expect("range report");
+        assert!(!range.provisional);
+        assert_eq!((range.ttfc_ms, range.decode_ms), (13_000, Some(800)));
+        assert_eq!(ttfc.latest(op), Some(4_600), "what the viewer waited");
     }
 
     /// Text has no preparation: its queue wait runs from the job's creation.
