@@ -617,6 +617,8 @@ impl Reconciled {
     }
 }
 
+// The trait, and the rendition probes that use it, exist where they run.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[async_trait::async_trait]
 impl crate::source_probe::rendition::RenditionInit for RenditionDir {
     fn root(&self) -> &Path {

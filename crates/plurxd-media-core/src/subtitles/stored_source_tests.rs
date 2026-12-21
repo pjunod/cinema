@@ -31,6 +31,7 @@ fn file_at(id: i64, path: PathBuf) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: None,
         audio_streams: vec![],
         subtitle_streams: vec![plurx_core::domain::SubtitleStream {

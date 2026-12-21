@@ -2764,6 +2764,7 @@ fn hls_file(subtitle_streams: Vec<SubtitleStream>) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(40_000_000),
         audio_streams: vec![],
         subtitle_streams,
@@ -4466,7 +4467,7 @@ fn session_hdr10plus_rows(
     generated: Option<bool>,
     display: Option<bool>,
 ) -> Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows> {
-    session_hdr10plus(source, kind, grade, carried, generated, display).0
+    session_hdr10plus(source, kind, grade, carried, generated, false, display).0
 }
 
 /// The Playback info `HDR10+ metadata` row follows what the session itself

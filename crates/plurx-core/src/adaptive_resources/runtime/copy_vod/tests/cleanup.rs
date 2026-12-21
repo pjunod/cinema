@@ -68,6 +68,7 @@ pub(super) async fn actual_request(
         max_fall: probe.max_fall,
         mastering_max_luminance: probe.mastering_max_luminance,
         luminance_source: probe.luminance_source,
+        hdr10plus_authored: None,
         dolby_vision: probe.dolby_vision,
         bitrate: probe.bitrate,
         audio_streams: probe.audio_streams,
@@ -426,10 +427,15 @@ async fn selected_copy_named_arm_starts_same_root_replays_release_and_fully_join
         .fixture_copy_joined_identity(&owner.preparation, &original)
         .await
         .expect("actual CopyProcessClosure after original root/parser/pipes/source parent joins");
+    // The entered copy (completed or failed) ran under the no-new-process
+    // filter and was joined with no hold: the process, CPU and unknown peak
+    // leave admission; memory, handles and scratch stay until settlement.
+    let charged = crate::resource_custody::extinct_rolling_copy_capacity(charged)
+        .expect("one-root rolling copy R has an extinct-copy charge");
     assert_eq!(
         runtime
             .accounting()
-            .expect("joined role remains charged")
+            .expect("joined role keeps its extinct-copy charge")
             .used,
         charged
     );

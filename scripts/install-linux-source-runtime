@@ -224,6 +224,7 @@ def tray_release_module():
     loader = importlib.machinery.SourceFileLoader("linux_tray_release", str(ROOT / "scripts/linux-tray-release"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[module.__name__] = module
     loader.exec_module(module)
     return module
 
@@ -267,6 +268,25 @@ def build_context(packager, *, build_tray=False):
     return commit, version, architecture, cargo, controls, env
 
 
+def plurxd_features(data=Path("/var/lib/plurx")):
+    """SQLite-only unless this machine is configured for a cluster (scripts/plurxd-variant).
+
+    The installed plurxd.service (its Environment, EnvironmentFile drop-ins,
+    WorkingDirectory and --config) is what the daemon sees, so the detector
+    reads it. The managed data directory belongs to the plurx user, so it is
+    read through sudo rather than guessed at: a guess would build the cluster daemon.
+    """
+    command = [sys.executable, ROOT / "scripts/plurxd-variant",
+               "--systemd-unit", "plurxd", "--default-data-dir", data]
+    readable = not data.exists() or os.access(data, os.R_OK | os.X_OK)
+    if not readable:
+        command = ["env", f"PLURXD_VARIANT={os.environ.get('PLURXD_VARIANT', '')}", *command]
+    variant = run(command, root=not readable, stdout=subprocess.PIPE, text=True).stdout.strip()
+    if variant not in ("standalone", "cluster"):
+        raise ValueError(f"scripts/plurxd-variant answered {variant!r}")
+    return ["--features", "cluster"] if variant == "cluster" else []
+
+
 def prepare(stage, args, packager):
     release = None
     if not getattr(args, "build_tray", False):
@@ -282,7 +302,7 @@ def prepare(stage, args, packager):
     run([cargo, "build", "--locked", "--release", "-p", "plurx-desktop-control", "--bins"], cwd=ROOT, env=env)
     binary = args.binary.absolute() if args.binary else controls / "plurxd"
     if not args.binary:
-        run([cargo, "build", "--locked", "--release", "-p", "plurxd", "--features", "cluster"], cwd=ROOT, env=env)
+        run([cargo, "build", "--locked", "--release", "-p", "plurxd", *plurxd_features()], cwd=ROOT, env=env)
     if binary.is_symlink() or not binary.is_file() or output([binary, "--source-commit"]) != commit:
         raise ValueError("daemon source identity differs from this checkout; rebuild before installing")
     if not Path(str(binary) + ".dwp").is_file():

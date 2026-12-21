@@ -689,6 +689,7 @@ mod tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             dolby_vision: Default::default(),
             bitrate: None,
             audio_streams: vec![],

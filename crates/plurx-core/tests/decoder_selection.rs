@@ -1123,6 +1123,7 @@ fn execution_file(path: &str) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         dolby_vision: DolbyVisionFacts::default(),
         bitrate: Some(8_000_000),
         audio_streams: vec![AudioStream {
