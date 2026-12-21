@@ -107,20 +107,8 @@ pub async fn open_before_cleanup(
     .await
     .context("resource custody startup owner failed")??;
     runtime
-        .reconcile_startup_recovery()
+        .finish_daemon_startup()
         .await
         .context("reconciling exact recovered resource custody")?;
-    require_no_unreconciled_custody(&runtime)?;
     Ok(Some(Arc::new(runtime)))
-}
-
-fn require_no_unreconciled_custody(runtime: &NodeResourceRuntime) -> anyhow::Result<()> {
-    // Only exact positively imported/committed dormant S can re-enter serving.
-    // Unknown producers, partial effects and unsupported old domains still
-    // retain every charge and cannot be bypassed through legacy startup.
-    anyhow::ensure!(
-        !runtime.has_unreconciled_custody(),
-        "unreconciled physical resource custody prevents cleanup and competing startup work"
-    );
-    Ok(())
 }

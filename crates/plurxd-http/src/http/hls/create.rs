@@ -2780,7 +2780,12 @@ pub(super) fn legacy_trusted_review(
         && plurx_core::playback::file_can_convert_to_p81(file);
     let dual_layer_stays_dual_layer =
         !convert_dolby_vision && plurx_core::playback::dolby_vision_is_dual_layer(file);
-    let preserve_dolby_vision = asked_preserve_dolby_vision && !dual_layer_stays_dual_layer;
+    // An in-band-only source has no configuration record for a copy to hand
+    // over, so a legacy echo of "preserve" cannot be honoured: the copy would
+    // be tagged Dolby Vision over a stream no decoder was told to read as such.
+    let preserve_dolby_vision = asked_preserve_dolby_vision
+        && !dual_layer_stays_dual_layer
+        && !plurx_core::playback::dolby_vision_in_band_only(file);
     let mut notes = Vec::new();
     if asked_preserve_dolby_vision && !preserve_dolby_vision {
         // Says what was *decided*, not what will be delivered. Whether the
@@ -3297,20 +3302,52 @@ pub(crate) async fn session_title_scan(
     session_title_scan_in(state.store.as_ref(), source).await
 }
 
-/// The Playback info `HDR10+ metadata` row for a session, from the facts the
-/// session itself holds: what kind of delivery it is, its grade, and whether
-/// its encoding carries the metadata (`None` when this node cannot know).
-/// `display` is the client's
-/// `display.hdr10plus` capability.
-pub(crate) fn session_hdr10plus_rows(
+/// A session's `HDR10+ metadata` row and its `delivered_hdr10plus`
+/// attribute, from one [`session_hdr10plus_delivery`], so the row a viewer
+/// reads and the label a client composes can never disagree.
+pub(crate) fn session_hdr10plus(
     source: Option<&MediaFile>,
     kind: &crate::transcode::SessionKind,
     grade: plurx_core::transcode::OutputGrade,
     carried: Option<bool>,
     generated: Option<bool>,
+    processed_dolby_vision: bool,
     display: Option<bool>,
-) -> Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows> {
-    use plurx_core::playback::hdr10plus_rows::{hdr10plus_rows, Hdr10PlusDelivery};
+) -> (
+    Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows>,
+    Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered>,
+) {
+    use plurx_core::playback::hdr10plus_rows::{delivered_hdr10plus, hdr10plus_rows};
+    let Some((title_is_hdr10plus, delivery)) = session_hdr10plus_delivery(
+        source,
+        kind,
+        grade,
+        carried,
+        generated,
+        processed_dolby_vision,
+    ) else {
+        return (None, None);
+    };
+    (
+        hdr10plus_rows(title_is_hdr10plus, delivery, display),
+        delivered_hdr10plus(title_is_hdr10plus, delivery),
+    )
+}
+
+/// What a session does with HDR10+, and whether its title carries any:
+/// `None` when the source is gone, or a re-encode's carriage is unknown here.
+pub(crate) fn session_hdr10plus_delivery(
+    source: Option<&MediaFile>,
+    kind: &crate::transcode::SessionKind,
+    grade: plurx_core::transcode::OutputGrade,
+    carried: Option<bool>,
+    generated: Option<bool>,
+    processed_dolby_vision: bool,
+) -> Option<(
+    bool,
+    plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivery,
+)> {
+    use plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivery;
     use plurx_core::transcode::OutputGrade;
     let file = source?;
     let delivery = match kind {
@@ -3329,11 +3366,26 @@ pub(crate) fn session_hdr10plus_rows(
             },
         },
     };
-    hdr10plus_rows(
-        file.hdr_format.as_deref() == Some("HDR10+"),
+    // A delivery that keeps Dolby Vision is answered by its profile, not
+    // HDR10+: a copy that preserves it, or a processed Profile 8.1 encode.
+    let delivers_dolby_vision = match kind {
+        crate::transcode::SessionKind::Copy {
+            preserve_dolby_vision,
+            ..
+        } => {
+            plurx_core::playback::delivered_dynamic_range(
+                file,
+                plurx_core::playback::PlaybackMethod::Remux,
+                *preserve_dolby_vision,
+                OutputGrade::Sdr,
+            ) == "dolby_vision"
+        }
+        crate::transcode::SessionKind::Transcode { .. } => processed_dolby_vision,
+    };
+    Some((
+        plurx_core::playback::delivery_counts_hdr10plus(file, delivers_dolby_vision),
         delivery,
-        display,
-    )
+    ))
 }
 
 /// POST /api/v1/files/:id/hls/sessions — create a stream, or recover the one
@@ -4112,7 +4164,20 @@ async fn resolve_plan_for_principal_with_local_evidence(
                         "quality_candidate_authority_unavailable".to_owned(),
                     )
                 } else {
-                    ApiError::Conflict(format!("candidate_{reason}"))
+                    // Typed, so a client can tell a stale candidate (for
+                    // example after this server's build changed) from other
+                    // conflicts and plan again instead of failing playback.
+                    let code = match reason {
+                        "identity_absent" => "candidate_identity_absent",
+                        "decoder_incompatible" => "candidate_decoder_incompatible",
+                        "recipe_unavailable" => "candidate_recipe_unavailable",
+                        _ => "candidate_encode_route_unavailable",
+                    };
+                    ApiError::typed(
+                        StatusCode::CONFLICT,
+                        code,
+                        "the requested quality candidate is not available here",
+                    )
                 }
             })?;
             candidate_route = Some(candidate.route);
@@ -7604,12 +7669,13 @@ async fn create_with_purpose_attempt(
         processing_decline.as_deref(),
         title_scan.as_ref(),
     );
-    let hdr10plus = session_hdr10plus_rows(
+    let (hdr10plus, delivered_hdr10plus) = session_hdr10plus(
         source.as_ref(),
         &info.kind,
         info.grade,
         info.hdr10plus_carried,
         info.hdr10plus_generated,
+        info.processed_dv_profile.is_some(),
         hdr10plus_display,
     );
     let response = StartResponse {
@@ -7661,6 +7727,7 @@ async fn create_with_purpose_attempt(
         .and_then(|prior| prior.sustained_kbps),
         delivered_dynamic_range: delivered.map(str::to_owned),
         delivered_dolby_vision_profile: delivered_profile,
+        delivered_hdr10plus,
         control: advertise_control.then(|| {
             crate::playback_control::ControlBootstrap::new(
                 &info.session_id,
@@ -9539,6 +9606,9 @@ impl PreparedSourcePlaybackResponse for PreparedSourcePlayback {
             prior_kbps: None,
             delivered_dynamic_range: delivered_dynamic_range.map(str::to_owned),
             delivered_dolby_vision_profile,
+            // Local reporting, with the `hdr10plus` row above: an older
+            // receiver round-trips the Start and would refuse the field.
+            delivered_hdr10plus: None,
             control: Some(control),
             plan_notes: self.resolved.plan_notes.clone(),
         })
@@ -10405,6 +10475,7 @@ mod source_copy_head_tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             dolby_vision: Default::default(),
             bitrate: None,
             audio_streams: vec![],
@@ -10536,6 +10607,7 @@ mod source_copy_head_tests {
                 bl_compat_id: Some(compat),
                 el_present: Some(profile == 7),
                 rpu_present: Some(true),
+                in_band_only: false,
             },
             ..file()
         }

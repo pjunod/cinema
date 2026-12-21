@@ -211,9 +211,11 @@ function rollbackPreparedReplacement(p,state,successor){
   p.deliveredRange=predecessor.deliveredRange;
   if(p.mediaAttachment){
     p.mediaAttachment.qualityRange=predecessor.qualityRange??null;
+    p.mediaAttachment.qualityHdr10Plus=predecessor.qualityHdr10Plus??null;
     p.mediaAttachment.nativeSubtitles=predecessor.nativeSubtitles;
   }
   p.deliveredDvProfile=predecessor.deliveredDvProfile??null;
+  p.deliveredHdr10Plus=predecessor.deliveredHdr10Plus??null;
   p.enhancement=predecessor.enhancement||null;
   p.hdr10plus=predecessor.hdr10plus||null;
   // Transport intent belongs to the viewer, including commands made while

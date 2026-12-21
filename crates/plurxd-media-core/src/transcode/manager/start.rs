@@ -1118,7 +1118,7 @@ impl TranscodeManager {
         let report = planning
             .collect_and_refine(deadline)
             .await
-            .map_err(|error| format!("collecting rolling copy planning facts: {error}"))?;
+            .map_err(|error| rolling_planning_facts_error(error.probe_engine_refusal(), &error))?;
         if report.source_file_id() != file.id.to_string()
             || report.source_path() != file.path
             || report.scanner_size() != file.size
@@ -2569,6 +2569,7 @@ impl TranscodeManager {
             dir: dir.clone(),
             response_incarnation: uuid::Uuid::new_v4(),
             frozen_presentation: Some(frozen_presentation),
+            hdr10plus_outcome: std::sync::Mutex::new(None),
             fallback_analysis_interest: std::sync::Mutex::new(None),
             source_request: self.foreground_source_request(
                 &file,
@@ -4095,6 +4096,7 @@ impl TranscodeManager {
             dir: dir.clone(),
             response_incarnation: uuid::Uuid::new_v4(),
             frozen_presentation: Some(frozen_presentation),
+            hdr10plus_outcome: std::sync::Mutex::new(None),
             fallback_analysis_interest: std::sync::Mutex::new(None),
             source_request: self.foreground_source_request(
                 &file,
@@ -4858,6 +4860,24 @@ fn rolling_admission_error(
     rolling_refusal_message(what, Some(refusal), before_reservation, error)
 }
 
+/// A refused FFprobe image fails every source the same way until the operator
+/// configures a self-contained FFprobe, so it is answered as `unsupported_build`;
+/// any other collection failure (an I/O fault identifying the probe included)
+/// keeps its plain, retryable error.
+#[cfg(target_os = "linux")]
+fn rolling_planning_facts_error(
+    probe_image_refusal: Option<&str>,
+    error: &dyn std::fmt::Display,
+) -> String {
+    match probe_image_refusal {
+        Some(reason) => unsupported_build_error(format!(
+            "rolling copy needs a self-contained FFprobe for planning facts \
+             (set PLURX_BOUND_FFPROBE): {reason}"
+        )),
+        None => format!("collecting rolling copy planning facts: {error}"),
+    }
+}
+
 /// The create error a rolling-copy admission failure becomes. Only a
 /// waitable ledger refusal made before any reservation joins the capacity
 /// class; everything else keeps the plain message it always had.
@@ -4915,5 +4935,31 @@ mod rolling_admission_tests {
             let error = super::rolling_refusal_message("admitting", refusal, before, &"x");
             assert_eq!(error, "admitting: x", "{refusal:?} before={before}");
         }
+    }
+
+    /// Only a refused FFprobe image is the terminal `unsupported_build` answer;
+    /// every other planning failure stays the plain, retryable error.
+    #[test]
+    fn only_a_refused_probe_image_is_an_unsupported_build() {
+        let refused = super::rolling_planning_facts_error(
+            Some("configured FFprobe must be statically linked"),
+            &"refusing the FFprobe image",
+        );
+        let reason = crate::transcode::unsupported_build_reason(&refused)
+            .unwrap_or_else(|| panic!("typed unsupported build, got {refused}"));
+        assert!(reason.contains("PLURX_BOUND_FFPROBE"), "{reason}");
+        assert!(reason.contains("statically linked"), "{reason}");
+        let transient = super::rolling_planning_facts_error(
+            None,
+            &"identifying FFprobe: Too many open files (os error 24)",
+        );
+        assert!(
+            crate::transcode::unsupported_build_reason(&transient).is_none(),
+            "{transient}"
+        );
+        assert_eq!(
+            transient,
+            "collecting rolling copy planning facts: identifying FFprobe: Too many open files (os error 24)"
+        );
     }
 }

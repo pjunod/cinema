@@ -1206,7 +1206,7 @@ pub fn analysis_backoff_ms(identity: &str, attempt: i64, base_ms: i64, max_ms: i
         .clamp(1_000, max_ms.max(1_000))
 }
 
-/// Portable SQLite/Postgres projection used by both store backends. Retained
+/// SQLite projection used by both store backends (SQLite and hiqlite). Retained
 /// request generations are authoritative history. A mutable worker job is
 /// attached only to the newest request that references its cache key; jobs
 /// created solely by background analysis remain standalone rows.
@@ -1250,7 +1250,26 @@ pub(super) const ANALYSIS_CANONICAL_CTE: &str = r#"WITH request_ranked AS (
               THEN job.not_before_ms ELSE request.not_before_ms END AS not_before_ms,
          COALESCE(request.last_error_code, '') AS request_error_code,
          CASE WHEN request.cache_rank = 1 THEN COALESCE(job.last_error_code, '') ELSE '' END AS job_error_code,
-         CASE WHEN request.cache_rank = 1 THEN COALESCE(job.attempt_errors, '') ELSE '' END AS job_attempt_errors,
+         -- The attached job's history, or for a request without one (one that
+         -- failed before it resolved to a worker row, or an older generation)
+         -- its own charged attempts, oldest first and bounded to the last 32.
+         -- An uncharged retry gives its attempt number back, so the last claim
+         -- at each attempt number is the one that spent it.
+         CASE WHEN request.cache_rank = 1 AND job.cache_key IS NOT NULL
+              THEN COALESCE(job.attempt_errors, '')
+              ELSE COALESCE((SELECT group_concat(code, ',') FROM (
+                     SELECT code FROM (
+                       SELECT terminal_code AS code, claim_epoch AS epoch FROM (
+                         SELECT attempt.terminal_code, attempt.claim_epoch,
+                                ROW_NUMBER() OVER (PARTITION BY attempt.attempt
+                                  ORDER BY attempt.claim_epoch DESC) AS spent
+                           FROM analysis_attempts attempt
+                          WHERE attempt.request_id = request.request_id)
+                        WHERE spent = 1
+                          AND COALESCE(terminal_code, '') NOT IN ('', 'attempt_limit')
+                        ORDER BY claim_epoch DESC LIMIT 32)
+                      ORDER BY epoch)), '')
+         END AS job_attempt_errors,
          CASE WHEN request.cache_rank = 1 THEN COALESCE(job.index_retry_deadline_ms, 0) ELSE 0 END AS index_retry_deadline_ms,
          CASE WHEN request.cache_rank = 1 THEN COALESCE(job.index_diagnostic_json, '') ELSE '' END AS index_diagnostic_json,
          request.created_at_ms AS created_at_ms,

@@ -19,6 +19,8 @@ mod job_control;
 pub mod lifetime;
 pub mod observation;
 pub mod priority;
+pub mod reaped;
+pub use reaped::{spawn_job_reaped, ReapedChild};
 pub mod rlimit;
 pub mod source_lifetime;
 #[cfg(all(target_os = "linux", any(test, feature = "fixtures")))]
@@ -289,9 +291,11 @@ pub(crate) fn spawn_job_custodied(
 /// Subtitle window extraction uses the bounded diagnostic child instead of
 /// this helper, so its VTT pipe and diagnostics have explicit byte limits.
 ///
-/// Dropping this future drops the job after Tokio has requested child
-/// termination, so timeout and cancellation cannot strand a grandchild
-/// holding a Windows cache file open. This helper deliberately does not bound
+/// Dropping this future kills the child and hands it, its job and the
+/// spawning task's original-work keeper to a detached reaper
+/// ([`ReapedChild`]): the keeper is released only after the child is reaped,
+/// and the job closes after it too, so timeout and cancellation cannot strand
+/// a grandchild holding a Windows cache file open. This helper deliberately does not bound
 /// captured output; callers with that contract use the bounded primitive.
 pub async fn output_job_owned(
     command: &mut tokio::process::Command,
@@ -301,8 +305,9 @@ pub async fn output_job_owned(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let (child, _job) = spawn_job_owned(command, work)?;
-    child.wait_with_output().await
+    // Reaped before the spawning task's keeper is released, even when this
+    // future is dropped mid-wait.
+    spawn_job_reaped(command, work)?.wait_with_output().await
 }
 
 /// Bytes of a status-only child's stderr retained for the daemon log: room
@@ -340,10 +345,9 @@ async fn status_with_diagnostics(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let (mut child, _job) = spawn_job_owned(command, work)?;
+    let mut child = spawn_job_reaped(command, work)?;
     let stderr = child
-        .stderr
-        .take()
+        .take_stderr()
         .ok_or_else(|| io::Error::other("status child stderr was not piped"))?;
     let (status, diagnostics) = tokio::join!(
         child.wait(),

@@ -78,9 +78,9 @@ class Http:
         except (urllib.error.URLError, OSError, ValueError):
             return None
 
-    def request(self, method, path, body=None, auth=True, timeout=None):
+    def request(self, method, path, body=None, auth=True, timeout=None, headers=None):
         """Return ``(status, json_or_none)``; raise ApiError only when nothing answered."""
-        headers = {"Accept": "application/json", "User-Agent": self.user_agent}
+        headers = {**(headers or {}), "Accept": "application/json", "User-Agent": self.user_agent}
         data = None
         if body is not None:
             data = json.dumps(body, separators=(",", ":")).encode("utf-8")

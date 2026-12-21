@@ -94,8 +94,8 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [FONT-ATTESTATION-AND-BLOCKING-IO.md](FONT-ATTESTATION-AND-BLOCKING-IO.md) | Move font/engine `stat` loops off runtime and freeze burn-recipe fontconfig identity. | open |
 | [FFMPEG-SPAWN-UNIFICATION.md](FFMPEG-SPAWN-UNIFICATION.md) | Unified HLS/VOD/remux spawn path and strict progress-line classifier. | open |
 | [ENCODER-RATE-CONTROL-DEFAULTS.md](ENCODER-RATE-CONTROL-DEFAULTS.md) | Per-encoder CRF/QVBR vs ABR evidence before default changes; HDR10 policy and VBV remain separate. | open |
-| [TONE-MAP-CENSUS.md](TONE-MAP-CENSUS.md) | Operator census of each GPU/encoder graph against the CPU chain on authored PQ signals; feeds ruling R2. | built |
-| [TONE-MAP-CHAIN-CORRECTIONS.md](TONE-MAP-CHAIN-CORRECTIONS.md) | 2026-09-20 review plan: the hardware-download metadata test first, then MaxCLL at scan, explicit `peak=`, gamut before curve, dither, with an image-comparison protocol. | open |
+| [TONE-MAP-CENSUS.md](TONE-MAP-CENSUS.md) | GPU/encoder graphs vs the CPU chain on authored PQ signals; feeds R2. Boot gate: [TONE-MAP-NEUTRAL-GATE.md](TONE-MAP-NEUTRAL-GATE.md). | built |
+| [TONE-MAP-CHAIN-CORRECTIONS.md](TONE-MAP-CHAIN-CORRECTIONS.md) | 2026-09-20 review plan: hardware-download metadata test, MaxCLL at scan, explicit `peak=`, gamut before curve, dither, image comparison. | open |
 | [INTERLACE-IN-THE-MEDIA-CONTRACT.md](INTERLACE-IN-THE-MEDIA-CONTRACT.md) | Field order contract, deinterlace/frame policy, Live TV field-rate bitrate fix and fixture acceptance. | open |
 | [AUDIO-RESOLVED-INDEPENDENTLY.md](AUDIO-RESOLVED-INDEPENDENTLY.md) | Independent audio negotiation through recipes, manifests and handoffs. | open |
 | [Audio transport parity](AUDIO-TRANSPORT-PARITY-PLAN.md) | Copy when possible, else best quality, on every transport; [carriers](AUDIO-CARRIER-QUALIFICATION.md). | building |
@@ -139,7 +139,8 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [CONTENT-ANALYSIS-FAILURES-RCA-AND-FIX.md](CONTENT-ANALYSIS-FAILURES-RCA-AND-FIX.md) | Why complete video indexes were labelled incomplete: fleet evidence, selected-stream duration, timeout policy, recovery constraints. | open |
 | [CONTENT-ANALYSIS-FAILURES-ADVERSARIAL-REVIEW.md](CONTENT-ANALYSIS-FAILURES-ADVERSARIAL-REVIEW.md) | Independent design review that found retry expiry and lost video identity before implementation. | done |
 | [CONTENT-ANALYSIS-FAILURES-IMPLEMENTATION.md](CONTENT-ANALYSIS-FAILURES-IMPLEMENTATION.md) | Build contract for selected-video completion, typed diagnostics, bounded retry cycles, exact-identity recovery, migrations, tests, rollout. | open |
-| [HEVC-IN-BAND-PARAMETER-SETS.md](HEVC-IN-BAND-PARAMETER-SETS.md) | Why a chunk-encoded WEB-DL copies with pink and green blotches, why PR #535 never shipped, per-file census that keeps redefined parameter sets in band. | open |
+| [Packet proof](HEVC-PACKET-CONFIGURATION-PROOF.md) | HEVC copy proof from source packets, not logs. | building |
+| [In-band sets](HEVC-IN-BAND-PARAMETER-SETS.md) | Blotched WEB-DL copies, why #535 never shipped, the per-file census. | open |
 | [HEVC-SAMPLE-ENTRY-STATUS.md](HEVC-SAMPLE-ENTRY-STATUS.md) | Live execution ledger for the HEVC sample-entry admission repair: implementation, evidence, review, promotion state. | open |
 | [SAFARI-DIAGNOSIS-AND-FIX.md](SAFARI-DIAGNOSIS-AND-FIX.md) | Why HEVC-in-MP4 admission fails on Safari, decoder evidence behind the repair, accepted review findings. | open |
 | [HEVC-SAMPLE-ENTRY-IMPLEMENTATION.md](HEVC-SAMPLE-ENTRY-IMPLEMENTATION.md) | Executable contract for source sample-entry facts, compatible packaging, client admission, downgrade safety, focused acceptance. | open |

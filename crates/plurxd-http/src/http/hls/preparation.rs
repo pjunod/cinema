@@ -467,6 +467,19 @@ pub(super) fn register_test_preparation(
     cancelled
 }
 
+/// Mark a registered test preparation as a verified FEL upgrade, the flag
+/// `stage_prepared_successor_with_delivery_as` sets for FEL into Profile 8.
+#[cfg(test)]
+pub(super) fn mark_test_preparation_verified_fel(staged_incarnation_id: &str) {
+    if let Some(active) = active_prepared_successors()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(staged_incarnation_id)
+    {
+        active.verified_fel_upgrade = true;
+    }
+}
+
 fn arm_preparation_foreground_watch(active: ActivePreparedSuccessor) {
     tokio::spawn(async move {
         let mut reported_cached_contention = false;
@@ -583,8 +596,9 @@ impl ActivePreparedSuccessor {
             && preparation.owner_node_id == route.owner_node_id
             && self.owner_epoch == route.owner_epoch
             && preparation.playback_id == route.playback_id
-            && preparation.recipe_json == route.recipe_json
-            && preparation.response_json == route.response_json
+            // A primed successor's capture seals before it is offered, which
+            // rewrites both values; the sealed row is still this stage's own.
+            && plurx_core::store::PreparedOutputSeal::reserved_json_matches(preparation, route)
     }
 }
 
@@ -1821,7 +1835,7 @@ async fn plan_preparation_with_candidate(
         return Ok((candidate, None));
     };
 
-    use plurx_core::playback::{DeviceProfile, Force, PlaybackMethod};
+    use plurx_core::playback::{DeviceProfile, Force};
     use plurx_core::transcode::OutputGrade;
 
     let quality_force = match selection.quality {
@@ -1933,7 +1947,7 @@ async fn plan_preparation_with_candidate(
     profile.retain_applicable_learned_limits(unix_ms());
     let node = super::super::stream::render_caps(state).await;
     let decision = plurx_core::playback::decide_forced(source, &profile, force, &node);
-    let copy = decision.method != PlaybackMethod::Transcode;
+    let copy = profile.admits_video_copy(source, &decision);
     let requested_height = match selection.quality {
         crate::playback_control::QualitySelection::Auto { height, .. } => height,
         crate::playback_control::QualitySelection::Original => source.height,
@@ -2910,6 +2924,7 @@ pub(super) enum PreparationStageRefusal {
     RefitUnavailable,
     PrincipalUnsupported,
     RollingRemoteOwner,
+    ProcessedCapabilitiesChanged,
     RecipeSerialization,
     ResponseSerialization,
     PlanningCapsSerialization,
@@ -3285,6 +3300,33 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         staged_request.split_audio = false;
         staged_request.vod_copy_layout = None;
     }
+    // Early refusal of processed work the commit fence would retire anyway.
+    // Decoder constraints are compared without their revisions, which create
+    // and control number independently; the presentation target is compared
+    // whole, revision included, exactly as the commit fence compares it.
+    // Without an accepted snapshot the commit fence decides.
+    if processing.is_some() && candidate.candidate_context.is_some() {
+        let accepted = tokio::time::timeout(
+            PREPARATION_STORE_BUDGET,
+            gate.accepted_capabilities(route.incarnation_id.clone(), route.owner_epoch),
+        )
+        .await
+        .ok()
+        .flatten();
+        if let Some(accepted) = accepted.filter(|accepted| accepted.decoder_caps.is_some()) {
+            if accepted.presentation_target != predecessor.presentation_target
+                || !crate::playback_control::same_decoder_constraints(
+                    predecessor.decoder_caps.as_ref(),
+                    accepted.decoder_caps.as_ref(),
+                )
+            {
+                return PreparationStageOutcome::refused(
+                    session_id,
+                    PreparationStageRefusal::ProcessedCapabilitiesChanged,
+                );
+            }
+        }
+    }
     let staged_recipe = RemoteStartRequest {
         retained_output: None,
         retained_output_receiver: Some(1),
@@ -3440,13 +3482,14 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
     };
     // A staged copy keeps the file's HDR10+; a staged re-encode's encoding is
     // not built yet, so whether it carries it is unknown and it has no row.
-    let hdr10plus = grade.and_then(|grade| {
-        super::create::session_hdr10plus_rows(
+    let (hdr10plus, delivered_hdr10plus) = grade.map_or((None, None), |grade| {
+        super::create::session_hdr10plus(
             Some(source),
             &staged_request.kind,
             grade,
             None,
             None,
+            false,
             staged_request
                 .candidate_context
                 .as_ref()
@@ -3522,6 +3565,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         prior_kbps: None,
         delivered_dynamic_range: delivered_dynamic_range.map(str::to_owned),
         delivered_dolby_vision_profile,
+        delivered_hdr10plus,
         control: crate::playback_control::ControlBootstrap::new(
             &staged_session_id,
             &staged_incarnation_id,
@@ -3907,39 +3951,58 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             && single_variant
             && processing.is_some_and(|delivery| delivery.may_wait_for_private_runway)
         {
-            let runway = async {
+            use super::processed_upgrade::{
+                android_fel_minimum_runway, android_fel_offer_interval, SUCCESSOR_MAX_HEAD_START_MS,
+            };
+
+            let runway = tokio::select! {
+                biased;
+                () = active.cancelled.cancelled() => return PreparationStageOutcome::cancelled(
+                    session_id, PreparationStageCancellation::PrimeReadiness),
+                runway = tokio::time::timeout_at(
+                    prime_deadline.into(),
+                    state.transcode.prepared_vod_runway(&preparation),
+                ) => runway.ok().flatten(),
+            };
+            let Some(runway) = runway else {
+                return PreparationStageOutcome::refused(
+                    session_id,
+                    PreparationStageRefusal::AndroidFelRunwayUnavailable,
+                );
+            };
+            let fill = async {
                 loop {
-                    if let Some(viewer_ms) = state
+                    let viewer = state
                         .transcode
                         .session_playhead_estimate_ms(session_id)
-                        .await
-                    {
-                        if viewer_ms
-                            > resume_ms.saturating_add(
-                                super::processed_upgrade::SUCCESSOR_MAX_HEAD_START_MS,
-                            )
-                        {
-                            return false;
-                        }
-                        if let Some(interval) = super::processed_upgrade::android_fel_offer_interval(
-                            viewer_ms, resume_ms,
-                        ) {
-                            if state
-                                .transcode
-                                .prepared_vod_interval_is_ready(&preparation, interval)
-                                .await
-                            {
-                                return true;
-                            }
-                        }
+                        .await;
+                    if viewer.is_some_and(|ms| {
+                        ms > resume_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS)
+                    }) {
+                        return false;
+                    }
+                    let offer = viewer.and_then(|ms| android_fel_offer_interval(ms, resume_ms));
+                    let in_offer_window = offer.is_some();
+                    let interval = offer.unwrap_or_else(|| android_fel_minimum_runway(resume_ms));
+                    if runway.prepare(interval).await && in_offer_window {
+                        return true;
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             };
             let ready = tokio::select! {
                 biased;
-                () = active.cancelled.cancelled() => return PreparationStageOutcome::cancelled(session_id, PreparationStageCancellation::PrimeReadiness),
-                ready = tokio::time::timeout_at(prime_deadline.into(), runway) => ready.unwrap_or(false),
+                () = active.cancelled.cancelled() => None,
+                ready = tokio::time::timeout_at(prime_deadline.into(), fill) => Some(ready.unwrap_or(false)),
+            };
+            // Readiness retires the frontier. On failure or cancellation the
+            // reservation guard shuts down this exact owner. Keep that cleanup
+            // outside the request's bounded wait.
+            let Some(ready) = ready else {
+                return PreparationStageOutcome::cancelled(
+                    session_id,
+                    PreparationStageCancellation::PrimeReadiness,
+                );
             };
             if !ready {
                 return PreparationStageOutcome::refused(

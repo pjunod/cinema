@@ -504,6 +504,38 @@ macro_rules! claim_maintenance_reader {
     };
 }
 
+// Seek each distinct kind, then seek its newest row by kind and dedupe key.
+// The winner across kinds must be known before testing cache-repair eligibility.
+macro_rules! latest_job_for_dedupe {
+    ($key:literal) => {
+        concat!(
+            "WITH RECURSIVE kinds(kind) AS (
+               SELECT MIN(kind) FROM background_jobs
+               UNION ALL
+               SELECT (SELECT MIN(kind) FROM background_jobs WHERE kind > kinds.kind)
+               FROM kinds WHERE kinds.kind IS NOT NULL
+             )
+             SELECT winner.id FROM kinds
+             JOIN background_jobs winner ON winner.id = (
+               SELECT id FROM background_jobs WHERE kind = kinds.kind AND dedupe_key = ",
+            $key,
+            " ORDER BY created_at_ms DESC, id DESC LIMIT 1)
+             ORDER BY winner.created_at_ms DESC, winner.id DESC LIMIT 1"
+        )
+    };
+}
+
+pub(super) const CACHE_REPAIR_PREDECESSOR_SQL: &str = concat!(
+    "SELECT json_object('id', original.id, 'created_at_ms', original.created_at_ms) AS result_json
+     FROM background_jobs original WHERE original.id = (",
+    latest_job_for_dedupe!("json_extract($1, '$.dedupe_key')"),
+    ")
+       AND original.kind = 'transcode_prepare' AND original.payload_version = 1 AND original.state = 'succeeded'
+       AND json_valid(original.result_ref) AND NOT EXISTS (SELECT 1 FROM transcode_cache_locations location
+         WHERE location.recipe_hash = CASE WHEN json_valid(original.result_ref) THEN json_extract(original.result_ref, '$.recipe_hash') END
+           AND location.complete = 1)"
+);
+
 pub(super) const ENQUEUE_SQL: &str = concat!(
     r#"
 WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
@@ -547,12 +579,24 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     (SELECT state FROM background_job_waiters
       WHERE request_scope = json_extract(body, '$.request.scope')
         AND request_id = json_extract(body, '$.request.request_id')) AS prior_state,
-    (SELECT id FROM background_jobs WHERE dedupe_key = json_extract(body, '$.dedupe_key')
-      AND (state IN ('queued','running','cancelling') OR (json_type(body, '$.legacy_key') IS NOT NULL
-        AND (id = json_extract(body, '$.id') OR id IN (SELECT mapped.job_id FROM background_job_legacy mapped
-            WHERE mapped.state = 'materialized' AND mapped.kind = 'fragment_index_build'
-              AND json_extract(mapped.snapshot_json, '$.cache_key') = json_extract(body, '$.payload.cache_key')))))
-      ORDER BY CASE WHEN state IN ('queued','running','cancelling') THEN 0 ELSE 1 END, created_at_ms DESC, id LIMIT 1) AS keyed_job,
+    COALESCE(
+      (SELECT id FROM background_jobs
+        WHERE dedupe_key = json_extract(body, '$.dedupe_key')
+          AND state IN ('queued','running','cancelling')),
+      CASE WHEN json_type(body, '$.legacy_key') IS NOT NULL THEN
+        (SELECT id FROM background_jobs
+          WHERE dedupe_key = json_extract(body, '$.dedupe_key')
+            AND id IN (
+              SELECT CAST(json_extract(body, '$.id') AS TEXT)
+              UNION
+              SELECT mapped.job_id FROM background_job_legacy mapped
+               WHERE mapped.state = 'materialized'
+                 AND mapped.kind = 'fragment_index_build'
+                 AND json_extract(mapped.snapshot_json, '$.cache_key')
+                     = json_extract(body, '$.payload.cache_key')
+            )
+          ORDER BY created_at_ms DESC, id LIMIT 1)
+      END) AS keyed_job,
     "#,
     text_join_job!(),
     r#" AS text_job
@@ -575,6 +619,15 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
       AND f.video_codec='hevc' AND f.dv_profile IN (5,7,8) AND f.dv_rpu_present=1) THEN 'no_demand'
     WHEN json_extract(body,'$.payload.kind')='dv_levels_scan' AND active_job IS NULL
       AND (SELECT COUNT(*) FROM background_jobs WHERE kind='dv_levels_scan'
+        AND state IN ('queued','running','cancelling')) >= 64 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind')='hdr10plus_generation' AND NOT EXISTS(
+      SELECT 1 FROM files f WHERE f.id=json_extract(body,'$.payload.file_id')
+      AND f.size=json_extract(body,'$.payload.source_size') AND f.mtime=json_extract(body,'$.payload.source_mtime')
+      AND f.dv_profile IN (7, 8) AND f.dv_bl_compat_id IN (1, 6) AND COALESCE(f.hdr_format, '') <> 'HDR10+'
+      AND NOT EXISTS(SELECT 1 FROM hdr10plus_generated_r1 g WHERE g.file_id=f.id AND g.size=f.size
+        AND g.mtime=f.mtime AND g.version=json_extract(body,'$.payload.version'))) THEN 'no_demand'
+    WHEN json_extract(body,'$.payload.kind')='hdr10plus_generation' AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind='hdr10plus_generation'
         AND state IN ('queued','running','cancelling')) >= 64 THEN 'queue_full'
     WHEN json_extract(body,'$.payload.kind')='audio_equivalence_scan' AND NOT EXISTS(
       SELECT 1 FROM files f WHERE f.id=json_extract(body,'$.payload.file_id')
@@ -792,8 +845,9 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
       SELECT 1 FROM background_jobs original WHERE original.id = json_extract(body, '$.cache_repair_of')
         AND original.kind = 'transcode_prepare' AND original.state = 'succeeded' AND original.payload_version = 1
         AND original.dedupe_key = json_extract(body, '$.dedupe_key')
-        AND original.id = (SELECT latest.id FROM background_jobs latest
-            WHERE latest.dedupe_key = original.dedupe_key ORDER BY latest.created_at_ms DESC, latest.id DESC LIMIT 1)
+        AND original.id = ("#,
+    latest_job_for_dedupe!("original.dedupe_key"),
+    r#")
         AND json_valid(original.result_ref) AND NOT EXISTS (
             SELECT 1 FROM transcode_cache_locations location
             WHERE location.recipe_hash = CASE WHEN json_valid(original.result_ref) THEN json_extract(original.result_ref, '$.recipe_hash') END
@@ -819,9 +873,13 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
       AND json_extract(body, '$.payload.kind') = 'artifact_hydrate' AND NOT EXISTS (
         SELECT 1 FROM cluster_fragment_index_artifacts artifact JOIN files file ON file.id = artifact.file_id
           AND file.size = artifact.source_size AND file.mtime = artifact.source_mtime
-        WHERE 'fragment:' || artifact.cache_key = json_extract(body, '$.payload.artifact_key')
+        WHERE artifact.cache_key = CAST(substr(CAST(json_extract(body, '$.payload.artifact_key') AS BLOB),
+          length(CAST('fragment:' AS BLOB)) + 1) AS TEXT)
+          AND 'fragment:' || artifact.cache_key = json_extract(body, '$.payload.artifact_key')
       UNION ALL SELECT 1 FROM background_artwork_locations artifact
-        WHERE 'artwork:' || artifact.artifact_key = json_extract(body, '$.payload.artifact_key')
+        WHERE artifact.artifact_key = CAST(substr(CAST(json_extract(body, '$.payload.artifact_key') AS BLOB),
+          length(CAST('artwork:' AS BLOB)) + 1) AS TEXT)
+          AND 'artwork:' || artifact.artifact_key = json_extract(body, '$.payload.artifact_key')
       UNION ALL SELECT 1 FROM background_transcode_artifacts artifact JOIN files file ON file.id = artifact.file_id
           AND file.size = artifact.source_size AND file.mtime = artifact.source_mtime
         WHERE 'transcode:' || artifact.recipe_hash || ':' || artifact.manifest_digest = json_extract(body, '$.payload.artifact_key')
@@ -858,13 +916,16 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     -- delivery of a finished job, the job of an analysis or subtitle request
     -- already queued, an offline package joining its running job, the next
     -- phase of an accepted artifact repair, the repair build of a published
-    -- fragment index no holder can serve, and a follow-on step a running job
-    -- enqueues to finish (`enqueue_continuation`).
+    -- fragment index no holder can serve, a follow-on step a running job
+    -- enqueues to finish (`enqueue_continuation`), and a title scan a waiting
+    -- viewer starts (`viewer_waited`; its playback waiter is attached after,
+    -- when its insert still applies).
     WHEN active_job IS NULL AND json_type(body, '$.legacy_key') IS NULL
       AND json_type(body, '$.delivery_parent') IS NULL AND json_type(body, '$.analysis_request') IS NULL
       AND json_type(body, '$.subtitle_request') IS NULL AND json_type(body, '$.offline_join') IS NULL
       AND json_type(body, '$.repair_id') IS NULL AND COALESCE(json_extract(body, '$.fragment_repair'), 0) = 0
       AND json_type(body, '$.continuation_of') IS NULL
+      AND json_type(body, '$.viewer_waited') IS NULL
       AND "#,
     crate::store::background_jobs_observation::job_draining_sql!(
         "body",
@@ -1759,6 +1820,14 @@ pub enum LibraryTurnCapacity {
     Unavailable,
 }
 
+/// [`BackgroundJobs::hdr10plus_generation_counts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hdr10PlusGenerationCounts {
+    pub scanned: i64,
+    pub failed: i64,
+    pub waiting_on_storage: i64,
+}
+
 /// Closed registry. Supporting a payload version is an execution constraint,
 /// never a fleet-wide enablement prerequisite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1769,6 +1838,7 @@ pub enum JobKind {
     EncodedOutputPrepare,
     FragmentIndexBuild,
     SplitTrueHdPrepare,
+    AudioPacketPrepare,
     /// Canonical publication consumes verified bytes, never original media.
     FragmentIndexPublish,
     ArtifactHydrate,
@@ -1795,6 +1865,10 @@ pub enum JobKind {
     AudioEquivalenceScan,
     /// F+ curve fit of a Profile 7 FEL title: decodes the whole title on the CPU.
     DvRefit,
+    /// Generated HDR10+ for a Dolby Vision title: reads its RPUs and decodes
+    /// its base layer, so it holds a background source reader like a levels
+    /// scan.
+    Hdr10plusGeneration,
 }
 
 impl JobKind {
@@ -1807,6 +1881,7 @@ impl JobKind {
             | Self::EncodedOutputPrepare
             | Self::FragmentIndexBuild
             | Self::SplitTrueHdPrepare
+            | Self::AudioPacketPrepare
             | Self::FragmentIndexPublish
             | Self::ArtifactHydrate
             | Self::SubtitleTranscribe
@@ -1824,7 +1899,10 @@ impl JobKind {
             | Self::MediaProbe
             | Self::DvTitleScan
             | Self::DvRefit => true,
-            Self::LibraryScan | Self::MetadataRefresh | Self::DvLevelsScan => false,
+            Self::LibraryScan
+            | Self::MetadataRefresh
+            | Self::DvLevelsScan
+            | Self::Hdr10plusGeneration => false,
             // A catalogue graft, like the levels pass.
             Self::AudioEquivalenceScan => false,
         }
@@ -2011,6 +2089,15 @@ pub enum JobPayload {
         demand_key: String,
         target_node_id: String,
     },
+    AudioPacketPrepare {
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        source_object_version: String,
+        demand_key: String,
+        contract: String,
+        target_node_id: String,
+    },
     /// Engine provenance never participates in contract identity or dedupe.
     FragmentIndexPublish {
         publication_version: u32,
@@ -2171,6 +2258,14 @@ pub enum JobPayload {
         source_size: i64,
         source_mtime: i64,
     },
+    /// One title's scan at one generation version, fenced to the file
+    /// identity it reads.
+    Hdr10plusGeneration {
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        version: String,
+    },
     AudioEquivalenceScan {
         file_id: i64,
         source_size: i64,
@@ -2242,6 +2337,7 @@ impl JobPayload {
             Self::CopyOutputPrepare { .. } => JobKind::CopyOutputPrepare,
             Self::TranscodePrepare { .. } => JobKind::TranscodePrepare,
             Self::FragmentIndexBuild { .. } => JobKind::FragmentIndexBuild,
+            Self::AudioPacketPrepare { .. } => JobKind::AudioPacketPrepare,
             Self::SplitTrueHdPrepare { .. } => JobKind::SplitTrueHdPrepare,
             Self::FragmentIndexPublish { .. } => JobKind::FragmentIndexPublish,
             Self::ArtifactHydrate { .. } => JobKind::ArtifactHydrate,
@@ -2261,6 +2357,7 @@ impl JobPayload {
             Self::SemanticEmbedding { .. } => JobKind::SemanticEmbedding,
             Self::MediaProbe { .. } => JobKind::MediaProbe,
             Self::DvLevelsScan { .. } => JobKind::DvLevelsScan,
+            Self::Hdr10plusGeneration { .. } => JobKind::Hdr10plusGeneration,
             Self::AudioEquivalenceScan { .. } => JobKind::AudioEquivalenceScan,
             Self::DvTitleScan { .. } => JobKind::DvTitleScan,
             Self::DvRefit { .. } => JobKind::DvRefit,
@@ -2272,7 +2369,8 @@ impl JobPayload {
             Self::FragmentIndexPublish { origin_node_id, .. } => Some(origin_node_id),
             Self::EncodedOutputPrepare { intent, .. } => Some(&intent.target_node_id),
             Self::CopyOutputPrepare { intent, .. } => Some(&intent.target_node_id),
-            Self::SplitTrueHdPrepare { target_node_id, .. }
+            Self::AudioPacketPrepare { target_node_id, .. }
+            | Self::SplitTrueHdPrepare { target_node_id, .. }
             | Self::ArtifactHydrate { target_node_id, .. }
             | Self::ArtifactVerify { target_node_id, .. }
             | Self::SubtitleModelOperation { target_node_id, .. }
@@ -2393,6 +2491,27 @@ impl JobPayload {
                     && digest(source_sha256)
                     && digest(cache_key)
                     && digest(pipeline_digest)
+            }
+            Self::AudioPacketPrepare {
+                contract,
+                file_id,
+                source_size,
+                source_object_version,
+                demand_key,
+                target_node_id,
+                ..
+            } => {
+                *file_id > 0
+                    && !contract.is_empty()
+                    && contract.len() <= 4096
+                    && *source_size > 0
+                    && !source_object_version.is_empty()
+                    && source_object_version.len() <= 4096
+                    && !source_object_version
+                        .bytes()
+                        .any(|byte| byte.is_ascii_control())
+                    && digest(demand_key)
+                    && identifier(target_node_id)
             }
             Self::SplitTrueHdPrepare {
                 file_id,
@@ -2639,6 +2758,18 @@ impl JobPayload {
                 source_size,
                 ..
             } => *file_id > 0 && *source_size >= 0,
+            Self::Hdr10plusGeneration {
+                file_id,
+                source_size,
+                source_mtime,
+                version,
+            } => {
+                *file_id > 0
+                    && *source_size >= 0
+                    && *source_mtime >= 0
+                    && identifier(version)
+                    && version.len() <= 64
+            }
             Self::DvTitleScan {
                 file_id,
                 source_size,
@@ -3449,27 +3580,55 @@ RETURNING result_json
 
 /// The same source on multiple storage-serving nodes owns a separate
 /// derived soundtrack cache on each node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SoundtrackProof {
+    TrueHd,
+    Packets,
+}
+impl SoundtrackProof {
+    fn kind(self) -> JobKind {
+        match self {
+            Self::TrueHd => JobKind::SplitTrueHdPrepare,
+            Self::Packets => JobKind::AudioPacketPrepare,
+        }
+    }
+    pub fn key(self, demand: &str, node: &str) -> String {
+        let prefix = match self {
+            Self::TrueHd => "split-truehd",
+            Self::Packets => "audio-packets",
+        };
+        use sha2::{Digest, Sha256};
+        format!(
+            "{prefix}:{}",
+            hex::encode(Sha256::digest(format!("{demand}:{node}")))
+        )
+    }
+    fn tag(self) -> &'static str {
+        match self {
+            Self::TrueHd => "thd1",
+            Self::Packets => "pkt1",
+        }
+    }
+}
 pub fn split_truehd_job_key(demand: &str, node: &str) -> String {
-    use sha2::{Digest, Sha256};
-    format!(
-        "split-truehd:{}",
-        hex::encode(Sha256::digest(format!("{demand}:{node}")))
-    )
+    SoundtrackProof::TrueHd.key(demand, node)
 }
 
 /// No generic public enqueue endpoint is implied by this internal boundary.
 /// Domain producers authorize the request before attaching a waiter.
 #[async_trait]
 pub trait BackgroundJobStore: Send + Sync {
-    async fn latest_split_truehd_job(
+    async fn latest_soundtrack_job(
         &self,
+        proof: SoundtrackProof,
         demand_key: &str,
         node: &str,
     ) -> Result<Option<BackgroundJob>, StoreError>;
 
     /// Commit a sealed local soundtrack only under its exact source-owning job claim.
-    async fn publish_split_truehd(
+    async fn publish_soundtrack(
         &self,
+        proof: SoundtrackProof,
         token: &JobToken,
         source_object_version: &str,
         demand_key: &str,
@@ -3813,12 +3972,16 @@ pub trait BackgroundJobStore: Send + Sync {
         limit: u32,
     ) -> Result<usize, StoreError>;
     async fn dv_fel_verdict_counts(&self, identity: &str) -> Result<(u64, u64), StoreError>;
-    /// Settled, complete FEL titles under `scanner` whose verdict another FEL
-    /// identity measured: what a head measurement can re-qualify.
+    /// The complete FEL titles under `scanner` whose verdict another FEL
+    /// identity measured that `node`'s `Requalify` turns should take: first
+    /// those its sweep already reopened and it may claim now, then settled
+    /// ones with no title job in flight.
     async fn dv_fel_stale_titles(
         &self,
         identity: &str,
         scanner: &str,
+        node: &str,
+        now_ms: i64,
         limit: u32,
     ) -> Result<Vec<i64>, StoreError>;
     /// Retire the FEL state no lookup reads on up to `limit` titles: every
@@ -3909,12 +4072,42 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         dedupe_key: &str,
     ) -> Result<Option<BackgroundJob>, StoreError>;
+    async fn active_hdr10plus_generation_job(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError>;
+    /// Generated HDR10+ at `version`, for the Activity page: titles scanned
+    /// and titles judged unscannable for their current identity, and scans
+    /// waiting because their storage starved them.
+    async fn hdr10plus_generation_counts(
+        &self,
+        version: &str,
+    ) -> Result<Hdr10PlusGenerationCounts, StoreError>;
+    /// Record a title's generated HDR10+ (or its failure verdict) and
+    /// complete its job, atomically and only under the job's running fence.
+    async fn publish_hdr10plus_generation_job(
+        &self,
+        token: JobToken,
+        generation: &super::hdr10plus_generated::Hdr10PlusGeneration,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// Graft the levels record and record the title's active-area outcome
+    /// (the `dv_active_area` row), then complete the job, atomically under
+    /// its running fence; `false` when the fence or the source moved.
     async fn publish_dv_levels_job(
         &self,
         token: JobToken,
         record: &crate::scan::dv_levels::DvLevelsRecord,
+        active_area: &crate::scan::dv_active_area::StoredOutcome,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+    /// The active-area outcome recorded for the file's current source;
+    /// `None` (a miss) when there is none or it was read from an earlier
+    /// size or mtime.
+    async fn dv_active_area(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<crate::scan::dv_active_area::StoredOutcome>, StoreError>;
     async fn active_audio_equivalence_job(
         &self,
         dedupe_key: &str,
@@ -4303,6 +4496,14 @@ pub trait BackgroundJobStore: Send + Sync {
     /// the authoritative pre-read, or skipped because this node's applied
     /// replica shows the claim statement refusing it.
     async fn claim_job_attempt(&self, request: ClaimJob) -> Result<ClaimAttempt, StoreError>;
+    /// Automatic scan files sharing reader capacity with a due, explicitly
+    /// requested subtitle finish. A local scheduling hint, never a grant.
+    async fn scans_behind_subtitles(
+        &self,
+        files: &[i64],
+        node: &str,
+        now_ms: i64,
+    ) -> Result<Vec<i64>, StoreError>;
     /// The local claim verdict for a claim of `job_id` at the revision this
     /// node's applied replica holds, read from that replica alone: no quorum
     /// read, nothing written. `None` on SQLite, without a replica, or for a
@@ -4641,12 +4842,12 @@ pub(super) fn file_job_ownership_sql(kind: &str, body: &str, file: &str) -> Stri
 
 // Use the common job and waiter histories. This distinct job kind has no
 // generic success settlement and never creates a fragment-index result.
-const PUBLISH_SPLIT_TRUEHD_SQL: &str = r#"
+const PUBLISH_SOUNDTRACK_SQL: &str = r#"
 UPDATE background_jobs AS job
 SET state = 'succeeded', result_ref = json_extract($1,'$.result_ref'),
     owner_node_id = NULL, owner_boot_id = NULL, claim_id = NULL, lease_expires_ms = NULL,
     last_error_code = NULL, revision = revision + 1, updated_at_ms = json_extract($1,'$.now')
-WHERE job.kind = 'split_true_hd_prepare' AND job.payload_version = 1 AND job.state = 'running'
+WHERE job.kind = json_extract($1,'$.kind') AND job.payload_version = 1 AND job.state = 'running'
   AND job.id = json_extract($1,'$.token.job_id')
   AND job.fence = json_extract($1,'$.token.fence')
   AND job.revision = json_extract($1,'$.token.revision') AND job.revision < 9223372036854775807
@@ -4669,12 +4870,12 @@ WHERE job.kind = 'split_true_hd_prepare' AND job.payload_version = 1 AND job.sta
       AND w.state = 'pending' AND (w.deadline_ms IS NULL OR w.deadline_ms > json_extract($1,'$.now')))
 "#;
 
-macro_rules! split_truehd_publication_observation {
+macro_rules! soundtrack_publication_observation {
     () => {
         r#"
 FROM background_jobs job JOIN background_job_attempts attempt
     ON attempt.job_id = job.id AND attempt.fence = job.fence
-WHERE job.kind = 'split_true_hd_prepare' AND job.state = 'succeeded'
+WHERE job.kind = json_extract($1,'$.kind') AND job.state = 'succeeded'
   AND job.id = json_extract($1,'$.token.job_id') AND job.result_ref = json_extract($1,'$.result_ref')
   AND json_extract(job.payload_json,'$.source_object_version') = json_extract($1,'$.object')
   AND json_extract(job.payload_json,'$.demand_key') = json_extract($1,'$.demand')
@@ -4686,7 +4887,7 @@ WHERE job.kind = 'split_true_hd_prepare' AND job.state = 'succeeded'
     };
 }
 
-const COMPLETE_SPLIT_TRUEHD_WAITERS_SQL: &str = concat!(
+const COMPLETE_SOUNDTRACK_WAITERS_SQL: &str = concat!(
     r#"
 UPDATE background_job_waiters
 SET state = CASE WHEN deadline_ms <= json_extract($1,'$.now') THEN 'cancelled' ELSE 'succeeded' END,
@@ -4695,13 +4896,13 @@ SET state = CASE WHEN deadline_ms <= json_extract($1,'$.now') THEN 'cancelled' E
 WHERE job_id = json_extract($1,'$.token.job_id') AND state = 'pending'
   AND (target_node_id IS NULL OR target_node_id = json_extract($1,'$.token.node_id'))
   AND EXISTS (SELECT 1 "#,
-    split_truehd_publication_observation!(),
+    soundtrack_publication_observation!(),
     ")"
 );
 
-const OBSERVE_SPLIT_TRUEHD_PUBLICATION_SQL: &str = concat!(
+const OBSERVE_SOUNDTRACK_PUBLICATION_SQL: &str = concat!(
     "SELECT json_quote(job.result_ref) AS result_json ",
-    split_truehd_publication_observation!(),
+    soundtrack_publication_observation!(),
 );
 
 // Claim acknowledgement and renewal reconciliation must not revive a token
@@ -4753,22 +4954,23 @@ pub(super) async fn enqueue_body<T: QueueSql>(
 
 #[async_trait]
 impl<T: QueueSql> BackgroundJobStore for T {
-    async fn latest_split_truehd_job(
+    async fn latest_soundtrack_job(
         &self,
+        proof: SoundtrackProof,
         demand_key: &str,
         node: &str,
     ) -> Result<Option<BackgroundJob>, StoreError> {
         if !digest(demand_key) || !identifier(node) {
-            return Err(invalid("invalid split TrueHD result lookup"));
+            return Err(invalid("invalid soundtrack result lookup"));
         }
         let sql = format!(
             "SELECT {JOB_JSON} AS result_json FROM background_jobs
-             WHERE kind='split_true_hd_prepare' AND dedupe_key=json_extract($1,'$.key')
+             WHERE kind=json_extract($1,'$.kind') AND dedupe_key=json_extract($1,'$.key')
                AND target_node_id=json_extract($1,'$.node')
              ORDER BY created_at_ms DESC, id DESC LIMIT 1"
         );
         let request = encode(&serde_json::json!({
-            "key": split_truehd_job_key(demand_key, node), "node": node,
+            "kind":proof.kind(),"key": proof.key(demand_key, node), "node": node,
         }))?;
         self.queue_sql(sql, request, false, true)
             .await?
@@ -4777,8 +4979,9 @@ impl<T: QueueSql> BackgroundJobStore for T {
             .transpose()
     }
 
-    async fn publish_split_truehd(
+    async fn publish_soundtrack(
         &self,
+        proof: SoundtrackProof,
         token: &JobToken,
         source_object_version: &str,
         demand_key: &str,
@@ -4792,27 +4995,22 @@ impl<T: QueueSql> BackgroundJobStore for T {
             || source_object_version.is_empty()
             || source_object_version.len() > 4096
         {
-            return Err(invalid("invalid split TrueHD publication"));
+            return Err(invalid("invalid soundtrack publication"));
         }
         let body = encode(&serde_json::json!({
             "token": token,
             "object": source_object_version,
             "demand": demand_key,
-            "result_ref": format!("thd1:{demand_key}:{manifest_sha256}"),
+            "kind":proof.kind(),"result_ref": format!("{}:{demand_key}:{manifest_sha256}",proof.tag()),
             "now": now_ms,
         }))?;
         self.queue_transaction(vec![
-            (PUBLISH_SPLIT_TRUEHD_SQL.into(), body.clone()),
-            (COMPLETE_SPLIT_TRUEHD_WAITERS_SQL.into(), body.clone()),
+            (PUBLISH_SOUNDTRACK_SQL.into(), body.clone()),
+            (COMPLETE_SOUNDTRACK_WAITERS_SQL.into(), body.clone()),
         ])
         .await?;
         let rows = self
-            .queue_sql(
-                OBSERVE_SPLIT_TRUEHD_PUBLICATION_SQL.into(),
-                body,
-                false,
-                true,
-            )
+            .queue_sql(OBSERVE_SOUNDTRACK_PUBLICATION_SQL.into(), body, false, true)
             .await?;
         Ok(!rows.is_empty())
     }
@@ -5412,9 +5610,11 @@ LIMIT 1
         &self,
         identity: &str,
         scanner: &str,
+        node: &str,
+        now_ms: i64,
         limit: u32,
     ) -> Result<Vec<i64>, StoreError> {
-        super::dv_title_jobs::stale_fel_titles(self, identity, scanner, limit).await
+        super::dv_title_jobs::stale_fel_titles(self, identity, scanner, node, now_ms, limit).await
     }
     async fn retire_obsolete_dv_fel(&self, limit: u32) -> Result<u64, StoreError> {
         super::dv_title_jobs::retire_obsolete_fel(self, limit).await
@@ -5523,9 +5723,52 @@ LIMIT 1
         &self,
         token: JobToken,
         record: &crate::scan::dv_levels::DvLevelsRecord,
+        active_area: &crate::scan::dv_active_area::StoredOutcome,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        super::dv_levels_jobs::publish(self, token, record, now_ms).await
+        super::dv_levels_jobs::publish(self, token, record, active_area, now_ms).await
+    }
+    async fn dv_active_area(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<crate::scan::dv_active_area::StoredOutcome>, StoreError> {
+        super::dv_active_area::outcome(self, file_id).await
+    }
+    async fn active_hdr10plus_generation_job(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError> {
+        // Candidate selection only. A stale miss reaches the atomic enqueue/dedupe decision.
+        let rows = self.queue_sql(format!("SELECT {JOB_JSON} AS result_json FROM background_jobs WHERE kind='hdr10plus_generation' AND dedupe_key=$1 AND state IN ('queued','running','cancelling') LIMIT 1"), dedupe_key.to_owned(), false, false).await?;
+        rows.first().map(|row| decode(row)).transpose()
+    }
+    async fn publish_hdr10plus_generation_job(
+        &self,
+        token: JobToken,
+        generation: &super::hdr10plus_generated::Hdr10PlusGeneration,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::hdr10plus_generation_jobs::publish(self, token, generation, now_ms).await
+    }
+    async fn hdr10plus_generation_counts(
+        &self,
+        version: &str,
+    ) -> Result<Hdr10PlusGenerationCounts, StoreError> {
+        let request = encode(&serde_json::json!({ "version": version }))?;
+        let rows = self
+            .queue_sql(
+                super::hdr10plus_generation_jobs::COUNTS.to_owned(),
+                request,
+                false,
+                false,
+            )
+            .await?;
+        rows.first()
+            .map(|row| {
+                serde_json::from_str(row).map_err(|error| StoreError::Task(error.to_string()))
+            })
+            .transpose()
+            .map(Option::unwrap_or_default)
     }
     async fn active_audio_equivalence_job(
         &self,
@@ -7247,14 +7490,15 @@ LIMIT 1
             && matches!(request.payload, JobPayload::TranscodePrepare { .. })
         {
             self.queue_sql(
-                "SELECT json_object('id', original.id, 'created_at_ms', original.created_at_ms) AS result_json FROM background_jobs original
-                 WHERE original.id = (SELECT id FROM background_jobs WHERE dedupe_key = json_extract($1, '$.dedupe_key')
-                    ORDER BY created_at_ms DESC, id DESC LIMIT 1)
-                   AND original.kind = 'transcode_prepare' AND original.payload_version = 1 AND original.state = 'succeeded'
-                   AND json_valid(original.result_ref) AND NOT EXISTS (SELECT 1 FROM transcode_cache_locations location
-                     WHERE location.recipe_hash = CASE WHEN json_valid(original.result_ref) THEN json_extract(original.result_ref, '$.recipe_hash') END
-                       AND location.complete = 1)".into(), encode(&request)?, false, true,
-            ).await?.first().map(|row| decode::<RepairPredecessor>(row)).transpose()?
+                CACHE_REPAIR_PREDECESSOR_SQL.into(),
+                encode(&request)?,
+                false,
+                true,
+            )
+            .await?
+            .first()
+            .map(|row| decode::<RepairPredecessor>(row))
+            .transpose()?
         } else {
             None
         };
@@ -7308,6 +7552,15 @@ LIMIT 1
 
     async fn claim_job_attempt(&self, request: ClaimJob) -> Result<ClaimAttempt, StoreError> {
         claim_attempt(self, request).await
+    }
+
+    async fn scans_behind_subtitles(
+        &self,
+        files: &[i64],
+        node: &str,
+        now_ms: i64,
+    ) -> Result<Vec<i64>, StoreError> {
+        super::subtitle_translation_read::scans_behind_subtitles(self, files, node, now_ms).await
     }
 
     async fn claim_verdict(

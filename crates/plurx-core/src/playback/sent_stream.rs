@@ -158,6 +158,12 @@ pub struct SentVideo {
     /// decision's `delivered_dynamic_range`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_range: Option<Reading<String>>,
+    /// Whether the sent picture carries HDR10+ dynamic metadata, the
+    /// vocabulary of the decision's `delivered_hdr10plus`: the attribute an
+    /// `hdr10` range carries, as `dolby_vision_profile` is for `dolby_vision`.
+    /// Absent when no HDR10+ is involved or its carriage is not yet known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr10plus: Option<Reading<super::hdr10plus_rows::Hdr10PlusDelivered>>,
     /// The Dolby Vision profile the sent bytes carry (`5`, `7`, `8`), the
     /// vocabulary of the decision's `delivered_dolby_vision_profile`. Absent
     /// when the picture carries no Dolby Vision or the profile is unknown.
@@ -181,6 +187,7 @@ impl SentVideo {
             width: None,
             height: None,
             dynamic_range: None,
+            hdr10plus: None,
             dolby_vision_profile: None,
             bitrate_bps: None,
             frame_rate: None,
@@ -188,11 +195,16 @@ impl SentVideo {
     }
 
     /// A planned video copy, with the signalling the copy was planned to
-    /// send: `dynamic_range` in the decision's vocabulary and the Dolby Vision
-    /// profile, if any, that survives the copy.
-    pub fn planned_copy(dynamic_range: &str, dolby_vision_profile: Option<u8>) -> Self {
+    /// send: `dynamic_range` in the decision's vocabulary, the Dolby Vision
+    /// profile, if any, that survives the copy, and what it does with HDR10+.
+    pub fn planned_copy(
+        dynamic_range: &str,
+        dolby_vision_profile: Option<u8>,
+        hdr10plus: Option<super::hdr10plus_rows::Hdr10PlusDelivered>,
+    ) -> Self {
         Self {
             dynamic_range: Some(Reading::planned(dynamic_range.to_owned())),
+            hdr10plus: hdr10plus.map(Reading::planned),
             dolby_vision_profile: dolby_vision_profile.map(Reading::planned),
             ..Self::action(Reading::planned(TrackAction::Copy))
         }
@@ -490,7 +502,7 @@ mod tests {
     fn a_copy_reports_the_signalling_it_changes_and_nothing_else() {
         // Profile 7 converted to 8.1 for a client that takes only 8.
         assert_eq!(
-            serde_json::to_value(SentVideo::planned_copy("dolby_vision", Some(8)))
+            serde_json::to_value(SentVideo::planned_copy("dolby_vision", Some(8), None))
                 .expect("serialize"),
             json!({
                 "action": {"value": "copy", "basis": "planned"},
@@ -500,10 +512,25 @@ mod tests {
         );
         // Dolby Vision stripped to its HDR10 base: no profile survives.
         assert_eq!(
-            serde_json::to_value(SentVideo::planned_copy("hdr10", None)).expect("serialize"),
+            serde_json::to_value(SentVideo::planned_copy("hdr10", None, None)).expect("serialize"),
             json!({
                 "action": {"value": "copy", "basis": "planned"},
                 "dynamic_range": {"value": "hdr10", "basis": "planned"},
+            })
+        );
+        // An HDR10+ title copied: the range is HDR10, and its dynamic
+        // metadata rides on it unchanged.
+        assert_eq!(
+            serde_json::to_value(SentVideo::planned_copy(
+                "hdr10",
+                None,
+                Some(super::super::hdr10plus_rows::Hdr10PlusDelivered::Copied)
+            ))
+            .expect("serialize"),
+            json!({
+                "action": {"value": "copy", "basis": "planned"},
+                "dynamic_range": {"value": "hdr10", "basis": "planned"},
+                "hdr10plus": {"value": "copied", "basis": "planned"},
             })
         );
     }

@@ -135,7 +135,7 @@ function playbackFileQuery(suffix,query){
   const capabilities=["client","device","profile","vcodec","vmaxheight","acodec", "container",
     "maxheight","hdr","dv","dvprofile","dvhls","hdr10t"];
   const allowed=suffix==="decision"?capabilities.concat(["force","audio","subtitle","audio_offset_ms",
-    "achannels","capver","hdrtypes","dvdecoders","dvraw","dvstatus"])
+    "achannels","capver","hdrtypes","dvdecoders","dvraw","dvlevels","dvstatus"])
     :suffix==="stream.mp4"?capabilities.concat(["force","audio","audio_offset_ms","start","stream"])
       :suffix.startsWith("chapters/")?["v"]
         :suffix==="ai-subtitles"?["target","audio_index"]
@@ -163,7 +163,7 @@ function playbackFileQuery(suffix,query){
       })) playbackFileReject();
     }else if(["client","profile"].includes(key)){
       if(!/^[a-zA-Z0-9_.-]{1,64}$/.test(text)) playbackFileReject();
-    }else if(["device","capver","hdrtypes","dvdecoders","dvraw","dvstatus"].includes(key)){
+    }else if(["device","capver","hdrtypes","dvdecoders","dvraw","dvlevels","dvstatus"].includes(key)){
       if(text.length>256||/[\u0000-\u001f\u007f]/.test(text)) playbackFileReject();
     }else if(key==="achannels"){
       if(!/^(?:[1-9]|1[0-6])$/.test(text)) playbackFileReject();

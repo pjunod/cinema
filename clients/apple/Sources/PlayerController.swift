@@ -656,12 +656,14 @@ final class PlayerController: ObservableObject {
         if let range = hls.deliveredDynamicRange {
             deliveredRange = range
             deliveredDolbyVisionProfile = hls.deliveredDolbyVisionProfile
+            deliveredHDR10Plus = hls.deliveredHdr10Plus
         } else {
             effectiveProcessing = nil
             effectiveProcessingGeneration = nil
             adoptPlaybackEnhancement(nil)
             deliveredRange = decision.deliveredDynamicRange
             deliveredDolbyVisionProfile = decision.deliveredDolbyVisionProfile
+            deliveredHDR10Plus = decision.deliveredHdr10Plus
         }
     }
 
@@ -671,6 +673,13 @@ final class PlayerController: ObservableObject {
     /// `adoptSessionDelivery`. Read together they say "Dolby Vision, and it is
     /// Profile 8"; read apart they can say "Profile 8" over an HDR10 stream.
     @Published private(set) var deliveredDolbyVisionProfile: Int?
+    /// Whether the delivered HDR10 carries HDR10+ metadata (`copied`,
+    /// `carried`, `generated`, `not_carried`; nil = no answer).
+    ///
+    /// Label-only, like the profile beside it: every control decision stays on
+    /// `deliveredRange`. Moves with it in `adoptSessionDelivery`, and a session
+    /// that reports a range but omits this clears it.
+    @Published private(set) var deliveredHDR10Plus: String?
     @Published private(set) var isVOD = false
     /// The playback surface, as one projection of the player.
     ///
@@ -2005,6 +2014,7 @@ final class PlayerController: ObservableObject {
         effectiveProcessingGeneration = nil
         adoptPlaybackEnhancement(nil)
         deliveredRange = "sdr"
+        deliveredHDR10Plus = nil
         encoder = "offline"
         isVOD = true
         usesDirectTimeline = true
@@ -4298,9 +4308,7 @@ final class PlayerController: ObservableObject {
                 // An unnamed Auto decision is still ordinary Create input.
                 // The server resolves and verifies the actual copy recipe.
             }
-            let mode: SubtitleMode = subtitle.index.map {
-                subtitleUsesOverlay($0, in: decision.subtitles ?? []) ? .overlay : .native
-            } ?? .off
+            let mode = subtitleIntentMode(selected: subtitle.index, tracks: decision.subtitles ?? [])
             let envelope = MediaIntentEnvelope(lifetimeId: playbackId, recipeRevision: 1,
                 destinationRevision: 1, transportRevision: 1,
                 selection: nativeIntentSelection(sessionControlSelection(
@@ -4627,6 +4635,7 @@ final class PlayerController: ObservableObject {
             adoptPlaybackEnhancement(nil)
             deliveredRange = decision.deliveredDynamicRange
             deliveredDolbyVisionProfile = decision.deliveredDolbyVisionProfile
+            deliveredHDR10Plus = decision.deliveredHdr10Plus
             let deliveryPath = try contextForFile(fileId).translatedDeliveryPath(decision.delivery?.url ?? decision.playUrl)
             activeMediaPath = clusterRelativeMediaPath(deliveryPath)
             activeMediaAuthenticated = true
@@ -4722,21 +4731,47 @@ final class PlayerController: ObservableObject {
                     // on the refused claim. Exactly one retry, only for a bound
                     // attempt, and only for the status that means "that
                     // predecessor is not a thing I can step down from".
-                    guard let unbound = Self.unboundStallRetry(
-                        for: body,
-                        after: createError
-                    ) else { throw createError }
-                    // The unbound re-post is a create like any other, so it
-                    // gets the same "still building" ladder: a predecessor that
-                    // went away and a node that is still starting are two
-                    // different answers and the second one is worth waiting for.
-                    hls = try await createRetryingNotYet(
-                        model: model,
-                        file: requestedFile,
-                        body: unbound,
-                        lifecycle: lifecycle,
-                        generation: generation
-                    )
+                    if var stale = Self.staleCandidateRetry(for: body, after: createError,
+                                                             routeReopen: intent.isRouteReopen) {
+                        // The server no longer has the candidate this reopen
+                        // named (its build or catalog changed under the
+                        // playback). Ask once more as unnamed Auto, which the
+                        // server plans from the source: one retry, never a raw
+                        // 409. The client's Auto state changes only once that
+                        // create succeeds, so a failed retry restores exactly
+                        // what was there.
+                        let revision = min(autoRecipeRevision + 1, 9_007_199_254_740_991)
+                        stale.intent?.recipeRevision = revision
+                        hls = try await createRetryingNotYet(
+                            model: model,
+                            file: requestedFile,
+                            body: stale,
+                            lifecycle: lifecycle,
+                            generation: generation,
+                            recoveryLinkReceipt: recoveryCause?.receiptForRequest(
+                                previous: stale.previousSessionId, candidate: nil, cause: stale.reopenReason)
+                        )
+                        autoRecipeRevision = revision
+                        autoEnvelopeSelection = stale.intent?.selection
+                        autoActiveCandidateId = nil
+                        refreshAutoCatalogForViewerRecipe()
+                    } else {
+                        guard let unbound = Self.unboundStallRetry(
+                            for: body,
+                            after: createError
+                        ) else { throw createError }
+                        // The unbound re-post is a create like any other, so it
+                        // gets the same "still building" ladder: a predecessor that
+                        // went away and a node that is still starting are two
+                        // different answers and the second one is worth waiting for.
+                        hls = try await createRetryingNotYet(
+                            model: model,
+                            file: requestedFile,
+                            body: unbound,
+                            lifecycle: lifecycle,
+                            generation: generation
+                        )
+                    }
                 }
             } catch {
                 // A superseded attempt must not report its own failure over
@@ -6426,6 +6461,41 @@ final class PlayerController: ObservableObject {
         retry.reopenReason = nil
         // The refused claim consumed the old identity: replaying it returns
         // the same refusal rather than a session.
+        retry.requestId = UUID().uuidString
+        return retry
+    }
+
+    /// Refusals that mean "the candidate you named is not one I have", which a
+    /// server answers when its catalog changed under a playback (a new build,
+    /// or a node that restarted with different encoders).
+    nonisolated static let staleCandidateCodes: Set<String> = [
+        "candidate_identity_absent", "candidate_recipe_unavailable", "candidate_decoder_incompatible",
+    ]
+
+    /// The unnamed-Auto body to re-post when the server refuses a named Auto
+    /// candidate as stale, or `nil` when this failure is not that case. Only
+    /// a named Auto choice is replanned: Original and manual qualities are
+    /// the viewer's own and stay with the existing restore-and-surface path.
+    /// An Auto route switch is never replanned here either: its incumbent is
+    /// still playing, and swapping to a rung the Auto policy did not choose
+    /// would be a change of its own. Keeping the incumbent is the answer there.
+    /// The retry keeps any stall binding; a refused binding after it surfaces
+    /// through the existing path rather than chaining a second retry.
+    nonisolated static func staleCandidateRetry(
+        for body: CreateSessionRequest,
+        after error: Error,
+        routeReopen: Bool
+    ) -> CreateSessionRequest? {
+        guard !routeReopen,
+              case .autoCandidate? = body.intent?.selection.quality,
+              let failure = error as? APIError, failure.httpStatus == 409,
+              let code = failure.refusalCode, staleCandidateCodes.contains(code)
+        else { return nil }
+        var retry = body
+        retry.intent?.selection.quality = .auto
+        // The height came from the named candidate; unnamed Auto lets the
+        // server resolve it again from the source.
+        retry.height = nil
         retry.requestId = UUID().uuidString
         return retry
     }
@@ -10467,10 +10537,23 @@ extension PlayerController {
     }
 
     func playbackControlSubtitleMode() -> SubtitleMode {
-        if activeBurnedSubtitle != nil { return .burn }
-        if pgsOverlayIsActive { return .overlay }
-        if selectedSubtitle != nil { return .native }
-        return .off
+        Self.subtitleIntentMode(selected: selectedSubtitle, tracks: subtitles)
+    }
+
+    /// The mode an intent names for the viewer's selected subtitle. It is the
+    /// selected track's own route — the classifier `sessionSubtitleFields` and
+    /// `subtitleSelectionRoute` use — and never the applied presentation
+    /// (`activeBurnedSubtitle`, `pgsOverlayTrackIndex`): a selection reports
+    /// its intent *before* it is applied, so applied state still describes the
+    /// previous choice. Read from it, a PGS overlay picked mid-playback was
+    /// reported as `native`, which the server correctly refuses for a bitmap
+    /// track ("the selected subtitle requires burn-in"), and a burn picked
+    /// over native text was reported the same way.
+    static func subtitleIntentMode(selected: Int?, tracks: [SubtitleTrack]) -> SubtitleMode {
+        guard let selected else { return .off }
+        if subtitleUsesOverlay(selected, in: tracks) { return .overlay }
+        if subtitleRequiresBurn(selected, in: tracks) { return .burn }
+        return .native
     }
 
     /// Called wherever the player's state moves. The reporter coalesces, so
@@ -11852,6 +11935,13 @@ extension PlayerController: PreparedSuccessorHost {
         if action.effectiveSelection.height > 0 {
             sessionHeight = action.effectiveSelection.height
         }
+        // The successor's burn is the server's description of the session
+        // now playing, exactly as `open()` records its own create's burn. A
+        // burn successor the server staged for the viewer's pick (its intent
+        // now names the burn), or a no-burn one replacing it, must not leave
+        // the previous session's answer behind: the next selection's route
+        // reads this to decide whether leaving a burn needs a reopen.
+        activeBurnedSubtitle = action.effectiveSelection.subtitleBurn
         isDirectPlayback = false
         // Metrics capture their installed session/candidate once. Bind every
         // successor, including manual-to-Auto, before installing observation;

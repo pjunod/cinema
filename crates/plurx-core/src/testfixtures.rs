@@ -1137,6 +1137,7 @@ pub fn hevc_media_file(path: PathBuf) -> crate::domain::MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: None,
         audio_streams: vec![crate::domain::AudioStream {
             index: 1,

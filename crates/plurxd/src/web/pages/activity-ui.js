@@ -176,7 +176,9 @@ const ACTIVITY_ICONS={
   done:'<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="m3 8.5 3.2 3L13 4.5"/></svg>',
 };
 function actState(tone,label){return `<span class="act-st ${tone==="bad"||tone==="warn"?tone:""}"><span class="act-dot ${tone||""}"></span>${esc(label)}</span>`;}
-function actNode(name,note){return name?`<div class="act-node">${esc(name)}${note?`<small>${esc(note)}</small>`:""}</div>`:"";}
+// Where a row runs and how. With no machine to name (a standalone server) the
+// how stands alone, so the cell never loses it.
+function actNode(name,note){return name||note?`<div class="act-node">${esc(name||note)}${name&&note?`<small>${esc(note)}</small>`:""}</div>`:"";}
 function actMeters(list){return `<div class="act-meters">${list.map(([k,v,t])=>`<div><span class="mk">${esc(k)}</span><span class="mv ${t||""}">${esc(v)}</span></div>`).join("")}</div>`;}
 function actProgress(pct,text,cls=""){
   const p=Number.isFinite(pct)?Math.max(0,Math.min(100,pct)):null;
@@ -205,6 +207,15 @@ function actFacts(list){
 }
 // A stacked table section: header bar, then a fixed-layout table sharing the
 // detail block's column grid. head = [[label,width,cls?]...]; rows are cell HTML.
+// A detail table without column `i`, the rest widened to fill its share:
+// a standalone server has no Node column to show.
+function actOmitColumn(head,rows,i){
+  const gone=parseFloat(head[i][1])||0,rest=100-gone||100,kept=head.filter((_,k)=>k!==i);
+  // Whole percents that still sum to 100: the last column takes the remainder.
+  const widths=kept.map(h=>Math.floor((parseFloat(h[1])||0)*100/rest));
+  if(widths.length)widths[widths.length-1]+=100-widths.reduce((a,b)=>a+b,0);
+  return [kept.map((h,k)=>[h[0],`${widths[k]}%`,...h.slice(2)]),rows.map(r=>r.filter((_,k)=>k!==i))];
+}
 function actSection(label,count,head,rows,empty){
   return `<div class="act-dsec"><div class="act-dhead"><b>${esc(label)}</b><span>${esc(String(count??""))}</span></div>${rows.length?`<table class="act-dtab"><colgroup>${head.map(h=>`<col style="width:${h[1]}">`).join("")}</colgroup><thead><tr>${head.map(h=>`<th${h[2]?` class="${h[2]}"`:""}>${esc(h[0])}</th>`).join("")}</tr></thead><tbody>${rows.map(r=>`<tr>${r.map((c,i)=>`<td${head[i]&&head[i][2]?` class="${head[i][2]}"`:""}>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`:`<div class="act-dempty">${esc(empty||"")}</div>`}</div>`;
 }

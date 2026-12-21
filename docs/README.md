@@ -1,6 +1,6 @@
 # docs — where everything is, and what each file answers
 
-The front door is the repo [README](../README.md): what plurx is, how to run
+The front door is the repo [README](../README.md): what Cinema is, how to run
 it, and the reading path for a newcomer. This page is the router for `docs/`:
 the reference documents at this level, and one row per subject folder linking
 that folder's own index, which lists every file in it, the question it answers
@@ -14,7 +14,7 @@ changes.
 Three tiers, and only three:
 
 - **This directory** holds the reference set: the documents that describe
-  plurx *as it is today*. A behavior change updates them in the same commit.
+  Cinema *as it is today*. A behavior change updates them in the same commit.
 - **Subject folders** hold everything written *about* a piece of work — plan,
   reviews, handoffs, status tracker, diagnoses. One subject, one folder, one
   index.
@@ -31,7 +31,7 @@ own `**Status:**` header disagree, the doc wins.
 
 | You want to know… | Read |
 |---|---|
-| What does plurx actually do? | [FEATURES.md](FEATURES.md) |
+| What does Cinema actually do? | [FEATURES.md](FEATURES.md) |
 | How do I run it, configure Cinema sharing addresses, and read output? | [OPERATIONS.md](OPERATIONS.md) |
 | What do I type? | [CHEATSHEET.md](CHEATSHEET.md) |
 | How is it built, and why that way? | [ARCHITECTURE.md](ARCHITECTURE.md) |
@@ -65,23 +65,23 @@ Maintained documents describing the current system. Everything here is
 
 | File | The question it answers |
 |---|---|
-| [ARCHITECTURE.md](ARCHITECTURE.md) | How plurx is built, and why — the diagrams and the founding decisions. |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | How Cinema is built, and why — the diagrams and the founding decisions. |
 | [API.md](API.md) | Every HTTP endpoint, the credential it takes, and what comes back. There is no OpenAPI document; this is the specification. |
-| [FEATURES.md](FEATURES.md) | Everything plurx does, exhaustively, including what it deliberately refuses to do. |
+| [FEATURES.md](FEATURES.md) | Everything Cinema does, exhaustively, including what it deliberately refuses to do. |
 | [OPERATIONS.md](OPERATIONS.md) | Running it day to day, and what every output means. |
 | [CHEATSHEET.md](CHEATSHEET.md) | What to type, in what order. |
 | [PLAYBACK.md](PLAYBACK.md) | How a file becomes a stream — the end-to-end delivery path. |
 | [PLAYBACK-TESTING.md](PLAYBACK-TESTING.md) | Turning a playback failure into a reproducible matrix. |
 | [CLIENTS.md](CLIENTS.md) | The client strategy and the platform matrix — what runs native, what runs web. |
 | [INTEGRATION.md](INTEGRATION.md) | Every seam with Curator, and how to prove each one works. |
-| [SECURITY.md](SECURITY.md) | What plurx protects, and what it leaves to the network. |
+| [SECURITY.md](SECURITY.md) | What Cinema protects, and what it leaves to the network. |
 | [VALIDATION.md](VALIDATION.md) | The functionality-point system: what CI gates and how impact is selected. |
 | [REQUIREMENTS.md](REQUIREMENTS.md) | The product requirements, and the decision behind each. |
 | [ROADMAP.md](ROADMAP.md) | The phases, and what each one ends with. |
 | [RELEASING.md](RELEASING.md) | One version for the whole workspace — how it moves. |
 | [PUBLISHING.md](PUBLISHING.md) | TestFlight, the App Store, and Google Play. |
 | [ci/MOBILE-SIGNING.md](ci/MOBILE-SIGNING.md) | Recover a stalled mobile signing runner. |
-| [BENCHMARKING.md](BENCHMARKING.md) | Measuring plurx against Plex without grading different tests. |
+| [BENCHMARKING.md](BENCHMARKING.md) | Measuring Cinema against Plex without grading different tests. |
 | [DEVELOPMENT_PIPELINE.md](DEVELOPMENT_PIPELINE.md) | Fast effort branches, deliberate qualification — how work reaches `main`. |
 | [STATUS.html](STATUS.html) | The pinned status page: what is deployed, on which nodes and clients. |
 

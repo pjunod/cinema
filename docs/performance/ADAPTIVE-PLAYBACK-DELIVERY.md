@@ -86,9 +86,6 @@ ignored: overlapping ordinary/adaptive protection, generic lease classification,
 actual paused Adopt and liveness handoff, and both refused-Adopt cleanup cases.
 The two-node and exact-head gate results are recorded in the task PR.
 
-The finite qualification above separates implemented fixtures from executed
-results. Their presence does not close the historical all-path checklist.
-
 The [production policy slice](ADAPTIVE-PLAYBACK-PRODUCTION-POLICY.md)
 connects typed speculative refusals and bounded growth observations to actual
 finite admission/materialization. Fourteen scoped cases pass. Unknown native
@@ -200,15 +197,16 @@ Each missing adapter remains open.
 | Work | Construct, terminal owner and current admission | Adaptive adapter still needed |
 |---|---|---|
 | Direct play, byte ranges and cached segments | HTTP handlers; selected VOD serves materialized files through its retained producer owner. Direct/range source paths use `SourceFence` / source actors; response bodies retain their reader owners. | Selected finite VOD and Linux local/file-grant/shared direct ranges are connected to original `DirectSourceOwner` read jobs, escaping buffers and body retirement. Their behavioral/native acceptance remains open. Legacy probe/index child-copy admission is separate; the direct lease cannot fund a new inherited child. |
-| Progressive/HLS copy and remux | [`produce_copy_output_job`](../../crates/plurxd/src/transcode/manager/produce.rs) opens the source; [`spawn_copy_reader_owner`](../../crates/plurxd/src/transcode/producer/prepublication_executor.rs) owns stdout and the scratch writer. Rolling retirement owns child reap and scratch cleanup. | [`EncodePermit::admit_source_copy`](../../crates/plurxd/src/vodencode.rs) estimates CPU/decoder capacity; copy preparation also uses `admit_fragment`. A runtime adapter must join source, child, reader, package/scratch and egress through retirement. |
-| Software and hardware transcode | Rolling start constructs session and child in [`manager/start.rs`](../../crates/plurxd/src/transcode/manager/start.rs) / [`rolling/session.rs`](../../crates/plurxd/src/transcode/rolling/session.rs); `RollingRetirementSettlement` owns reap and scratch convergence. | Existing `Admissions` bundles and rolling settlement remain separate from whole-graph runtime accounting, including helper processes and response delivery. |
+| Progressive/HLS copy and remux | [`produce_copy_output_job`](../../crates/plurxd-media-core/src/transcode/manager/produce.rs) opens the source; [`spawn_copy_reader_owner`](../../crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs) owns stdout and the scratch writer. Rolling retirement owns child reap and scratch cleanup. | [`EncodePermit::admit_source_copy`](../../crates/plurxd-media-core/src/vodencode.rs) estimates CPU/decoder capacity; copy preparation also uses `admit_fragment`. A runtime adapter must join source, child, reader, package/scratch and egress through retirement. |
+| Software and hardware transcode | Rolling start constructs session and child in [`manager/start.rs`](../../crates/plurxd-media-core/src/transcode/manager/start.rs) / [`rolling/session.rs`](../../crates/plurxd-media-core/src/transcode/rolling/session.rs); `RollingRetirementSettlement` owns reap and scratch convergence. | Existing `Admissions` bundles and rolling settlement remain separate from whole-graph runtime accounting, including helper processes and response delivery. |
 | HDR/DV/HLG/tone mapping, scaling and deinterlacing | DV runtime, Mac processing and ordinary filtered encode construct distinct processing graphs and helper children. | Adapter must account the complete graph, transfers, authoring and helper-child terminal ownership; an encoder-only claim does not cover this row. |
-| Audio-only and subtitle work | Playback owns audio-only processes; [`subtitle_work::run_subtitle_work`](../../crates/plurxd/src/subtitle_work.rs) owns the durable job fence and cancellation through settlement. | Subtitle queue work uses [`admit_fragment`](../../crates/plurxd/src/transcode/manager/construct.rs); foreground self-claim has a separate one-CPU admission. Join extraction/source I/O, decoder process, memory and realtime output to a common runtime owner. |
+| Audio-only and subtitle work | Playback owns audio-only processes; [`run_subtitle_work`](../../crates/plurxd-app/src/subtitle_work.rs) owns the durable job fence through settlement; request-path extraction is one flight per cache key ([`ensure_vtt_at`](../../crates/plurxd-media-core/src/subtitles.rs)). | Each request-path ffmpeg step takes one CPU thread until reaped, waits at most 5 s, else answers pending ([status log](ADAPTIVE-PLAYBACK-RESOURCE-STATUS_LOG.md), 2026-12-17). Still needed: source I/O, decoder, memory and output under a runtime owner. |
 | Continuous/adaptive VOD | `rolling::Session` owns producer state; its retirement settlement retains admission, child and scratch cleanup. | Existing encoder admission and scratch ledger do not account successor overlap, source reads, retained reader memory and response egress as one family. |
-| Live TV and timeshift | [`DvrTransport::spawn_transport_worker`](../../crates/plurxd/src/live_tv/dvr.rs) owns tuner ingress; `LiveTvProcess` retains child/job and optional video admission. | Transport lease and `admit_live_tv` cover distinct pieces; add a runtime claim spanning tuner, process, fanout, ring buffers and latency. Copy/audio-only paths have no video permit. |
-| DVR recording | [`DvrSink`](../../crates/plurxd/src/live_tv/dvr.rs) owns a bounded queue and writer task through `sync_all`/close; transport fans bytes out to attached sinks. | Sink queue and writer lifecycle need recording storage, write deadlines and transport resources joined under one durable runtime owner. |
-| Background indexing, previews, pretranscode and probes | [`admit_fragment`](../../crates/plurxd/src/transcode/manager/construct.rs), [`produce_pretranscode_job`](../../crates/plurxd/src/transcode/manager/produce.rs), and [`start_source_probe`](../../crates/plurxd/src/transcode/source_preparation.rs) have separate owners; probe settlement retains source, child/pipe cleanup and permit. | Preserve each existing job fence while unifying source, scratch/result memory, child and yield/reap accounting with foreground priority. |
-| Cluster relay and remote source read | [`relay_if_remote`](../../crates/plurxd/src/http/hls/relay.rs) resolves the owner; [`relay_response_with_limits_observed`](../../crates/plurxd/src/media_sessions.rs) owns upstream stream and bounded body-channel pump. | Relay limits and durable routing do not create local adaptive claims for ingress, network/egress or remote worker/source resources. Add worker-owned preparation and per-node accounting; do not infer capacity from peer booleans. |
+| Live TV and timeshift | [`DvrTransport::spawn_transport_worker`](../../crates/plurxd-media-core/src/live_tv/dvr.rs) owns tuner ingress; `LiveTvProcess` retains child/job and optional video admission. | Transport lease and `admit_live_tv` cover distinct pieces; add a runtime claim spanning tuner, process, fanout, ring buffers and latency. Copy/audio-only paths have no video permit. |
+| DVR recording | [`DvrSink`](../../crates/plurxd-media-core/src/live_tv/dvr.rs) owns a bounded queue and writer task through `sync_all`/close; transport fans bytes out to attached sinks. | Sink queue and writer lifecycle need recording storage, write deadlines and transport resources joined under one durable runtime owner. |
+| Chapter thumbnails | [`spawn_extraction`](../../crates/plurxd-http/src/http/chapter_thumbs.rs) owns one encoder per request, fan-out capped at two. | One companion thread until reaped; yields to a waiting viewer, else 503. Still needed: memory and output under a runtime owner. |
+| Background indexing, previews, pretranscode and probes | [`admit_fragment`](../../crates/plurxd-media-core/src/transcode/manager/construct.rs), [`produce_pretranscode_job`](../../crates/plurxd-media-core/src/transcode/manager/produce.rs), and [`start_source_probe`](../../crates/plurxd-media-core/src/transcode/source_preparation.rs) have separate owners; probe settlement retains source, child/pipe cleanup and permit. | Preserve each existing job fence while unifying source, scratch/result memory, child and yield/reap accounting with foreground priority. |
+| Cluster relay and remote source read | [`relay_if_remote`](../../crates/plurxd-http/src/http/hls/relay.rs) resolves the owner; [`relay_response_with_limits_observed`](../../crates/plurxd-media-core/src/media_sessions.rs) owns upstream stream and bounded body-channel pump. | Relay limits and durable routing do not create local adaptive claims for ingress, network/egress or remote worker/source resources. Add worker-owned preparation and per-node accounting; do not infer capacity from peer booleans. |
 
 ## Critical path and next vertical closure target
 
@@ -234,13 +232,13 @@ binding and actual prearmed namespace-root job/fd; `7b783effa` extends that SAME
 owner through real component/child/known-outcome composition. `735387e96` adds
 held-directory native publication input, not the ordinary journal/caller bridge.
 Next is that actual source/sink/readers bridge and conserving retirement; no production
-settlement or finite admission is claimed. These are source gaps, not test gates.
-Adaptive policy does NOT require a
-custom broker. Trusted owned-workload cleanup and crash accounting remain;
+settlement or finite admission is claimed. These are source gaps, not test gates. Trusted owned-workload cleanup and crash accounting remain;
 completed exact PID-namespace teardown can close its process domain, but a restart
 request/new namespace cannot. No service/security/configuration/deployment change.
 Same-host restart target means same-kernel-boot daemon restart with proven original
-object/owner continuity; reboot/rollback/foreign-domain recovery remains unsupported.
+object/owner continuity; reboot/rollback/foreign-domain recovery remains unsupported,
+except that [reboot disposal](ADAPTIVE-PLAYBACK-REBOOT-DISPOSAL.md) removes earlier-boot retained S.
+Copy recipes, legacy fallback and rebuilt `.ix1` output: [indexed routing](ADAPTIVE-PLAYBACK-INDEXED-ROUTING.md).
 
 ## Why Windows LIVE advanced before Linux/restart
 

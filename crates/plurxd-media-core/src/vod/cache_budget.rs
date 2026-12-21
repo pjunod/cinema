@@ -18,6 +18,22 @@ fn managed_key(key: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// The key of an indexed finite output directory, `<64 hex>.ix1`. Core owns
+/// that directory under resource custody: pressure reaches it only through
+/// its finite rendition's own retirement, never the legacy unlink below.
+/// Source renditions keep their own copy path and are never indexed.
+#[cfg(target_os = "linux")]
+fn indexed_output_key(name: &str) -> Option<&str> {
+    let key = name
+        .strip_suffix(plurx_core::adaptive_resources::runtime::finite_vod::INDEXED_OUTPUT_SUFFIX)?;
+    (!key.starts_with("source-") && managed_key(key)).then_some(key)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn indexed_output_key(_: &str) -> Option<&str> {
+    None
+}
+
 fn quarantine_key(name: &str) -> Option<&str> {
     let (key, nonce) = name.strip_prefix(".plurx-vod-delete-")?.rsplit_once('-')?;
     (managed_key(key) && nonce.len() == 32 && uuid::Uuid::parse_str(nonce).is_ok()).then_some(key)
@@ -191,16 +207,18 @@ impl CacheOwner for VodCacheOwner {
         };
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !managed_key(&name) && quarantine_key(&name).is_none() {
+            let indexed = indexed_output_key(&name);
+            if !managed_key(&name) && quarantine_key(&name).is_none() && indexed.is_none() {
                 continue;
             }
             let metadata = tokio::fs::symlink_metadata(entry.path()).await?;
             if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                // An indexed output's rendition is registered under its key.
                 let live = shared
                     .renditions
                     .lock()
                     .await
-                    .get(&entry.file_name().to_string_lossy().into_owned())
+                    .get(indexed.unwrap_or(&name))
                     .cloned();
                 let last_used = live
                     .as_ref()
@@ -257,6 +275,12 @@ impl CacheOwner for VodCacheOwner {
         let Some(key) = candidate.path.file_name().and_then(|name| name.to_str()) else {
             return Ok(false);
         };
+        #[cfg(target_os = "linux")]
+        if let Some(key) = indexed_output_key(key) {
+            return Ok(shared
+                .pressure_evict_indexed_output(key, &candidate.path)
+                .await);
+        }
         let recovered = quarantine_key(key);
         let key = recovered.unwrap_or(key);
         if !managed_key(key) {
@@ -395,6 +419,28 @@ mod tests {
         assert!(!managed_key(".retained"));
         assert!(!managed_key("credentials"));
         assert!(!owned_member(".preparation-owner.json"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pressure_namespace_maps_an_indexed_output_to_its_key() {
+        let key = "a".repeat(64);
+        assert_eq!(
+            indexed_output_key(&format!("{key}.ix1")),
+            Some(key.as_str())
+        );
+        // The indexed name is never a legacy key, so the unlink path refuses it.
+        assert!(!managed_key(&format!("{key}.ix1")));
+        for foreign in [
+            format!("source-{key}.ix1"),
+            format!("{}.ix1", "a".repeat(63)),
+            format!("{key}.ix2"),
+            format!("{key}.ix1.tmp"),
+            ".ix1".to_owned(),
+            key.clone(),
+        ] {
+            assert_eq!(indexed_output_key(&foreign), None, "{foreign}");
+        }
     }
 }
 
@@ -664,6 +710,59 @@ mod pressure_regressions {
         assert!(owner.evict(&candidate).await.expect("idle eviction"));
         assert!(!directory.exists());
         assert_eq!(serve.shared.completed_cache.load(Relaxed), 0);
+    }
+
+    /// A dormant indexed output is a pressure candidate under its own name,
+    /// but only its finite rendition's retirement may release it. Without an
+    /// owning finite rendition (none, or a legacy rendition under the same
+    /// key) the directory and its media are left whole, never unlinked.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn pressure_lists_an_indexed_output_but_never_unlinks_it_without_its_finite_owner() {
+        let temp = crate::test_tempdir().expect("cache");
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        let serve = VodServe::new(temp.path().to_path_buf(), store);
+        let owner = VodCacheOwner(Arc::downgrade(&serve.shared));
+        let key = "c".repeat(64);
+        let indexed = temp.path().join(format!("{key}.ix1"));
+        tokio::fs::create_dir(&indexed)
+            .await
+            .expect("indexed output");
+        for member in ["init.mp4", "identity.json", "seg00000.m4s"] {
+            tokio::fs::write(indexed.join(member), b"owned")
+                .await
+                .expect("member");
+        }
+        let candidates = owner.candidates().await.expect("inventory");
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.path == indexed)
+            .expect("the indexed output is a pressure candidate")
+            .clone();
+        assert!(!owner.evict(&candidate).await.expect("no finite owner"));
+        assert!(indexed.join("seg00000.m4s").exists());
+
+        // A legacy rendition under the same key does not own `<key>.ix1`.
+        let legacy = temp.path().join(&key);
+        let mut rendition = super::super::tests::synthetic_rendition(temp.path()).await;
+        let inner = Arc::get_mut(&mut rendition).expect("unshared fixture");
+        inner.key = key.clone();
+        inner.dir = RenditionDir::new(&legacy);
+        inner.dir.create().await.expect("legacy directory");
+        inner.dir.write_init(b"init").await.expect("legacy init");
+        serve
+            .shared
+            .renditions
+            .lock()
+            .await
+            .insert(key.clone(), Arc::clone(&rendition));
+        drop(rendition);
+        assert!(!owner.evict(&candidate).await.expect("foreign owner"));
+        for member in ["init.mp4", "identity.json", "seg00000.m4s"] {
+            assert!(indexed.join(member).exists(), "{member}");
+        }
+        assert!(legacy.join("init.mp4").exists());
+        assert!(serve.shared.renditions.lock().await.contains_key(&key));
     }
 
     #[cfg(unix)]

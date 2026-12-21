@@ -29,6 +29,10 @@ impl crate::fragment_admission::FragmentWorker for TranscodeManager {
     fn speech_capacity_available(&self, admission: &FragmentAdmission) -> bool {
         TranscodeManager::speech_capacity_available(self, admission)
     }
+
+    fn restart_admission_open(&self) -> bool {
+        self.serving_authority.try_restart_admission_now().is_some()
+    }
 }
 
 #[async_trait::async_trait]
@@ -53,6 +57,13 @@ impl crate::fragment_admission::SubtitleCapacity for TranscodeManager {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Option<FragmentAdmission> {
         TranscodeManager::admit_progressive_speech(self, cancel).await
+    }
+
+    async fn admit_viewer_text(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<FragmentAdmission> {
+        TranscodeManager::admit_viewer_text(self, cancel).await
     }
 
     async fn admit_background_progressive_speech_queued(
@@ -307,7 +318,7 @@ impl TranscodeManager {
             codec_qualification: Arc::new(CodecQualificationMetrics::default()),
             requests: std::sync::Mutex::new(HashMap::new()),
             producer: ProducerTuning::default(),
-            background_producer: Mutex::new(()),
+            background_producer: Arc::new(Mutex::new(())),
             background_heavy: Arc::new(tokio::sync::Semaphore::new(BACKGROUND_HEAVY_LIMIT)),
             interactive_library_waiters: tokio::sync::watch::Sender::new(0),
             playback_qualification_waiters: tokio::sync::watch::Sender::new(0),
@@ -626,6 +637,10 @@ impl TranscodeManager {
             (Some(calls), Some(directory)) => access.with_cluster(calls.clone(), directory.clone()),
             _ => access,
         };
+        let access = access.with_flight_admission(crate::subtitle_source::FlightAdmission::new(
+            self.admissions.clone(),
+            Arc::clone(&self.store),
+        ));
         match &self.subtitle_jobs {
             Some(jobs) => access.with_jobs(jobs.clone()),
             None => access,
@@ -1543,6 +1558,30 @@ impl TranscodeManager {
         &self,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Option<FragmentAdmission> {
+        self.admit_viewer_captions(cancel, 8).await
+    }
+
+    /// A text translation a viewer waits on takes the same preempting viewer
+    /// admission, reserving only the text engine's fixed thread pool rather
+    /// than the up-to-eight threads inference can use.
+    pub(crate) async fn admit_viewer_text(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<FragmentAdmission> {
+        // Upgrade preparation parks background work; a text slice is not
+        // playback, so it waits out the pause like the single try does.
+        if self.admissions.background_paused() {
+            return None;
+        }
+        self.admit_viewer_captions(cancel, crate::subtitle_text_translation::engine::THREADS)
+            .await
+    }
+
+    async fn admit_viewer_captions(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+        max_threads: usize,
+    ) -> Option<FragmentAdmission> {
         // Retain the original restart admission through the capacity wait and
         // the admitted native work, as ordinary speech admission does.
         let restart_admission = self.serving_authority.try_restart_admission().await?;
@@ -1568,7 +1607,7 @@ impl TranscodeManager {
                 // Never use the lone-job oversized exception for inference.
                 let threads = budget
                     .saturating_sub(self.admissions.software_in_use())
-                    .min(8);
+                    .min(max_threads);
                 if threads >= 2 {
                     if let Some(permit) = self.admissions.try_admit_bundle(
                         0,

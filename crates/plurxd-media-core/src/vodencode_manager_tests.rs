@@ -1758,6 +1758,313 @@ async fn assert_muxed_audio_packets(
     );
 }
 
+async fn assert_split_copy_reports_eac3(manager: &TranscodeManager, request: &SessionRequest) {
+    use plurx_core::playback::audio::AudioAction;
+
+    let selected = request.audio_index.expect("requested E-AC-3");
+    for (requested, expected, id) in [
+        (Some(selected), selected, "indexed-split-eac3"),
+        (None, 0, "indexed-split-default"),
+    ] {
+        let mut split = request.clone();
+        split.playback_id = id.into();
+        split.request_id = Some(id.into());
+        split.audio_index = requested;
+        split.subtitle_burn = None;
+        split.kind = SessionKind::Copy {
+            aac: false,
+            preserve_dolby_vision: false,
+            convert_dolby_vision: false,
+            dual_layer_as_copied: false,
+        };
+        split.prepare_vod_copy_layout();
+
+        let started = create_local_vod(manager, &split, id)
+            .await
+            .expect("indexed split starts");
+        let Some(crate::transcode::VodCopyLayout::SplitV1 { soundtracks, .. }) =
+            started.vod_copy_layout.as_ref()
+        else {
+            panic!("expected indexed split, got {:?}", started.vod_copy_layout);
+        };
+        assert!(soundtracks
+            .iter()
+            .any(|track| track.source_index == selected && track.source_copy));
+        assert!(soundtracks
+            .iter()
+            .any(|track| track.source_index == 0 && !track.source_copy));
+
+        let master = manager
+            .vod_continuous_master_before(
+                &started.session_id,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .await
+            .expect("attached HLS master")
+            .result
+            .expect("verified HLS master")
+            .expect("split HLS presentation");
+        let default = master
+            .audio
+            .iter()
+            .find(|track| track.default)
+            .expect("default audio");
+        assert_eq!(default.source_index, expected);
+        let delivery = started.audio_delivery.expect("delivered audio").action;
+        if requested.is_some() {
+            assert_eq!(default.codec, "ec-3");
+            assert_eq!(
+                delivery,
+                AudioAction::Copy {
+                    codec: "eac3".into(),
+                    channels: 6
+                }
+            );
+        } else {
+            assert_eq!(default.codec, "mp4a.40.2");
+            assert!(matches!(delivery, AudioAction::Encode { ref codec, .. } if codec == "aac"));
+        }
+        manager.stop_session(&started.session_id, id).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
+    use crate::copy_analysis::{
+        packet_work::{foreground, Contract},
+        truehd_work::work_one,
+    };
+    use plurx_core::{cluster::coordination::UnclusteredJobAuthority, store::SqliteStore};
+    let base = crate::test_tempdir().expect("packet preparation fixture");
+    let raw = base.path().join("complete.eac3");
+    let source = base.path().join("packet.mkv");
+    assert!(std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:sample_rate=48000:duration=2",
+            "-c:a",
+            "eac3",
+            "-ac",
+            "6"
+        ])
+        .arg(&raw)
+        .status()
+        .expect("packet preparation fixture")
+        .success());
+    assert!(std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x96:rate=24:duration=2",
+            "-i"
+        ])
+        .arg(&raw)
+        .args([
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "copy"
+        ])
+        .arg(&source)
+        .status()
+        .expect("packet preparation fixture")
+        .success());
+    let probe = plurx_core::scan::probe::probe(&source)
+        .await
+        .expect("real source probe");
+    let metadata = std::fs::metadata(&source).expect("source metadata");
+    let db = base.path().join("test.db");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&db).expect("store"));
+    let file_id =
+        seed_file_with_probe_at(&store, source.to_str().expect("path"), probe.clone()).await;
+    let file = store
+        .get_file(file_id)
+        .await
+        .expect("file")
+        .expect("seeded");
+    store
+        .upsert_file(
+            file.item_id,
+            source.to_str().expect("path"),
+            metadata.len() as i64,
+            metadata
+                .modified()
+                .expect("mtime")
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix mtime")
+                .as_secs() as i64,
+            &probe,
+        )
+        .await
+        .expect("attested source metadata");
+
+    let file = store
+        .get_file(file_id)
+        .await
+        .expect("packet preparation fixture")
+        .expect("packet preparation fixture");
+    let version = crate::fragment_index_cluster::inspect_source(&file)
+        .await
+        .expect("packet preparation fixture");
+    let engine = crate::ffmpeg::ffmpeg_build().await;
+    let manager = TranscodeManager::new(
+        Arc::clone(&store),
+        base.path().join("manager"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    )
+    .with_cache(base.path().join("cache"), engine, "packet-node".into());
+    let mut contract = Contract {
+        stream: 1,
+        ordinal: 0,
+        codec: "eac3".into(),
+        channels: 6,
+        rate: 48000,
+        time_base: "1/1000".into(),
+        origin: 0,
+        ticks: 1536,
+        clock_reporter: "dedicated-local-only-clock-tool".into(),
+        scanner: String::new(),
+    };
+    // The caller's deadline expires before the two-second foreground probe.
+    // Its durable request must survive.
+    let slow = std::future::pending();
+    assert!(tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        foreground(
+            &manager,
+            store.as_ref(),
+            &file,
+            &version,
+            contract.clone(),
+            slow
+        )
+    )
+    .await
+    .is_err());
+    // A queued job never replaces the bounded probe: a census the probe can
+    // finish still answers, so an issued layout is not refused meanwhile.
+    let polled = std::sync::atomic::AtomicBool::new(false);
+    let bounded = async {
+        polled.store(true, std::sync::atomic::Ordering::SeqCst);
+        Err(crate::ffmpeg::HeldPacketProbeError::Process(
+            "bounded".into(),
+        ))
+    };
+    assert!(foreground(
+        &manager,
+        store.as_ref(),
+        &file,
+        &version,
+        contract.clone(),
+        bounded
+    )
+    .await
+    .is_none());
+    assert!(polled.load(std::sync::atomic::Ordering::SeqCst));
+    let forbidden =
+        || async { panic!("verified prepared evidence must not start another packet census") };
+    work_one(
+        Arc::clone(&store),
+        Arc::new(UnclusteredJobAuthority),
+        &manager,
+        "packet-node",
+    )
+    .await
+    .expect("packet preparation fixture");
+    let found = foreground(
+        &manager,
+        store.as_ref(),
+        &file,
+        &version,
+        contract.clone(),
+        forbidden(),
+    )
+    .await
+    .expect("published source packets");
+    let raw = std::fs::read(raw).expect("packet preparation fixture");
+    let mut cursor = 0;
+    for (hash, len) in &found.packets {
+        use sha2::Digest;
+        let next = cursor + *len as usize;
+        assert_eq!(
+            *hash,
+            <[u8; 32]>::from(sha2::Sha256::digest(&raw[cursor..next]))
+        );
+        cursor = next;
+    }
+    assert_eq!(cursor, raw.len());
+    let refused = || async { Err(crate::ffmpeg::HeldPacketProbeError::Process("miss".into())) };
+    contract.origin += 32000;
+    assert!(foreground(
+        &manager,
+        store.as_ref(),
+        &file,
+        &version,
+        contract.clone(),
+        refused()
+    )
+    .await
+    .is_none());
+    contract.origin = 0;
+    assert!(foreground(
+        &manager,
+        store.as_ref(),
+        &file,
+        "different-version",
+        contract.clone(),
+        refused()
+    )
+    .await
+    .is_none());
+    let mut other = contract.clone();
+    other.clock_reporter = "different clock".into();
+    assert!(
+        foreground(&manager, store.as_ref(), &file, &version, other, refused())
+            .await
+            .is_none()
+    );
+    let directory = manager.runtime_cache_dir().join("split-truehd/packets");
+    let files = std::fs::read_dir(directory)
+        .expect("packet preparation fixture")
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), 1);
+    std::fs::write(
+        files[0]
+            .as_ref()
+            .expect("packet preparation fixture")
+            .path(),
+        b"truncated",
+    )
+    .expect("packet preparation fixture");
+    assert!(foreground(
+        &manager,
+        store.as_ref(),
+        &file,
+        &version,
+        contract,
+        refused()
+    )
+    .await
+    .is_none());
+}
+
 async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: bool) {
     use crate::transcode::VodCopyLayout;
     use plurx_core::fmp4::{FragmentReader, Unit};
@@ -2216,6 +2523,9 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
             &base.path().join("muxed.mp4"),
         ))
         .await;
+        if codec == "eac3" {
+            Box::pin(assert_split_copy_reports_eac3(&manager, &req)).await;
+        }
     }
 
     // A fresh viewer on a warm cache still has to reproduce the same

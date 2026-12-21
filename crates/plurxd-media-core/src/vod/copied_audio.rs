@@ -486,14 +486,13 @@ async fn write_stage(
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     crate::producer_spawn::configure_ffmpeg_runtime(&mut command, runtime_cache);
-    let (mut child, _job) = crate::process_control::spawn_job_owned(
+    let mut child = plurx_core::process::spawn_job_reaped(
         &mut command,
         crate::process_control::ChildWork::background("copied audio evidence"),
     )
     .map_err(|error| format!("spawning the copied-audio evidence pass: {error}"))?;
     let stdout = child
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or("the copied-audio evidence pass has no stdout")?;
     // Read back too: sealing recognises runs of equal widths from the starts.
     let out = std::fs::File::options()

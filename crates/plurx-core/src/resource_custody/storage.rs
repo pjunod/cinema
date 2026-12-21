@@ -24,6 +24,22 @@ pub(super) struct StorageIdentity {
     inode: u64,
 }
 
+impl StorageIdentity {
+    /// Whether `self`, read from a stored witness, names the directory
+    /// `current` describes. macOS assigns a volume's device number at mount,
+    /// so the same APFS Data volume can come back with another number after
+    /// a reboot; there the path and inode identify the directory. The device
+    /// stays recorded so the witness format and older readers are unchanged.
+    fn names_same_directory(&self, current: &Self) -> bool {
+        let device_is_stable = self.platform != "macos";
+        self.version == current.version
+            && self.platform == current.platform
+            && self.canonical_directory == current.canonical_directory
+            && self.inode == current.inode
+            && (!device_is_stable || self.device == current.device)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Witness {
@@ -244,7 +260,9 @@ pub(crate) fn verify_settled_legacy_installation(
         || witness.state != "ready"
         || witness.node_id != node_id
         || witness.cluster_id != cluster_id
-        || witness.storage_identity != storage_identity
+        || !witness
+            .storage_identity
+            .names_same_directory(&storage_identity)
     {
         return Err(CustodyError::new(
             ErrorKind::IdentityMismatch,
@@ -454,7 +472,9 @@ impl Storage {
         codec::nonnil(witness.installation_id)?;
         if witness.node_id != options.owner.node_id
             || witness.cluster_id != options.owner.cluster_id
-            || witness.storage_identity != storage_identity
+            || !witness
+                .storage_identity
+                .names_same_directory(&storage_identity)
         {
             return Err(CustodyError::new(
                 ErrorKind::IdentityMismatch,

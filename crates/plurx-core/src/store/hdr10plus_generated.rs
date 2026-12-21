@@ -22,11 +22,16 @@ pub const MAX_SHOTS_BYTES: usize = 8 * 1024 * 1024;
 
 /// Titles worth scanning: Dolby Vision with an HDR10 base (Profile 7, or 8
 /// with compatibility 1 or 6), not already HDR10+ (those carry their own),
-/// and with no row for their current identity and this scan version.
+/// observed to carry no authored HDR10+ for their current identity
+/// ([`super::hdr10plus_authored`]: a title not yet observed waits, so a
+/// hybrid's own metadata is never replaced), and with no row for their
+/// current identity and this scan version.
 pub(crate) const CANDIDATES: &str =
     "SELECT f.id, f.path, f.size, f.mtime, COALESCE(f.probe_json, '') AS probe_json FROM files f \
      WHERE f.dv_profile IN (7, 8) AND f.dv_bl_compat_id IN (1, 6) \
        AND COALESCE(f.hdr_format, '') <> 'HDR10+' AND f.id > $1 \
+       AND EXISTS (SELECT 1 FROM hdr10plus_authored_r1 a WHERE a.file_id = f.id \
+           AND a.size = f.size AND a.mtime = f.mtime AND a.authored = 0) \
        AND NOT EXISTS (SELECT 1 FROM hdr10plus_generated_r1 g WHERE g.file_id = f.id \
            AND g.size = f.size AND g.mtime = f.mtime AND g.version = $2) \
      ORDER BY f.id LIMIT $3";

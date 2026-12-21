@@ -1,4 +1,13 @@
-"""Authenticate a completed promotion before publishing the identical merged tree."""
+"""Authenticate a completed promotion before publishing its merged main.
+
+The qualification receipt describes the promotion head's tree against the base
+it was dispatched with. Since 2026-12-20 an effort promotion may land on a
+`main` that moved past that base, through a conflict-free merge (AGENTS.md,
+effort rules), so the merged tree is the head's tree only when `main` did not
+move. Publication requires the merge's second parent to be the qualified head,
+its first parent to contain the qualified base, and the receipt to describe
+the head's own tree.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -63,11 +72,14 @@ def verify(api, env, repository=Path('.')):
             'Merged promotion PR does not own this main commit')
     head = qualification.git_object(repository, 'HEAD^2')
     base = qualification.git_object(repository, 'HEAD^1')
-    tree = qualification.git_object(repository, 'HEAD^{tree}')
     branch = pull['head']['ref']
-    require(qualification.promotion_ref(branch) and pull['head']['sha'] == head
-            and qualification.git_object(repository, 'HEAD^2^{tree}') == tree,
-            'Merged main tree differs from the promotion head')
+    tree = qualification.git_object(repository, 'HEAD^2^{tree}')
+    require(qualification.promotion_ref(branch) and pull['head']['sha'] == head,
+            'Merged main second parent is not the promotion head')
+    from validation import landing as land
+    merged, _proven = land.merge_tree(repository, base, head)
+    require(merged is not None and qualification.git_object(repository, 'HEAD^{tree}') == merged,
+            'Merged main tree is not the clean merge of its two parents')
     run = api.get(f'/actions/runs/{run_id}')
     require(run['id'] == run_id and run['status'] == 'success' and run['workflow_id'] == 'ci.yml'
             and run['trigger_event'] == 'workflow_dispatch' and run['repository']['id'] == repo_id
@@ -75,20 +87,23 @@ def verify(api, env, repository=Path('.')):
             'Qualification workflow did not succeed on the merged source')
     event = receipts.bounded_json(run['event_payload'].encode())
     inputs = event['inputs']
+    qualified = inputs['promotion_base_sha']
     require(event['ref'] == 'refs/heads/' + branch and inputs['promotion_pr'] == str(pr)
-            and inputs['promotion_head_sha'] == head and inputs['promotion_base_sha'] == base,
-            'Qualification dispatch does not bind this PR and both merge parents')
+            and inputs['promotion_head_sha'] == head
+            and qualification.is_ancestor(repository, qualified, base)
+            and qualification.is_ancestor(repository, qualified, head),
+            'Qualification dispatch does not bind this PR, its head and a base both merge parents contain')
     gates = [job for job in api.pages(f'/actions/runs/{run_id}/jobs') if job['name'] == 'Main promotion gate']
     require(len(gates) == 1 and gates[0]['status'] == 'success' and gates[0]['attempt'] == 1
             and gates[0]['run_id'] == run_id and gates[0]['repo_id'] == repo_id,
             'Authenticated first-attempt Main promotion gate success is missing')
     record = native_receipt(api, run_id, pr, digest)
-    binding = dict(schema=1, repository=slug, pull_request=pr, base_sha=base, head_sha=head,
+    binding = dict(schema=1, repository=slug, pull_request=pr, base_sha=qualified, head_sha=head,
                    base_ref='main', head_ref=branch)
     qualification_env = dict(GITHUB_REPOSITORY=slug, GITHUB_EVENT_NAME='workflow_dispatch',
                              GITHUB_RUN_ID=str(run_id), GITHUB_RUN_ATTEMPT='1', GITHUB_SHA=head,
                              GITHUB_WORKFLOW_REF=record['workflow_ref'], PLURX_PROMOTION_PR=str(pr),
-                             PLURX_PROMOTION_HEAD_SHA=head, PLURX_PROMOTION_BASE_SHA=base,
+                             PLURX_PROMOTION_HEAD_SHA=head, PLURX_PROMOTION_BASE_SHA=qualified,
                              PLURX_PROMOTION_BINDING=json.dumps(binding))
     if record['retained_unit_evidence'] is not None:
         qualification_env['PLURX_RETAINED_UNITS'] = json.dumps(record['retained_unit_evidence'])

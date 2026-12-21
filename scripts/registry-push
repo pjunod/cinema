@@ -68,7 +68,9 @@ ensure_immutable() {
       > /dev/null 2> inspect.err; then
     echo "reusing existing immutable image $IMMUTABLE_REF"
   elif is_missing_ref "$IMMUTABLE_REF" inspect.err; then
+    # Fleet voters pull this image: it carries cluster support.
     docker build \
+      --build-arg PLURXD_VARIANT=cluster \
       --build-arg PLURX_MEDIA_RUNTIME_REPOSITORY="${PLURX_MEDIA_RUNTIME_REPOSITORY:-ghcr.io/pjunod/cinema-media-runtime}" \
       --build-arg PLURX_BUILD_REF="$REF" \
       --build-arg PLURX_BUILD_SHA="$FULL_SHA" \

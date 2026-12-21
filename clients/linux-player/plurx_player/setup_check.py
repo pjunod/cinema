@@ -9,7 +9,7 @@ import tempfile
 import textwrap
 
 from .audio_route import SPDIF_ORDER
-from .mpv import Mpv, MpvError, resolve_renderer
+from .mpv import MINIMUM_MPV, Mpv, MpvError, MpvTooOld, audio_driver_for, pipewire_output, resolve_renderer
 
 MEDIA = Path(__file__).resolve().parent / "checks"
 UNKNOWN = "unknown"
@@ -221,12 +221,20 @@ def play(check, binary_override, config, runtime_base, deps, trace):
         route = routes.current
         result.advertised = advertised(route, native)
         with tempfile.TemporaryDirectory(prefix="check-", dir=runtime_base) as directory:
-            mpv = Mpv(binary, str(Path(directory) / "ipc"), title=check.name, config_dir=str(config / "mpv"))
+            # The same first driver playback uses, so the check observes its path.
+            mpv = Mpv(binary, str(Path(directory) / "ipc"), title=check.name, config_dir=str(config / "mpv"),
+                      audio_driver=audio_driver_for(route, pipewire_output(binary)))
             try:
                 mpv.start()
                 result.failure = observe(mpv, routes, route, result, deps, trace)
             finally:
                 mpv.quit()
+    except MpvTooOld as error:
+        # The version only: the summary can be exported, and a path is private.
+        major, minor = error.release
+        floor = ".".join(map(str, MINIMUM_MPV))
+        result.failure = (f"This mpv is {major}.{minor}; Cinema needs mpv {floor} or newer. "
+                          f"Install mpv {floor} or newer, or point --mpv or PLURX_PLAYER_MPV at one.")
     except (OSError, MpvError):
         result.failure = "Cinema could not play this clip. Check mpv and the chosen output, then retry."
     finally:

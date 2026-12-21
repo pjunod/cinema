@@ -4303,6 +4303,8 @@ test("range badges use the attached frozen output without asserting display outp
     ${shippedSource("sourceDynamicRange")}
     ${shippedSource("sourceDolbyVisionProfile")}
     ${shippedSource("dynamicRangeReason")}
+    ${shippedSource("hdr10PlusAttribute")}
+    ${shippedSource("hdr10PlusLabelRange")}
     ${shippedSource("dynamicRangeBadge")}
     ${shippedSource("effectiveHdrProcessing")}
     ${shippedSource("statsStreamFormat")}
@@ -5870,6 +5872,8 @@ test("a converted Dolby Vision stream names its delivered profile", () => {
       shippedSource("sourceDynamicRange"),
       shippedSource("sourceDolbyVisionProfile"),
       shippedSource("dynamicRangeReason"),
+      shippedSource("hdr10PlusAttribute"),
+      shippedSource("hdr10PlusLabelRange"),
       shippedSource("dynamicRangeBadge"),
       "return {dynamicRangeBadge};",
     ].join("\n"),
@@ -5936,6 +5940,7 @@ test("browser_hdr_capability_never_claims_observed_display_output", () => {
   const build=new PlaybackContextFunction("RANGE_SHORT","RANGE_LONG",[
     shippedSource("hdrChip"),shippedSource("sourceDynamicRange"),
     shippedSource("sourceDolbyVisionProfile"),shippedSource("dynamicRangeReason"),
+    shippedSource("hdr10PlusAttribute"),shippedSource("hdr10PlusLabelRange"),
     shippedSource("dynamicRangeBadge"),"return dynamicRangeBadge;"].join("\n"));
   const badge=build({dolby_vision:"DV",hdr10:"HDR10",hlg:"HLG",sdr:"SDR"},
     {dolby_vision:"Dolby Vision",hdr10:"HDR10",hlg:"HLG",sdr:"SDR"});
@@ -5996,6 +6001,8 @@ test("every surface paints the badge from the same four answers", () => {
       shippedSource("sourceDynamicRange"),
       shippedSource("sourceDolbyVisionProfile"),
       shippedSource("dynamicRangeReason"),
+      shippedSource("hdr10PlusAttribute"),
+      shippedSource("hdr10PlusLabelRange"),
       shippedSource("dynamicRangeBadge"),
       shippedSource("effectiveHdrProcessing"),
       shippedSource("effectiveProcessingDetail"),

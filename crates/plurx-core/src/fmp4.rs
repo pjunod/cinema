@@ -4829,6 +4829,13 @@ fn locate_configuring_hvcc(bytes: &[u8]) -> Result<Option<HvcCLocation>, Fmp4Err
     locate_hvcc(bytes)
 }
 
+/// The init's one `hvcC` payload, verbatim. The index pass's source tap
+/// (`hevc_configuration::Scan`) reads the source's decoder configuration
+/// record from it.
+pub fn hevc_configuration_record(init: &Init) -> Result<Option<&[u8]>, Fmp4Error> {
+    Ok(locate_hvcc(&init.bytes)?.map(|location| &init.bytes[location.payload]))
+}
+
 fn locate_hvcc(bytes: &[u8]) -> Result<Option<HvcCLocation>, Fmp4Error> {
     let mut locations = locate_hevc_sample_entries(bytes)?;
     if locations.len() > 1 {

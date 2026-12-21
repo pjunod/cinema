@@ -1,0 +1,9 @@
+# An older server that ignores the HDR10-base override must not leave the
+# player claiming authored HDR10+ while it plays Dolby Vision.
+[[fixes]]
+id = "linux-player.authored-hdr10plus-honoured-only-when-decided"
+commits = ["20756acfb8a681dcf502e377a62e27551c06e812"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "def decision_honours_hdr_base(self):"
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_authored_hdr10plus_reopen_refused_by_an_older_server_rolls_back(self):"
