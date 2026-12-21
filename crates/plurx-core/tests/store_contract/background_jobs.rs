@@ -3188,7 +3188,7 @@ async fn extractions_of_a_retired_engine_are_cancelled_and_backfill_resumes() {
         assert_eq!(states(requests[0].request_id.clone()).await.0, "queued");
         assert_eq!(
             states(requests[1].request_id.clone()).await,
-            ("cancelled".into(), Some("pipeline_superseded".into())),
+            ("cancelled".into(), "pipeline_superseded".into()),
             "{backend}"
         );
         store.maintain_jobs(due).await.expect("queue upkeep");
