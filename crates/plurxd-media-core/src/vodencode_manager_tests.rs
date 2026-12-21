@@ -1546,6 +1546,22 @@ async fn encoded_vod_copies_a_native_44100_soundtrack_on_its_own_clock() {
     check_encoded_companion("aac", 44100, "mp4a.40.2", false).await;
 }
 
+#[test]
+fn an_issued_layout_proves_its_soundtrack_on_the_requests_own_deadline() {
+    use crate::transcode::VodCopyLayout;
+    let window = |layout: Option<&VodCopyLayout>| {
+        crate::vodencode::source_audio_probe_window(layout)
+    };
+    let fresh = std::time::Duration::from_secs(2);
+    assert_eq!(window(None), fresh);
+    assert_eq!(window(Some(&VodCopyLayout::PendingV1)), fresh);
+    assert_eq!(window(Some(&VodCopyLayout::PendingEncodedV1)), fresh);
+    assert_eq!(
+        window(Some(&VodCopyLayout::Muxed)),
+        crate::media_sessions::START_DEADLINE
+    );
+}
+
 #[tokio::test]
 async fn encoded_companion_preserves_48khz_aac() {
     check_encoded_companion("aac", 48000, "mp4a.40.2", false).await;
@@ -1942,6 +1958,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         clock_reporter: "dedicated-local-only-clock-tool".into(),
         scanner: String::new(),
     };
+    let window = std::time::Duration::from_secs(2);
     // The caller's deadline expires before the two-second foreground probe.
     // Its durable request must survive.
     let slow = std::future::pending();
@@ -1953,6 +1970,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
             &file,
             &version,
             contract.clone(),
+            window,
             slow
         )
     )
@@ -1973,6 +1991,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         &file,
         &version,
         contract.clone(),
+        window,
         bounded
     )
     .await
@@ -1994,6 +2013,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         &file,
         &version,
         contract.clone(),
+        window,
         forbidden(),
     )
     .await
@@ -2018,6 +2038,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         &file,
         &version,
         contract.clone(),
+        window,
         refused()
     )
     .await
@@ -2029,6 +2050,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         &file,
         "different-version",
         contract.clone(),
+        window,
         refused()
     )
     .await
@@ -2036,7 +2058,7 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
     let mut other = contract.clone();
     other.clock_reporter = "different clock".into();
     assert!(
-        foreground(&manager, store.as_ref(), &file, &version, other, refused())
+        foreground(&manager, store.as_ref(), &file, &version, other, window, refused())
             .await
             .is_none()
     );
@@ -2058,8 +2080,63 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
         store.as_ref(),
         &file,
         &version,
-        contract,
+        contract.clone(),
+        window,
         refused()
+    )
+    .await
+    .is_none());
+
+    // A proof this process made while starting answers every replay of the
+    // layout it sealed. Without it each replay raced the probe window again,
+    // and a loaded server refused a stream it had already issued.
+    let starter = TranscodeManager::new(
+        Arc::clone(&store),
+        base.path().join("starter"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
+    let census = crate::ffmpeg::held_source_audio_packets(
+        &std::fs::File::open(&source).expect("packet preparation fixture"),
+        1,
+        std::time::Duration::from_secs(60),
+        64 * 1024 * 1024,
+    )
+    .await
+    .expect("whole soundtrack census");
+    let started = foreground(
+        &starter,
+        store.as_ref(),
+        &file,
+        &version,
+        contract.clone(),
+        window,
+        async { Ok(census) },
+    )
+    .await
+    .expect("foreground proof");
+    let replayed = foreground(
+        &starter,
+        store.as_ref(),
+        &file,
+        &version,
+        contract.clone(),
+        window,
+        forbidden(),
+    )
+    .await
+    .expect("retained foreground proof");
+    assert_eq!(replayed.packets, started.packets);
+    assert_eq!(replayed.packets, found.packets);
+    // Another revision of the source proves itself.
+    assert!(foreground(
+        &starter,
+        store.as_ref(),
+        &file,
+        "different-version",
+        contract,
+        window,
+        refused(),
     )
     .await
     .is_none());
