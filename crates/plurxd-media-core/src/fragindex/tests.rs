@@ -2723,14 +2723,21 @@ fn an_hevc_pass_ends_with_its_source_tap_on_the_fd_after_its_identities() {
         .expect("an HEVC pass");
     let unix = transcode::HevcProofReader::NATIVE == transcode::HevcProofReader::SourceTap;
     assert_eq!(pass.source_tap, unix);
-    if unix {
-        let tap = transcode::hevc_source_tap_args(&format!("pipe:{}", source_tap_fd(1)));
-        assert_eq!(source_tap_fd(1), 4);
-        assert!(pass.args.ends_with(&tap), "{:?}", pass.args);
-        assert_eq!(pass.args.iter().filter(|arg| *arg == "-i").count(), 1);
-    }
     let identity = transcode::copy_index_pipe_args_with_input(&hevc, "/dev/fd/3", video);
-    assert!(pass.args.starts_with(&identity));
+    assert_eq!(pass.args, identity, "the tap is appended at the spawn");
+    assert_eq!(source_tap_fd(1), 4);
+    let url = format!("pipe:{}", source_tap_fd(1));
+    let spawned = with_source_tap(pass.args.clone(), &url);
+    let tap = transcode::hevc_source_tap_args(&url);
+    assert!(spawned.ends_with(&tap), "{spawned:?}");
+    assert_eq!(spawned.iter().filter(|arg| *arg == "-i").count(), 1);
+    let global = crate::producer_spawn::ExtraOutput::FFMPEG_GLOBAL_ARGS;
+    assert!(spawned
+        .iter()
+        .take(global.len())
+        .map(String::as_str)
+        .eq(global.iter().copied()));
+    assert!(spawned[global.len()..].starts_with(&identity));
 
     let mut avc = hevc_file(None, None);
     avc.video_codec = Some("h264".into());

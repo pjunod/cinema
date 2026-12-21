@@ -220,6 +220,48 @@ one extra-output transport in `producer_spawn`: Unix fds, and named pipes on
 Windows. That transport also lifts the one-identity limit. It must land
 before `Trace` is deleted.
 
+### The extra-output transport
+
+`producer_spawn::ExtraOutput` is that transport (Fable, 2026-12-19). The
+index pass gets the tap's URL, a `Descriptors` registration and an async
+reader from it on both platforms, and appends the tap's argv at the spawn
+(`fragindex::with_source_tap`), when the URL exists.
+
+- **Unix:** a pipe whose write end the child inherits at the fd after the
+  siblings' (`pipe:N`), as before.
+- **Windows:** a named pipe, `\\.\pipe\plurx-output-<pid>-<uuid>`. It
+  accepts one client, local only, that its owner may open (an owner-only
+  DACL: the daemon's account, or Administrators when it runs elevated), and
+  FFmpeg opens it as its output file
+  (`-y` skips the overwrite prompt, which would read the closed stdin, and
+  the existence check, which would open the pipe). `ConnectNamedPipe` is
+  issued before the spawn, so a child that writes and exits at once loses
+  nothing. The reader accepts the connection only from the spawned child
+  (`GetNamedPipeClientProcessId`). If the child exits without opening it,
+  seen through a duplicate of the child's own process handle, the read fails
+  as a transient tap failure instead of hanging.
+- **Launch policy:** nothing but the child may open the pipe: any open, even
+  a stat, takes its one instance. The manifest lists the child's pipes
+  (`DescriptorManifest::with_pipe_outputs`). The policy judges a pipe
+  argument (`source_lifetime::named_pipe_path`, anywhere in a `:`-separated
+  value that is not a URL) by that list alone, before any path check.
+
+Loopback TCP was rejected (no client identity), as were CRT descriptor
+inheritance (`lpReserved2`, which `Command` cannot set) and a temporary file
+(a second copy of the video).
+
+No fleet host or pull-request job runs Windows, and the mirror's
+pre-receive guard admits only the three reviewed GitHub workflows. The
+transport's tests run in the release workflow instead:
+`github-release.yml`'s `windows_tests_build` cross-builds `plurxd-media`'s
+library tests and `windows_tests` runs the `producer_spawn::` tests on
+windows-2022, in every dry run and release, as evidence and not a gate. A
+dry run can be dispatched on a branch, so the transport's evidence is a dry
+run of its own commit, and it lands with `NATIVE` unchanged. The second pull
+request adds `plurxd-media-core` and the fragindex HEVC tests to that list,
+flips `NATIVE` on Windows, and deletes `Trace`. It waits for main to build
+for Windows again: `plurxd-media-core` has not since 2026-12-08.
+
 Other readers of `trace_headers`:
 
 | Reader | Where | Retired by |

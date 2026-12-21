@@ -6412,7 +6412,7 @@ assert.equal(context.ACT_TIMER, null);
                         elif name == "desktop_qualification":
                             expected_gate += " && needs.resolve.outputs.mode == 'qualification'"
                         elif name != "resolve":
-                            self.assertIn(name, {"linux", "macos_source_parser", "macos_build", "macos", "windows", "windows_smoke", "desktop_metadata"})
+                            self.assertIn(name, {"linux", "macos_source_parser", "macos_build", "macos", "windows", "windows_smoke", "windows_tests_build", "windows_tests", "desktop_metadata"})
                             expected_gate += " && needs.resolve.outputs.mode != 'qualification'"
                     self.assertEqual([expected_gate], conditions, f"{path}:{name}")
                     if path == ".github/workflows/github-release.yml" and name == "desktop_qualification":
@@ -6444,6 +6444,32 @@ assert.equal(context.ACT_TIMER, null);
                         ):
                             self.assertNotIn(builder, block, f"{path}:{name} writes and runs {builder}")
                 self.assertLessEqual(len(writers), 1, f"{path} has several writing jobs")
+
+    def test_github_release_runs_windows_library_tests_as_evidence(self):
+        # Nothing else runs Windows-only code before it ships, and
+        # windows_smoke checks only --version. Dry runs and releases
+        # cross-build a reviewed, fixed set of library tests and run them on
+        # Windows; no dispatch input selects them. Publication needs no
+        # Windows test result, so no job waits on them.
+        path = ".github/workflows/github-release.yml"
+        jobs = workflow_job_blocks(path)
+        build = jobs["windows_tests_build"]
+        run = jobs["windows_tests"]
+        self.assertIn("    needs: resolve\n", build)
+        self.assertIn("    runs-on: ubuntu-24.04\n", build)
+        self.assertIn("      WINDOWS_TEST_PACKAGES: plurxd-media\n", build)
+        self.assertIn("COMMIT: ${{ needs.resolve.outputs.commit }}", build)
+        self.assertIn("uses: ./.github/actions/windows-cross", build)
+        self.assertIn("cargo xwin test --no-run --lib --locked --target x86_64-pc-windows-msvc", build)
+        self.assertIn("    needs: [resolve, windows_tests_build]\n", run)
+        self.assertIn("    runs-on: windows-2022\n", run)
+        self.assertIn('      WINDOWS_TEST_FILTER: "producer_spawn::"\n', run)
+        self.assertIn("if ($failed) { throw", run)
+        for name, block in jobs.items():
+            needs = re.search(r"(?m)^    needs: \[?([^\]\n]+)\]?$", block)
+            if needs and name != "windows_tests":
+                self.assertNotIn("windows_tests", needs.group(1).split(", "), name)
+        self.assertNotIn("inputs.", build + run)
 
     def test_github_release_packages_what_the_workflow_publishes(self):
         workflow = read(".github/workflows/github-release.yml")

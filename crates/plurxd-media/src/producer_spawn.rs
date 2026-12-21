@@ -15,6 +15,9 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 
+mod extra_output;
+pub use extra_output::{ExtraOutput, ExtraOutputReader};
+
 #[derive(Clone, Copy)]
 pub enum ChildStdio<'a> {
     Null,
@@ -77,9 +80,22 @@ pub struct Descriptors {
     cwd_target: Option<i32>,
     #[cfg(windows)]
     handoffs: Vec<WindowsPathHandoff>,
+    /// The named pipes of this child's [`ExtraOutput`]s.
+    #[cfg(windows)]
+    pipe_outputs: Vec<String>,
 }
 
 impl Descriptors {
+    /// Give the child `output`: its write end at the output's descriptor on
+    /// Unix, its pipe registered as the child's own on Windows.
+    pub fn with_extra_output(mut self, output: &ExtraOutput) -> Self {
+        #[cfg(unix)]
+        self.inherited.push(output.inherited());
+        #[cfg(windows)]
+        self.pipe_outputs.push(output.url().to_owned());
+        self
+    }
+
     #[cfg(unix)]
     pub fn from_raw_fds(
         source: Option<std::os::fd::RawFd>,
@@ -271,9 +287,14 @@ impl Descriptors {
         let cwd = self.effective_cwd();
         #[cfg(not(unix))]
         let cwd = None;
-        let manifest = Arc::new(DescriptorManifest::new_with_profile(
-            inherited, facts, cwd, profile,
-        )?);
+        #[cfg(unix)]
+        let pipe_outputs = Vec::new();
+        #[cfg(windows)]
+        let pipe_outputs = self.pipe_outputs.clone();
+        let manifest = Arc::new(
+            DescriptorManifest::new_with_profile(inherited, facts, cwd, profile)?
+                .with_pipe_outputs(pipe_outputs)?,
+        );
         Self::install(&manifest, command);
         Ok(manifest)
     }
@@ -622,6 +643,24 @@ mod tests {
                 std::io::stdout().flush().expect("flush child pid");
                 std::thread::sleep(std::time::Duration::from_secs(300));
             }
+            Ok("extra-output") => {
+                // The URL is the last argument, where the launch policy saw it.
+                let url = std::env::args().next_back().expect("extra output url");
+                // As FFmpeg opens it, creating it if absent: `pipe:N` is
+                // descriptor N, anything else a file path. No truncate:
+                // std emulates it on Windows with calls a pipe refuses.
+                let path = match url.strip_prefix("pipe:") {
+                    Some(fd) => format!("/dev/fd/{fd}"),
+                    None => url,
+                };
+                let mut output = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(path)
+                    .expect("open the extra output");
+                output.write_all(EXTRA_OUTPUT_BYTES).expect("extra output");
+            }
             #[cfg(unix)]
             Ok("low-fd-harness") => run_low_fd_harness(),
             _ => {}
@@ -779,6 +818,121 @@ mod tests {
         let (stdout, stderr) = output(spawned).await;
         assert!(stdout.contains("stdout-owned"));
         assert!(stderr.contains("stderr-owned"));
+    }
+
+    const EXTRA_OUTPUT_BYTES: &[u8] = b"extra-output-bytes";
+
+    /// The child of `mode`, given `output` by [`Descriptors::with_extra_output`]
+    /// and its URL as its last argument, so the launch policy judges it as it
+    /// judges FFmpeg's (libtest takes it as a filter that matches nothing).
+    fn extra_output_spawn(mode: &str, output: &ExtraOutput) -> Spawned {
+        let cache = tempfile::tempdir().expect("runtime cache");
+        let mut args = child(mode);
+        args.pop();
+        args.push(output.url().to_owned());
+        spawn(
+            &std::env::current_exe().expect("test executable"),
+            &args,
+            SpawnOptions {
+                runtime_cache: cache.path(),
+                progress: Progress::None,
+                descriptors: Descriptors::default().with_extra_output(output),
+                env: &[("PLURX_PRODUCER_CHILD_MODE", OsStr::new(mode))],
+                work: crate::process_control::ChildWork::background("producer test"),
+            },
+        )
+        .expect("spawn child")
+    }
+
+    /// The child writes its extra output and exits; the reader gets every
+    /// byte and then EOF, with no copy of the write end left in the parent.
+    #[tokio::test]
+    async fn an_extra_output_carries_the_childs_bytes_to_its_eof() {
+        let output = ExtraOutput::create(6).expect("extra output");
+        if cfg!(unix) {
+            assert_eq!(output.url(), "pipe:6");
+        } else {
+            assert!(
+                plurx_core::process::source_lifetime::named_pipe_path(output.url()),
+                "{}",
+                output.url()
+            );
+        }
+        let mut spawned = extra_output_spawn("extra-output", &output);
+        let mut reader = output
+            .into_reader(&spawned.child)
+            .expect("extra output reader");
+        let mut bytes = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            reader.read_to_end(&mut bytes),
+        )
+        .await
+        .expect("the reader ends with the child")
+        .expect("read the extra output");
+        assert_eq!(bytes, EXTRA_OUTPUT_BYTES);
+        assert!(spawned.child.wait().await.expect("wait").success());
+    }
+
+    /// A child that exits without opening its extra output ends the read
+    /// instead of leaving it waiting: EOF on Unix, where the child's copy of
+    /// the write end closes; an error on Windows, where nobody connected.
+    #[tokio::test]
+    async fn a_child_that_never_opens_its_extra_output_ends_the_read() {
+        let output = ExtraOutput::create(6).expect("extra output");
+        let mut spawned = extra_output_spawn("pipes", &output);
+        let mut reader = output
+            .into_reader(&spawned.child)
+            .expect("extra output reader");
+        let mut bytes = Vec::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            reader.read_to_end(&mut bytes),
+        )
+        .await
+        .expect("the read ends when the child exits");
+        if cfg!(unix) {
+            assert_eq!(read.expect("EOF"), 0);
+        } else {
+            assert_eq!(
+                read.expect_err("nobody opened the pipe").kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        }
+        assert!(spawned.child.wait().await.expect("wait").success());
+    }
+
+    /// The pipe takes one client, and the reader accepts it only from the
+    /// child it was made for: another local process that opens it first is
+    /// refused, and the child cannot have it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_named_pipe_opened_by_another_process_is_refused() {
+        let output = ExtraOutput::create(6).expect("extra output");
+        let mut intruder = std::fs::OpenOptions::new()
+            .write(true)
+            .open(output.url())
+            .expect("connect before the child");
+        intruder
+            .write_all(b"not the child")
+            .expect("intruder write");
+        let mut spawned = holding_spawn();
+        let pid = child_pid(&mut spawned.stdout).await;
+        let mut reader = output
+            .into_reader(&spawned.child)
+            .expect("extra output reader");
+        let mut bytes = Vec::new();
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            reader.read_to_end(&mut bytes),
+        )
+        .await
+        .expect("the refusal is prompt")
+        .expect_err("another process's connection is refused");
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(bytes.is_empty());
+        drop(spawned);
+        wait_until_reaped(pid).await;
     }
 
     #[tokio::test]
