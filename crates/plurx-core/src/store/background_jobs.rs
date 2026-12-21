@@ -4091,12 +4091,23 @@ pub trait BackgroundJobStore: Send + Sync {
         generation: &super::hdr10plus_generated::Hdr10PlusGeneration,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+    /// Graft the levels record and record the title's active-area outcome
+    /// (the `dv_active_area` row), then complete the job, atomically under
+    /// its running fence; `false` when the fence or the source moved.
     async fn publish_dv_levels_job(
         &self,
         token: JobToken,
         record: &crate::scan::dv_levels::DvLevelsRecord,
+        active_area: &crate::scan::dv_active_area::StoredOutcome,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+    /// The active-area outcome recorded for the file's current source;
+    /// `None` (a miss) when there is none or it was read from an earlier
+    /// size or mtime.
+    async fn dv_active_area(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<crate::scan::dv_active_area::StoredOutcome>, StoreError>;
     async fn active_audio_equivalence_job(
         &self,
         dedupe_key: &str,
@@ -5716,9 +5727,16 @@ LIMIT 1
         &self,
         token: JobToken,
         record: &crate::scan::dv_levels::DvLevelsRecord,
+        active_area: &crate::scan::dv_active_area::StoredOutcome,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        super::dv_levels_jobs::publish(self, token, record, now_ms).await
+        super::dv_levels_jobs::publish(self, token, record, active_area, now_ms).await
+    }
+    async fn dv_active_area(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<crate::scan::dv_active_area::StoredOutcome>, StoreError> {
+        super::dv_active_area::outcome(self, file_id).await
     }
     async fn active_hdr10plus_generation_job(
         &self,

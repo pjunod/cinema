@@ -580,7 +580,7 @@ function resourceReservationsRow(owner){
     plan?["Planning work",`${resourcePlural(plan.metadata_owners,"metadata owner")} · ${resourcePlural(plan.native_roles_held,"native role")} held · ${resourcePlural(plan.original_tasks_pending,"original task")} pending · ${resourcePlural(plan.cleanup_requested,"cleanup request")}${plan.uncertain_native_owners===0?"":` · <span class="system-warn">${resourcePlural(plan.uncertain_native_owners,"uncertain native owner")}</span>`}`]
       :plan===null?["Planning work","Unavailable; no empty inventory is implied"]:null,
     Array.isArray(cleanup)&&!cleanup.length?["Copy cleanup","None held"]:null,
-    ["Startup custody",custody===true?'<span class="system-warn">Unreconciled</span> · held, and blocks competing startup work':custody===false?"Nothing unreconciled":"Unknown"],
+    ["Startup custody",custody===true?'<span class="system-warn">Unreconciled</span> · held and charged; only that job’s resources are withheld, everything else serves':custody===false?"Nothing unreconciled":"Unknown"],
     ["Service history",history?`${resourcePlural(history.classes,"class","classes")} · ${resourceCount(history.recent_classes)===null?resourceUnknown():esc(history.recent_classes)} recent · ${history.storage?esc(history.storage):resourceUnknown()}`:"Unknown"],
     latest?["Latest sample",latestText]:history?["Latest sample","None recorded"]:null,
   ]);

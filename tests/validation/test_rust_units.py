@@ -836,16 +836,49 @@ class CompileWorkflowContractTests(unittest.TestCase):
         # plurx-cluster-check is excluded from the lane, so its validation features are not.
         self.assertIn("plurx-cluster-check", self.config.excluded)
         self.assertNotIn("cluster-validation", on["plurx-core"])
-        self.assertEqual(ru.devcheck_features(crates, ["plurx-core", "plurxd-media-core", "plurxd-media"],
-                                              self.config.excluded),
+        self.assertEqual(ru.devcheck_features(crates, ["plurx-core", "plurxd-media-core"], self.config.excluded),
                          ["plurx-core/fixtures", "plurx-core/hiqlite-store", "plurx-core/scratch-fault-injection",
+                          "plurxd-admission/cluster", "plurxd-admission/test-support",
+                          "plurxd-base/cluster", "plurxd-base/test-support",
+                          "plurxd-cluster/cluster", "plurxd-cluster/test-support",
                           "plurxd-media-core/cluster", "plurxd-media-core/test-support",
-                          "plurxd-media/test-support"])
+                          "plurxd-media/test-support",
+                          "plurxd-playback/cluster", "plurxd-playback/test-support",
+                          "plurxd-telemetry/cluster", "plurxd-telemetry/test-support"])
+        # A crate with no cluster feature forwards nothing to plurx-core, so its direct
+        # member dependencies get the lane's features by name, or its tests would build
+        # plurx-core without hiqlite-store.
+        for crate in ("plurxd-media", "plurx-support", "plurx-compat-plex"):
+            self.assertNotIn("cluster", crates[crate].features, crate)
+            self.assertTrue({"plurx-core/hiqlite-store", "plurx-core/fixtures"}
+                            <= set(ru.devcheck_features(crates, [crate], self.config.excluded)), crate)
         out = io.StringIO()
         with mock.patch("sys.stdout", out):
-            self.assertEqual(ru.main(["devcheck-features", "--crates", "plurxd-http plurxd"]), 0)
+            self.assertEqual(ru.main(["devcheck-features", "--crates", "plurx-support"]), 0)
         self.assertEqual(out.getvalue().split(),
-                         ["plurxd-http/cluster", "plurxd-http/test-support", "plurxd/cluster"])
+                         ["plurx-core/fixtures", "plurx-core/hiqlite-store", "plurx-core/scratch-fault-injection"])
+
+    def test_a_targeted_check_names_direct_member_dependencies_by_key(self):
+        def crate(name, features=None, aliases=None, deps=None):
+            made = ru.Crate(name, f"crates/{name}")
+            made.features, made.aliases = features or {}, aliases or {}
+            for kind, members in (deps or {}).items():
+                made.deps[kind] = set(members)
+            return made
+        crates = {
+            "plurxd": crate("plurxd", {"cluster": ["core/store"]}, {"core": "plurx-core"},
+                            {"normal": ["plurx-core"]}),
+            "plurx-core": crate("plurx-core", {"store": []}),
+            "leaf": crate("leaf", {"testing": []}, {"core-renamed": "plurx-core", "gen": "codegen"},
+                          {"dev": ["plurx-core"], "build": ["codegen"]}),
+            "codegen": crate("codegen", {"store": []}, deps={"normal": []}),
+            "top": crate("top", aliases={"leaf": "leaf"}, deps={"normal": ["leaf"]}),
+        }
+        crates["codegen"].requests = set()
+        # The lane turns on plurx-core/store; leaf reaches plurx-core by its renamed key,
+        # its build-dependency is left alone, and top names only its direct member.
+        self.assertEqual(ru.devcheck_features(crates, ["leaf"], ()), ["core-renamed/store"])
+        self.assertEqual(ru.devcheck_features(crates, ["top"], ()), [])
 
     def test_the_feature_walk_follows_member_features_only(self):
         def crate(name, features, aliases=None):

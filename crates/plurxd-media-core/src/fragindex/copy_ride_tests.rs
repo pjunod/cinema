@@ -171,7 +171,36 @@ async fn the_pass_builds_the_same_index_with_and_without_the_copy_ride() {
             "{kind}: every HEVC row is inspected, no other row is"
         );
         assert_eq!(ride.rows.inspection.is_some(), kind != "h264");
+        if let Some(inspection) = &ride.rows.inspection {
+            assert_eq!(
+                *inspection,
+                played_inspection(&file),
+                "{kind}: the ride and the live copy read one configuration"
+            );
+        }
     }
+}
+
+/// What the live copy's own tap reader makes of the whole of `file`. A stored
+/// ride is compared with a playing copy by this digest, so a ride that read
+/// its evidence any other way would never match one.
+fn played_inspection(file: &MediaFile) -> plurx_core::hevc_configuration::RangeInspection {
+    let out = std::process::Command::new(plurx_core::testfixtures::ffmpeg())
+        .args(["-v", "error", "-i"])
+        .arg(&file.path)
+        .args(transcode::hevc_source_tap_args("pipe:1"))
+        .output()
+        .expect("the source tap");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut tap =
+        plurx_core::hevc_configuration::RangeTap::for_copy(VIDEO.promotes_parameter_sets());
+    tap.feed(&out.stdout, usize::MAX, |_| {})
+        .expect("a whole tap");
+    tap.finish_range().expect("a range inspection")
 }
 
 /// The ride's clock output follows the index outputs and nothing else in
@@ -185,10 +214,8 @@ async fn the_copy_ride_appends_one_output_and_leaves_the_hashed_argv_alone() {
     let input = file.path.to_string_lossy().into_owned();
     let pass = index_pass(&file, VIDEO, Some(&input), expectation, None).expect("a pass");
     let hashed = transcode::copy_index_pipe_args_with_input(&file, &input, VIDEO);
-    let mut expected = hashed.clone();
-    if pass.source_tap {
-        expected.extend(transcode::hevc_source_tap_args("pipe:4"));
-    }
+    // The source tap joins both at the spawn, after every output here.
+    let expected = hashed.clone();
     assert_eq!(pass.args, expected);
     assert!(source_tap_fd(MAX_PASS_OUTPUTS) < crate::copy_ride_along::CLOCK_FD);
 
@@ -200,12 +227,9 @@ async fn the_copy_ride_appends_one_output_and_leaves_the_hashed_argv_alone() {
         "the hashed argv, whole and first"
     );
     let appended = &riding[expected.len()..];
-    assert_eq!(
-        riding
-            .iter()
-            .filter(|arg| arg.contains("trace_headers"))
-            .count(),
-        usize::from(pass.source_tap)
+    assert!(
+        !riding.iter().any(|arg| arg.contains("trace_headers")),
+        "the ride's HEVC evidence is the pass's own source tap"
     );
     assert_eq!(appended, &ride.args(&file)[..]);
     assert_eq!(appended.last().map(String::as_str), Some("pipe:9"));

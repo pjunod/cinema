@@ -13,6 +13,8 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class Server(
+    /** Additive capability-document features the server reads; absent on an older one. */
+    val capability_features: List<String> = emptyList(),
     val decoder_compaction_contract: String? = null,
     val setup_required: Boolean = false,
     val name: String? = null,

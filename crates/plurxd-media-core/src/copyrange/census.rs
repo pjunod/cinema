@@ -96,7 +96,7 @@ impl CopyClockCensus {
 /// first_dts + (canonical_dts - canonical_title_start - av_dts) / timescale
 ///           + av_start - format_start
 /// ```
-fn project_media_origin_ms(
+pub(crate) fn project_media_origin_ms(
     first_dts: SourceTimestamp,
     format_start: Option<SourceTimestamp>,
     canonical_dts: u64,

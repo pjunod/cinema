@@ -75,6 +75,8 @@ object Session {
     @Volatile var autoAbr: Boolean = false
     @Volatile var displayAwareAutoProtocol: String? = null
     @Volatile var decoderCompactionContract: String? = null
+    /** `capability_features` of the signed-in server ([tv.plurx.app.data.claimableDecoderLimits]). */
+    @Volatile var capabilityFeatures: List<String> = emptyList()
 
     private val nodeLock = Any()
     private var mediaFailoverOrigins: List<String> = emptyList()

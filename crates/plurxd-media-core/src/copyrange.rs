@@ -9,6 +9,9 @@ pub(crate) const SOURCE_TAP_URL: &str = "pipe:8";
 mod census;
 #[cfg(unix)]
 pub(crate) mod truehd;
+/// The copy clock's projection, for tests that tie another timeline to it.
+#[cfg(all(test, unix))]
+pub(crate) use census::project_media_origin_ms;
 #[cfg(unix)]
 pub(crate) use census::{head_origin, run_source_census, CopyClockCensus};
 #[cfg(unix)]

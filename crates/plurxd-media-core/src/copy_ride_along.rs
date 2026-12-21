@@ -11,7 +11,7 @@
 //! What it adds to the pass, and nothing else:
 //!
 //! - **One output.** The packet-clock block the copy engine uses
-//!   (`transcode::copy_ride_clock_output_args`) is appended after the index
+//!   (`transcode::copy_packet_clock_output_args`) is appended after the index
 //!   outputs, on inherited descriptor 9. It is never inside
 //!   `copy_index_pipe_args*`, so no cluster cache key changes, and the pass
 //!   takes no global option: `-copyts` would move every other output of the
@@ -35,7 +35,7 @@
 //!
 //! The ride has no task of its own beyond the clock reader. Its state is fed
 //! in place by the three readers the pass already runs (the lead output, the
-//! header trace on stderr, the clock), each doing a few microseconds of
+//! HEVC source tap, the clock), each doing a few microseconds of
 //! pairing under one lock. It can only ever add an answer: the clock reader
 //! drains descriptor 9 to the end of the file whatever happens, so FFmpeg
 //! never waits on it, and anything the engine would not accept, or more
@@ -310,7 +310,7 @@ impl CopyRidePlan {
 
     /// The clock output's argv, to follow the pass's index outputs.
     pub fn args(&self, file: &MediaFile) -> Vec<String> {
-        plurx_core::transcode::copy_ride_clock_output_args(
+        plurx_core::transcode::copy_packet_clock_output_args(
             file,
             self.video,
             &format!("pipe:{CLOCK_FD}"),
@@ -412,13 +412,13 @@ impl CopyRideMeter {
 pub struct CopyRideTap(Arc<RideShared>);
 
 impl CopyRideTap {
-    /// One packet the header trace closed.
-    pub fn packet(&self, packet: PacketInspection) {
+    /// One packet the HEVC source tap's scan inspected.
+    pub fn inspection(&self, packet: PacketInspection) {
         self.0.feed(|observer| observer.packet(packet));
     }
-    /// The header trace reached the end of the child's stderr.
-    pub fn trace_end(&self, end: Result<RangeInspection, String>) {
-        self.0.feed(|observer| observer.trace_end(end));
+    /// The source tap ended: its whole range, or why it gave none.
+    pub fn inspections_end(&self, end: Result<RangeInspection, String>) {
+        self.0.feed(|observer| observer.inspections_end(end));
     }
 }
 
@@ -607,7 +607,7 @@ struct HeldFragment {
 
 /// The canonical-only observer: the engine's observed mux without the AV
 /// half and without a parser of its own. Fragments arrive parsed from the
-/// lead reader, packets from the clock, inspections from the header trace;
+/// lead reader, packets from the clock, inspections from the source tap;
 /// each fragment is paired, checked, inspected and measured by the engine's
 /// own functions as soon as its packets are all here.
 struct CanonicalObserver {
@@ -637,7 +637,7 @@ struct CanonicalObserver {
     row_inspections: Vec<CopyRowInspection>,
     lead_eof: bool,
     clock_eof: bool,
-    trace_eof: bool,
+    inspections_eof: bool,
 }
 
 /// What the first canonical fragment establishes for the rest of the title.
@@ -683,7 +683,7 @@ impl CanonicalObserver {
             row_inspections: Vec::new(),
             lead_eof: false,
             clock_eof: false,
-            trace_eof: false,
+            inspections_eof: false,
         }
     }
 
@@ -781,7 +781,7 @@ impl CanonicalObserver {
     }
 
     fn packet(&mut self, packet: PacketInspection) -> Result<(), String> {
-        if self.trace_eof {
+        if self.inspections_eof {
             return Err("copy_observation_closed".into());
         }
         if self.inspect_hevc {
@@ -793,8 +793,8 @@ impl CanonicalObserver {
         self.measure()
     }
 
-    fn trace_end(&mut self, end: Result<RangeInspection, String>) -> Result<(), String> {
-        self.trace_eof = true;
+    fn inspections_end(&mut self, end: Result<RangeInspection, String>) -> Result<(), String> {
+        self.inspections_eof = true;
         if self.inspect_hevc {
             self.inspection = Some(end.map_err(|_| "copy_hevc_inspection_failed".to_owned())?);
         }
@@ -936,7 +936,7 @@ impl CanonicalObserver {
 
     /// The whole-title observation, or why this read is not one.
     fn finish(mut self) -> Result<AnalysisCopyRows, String> {
-        if !self.lead_eof || !self.clock_eof || (self.inspect_hevc && !self.trace_eof) {
+        if !self.lead_eof || !self.clock_eof || (self.inspect_hevc && !self.inspections_eof) {
             return Err("copy_output_incomplete".into());
         }
         self.measure()?;

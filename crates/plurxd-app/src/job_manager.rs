@@ -10103,11 +10103,21 @@ impl JobManager {
                 });
             }
         };
-        if !matches!(census, crate::hevc_census::IndexCensus::Ready) {
-            return Err(AnalysisResolutionError::Retry {
-                code: "hevc_census_pending",
-                charge_attempt: matches!(census, crate::hevc_census::IndexCensus::Failed),
-            });
+        match census {
+            crate::hevc_census::IndexCensus::Ready => {}
+            // Another owner is measuring this revision: a wait, not an attempt.
+            crate::hevc_census::IndexCensus::Deferred => {
+                return Err(AnalysisResolutionError::Retry {
+                    code: "hevc_census_pending",
+                    charge_attempt: false,
+                });
+            }
+            crate::hevc_census::IndexCensus::Failed(cause) => {
+                return Err(AnalysisResolutionError::Retry {
+                    code: cause.code(),
+                    charge_attempt: true,
+                });
+            }
         }
         if request.video_identity == HEVC_CENSUS_ANALYSIS_IDENTITY
             && request.target_node_id != node_id
