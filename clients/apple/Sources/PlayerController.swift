@@ -744,8 +744,7 @@ final class PlayerController: ObservableObject {
     @Published private(set) var playbackControlSummary: String?
 
     private var baseMs = 0
-    /// `baseMs` came from the server (`media_origin_ms`) or is a whole-title
-    /// zero, not the start-seconds or requested-start fallback.
+    /// The item is on a proved source clock, as required by the Level 5 hint.
     private var baseMsExact = true
     private var itemId = 0
     private var fileId = 0
@@ -4899,7 +4898,7 @@ final class PlayerController: ObservableObject {
             usesDirectTimeline = isVOD
             if knownDurationMs <= 0 { knownDurationMs = hls.durationMs ?? 0 }
             nextBaseMs = Self.sessionMediaOriginMs(hls, requestedStartMs: startMs)
-            nextBaseExact = Self.sessionMediaOriginIsExact(vod: hls.vod == true, mediaOriginMs: hls.mediaOriginMs)
+            nextBaseExact = Self.sessionMediaOriginIsExact(hls)
             if isVOD {
                 if startMs > 0 { seekAfterAttach = startMs }
                 #if os(tvOS)
@@ -9574,20 +9573,13 @@ final class PlayerController: ObservableObject {
         )
     }
 
-    /// The same rule over a raw origin rather than an `HlsStart`.
-    ///
-    /// A prepared successor arrives as four fields on a control action, not as
-    /// a create response, and it still has to be aligned by exactly the
-    /// arithmetic a created session is. Generalising rather than writing a
-    /// second copy is the whole point: two alignment implementations that
-    /// disagree produce a handoff that lands a few hundred milliseconds off
-    /// and looks like a stutter nobody can attribute.
-    /// Whether `sessionMediaOriginMs` is exact: a whole-title zero or the
-    /// server's integer origin, not the start-seconds or requested-start echo.
-    nonisolated static func sessionMediaOriginIsExact(vod: Bool, mediaOriginMs: Int?) -> Bool {
-        vod || mediaOriginMs != nil
+    /// Local create publishes a numeric origin even when the probe falls
+    /// back to the requested position. Whole-title VOD proves source zero.
+    nonisolated static func sessionMediaOriginIsExact(_ hls: HlsStart) -> Bool {
+        hls.vod == true
     }
 
+    /// Use the same alignment for a create response and a prepared successor.
     nonisolated static func sessionMediaOriginMs(
         vod: Bool,
         mediaOriginMs: Int?,
@@ -11973,7 +11965,8 @@ extension PlayerController: PreparedSuccessorHost {
         sessionId = action.sessionId
         autoActiveCandidateId = action.effectiveSelection.candidateId
         baseMs = action.mediaOriginMs
-        baseMsExact = true
+        // The prepare action can carry the requested resume point.
+        baseMsExact = false
         progressiveCaptions.mediaChanged()
         isVOD = stagedFilmLocalVOD
         usesDirectTimeline = stagedFilmLocalVOD

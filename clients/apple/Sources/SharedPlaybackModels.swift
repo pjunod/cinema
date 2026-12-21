@@ -144,13 +144,13 @@ struct SharedPlaybackTimeline: Equatable {
     static let capability = "hls-bounded-range-v1"
     let mediaOriginMs: Int
     let wholeTitle: Bool
-    /// The origin is a whole-title zero or B's integer `media_origin_ms`,
-    /// not the start-seconds or requested-start fallback.
+    /// B's authenticated bounded Start reports the origin committed by the
+    /// Source muxer. Whole-title VOD proves source zero.
     let originExact: Bool
 
     init(vod: Bool?, mediaOriginMs: Int?, startSeconds: Double?, requestedStartMs: Int) {
         wholeTitle = vod == true && (mediaOriginMs ?? 0) == 0
-        originExact = PlayerController.sessionMediaOriginIsExact(vod: wholeTitle, mediaOriginMs: mediaOriginMs)
+        originExact = wholeTitle || mediaOriginMs != nil
         self.mediaOriginMs = PlayerController.sessionMediaOriginMs(
             vod: wholeTitle, mediaOriginMs: mediaOriginMs, startSeconds: startSeconds,
             requestedStartMs: requestedStartMs)

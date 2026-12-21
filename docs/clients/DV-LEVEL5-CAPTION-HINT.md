@@ -403,10 +403,12 @@ bind. A typed `404` is cached per file for the player and not asked again.
 The client accepts a body up to the server's 256 KiB stored limit plus
 32 KiB for the generation and envelope.
 
-A hint is offered only when the item's media origin is server-exact: a
-direct or whole-title VOD session (origin 0), or B's integer
-`media_origin_ms`. A session whose origin falls back to `start_seconds` or
-the requested start gets no hint; its captions still use that origin.
+A hint needs a proved mapping from item time to source time. Direct play
+and whole-title VOD start at source zero. In shared bounded playback, B
+reports the origin committed by the Source muxer. Local rolling and prepared
+responses can carry a requested start as their numeric `media_origin_ms`.
+Those sessions use the luma detector for caption placement and keep using
+the reported origin to align their cues.
 
 ### 6.5 Diagnostics and settings
 
@@ -494,5 +496,5 @@ was away, for review:
 |---|---|
 | D1 | §6.3: distrust lasts for the player's life per (file, generation) in the timeline cache, not per player item |
 | D2 | §6.3: the band contradiction is a leaky 75% window over the last 0.5 s of readable claimed-bar frames, not a contiguous 0.5 s; confirmation stays contiguous |
-| D3 | §6.4: a hint only with a server-exact media origin (direct, whole-title VOD, or `media_origin_ms`) |
+| D3 | §6.4: a hint only with a proved media origin (direct, whole-title VOD, or Shared Source's committed mux origin) |
 

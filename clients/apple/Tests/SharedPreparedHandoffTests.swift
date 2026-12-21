@@ -272,7 +272,6 @@ final class SharedPreparedHandoffTests: XCTestCase {
         XCTAssertFalse(echoed.originExact)
         XCTAssertTrue(SharedPlaybackTimeline(vod: false, mediaOriginMs: 600_000, startSeconds: 600.4, requestedStartMs: 600_000).originExact)
         XCTAssertTrue(SharedPlaybackTimeline(vod: true, mediaOriginMs: nil, startSeconds: 0, requestedStartMs: 0).originExact)
-        XCTAssertFalse(PlayerController.sessionMediaOriginIsExact(vod: false, mediaOriginMs: nil))
     }
 
     func testRefusedSharedBurnRemovalCannotSelectPublishedCaptions() async throws {
