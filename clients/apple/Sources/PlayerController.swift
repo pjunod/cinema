@@ -84,6 +84,15 @@ final class PlayerController: ObservableObject {
         case .transcode:
             guard !forceCompatibilityTranscode else { return }
             forceCompatibilityTranscode = true
+            // The standing Auto candidate may name the bytes this device just
+            // refused. `autoCatalog` drops the copy routes from here on; the
+            // withdrawn candidate leaves the encoded route to the server.
+            if autoDesiredCandidate?.route != "encode" {
+                autoDesiredCandidate = nil
+                autoPreparing = false
+                autoUpgradeSinceMs = nil
+            }
+            autoBoundaryReplan.clear()
         }
         recipeRevision.change()
     }
@@ -367,6 +376,14 @@ final class PlayerController: ObservableObject {
     /// Immutable facts used to obtain `decision`; every session opened by this
     /// controller repeats them even if another screen probes in the meantime.
     private var autoDesiredCandidate: QualityCandidate?
+    /// The Auto candidates this playback may still choose and name. Every
+    /// reader of the catalog goes through here, so a compatibility transcode
+    /// narrows them all at once (`autoCandidatesFor`).
+    private var autoCatalog: [QualityCandidate]? {
+        decision?.qualityCandidates.map {
+            autoCandidatesFor($0, compatibilityTranscode: forceCompatibilityTranscode)
+        }
+    }
     private var autoActiveCandidateId: String?
     private var autoRouteProtocol: String?
     private var autoNextTickMs = 0
@@ -1085,7 +1102,7 @@ final class PlayerController: ObservableObject {
         let enabled = model?.displayAwareAuto == true && model?.autoAbr == true &&
             model?.displayAwareAutoProtocol == "route-v1" && decision?.displayAwareAutoProtocol == "route-v1" &&
             autoRouteProtocol == "route-v1" && selectedHeight == nil && !selectedQualityIsOriginal
-        let current = enabled ? measuredCostCatalog(decision?.qualityCandidates ?? []).first(where: {
+        let current = enabled ? measuredCostCatalog(autoCatalog ?? []).first(where: {
             $0.hasValidIdentity && $0.id == owner.candidate
         }) : nil
         let cost = current.flatMap { autoDownsideCostBps($0, sample: sample, sessionId: owner.session, nowMs: now) }
@@ -1205,7 +1222,7 @@ final class PlayerController: ObservableObject {
     }
 
     private func reportAutoRecoveryCause(_ cause: AutoRecoveryCause) {
-        guard let sessionId, let current = decision?.qualityCandidates?.first(where: {
+        guard let sessionId, let current = autoCatalog?.first(where: {
             $0.hasValidIdentity && $0.id == autoActiveCandidateId
         }) else { return }
         postClientLog(AppleCandidateRecoveryLog(session_id: sessionId, candidate_recovery: .init(
@@ -1687,7 +1704,7 @@ final class PlayerController: ObservableObject {
     var audioTracks: [AudioTrack] { decision?.audio ?? [] }
     var qualityRungs: [QualityRung] {
         guard decision?.displayAwareAutoProtocol == "route-v1", autoRouteProtocol == "route-v1",
-              let candidates = decision?.qualityCandidates else { return decision?.ladder ?? [] }
+              let candidates = autoCatalog else { return decision?.ladder ?? [] }
         return manualCatalogHeights(candidates).map { QualityRung(height: $0, totalKbps: 0, peakKbps: 0) }
     }
     var activeMarker: Marker? {
@@ -1717,7 +1734,7 @@ final class PlayerController: ObservableObject {
             fallbackMode: decision.map(Self.playbackMode) ?? "transcode",
             cachedTranscode: isCachedTranscode, pgsOverlay: pgsOverlayIsActive,
             activeCandidateId: autoActiveCandidateId,
-            candidates: autoRouteProtocol == "route-v1" ? decision?.qualityCandidates : nil,
+            candidates: autoRouteProtocol == "route-v1" ? autoCatalog : nil,
             sessionHeight: sessionHeight, isDirectPlayback: isDirectPlayback)
     }
 
@@ -3829,7 +3846,7 @@ final class PlayerController: ObservableObject {
             autoRouteProtocol = fresh.decision.displayAwareAutoProtocol
             autoDesiredCandidate = quality == .auto && model.displayAwareAuto &&
                 model.displayAwareAutoProtocol == "route-v1" && autoRouteProtocol == "route-v1"
-                ? Self.initialAutoCandidate(fresh.decision) : nil
+                ? Self.initialAutoCandidate(fresh.decision, compatibilityTranscode: forceCompatibilityTranscode) : nil
             if Self.playbackMode(fresh.decision) == "direct" {
                 directAudioRoute.install(claim)
                 return
@@ -4334,7 +4351,7 @@ final class PlayerController: ObservableObject {
         )
         if routeV1, decision.displayAwareAutoProtocol == "route-v1" {
             guard let target = caps.display.presentationTarget else { return nil }
-            let candidate = quality == .auto ? initialAutoCandidate(decision) : nil
+            let candidate = quality == .auto ? initialAutoCandidate(decision, compatibilityTranscode: false) : nil
             let intentQuality: QualitySelection
             if original {
                 intentQuality = .original
@@ -4357,8 +4374,9 @@ final class PlayerController: ObservableObject {
     }
     #endif
 
-    private static func initialAutoCandidate(_ decision: Decision) -> QualityCandidate? {
-        decision.qualityCandidates?.first { $0.hasValidIdentity && $0.id == decision.qualityCandidateId }
+    private static func initialAutoCandidate(_ decision: Decision, compatibilityTranscode: Bool) -> QualityCandidate? {
+        autoCandidatesFor(decision.qualityCandidates ?? [], compatibilityTranscode: compatibilityTranscode)
+            .first { $0.hasValidIdentity && $0.id == decision.qualityCandidateId }
     }
 
     private func load(
@@ -4411,7 +4429,8 @@ final class PlayerController: ObservableObject {
             if request.quality == .auto, selectedHeight == nil,
                model.displayAwareAuto, model.displayAwareAutoProtocol == "route-v1",
                decision.displayAwareAutoProtocol == "route-v1" {
-                autoDesiredCandidate = Self.initialAutoCandidate(decision)
+                autoDesiredCandidate = Self.initialAutoCandidate(
+                    decision, compatibilityTranscode: forceCompatibilityTranscode)
             }
             // `default` on a decision track is the server's own shared-policy
             // pick, not the muxer's flag (crates/plurxd http/stream.rs
@@ -4735,7 +4754,9 @@ final class PlayerController: ObservableObject {
                     recipeRevision: autoRecipeRevision, destinationRevision: autoDestinationRevision,
                     transportRevision: autoTransportRevision, selection: envelopeSelection)
                 Self.applyNativeRoute(to: &body, target: presentationTarget, envelope: envelope,
-                    candidate: autoDesiredCandidate, selectedHeight: selectedHeight, original: selectedQualityIsOriginal)
+                    candidate: autoDesiredCandidate.flatMap {
+                        autoCandidatesFor([$0], compatibilityTranscode: forceCompatibilityTranscode).first
+                    }, selectedHeight: selectedHeight, original: selectedQualityIsOriginal)
             }
             // The rung this open is stepping down *from*, read before the
             // successor overwrites it. Only a strictly lower answer proves the
@@ -10550,13 +10571,16 @@ extension PlayerController {
     }
 
     func playbackControlSelection() -> ClientSelection {
+        // No selection leaves this controller naming a route the playback gave up.
         Self.sessionControlSelection(
-            quality: manualQualityRetention.retained?.incumbent ?? selectedHeight.map { .manual(height: $0) }
+            quality: executableQuality(
+                manualQualityRetention.retained?.incumbent ?? selectedHeight.map { .manual(height: $0) }
                 ?? (selectedQualityIsOriginal ? .original :
                     (model?.displayAwareAuto == true &&
                      model?.displayAwareAutoProtocol == "route-v1" && autoRouteProtocol == "route-v1"
                         ? autoControlQualitySelection(desired: autoDesiredCandidate,
-                            installedId: autoActiveCandidateId, candidates: decision?.qualityCandidates) : .auto)),
+                            installedId: autoActiveCandidateId, candidates: autoCatalog) : .auto)),
+                candidates: autoCatalog, compatibilityTranscode: forceCompatibilityTranscode),
             audio: selectedAudio, subtitleMode: playbackControlSubtitleMode(), subtitle: selectedSubtitle
         )
     }
@@ -10671,7 +10695,7 @@ extension PlayerController {
               let owner = autoCostCatalogOwner(), let context = fileContext,
               (try? context.localID(expected: owner.file)) != nil,
               let item = player.currentItem,
-              autoNeedsEncodedCostRefresh(decision?.qualityCandidates ?? [],
+              autoNeedsEncodedCostRefresh(autoCatalog ?? [],
                   outputs: decision?.measuredCandidateOutputs, current: owner.candidate) else { return }
         autoCostRefreshNextMs = now + 30_000
         autoCostRefreshGeneration &+= 1
@@ -10739,7 +10763,7 @@ extension PlayerController {
               let sessionId, currentLinkReceipt() != nil,
               let sample = latestAutoCompletedTransfer,
               let link = autoCompletedTransferBps(sample, nowMs: now, maximumAgeMs: 15_000),
-              let offered = decision?.qualityCandidates,
+              let offered = autoCatalog,
               let current = measuredCostCatalog(offered).first(where: { $0.id == autoActiveCandidateId })
         else { return nil }
         // Only a fresh body's actual negative can veto a boundary. The old
@@ -10795,7 +10819,7 @@ extension PlayerController {
         guard model?.displayAwareAuto == true, model?.autoAbr == true,
               model?.displayAwareAutoProtocol == "route-v1", decision?.displayAwareAutoProtocol == "route-v1", autoRouteProtocol == "route-v1",
               selectedHeight == nil, !selectedQualityIsOriginal, wantsPlayback,
-              seekState.pendingMs == nil, let offered = decision?.qualityCandidates,
+              seekState.pendingMs == nil, let offered = autoCatalog,
               case let candidates = measuredCostCatalog(offered),
               let current = candidates.first(where: { $0.hasValidIdentity && $0.id == autoActiveCandidateId })
         else { return }
@@ -10858,7 +10882,7 @@ extension PlayerController {
         guard model?.displayAwareAuto == true, model?.autoAbr == true,
               model?.displayAwareAutoProtocol == "route-v1", decision?.displayAwareAutoProtocol == "route-v1", autoRouteProtocol == "route-v1",
               selectedHeight == nil, !selectedQualityIsOriginal,
-              let candidates = decision?.qualityCandidates,
+              let candidates = autoCatalog,
               let current = candidates.first(where: { $0.id == autoActiveCandidateId }),
               let sessionId, let item = player.currentItem else { return false }
         let observedAt = PlaybackControlSession.monotonicMs()
@@ -10921,7 +10945,7 @@ extension PlayerController {
                 && sample.producerPaced == false && sample.ageMs(nowMs: now) <= 15_000
                 && (sample.bodyDurationSeconds ?? 0) > 0 && sample.bodyBytes > 0
         }
-        let costed = measuredCostCatalog(decision?.qualityCandidates ?? [])
+        let costed = measuredCostCatalog(autoCatalog ?? [])
             .first(where: { $0.id == desired.id && $0.recipeDigest == desired.recipeDigest }) ?? desired
         if autoUnknownOriginalTrial(costed, outputs: decision?.measuredCandidateOutputs) {
             guard let intervals = observation.intervals else { return false }
@@ -10970,7 +10994,7 @@ extension PlayerController {
               player.rate > 0, surface.presenting, seekState.pendingMs == nil, !autoPreparing,
               preparedPlayer == nil, preparedReplacement.shouldAskForPreparation,
               let target = presentationTarget,
-              let offered = decision?.qualityCandidates,
+              let offered = autoCatalog,
               case let candidates = measuredCostCatalog(offered),
               let current = candidates.first(where: { $0.hasValidIdentity && $0.id == autoActiveCandidateId })
         else { if !pressureOnly { autoUpgradeSinceMs = nil }; return }
@@ -11146,7 +11170,7 @@ extension PlayerController: PreparedSuccessorHost {
             effective: action.effectiveSelection, processedTransition: action.processedTransition,
             installedCandidateId: autoActiveCandidateId)
         let safeCandidate = { (id: String?) -> String in
-            guard let id, let candidate = self.decision?.qualityCandidates?.first(where: {
+            guard let id, let candidate = self.autoCatalog?.first(where: {
                 $0.hasValidIdentity && $0.id == id
             }) else { return "unknown" }
             return candidate.id
@@ -11154,7 +11178,7 @@ extension PlayerController: PreparedSuccessorHost {
         let fingerprint = { (value: String) in
             SHA256.hash(data: Data(value.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
         }
-        let response = decision?.qualityCandidates?.first {
+        let response = autoCatalog?.first {
             $0.hasValidIdentity && $0.id == action.effectiveSelection.candidateId
         }
         let recipe = response?.recipeDigest.map { String(format: "%02x", $0) }.joined() ?? "unknown"
@@ -11297,7 +11321,7 @@ extension PlayerController: PreparedSuccessorHost {
             let readiness = remaining.map(String.init) ?? "unknown"
             let itemStatus = preparedItem?.status.rawValue.description ?? "missing"
             let playerStatus = preparedPlayer?.status.rawValue.description ?? "missing"
-            let candidate = decision?.qualityCandidates?.first {
+            let candidate = autoCatalog?.first {
                 $0.hasValidIdentity && $0.id == preparedReplacement.activeAction?.effectiveSelection.candidateId
             }
             let route = candidate.map { ["original", "remux", "encode"].contains($0.route) ? $0.route : "unknown" } ?? "unknown"
@@ -11411,7 +11435,7 @@ extension PlayerController: PreparedSuccessorHost {
                 }
                 if self.autoPreparing && self.autoVoluntary {
                     let now = PlaybackControlSession.monotonicMs()
-                    let current = self.measuredCostCatalog(self.decision?.qualityCandidates ?? [])
+                    let current = self.measuredCostCatalog(self.autoCatalog ?? [])
                         .first { $0.id == self.autoActiveCandidateId }
                     let pressure = current.map { autoActiveProductionPressure(status: self.sessionStatus,
                         observedAtMs: self.sessionStatusAgeMs.map { now - $0 }, nowMs: now,
