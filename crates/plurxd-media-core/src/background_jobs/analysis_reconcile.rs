@@ -74,6 +74,60 @@ pub fn live_engines_snapshot() -> Option<std::sync::Arc<LiveAnalysisEngines>> {
     (at.elapsed() <= LIVE_ENGINES_TTL && !live.engines.is_empty()).then(|| live.clone())
 }
 
+/// The engines some worker reported lately, as one process observed them.
+/// One missed report is not evidence that an engine is gone.
+#[derive(Debug, Default)]
+pub struct RecentEngines {
+    observing_since_ms: Option<i64>,
+    seen_at_ms: BTreeMap<String, i64>,
+}
+
+impl RecentEngines {
+    /// Add an inventory and return every engine seen within `window_ms`, or
+    /// `None` until this process has watched for that long without a gap.
+    pub fn observe(
+        &mut self,
+        reported: Vec<String>,
+        now_ms: i64,
+        window_ms: i64,
+    ) -> Option<Vec<String>> {
+        let last = self.seen_at_ms.values().copied().max();
+        if last.is_none_or(|last| now_ms.saturating_sub(last) > window_ms) {
+            self.observing_since_ms = Some(now_ms);
+        }
+        for engine in reported {
+            self.seen_at_ms.insert(engine, now_ms);
+        }
+        self.seen_at_ms
+            .retain(|_, seen| now_ms.saturating_sub(*seen) <= window_ms);
+        self.observing_since_ms
+            .is_some_and(|since| now_ms.saturating_sub(since) >= window_ms)
+            .then(|| self.seen_at_ms.keys().cloned().collect())
+    }
+}
+
+#[cfg(test)]
+mod recent_engine_tests {
+    use super::RecentEngines;
+
+    #[test]
+    fn an_engine_is_gone_only_after_the_whole_window_without_a_report() {
+        let mut recent = RecentEngines::default();
+        let both = || vec!["old".to_owned(), "new".to_owned()];
+        let new = || vec!["new".to_owned()];
+        assert_eq!(recent.observe(both(), 0, 100), None, "just started");
+        assert_eq!(recent.observe(new(), 60, 100), None);
+        let both_seen = Some(vec!["new".to_owned(), "old".to_owned()]);
+        assert_eq!(recent.observe(new(), 100, 100), both_seen, "a restart");
+        assert_eq!(recent.observe(new(), 101, 100), Some(new()), "gone");
+        assert_eq!(
+            recent.observe(new(), 500, 100),
+            None,
+            "nothing was watched in between"
+        );
+    }
+}
+
 fn publish_live_engines(engines: &BTreeMap<String, String>) {
     let live = std::sync::Arc::new(LiveAnalysisEngines {
         engines: engines.clone(),

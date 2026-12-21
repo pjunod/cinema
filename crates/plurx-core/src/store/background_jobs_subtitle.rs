@@ -182,9 +182,9 @@ pub(super) async fn write<T: QueueSql>(
     )
 }
 
-/// How long a queued request keeps waiting for a worker that runs its engine
-/// before it is retired. Longer than a node restart or a rolling upgrade
-/// leaves an engine unreported.
+/// How old a queued request must be before a missing engine retires it, and
+/// how long callers must have missed the engine. Longer than a node restart
+/// leaves one unreported.
 pub const SUPERSEDED_ENGINE_GRACE_MS: i64 = 10 * 60 * 1000;
 
 /// Retire queued extraction requests whose engine no live worker runs. A
@@ -195,8 +195,9 @@ pub const SUPERSEDED_ENGINE_GRACE_MS: i64 = 10 * 60 * 1000;
 /// viewer asks again under the current engine.
 ///
 /// The request names its engine as `subtitle-source:<manifest>:<digest>`,
-/// the digest being the one the live-engine inventory reports. An empty
-/// inventory retires nothing. Bounded to 128 rows; returns how many.
+/// the digest being the one the live-engine inventory reports.
+/// `live_engines` names every engine reported within the grace period, so a
+/// restarting node keeps its queue; empty retires nothing. Bounded to 128 rows; returns how many.
 pub(super) async fn retire_superseded<T: QueueSql>(
     store: &T,
     live_engines: &[String],

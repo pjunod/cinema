@@ -503,6 +503,8 @@ pub struct JobManager {
     /// Where the retired-engine reconciler resumes, and when it last ran.
     analysis_reconcile_cursor: tokio::sync::Mutex<String>,
     last_analysis_reconcile_ms: AtomicI64,
+    /// Engines reported lately, for retiring work of the ones that are gone.
+    recent_engines: std::sync::Mutex<crate::background_jobs::analysis_reconcile::RecentEngines>,
     /// High-frequency worker progress is deliberately node-local. Replicating
     /// every fragment would turn one long media read into sustained Raft load;
     /// the bounded peer Activity snapshot carries these rows to an ingress.
@@ -2452,6 +2454,7 @@ impl JobManager {
             peer_activity: None,
             analysis_reconcile_cursor: tokio::sync::Mutex::new(String::new()),
             last_analysis_reconcile_ms: AtomicI64::new(0),
+            recent_engines: Default::default(),
             analysis_progress: std::sync::Mutex::new(HashMap::new()),
             analysis_progress_epoch: AtomicU64::new(0),
             analysis_metrics: Arc::new(AnalysisRuntimeMetrics::default()),
@@ -2551,9 +2554,19 @@ impl JobManager {
         if !own_targets_only {
             if let Some(live) = crate::background_jobs::analysis_reconcile::live_engines_snapshot()
             {
+                let recent = self
+                    .recent_engines
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .observe(
+                        live.digests(),
+                        now,
+                        plurx_core::store::background_jobs_subtitle::SUPERSEDED_ENGINE_GRACE_MS,
+                    )
+                    .unwrap_or_default();
                 match self
                     .store
-                    .retire_superseded_subtitle_sources(&live.digests(), now)
+                    .retire_superseded_subtitle_sources(&recent, now)
                     .await
                 {
                     Ok(0) => {}
