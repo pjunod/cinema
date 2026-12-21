@@ -44,6 +44,7 @@ use plurx_core::metadata::genres::GenreBackfillReport;
 use plurx_core::metadata::local::LocalArtReport;
 use plurx_core::metadata::{self, AniListClient, EnrichReport, TmdbClient};
 use plurx_core::scan::{self, PlacedFile, ScanProgress, ScanReport, TargetError, TargetedScan};
+use plurx_core::store::fragment_index_fresh::FreshIndexFile;
 use plurx_core::store::{
     cluster_fragment_index_blob_sha256, cluster_fragment_index_generation_key,
     cluster_fragment_index_key, encode_cluster_fragment_index_blob, keys, AnalysisRequest,
@@ -1261,6 +1262,10 @@ fn queue_refused(error: &plurx_core::error::StoreError) -> bool {
     )
 }
 
+/// One file for a discovery pass: its id, its path, and the fresh row to
+/// settle once examined (`None` for a round-robin backlog entry).
+type DiscoveryEntry = (i64, PathBuf, Option<FreshIndexFile>);
+
 /// The discovery order: the files a scan published that discovery has not
 /// examined since (any node's scan, oldest first), then `ordered` (the
 /// round-robin backlog from the cursor). Only files a library still lists are
@@ -1269,15 +1274,8 @@ fn queue_refused(error: &plurx_core::error::StoreError) -> bool {
 /// rows no listing names come back separately.
 fn fresh_first(
     ordered: Vec<(i64, PathBuf)>,
-    fresh: &[plurx_core::store::fragment_index_fresh::FreshIndexFile],
-) -> (
-    Vec<(
-        i64,
-        PathBuf,
-        Option<plurx_core::store::fragment_index_fresh::FreshIndexFile>,
-    )>,
-    Vec<plurx_core::store::fragment_index_fresh::FreshIndexFile>,
-) {
+    fresh: &[FreshIndexFile],
+) -> (Vec<DiscoveryEntry>, Vec<FreshIndexFile>) {
     let wanted: HashSet<i64> = fresh.iter().map(|row| row.file_id).collect();
     let mut found = HashMap::new();
     let mut backlog = Vec::new();
@@ -8772,10 +8770,7 @@ impl JobManager {
 
     /// Discovery has examined a fresh file: it no longer goes ahead of the
     /// backlog, unless a scan published it again since it was read.
-    async fn settle_fresh_index_file(
-        &self,
-        fresh: plurx_core::store::fragment_index_fresh::FreshIndexFile,
-    ) {
+    async fn settle_fresh_index_file(&self, fresh: FreshIndexFile) {
         if let Err(error) = self.store.settle_fragment_index_fresh(fresh).await {
             tracing::warn!(file_id = fresh.file_id, %error, "settling a fresh file for fragment indexing");
         }
