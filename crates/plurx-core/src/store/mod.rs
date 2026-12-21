@@ -319,6 +319,7 @@ pub mod classification_schedule;
 mod copy_index_v3_tests;
 pub(crate) mod curation_sql;
 mod custody_retention;
+pub mod dv_active_area;
 mod dv_levels_jobs;
 pub mod dv_m7_attempts;
 pub mod dv_m7_outcomes;

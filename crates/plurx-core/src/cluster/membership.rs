@@ -8473,7 +8473,7 @@ impl MembershipManager {
             Err(error) => return Err(error.into()),
         }
         if node_id == inner.identity.node_id {
-            self.refresh_local_maintenance(inner).await?;
+            self.publish_own_maintenance_transition(inner).await?;
             self.heartbeat().await?;
         }
         self.status().await
@@ -8524,9 +8524,60 @@ impl MembershipManager {
             return Err(MembershipError::MaintenanceResumeUnsafe(node_id.to_owned()));
         }
         if node_id == inner.identity.node_id {
-            self.refresh_local_maintenance(inner).await?;
+            self.publish_own_maintenance_transition(inner).await?;
         }
         self.status().await
+    }
+
+    /// Publish this node's maintenance fence after its own committed
+    /// transition, as this replica will report it from now on.
+    ///
+    /// The transition is committed when `execute` returns, but a follower may
+    /// not have applied it yet. Refreshing from local applied state at once
+    /// republished the old fence: a node that had just resumed answered
+    /// "resumed" and kept refusing every non-allow-listed route with 503
+    /// `node_maintenance` until a later heartbeat, and the heartbeat that
+    /// follows an entry could still read the row from before it. So wait for
+    /// this replica to apply through the commit, then use the same local read
+    /// as the heartbeat, under the heartbeat's own gate so a heartbeat that
+    /// read the old row cannot publish after it. A replica that cannot catch
+    /// up within one heartbeat interval, or a watermark that cannot be proved,
+    /// publishes the committed row from a linearizable read instead (which
+    /// fails closed like every other maintenance publication).
+    async fn publish_own_maintenance_transition(
+        &self,
+        inner: &ReplicatedMembership,
+    ) -> Result<bool, MembershipError> {
+        let through = match inner
+            .client
+            .db_quorum_watermark("publish_own_maintenance_transition")
+            .await
+        {
+            Ok(watermark) => watermark.committed_index,
+            Err(_) => return self.reconcile_local_maintenance_commit().await,
+        };
+        let mut metrics = inner.local_metrics.clone();
+        let deadline = tokio::time::Instant::now() + HEARTBEAT_INTERVAL;
+        let applied = tokio::time::timeout_at(deadline, async {
+            while metrics
+                .snapshot()
+                .last_applied_index
+                .is_none_or(|applied| applied < through)
+            {
+                if !metrics.wait_for_change().await {
+                    return false;
+                }
+            }
+            true
+        })
+        .await
+        .unwrap_or(false);
+        if applied {
+            let _heartbeats = inner.heartbeat_writes.last_committed.lock().await;
+            self.refresh_local_maintenance(inner).await
+        } else {
+            self.reconcile_local_maintenance_commit().await
+        }
     }
 
     /// Ask one healthy caught-up follower to campaign, then require a stable

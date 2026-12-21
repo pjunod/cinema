@@ -488,6 +488,9 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     assert!(names.contains(&"cluster_fragment_index_artifacts"));
     assert!(names.contains(&"cluster_fragment_index_locations"));
     assert!(names.contains(&"dv_conversions"));
+    // The active-area outcome travels with the levels record it was
+    // published with; the record alone would never be read again.
+    assert!(names.contains(&"dv_active_area"));
     assert!(names.contains(&"dv_recovery_guards"));
     assert!(names.contains(&"analysis_requests"));
     assert!(names.contains(&"analysis_attempts"));
@@ -632,11 +635,12 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // cues, progress and receipts originated in v112 and v119. Finished
     // stored tracks, server finish demand and revision exclusions arrived in v147.
     // 130 with personal access tokens and API-key end dates (SQLite v152).
-    // 131 with the per-(user, show) watch signal counter (SQLite v166).
-    // 134 with binge members, invitations and skips (SQLite v167).
-    // 135 with the queued binge joins (SQLite v169), 136 with the binge
-    // start intents (SQLite v170).
-    assert_eq!(names.len(), 136, "review every imported durable table");
+    // 131 with each Dolby Vision title's Level 5 active-area outcome (SQLite v166).
+    // 132 with the per-(user, show) watch signal counter (SQLite v167).
+    // 135 with binge members, invitations and skips (SQLite v168).
+    // 136 with the queued binge joins (SQLite v170), 137 with the binge
+    // start intents (SQLite v171).
+    assert_eq!(names.len(), 137, "review every imported durable table");
     assert!(names.contains(&"watched_seq"));
     // The watch-signal object-set marker is installed by the target itself.
     assert!(!names.contains(&"watch_signal_schema"));

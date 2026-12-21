@@ -2,9 +2,10 @@
 
 Status: **building** (effort E-1DB29C8723). The index pass's full-source
 proof reads the source's packets (`hevc_configuration::Scan`), and so does
-the live copy's range reader and the M7 clip check (§7). Only the Windows
-index pass still reads `trace_headers` (§6). The design was reviewed by Fable on 2026-12-17; its corrections are
-folded in.
+the live copy's range reader and the M7 clip check (§7), on every platform:
+the Windows index pass writes its tap over a named pipe (§6), and
+`hevc_configuration::Trace` is deleted. The design was reviewed by Fable on
+2026-12-17; its corrections are folded in.
 
 ## 1. Why the trace has to go
 
@@ -200,25 +201,66 @@ next prepared, with an index job charged the whole thread budget.
 node-local refusal. An older refusal is analysed again. If #2626 lands first,
 this change takes the next number.
 
-## 6. Where the trace remains, and why that is bounded
+## 6. Windows, and the end of the trace
 
-`transcode::HevcProofReader::NATIVE` picks the reader per build:
+Until the transport below, the Windows index pass kept `Trace`: its child
+could not inherit an extra pipe, wrote one output and had no subtitle
+ride-along, so no other muxer wrote into the log the trace read. Fable's
+ruling on 2026-12-17 kept it there as a declared stage, because a named-pipe
+transport would have put Windows code that had never run on the proof path.
+The follow-up was one extra-output transport in `producer_spawn`, Unix fds
+and named pipes on Windows, landed before `Trace` was deleted.
 
-- **Unix: `SourceTap`.**
-- **Other platforms (the Windows release): `Trace`.** The index child there
-  cannot inherit an extra pipe (it already refuses multi-identity passes). It
-  writes one output and has no subtitle ride-along
-  (`configure_stage_file_limit` is Unix-only), so no other muxer writes into
-  the log the trace reads. The generation-2 glue recovery stays on this
-  path. The argv keeps `trace_headers`, so a Windows index has a different
-  identity from a Unix one and the two never share an index.
+Every build now writes the tap, and `transcode::HevcProofReader` is gone
+with `Trace`. The canonical index recipe did not include the trace filter
+appended at launch. Windows trace proofs and Unix packet proofs both carried
+revision 2, and a portable proof carries no reader or platform provenance.
+`REVISION` moves to 3 on every platform. Old local indexes and portable
+proofs leave the current recipe, so each HEVC title is prepared again on
+demand as in §5. There is no background sweep.
 
-Fable's ruling on 2026-12-17 was to keep the trace here as a declared stage.
-A named-pipe transport would put Windows code that has never run on the
-proof path, and no pull-request job compiles for Windows. The follow-up is
-one extra-output transport in `producer_spawn`: Unix fds, and named pipes on
-Windows. That transport also lifts the one-identity limit. It must land
-before `Trace` is deleted.
+### The extra-output transport
+
+`producer_spawn::ExtraOutput` is that transport (Fable, 2026-12-19). The
+index pass gets the tap's URL, a `Descriptors` registration and an async
+reader from it on both platforms, and appends the tap's argv at the spawn
+(`fragindex::with_source_tap`), when the URL exists.
+
+- **Unix:** a pipe whose write end the child inherits at the fd after the
+  siblings' (`pipe:N`), as before.
+- **Windows:** a named pipe, `\\.\pipe\plurx-output-<pid>-<uuid>`. It
+  accepts one client, local only, that its owner may open (an owner-only
+  DACL: the daemon's account, or Administrators when it runs elevated), and
+  FFmpeg opens it as its output file
+  (`-y` skips the overwrite prompt, which would read the closed stdin, and
+  the existence check, which would open the pipe). `ConnectNamedPipe` is
+  issued before the spawn, so a child that writes and exits at once loses
+  nothing. The reader accepts the connection only from the spawned child
+  (`GetNamedPipeClientProcessId`). If the child exits without opening it,
+  seen through a duplicate of the child's own process handle, the read fails
+  as a transient tap failure instead of hanging.
+- **Launch policy:** nothing but the child may open the pipe: any open, even
+  a stat, takes its one instance. The manifest lists the child's pipes
+  (`DescriptorManifest::with_pipe_outputs`). The policy judges a pipe
+  argument (`source_lifetime::named_pipe_path`, anywhere in a `:`-separated
+  value that is not a URL) by that list alone, before any path check.
+
+Loopback TCP was rejected (no client identity), as were CRT descriptor
+inheritance (`lpReserved2`, which `Command` cannot set) and a temporary file
+(a second copy of the video).
+
+No fleet host or pull-request job runs Windows, and the mirror's
+pre-receive guard admits only the three reviewed GitHub workflows. The
+transport's tests run in the release workflow instead:
+`github-release.yml`'s `windows_tests_build` cross-builds `plurxd-media`'s
+library tests and `windows_tests` runs the `producer_spawn::` tests on
+windows-2022, in every dry run and release, as evidence and not a gate. A
+dry run can be dispatched on a branch, so each change's evidence is a dry run
+of its own commit. The transport landed first with the reader unchanged. The
+second pull request added `plurxd-media-core` and its fragindex HEVC tests to
+that list, with pinned FFmpeg and FFprobe on the runner, and switched Windows to the
+tap. That needed main to build for Windows again: `plurxd-media-core` had not
+since 2026-12-08.
 
 Other readers of `trace_headers`:
 
@@ -226,8 +268,8 @@ Other readers of `trace_headers`:
 |---|---|---|
 | Live-copy range inspection | `copyrange/observed.rs`, `transcode::copy_pipe_args_with_index_measurement*` | §7 (retired) |
 | M7 authored-clip check | `source_probe/m7_candidate/production.rs`; fixture in `process/source_lifetime/policy.rs` | §7 (retired; its single-output `trace_headers` child stays for the SPS/VUI field checks and the library closure, read as text, not by `Trace`) |
-| Windows index pass | `HevcProofReader::Trace` | the transport above |
-| Developer advice | `ffmpeg::hevc_header_trace_available` | with the last of these |
+| Windows index pass | `HevcProofReader::Trace` | the transport above (retired) |
+| Developer advice | `ffmpeg::hevc_header_trace_available` | with the last of these (retired; the settings field is no longer reported) |
 
 The AVC qualification trace (`transcode/avc_qualification.rs`) is a separate
 reader. It is not part of this work.
@@ -282,7 +324,7 @@ transcode. The range child now writes the same tap as one more output
 
 Fable reviewed this on 2026-12-18 and split M7 out into a third pull
 request. M7 runs its own single-output child, so no other muxer writes into
-its log, and the Windows index pass keeps `Trace` alive either way.
+its log, and the Windows index pass kept `Trace` alive either way.
 
 ### M7, the third pull request
 
@@ -302,7 +344,7 @@ value stays an opaque part of the recorded proofs. Bumping
 `JOURNAL_REVISION` would instead have left every trial in progress a durable
 `Inconclusive`.
 
-The effort is complete only once `Trace` is deleted.
+`Trace` is deleted (§6).
 
 ## 8. Tests
 
@@ -319,8 +361,7 @@ The effort is complete only once `Trace` is deleted.
 - `transcode::index_pipe_tests` runs the real index argv plus the tap through
   FFmpeg on a corrected-DTS-head file. The proof comes from the tap bytes, and
   nothing reads stderr except the fault scan. It also checks that no index
-  block carries `trace_headers` and that the Trace-reader argv keeps the old
-  shape.
+  block carries `trace_headers`.
 - `hevc_configuration::range_tap::tests` reads a tap in every chunking, ends
   a changed SPS as a configuration refusal, and takes a short or oversize tap
   as no evidence. `scan::tests` checks per-packet emission and that a head

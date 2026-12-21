@@ -2521,6 +2521,26 @@ const TABLES: &[TablePlan] = &[
         sealed_columns: &[],
         parent_first: false,
     },
+    // Each Dolby Vision title's Level 5 active-area outcome travels with the
+    // levels record grafted on its probe document: that record no longer
+    // asks for a read, so a cluster without the row would answer a miss for
+    // a title the levels pass will never read again.
+    TablePlan {
+        name: "dv_active_area",
+        columns: &[
+            "file_id",
+            "source_size",
+            "source_mtime",
+            "parser",
+            "outcome",
+            "body",
+        ],
+        order_by: "file_id",
+        minimum_schema: super::dv_active_area::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
     TablePlan {
         name: "job_leases",
         columns: &[

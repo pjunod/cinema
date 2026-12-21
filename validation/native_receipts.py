@@ -182,7 +182,7 @@ BUILD_SPECS = {
     # two Apple test targets (one folder entry each, read by the shared binge
     # contract tests); it joins APPLE_EXTERNAL_INPUTS. No script, flag or
     # package changes.
-    'clients/apple/project.yml': 'b8b68900de7717553dafc2c1d95d5eb7223b69392a3c578796d2f8af6d38008f',
+    'clients/apple/project.yml': 'eb9e76210e8d1b5f626bced910d72e6af61502a398c843d9a700c1f0474c3667',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -224,7 +224,7 @@ def producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "7814866606f7373884d3bed8b9f9f6c80d77680482e3ec2ab4c689ad725296bc"
+APPLE_PROJECT_SHAPE = "f060db35b1676a49ccc66c4c68f336379a7dace44201f9ac35e3f3e3f7dcfffb"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 
@@ -432,7 +432,11 @@ def origin(api, artifact, scope, current, current_run, *, tv_cases=False):
             'Expired/current/future origin')
     run = api.get(f'/actions/runs/{rid}')
     require(run['id'] == rid and run['repository']['id'] == scope['repository'], 'Foreign origin run')
+    require(run.get('event') == 'pull_request', 'Origin run is not a pull request')
+    require(isinstance(run.get('event_payload'), str), 'Origin run lacks a PR event payload')
     event = bounded_json(run['event_payload'].encode())
+    require(isinstance(event, dict) and type(event.get('number')) is int,
+            'Origin PR event lacks an integer pull request number')
     old_scope = {'repository': scope['repository'], 'pr': positive(event['number'])}
     bind_event(run, old_scope)
     commit = run['commit_sha']

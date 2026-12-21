@@ -368,7 +368,7 @@ test deliberately_skipped ... ignored
         import hashlib
         path = '.forgejo/workflows/ci.yml'
         current = mirror_guard.read_file(path, binary=True)
-        reviewed = proof.retention.git_bytes('df936dacf53ea9de2f584a5b1532175859a992de', path)
+        reviewed = proof.retention.git_bytes('1ad9d408016d5dd85b4093c234919cf80811538d', path)
         step = (b'      - name: Test binge screens keep work on screen and focus in place in a real browser\n'
                 b'        run: make web-binge-browser-check\n')
         self.assertEqual(current.count(step), 1)

@@ -897,16 +897,17 @@ async fn v6_rebuild_preserves_everything() {
     // v163 indexes live subtitle operations for the finish slots.
     // v164 indexes subtitle jobs by operation for cancellation.
     // v165 indexes waiters by consumer for consumer-addressed settlement.
-    // v166 decides Curator watch signals in the watch write (binge phase 1).
-    // v167 adds the replicated binge-plan tables (binge phase 2).
-    // v168 installs watch-signal object set version 2 (binge consent).
-    // v169 records queued plan joins (binge object set version 2).
-    // v170 keeps started plans until Curator names them (binge object set
+    // v166 records each Dolby Vision title's Level 5 active-area outcome.
+    // v167 decides Curator watch signals in the watch write (binge phase 1).
+    // v168 adds the replicated binge-plan tables (binge phase 2).
+    // v169 installs watch-signal object set version 2 (binge consent).
+    // v170 records queued plan joins (binge object set version 2).
+    // v171 keeps started plans until Curator names them (binge object set
     // version 3).
-    // v171 sends holders only for regular episodes (watch-signal object set
+    // v172 sends holders only for regular episodes (watch-signal object set
     // version 3).
     assert_eq!(
-        version, 171,
+        version, 172,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

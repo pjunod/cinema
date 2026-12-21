@@ -21,9 +21,9 @@ pub(crate) use self::source_extensions_fixture::TRANSLATION_FIXTURE_SHAPE_SQL;
 pub(crate) fn remove_jellyfin_compatibility_schema(connection: &rusqlite::Connection) {
     // Every caller rewinds below v98, so remove the later v104–v105 sharing
     // tables too. Leaving them behind impersonates an ambiguous private lineage.
-    // The v166 watch-signal triggers read jellyfin_entity_ids and watch_state,
+    // The v167 watch-signal triggers read jellyfin_entity_ids and watch_state,
     // so they go first, or dropping either fails the trigger's schema check.
-    source_extensions_fixture::rewind_watch_signals_to_v165(connection);
+    source_extensions_fixture::rewind_watch_signals_to_v166(connection);
     remove_cinema_schema(connection);
     remove_sharing_schema(connection);
     connection
@@ -1393,8 +1393,10 @@ pub(crate) fn remove_empty_post_migration_extensions(connection: &rusqlite::Conn
         }
     }
     // The family handlers depend on the encoded-output ledger that is
-    // removed below. Drop the empty native identity (v162) and then the
-    // DVR paging index (v161) with the exact, empty dispatch catalogue (v160).
+    // removed below. Drop the empty DV active-area table (v166), then the
+    // waiter consumer index (v165) and the subtitle scheduling indexes (v164,
+    // v163) with the empty native identity (v162), and then the DVR paging
+    // index (v161) with the exact, empty dispatch catalogue (v160).
     source_extensions_fixture::rewind_empty_native_identity_to_v161(connection);
     source_extensions_fixture::rewind_dispatch_to_v159(connection);
     for (kind, name) in objects {

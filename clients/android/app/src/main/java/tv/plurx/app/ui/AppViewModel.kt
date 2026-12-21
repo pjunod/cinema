@@ -278,6 +278,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 Session.autoAbr = recovered.info.playback_auto_abr
                                 Session.displayAwareAutoProtocol = recovered.info.display_aware_auto_protocol
                                 Session.decoderCompactionContract = recovered.info.decoder_compaction_contract
+                                Session.capabilityFeatures = recovered.info.capability_features
                                 settings.saveServerIdentity(
                                     recovered.origin,
                                     recovered.info.instance_id,
@@ -597,6 +598,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         Session.autoAbr = false
         Session.displayAwareAutoProtocol = null
         Session.decoderCompactionContract = null
+        Session.capabilityFeatures = emptyList()
         currentUser = null
         currentUserId = null
         serverInstanceId = null
@@ -1401,6 +1403,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         Session.autoAbr = info.playback_auto_abr
         Session.displayAwareAutoProtocol = info.display_aware_auto_protocol
         Session.decoderCompactionContract = info.decoder_compaction_contract
+        Session.capabilityFeatures = info.capability_features
         settings.saveOrigin(normalized, info.instance_id)
         _phase.value = Phase.NeedLogin
     }
@@ -1458,6 +1461,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 Session.autoAbr = info.playback_auto_abr
                 Session.displayAwareAutoProtocol = info.display_aware_auto_protocol
                 Session.decoderCompactionContract = info.decoder_compaction_contract
+                Session.capabilityFeatures = info.capability_features
                 settings.saveServerIdentity(expectedOrigin, info.instance_id, expectedOrigin = expectedOrigin)
                 refreshClusterIngress()
             },

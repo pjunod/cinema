@@ -277,6 +277,10 @@ const _: () = assert!(migration_is(
     NATIVE_AUTHORITY_VERSION,
     NATIVE_AUTHORITY_SCHEMA
 ));
+const _: () = assert!(migration_is(
+    super::dv_active_area::SQLITE_INTRODUCED_SCHEMA,
+    super::dv_active_area::SCHEMA
+));
 
 /// Ordered, append-only migration list. `PRAGMA user_version` tracks the last
 /// applied index + 1. Never edit an entry that has shipped — append instead.
@@ -1571,22 +1575,25 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::subtitle_translation_indexes::JOB_OPERATION_INDEX,
     // v165: consumer-addressed waiter writes seek their consumer's waiters.
     super::background_job_waiter_indexes::CONSUMER_INDEX,
-    // v166: watch signals for Curator are decided in the watch write itself,
+    // v166: each Dolby Vision title's Level 5 active-area outcome, written
+    // with its levels record.
+    super::dv_active_area::SCHEMA,
+    // v167: watch signals for Curator are decided in the watch write itself,
     // sequenced per user and show, and claimed head-of-line.
     super::watch_signal::SQLITE_MIGRATION,
-    // v167: binge plans (phase 2): the replicated plan-show mirror, members,
+    // v168: binge plans (phase 2): the replicated plan-show mirror, members,
     // invitations, skips and holder refs, and the outbox's plan and consent.
     super::binge::SQLITE_MIGRATION,
-    // v168: watch-signal object set version 2: binge-plan consent from
+    // v169: watch-signal object set version 2: binge-plan consent from
     // active membership, the anonymous `holder`, and the user-delete leave.
     super::watch_signal::SQLITE_V2_MIGRATION,
-    // v169: binge object set version 2: which plan joins were queued, so a
+    // v170: binge object set version 2: which plan joins were queued, so a
     // user delete leaves only plans Curator may have seen.
     super::binge::SQLITE_V2_MIGRATION,
-    // v170: binge object set version 3: the plans people started, kept until
+    // v171: binge object set version 3: the plans people started, kept until
     // Curator names them as requester, and the user-delete detach.
     super::binge::SQLITE_V3_MIGRATION,
-    // v171: watch-signal object set version 3: a `holder` only for a regular
+    // v172: watch-signal object set version 3: a `holder` only for a regular
     // episode, never a special Curator refuses.
     super::watch_signal::SQLITE_V3_MIGRATION,
 ];
@@ -2601,6 +2608,7 @@ impl SqliteStore {
         super::analysis_source_scope::verify_sqlite(conn)?;
         super::dv_m7_attempts::verify_sqlite(conn)?;
         super::dv_m7_outcomes::verify_sqlite(conn)?;
+        super::dv_active_area::verify_sqlite(conn)?;
         if !Self::native_authority_schema_exists(conn)? {
             return Err(StoreError::Migration(
                 "missing native storage identity schema".into(),

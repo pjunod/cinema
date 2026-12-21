@@ -1855,23 +1855,26 @@ mod tests {
             // v165 adds only the waiter consumer index; the fixture rewind
             // drops it with the subtitle scheduling indexes.
             "CREATE INDEX background_job_waiters_consumer",
-            // v166 installs the watch signals. The shared subtitle-index
+            // v166 adds the empty DV active-area table; the shared rewind
+            // drops it before v165.
+            "CREATE TABLE dv_active_area",
+            // v167 installs the watch signals. The shared subtitle-index
             // rewind removes their triggers, indexes, empty counter and
             // columns first.
             "CREATE TABLE IF NOT EXISTS watched_seq",
-            // v167 adds the binge-plan tables. The shared watch-signal rewind
+            // v168 adds the binge-plan tables. The shared watch-signal rewind
             // removes them, their trigger and the outbox columns first.
             "CREATE TABLE IF NOT EXISTS binge_plan_show",
-            // v168 replaces three watch-signal triggers and adds the
+            // v169 replaces three watch-signal triggers and adds the
             // user-delete leave. The shared binge rewind steps it back first.
             "CREATE TRIGGER IF NOT EXISTS watch_signal_user_leave",
-            // v169 adds the queued-join table. The shared watch-signal v2
+            // v170 adds the queued-join table. The shared watch-signal v2
             // rewind steps it back first.
             "CREATE TABLE IF NOT EXISTS binge_join_queued",
-            // v170 adds the start intents. The shared binge v2 rewind steps
+            // v171 adds the start intents. The shared binge v2 rewind steps
             // it back first.
             "CREATE TABLE IF NOT EXISTS binge_start_intent",
-            // v171 replaces two watch-signal triggers. The shared binge v3
+            // v172 replaces two watch-signal triggers. The shared binge v3
             // rewind steps it back first.
             "INSERT INTO watch_signal_schema(singleton, version) VALUES (1, 3)",
         ];
