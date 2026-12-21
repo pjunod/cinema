@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -312,6 +313,38 @@ class ReleasePublicationContractCase(unittest.TestCase):
         self.assertIn('verified_ref="$REGISTRY_IMAGE@$index_digest"', reuse)
         self.assertIn('test "$current_digest" = "$index_digest"', reuse)
         self.assertIn("scripts/container-smoke", reuse)
+
+    def test_release_artifacts_outlive_the_slower_platform_build(self):
+        # Forgejo expires an artifact one day before the days it was asked
+        # for, so `retention-days: 1` is swept while the slower platform still
+        # builds, and the alias job then finds no digest for the faster one.
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        retained = {}
+        for step in workflow.split("/upload-artifact@")[1:]:
+            step = re.split(r"\n(?:      - |  \S)", step, maxsplit=1)[0]
+            name = re.search(r"(?m)^          name: (\S.*)$", step).group(1)
+            days = re.search(r"(?m)^          retention-days: (\d+)$", step)
+            if days is None:
+                self.assertNotIn("retention-days:", step, name)
+            retained[name] = int(days.group(1)) if days else None
+        self.assertIn("release-image-digest-${{ matrix.arch }}", retained)
+        self.assertIn("verified-release-index-${{ matrix.arch }}", retained)
+        for name, days in retained.items():
+            with self.subTest(artifact=name):
+                # No value means the forge's default (90 days unless set).
+                self.assertTrue(days is None or days >= 2, days)
+
+    def test_alias_job_never_starts_an_emulated_image(self):
+        # plurxd cannot start under QEMU, so an existing alias whose arm64
+        # image was started on the X64 alias runner could never be advanced.
+        publish = WORKFLOW.read_text(encoding="utf-8").split("\n  publish:\n", 1)[1]
+        self.assertIn("runs-on: [self-hosted, Linux, X64, ", publish)
+        self.assertEqual(publish.count("scripts/container-smoke"), 1)
+        self.assertRegex(
+            publish,
+            r'if \[ "\$arch" = amd64 \]; then\n'
+            r' +scripts/container-smoke "\$image_ref" >&2\n +fi\n',
+        )
 
     def test_release_aliases_advance_monotonically(self):
         self.assertEqual(alias_action("minor", "0.2.7", None), "advance")

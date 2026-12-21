@@ -9,6 +9,7 @@ import tempfile
 import textwrap
 
 from .audio_route import SPDIF_ORDER
+from .presentation import native_frame
 from .mpv import MINIMUM_MPV, Mpv, MpvError, MpvTooOld, audio_driver_for, pipewire_output, resolve_renderer
 
 MEDIA = Path(__file__).resolve().parent / "checks"
@@ -113,16 +114,19 @@ def output(mpv, audio):
     native = properties(mpv, "native-dovi-target-state")
     dv = properties(mpv, "video-params").get("colormatrix") == "dolbyvision"
     details = f"{vo} · target {gamma} {gamut}"
-    generation = native.get("generation")
-    active = dv and native.get("active") is True and type(generation) is int and 0 <= generation < 2**63
-    if not active and vo == gamma == gamut == UNKNOWN:
+    native = native_frame(native) if dv else {}
+    if not native and vo == gamma == gamut == UNKNOWN:
         return UNKNOWN
-    if active:
+    if native:
         composed = native.get("enhancement-layer-composed")
         nlq = native.get("enhancement-layer-nlq-active")
-        details += " · native DV active"
+        mapped = native.get("physical-mapped")
+        if type(mapped) is bool:
+            details += " · physical mapping applied" if mapped else " · physical mapping skipped"
+        elif native["active"]:
+            details += " · native DV active"
         if type(composed) is bool:
-            details += " · layer composed" if composed else " · no layer composed"
+            details += " · layer composed" if composed else " · layer composition unconfirmed"
         if composed is True and type(nlq) is bool:
             details += " · residual enabled" if nlq else " · residual disabled"
     return details
