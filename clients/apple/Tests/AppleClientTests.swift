@@ -9806,6 +9806,11 @@ final class AppleClientTests: XCTestCase {
          "start_seconds":10.5,"media_origin_ms":10000,"vod":false}
         """#.utf8))
         XCTAssertEqual(copied.mediaOriginMs, 10_000)
+        XCTAssertFalse(PlayerController.sessionMediaOriginIsExact(copied))
+
+        var rollingZero = copied
+        rollingZero.mediaOriginMs = 0
+        XCTAssertFalse(PlayerController.sessionMediaOriginIsExact(rollingZero))
         XCTAssertEqual(
             PlayerController.sessionMediaOriginMs(copied, requestedStartMs: 10_500),
             10_000
@@ -9816,6 +9821,7 @@ final class AppleClientTests: XCTestCase {
          "start_seconds":10.5,"vod":false}
         """#.utf8))
         XCTAssertNil(legacy.mediaOriginMs)
+        XCTAssertFalse(PlayerController.sessionMediaOriginIsExact(legacy))
         XCTAssertEqual(
             PlayerController.sessionMediaOriginMs(legacy, requestedStartMs: 10_500),
             10_500
@@ -9825,6 +9831,7 @@ final class AppleClientTests: XCTestCase {
         {"session_id":"cached","playlist_url":"/hls/cached/index.m3u8",
          "start_seconds":0,"media_origin_ms":123000,"vod":true}
         """#.utf8))
+        XCTAssertTrue(PlayerController.sessionMediaOriginIsExact(cached))
         XCTAssertEqual(
             PlayerController.sessionMediaOriginMs(cached, requestedStartMs: 123_000),
             0

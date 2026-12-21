@@ -321,6 +321,8 @@ struct PlayerPlaybackInfoSource {
             return PlaybackInfoReading(value: state.word)
         case "waiting_reason":
             return snapshot.waitingReason.map { PlaybackInfoReading(value: $0) }
+        case "caption_placement":
+            return controller.captionPlacement.map { PlaybackInfoReading(value: $0.value, note: $0.note) }
         case "stalls":
             return PlaybackStatsReadings.interruptionsText(accessLog: snapshot.accessStalls, player: controller.stalls)
                 .map { PlaybackInfoReading(value: $0.text) }

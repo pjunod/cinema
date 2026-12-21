@@ -5069,6 +5069,18 @@ and ordinary rescans; replacing the media invalidates its old associations.
 
 Optional local CPU transcription (Settings → Subtitles → *Create them from the audio*; admins also get **Generate subtitles** on a title): setup, install, verification, Stop and troubleshooting are in [Generate subtitles offline — operations](server/SUBTITLE-GENERATION-OPERATIONS.md).
 
+**AI subtitle time to first cue.** The node producing a viewer's captions
+logs one INFO line per operation, `first AI subtitle cue readable` (target
+`plurxd::subtitle_ttfc`), with `operation_id`, `file_id`, `kind`
+(`audio`/`text`), `node`, `ttfc_ms` and the split `demand_to_prepare_claim_ms`,
+`prepare_run_ms`, `queue_wait_ms`, `decode_ms`, `inference_ms`, `publish_ms`,
+`heavy_permit_wait_ms` (-1: the step did not run on this boot). `/metrics`
+carries `plurx_subtitle_ttfc_seconds{kind}` and
+`plurx_subtitle_viewer_permit_wait_seconds{kind,outcome}`;
+`GET /api/v1/ai-subtitles/operations/{id}` returns `ttfc_ms` when the
+answering node produced the cue. Plan:
+[progressive subtitle translation](features/PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md).
+
 ## Sharing Cinema addresses — set up before creating invitations
 
 Managed native installations discover their Tailscale address and configure
