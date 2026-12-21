@@ -425,7 +425,11 @@ def origin(api, artifact, scope, current, current_run, *, tv_cases=False):
             'Expired/current/future origin')
     run = api.get(f'/actions/runs/{rid}')
     require(run['id'] == rid and run['repository']['id'] == scope['repository'], 'Foreign origin run')
+    require(run.get('event') == 'pull_request', 'Origin run is not a pull request')
+    require(isinstance(run.get('event_payload'), str), 'Origin run lacks a PR event payload')
     event = bounded_json(run['event_payload'].encode())
+    require(isinstance(event, dict) and type(event.get('number')) is int,
+            'Origin PR event lacks an integer pull request number')
     old_scope = {'repository': scope['repository'], 'pr': positive(event['number'])}
     bind_event(run, old_scope)
     commit = run['commit_sha']
