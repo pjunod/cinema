@@ -307,6 +307,10 @@ fn renderer_source_identity() -> String {
             include_bytes!("../../../tools/dv_processing/hevc-rasl-frame-thread.patch"),
         ),
         (
+            "layer_join.h",
+            include_bytes!("../../../tools/dv_processing/layer_join.h"),
+        ),
+        (
             "m7_limits.h",
             include_bytes!("../../../tools/dv_processing/m7_limits.h"),
         ),

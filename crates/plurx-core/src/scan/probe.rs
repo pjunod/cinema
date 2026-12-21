@@ -912,16 +912,13 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
         .unwrap_or(&empty);
 
     let (mut audio_i, mut sub_i) = (0i64, 0i64);
-    let mut video_seen = false;
+    let picture = first_playable_video(json);
 
     for stream in streams {
         match stream.get("codec_type").and_then(|v| v.as_str()) {
-            Some("video") if !video_seen => {
-                // Skip attached cover art / thumbnails.
-                if is_attached_pic(stream) {
-                    continue;
-                }
-                video_seen = true;
+            // Not attached cover art, a thumbnail or a separate Dolby Vision
+            // enhancement layer.
+            Some("video") if picture.is_some_and(|picture| std::ptr::eq(picture, stream)) => {
                 result.video_codec = str_field(stream, "codec_name");
                 result.video_codec_tag = video_codec_tag(stream);
                 result.field_order = str_field(stream, "field_order");
@@ -1022,12 +1019,9 @@ fn apply_stream_luminance(result: &mut ProbeResult, stream: &Value) {
 }
 
 /// The video stream [`parse_probe_json`] classifies: the first one that is
-/// not an attached picture.
+/// neither an attached picture nor a separate enhancement layer.
 fn first_playable_video(document: &Value) -> Option<&Value> {
-    document.get("streams")?.as_array()?.iter().find(|stream| {
-        stream.get("codec_type").and_then(Value::as_str) == Some("video")
-            && !is_attached_pic(stream)
-    })
+    super::dv_layers::picture_stream(document)
 }
 
 /// Whether the stream read left the selected video's dynamic range to its
@@ -1268,7 +1262,7 @@ fn disposition(stream: &Value, key: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn is_attached_pic(stream: &Value) -> bool {
+pub(super) fn is_attached_pic(stream: &Value) -> bool {
     disposition(stream, "attached_pic")
 }
 
@@ -2707,6 +2701,29 @@ pub(crate) mod tests {
             parse_probe_json(&valid_other).video_codec_tag.as_deref(),
             Some("avc1")
         );
+    }
+
+    #[test]
+    fn a_separate_enhancement_track_is_never_the_catalogued_picture() {
+        let base = serde_json::json!({"codec_type": "video", "codec_name": "hevc",
+            "width": 3840, "height": 2160, "color_transfer": "smpte2084"});
+        let enhancement = serde_json::json!({"codec_type": "video", "codec_name": "hevc",
+            "width": 1920, "height": 1080, "color_transfer": "smpte2084",
+            "side_data_list": [{"side_data_type": "DOVI configuration record",
+                "dv_profile": 7, "rpu_present_flag": 1, "el_present_flag": 1,
+                "bl_present_flag": 0, "dv_bl_signal_compatibility_id": 6}]});
+        for order in [[&base, &enhancement], [&enhancement, &base]] {
+            let mut streams = order.map(Clone::clone);
+            for (index, stream) in streams.iter_mut().enumerate() {
+                stream["index"] = index.into();
+            }
+            let document = serde_json::json!({ "streams": streams });
+            let result = parse_probe_json(&document);
+            assert_eq!((result.width, result.height), (Some(3840), Some(2160)));
+            assert_eq!(result.hdr.as_deref(), Some("hdr10"));
+            // Nothing plays the two together yet, so the title does not claim it.
+            assert!(result.dolby_vision.is_empty());
+        }
     }
 
     #[test]

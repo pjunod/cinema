@@ -8815,17 +8815,7 @@ pub fn absolute_video_ordinal(json: &serde_json::Value, ordinal: u32) -> Option<
 }
 
 pub fn first_playable_video_index(json: &serde_json::Value) -> Option<u32> {
-    json.get("streams")?
-        .as_array()?
-        .iter()
-        .find(|stream| {
-            stream.get("codec_type").and_then(serde_json::Value::as_str) == Some("video")
-                && !stream
-                    .get("disposition")
-                    .and_then(|value| value.get("attached_pic"))
-                    .and_then(serde_json::Value::as_i64)
-                    .is_some_and(|value| value != 0)
-        })?
+    crate::scan::dv_layers::picture_stream(json)?
         .get("index")?
         .as_u64()
         .and_then(|index| u32::try_from(index).ok())

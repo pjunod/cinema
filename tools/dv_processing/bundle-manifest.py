@@ -18,6 +18,7 @@ INPUTS = (
     'fel_compose.h',
     'fel_renderer.h',
     'hevc-rasl-frame-thread.patch',
+    'layer_join.h',
     'm7_limits.h',
     'm7_np1_encode.h',
     'm7_sample_v1.h',
