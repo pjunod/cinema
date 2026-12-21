@@ -619,6 +619,18 @@ local function rows()
             r[#r+1]={text='Edition '..tostring(id+1),selected=id==cinema().edition,
                 action=function() title_choice('edition',id) end}
         end
+        local picture = cinema().picture_output or {}
+        local function output_row(name, label)
+            local current = picture.active == name
+            local suffix = (picture.chosen == name and not current) and ' · next time you press Play' or ''
+            local disabled = name == 'tv' and picture.reason ~= nil
+            r[#r+1] = {text = label .. suffix, selected = picture.chosen == name, disabled = disabled,
+                action = not disabled and function() request('cinema-output', name) end or nil}
+        end
+        output_row('desktop', 'Picture on this desktop')
+        output_row('tv', 'Picture on the TV · Dolby Vision' .. (picture.connector and (' (' .. picture.connector .. ')') or ''))
+        if picture.fallback then r[#r+1] = {text = 'TV not used: ' .. picture.fallback, disabled = true}
+        elseif picture.reason then r[#r+1] = {text = 'TV: ' .. picture.reason, disabled = true} end
     elseif S.menu == 'info' then
         r = playback_info()
     end

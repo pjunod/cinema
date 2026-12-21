@@ -203,6 +203,25 @@ pub struct DisplayCaps {
     /// Active render-container backing pixels, independent of panel grade.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation_target: Option<super::candidate::PresentationTarget>,
+    /// How the client's display takes Dolby Vision when `dolby_vision` is
+    /// claimed. Diagnostic only; it never changes route selection, because
+    /// in every mode the client maps or forwards the same streams it claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dolby_vision_mode: Option<DolbyVisionMode>,
+}
+
+/// The Linux player sends `lldv` when it maps Dolby Vision itself for a
+/// television that takes low-latency Dolby Vision over HDMI
+/// (clients/linux-player/plurx_player/tv_route.py). `tv_led` is reserved for
+/// a television that runs display management itself. Any other value reads
+/// as `unknown` rather than refusing the whole document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DolbyVisionMode {
+    Lldv,
+    TvLed,
+    #[serde(other)]
+    Unknown,
 }
 
 impl DisplayCaps {
@@ -573,6 +592,7 @@ impl DeviceCaps {
                 hdr10plus: None,
                 peak_source: None,
                 presentation_target: None,
+                dolby_vision_mode: None,
             }),
             learned_limits: Vec::new(),
             legacy_blanket_dolby_vision: legacy.dv && !legacy.dv_profiles_sent,
@@ -1374,6 +1394,28 @@ mod display_target_tests {
         assert!(!caps(&["hls", "hls-bounded-range-v1"]).plays_split_av());
         assert!(!caps(&["hls-split-av-v2", "HLS-SPLIT-AV-V1"]).plays_split_av());
         assert!(!caps(&[]).plays_split_av());
+    }
+
+    #[test]
+    fn dolby_vision_mode_is_optional_and_tolerates_new_values() {
+        let lldv: DisplayCaps =
+            serde_json::from_str(r#"{"hdr":true,"dolby_vision":true,"dolby_vision_mode":"lldv"}"#)
+                .expect("lldv caps");
+        assert_eq!(lldv.dolby_vision_mode, Some(DolbyVisionMode::Lldv));
+        assert!(lldv.dolby_vision);
+        let tv_led: DisplayCaps =
+            serde_json::from_str(r#"{"dolby_vision_mode":"tv_led"}"#).expect("tv-led caps");
+        assert_eq!(tv_led.dolby_vision_mode, Some(DolbyVisionMode::TvLed));
+        let later: DisplayCaps =
+            serde_json::from_str(r#"{"dolby_vision":true,"dolby_vision_mode":"source_led"}"#)
+                .expect("an unknown mode keeps the document");
+        assert_eq!(later.dolby_vision_mode, Some(DolbyVisionMode::Unknown));
+        assert!(later.dolby_vision);
+        let absent: DisplayCaps = serde_json::from_str("{}").expect("old caps");
+        assert_eq!(absent.dolby_vision_mode, None);
+        assert!(!serde_json::to_string(&absent)
+            .expect("caps serialize")
+            .contains("dolby_vision_mode"));
     }
 
     #[test]

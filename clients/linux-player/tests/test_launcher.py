@@ -975,3 +975,134 @@ class FilmTimeline(LauncherCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+FAKE_LEASE = r'''
+import json, os, sys
+directory = os.path.dirname(os.path.abspath(sys.argv[0]))
+with open(os.path.join(directory, "lease-argv.json"), "w") as out:
+    json.dump(sys.argv[1:], out)
+if os.path.exists(os.path.join(directory, "lease-refuse")):
+    sys.exit(69)
+command = [a.replace("{lease_fd}", "7") for a in sys.argv[sys.argv.index("--") + 1:]]
+os.execv(command[0], command)
+'''
+
+
+class TelevisionRoute(LauncherCase):
+    """Cinema's picture output on a leased television (tv_route.py), with the
+    display tools replaced: the lease helper runs the fake mpv."""
+
+    def setUp(self):
+        super().setUp()
+        self.lease = os.path.join(self.bin, "dv-hdmi-lease")
+        with open(self.lease, "w", encoding="utf-8") as handle:
+            handle.write(f"#!{sys.executable}\n{FAKE_LEASE}")
+        os.chmod(self.lease, 0o755)
+        self.restored = []
+        self.controls = []
+        self.route = launcher_module.tv_route.TvRoute("HDMI-A-1", 1000.0, "46d00003" + "00" * 23,
+                                                      self.lease, "/usr/bin/dv-hdmi-reset")
+        self.reason = None
+        self.mpv.props(current_vo="gpu-next")
+
+    def choose_tv(self):
+        from plurx_player.cinema import Preferences
+        Preferences(self.config).set_picture_output("tv", "HDMI-A-1")
+
+    def probe(self, binary, env, preferred):
+        self.assertEqual(preferred, "HDMI-A-1" if os.path.exists(os.path.join(self.config, "playback.json"))
+                         else None)
+        if self.reason:
+            return launcher_module.tv_route.Probe(None, self.reason, "HDMI-A-1")
+        return launcher_module.tv_route.Probe(self.route, None, "HDMI-A-1")
+
+    def controls_window(self, ipc, connector, env):
+        self.controls.append((ipc, connector))
+        return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+
+    def play(self):
+        self.close_at(6)
+        return self.run_launcher(tv_restore=lambda env, log: self.restored.append(True),
+                                 tv_probe=self.probe, tv_controls=self.controls_window)
+
+    def caps(self):
+        return self.server.calls("POST", pattern=r"/decision$")[0]["body"]["caps"]
+
+    def picture(self):
+        published = [c[2] for c in self.mpv.commands() if c[:2] == ["set_property", "user-data/cinema"]]
+        return published[-1]["picture_output"]
+
+    def test_the_desktop_stays_the_default_and_the_route_is_offered(self):
+        self.assertEqual(self.play(), 0)
+        self.assertEqual(self.restored, [True])
+        self.assertFalse(os.path.exists(os.path.join(self.bin, "lease-argv.json")))
+        self.assertIn("--gpu-api=vulkan", self.mpv.argv())
+        self.assertNotIn("dolby_vision_mode", self.caps()["display"])
+        self.assertEqual(self.controls, [])
+        self.assertEqual(self.picture(), {"chosen": "desktop", "active": "desktop", "connector": "HDMI-A-1",
+                                          "reason": None, "fallback": None})
+
+    def test_a_chosen_television_plays_on_the_lease_with_controls_and_lldv_caps(self):
+        self.choose_tv()
+        self.assertEqual(self.play(), 0)
+        with open(os.path.join(self.bin, "lease-argv.json"), encoding="utf-8") as handle:
+            lease = json.load(handle)
+        self.assertEqual(lease[:6], ["run", "--connector", "HDMI-A-1", "--reset-command",
+                                     "/usr/bin/dv-hdmi-reset {lease_fd}", "--"])
+        argv = self.mpv.argv()
+        for option in ("--gpu-context=drm", "--drm-lease-fd=7", "--drm-hdr-metadata=no", "--target-peak=1000",
+                       "--drm-vsif-metadata=46d00003" + "00" * 23):
+            self.assertIn(option, argv)
+        self.assertNotIn("--gpu-api=vulkan", argv)
+        self.assertNotIn("--target-colorspace-hint=yes", argv)
+        self.assertEqual(self.caps()["display"], {"hdr": True, "dolby_vision": True, "dolby_vision_mode": "lldv"})
+        self.assertEqual([c[1] for c in self.controls], ["HDMI-A-1"])
+        self.assertEqual(self.picture()["active"], "tv")
+
+    def test_a_refused_lease_falls_back_to_the_desktop_before_caps_go_out(self):
+        self.choose_tv()
+        open(os.path.join(self.bin, "lease-refuse"), "w").close()
+        self.assertEqual(self.play(), 0)
+        self.assertIn("--gpu-api=vulkan", self.mpv.argv())
+        self.assertNotIn("dolby_vision_mode", self.caps()["display"])
+        self.assertEqual(self.controls, [])
+        picture = self.picture()
+        self.assertEqual((picture["chosen"], picture["active"]), ("tv", "desktop"))
+        self.assertEqual(picture["fallback"], "The TV output could not be started")
+
+    def test_a_renderer_that_cannot_open_the_television_falls_back_to_the_desktop(self):
+        self.choose_tv()
+        self.mpv.props(current_vo=None)
+        with mock.patch.object(mpv_module, "TV_OUTPUT_TIMEOUT", 0.5):
+            self.assertEqual(self.play(), 0)
+        self.assertIn("--gpu-api=vulkan", self.mpv.argv())
+        self.assertNotIn("dolby_vision_mode", self.caps()["display"])
+        self.assertEqual(self.picture()["fallback"], "The TV output could not be started")
+
+    def test_playback_on_the_television_stops_when_its_control_window_dies(self):
+        self.choose_tv()
+        self.controls_window = lambda ipc, connector, env: (
+            self.controls.append(connector) or subprocess.Popen([sys.executable, "-c", "pass"]))
+        self.clock.at(30, self.mpv.close)
+        self.assertEqual(self.run_launcher(tv_restore=lambda env, log: None, tv_probe=self.probe,
+                                           tv_controls=self.controls_window), 0)
+        self.assertIn(["quit"], self.mpv.commands())
+
+    def test_an_unavailable_television_says_why_and_plays_on_the_desktop(self):
+        self.choose_tv()
+        self.reason = "No television output is offered for lease"
+        self.assertEqual(self.play(), 0)
+        self.assertFalse(os.path.exists(os.path.join(self.bin, "lease-argv.json")))
+        self.assertIn("--gpu-api=vulkan", self.mpv.argv())
+        picture = self.picture()
+        self.assertEqual((picture["active"], picture["reason"], picture["fallback"]),
+                         ("desktop", self.reason, self.reason))
+
+    def test_a_renderer_without_native_dolby_vision_is_not_offered_the_route(self):
+        self.mpv.state["native_dovi"] = False
+        self.mpv._write_state()
+        self.choose_tv()
+        self.assertEqual(self.play(), 0)
+        self.assertEqual(self.picture()["reason"], "This mpv does not map Dolby Vision itself")
+        self.assertIn("--gpu-api=vulkan", self.mpv.argv())

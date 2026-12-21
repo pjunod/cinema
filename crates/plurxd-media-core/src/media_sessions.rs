@@ -2102,6 +2102,7 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
             max_nits: _,
             peak_source: _,
             presentation_target: _,
+            dolby_vision_mode: _,
         } = display;
     }
     bytes = bytes.checked_add(requested_vec_bytes(video)?)?;

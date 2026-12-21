@@ -36,6 +36,8 @@ SAFETY_ARGS = ["--ytdl=no"]
 # environment without them.
 LOADER_OVERRIDES = ("LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT")
 CLOSED = "__closed__"
+# Seconds a television start may take to open its output (tv_route.py).
+TV_OUTPUT_TIMEOUT = 10.0
 CINEMA_SCRIPT = Path(__file__).resolve().parent / "scripts" / "cinema.lua"
 
 
@@ -143,8 +145,13 @@ def resolve_renderer(explicit=None):
 
 
 class Mpv:
-    def __init__(self, binary, socket_path, title="plurx Player", config_dir=None, audio_driver=None):
+    def __init__(self, binary, socket_path, title="plurx Player", config_dir=None, audio_driver=None,
+                 tv_route=None):
         self.binary = binary
+        # A tv_route.TvRoute runs mpv under dv-hdmi-lease on the television;
+        # the process this object holds is then the lease helper, which
+        # stops mpv and restores the desktop when it is stopped.
+        self.tv_route = tv_route
         # mpv's first audio output (see audio_driver_for); playback follows
         # the route by setting the ao property afterwards. None or empty
         # lets mpv probe its own list.
@@ -170,10 +177,14 @@ class Mpv:
         # Keep the window alive at EOF: the launcher owns next-episode transitions.
         config = [f"--config-dir={self.config_dir}"] if self.config_dir else []
         audio = [f"--ao={self.audio_driver}"] if self.audio_driver else []
-        return [self.binary, *config, *audio, "--idle=yes", "--keep-open=yes", "--force-window=yes", "--no-terminal",
+        args = [self.binary, *config, *audio, "--idle=yes", "--keep-open=yes", "--force-window=yes", "--no-terminal",
                 f"--input-ipc-server={self.socket_path}", f"--title={self.title}",
                 *VIDEO_ARGS, *SEEK_ARGS, *SAFETY_ARGS,
                 "--osc=no", f"--script={CINEMA_SCRIPT}"]
+        if self.tv_route is not None:
+            from .tv_route import wrap
+            args = wrap(args, self.tv_route)
+        return args
 
     def start(self, connect_timeout=15.0):
         env = loader_environment()
@@ -195,6 +206,26 @@ class Mpv:
         self._sock = sock
         threading.Thread(target=self._read, name="mpv-ipc", daemon=True).start()
         self._require_release()
+        if self.tv_route is not None:
+            self._require_output()
+
+    def _require_output(self):
+        """On the television, a good start is one whose video output opened.
+
+        mpv answers IPC before --force-window=immediate opens the output, and
+        exits when it cannot; until then current-vo is empty.
+        """
+        deadline = time.monotonic() + TV_OUTPUT_TIMEOUT
+        while True:
+            if self.closed or self.proc.poll() is not None:
+                self.kill()
+                raise MpvError("mpv could not open the television output")
+            if self.get("current-vo"):
+                return
+            if time.monotonic() > deadline:
+                self.kill()
+                raise MpvError("mpv did not open the television output in time")
+            time.sleep(0.05)
 
     def _require_release(self):
         """Refuse an mpv without the user-data properties Cinema talks through.
@@ -204,6 +235,9 @@ class Mpv:
         play fails later with "set_property: property not found".
         """
         version = self.get("mpv-version")
+        if version is None and (self.closed or self.proc.poll() is not None):
+            self.kill()
+            raise MpvError(f"mpv exited with status {self.proc.returncode} before it was ready")
         release = mpv_release(version)
         if release is not None and release < MINIMUM_MPV:
             self.kill()
@@ -300,13 +334,16 @@ class Mpv:
     def quit(self, timeout=5.0):
         if self.proc is None:
             return
+        if self._sock is None:
+            self.kill()  # never connected: nothing to ask, nothing to wait for
+            return
         if self.proc.poll() is None and not self.closed:
             try:
                 self.command("quit", timeout=2.0)
             except MpvError:
                 pass
         try:
-            self.proc.wait(timeout=timeout)
+            self.proc.wait(timeout=timeout + (15 if self.tv_route is not None else 0))
         except subprocess.TimeoutExpired:
             self.kill()
         self._close_socket()
@@ -315,7 +352,9 @@ class Mpv:
         if self.proc is not None and self.proc.poll() is None:
             self.proc.terminate()
             try:
-                self.proc.wait(timeout=3)
+                # The lease helper stops mpv (up to 3 s), clears the vendor
+                # InfoFrame and restores the desktop before it exits.
+                self.proc.wait(timeout=20 if self.tv_route is not None else 3)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()

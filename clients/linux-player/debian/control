@@ -13,7 +13,7 @@ Rules-Requires-Root: no
 Package: plurx-player
 Architecture: amd64
 Depends: ${misc:Depends}, ${python3:Depends}, mpv (>= 0.36), python3 (>= 3.10), zenity
-Recommends: plurx-cinema-jellyfin-runtime, desktop-file-utils, mesa-vulkan-drivers | vulkan-icd
+Recommends: plurx-cinema-jellyfin-runtime, desktop-file-utils, mesa-vulkan-drivers | vulkan-icd, python3-gi, gir1.2-gtk-4.0
 Description: Cinema playback controls for plurx titles on Linux
  plurx Player plays titles handed over from the plurx web app in the system
  mpv, with Cinema controls, scoped server sessions and progress reporting.

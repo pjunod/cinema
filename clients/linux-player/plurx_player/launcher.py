@@ -23,8 +23,9 @@ from .api import ApiError, Http, error_text
 from .audio_route import RouteMonitor
 from .caps import device_caps
 from .handoff import HandoffUrlError, normalize_origin, parse_handoff_url
-from .mpv import Mpv, MpvError, audio_driver_for, pipewire_output, resolve_renderer
+from .mpv import Mpv, MpvError, audio_driver_for, loader_environment, pipewire_output, resolve_renderer
 from .playback import Playback, PlaybackError, Timing
+from . import tv_route
 from .trust import TrustStore, default_config_dir, ensure_trusted, zenity_confirm, zenity_error
 
 EXIT_OK = 0
@@ -93,6 +94,12 @@ class Deps:
     # The audio output follower (audio_route.RouteMonitor): what the current
     # output accepts decides mpv's local audio-spdif option.
     audio_routes: Callable[[], object] = lambda: RouteMonitor(lambda route: None)
+    # The television route (tv_route.py): restore a stale desktop
+    # configuration, probe the route, and start the desktop control window.
+    tv_restore: Callable = tv_route.restore_stale
+    tv_probe: Callable = tv_route.probe
+    tv_controls: Callable = lambda ipc, connector, env: subprocess.Popen(
+        [*tv_route.CONTROLS, "--ipc", ipc, "--connector", connector], stdin=subprocess.DEVNULL, env=env)
 
 
 class Terminated(BaseException):
@@ -224,7 +231,7 @@ def _redeem_and_play(args, deps, handoff, http, gate):
             or not redeemed["token"]:
         deps.error(f"plurx refused the handoff: {error_text(redeemed, f'HTTP {status}')}")
         return EXIT_REDEEM
-    runtime = mpv = playback = None
+    runtime = mpv = playback = controls = None
     failure = None
     routes = None
     try:
@@ -241,9 +248,17 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         # also supports mpv builds without that TrueHD sample entry.
         split_truehd = scoped_cinema(binary)
 
+        env = loader_environment()
+        # Whatever the route: a killed earlier run may have left the
+        # television out of the desktop.
+        deps.tv_restore(env, log)
+        from .cinema import Preferences
+        preferences = Preferences(deps.config_dir or default_config_dir())
+        picture, tv = _picture(deps, binary, native_dovi, env, preferences)
+
         def caps_for(route):
             return device_caps(VERSION, native_dovi=native_dovi, split_truehd=split_truehd,
-                               route=route)
+                               route=route, dolby_vision_mode="lldv" if picture["active"] == "tv" else None)
 
         routes = deps.audio_routes()
         # Reads the output once, then follows it. mpv opens audio on the
@@ -252,17 +267,42 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         pipewire = pipewire_output(binary)
         audio_driver = audio_driver_for(routes.current, pipewire)
         runtime = tempfile.mkdtemp(prefix=RUNTIME_PREFIX, dir=_runtime_base(deps))
-        mpv = Mpv(binary, os.path.join(runtime, SOCKET_NAME),
-                  config_dir=os.path.join(deps.config_dir or default_config_dir(), "mpv"),
-                  audio_driver=audio_driver)
-        mpv.start()
-        from .cinema import Preferences
-        preferences = Preferences(deps.config_dir or default_config_dir())
+        socket_path = os.path.join(runtime, SOCKET_NAME)
+
+        def renderer(route):
+            return Mpv(binary, socket_path, config_dir=os.path.join(deps.config_dir or default_config_dir(), "mpv"),
+                       audio_driver=audio_driver, tv_route=route)
+        mpv = renderer(tv)
+        try:
+            mpv.start()
+        except MpvError as error:
+            if tv is None:
+                raise
+            # The lease helper has already put the desktop back. Caps go out
+            # only after this, so the server never chooses for a television
+            # that is not in use.
+            log(f"television route failed, using the desktop: {error}")
+            picture.update(active="desktop", fallback="The TV output could not be started")
+            tv = None
+            try:
+                os.unlink(socket_path)  # the stopped renderer's socket
+            except FileNotFoundError:
+                pass
+            mpv = renderer(None)
+            mpv.start()
+        if tv is not None:
+            try:
+                controls = deps.tv_controls(socket_path, tv.connector, env)
+            except OSError as error:
+                log(f"TV control window failed: {error}")
+            # Without the window, playback on the television has no input:
+            # stop it rather than leave a film running that cannot be paused.
+            _watch_controls(controls, mpv)
         while True:
             # All renderers follow PipeWire. Only the qualified renderer
             # advertises the extra HLS sample entries.
             playback = Playback(http, mpv, redeemed, caps_for(routes.current), deps.clock, deps.sleep,
-                                deps.timing, log, preferences,
+                                deps.timing, log, preferences, picture=picture,
                                 pipewire_output=pipewire, audio_driver=audio_driver,
                                 routes=routes, caps_for=caps_for)
             code = playback.run()
@@ -287,11 +327,54 @@ def _redeem_and_play(args, deps, handoff, http, gate):
                 routes.stop()
         finally:
             _teardown(http, playback, mpv, runtime, deps)
+            _stop_controls(controls)
     # After the release: a dialog waits for the viewer, and the session and
     # token must not wait with it.
     if failure:
         deps.error(failure)
     return code
+
+
+def _picture(deps, binary, native_dovi, env, preferences):
+    """The picture output state for Cinema's settings, and the route to use."""
+    if not native_dovi:
+        found = tv_route.Probe(None, "This mpv does not map Dolby Vision itself")
+    else:
+        try:
+            found = deps.tv_probe(binary, env, preferences.tv_connector)
+        except Exception as error:  # noqa: BLE001 (a probe failure only hides the option)
+            found = tv_route.Probe(None, f"The TV check failed: {type(error).__name__}")
+    chosen = preferences.picture_output == "tv"
+    use = found.route if chosen else None
+    picture = {"active": "tv" if use else "desktop", "connector": found.connector, "reason": found.reason,
+               "fallback": found.reason if chosen and use is None else None}
+    if chosen and use is None:
+        log(f"television route chosen but unavailable: {found.reason}")
+    return picture, use
+
+
+def _watch_controls(controls, mpv):
+    def watch():
+        if controls is not None:
+            controls.wait()
+        if not mpv.closed and mpv.proc is not None and mpv.proc.poll() is None:
+            log("the TV control window closed; stopping playback on the TV")
+            try:
+                mpv.command("quit", timeout=2.0)
+            except MpvError:
+                pass
+    threading.Thread(target=watch, name="tv-controls", daemon=True).start()
+
+
+def _stop_controls(controls):
+    if controls is None or controls.poll() is not None:
+        return
+    controls.terminate()
+    try:
+        controls.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        controls.kill()
+        controls.wait()
 
 
 SCOPED_MPV = "/usr/lib/plurx/cinema-jellyfin/mpv"

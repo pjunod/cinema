@@ -182,6 +182,23 @@ do
     reset();update('user-data/cinema',scoped);click(1035,681)
     for i=1,11 do press('down') end
     press('enter');eq(last()[3],'sub_delay:+')
+    -- Picture output rows close the settings menu: speed 6, audio sync 3,
+    -- autoplay 1, subtitle sync 3, zoom 3, reset 1, then desktop and TV.
+    local tv=context({picture_output={chosen='desktop',active='desktop',connector='HDMI-A-1'}})
+    reset();update('user-data/cinema',tv);click(1035,681)
+    for i=1,18 do press('down') end
+    assert(overlay.data:find('Picture on the TV',1,true) and overlay.data:find('HDMI-A-1',1,true))
+    press('enter');eq(last()[2],'cinema-output');eq(last()[3],'tv')
+    tv.picture_output={chosen='tv',active='desktop',connector='HDMI-A-1'}
+    reset();update('user-data/cinema',tv);click(1035,681)
+    for i=1,18 do press('down') end
+    assert(overlay.data:find('next time you press Play',1,true))
+    local unavailable=context({picture_output={chosen='desktop',active='desktop',
+        reason='No television output is offered for lease'}})
+    reset();update('user-data/cinema',unavailable);click(1035,681)
+    for i=1,18 do press('down') end
+    assert(overlay.data:find('No television output is offered for lease',1,true))
+    press('enter');eq(#commands,0)
     reset();update('user-data/cinema',context())
 end
 -- Both Info entry points show playback observations, including changes without
