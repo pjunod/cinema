@@ -319,60 +319,42 @@ node's unpromoted local assets that an earlier boot attested and suspends
 their operations into a new epoch; a later request re-proves the source. Read
 leases do not protect them. A cluster import retires unpromoted local assets.
 
-3. **Unconfirmed resume of a digest-holding asset.** A preparation for an
-   operation whose asset already records a complete digest (a full-digest
-   asset, or a local asset an earlier boot promoted) no longer hashes in the
-   foreground, where it held the node's heavy permit for minutes after every
-   restart. Unless this boot already hashed the held object, it binds this
-   boot's attestation as an **unconfirmed** binding under the asset's own key
-   and kind, joins the asset (its held object vouches for that key) and
-   returns; ranges publish at once under the same per-boot rules as a
-   provisional proof. The same background lane then re-proves the recorded
-   digest: the store lists the binding as promotable with that digest as
-   `expected_sha256`. A matching digest confirms the binding and the cores
-   this boot published under it (and a complete finish becomes a stored track
-   in the same transaction). Another digest retires the asset, deletes its
-   cores and suspends the operation into a new epoch: this node's source is
-   not the asset's bytes. An attested object that is gone discards only the
-   cores this boot published under the binding, then drops it. A boot that
-   already holds the digest binds it as before (`content_sha256`).
+3. **Unconfirmed resume of a digest-holding asset.** After restart, Prepare
+   binds this boot's attestation under the asset's key and kind. The held
+   object vouches for the key, and ranges publish under the per-boot
+   provisional rules. A cached digest binds as confirmed (`content_sha256`).
+   Otherwise the binding is unconfirmed and the background lane re-proves
+   the recorded digest (`expected_sha256`). A match confirms the binding
+   and its cores and materializes a complete track in the same transaction.
+   A mismatch retires the asset, deletes its cores and suspends the operation
+   into a new epoch. If the object is gone, the store discards only this
+   boot's unproved cores and drops the binding.
 
-   The durability rule lives in the store guards. A core accepted under an
-   unconfirmed binding records its node and boot
-   (`subtitle_translation_segments.unproved_node`/`unproved_boot`; NULL for
-   every core an older binary or a confirmed binding wrote). No stored track
-   is written while an asset holds such a core. A Shared-caption read never
-   sees one, sees the asset's proved cores, never reports the asset complete,
-   and the manifest revision moves when a core is proved or discarded. A core
-   is proved by its boot's re-proof or by a confirmed bind of the same boot
-   and held object (a viewer re-opening once the cached proof holds the
-   digest), in that bind's transaction. An unconfirmed bind onto this boot's
-   confirmed binding of the same held object and key stays confirmed and
-   queues no second hash. The binding's `unconfirmed` column is NULL,
-   `'bound'`, or `'published'` while its cores are unproved; another boot,
-   held object or key of the node cannot take a `'published'` binding over.
-   A `'bound'` row never blocks. Viewers' live reads follow the per-node
-   provisional rules.
+   Unproved cores carry `unproved_node` and `unproved_boot`. Older and
+   confirmed writes leave both NULL. Such cores prevent a stored track.
+   Shared-caption readers see proved cores only and report the asset as
+   incomplete. Viewer reads use the per-node provisional rules. A background
+   match or a confirmed rebind of the same boot and object proves those
+   cores and advances the manifest revision. An unconfirmed rebind of the
+   same boot, object and key keeps an existing confirmation. The binding's
+   `unconfirmed` column is NULL, `'bound'` or `'published'`. A `'bound'` row
+   never blocks reassignment. A `'published'` row fences takeover by a
+   different boot, object or key for that node.
 
-   A boot superseded before it confirms loses exactly its unproved cores; the
-   asset, its key, its digest and every proved core stay. In one transaction
-   the current epoch's range rows of those cores become `cancelled`, so
-   exactly they re-queue and a kept core is never re-cut; `accepted_bytes`
-   drops and the manifest revision moves; viewer leases that could see them
-   end; a complete operation becomes partial; the binding returns to
-   `'bound'`. Triggers, fenced on boot liveness as for provisional proofs: a
-   later boot of the same node sweeping or binding; the same for a removed
-   node's cores; the gone-object re-proof; a clustering import.
+   A same-node boot change or node removal can discard unproved cores
+   during sweep or bind. A gone-object re-proof or cluster import can also
+   discard them. The asset, key, digest and proved cores survive. The store
+   cancels only the affected range rows so those ranges requeue. It reduces
+   `accepted_bytes`, advances the manifest, ends affected viewer leases,
+   marks a complete operation partial and returns the binding to `'bound'`.
 
-   Consequences, accepted: a node that stays down without being removed keeps
-   its unproved cores, and so their asset out of stored tracks, until it
-   returns (its next boot discards them) or is removed: the store records no
-   per-boot liveness, so a partitioned boot might yet confirm. Other nodes
-   still finish the remaining cores. In a mixed-version cluster an older
-   binary refuses the new schema on restart, writes only confirmed bindings
-   and proved cores, and its guards do not read the new columns: after a
-   same-epoch retarget it could materialize an asset carrying a newer node's
-   unproved cores, until the last old binary is upgraded.
+   A down node keeps its unproved cores until it restarts or is removed.
+   The store cannot distinguish a dead boot from a partitioned one that may
+   still confirm. Other nodes can finish the remaining cores. During a mixed
+   rollout an old binary refuses the new schema on restart. An old binary
+   still running may materialize an asset with unproved cores after a
+   same-epoch retarget because its guards ignore the new columns.
+
 Core/lead own the identity protocol and engine owns held-source enforcement.
 Test equal scanner metadata with different bytes on two nodes (refuse), same
 bytes/different inodes (allow after verification), replacement during hashing,
