@@ -697,6 +697,39 @@ final class PlayerController: ObservableObject {
     @Published private(set) var finished = false
     @Published private(set) var pgsOverlayWindow: PGSOverlayWindow?
     @Published private(set) var pgsOverlayStatus: PGSOverlayStatus = .off
+    /// How generated captions are placed: by the detector, or ahead of it
+    /// by a confirmed Dolby Vision Level 5 timeline (Playback Info,
+    /// docs/clients/DV-LEVEL5-CAPTION-HINT.md §6.5). Nil while none show.
+    @Published private(set) var captionPlacement: CaptionPlacementReport?
+    /// Timelines read for this player's files, for its lifetime (§6.4).
+    private let dvActiveAreaCache = DVActiveAreaCache()
+
+    func noteCaptionPlacement(_ report: CaptionPlacementReport?) {
+        if captionPlacement != report { captionPlacement = report }
+    }
+
+    /// The playing file's Level 5 timeline route. A downloaded copy plays
+    /// without the server, so it has none.
+    var captionHintSource: CaptionHintSource? {
+        #if os(iOS)
+        guard offlineId == nil else { return nil }
+        #endif
+        // Runs map to item time by the media origin, so only a server-exact
+        // origin may carry a hint (§6.1): never the start-seconds fallback.
+        guard baseMsExact, fileId > 0, let model, let context = fileContext,
+              (try? context.localID(expected: fileId)) != nil else { return nil }
+        let id = fileId
+        return CaptionHintSource(key: "local:\(id)", cache: dvActiveAreaCache, fetch: { tag in
+            try await model.dvActiveArea(fileId: id, fileContext: context, ifNoneMatch: tag)
+        }, distrusted: { [weak self] event in self?.reportCaptionHintDistrust(event) })
+    }
+
+    /// The client log's record of a contradicted Level 5 timeline (§6.5).
+    private func reportCaptionHintDistrust(_ distrust: CaptionHintDistrust) {
+        reportMarkerEvent("caption_hint_distrusted",
+                          detail: "key=\(distrust.key) generation=\(distrust.generation) item_ms=\(Int((distrust.itemSeconds * 1_000).rounded()))",
+                          message: distrust.reason)
+    }
     @Published private(set) var lastTTFFMs: Int?
     /// This attachment has presented a frame (or, without a local picture,
     /// progressed). Playback info's Starting phase reads this, not TTFF.
@@ -711,6 +744,8 @@ final class PlayerController: ObservableObject {
     @Published private(set) var playbackControlSummary: String?
 
     private var baseMs = 0
+    /// The item is on a proved source clock, as required by the Level 5 hint.
+    private var baseMsExact = true
     private var itemId = 0
     private var fileId = 0
     private var fileContext: PlaybackFileContext?
@@ -2123,6 +2158,7 @@ final class PlayerController: ObservableObject {
         latestAutoCompletedTransfer = nil
         autoMildSamples = 0
         baseMs = 0
+        baseMsExact = true
         player.play()
         if !wantsPlayback { player.pause() }
         if startMs > 0 {
@@ -4607,6 +4643,7 @@ final class PlayerController: ObservableObject {
         var startupSeekReady = false
         #endif
         var nextBaseMs = 0
+        var nextBaseExact = true
 
         // Only automatic stall recovery is bounded. Every other open — a seek,
         // a quality/audio/subtitle change, a compatibility retry — is fresh
@@ -4861,6 +4898,7 @@ final class PlayerController: ObservableObject {
             usesDirectTimeline = isVOD
             if knownDurationMs <= 0 { knownDurationMs = hls.durationMs ?? 0 }
             nextBaseMs = Self.sessionMediaOriginMs(hls, requestedStartMs: startMs)
+            nextBaseExact = Self.sessionMediaOriginIsExact(hls)
             if isVOD {
                 if startMs > 0 { seekAfterAttach = startMs }
                 #if os(tvOS)
@@ -4993,6 +5031,7 @@ final class PlayerController: ObservableObject {
         // creation mixed the predecessor's local time into the successor's
         // base and was the source of the apparently random seek jumps.
         baseMs = nextBaseMs
+        baseMsExact = nextBaseExact
         progressiveCaptions.mediaChanged()
         if seekAfterAttach == nil {
             ttffMeasurement.rebasePosition(at: realPositionMs())
@@ -9534,14 +9573,13 @@ final class PlayerController: ObservableObject {
         )
     }
 
-    /// The same rule over a raw origin rather than an `HlsStart`.
-    ///
-    /// A prepared successor arrives as four fields on a control action, not as
-    /// a create response, and it still has to be aligned by exactly the
-    /// arithmetic a created session is. Generalising rather than writing a
-    /// second copy is the whole point: two alignment implementations that
-    /// disagree produce a handoff that lands a few hundred milliseconds off
-    /// and looks like a stutter nobody can attribute.
+    /// Local create publishes a numeric origin even when the probe falls
+    /// back to the requested position. Whole-title VOD proves source zero.
+    nonisolated static func sessionMediaOriginIsExact(_ hls: HlsStart) -> Bool {
+        hls.vod == true
+    }
+
+    /// Use the same alignment for a create response and a prepared successor.
     nonisolated static func sessionMediaOriginMs(
         vod: Bool,
         mediaOriginMs: Int?,
@@ -11889,7 +11927,7 @@ extension PlayerController: PreparedSuccessorHost {
         let boundaryMs = rendezvous.filmPositionMs
         let incumbent = player.currentItem
         let incumbentState = (sessionId: sessionId, candidateId: autoActiveCandidateId,
-            baseMs: baseMs, path: activeMediaPath,
+            baseMs: baseMs, baseExact: baseMsExact, path: activeMediaPath,
             authenticated: activeMediaAuthenticated, height: sessionHeight, direct: isDirectPlayback,
             vod: isVOD, directTimeline: usesDirectTimeline,
             status: sessionStatus, diagnostic: diagnosticSessionStatus, observedAt: diagnosticSessionStatusObservedAt,
@@ -11927,6 +11965,8 @@ extension PlayerController: PreparedSuccessorHost {
         sessionId = action.sessionId
         autoActiveCandidateId = action.effectiveSelection.candidateId
         baseMs = action.mediaOriginMs
+        // The prepare action can carry the requested resume point.
+        baseMsExact = false
         progressiveCaptions.mediaChanged()
         isVOD = stagedFilmLocalVOD
         usesDirectTimeline = stagedFilmLocalVOD
@@ -11986,6 +12026,7 @@ extension PlayerController: PreparedSuccessorHost {
                 sessionId = incumbentState.sessionId
                 autoActiveCandidateId = incumbentState.candidateId
                 baseMs = incumbentState.baseMs
+                baseMsExact = incumbentState.baseExact
                 progressiveCaptions.mediaChanged()
                 activeMediaPath = incumbentState.path
                 activeMediaAuthenticated = incumbentState.authenticated

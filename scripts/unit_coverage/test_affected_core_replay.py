@@ -2,12 +2,14 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('affected_core_replay', Path(__file__).with_name('affected_core_replay.py'))
 replay = importlib.util.module_from_spec(spec)
+sys.modules[replay.__name__] = replay
 spec.loader.exec_module(replay)
 
 

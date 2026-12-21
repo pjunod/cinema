@@ -75,6 +75,10 @@ pub(in crate::adaptive_resources) struct CopyProcessClosure {
     executable_sha256: [u8; 32],
     terminal: CopyTaskTerminal,
     start_disposition: CopyStartDisposition,
+    /// The root's own process group when it was launched with kernel-denied
+    /// process creation; `None` for any other launch. Closure semantics do not
+    /// depend on it; only the live extinct-copy demotion requires it.
+    no_fork_group: Option<u32>,
 }
 impl CopyProcessClosure {
     pub(in crate::adaptive_resources) fn matches(&self, graph: &SealedPhysicalGraph) -> bool {
@@ -111,6 +115,9 @@ impl CopyProcessClosure {
     }
     pub(in crate::adaptive_resources) fn start_disposition(&self) -> CopyStartDisposition {
         self.start_disposition
+    }
+    pub(in crate::adaptive_resources) fn no_fork_group(&self) -> Option<u32> {
+        self.no_fork_group
     }
 }
 
@@ -872,6 +879,7 @@ impl SealedPhysicalGraph {
             process: root.process,
             control: root.job.as_ref().and_then(ChildJob::registered_control),
         };
+        let no_fork_group = root.no_fork_group;
         let writer = &members.writers[0];
         let record = writer
             .copy
@@ -936,6 +944,7 @@ impl SealedPhysicalGraph {
             executable_sha256: image.sha256,
             terminal,
             start_disposition,
+            no_fork_group,
         };
         members.roots.clear();
         members.copy_process_closed = true;

@@ -355,25 +355,30 @@ When the project is complete:
    tested merge SHA, exact Git tree, workflow ref, job results, and run identity
    for 14 days. Cross-built binaries and their SHA-256 sidecars remain
    available for one day.
-6. **Merge only while the candidate is current.** Immediately before writing
-   the receipt, the gate fetches the live head and base refs and requires both
-   tips to equal the pull-request event or authenticated manual binding. The
-   manual receipt also revalidates the PR's open state and same-repository route.
-   A moved effort head or `main` base
-   leaves the completed run available for diagnosis but prevents a success
-   receipt. Merge current `main` into the effort and qualify the new tree.
-   This receipt is an exact-tree proof. `scripts/land --qualification-run
-   <run>` verifies it before an effort promotion merges, and refuses an
-   `effort/` or `integration/*-into-main` head without it. Together with
-   `scripts/land --source-gate-run` and `publish-qualified-main`, which bind
-   the same kind
-   of receipt, it is one of the only paths where a moved `main` means
-   merging and qualifying again. Everywhere else the requested lane's
-   `Main promotion gate` qualifies the PR head. That head lands without
-   re-merging `main`, unless `scripts/land` reports a conflict or a reading of
-   `main`'s new commits shows a real interaction (AGENTS.md, "Landing on
-   main"). Keep the freeze-to-land window short: merge `main` once at step 2
-   and dispatch at once, rather than merging again while the effort waits.
+6. **Merge while the head is current.** Immediately before writing the
+   receipt, the gate fetches the live head and base refs. The head must still
+   equal the authenticated manual binding, and the PR must still be open on
+   its same-repository route. For an `effort/` or `integration/*-into-main`
+   promotion, live `main` may have moved past the dispatched base during the
+   run as long as it still contains that base; the receipt binds the
+   dispatched base, never the later `main`. A moved effort head, a `main` that
+   no longer contains the base, or any move on an ordinary pull request's
+   source gate leaves the completed run for diagnosis but writes no receipt.
+   `scripts/land --qualification-run <run>` verifies the receipt before an
+   effort promotion merges, and refuses an `effort/` or
+   `integration/*-into-main` head without it. It requires the qualified base
+   to be in both the head and the `main` it merges into, and lands through a
+   conflict-free merge without re-merging `main` or qualifying again, the
+   same test-once rule as every pull request: a semantic interaction with
+   `main`'s newer commits is the accepted cost (AGENTS.md, "Landing on main").
+   `publish-qualified-main` then requires the merge's second parent to be the
+   qualified head and its first parent to contain the qualified base, so the
+   published tree equals the tested tree only when `main` did not move. Until
+   2026-12-20 the base had to equal live `main`, and each landing during the
+   2.5-hour qualification voided it (#2734 lost three runs in one afternoon).
+   Only `scripts/land --source-gate-run` still binds the exact live `main`.
+   Merge `main` into the effort again only when `scripts/land` reports a
+   conflict or a reading of `main`'s new commits shows a real interaction.
 
 ```bash
 git fetch origin main
@@ -392,10 +397,10 @@ scripts/land <number> --head <sha> --qualification-run <run-id>
 The receipt is evidence, and `scripts/land`, the only landing path for
 `main`, enforces it: an effort promotion lands only with
 `--qualification-run` naming a run whose receipt binds the head being landed
-and the current `main` (docs/ci/REQUESTED-LANE.md, "Effort promotions").
-Afterwards it reads the landing commit back and reports (exit 3) a merge
-whose parents are not exactly those two, which only `main` moving in the
-instant before the merge can cause. The owner's `--accept-untested
+and a base the current `main` contains (docs/ci/REQUESTED-LANE.md, "Effort
+promotions"). Afterwards it reads the landing commit back and reports (exit 3)
+a merge whose parents are not exactly that head and the `main` it checked,
+which only `main` moving in the instant before the merge can cause. The owner's `--accept-untested
 '<reason>'` is the one override, recorded in the landing commit; release
 evidence refuses such a landing. What counts as qualified is the effort's
 own `ci.yml` at the qualified head: nothing pins that workflow (unlike the

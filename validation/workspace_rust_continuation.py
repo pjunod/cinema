@@ -544,6 +544,17 @@ COVERAGE_WORKFLOW_BASES = {
     '4cc01c8c55ccbc61905d2bbe61b280fd35564b0111a1b3ca0b473b19402b49b8': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # Workspace coverage uploads the failed campaign log and host receipt from
+    # its separate qualification job. The continued preflight and Rust check
+    # jobs have the same recipe as 234a9097 above.
+    'aec888f25e9066fcebd982512aa6d21bbb9bdf5ceb73696bb32946a5a3a10e6e': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # The two changes above together: the VOD browser deadline and the coverage
+    # campaign diagnostics. The continued preflight and Rust recipes are unchanged.
+    'cd1c162add008da8e9f11cf629419c15345513588d894f233869ae865b32fcd7': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
 }
 
 

@@ -1,7 +1,0 @@
-[[fixes]]
-id = "apple.stale-auto-candidate-reopen-retry"
-commits = ["e47ea36aeae1193c3732c7da19bf82aa5d6c46f6"]
-source = "clients/apple/Sources/PlayerController.swift"
-source_anchor = "nonisolated static func staleCandidateRetry("
-test = "clients/apple/Tests/AppleClientTests.swift"
-test_anchor = "func testAStaleNamedAutoCandidateIsRetriedOnceAsUnnamedAuto()"

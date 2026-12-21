@@ -1,0 +1,8 @@
+# MPEG-4 was claimed to servers that ignore its packaging, and a declined no-picture rescue was never asked for again.
+[[fixes]]
+id = "android.packaging-claim-needs-listed-feature"
+commits = ["975f080695d0f2b097bd8ae06856f64ac7c37930"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
+source_anchor = "internal fun claimableDecoderLimits("
+test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
+test_anchor = "fun aPackagingBoundCodecIsClaimedOnlyToAServerThatReadsPackaging()"

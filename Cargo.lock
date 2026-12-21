@@ -3779,7 +3779,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plurx-cluster-check"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -3806,7 +3806,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-compat-jellyfin"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3816,7 +3816,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-compat-plex"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "axum",
  "http-body-util",
@@ -3827,7 +3827,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-core"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -3884,7 +3884,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-desktop-control"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "clap",
  "flate2",
@@ -3903,7 +3903,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-notification-broker"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3933,7 +3933,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-object-render"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "oamd",
  "thiserror 2.0.21",
@@ -3942,7 +3942,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-pgs"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "hex",
  "libpgs",
@@ -3955,7 +3955,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-support"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3983,7 +3983,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-tray"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-channel",
  "gtk4",
@@ -3996,11 +3996,11 @@ dependencies = [
 
 [[package]]
 name = "plurx-worker-control"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "plurxd"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4075,7 +4075,7 @@ dependencies = [
 
 [[package]]
 name = "plurxd-admission"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4098,7 +4098,7 @@ dependencies = [
 
 [[package]]
 name = "plurxd-app"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4139,7 +4139,7 @@ dependencies = [
 
 [[package]]
 name = "plurxd-base"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4159,7 +4159,7 @@ dependencies = [
 
 [[package]]
 name = "plurxd-catalog-http"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4167,7 +4167,7 @@ dependencies = [
 
 [[package]]
 name = "plurxd-cluster"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4196,7 +4196,7 @@ dependencies = [
 
 [[package]]
 name = "plurxd-http"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4266,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "plurxd-media"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -4289,7 +4289,7 @@ dependencies = [
 
 [[package]]
 name = "plurxd-media-core"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4338,7 +4338,7 @@ dependencies = [
 
 [[package]]
 name = "plurxd-playback"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "hex",
  "plurx-core",
@@ -4354,7 +4354,7 @@ dependencies = [
 
 [[package]]
 name = "plurxd-telemetry"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4377,7 +4377,7 @@ dependencies = [
 
 [[package]]
 name = "plurxd-version"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "polling"

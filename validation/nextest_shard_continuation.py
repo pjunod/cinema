@@ -231,21 +231,32 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # verdict or report command, image or bound changes, and the plan's other
 # fields are as before (`archive` is accepted beside `executor` below, and in
 # a shard receipt beside its other fields).
+# rust-units.yml re-reviewed for short-lived archives (validation/rust_unit_archives.py): the
+# archive job's new first-of-upload step sweeps rust-units archives older than two hours whose
+# run has finished, and the verdict's new last-but-one step drops its own run's archive when
+# every shard job succeeded and the verdict found no failure. Both are continue-on-error and
+# use the job token; no select, build, shard, verdict, report or merge-base command, filter,
+# image or bound changes, and the archive itself, its name and retention-days are unchanged.
 # rust_units.py re-reviewed for lane-featured development checks: `devcheck-features`
 # derives, from the workspace manifests, the features the lane's `plurxd/cluster` build
 # turns on for each crate a targeted compile.yml check names, and `local` passes
 # LANE_FEATURES. Workspace member dependencies must not be optional. No select, plan,
 # shard, verdict, merge-base or archive command, filter, image or bound changes.
+# rust_units.py re-reviewed for targeted dev checks naming direct member dependencies:
+# devcheck_features also gives each named crate's direct member dependencies the lane's
+# features (plurx-core/hiqlite-store for crates with no cluster feature). It feeds only
+# compile.yml's targeted units check; every lane select, shard, verdict, merge-base and
+# archive command, filter, image, bound and the continuation schema are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '0ca8eda8814be345abc1104d9cdcb8592edbea8928a3e031fbfc6e2047cfd08e',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': 'd334bbf0f4c3047a7e004e8b7f78ef9abf5b71fc944e175af024b3a5d2ef8ba1',
+ '.github/workflows/rust-units.yml': '86649a454bb8631a48125caa0f12425be3a20dc73e6496ddd3f50b5c22abd5ce',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': '96b5e36748e68c885c3cf741b7980d8a474607e5b87dcf6797a32e663faef524'}
+ 'validation/rust_units.py': 'f335495c825af9b50978baec0267d7f48915513eac48002e76ec3d4c61c9ca30'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.

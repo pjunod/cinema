@@ -1,7 +1,0 @@
-[[fixes]]
-id = "apple.debug-player-chrome-stack"
-commits = ["ec1dd729c9dfa8e2217cb8c5b5e894399bf94b49"]
-source = "clients/apple/Sources/PlayerView.swift"
-source_anchor = "PlayerChromeLayer { playerChrome }"
-test = "clients/apple/Tests/PlayerChromeStackTests.swift"
-test_anchor = "func testThePlayersFirstFrameFitsHalfAnIPhoneMainThreadStack() throws {"
