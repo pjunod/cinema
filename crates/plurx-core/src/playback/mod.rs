@@ -1323,7 +1323,7 @@ pub fn dolby_vision_in_band_only(file: &MediaFile) -> bool {
     is_dolby_vision(file) && file.dolby_vision.in_band_only
 }
 
-fn has_compatible_dv_base(file: &MediaFile) -> bool {
+pub fn has_compatible_dv_base(file: &MediaFile) -> bool {
     if let Some(compat) = file.dolby_vision.bl_compat_id {
         return matches!(compat, 1 | 4 | 6);
     }
