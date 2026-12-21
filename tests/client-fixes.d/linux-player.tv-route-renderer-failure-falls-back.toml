@@ -1,7 +1,7 @@
-# The TV route has to be offered on real hardware and fall back safely
-# (E-90A3817DCA, S6 review). The kernel's edid attribute stats as 0 bytes,
-# so the probe reads it; a renderer that cannot open the lease falls back
-# to the desktop; losing the control window stops playback.
+# The TV route's review fixes (E-90A3817DCA, S6): a renderer that cannot
+# open the lease falls back to the desktop instead of leaving a black,
+# leased television. The same commit's EDID-read and control-window fixes
+# are pinned by the Regression-Test lines of noirr/plurx#2765.
 [[fixes]]
 id = "linux-player.tv-route-renderer-failure-falls-back"
 commits = ["d24000b7ca0492cededaf9d53dc8925ba52b10e0"]
