@@ -2545,8 +2545,36 @@ impl JobManager {
                 Default::default()
             }
         };
-        self.last_analysis_reconcile_ms
-            .store(if report.replaced > 0 { 0 } else { now }, Ordering::Relaxed);
+        // The same retired engines strand subtitle extractions. They name no
+        // node to move to, so they are cancelled and asked for again.
+        let mut subtitles_retired = 0;
+        if !own_targets_only {
+            if let Some(live) = crate::background_jobs::analysis_reconcile::live_engines_snapshot()
+            {
+                match self
+                    .store
+                    .retire_superseded_subtitle_sources(&live.digests(), now)
+                    .await
+                {
+                    Ok(0) => {}
+                    Ok(count) => {
+                        subtitles_retired = count;
+                        tracing::info!(count, "retired subtitle extractions of an old engine");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "retiring subtitle extractions of an old engine");
+                    }
+                }
+            }
+        }
+        self.last_analysis_reconcile_ms.store(
+            if report.replaced > 0 || subtitles_retired > 0 {
+                0
+            } else {
+                now
+            },
+            Ordering::Relaxed,
+        );
         if report.retired > 0 || report.skipped_unfresh > 0 {
             tracing::info!(
                 scanned = report.scanned,

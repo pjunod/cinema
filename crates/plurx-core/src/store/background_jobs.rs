@@ -4302,6 +4302,13 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         request: super::background_jobs_subtitle::WriteSubtitleJob,
     ) -> Result<bool, StoreError>;
+    /// Retire queued subtitle extractions no live engine can run; returns how
+    /// many. `live_engines` empty means unknown and retires nothing.
+    async fn retire_superseded_subtitle_sources(
+        &self,
+        live_engines: &[String],
+        now_ms: i64,
+    ) -> Result<usize, StoreError>;
 
     async fn update_provider_budget(
         &self,
@@ -6023,6 +6030,13 @@ LIMIT 1
         request: super::background_jobs_subtitle::WriteSubtitleJob,
     ) -> Result<bool, StoreError> {
         super::background_jobs_subtitle::write(self, request).await
+    }
+    async fn retire_superseded_subtitle_sources(
+        &self,
+        live_engines: &[String],
+        now_ms: i64,
+    ) -> Result<usize, StoreError> {
+        super::background_jobs_subtitle::retire_superseded(self, live_engines, now_ms).await
     }
 
     async fn update_provider_budget(

@@ -3120,6 +3120,95 @@ async fn background_artifact_claim_cannot_adopt_catalogue_or_provider_authority(
     .await;
 }
 
+/// Extractions queued under an engine no worker runs can never start. On
+/// 2026-12-21 the fleet held 1,569 of them, which also stopped backfill.
+#[tokio::test]
+async fn extractions_of_a_retired_engine_are_cancelled_and_backfill_resumes() {
+    use plurx_core::store::background_jobs_subtitle::SUPERSEDED_ENGINE_GRACE_MS;
+    for_each_backend(|store, backend| async move {
+        let (live, retired) = ("a".repeat(64), "b".repeat(64));
+        let queued_at = 1_000;
+        let mut requests = Vec::new();
+        for (name, engine) in [("live", &live), ("retired", &retired)] {
+            let (_, file_id) = seed_file(&store, &format!("superseded-{name}")).await;
+            let stamp = plurx_core::store::SubtitleSourceStamp {
+                pipeline_version: format!("subtitle-source:3:{engine}"),
+                ..super::subtitle_source_stamp(file_id)
+            };
+            let request = store
+                .enqueue_or_promote_subtitle_source(&stamp, "normal", queued_at)
+                .await
+                .expect("queue extraction")
+                .expect("queued extraction");
+            store
+                .enqueue_subtitle_job(request.clone(), queued_at)
+                .await
+                .expect("extraction job");
+            requests.push(request);
+        }
+        let retire = |engines: Vec<String>, now| {
+            let store = std::sync::Arc::clone(&store);
+            async move {
+                store
+                    .retire_superseded_subtitle_sources(&engines, now)
+                    .await
+                    .expect("retire superseded extractions")
+            }
+        };
+        let due = queued_at + SUPERSEDED_ENGINE_GRACE_MS;
+        assert_eq!(retire(vec![], due).await, 0, "{backend}: unknown engines");
+        assert_eq!(
+            retire(vec![live.clone()], due - 1).await,
+            0,
+            "{backend}: a worker may be restarting"
+        );
+        assert_eq!(
+            store.subtitle_backfill_queued().await.expect("queued"),
+            2,
+            "{backend}"
+        );
+        assert_eq!(retire(vec![live.clone()], due).await, 1, "{backend}");
+        assert_eq!(retire(vec![live], due).await, 0, "{backend}: once");
+        assert_eq!(
+            store.subtitle_backfill_queued().await.expect("queued"),
+            1,
+            "{backend}: the room returns to backfill"
+        );
+        let states = |id: String| {
+            let store = std::sync::Arc::clone(&store);
+            async move {
+                let row = store
+                    .analysis_request(&id)
+                    .await
+                    .expect("read request")
+                    .expect("request");
+                (row.state, row.last_error_code)
+            }
+        };
+        assert_eq!(states(requests[0].request_id.clone()).await.0, "queued");
+        assert_eq!(
+            states(requests[1].request_id.clone()).await,
+            ("cancelled".into(), Some("pipeline_superseded".into())),
+            "{backend}"
+        );
+        store.maintain_jobs(due).await.expect("queue upkeep");
+        let remaining = store
+            .job_candidates(plurx_core::store::background_jobs::CandidateQuery {
+                node_id: "node-a".into(),
+                kinds: vec![plurx_core::store::background_jobs::JobKind::SubtitleExtract],
+                after: None,
+                now_ms: due,
+                limit: 16,
+                admissible_only: false,
+            })
+            .await
+            .expect("candidates")
+            .jobs;
+        assert_eq!(remaining.len(), 1, "{backend}: its job is cancelled too");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn background_subtitles_share_one_owner_and_publish_with_exact_current_authority() {
     use super::subtitle_jobs_fixture::SubtitleFixture;
