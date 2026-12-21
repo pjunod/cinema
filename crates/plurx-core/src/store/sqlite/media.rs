@@ -2556,6 +2556,53 @@ impl MediaStore for SqliteStore {
         .await
     }
 
+    async fn hdr10plus_authored_candidates(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError> {
+        self.with_conn(move |conn| {
+            let rows = conn
+                .prepare(crate::store::hdr10plus_authored::CANDIDATES)?
+                .query_map(params![after_id, limit.max(0)], |row| {
+                    Ok(MissingVideoCodecTag {
+                        id: row.get(0)?,
+                        path: row.get(1)?,
+                        size: row.get(2)?,
+                        mtime: row.get(3)?,
+                        probe_json: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn put_hdr10plus_authored(
+        &self,
+        candidate: &MissingVideoCodecTag,
+        authored: bool,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let candidate = candidate.clone();
+        self.with_conn(move |conn| {
+            Ok(conn.execute(
+                crate::store::hdr10plus_authored::UPSERT,
+                params![
+                    i64::from(authored),
+                    now,
+                    candidate.id,
+                    candidate.path,
+                    candidate.size,
+                    candidate.mtime,
+                    candidate.probe_json
+                ],
+            )? == 1)
+        })
+        .await
+    }
+
     async fn files_awaiting_dv_packet_sample(
         &self,
         after_id: i64,

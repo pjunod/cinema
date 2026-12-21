@@ -620,6 +620,8 @@ const MEDIA_METHODS: &[&str] = &[
     "set_file_hdr10plus",
     "files_awaiting_dv_packet_sample",
     "set_file_packet_sample_dolby_vision",
+    "hdr10plus_authored_candidates",
+    "put_hdr10plus_authored",
     "hdr10plus_generation_candidates",
     "put_hdr10plus_generation",
     "hdr10plus_generation",
@@ -23894,8 +23896,14 @@ fn contract_inventory_matches_every_store_method() {
     // stores a promotion fenced to that snapshot and to the row still carrying
     // no Dolby Vision. Both are named in `MEDIA_METHODS` and covered on both
     // backends by `dv_packet_sample_candidates_and_writes_are_exactly_fenced`.
+    // 699 -> 701: authored HDR10+ in Dolby Vision titles (E-A5CB6B03B7
+    // AC-3): `hdr10plus_authored_candidates` pages DV titles with an HDR10
+    // base and no observation for their current identity, and
+    // `put_hdr10plus_authored` records the first frame's answer fenced to
+    // that snapshot. Named in `MEDIA_METHODS`, covered on both backends by
+    // `authored_hdr10plus_is_fenced_to_the_file_and_gates_generation`.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 699, "review the Store method count");
+    assert_eq!(declared.len(), 701, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -49010,6 +49018,175 @@ pub(crate) fn current_managed_fixture_shape() -> Vec<(String, String)> {
 }
 
 #[tokio::test]
+async fn authored_hdr10plus_is_fenced_to_the_file_and_gates_generation() {
+    use plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION as VERSION;
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Authored HDR10+".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/authored".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "DV hybrid".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let seed =
+            |path: &'static str, codec: &'static str, profile: i64, compat: i64, size: i64| {
+                let store = Arc::clone(&store);
+                async move {
+                    store
+                        .upsert_file(
+                            item,
+                            path,
+                            size,
+                            20,
+                            &ProbeResult {
+                                video_codec: Some(codec.into()),
+                                hdr: Some("dolby_vision".into()),
+                                hdr_format: Some("Dolby Vision".into()),
+                                dolby_vision: plurx_core::domain::DolbyVisionFacts {
+                                    profile: Some(profile),
+                                    bl_compat_id: Some(compat),
+                                    ..Default::default()
+                                },
+                                raw_json: Some(format!("{{\"size\":{size}}}")),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"))
+                }
+            };
+        let hybrid = seed("/authored/hybrid.mkv", "hevc", 8, 1, 10).await;
+        let p7 = seed("/authored/p7.mkv", "hevc", 7, 6, 10).await;
+        seed("/authored/hlg.mkv", "hevc", 8, 4, 10).await;
+        seed("/authored/p5.mkv", "hevc", 5, 0, 10).await;
+        seed("/authored/av1.mkv", "av1", 10, 1, 10).await;
+        let ids = |rows: &[plurx_core::store::MissingVideoCodecTag]| {
+            rows.iter().map(|row| row.id).collect::<Vec<_>>()
+        };
+        let candidates = store
+            .hdr10plus_authored_candidates(0, 16)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: candidates: {error}"));
+        assert_eq!(
+            ids(&candidates),
+            vec![hybrid, p7],
+            "{backend}: HEVC DV with an HDR10 base"
+        );
+        assert_eq!(
+            ids(&store
+                .hdr10plus_authored_candidates(hybrid, 16)
+                .await
+                .expect("page")),
+            vec![p7],
+            "{backend}: paged after the cursor"
+        );
+        let file = |id: i64| {
+            let store = Arc::clone(&store);
+            async move { store.get_file(id).await.expect("read").expect("row") }
+        };
+        assert_eq!(
+            file(hybrid).await.hdr10plus_authored,
+            None,
+            "{backend}: unobserved"
+        );
+
+        // A write for a snapshot the row no longer has records nothing.
+        let mut stale = candidates[0].clone();
+        stale.probe_json = "{}".into();
+        assert!(
+            !store
+                .put_hdr10plus_authored(&stale, true, 1)
+                .await
+                .expect("stale put"),
+            "{backend}: fenced to the probe snapshot"
+        );
+        assert!(store
+            .put_hdr10plus_authored(&candidates[0], true, 1)
+            .await
+            .expect("put"));
+        assert!(store
+            .put_hdr10plus_authored(&candidates[1], false, 1)
+            .await
+            .expect("put"));
+        let hybrid_file = file(hybrid).await;
+        assert_eq!(
+            hybrid_file.hdr10plus_authored,
+            Some(true),
+            "{backend}: projected"
+        );
+        assert!(
+            plurx_core::playback::is_hdr10plus(&hybrid_file),
+            "{backend}"
+        );
+        assert_eq!(file(p7).await.hdr10plus_authored, Some(false), "{backend}");
+        assert!(
+            store
+                .hdr10plus_authored_candidates(0, 16)
+                .await
+                .expect("candidates")
+                .is_empty(),
+            "{backend}: observed titles are not candidates"
+        );
+        assert_eq!(
+            ids(&store
+                .hdr10plus_generation_candidates(0, VERSION, 16)
+                .await
+                .expect("generation")),
+            vec![p7],
+            "{backend}: a title with HDR10+ of its own is never generated for"
+        );
+        // The listing reads of every file carry it too.
+        let listed = store.files_for_item(item).await.expect("files");
+        assert_eq!(
+            listed
+                .iter()
+                .find(|row| row.id == hybrid)
+                .and_then(|row| row.hdr10plus_authored),
+            Some(true),
+            "{backend}: item listing"
+        );
+
+        // A rescanned file's observation is stale: unread, and checked again.
+        seed("/authored/hybrid.mkv", "hevc", 8, 1, 11).await;
+        assert_eq!(
+            file(hybrid).await.hdr10plus_authored,
+            None,
+            "{backend}: stale"
+        );
+        assert_eq!(
+            ids(&store
+                .hdr10plus_authored_candidates(0, 16)
+                .await
+                .expect("candidates")),
+            vec![hybrid],
+            "{backend}: replaced file"
+        );
+        // An observation never holds its file back from removal.
+        assert_eq!(
+            store.delete_files(&[p7]).await.expect("delete"),
+            1,
+            "{backend}"
+        );
+        assert!(store.get_file(p7).await.expect("read").is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn generated_hdr10plus_rows_are_fenced_to_the_file_and_version() {
     use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
     use plurx_core::transcode::hdr10plus_scan::GeneratedShot;
@@ -49069,6 +49246,24 @@ async fn generated_hdr10plus_rows_are_fenced_to_the_file_and_version() {
         let ids = |rows: Vec<plurx_core::store::MissingVideoCodecTag>| {
             rows.into_iter().map(|row| row.id).collect::<Vec<_>>()
         };
+        // Generation waits for the authored-HDR10+ check: record every DV
+        // title with an HDR10 base as carrying none of its own.
+        let observe_plain = || {
+            let store = Arc::clone(&store);
+            async move {
+                for candidate in store
+                    .hdr10plus_authored_candidates(0, 16)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: authored candidates: {error}"))
+                {
+                    assert!(store
+                        .put_hdr10plus_authored(&candidate, false, 4)
+                        .await
+                        .unwrap_or_else(|error| panic!("{backend}: observe: {error}")));
+                }
+            }
+        };
+        observe_plain().await;
         let candidates = store
             .hdr10plus_generation_candidates(0, V, 16)
             .await
@@ -49150,13 +49345,20 @@ async fn generated_hdr10plus_rows_are_fenced_to_the_file_and_version() {
             .expect("candidates")
             .is_empty());
 
-        // A replaced file's scan is neither served nor counted as done.
+        // A replaced file's scan is neither served nor counted as done, and
+        // it waits for its own check again.
         seed("/generated/p81.mkv", 8, 1, "Dolby Vision", 11).await;
         assert_eq!(
             store.hdr10plus_generation(p81, V).await.expect("read"),
             None,
             "{backend}: stale file"
         );
+        assert!(store
+            .hdr10plus_generation_candidates(0, V, 16)
+            .await
+            .expect("candidates")
+            .is_empty());
+        observe_plain().await;
         assert_eq!(
             ids(store
                 .hdr10plus_generation_candidates(0, V, 16)

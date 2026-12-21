@@ -905,7 +905,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             preplayQueryParams(tracks) + if (Session.displayAwareAuto && Session.displayAwareAutoProtocol == "route-v1")
                 mapOf("audio_offset_ms" to audioOffsetMs.toString()) else emptyMap()
         val decision = try {
-            api().decisionV2ForContext(fileContext, request, DecisionCapsReq(snapshot.document), validLinkReceipt(linkReceipt))
+            api().decisionV2ForContext(
+                fileContext,
+                tv.plurx.app.data.decisionDocumentQuery(request, snapshot.diagnostics),
+                DecisionCapsReq(snapshot.document),
+                validLinkReceipt(linkReceipt),
+            )
         } catch (error: HttpException) {
             if (!shouldFallBackToLegacyDecision(error.code(), snapshot.document)) throw error
             api().decisionForContext(fileContext, snapshot.legacyQuery + request)

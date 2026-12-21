@@ -164,6 +164,16 @@ eq(last()[2],'cinema-autoplay');eq(last()[3],'no')
 reset();update('user-data/cinema',context({quality={selected='auto',choices={}}}));click(930,681)
 assert(overlay.data:find('Quality choices are unavailable',1,true));local count_before=#commands
 press('enter');eq(#commands,count_before)
+-- The title's own HDR10+ is a range choice, never a brightness mapping.
+do
+    local ranged=context({output={{id='auto',label='Dolby Vision',selected=true,choice='range'},
+                                  {id='hdr10plus',label='HDR10+ (authored)',choice='range'}}})
+    reset();update('user-data/cinema',ranged);click(930,681)
+    assert(overlay.data:find('HDR10+ (authored)',1,true))
+    for i=1,4 do press('down') end
+    press('enter');eq(last()[2],'cinema-title');eq(last()[3],'range:hdr10plus')
+    reset();update('user-data/cinema',context())
+end
 -- A disabled route explains itself and cannot dispatch a request. Returning
 -- to Auto can clear a stale saved choice even when Auto is already playing.
 do
