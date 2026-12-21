@@ -1,0 +1,17 @@
+# A viewer waiting for AI captions asks every second until they cover the
+# playhead, which a finished run beginning ahead of it does not.
+[[fixes]]
+id = "web.ai-subtitles-first-caption-poll"
+commits = ["4d3477c7042355d90aaea97adf094173fb60f17d"]
+source = "crates/plurxd/src/web/player/ai-subtitles.js"
+source_anchor = "function aiCaptionPollDelay(result,position){"
+test = "tests/web/ai-subtitles.test.js"
+test_anchor = "a viewer waiting for the first caption polls every second"
+
+[[fixes]]
+id = "android.ai-subtitles-caption-coverage"
+commits = ["44c82c9116bc83bfdb7d43bd2e0961d93b364175"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/ProgressiveCaptions.kt"
+source_anchor = "internal fun aiCuesCover("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AISubtitlePlaybackTest.kt"
+test_anchor = "fun aViewerWaitingForTheFirstCaptionPollsEverySecond()"
