@@ -5,7 +5,8 @@ fast lane's gate passes *and* `ci.yml` wrote `effort-qualification-<pr>` for
 the current `main`. Until 2026-12-09 `scripts/land` checked the gate alone, so
 a green effort PR with no receipt (#2136) read as ready to land. These tests pin
 what `--qualification-run` must prove and that a promotion head cannot land
-without it.
+without it. Since 2026-12-20 a `main` that moved past the qualified base keeps
+the receipt (#2734); the base must still be in both `main` and the head.
 """
 
 from __future__ import annotations
@@ -137,12 +138,30 @@ class VerifyCase(unittest.TestCase):
         self.assertEqual((proof["run"], proof["job"], proof["head"], proof["base"], proof["tree"]),
                          (32, 77, self.p.head, self.p.main, self.p.tree))
 
-    def test_a_moved_main_voids_the_receipt(self):
+    def later_main(self) -> str:
+        git(self.p.root, "checkout", "-q", "main")
+        (self.p.root / "later.txt").write_text("later\n")
+        git(self.p.root, "add", "-A")
+        git(self.p.root, "commit", "-q", "-m", "chore: later")
+        return git(self.p.root, "rev-parse", "HEAD")
+
+    def test_main_moving_past_the_qualified_base_keeps_the_receipt(self):
+        # #2734, 2026-12-20: three landings in one afternoon each voided a
+        # 2.5-hour qualification. A clean merge into a later main lands on it.
+        later = self.later_main()
+        self.p.main_tip = later
+        proof = self.p.verify(later)
+        self.assertEqual((proof["base"], proof["main"], proof["head"], proof["tree"]),
+                         (self.p.main, later, self.p.head, self.p.tree))
+
+    def test_the_landing_main_must_be_live_and_contain_the_qualified_base(self):
         self.p.main_tip = "e" * 40
         self.refused("no longer")
         self.p.main_tip = self.p.main
         self.p.inputs["promotion_base_sha"] = "e" * 40
-        self.refused("a moved main voids the exact-tree receipt")
+        self.refused("is not in the history of main")
+        self.p.inputs["promotion_base_sha"] = "main"
+        self.refused("names no immutable promotion_base_sha")
 
     def test_a_run_of_another_head_does_not_qualify_this_one(self):
         self.p.run["commit_sha"] = "f" * 40
@@ -199,12 +218,8 @@ class VerifyCase(unittest.TestCase):
         self.p.record["kind"] = "selected-pr-source-gate"
         self.refused("not an authenticated effort qualification")
 
-    def test_a_head_that_does_not_contain_main_is_refused(self):
-        git(self.p.root, "checkout", "-q", "main")
-        (self.p.root / "later.txt").write_text("later\n")
-        git(self.p.root, "add", "-A")
-        git(self.p.root, "commit", "-q", "-m", "chore: later")
-        later = git(self.p.root, "rev-parse", "HEAD")
+    def test_a_head_that_does_not_contain_its_qualified_base_is_refused(self):
+        later = self.later_main()
         self.p.main_tip = later
         self.p.inputs["promotion_base_sha"] = later
         with self.assertRaisesRegex(receipts.ReceiptError, "not an ancestor"):
@@ -327,7 +342,7 @@ class LandingCase(unittest.TestCase):
 
     def test_a_named_run_whose_receipt_fails_is_refused_naming_why(self):
         self.p.inputs["promotion_base_sha"] = "e" * 40
-        with self.assertRaisesRegex(landing.LandRefused, "a moved main voids"):
+        with self.assertRaisesRegex(landing.LandRefused, "is not in the history of main"):
             self.prepare(qualification_run=self.p.run_id)
 
     def test_an_ordinary_head_may_not_name_a_qualification_run(self):

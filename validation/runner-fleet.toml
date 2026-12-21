@@ -74,10 +74,10 @@ voter_hosts = ["lab6", "lab4", "media1"]
 # this repository checks that the label stays ephemeral and unrostered.
 # `ci-nonvoter-store` keeps the build and schema lineage. The
 # legacy `ci-store` rows below record the previously advertised labels on
-# `lab1`, `lab5` and `lab2`. Store workflows now request `ci-nonvoter-store`;
+# `lab1`, `lab5` and the retired `lab2`. Store workflows now request `ci-nonvoter-store`;
 # legacy labels grant no eligibility for that alias. Record its two physical
 # nonvoter carriers only after actual registration and Store qualification.
-# See `gha-lab2-android-01` below for what a false eligibility claim cost.
+# See the retired lab2 entry below for what a false eligibility claim cost.
 host_exclusive_labels = ["ci-nonvoter-store", "ci-topology", "ci-nonvoter-release-amd64"]
 
 # CI Fleet registers a runner with this exact label for one approved attempt
@@ -156,6 +156,29 @@ labels = ["ci-nonvoter-archive-amd64"]
 workflow = ".forgejo/workflows/rust-units.yml"
 job = "rust_units_archive"
 
+# CI Fleet label classes (FIRECRACKER_LABEL_CLASSES.md in the noirr/ci-fleet repository):
+# every job whose `runs-on` is exactly a class's label runs in a one-job
+# Firecracker VM no larger than the class's `max_profile`, which is set in the
+# ci-fleet controller config. ci-fleet refuses a job that needs more, and the
+# job then waits under `catalog_misses` in its scheduler view. A row here
+# repeats that ceiling so tests/operations/test_contracts.py
+# (`runner_fleet.class_ceiling_breaches`) refuses the workflow change that
+# outgrows its class on its own pull request. A job's need is whole vCPUs for
+# its container's `--cpus` and its `--memory` plus `guest_overhead_mib` (what
+# the guest keeps for itself); write them on one plain `options:` line, or the
+# check refuses the job because it cannot read them. To give a job more,
+# shrink its container, move it to a larger class, or raise the class: the
+# ci-fleet config first (a reviewed ci-fleet change), then the row here.
+# ci-fleet's drift blocks when a row allows more than the controller runs.
+# Rows are added when a class is served, in the change that moves jobs to it:
+#
+#   [[label_classes]]
+#   label = "ci-fleet-plurx-light-v1"
+#   max_vcpus = 3
+#   max_memory_mib = 9216
+#   max_disk_gib = 16
+#   guest_overhead_mib = 2048
+
 # --- lab1: Incus guest host, non-voter -------------------------------------
 [[runners]]
 name = "gha-lab1-general-01"
@@ -200,10 +223,16 @@ labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-s
 # `lab1`'s same 20 GiB `plurx-heavy.slice` with -01, so it added no independent
 # host capacity. The stopped registration and its cache are retained.
 
-# --- lab2: Incus guest host, non-voter --------------------------------------
-# A `ci-store` slot, and the entry to read before adding or removing one.
+# --- lab2: retired from CI 2026-12-19; dedicated Forgejo host ---------------
+# lab2 became the Forgejo host (effort E-DB38C1F13D) and left the Incus cluster
+# and the Firecracker fleet. Its two Incus VM runners were deleted with it:
+# gha-lab2-android-01 (android-kvm, ci-store, ci-nonvoter-store) and
+# gha-lab2-android-02 (android-kvm; already out of CI eligibility since
+# 2026-11-13, when registration 63 advertised 20 GiB in a ~10 GiB guest).
+# Their rows are gone; the history below stays because it is the entry to read
+# before adding or removing a Store slot.
 #
-# It carried the label earlier on 2026-09-02 and failed `replicated Store
+# gha-lab2-android-01 carried the `ci-store` label earlier on 2026-09-02 and failed `replicated Store
 # contracts (legacy)` three runs in a row — 2840, 2842 and 2845 — about twelve
 # seconds into each job, before compiling anything:
 #
@@ -230,28 +259,11 @@ labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-s
 # passes on it.** An ownership fix, a successful write probe and a convincing
 # explanation are not together evidence that a 27-minute three-voter hiqlite
 # test will run here. One green run of that test is.
-[[runners]]
-name = "gha-lab2-android-01"
-host = "lab2"
-os = "Linux"
-arch = "X64"
-labels = ["lab", "incus", "ubuntu-24.04", "android-kvm", "ci-store", "ci-nonvoter-store"]
-
-[[runners]]
-name = "gha-lab2-android-02"
-host = "lab2"
-os = "Linux"
-arch = "X64"
-labels = ["lab", "incus", "ubuntu-24.04", "android-kvm"]
-
-# Retired from CI eligibility 2026-11-13: Forgejo registration 63's service
-# advertised 20 GiB inside the Android guest, whose actual memory is about
-# 10 GiB. The stopped registration, cache, and Android runner remain intact.
 
 # --- lab5 (`asus` in the ansible inventory): baremetal, non-voter ---------
 # lab5 is not a plurx voter (it is absent from `voter_hosts`; this header
 # called it "active voter" until 2026-11-11, which was wrong). Do not place
-# uncapped SDK builds here; nightly media jobs use lab1/lab2 VMs.
+# uncapped SDK builds here; nightly media jobs use lab1 VMs (lab2 retired 2026-12-19).
 #
 # `gha-lab5-plurx-compile-01` was the second carrier of the nonvoter compile
 # pool (`ci-nonvoter-compile-amd64`). That pool runs only the jobs whose

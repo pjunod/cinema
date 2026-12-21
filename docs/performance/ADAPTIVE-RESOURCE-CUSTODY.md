@@ -186,11 +186,22 @@ physical proof. Its normal API cannot mark Closed or refund a local reservation;
 fixture history erasure exists only under the contract-test compilation feature.
 Worker RPC/admission/publication composition remains open, not advertised ready.
 
-The production startup guard still refuses unreconciled custody before cleanup
-or competing legacy native work. Selected Linux owners and supported recovery
-paths do not establish complete selective reconciliation or unaffected serving.
-A successful root wait or file close alone does not establish descendant
-extinction. Keep the original unresolved owners and their full charge.
+Unreconciled custody is contained per obligation; it never stops the daemon.
+A recovered job that startup cannot close keeps its original owner and its full
+ledger charge, its protected paths stay excluded from every sweeper
+(`protects_output_path`), and startup scratch cleanup preserves the managed
+scratch root while any recovered obligation exists. Everything else serves.
+Only a journal or storage failure, which makes every charge untrustworthy,
+fails startup. A successful root wait or file close alone does not establish
+descendant extinction.
+
+A previous daemon that was init (PID 1) of a Linux PID namespace is proven
+exited when a later same-boot daemon registered under the installation lock as
+init of a different namespace, or recycled the old nsfs token
+(`planning_exit::previous_init_exited`). Startup uses that proof to settle
+fixed planning graphs and rolling-copy graphs whose scratch already reached
+RetiredClosed (the daemon exited between scratch retirement and the graph's
+final settlement).
 
 An existing namespace, including an empty directory, malformed file or dangling
 symlink, is Existing authority, not a reason to retry FirstInstallation. Missing,

@@ -68,6 +68,7 @@ pub(super) async fn actual_request(
         max_fall: probe.max_fall,
         mastering_max_luminance: probe.mastering_max_luminance,
         luminance_source: probe.luminance_source,
+        hdr10plus_authored: None,
         dolby_vision: probe.dolby_vision,
         bitrate: probe.bitrate,
         audio_streams: probe.audio_streams,

@@ -128,7 +128,7 @@ The 2026-09-01 read-only audit found:
 | `lab4` | yes | generic `general` / `high-cpu` labels | ~210 GB | ~12.2 GB |
 | `media1` | yes | generic `general` / `high-cpu` labels | ~281 GB | ~13.8 GB |
 | `lab1` | no | one runner labeled `ci-store` (see §4.1) | not yet measured | not yet measured |
-| `lab2` | no | Android runners; one labeled `ci-store` after the Cargo-home repair (see §4.2) | not yet measured | not yet measured |
+| `lab2` | no | Android runners; one labeled `ci-store` after the Cargo-home repair (see §4.2); retired from CI 2026-12-19 (now the Forgejo host) | not yet measured | not yet measured |
 
 Later correction (2026-12-07): `lab3` is the cluster's non-voting learner,
 not a voter; the current voter list is `voter_hosts` in
@@ -180,6 +180,8 @@ touching `lab2`'s SSH host key. The fleet carries three `ci-store` slots:
 | `gha-lab1-general-01` | `lab1` | no | run 2838, green, 26.8 min |
 | `gha-lab5-general-02` | `lab5` | no | run 2837, green, 22.1 min |
 | `gha-lab2-android-01` | `lab2` | no | run 2840 attempt 3, green, 27.9 min (see §4.2) |
+
+> **2026-12-19:** `lab2` was retired from CI to host Forgejo; `gha-lab2-android-01` and its VM were removed from the roster and the fleet. The live roster is `validation/runner-fleet.toml`.
 
 with `ci-topology` on `gha-lab5-general-01`. One slot per physical host is a
 deliberate invariant, not an accident of counting: two three-voter hiqlite
@@ -300,9 +302,11 @@ provide the eviction order instead of unreliable directory mtimes.
 
 The pruner runs before work and through an `always()` finalizer after work. It
 rechecks both conditions after exhausting safe candidates and fails the job if
-the Cargo root is still over budget or the filesystem remains below its
-reserve. The stated limit is therefore a postcondition, not a best-effort
-preflight observation.
+the Cargo root is still over budget. The budget is therefore a postcondition,
+not a best-effort preflight observation. A filesystem still below its reserve
+once every Cargo byte the root may delete is gone is reported as a warning:
+the rest of the disk is held outside this cache, and `plurx-ci-janitor` restores
+the reserve ([RUNNER-DISK.md](RUNNER-DISK.md)).
 
 The initial Cargo ceiling is 30 GiB per eligible runner across all toolchain
 epochs. Exactly one runner service per physical builder is eligible for

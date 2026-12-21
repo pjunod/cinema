@@ -150,6 +150,69 @@ opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
 
+# macOS FFprobe identity discovery compiles the packaged ~15 MB
+# plurx-source-parser.wasm with Cranelift inside its 30 s cold-compile budget
+# (`COLD_PARSER_COMPILE_DEADLINE`). An unoptimized Cranelift took 43-49 s for
+# that module on an M-series Mac (3.2 s optimized), so every development and
+# QA build started without a bound FFprobe identity and refused each
+# candidate-bound encode with `candidate_geometry_unavailable`. Keep the
+# deadline; optimize the compiler that runs under it, as release does.
+# `crates/plurx-core/tests/dev_profile_parser_compiler.rs` keeps this list in
+# step with Cargo.lock.
+[profile.dev.package.cranelift-assembler-x64]
+opt-level = 3
+
+[profile.dev.package.cranelift-bforest]
+opt-level = 3
+
+[profile.dev.package.cranelift-bitset]
+opt-level = 3
+
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+
+[profile.dev.package.cranelift-control]
+opt-level = 3
+
+[profile.dev.package.cranelift-entity]
+opt-level = 3
+
+[profile.dev.package.cranelift-frontend]
+opt-level = 3
+
+[profile.dev.package.cranelift-native]
+opt-level = 3
+
+[profile.dev.package.gimli]
+opt-level = 3
+
+[profile.dev.package.object]
+opt-level = 3
+
+[profile.dev.package.regalloc2]
+opt-level = 3
+
+[profile.dev.package.wasmparser]
+opt-level = 3
+
+[profile.dev.package.wasmtime]
+opt-level = 3
+
+[profile.dev.package.wasmtime-environ]
+opt-level = 3
+
+[profile.dev.package.wasmtime-internal-core]
+opt-level = 3
+
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3
+
+[profile.dev.package.wasmtime-internal-jit-icache-coherence]
+opt-level = 3
+
+[profile.dev.package.wasmtime-internal-unwinder]
+opt-level = 3
+
 # Third-party crates build without debug info in development builds too, so
 # `cargo build` and `cargo test` (whose profile already omits it) share one
 # compiled copy of every dependency instead of building each one twice -- in CI

@@ -198,6 +198,11 @@ const _: () = assert!(migration_is(
     SUBTITLE_JOB_OPERATION_INDEX_VERSION,
     super::subtitle_translation_indexes::JOB_OPERATION_INDEX
 ));
+const WAITER_CONSUMER_INDEX_VERSION: i64 = 165;
+const _: () = assert!(migration_is(
+    WAITER_CONSUMER_INDEX_VERSION,
+    super::background_job_waiter_indexes::CONSUMER_INDEX
+));
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
     super::source_leases::JOB_RESOURCES_MIGRATION
@@ -1522,6 +1527,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::subtitle_translation_indexes::LIVE_OPERATIONS_INDEX,
     // v164: subtitle job cancellation seeks the operation's own jobs.
     super::subtitle_translation_indexes::JOB_OPERATION_INDEX,
+    // v165: consumer-addressed waiter writes seek their consumer's waiters.
+    super::background_job_waiter_indexes::CONSUMER_INDEX,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -1641,7 +1648,9 @@ const FILE_COLS: &str = concat!(
     ", ",
     super::downloaded_subtitles::file_track_projection!(),
     ", ",
-    crate::scan::probe::file_in_band_projection!()
+    crate::scan::probe::file_in_band_projection!(),
+    ", ",
+    super::hdr10plus_authored::hdr10plus_authored_projection!()
 );
 
 fn file_from_row(row: &Row<'_>) -> rusqlite::Result<MediaFile> {
@@ -1686,6 +1695,7 @@ fn file_from_row(row: &Row<'_>) -> rusqlite::Result<MediaFile> {
         max_fall: row.get(28)?,
         mastering_max_luminance: row.get(29)?,
         luminance_source: row.get(30)?,
+        hdr10plus_authored: row.get::<_, Option<i64>>(34)?.map(|value| value != 0),
         audio_equivalence: Vec::new(),
     }
     .with_audio_equivalence(row.get::<_, Option<String>>(31)?.as_deref())
@@ -1891,6 +1901,9 @@ impl SqliteStore {
         super::playback_device_caps::install_sqlite(&conn)?;
         // Generated HDR10+ per file, the same additive extension shape.
         super::hdr10plus_generated::install_sqlite(&conn)?;
+        // Authored HDR10+ in Dolby Vision titles, the same additive shape. File
+        // reads project it, so it is installed before the store is handed out.
+        super::hdr10plus_authored::install_sqlite(&conn)?;
         Self::backfill_hdr_format(&conn)?;
         Ok(SqliteStore {
             lifecycle,

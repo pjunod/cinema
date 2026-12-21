@@ -792,6 +792,259 @@ fn placeable(job: &BackgroundJob) -> Result<(), ApiError> {
     }
 }
 
+/// Where and how a retried fragment build runs.
+#[derive(Debug, PartialEq, Eq)]
+struct FragmentRetryPlan {
+    engine: String,
+    video_identity: String,
+    target_node_id: String,
+}
+
+/// What admitted a fragment build, as its waiter rows record it
+/// (`background_jobs_fragment_admission`): an analysis request, or the
+/// automatic or repair pass for one target node.
+#[derive(Debug, PartialEq, Eq)]
+enum FragmentOrigin {
+    Request(String),
+    Target(String),
+}
+
+/// The origins a fragment build's waiters name, most telling first: analysis
+/// requests (they carry the exact engine and identity) before automatic and
+/// repair targets, each by the waiter's latest update, without repeats.
+fn fragment_origins(
+    waiters: &[plurx_core::store::background_jobs::JobWaiter],
+) -> Vec<FragmentOrigin> {
+    let mut ordered: Vec<_> = waiters.iter().collect();
+    ordered.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.request_id.cmp(&b.request_id))
+    });
+    let requests = ordered
+        .iter()
+        .filter(|waiter| waiter.scope == "analysis" && !waiter.request_id.is_empty())
+        .map(|waiter| FragmentOrigin::Request(waiter.request_id.clone()));
+    let targets = ordered.iter().filter_map(|waiter| {
+        waiter
+            .scope
+            .strip_prefix("fragment-automatic:")
+            .or_else(|| waiter.scope.strip_prefix("fragment-repair:"))
+            .filter(|target| !target.is_empty())
+            .map(|target| FragmentOrigin::Target(target.to_owned()))
+    });
+    let mut origins = Vec::new();
+    for origin in requests.chain(targets) {
+        if !origins.contains(&origin) {
+            origins.push(origin);
+        }
+    }
+    origins
+}
+
+/// A fragment build's origin with what the Store says about it: an
+/// admitting request's engine, identity and target, or a recorded target.
+#[derive(Debug)]
+enum FragmentRetryCandidate {
+    Request {
+        engine: String,
+        video_identity: String,
+        target_node_id: String,
+    },
+    Target(String),
+}
+
+fn pipeline_changed() -> ApiError {
+    ApiError::Conflict(
+        "this pipeline changed; request a new analysis from the media detail page".into(),
+    )
+}
+
+/// Decide a fragment retry from the job's own record and the live engines
+/// by node, never from the node serving the page.
+///
+/// An admitting request is reused (engine, identity, target, as a request
+/// retry does) only while its target is live on that same engine: a removed
+/// or upgraded target would strand a forced row that the reconciler may not
+/// move (`rebuild_target`). A recorded automatic or repair target is used on
+/// its reported engine. Otherwise the live engines are searched in node
+/// order for one that built this digest. `identity_for(engine)` names the
+/// identity the job's digest was built for under `engine`. A pinned node
+/// runs it on its own engine and keeps the identity; a node that cannot
+/// emit that identity supersedes it there, as for any request.
+fn plan_fragment_retry(
+    candidates: Vec<FragmentRetryCandidate>,
+    engines: &std::collections::BTreeMap<String, String>,
+    identity_for: impl Fn(&str) -> Result<Option<String>, ApiError>,
+    node_id: Option<&str>,
+) -> Result<FragmentRetryPlan, ApiError> {
+    let mut plan = None;
+    for candidate in candidates {
+        match candidate {
+            FragmentRetryCandidate::Request {
+                engine,
+                video_identity,
+                target_node_id,
+            } if engines.get(&target_node_id) == Some(&engine) => {
+                plan = Some(FragmentRetryPlan {
+                    engine,
+                    video_identity,
+                    target_node_id,
+                });
+                break;
+            }
+            FragmentRetryCandidate::Request { .. } => {}
+            FragmentRetryCandidate::Target(target) => {
+                if let Some(engine) = engines.get(&target) {
+                    plan = Some(FragmentRetryPlan {
+                        engine: engine.clone(),
+                        video_identity: String::new(),
+                        target_node_id: target,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    let mut plan = match plan {
+        Some(mut plan) => {
+            // A request written before identities were recorded, or an
+            // automatic or repair build: name the identity of its digest.
+            if plan.video_identity.is_empty() {
+                plan.video_identity = identity_for(&plan.engine)?.ok_or_else(pipeline_changed)?;
+            }
+            plan
+        }
+        None => {
+            let mut found = None;
+            for (node, engine) in engines {
+                if let Some(identity) = identity_for(engine)? {
+                    found = Some(FragmentRetryPlan {
+                        engine: engine.clone(),
+                        video_identity: identity,
+                        target_node_id: node.clone(),
+                    });
+                    break;
+                }
+            }
+            found.ok_or_else(pipeline_changed)?
+        }
+    };
+    if let Some(node_id) = node_id {
+        plan.engine = engines.get(node_id).cloned().ok_or_else(|| {
+            ApiError::Conflict(
+                "that node has not reported its indexing engine; try again in a moment".into(),
+            )
+        })?;
+        node_id.clone_into(&mut plan.target_node_id);
+    }
+    Ok(plan)
+}
+
+/// Every copy-video identity a node may build for `file`, over every Dolby
+/// Vision capability, without repeats: which node serves the page must not
+/// decide which identities count.
+async fn fragment_identity_options_any_node(
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+) -> Result<Vec<(plurx_core::transcode::CopyVideoOptions, String)>, ApiError> {
+    let mut all: Vec<(plurx_core::transcode::CopyVideoOptions, String)> = Vec::new();
+    for (have_dovi, convert) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (video, fingerprint) in crate::state::fragment_index_video_identity_options(
+            state.store.as_ref(),
+            file,
+            have_dovi,
+            convert,
+        )
+        .await?
+        {
+            if !all.iter().any(|(_, known)| *known == fingerprint) {
+                all.push((video, fingerprint));
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// The identity among `options` whose pipeline under `engine` is `digest`.
+/// The match is exact, so the wider set cannot pick a wrong identity; two
+/// distinct matches are refused.
+fn fragment_identity_for_digest(
+    file: &plurx_core::domain::MediaFile,
+    options: &[(plurx_core::transcode::CopyVideoOptions, String)],
+    engine: &str,
+    digest: &str,
+) -> Result<Option<String>, ApiError> {
+    let mut matching = options.iter().filter(|(video, _)| {
+        crate::fragment_index_cluster::pipeline_digest(file, engine, *video) == digest
+    });
+    let found = matching.next().map(|(_, fingerprint)| fingerprint.clone());
+    if matching.next().is_some() {
+        return Err(ApiError::Conflict(
+            "the original video identity is ambiguous; request a specific analysis".into(),
+        ));
+    }
+    Ok(found)
+}
+
+/// Plan the retry of a failed fragment build from the job's own record
+/// ([`plan_fragment_retry`]), so the same Retry does the same thing
+/// whichever node serves the page.
+async fn fragment_retry_plan(
+    state: &AppState,
+    job: &BackgroundJob,
+    file: &plurx_core::domain::MediaFile,
+    digest: &str,
+    node_id: Option<&str>,
+) -> Result<FragmentRetryPlan, ApiError> {
+    let waiters = state
+        .store
+        .job_waiters(WaiterQuery {
+            job_id: job.id.clone(),
+            after: None,
+            limit: 100,
+        })
+        .await?
+        .waiters;
+    let mut candidates = Vec::new();
+    for origin in fragment_origins(&waiters) {
+        match origin {
+            FragmentOrigin::Request(request_id) => {
+                let Some(request) = state.store.analysis_request(&request_id).await? else {
+                    continue;
+                };
+                if request.component == "fragment_index"
+                    && request.file_id == file.id
+                    && request.source_size == file.size
+                    && request.source_mtime == file.mtime
+                    && !request.pipeline_version.is_empty()
+                    && !request.target_node_id.is_empty()
+                {
+                    candidates.push(FragmentRetryCandidate::Request {
+                        engine: request.pipeline_version,
+                        video_identity: request.video_identity,
+                        target_node_id: request.target_node_id,
+                    });
+                }
+            }
+            FragmentOrigin::Target(target) => {
+                candidates.push(FragmentRetryCandidate::Target(target));
+            }
+        }
+    }
+    // Whether a target is live, and on which engine, is a cluster fact: an
+    // admin action may wait on the peer inventory for it.
+    let engines =
+        crate::background_jobs::analysis_reconcile::engines_in(state.reconcile_context()).await?;
+    let options = fragment_identity_options_any_node(state, file).await?;
+    plan_fragment_retry(
+        candidates,
+        &engines,
+        |engine| fragment_identity_for_digest(file, &options, engine, digest),
+        node_id,
+    )
+}
+
 /// A fresh administrator retry of a failed or cancelled job, optionally
 /// pinned to `node_id` (already validated as a member).
 async fn retry_job(
@@ -848,28 +1101,7 @@ async fn retry_job(
                     "the source changed; request analysis of its current generation".into(),
                 )
             })?;
-        let engine = crate::ffmpeg::fragment_index_engine_digest().await;
-        let identities = crate::state::fragment_index_video_identity_options(
-            state.store.as_ref(),
-            &file,
-            state.transcode.dv_strippable(),
-            state.transcode.dv_convert_enabled().await,
-        )
-        .await?;
-        let mut matching = identities.into_iter().filter(|(video, _)| {
-            crate::fragment_index_cluster::pipeline_digest(&file, &engine, *video)
-                == pipeline_digest
-        });
-        let Some((_, video_identity)) = matching.next() else {
-            return Err(ApiError::Conflict(
-                "this pipeline changed; request a new analysis from the media detail page".into(),
-            ));
-        };
-        if matching.next().is_some() {
-            return Err(ApiError::Conflict(
-                "the original video identity is ambiguous; request a specific analysis".into(),
-            ));
-        }
+        let plan = fragment_retry_plan(state, job, &file, &pipeline_digest, node_id).await?;
         let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
         let request = state
             .store
@@ -880,13 +1112,13 @@ async fn retry_job(
                     source_size,
                     source_mtime,
                     component: "fragment_index".into(),
-                    pipeline_version: engine,
-                    video_identity,
+                    pipeline_version: plan.engine,
+                    video_identity: plan.video_identity,
                     requested_generation: request_id.clone(),
                     priority: "forced".into(),
                     trigger: "admin".into(),
                     force_rebuild: true,
-                    target_node_id: node_id.map_or_else(|| state.node_id.clone(), str::to_owned),
+                    target_node_id: plan.target_node_id,
                     not_before_ms: now_ms,
                     created_at_ms: now_ms,
                 },
@@ -1514,6 +1746,169 @@ pub async fn replace_storage_domains(
         "pending": domains.pending, "waiting_on": domains.waiting_on,
         "waiting_total": domains.waiting_total}),
     ))
+}
+
+#[cfg(test)]
+mod fragment_origin_tests {
+    use super::{
+        fragment_origins, plan_fragment_retry, ApiError, FragmentOrigin, FragmentRetryCandidate,
+        FragmentRetryPlan,
+    };
+    use plurx_core::store::background_jobs::JobWaiter;
+    use std::collections::BTreeMap;
+
+    fn engines(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(node, engine)| ((*node).to_owned(), (*engine).to_owned()))
+            .collect()
+    }
+
+    fn request(engine: &str, identity: &str, target: &str) -> FragmentRetryCandidate {
+        FragmentRetryCandidate::Request {
+            engine: engine.into(),
+            video_identity: identity.into(),
+            target_node_id: target.into(),
+        }
+    }
+
+    fn plan(engine: &str, identity: &str, target: &str) -> FragmentRetryPlan {
+        FragmentRetryPlan {
+            engine: engine.into(),
+            video_identity: identity.into(),
+            target_node_id: target.into(),
+        }
+    }
+
+    /// The digest was built under engine `built` with identity `id-built`.
+    fn built_under(built: &'static str) -> impl Fn(&str) -> Result<Option<String>, ApiError> {
+        move |engine| Ok((engine == built).then(|| "id-built".to_owned()))
+    }
+
+    /// The admitting request is reused as is while its target is live on its
+    /// engine, whatever engine the serving node runs.
+    #[test]
+    fn a_live_request_target_is_reused() {
+        let live = engines(&[("node-a", "engine-a"), ("node-b", "engine-b")]);
+        let got = plan_fragment_retry(
+            vec![request("engine-b", "id-request", "node-b")],
+            &live,
+            built_under("engine-b"),
+            None,
+        )
+        .expect("plan");
+        assert_eq!(got, plan("engine-b", "id-request", "node-b"));
+    }
+
+    /// A removed target, or one now on another engine, would strand a forced
+    /// row: the retry goes to a live node whose engine built this digest.
+    #[test]
+    fn a_gone_or_upgraded_request_target_falls_through_to_a_live_engine() {
+        let live = engines(&[("node-a", "engine-a"), ("node-c", "engine-b")]);
+        for gone in [
+            request("engine-b", "id-request", "node-removed"),
+            request("engine-b", "id-request", "node-a"),
+        ] {
+            let got = plan_fragment_retry(vec![gone], &live, built_under("engine-b"), None)
+                .expect("plan");
+            assert_eq!(got, plan("engine-b", "id-built", "node-c"));
+        }
+    }
+
+    /// A recorded automatic target runs on the engine it reports, with the
+    /// identity its digest names; a stale request ahead of it is skipped.
+    #[test]
+    fn a_recorded_target_uses_its_reported_engine() {
+        let live = engines(&[("node-a", "engine-a"), ("node-b", "engine-b")]);
+        let got = plan_fragment_retry(
+            vec![
+                request("engine-old", "id-request", "node-b"),
+                FragmentRetryCandidate::Target("node-b".into()),
+            ],
+            &live,
+            built_under("engine-b"),
+            None,
+        )
+        .expect("plan");
+        assert_eq!(got, plan("engine-b", "id-built", "node-b"));
+    }
+
+    /// No live engine built the digest: refused, the same from every node.
+    #[test]
+    fn a_retired_pipeline_is_refused() {
+        let live = engines(&[("node-a", "engine-a")]);
+        let refused = plan_fragment_retry(
+            vec![request("engine-old", "id", "node-a")],
+            &live,
+            built_under("engine-old"),
+            None,
+        );
+        assert!(matches!(refused, Err(ApiError::Conflict(_))), "{refused:?}");
+    }
+
+    /// A pin runs it on that node's own engine with the same identity, and is
+    /// refused for a node that has not reported one.
+    #[test]
+    fn a_pin_uses_the_pinned_nodes_engine() {
+        let live = engines(&[("node-a", "engine-a"), ("node-b", "engine-b")]);
+        let candidates = || vec![request("engine-b", "id-request", "node-b")];
+        let got = plan_fragment_retry(candidates(), &live, built_under("engine-b"), Some("node-a"))
+            .expect("plan");
+        assert_eq!(got, plan("engine-a", "id-request", "node-a"));
+        let refused = plan_fragment_retry(
+            candidates(),
+            &live,
+            built_under("engine-b"),
+            Some("node-silent"),
+        );
+        assert!(matches!(refused, Err(ApiError::Conflict(_))), "{refused:?}");
+    }
+
+    fn waiter(scope: &str, request_id: &str, updated_at_ms: i64) -> JobWaiter {
+        JobWaiter {
+            scope: scope.into(),
+            request_id: request_id.into(),
+            job_id: "job".into(),
+            consumer_kind: "analysis".into(),
+            consumer_ref: "ref".into(),
+            state: "failed".into(),
+            priority: 1,
+            target_node_id: None,
+            deadline_ms: None,
+            result_ref: None,
+            updated_at_ms,
+            failed_attempts: 0,
+            attempt_limit: 3,
+            not_before_ms: 0,
+            retry_deadline_ms: 0,
+            last_error_code: None,
+        }
+    }
+
+    /// Analysis requests come first (they name engine and identity), newest
+    /// first, then automatic and repair targets; other scopes and repeats are
+    /// left out.
+    #[test]
+    fn requests_outrank_targets_and_repeats_are_dropped() {
+        let origins = fragment_origins(&[
+            waiter("fragment-automatic:node-a", "key", 50),
+            waiter("analysis", "older", 10),
+            waiter("internal:test", "x", 99),
+            waiter("analysis", "newer", 20),
+            waiter("fragment-repair:node-b", "key:1", 60),
+            waiter("fragment-automatic:node-a", "key2", 40),
+            waiter("fragment-repair:", "key:2", 70),
+        ]);
+        assert_eq!(
+            origins,
+            vec![
+                FragmentOrigin::Request("newer".into()),
+                FragmentOrigin::Request("older".into()),
+                FragmentOrigin::Target("node-b".into()),
+                FragmentOrigin::Target("node-a".into()),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
