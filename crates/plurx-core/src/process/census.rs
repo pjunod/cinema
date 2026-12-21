@@ -645,6 +645,8 @@ fn every_production_descriptor_install_uses_the_single_builder() {
         fixed_probe.clone(),
         crates.join("plurx-core/src/process/fixed_probe/pi_namespace.rs"),
         crates.join("plurx-core/src/process/inherited_descriptors.rs"),
+        // The uncontained rolling-copy root's no-new-process seccomp filter.
+        crates.join("plurx-core/src/process/no_fork_root.rs"),
         held_producer_hook.clone(),
         crates.join("plurxd-media-core/src/subtitle_ride_along.rs"),
         crates.join("plurxd-media-core/src/subtitle_translation/runtime.rs"),

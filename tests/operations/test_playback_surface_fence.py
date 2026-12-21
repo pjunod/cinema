@@ -328,6 +328,8 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
         # that has not reached its switch; it draws no surface.
         self.assertEqual(shared, ["busy", "failure", "notice", "plan", "playback", "playing", "preparing", "starting", "statusSummary"])
         self.assertEqual(published, [
+            # Caption placement refreshes the Level 5 diagnostic in Playback Info.
+            "captionPlacement",
             # Private publications also refresh the UI. Include the existing
             # split-audio selection and the new first-output measurement.
             "confirmedSplitAudio", "currentMs", "decision",

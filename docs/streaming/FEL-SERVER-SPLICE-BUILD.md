@@ -72,8 +72,9 @@ about whether the title and renderer can produce the enhanced interval.
 | Promotion | Astra review of the integrated tree, local gates, effort gate and the required main promotion. | Owner rebuilds the server. Twilight in Safari upgrades to Profile 8.1 FEL and plays through the cut without picture or sound interruption. |
 
 The initial route covers fresh, local Auto playback from the film head
-in Safari 27.2 with the qualified in-band HEVC and AAC shape. Resumed
-starts use the existing playback route. The independent IDR checked
+in Safari 27.2 or later (27.2 is the qualified floor) with the qualified
+in-band HEVC and AAC shape. Resumed starts use the existing playback
+route. The independent IDR checked
 on the next ordinary segment is the safe fallback if rendering
 cannot supply the next extent.
 

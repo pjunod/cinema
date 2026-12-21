@@ -12,10 +12,9 @@ Managed native installations can prepare the private connection when sharing
 is enabled, including verified legacy macOS server-only LaunchAgents. A
 manually started native daemon observes the private connection without changing
 host forwarding and reports native setup guidance when that forward is absent.
-Supported Linux Compose hosts use a separately installed host
-component; its installer prepares the bridge and its worker follows the switch.
-See [automatic host setup](SHARING-HOST-SETUP.md) for installation, observations
-and source qualification. The configuration below describes the manual path.
+Docker Cinema joins Tailscale as its own device and needs nothing on its host
+([own node](SHARING-OWN-NODE.md)). See [automatic host setup](SHARING-HOST-SETUP.md)
+for native observations and source qualification.
 
 The default hosting profile accepts a loopback sharing listener. On a Linux
 bare host, the node-local configuration is:
@@ -55,16 +54,12 @@ The contract requires private Tailscale reachability and approved pins. The
 app does not install Tailscale or change tailnet policy. The two-home,
 shared-machine and relay-path acceptance receipts remain outstanding.
 
-**Linux Docker bridge hosting:** use the explicit `docker_bridge` profile and
-[opt-in deployment recipe](../../deploy/README.md#sharing-uses-an-explicit-linux-bridge-profile).
-It binds the process inside its namespace, publishes the sharing port only on
-host loopback, and binds outbound sockets to the chosen static container
-address. Compose 2.33.1 or later selects that bridge as the default gateway
-with `gw_priority`; the normal deployment preflight requires its priority to
-exceed every other attached network and checks the readable rendered recipe.
-The ordinary Compose deployment and saved sharing choice are unchanged.
-Configuration checks and compilation have passed; running-host isolation,
-private egress and real Tailscale playback still require qualification.
+**Linux Docker hosting:** the container's own Tailscale device serves the
+sharing listener and carries outbound peer connections through its loopback
+SOCKS port, which fails closed while that device is down
+([own node](SHARING-OWN-NODE.md)). No Compose bridge, published port or
+host firewall rule is involved. Real Tailscale playback still requires
+qualification.
 
 ## Pair and assign viewers
 
@@ -127,8 +122,9 @@ attempt; invitation secrets are not persisted in browser storage.
 
 Open **Connection setup and advanced options** on both servers. A listening
 TLS socket and configured addresses do not prove private forwarding. On
-Docker, `host_helper_required` means Cinema has no fresh authenticated host
-component report; use the [host setup procedure](SHARING-HOST-SETUP.md).
+Docker, `node_sign_in_required` means Cinema's own device is not signed in:
+save an API key or follow the sign-in link; `tailnet_locked` means a trusted
+device must sign it ([own node](SHARING-OWN-NODE.md)).
 An identity mismatch requires checking the source addresses and a fresh
 invitation, rather than bypassing its identity verification.
 

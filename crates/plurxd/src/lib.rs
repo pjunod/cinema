@@ -369,8 +369,6 @@ enum Command {
 
 #[derive(Subcommand)]
 enum SharingCommand {
-    /// Fixed host-installer compatibility probe; no credentials or mutations.
-    HostCapabilities,
     /// Create an owner-only node key and certificate; refuse existing identity files.
     InitTls {
         #[arg(long)]
@@ -645,12 +643,6 @@ async fn dispatch(
     }
     match command {
         Command::Run => run(config).await,
-        Command::Sharing {
-            command: SharingCommand::HostCapabilities,
-        } => {
-            println!("{{\"schema_version\":1,\"managed_host_egress_guard\":true}}");
-            Ok(())
-        }
         Command::Sharing {
             command:
                 SharingCommand::QualifyStart {
@@ -2519,5 +2511,6 @@ pub(crate) use plurxd_media_core::transcoder_optimization;
 pub(crate) use plurxd_media_core::vodserve;
 pub(crate) use plurxd_version::version;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use plurxd_http::desktop_control;
 use plurxd_http::http;

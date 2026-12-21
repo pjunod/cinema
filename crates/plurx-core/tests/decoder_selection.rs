@@ -1123,6 +1123,7 @@ fn execution_file(path: &str) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         dolby_vision: DolbyVisionFacts::default(),
         bitrate: Some(8_000_000),
         audio_streams: vec![AudioStream {
@@ -2797,6 +2798,7 @@ fn catalog_hdr_and_dolby_facts_are_merged_and_contradictions_refused() {
         bl_compat_id: Some(1),
         el_present: Some(false),
         rpu_present: Some(true),
+        in_band_only: false,
     };
     let catalog = DecodeCatalogMetadata::new(
         Some("dolby_vision"),
@@ -2860,6 +2862,7 @@ fn pq_probe_is_refined_by_hdr10plus_and_dolby_catalog_facts() {
         bl_compat_id: Some(0),
         el_present: Some(false),
         rpu_present: Some(true),
+        in_band_only: false,
     };
     let catalog = DecodeCatalogMetadata::new(
         Some("dolby_vision"),
@@ -2898,6 +2901,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
             bl_compat_id: Some(1),
             el_present: Some(false),
             rpu_present: Some(true),
+            in_band_only: false,
         },
     )
     .expect("compatible Dolby catalog");
@@ -2926,6 +2930,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
             bl_compat_id: Some(4),
             el_present: Some(false),
             rpu_present: Some(true),
+            in_band_only: false,
         },
     )
     .expect("HLG-compatible Dolby catalog");
@@ -2960,6 +2965,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
                     bl_compat_id: Some(compatibility_id),
                     el_present: Some(false),
                     rpu_present: Some(true),
+                    in_band_only: false,
                 },
             ),
             Err(PlanError::ConflictingMetadata("dolby compatibility")),
@@ -2981,6 +2987,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
                     bl_compat_id: None,
                     el_present: Some(false),
                     rpu_present: Some(true),
+                    in_band_only: false,
                 },
             ),
             Err(PlanError::ConflictingMetadata("dolby compatibility")),
@@ -2999,6 +3006,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
                     bl_compat_id: Some(impossible_id),
                     el_present: Some(false),
                     rpu_present: Some(true),
+                    in_band_only: false,
                 },
             ),
             Err(PlanError::ConflictingMetadata("dolby compatibility")),
@@ -3015,6 +3023,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
             bl_compat_id: None,
             el_present: Some(false),
             rpu_present: Some(true),
+            in_band_only: false,
         },
     )
     .expect("incomplete typed metadata remains observable but cannot borrow the label");
@@ -3045,6 +3054,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
             bl_compat_id: Some(0),
             el_present: Some(false),
             rpu_present: Some(true),
+            in_band_only: false,
         },
     );
     assert_eq!(
@@ -3061,6 +3071,7 @@ fn dolby_compatible_bases_preserve_legacy_routing_and_profile5_needs_rpu_graph()
             bl_compat_id: Some(0),
             el_present: Some(false),
             rpu_present: Some(true),
+            in_band_only: false,
         },
     )
     .expect("profile 5 catalog");
@@ -3310,6 +3321,162 @@ fn vulkan_vaapi_plan_preserves_hardware_frames_and_subtitle_boundaries() {
         assert_eq!(
             surface.encoder_upload_domain(),
             burn.map(|_| FrameDomain::Vaapi)
+        );
+    }
+}
+
+/// SDR on the same graph has nothing to tone-map: the VA-API scale is the
+/// whole graph and its surface maps straight into QSV, as `vpp_qsv` scaled it
+/// before; libplacebo is not in the chain.
+#[test]
+fn vaapi_vulkan_graph_scales_sdr_on_vaapi_alone_into_qsv() {
+    let input = facts(video(
+        0,
+        Some("hevc"),
+        Some("main"),
+        3840,
+        2160,
+        Some("yuv420p"),
+        "24/1",
+        "24/1",
+        Some("bt709"),
+    ));
+    for burn in [None, Some(false), Some(true)] {
+        let mut media = options(Pipeline::LibplaceboVaapi);
+        media.subtitle_burn = burn.map(|bitmap| SubtitleBurn {
+            subtitle_index: 0,
+            bitmap,
+        });
+        let plan = resolve_transcode(
+            &TranscodeRequest::new(Encoder::Qsv, media),
+            &input,
+            &capabilities(vec![]),
+            &DecodePolicySnapshot::new(DecodePlanPolicy::Legacy, None),
+            &AttemptRestrictions::none(),
+        )
+        .expect("QSV Vulkan SDR plan");
+        assert_eq!(plan.decode().backend(), DecodeBackend::Vaapi);
+        let mut opts = execution_options();
+        opts.subtitle_burn = plan.options().subtitle_burn.clone();
+        let file = execution_file("/fixture/source.mkv");
+        let execution =
+            TranscodeExecution::from_options(&file, &opts, Pacing::unpaced(), "/fixture/out")
+                .expect("execution");
+        let args = hls_args(&plan, &execution);
+        let flag = if burn == Some(true) {
+            "-filter_complex"
+        } else {
+            "-vf"
+        };
+        let graph = &args[args.iter().position(|a| a == flag).expect("graph") + 1];
+        assert!(graph.contains("scale_vaapi="), "{graph}");
+        assert!(graph.contains(":format=nv12"), "{graph}");
+        assert!(!graph.contains("libplacebo"), "{graph}");
+        if burn.is_some() {
+            assert_eq!(graph.matches("hwdownload").count(), 1, "{graph}");
+            assert!(
+                graph.contains("hwupload=derive_device=qsv:extra_hw_frames=64,format=qsv"),
+                "{graph}"
+            );
+        } else {
+            assert!(
+                graph.ends_with(":format=nv12,hwmap=derive_device=qsv,format=qsv"),
+                "{graph}"
+            );
+            assert!(
+                !graph.contains("hwupload") && !graph.contains("hwdownload"),
+                "{graph}"
+            );
+        }
+    }
+}
+
+/// The Intel graph: the same VA-API Vulkan plan feeding the QSV encoder. The
+/// renderer's VA-API output is mapped into QSV with no upload; a subtitle
+/// composite downloads once and uploads through the derived QSV device.
+#[test]
+fn vaapi_vulkan_graph_maps_into_the_qsv_encoder_without_a_copy() {
+    let input = facts(video(
+        0,
+        Some("hevc"),
+        Some("main 10"),
+        3840,
+        2160,
+        Some("yuv420p10le"),
+        "24/1",
+        "24/1",
+        Some("smpte2084"),
+    ));
+    for burn in [None, Some(false), Some(true)] {
+        let mut media = options(Pipeline::LibplaceboVaapi);
+        media.subtitle_burn = burn.map(|bitmap| SubtitleBurn {
+            subtitle_index: 0,
+            bitmap,
+        });
+        let plan = resolve_transcode(
+            &TranscodeRequest::new(Encoder::Qsv, media),
+            &input,
+            &capabilities(vec![]),
+            &DecodePolicySnapshot::new(DecodePlanPolicy::Legacy, None),
+            &AttemptRestrictions::none(),
+        )
+        .expect("QSV Vulkan plan");
+        assert_eq!(plan.options().pipeline, Pipeline::LibplaceboVaapi);
+        assert_eq!(plan.decode().backend(), DecodeBackend::Vaapi);
+        let mut opts = execution_options();
+        opts.subtitle_burn = plan.options().subtitle_burn.clone();
+        let file = execution_file("/fixture/source.mkv");
+        let execution =
+            TranscodeExecution::from_options(&file, &opts, Pacing::unpaced(), "/fixture/out")
+                .expect("execution");
+        let args = hls_args(&plan, &execution);
+        let joined = args.join(" ");
+        assert!(joined.contains("-init_hw_device qsv=hw@va"), "{joined}");
+        assert!(joined.contains("-init_hw_device vulkan=vk@va"), "{joined}");
+        assert!(joined.contains("-hwaccel_output_format vaapi"), "{joined}");
+        let flag = if burn == Some(true) {
+            "-filter_complex"
+        } else {
+            "-vf"
+        };
+        let graph = &args[args.iter().position(|a| a == flag).expect("graph") + 1];
+        assert!(graph.contains("scale_vaapi="), "{graph}");
+        assert!(graph.contains("tonemapping=bt.2390"), "{graph}");
+        if burn.is_some() {
+            assert_eq!(graph.matches("hwdownload").count(), 1, "{graph}");
+            assert!(
+                graph.contains("hwupload=derive_device=qsv:extra_hw_frames=64,format=qsv"),
+                "{graph}"
+            );
+            assert!(!graph.contains("derive_device=qsv,format=qsv"), "{graph}");
+        } else {
+            assert!(
+                graph.ends_with(
+                    "hwmap=derive_device=vaapi,format=vaapi,hwmap=derive_device=qsv,format=qsv"
+                ),
+                "{graph}"
+            );
+            assert!(
+                !graph.contains("hwupload") && !graph.contains("hwdownload"),
+                "{graph}"
+            );
+        }
+        let surface = DecodeSurfaceContract::for_plan(
+            DecodeBackend::Vaapi,
+            Pipeline::LibplaceboVaapi,
+            &input,
+            Encoder::Qsv,
+            if burn.is_some() {
+                SubtitleRendering::BitmapBurn
+            } else {
+                SubtitleRendering::None
+            },
+        );
+        assert_eq!(surface.decode_domain(), FrameDomain::Vaapi);
+        assert_eq!(surface.renderer_domain(), FrameDomain::Vulkan);
+        assert_eq!(
+            surface.encoder_upload_domain(),
+            burn.map(|_| FrameDomain::Qsv)
         );
     }
 }

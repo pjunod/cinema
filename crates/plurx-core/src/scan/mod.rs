@@ -8,6 +8,7 @@
 
 pub mod audio_equivalence;
 pub mod containment;
+pub mod dv_active_area;
 pub mod dv_levels;
 pub mod dv_title;
 pub mod exif;

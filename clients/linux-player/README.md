@@ -8,7 +8,7 @@ pending in the [release ledger](../../docs/clients/LINUX-PLAYER-CINEMA-UI.md).
 
 ## Install and run
 
-Install the package (see [Packaging](#packaging)), or run it from a checkout with a system mpv:
+Install the package (see [Packaging](#packaging)), or run it from a checkout with a system mpv 0.36 or newer (older releases lack the `user-data/` properties Cinema uses; the launcher refuses them by name):
 
 ```sh
 clients/linux-player/plurx-player 'plurx-player://play?server=http%3A%2F%2Fmedia1%3A8096&code=CODE'
@@ -75,12 +75,33 @@ The launcher runs mpv with `--config-dir=$XDG_CONFIG_HOME/plurx-player/mpv` (by 
 Quality shows the available encode heights and explains unavailable choices.
 On an active Dolby Vision track, a Cinema renderer exposing `dv-brightness`
 also offers desktop-relative and absolute mapping. Automatic mapping uses
-the renderer configuration. These are local brightness choices. The player
-cannot independently select genuine HDR10+ metadata or switch between
-separate video streams. It makes no claim about the signal received by a TV.
+the renderer configuration. These are local brightness choices.
+
+A Dolby Vision Profile 7 or 8.1 title whose HDR10 base carries HDR10+ of its own
+also offers **HDR10+ (authored)**. The server reports this fact
+(`source.hdr10plus_authored`), and only after it has checked the file. The
+player asks the server for the title's HDR10 base
+(`overrides.compatible_hdr_base` on the decision) and plays what the decision
+answers:
+- **remux:** the stripped copy;
+- **direct play:** the file read without its Dolby Vision, through mpv's
+  `format` filter with `dolbyvision=no`, which keeps the base's HDR10+ side
+  data.
+
+A Profile 7 enhancement layer does not contribute. Unavailable states explain
+themselves:
+- not checked yet;
+- no HDR10+ of its own;
+- original quality only;
+- a renderer that cannot drop Dolby Vision.
+
+A saved choice the title cannot honour plays Dolby Vision and stays saved.
+libplacebo uses the HDR10+ scene metadata when it tone-maps. The player cannot
+switch between separate video streams, and it makes no claim about the signal
+received by a TV.
 
 Settings adjusts zoom and audio and subtitle delay. Reset title choices
-returns to automatic quality, configured mapping and delays, and the tracks
+returns to automatic quality, Dolby Vision, configured mapping and delays, and the tracks
 requested at launch or the server defaults. Explicit launch selections,
 including subtitles Off, take precedence over remembered tracks. A changed
 track number can match a unique track with the same programme facts and
@@ -267,6 +288,25 @@ absent. Sample start and duration use the monotonic clock in nanoseconds.
 - `outputs` lists displays covered by the window. `loaded_interop` lists
   loaded drivers. The native renderer's active generation can report current
   EL composition and NLQ. None establishes a direct import or plane layout.
+- `renderer_import` comes from the Cinema renderer's `native-dovi-import-state`
+  when the installed mpv provides it. Per layer of the frame presented by the
+  last successful render it reports `hwdec` (a decoder surface mapped through
+  the named interop), `upload` (planes copied from system memory), `failed`
+  (the frame carried the layer but its setup failed, so the base layer was
+  rendered alone) or `none`. It adds the decoder format and any hardware
+  subformat, and for a mapped layer the mapped format and size. For `hwdec`,
+  `acquired` says whether the renderer actually mapped the surface through the
+  interop; it acquires an enhancement layer only when it composes it. A `hwdec`
+  path is a mapping, not proof that no later pass copies the picture, and it
+  carries no plane layout or modifier.
+- `renders`, `composed_fresh` and `composed_reused` only increase. Difference
+  two snapshots with the same `generation` to count enhancement-layer
+  compositions made in a render versus reused from the renderer's cache; a
+  re-created output restarts the counters under a new generation. They count
+  physical-path compositions only, so `renders` minus both is not a count of
+  renders without an enhancement layer, and `composition_count` leaving
+  `unmeasured` means only that these counters were read. Without the
+  property, `composition_count` stays unmeasured.
 - On Linux, `rss_kib` and [DRM client statistics](https://docs.kernel.org/gpu/drm-usage-stats.html)
   come from the socket peer's procfs records when readable. Compare cumulative
   engine busy time only within the same device and client. Memory regions can

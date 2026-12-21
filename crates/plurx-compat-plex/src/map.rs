@@ -252,6 +252,7 @@ mod tests {
             max_fall: None,
             mastering_max_luminance: None,
             luminance_source: None,
+            hdr10plus_authored: None,
             bitrate: Some(8_000_000),
             audio_streams: vec![AudioStream {
                 index: 0,

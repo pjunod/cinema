@@ -79,8 +79,12 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // The terminal history sweep checks its shape and marker: two more.
     // Command family dispatch checks its committed shape and marker: two more.
     // DVR airing pagination checks the committed ordered index.
+    // Subtitle scheduling indexes check both committed index statements.
+    // The waiter consumer index checks its committed statement.
+    // Authored HDR10+ (E-A5CB6B03B7) checks its shape and marker: two more.
+    // The DV active-area table checks its committed shape: one more.
     // Fresh index files (E-D92D1C5E0C) check their shape and marker: two more.
-    ("hiqlite.rs", 116),
+    ("hiqlite.rs", 121),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -112,8 +116,10 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Offload: two identity lookups and one authoritative leaf-count read.
     // HDR10+ (E-3EDECE2CA6): the first-frame walk's and the generation walk's
     // cursors, and the scan a session pins: three more.
+    // DV packet sample (E-5738724726): that walk's cursor page, one more.
+    // Authored HDR10+ (E-A5CB6B03B7): the check's candidate page: one more.
     // Fresh index files (E-D92D1C5E0C): discovery's committed fresh list: one more.
-    ("hiqlite_media.rs", 80),
+    ("hiqlite_media.rs", 82),
     // Handoff status, the redemption verdict, handoff-audience authentication
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.
@@ -592,6 +598,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("custody_retention_schema_version", STARTUP),
     ("fragment_publication_installed", STARTUP),
     ("hdr10plus_generated_shape", STARTUP),
+    ("hdr10plus_authored_shape", STARTUP),
     ("fragment_index_fresh_shape", STARTUP),
     ("dispatch_turns_installed", STARTUP),
     ("committed_schema_version_unchecked", STARTUP),
@@ -602,8 +609,11 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("apply_indexes_schema_version", STARTUP),
     ("later_run_index_count", STARTUP),
     ("has_dvr_recording_airing_index", STARTUP),
+    ("subtitle_translation_index_count", STARTUP),
+    ("has_waiter_consumer_index", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
+    ("dv_active_area_schema", STARTUP),
     ("dv_m7_attempt_schema", STARTUP),
     ("dv_m7_outcome_schema", STARTUP),
     ("dv_m7_supersession_schema", STARTUP),

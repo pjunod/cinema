@@ -344,8 +344,10 @@ fn prepared_cached_recovery_recipe_matches(
         && predecessor.request.presentation == Presentation::Vod
         && successor.request.presentation == Presentation::Vod
         && successor.request.automatic
-        && predecessor.decoder_caps.is_some()
-        && predecessor.decoder_caps == successor.decoder_caps
+        && crate::playback_control::same_decoder_constraints(
+            predecessor.decoder_caps.as_ref(),
+            successor.decoder_caps.as_ref(),
+        )
         && crate::transcode::grade_intent_from_request(&predecessor.request)
             == crate::transcode::grade_intent_from_request(&successor.request)
         && catalog.candidate.identity_matches()
@@ -3162,7 +3164,7 @@ impl TranscodeManager {
                 return Err("the continuous adaptive route has no processed rendition yet".into());
             }
             if request.subtitle_burn.is_some() {
-                return Err("burned-in subtitles are not drawn into processed HDR10 yet".into());
+                return Err("burned-in subtitles are not drawn into processed output yet".into());
             }
             let Some(caps) = original.canonical_caps.as_ref() else {
                 return Err("the client did not report its playback capabilities".into());
@@ -5199,7 +5201,7 @@ impl TranscodeManager {
             hooks: Box::new(crate::vodencode::NoopEncodingHooks),
         };
         if let Some((handle, stream)) = split_copy_audio {
-            if !encoding.prefer_split_source_audio(&handle, &held_probe, stream).await
+            if !encoding.prefer_split_source_audio(&handle, &held_probe, stream, self, file, &clock_reporter.digest).await
                 && matches!(req.vod_copy_layout, Some(VodCopyLayout::SplitV1 { .. }))
             {
                 return Err(vod_refusal_error(

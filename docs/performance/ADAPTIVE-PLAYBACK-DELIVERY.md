@@ -1,6 +1,6 @@
 # Adaptive playback — finite delivery closure
 
-**Status:** open · implementation active · updated 2026-11-03. Task PRs #1293,
+**Status:** open · implementation active · updated 2026-12-20. Task PRs #1293,
 #1338, #1360–#1365 and #1368 are merged into draft effort #1248. Finite PR #1368
 landed at `8aa9cae1b28dd6d6dc9fdb5db3265ef549e8d2f7` after gate 6411 passed; the [resource ledger](ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md#current-continuation--two-node-publication-and-test-isolation)
 records the publication repair and current qualification scope. V1–V5 and final
@@ -85,9 +85,6 @@ At runtime source `5d65151d3`, the five affected daemon cases pass with zero
 ignored: overlapping ordinary/adaptive protection, generic lease classification,
 actual paused Adopt and liveness handoff, and both refused-Adopt cleanup cases.
 The two-node and exact-head gate results are recorded in the task PR.
-
-The finite qualification above separates implemented fixtures from executed
-results. Their presence does not close the historical all-path checklist.
 
 The [production policy slice](ADAPTIVE-PLAYBACK-PRODUCTION-POLICY.md)
 connects typed speculative refusals and bounded growth observations to actual
@@ -235,13 +232,13 @@ binding and actual prearmed namespace-root job/fd; `7b783effa` extends that SAME
 owner through real component/child/known-outcome composition. `735387e96` adds
 held-directory native publication input, not the ordinary journal/caller bridge.
 Next is that actual source/sink/readers bridge and conserving retirement; no production
-settlement or finite admission is claimed. These are source gaps, not test gates.
-Adaptive policy does NOT require a
-custom broker. Trusted owned-workload cleanup and crash accounting remain;
+settlement or finite admission is claimed. These are source gaps, not test gates. Trusted owned-workload cleanup and crash accounting remain;
 completed exact PID-namespace teardown can close its process domain, but a restart
 request/new namespace cannot. No service/security/configuration/deployment change.
 Same-host restart target means same-kernel-boot daemon restart with proven original
-object/owner continuity; reboot/rollback/foreign-domain recovery remains unsupported.
+object/owner continuity; reboot/rollback/foreign-domain recovery remains unsupported,
+except that [reboot disposal](ADAPTIVE-PLAYBACK-REBOOT-DISPOSAL.md) removes earlier-boot retained S.
+Copy recipes, legacy fallback and rebuilt `.ix1` output: [indexed routing](ADAPTIVE-PLAYBACK-INDEXED-ROUTING.md).
 
 ## Why Windows LIVE advanced before Linux/restart
 
@@ -275,8 +272,8 @@ task-peak claim; process-free retained output has none. This derives from the
 existing durable vector and does not fabricate a numeric peak or rewrite frozen
 journal formats. Unknown task producers serialize against all other active
 process producers in either insertion order, with minimum root count checked
-against task headroom. Existing physical retirement/settlement is still required
-before that claim disappears.
+against task headroom. Settlement, or an extinct joined copy
+([2026-12-20](ADAPTIVE-RESOURCE-CUSTODY.md)), removes it.
 
 **Amendment, 2026-11-25 — contained native producers.** A finite producer whose
 request selected the delegated native domain now has an enforced total task

@@ -189,6 +189,70 @@ pub(crate) fn prove_previous_daemon_exit(
     })
 }
 
+/// The old owner ran on an earlier kernel boot of this node. A reboot ends
+/// every process of that boot, so neither the daemon nor any producer it left
+/// can still hold anything. It proves nothing about native object identity:
+/// the closer re-identifies the output itself and only disposes of it.
+#[cfg(target_os = "linux")]
+pub(crate) struct PositivePreviousBootEnd {
+    journal_id: Uuid,
+    installation_id: Uuid,
+    old_owner: OwnerIdentity,
+    current_owner: OwnerIdentity,
+}
+
+#[cfg(target_os = "linux")]
+impl PositivePreviousBootEnd {
+    pub(crate) fn owner_id(&self) -> Uuid {
+        self.old_owner.owner_id
+    }
+    pub(crate) fn closing_owner_id(&self) -> Uuid {
+        self.current_owner.owner_id
+    }
+    pub(crate) fn matches(
+        &self,
+        recovered: &RecoverySnapshot,
+        current: &OwnerIdentity,
+        old_owner_id: Uuid,
+    ) -> bool {
+        self.journal_id == recovered.journal_id
+            && self.installation_id == recovered.installation_id
+            && self.old_owner.owner_id == old_owner_id
+            && same_owner(&self.current_owner, current)
+            && recovered
+                .owners
+                .iter()
+                .any(|owner| same_owner(owner, &self.old_owner))
+            && super::planning_exit::earlier_boot_of_same_node(&self.old_owner, &self.current_owner)
+    }
+}
+
+/// Startup only, under the held installation lock that `OpenOptions` owns.
+#[cfg(target_os = "linux")]
+pub(crate) fn prove_previous_boot_ended(
+    options: &OpenOptions,
+    recovered: &RecoverySnapshot,
+    old_owner_id: Uuid,
+) -> Result<PositivePreviousBootEnd, CustodyError> {
+    let unavailable =
+        || CustodyError::new(ErrorKind::IdentityMismatch, "previous boot end unproven");
+    let old = recovered
+        .owners
+        .iter()
+        .find(|owner| owner.owner_id == old_owner_id)
+        .ok_or_else(unavailable)?;
+    if !super::planning_exit::earlier_boot_of_same_node(old, &options.owner) {
+        return Err(unavailable());
+    }
+    let _held_installation_lock = &options.daemon_lock;
+    Ok(PositivePreviousBootEnd {
+        journal_id: recovered.journal_id,
+        installation_id: recovered.installation_id,
+        old_owner: old.clone(),
+        current_owner: options.owner.clone(),
+    })
+}
+
 /// Positive destruction of the PID namespace whose init was the old daemon,
 /// and therefore of every process that daemon's graphs could have left.
 /// It closes only graphs whose whole custody lived in that process graph.
@@ -249,7 +313,7 @@ impl PositivePreviousNamespaceExtinction {
             && same_owner(&self.current_owner, current)
             && self.old_owner.node_id == current.node_id
             && self.old_owner.cluster_id == current.cluster_id
-            && super::planning_exit::recycled_init_namespace(&self.old_owner, &self.witness)
+            && super::planning_exit::previous_init_exited(&self.old_owner, &self.witness)
             && matches!(ranks, (Some(old), Some(witness), Some(current))
                 if old < witness && witness <= current)
     }
@@ -257,10 +321,11 @@ impl PositivePreviousNamespaceExtinction {
 
 /// Select a witness for the old owner's PID namespace destruction from the
 /// complete validated journal, under the held installation lock. A recorded
-/// later same-boot init with the same nsfs token is the evidence; the current
-/// owner may be that witness only when this process is now PID 1 of the
-/// namespace it recorded. Anything else, including a different token, a
-/// non-init owner or an earlier witness, leaves the old obligations held.
+/// later same-boot init that either recycled the old nsfs token or is init of
+/// a different namespace is the evidence (`planning_exit::previous_init_exited`);
+/// the current owner may be that witness only when this process is now PID 1
+/// of the namespace it recorded. Anything else, including a non-init owner, an
+/// unknown boot or an earlier witness, leaves the old obligations held.
 pub(crate) fn prove_previous_namespace_extinction(
     options: &OpenOptions,
     connection: &Connection,
@@ -301,7 +366,7 @@ pub(crate) fn prove_previous_namespace_extinction(
     let mut witness: Option<(i64, &OwnerIdentity)> = None;
     for (rank, candidate) in &owners {
         let rank = *rank;
-        if !super::planning_exit::recycled_init_namespace(old, candidate) {
+        if !super::planning_exit::previous_init_exited(old, candidate) {
             continue;
         }
         if rank <= old_rank
@@ -1026,9 +1091,13 @@ pub(crate) fn select_active_finite_r(
 
 enum RetainedSImportMode {
     Adoptable(Box<Mutex<Option<BootstrapFold>>>),
-    // No live fold can be taken from this mode. Only the recorded frozen
-    // inventory serves to match the actual directory descriptors.
-    IndexedQuarantine(v2::IndexedOutputEvidence),
+    /// Indexed output adopts with cleanup-only authority: startup takes the
+    /// target fold to close and refund it, and serving selection refuses it.
+    /// Its bytes are never re-verified because nothing reads them again.
+    CleanupOnly {
+        evidence: v2::IndexedOutputEvidence,
+        target: Box<Mutex<Option<BootstrapFold>>>,
+    },
 }
 
 /// Only this private selector can construct a retained import claim. It
@@ -1104,12 +1173,13 @@ impl RetainedSImportClaim {
     pub(crate) fn media_source_member_count(&self) -> usize {
         self.media_source_member_count
     }
-    pub(crate) fn is_indexed_quarantine(&self) -> bool {
+    /// Adopted only to be closed and refunded at startup, never served.
+    pub(crate) fn is_cleanup_only(&self) -> bool {
         self.indexed_evidence().is_some()
     }
     pub(crate) fn indexed_evidence(&self) -> Option<&v2::IndexedOutputEvidence> {
         match &self.mode {
-            RetainedSImportMode::IndexedQuarantine(evidence) => Some(evidence),
+            RetainedSImportMode::CleanupOnly { evidence, .. } => Some(evidence),
             RetainedSImportMode::Adoptable(_) => None,
         }
     }
@@ -1117,12 +1187,8 @@ impl RetainedSImportClaim {
     /// Move the replayed current target fold into the native adapter only
     /// after durable adoption. The source frozen fold is inventory evidence.
     pub(crate) fn take_target_for_runtime(&self) -> Result<BootstrapFold, CustodyError> {
-        let RetainedSImportMode::Adoptable(target) = &self.mode else {
-            return Err(CustodyError::new(
-                ErrorKind::Conflict,
-                "quarantined indexed S cannot be adopted",
-            ));
-        };
+        let (RetainedSImportMode::Adoptable(target)
+        | RetainedSImportMode::CleanupOnly { target, .. }) = &self.mode;
         let mut target = target.lock().map_err(|_| {
             CustodyError::new(ErrorKind::Conflict, "recovered S target fold unavailable")
         })?;
@@ -1190,16 +1256,10 @@ pub(crate) fn select_dormant_retained_s(
     let v2::RetainedAssetsDocument::V2(custody) = &asset.custody else {
         return Err(unavailable());
     };
-    let indexed_quarantine = custody.indexed_output.is_some();
-    if indexed_quarantine
-        && recovered
-            .recovered_s_holders
-            .iter()
-            .any(|holder| holder.obligation_id == obligation_id)
-    {
-        // No current Holder can exist for the unopened indexed profile.
-        return Err(unavailable());
-    }
+    // Indexed output is adopted only for cleanup. A holder row means an
+    // earlier startup adopted it and stopped before the refund; the latest
+    // holder chain below lets this startup finish that same disposal.
+    let indexed_output = custody.indexed_output.is_some();
     let ObligationInventory::TypedV2 { manifest, members } = &record.inventory else {
         return Err(unavailable());
     };
@@ -1259,7 +1319,7 @@ pub(crate) fn select_dormant_retained_s(
             });
     let task_association = task_associations.next().ok_or_else(unavailable)?;
     if task_associations.next().is_some()
-        || (!indexed_quarantine && task_association.recipe_source_binding != plan.rendition_id)
+        || (!indexed_output && task_association.recipe_source_binding != plan.rendition_id)
     {
         return Err(unavailable());
     }
@@ -1286,7 +1346,7 @@ pub(crate) fn select_dormant_retained_s(
     }
     if media_sources.len() != 1
         || media_source_member_count == 0
-        || (indexed_quarantine && media_source_member_count != 1)
+        || (indexed_output && media_source_member_count != 1)
     {
         return Err(unavailable());
     }
@@ -1340,7 +1400,10 @@ pub(crate) fn select_dormant_retained_s(
         plan: plan.clone(),
         full,
         mode: if let Some(evidence) = custody.indexed_output {
-            RetainedSImportMode::IndexedQuarantine(evidence)
+            RetainedSImportMode::CleanupOnly {
+                evidence,
+                target: Box::new(Mutex::new(Some(target))),
+            }
         } else {
             RetainedSImportMode::Adoptable(Box::new(Mutex::new(Some(target))))
         },

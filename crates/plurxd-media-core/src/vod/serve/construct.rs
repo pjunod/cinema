@@ -550,6 +550,8 @@ impl VodServe {
                 #[cfg(target_os = "linux")]
                 finite_closing: Mutex::new(std::collections::BTreeMap::new()),
                 #[cfg(target_os = "linux")]
+                indexed_failures: Default::default(),
+                #[cfg(target_os = "linux")]
                 finite_close_progress: Arc::new(tokio::sync::Notify::new()),
                 #[cfg(target_os = "linux")]
                 pending_successors: std::sync::Mutex::new(HashMap::new()),

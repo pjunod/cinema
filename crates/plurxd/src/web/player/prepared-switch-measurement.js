@@ -211,6 +211,7 @@ function rollbackPreparedReplacement(p,state,successor){
   p.deliveredRange=predecessor.deliveredRange;
   if(p.mediaAttachment){
     p.mediaAttachment.qualityRange=predecessor.qualityRange??null;
+    p.mediaAttachment.qualityHdr10Plus=predecessor.qualityHdr10Plus??null;
     p.mediaAttachment.nativeSubtitles=predecessor.nativeSubtitles;
   }
   p.deliveredDvProfile=predecessor.deliveredDvProfile??null;

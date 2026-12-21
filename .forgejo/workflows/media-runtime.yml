@@ -158,8 +158,9 @@ jobs:
       - name: Stand in for the daemon binaries the candidate qualification does not build
         run: |
           set -euo pipefail
-          mkdir media-qualification-build
-          for name in plurxd plurxd.dwp plurx-cluster-check plurx-cluster-check.dwp; do
+          # The runtime copies the cluster tools as a directory; standalone, the default, leaves it empty.
+          mkdir -p media-qualification-build/cluster-tools
+          for name in plurxd plurxd.dwp; do
             printf '#!/bin/sh\n# media qualification placeholder, never shipped\nexit 0\n' > "media-qualification-build/$name"
           done
           # The image build asks the daemon to accept the bundle. No daemon is

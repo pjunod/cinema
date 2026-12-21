@@ -1,8 +1,0 @@
-# An unversioned mpv dependency let an mpv older than 0.36 (no user-data/) install, then fail every play.
-[[fixes]]
-id = "linux-player.mpv-user-data-floor"
-commits = ["69ab1ff01fe1833f2e48c3e53e8ff035f2fe094b"]
-source = "clients/linux-player/debian/control"
-source_anchor = "mpv (>= 0.36)"
-test = "clients/linux-player/tests/test_packaging.py"
-test_anchor = "def test_package_ships_only_the_frontend_and_depends_on_system_mpv(self):"

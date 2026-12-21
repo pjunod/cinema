@@ -154,6 +154,7 @@ pub(super) fn file(hdr: Option<&str>) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(60_000_000),
         audio_streams: vec![],
         subtitle_streams: vec![],
@@ -2574,8 +2575,8 @@ fn a_copy_session_begins_at_the_keyframe_before_the_requested_start() {
     let requested = 12.3;
 
     // What the probe says.
-    let probe = std::process::Command::new(ffprobe())
-        .args(keyframe_probe_args(&src.to_string_lossy(), requested))
+    let probe = std::process::Command::new(ffmpeg())
+        .args(copy_origin_probe_args(&src.to_string_lossy(), requested))
         .output()
         .expect("probe the source");
     assert!(
@@ -2583,8 +2584,9 @@ fn a_copy_session_begins_at_the_keyframe_before_the_requested_start() {
         "probe failed: {}",
         String::from_utf8_lossy(&probe.stderr)
     );
-    let origin = parse_keyframe_origin(&String::from_utf8_lossy(&probe.stdout))
+    let (origin, keyframe) = parse_copy_origin(&String::from_utf8_lossy(&probe.stdout), requested)
         .expect("the probe found a keyframe");
+    assert!(keyframe, "the copy's first packet must be a keyframe");
     assert!(
         origin < requested - 1.0,
         "a 5 s-GOP fixture must put the keyframe well before a 12.3 s start, got {origin}"

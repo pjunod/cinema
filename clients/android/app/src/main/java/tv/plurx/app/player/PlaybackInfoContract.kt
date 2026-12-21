@@ -97,6 +97,7 @@ internal val PlaybackInfoFields: List<InfoField> = listOf(
     InfoField("frame_rate", "Frame rate", InfoPage.Picture, null, "DRTCL", setOf(), onAndroid = false),
     InfoField("player_state", "Player state", InfoPage.Overview, null, "DRTCLO", setOf()),
     InfoField("waiting_reason", "Waiting reason", InfoPage.Diagnostics, "Player", "DRTCLO", setOf(), onAndroid = false),
+    InfoField("caption_placement", "Caption placement", InfoPage.Diagnostics, "Player", "DRTC", setOf(), onAndroid = false),
     InfoField("decoder", "Decoder", InfoPage.Diagnostics, "Player", "DRTCLO", setOf()),
     InfoField("stalls", "Buffering interruptions", InfoPage.Health, null, "DRTCL", setOf(SummaryPlace.Overview)),
     InfoField("subtitles", "Subtitles", InfoPage.Audio, null, "DRTCLO", setOf(SummaryPlace.Overview)),

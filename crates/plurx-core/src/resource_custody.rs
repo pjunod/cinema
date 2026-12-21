@@ -19,6 +19,8 @@ pub(crate) mod codec_v2;
 mod direct_exit;
 mod planning_exit;
 #[cfg(target_os = "linux")]
+mod reboot_exit;
+#[cfg(target_os = "linux")]
 pub(crate) mod recovery;
 #[cfg(target_os = "linux")]
 mod rolling_copy_reader_exit;
@@ -47,8 +49,13 @@ use uuid::Uuid;
 pub(crate) use worker::owned_operation_requested_bytes;
 pub use worker::{CustodyJournal, PendingOperation};
 
-// Numeric projection only. A caller must separately hold the validated
-// extinction proof for this exact local rolling-copy graph.
+// Numeric projection only. A caller must separately hold one of the two
+// accepted extinction proofs for this exact local rolling-copy graph:
+// restart's PID-namespace proof (`RollingCopyReadersExtinctV1`), or live,
+// kernel-denied process creation (the root's `process::no_fork_root` seccomp
+// filter) plus the root's wait with status, its joined parser, both pipes
+// closed, its empty process group and no hold
+// (`runtime::operations::copy_vod::joined_copy_extinct`).
 pub(crate) fn extinct_rolling_copy_capacity(
     mut resources: ResourceVector,
 ) -> Option<ResourceVector> {
@@ -684,6 +691,11 @@ enum Command {
     ClosePreviousPlanning {
         claim: planning_exit::Claim,
         proof: recovery::PositivePreviousNamespaceExtinction,
+    },
+    #[cfg(target_os = "linux")]
+    ClosePreviousBootEndedS {
+        claim: reboot_exit::Claim,
+        proof: recovery::PositivePreviousBootEnd,
     },
     #[cfg(target_os = "linux")]
     ClosePreviousRollingCopyReaders {

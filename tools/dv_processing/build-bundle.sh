@@ -37,7 +37,8 @@ rm "$out/sources/abi"
 LD_LIBRARY_PATH="$out/lib" ldd "$out/bin/segment_decode_render" \
     | sed -E 's/ \(0x[0-9a-f]+\)//g' > "$out/sources/runtime-dependencies.txt"
 ! grep -Eq 'not found|libav(codec|format|util)\.so' "$out/sources/runtime-dependencies.txt"
-for archive in ffmpeg-source.tar.gz dovi-source.tar.gz libplacebo-source.tar.gz vulkan-headers-source.tar.gz; do
+for archive in ffmpeg-source.tar.gz dovi-source.tar.gz libplacebo-source.tar.gz vulkan-headers-source.tar.gz \
+    glslang-source.tar.gz spirv-tools-source.tar.gz spirv-headers-source.tar.gz; do
     cp "$deps/sources/$archive" "$out/sources/$archive"
 done
 cp "$deps/include/libdovi/rpu_parser.h" "$out/sources/rpu_parser.h"
@@ -50,12 +51,14 @@ mkdir -p "$out/sources/build-inputs/dovi" "$out/sources/build-inputs/libplacebo"
 cp "$source_dir/prepare-dovi-source.sh" "$source_dir/dovi_tool.Cargo.lock" "$out/sources/build-inputs/dovi/"
 cp "$source_dir/fetch_renderer_sources.py" "$out/sources/build-inputs/libplacebo/"
 cp -R "$deps/licenses/rust-crates" "$out/licenses/"
-for component in "FFmpeg-bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa" "dovi_tool-d1abe0e27ff2c7ab3339614d06db9f8a058af6b2" "dovi_tool-d1abe0e27ff2c7ab3339614d06db9f8a058af6b2/dolby_vision" "bitvec_helpers" "libplacebo-v7.387.0" "Vulkan-Headers-74d8a6cb930c68ef617b202c3ff3c59d919e086b"; do
+for component in "FFmpeg-bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa" "dovi_tool-d1abe0e27ff2c7ab3339614d06db9f8a058af6b2" "dovi_tool-d1abe0e27ff2c7ab3339614d06db9f8a058af6b2/dolby_vision" "bitvec_helpers" "libplacebo-v7.387.0" "Vulkan-Headers-74d8a6cb930c68ef617b202c3ff3c59d919e086b" \
+    "glslang-16.6.0" "SPIRV-Tools-ef96ed763b43b59b33b31b362f09a02b729fa1c9" \
+    "SPIRV-Headers-496543121ce6419f23d6fa5d7194ba66c36212d2"; do
     mkdir -p "$out/licenses/$component"
     find "$deps/sources/$component" -maxdepth 1 -type f \
         \( -iname 'license*' -o -iname 'copying*' \) -exec cp {} "$out/licenses/$component/" \;
 done
-for package in glslang-dev libxxhash-dev libvulkan-dev; do
+for package in libxxhash-dev libvulkan-dev; do
     cp "/usr/share/doc/$package/copyright" "$out/licenses/$package-copyright"
 done
 python3 "$source_dir/bundle-manifest.py" "$source_dir" "$out"

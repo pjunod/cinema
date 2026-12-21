@@ -1000,6 +1000,98 @@ async fn manifest_leases_reuse_etags_but_a_new_stop_view_cannot_be_hidden_by_not
     );
 }
 
+/// A viewer polls cues every few seconds. Polls of an unchanged manifest
+/// reuse the lease this node holds instead of writing a new one through the
+/// store; a newly published core changes the manifest, so the next poll
+/// leases it and its cue is readable at once. Authorization still runs on
+/// every poll: replacing the source refuses the next one.
+#[tokio::test]
+async fn cue_polls_reuse_the_held_lease_until_a_new_core_is_published() {
+    let f = fixture().await;
+    let recipe = bound(&f, "de").await;
+    authorize(&f, &recipe.asset_id).await;
+    publish(&f, &recipe, "first core").await;
+    let poll = || ai_cue_window(&f.state, f.viewer.id, &recipe.asset_id, 30_000, 0, 60_000);
+    let connection = rusqlite::Connection::open(f._root.path().join("store.db"))
+        .expect("owned fixture connection");
+    let last_read = || {
+        connection
+            .query_row(
+                "SELECT last_read_at_ms FROM subtitle_translation_assets WHERE id=?1",
+                [&recipe.asset_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("asset read time")
+    };
+    let (cues, _) = poll().await.expect("first poll");
+    assert_eq!(cues.len(), 1);
+    let leased_at = last_read();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let (cues, _) = poll().await.expect("second poll");
+    assert_eq!(cues.len(), 1);
+    assert_eq!(
+        last_read(),
+        leased_at,
+        "an unchanged manifest reuses the held lease: no lease write"
+    );
+    let second = RangeRecipe {
+        core_index: 1,
+        ..recipe.clone()
+    };
+    publish(&f, &second, "second core").await;
+    let (cues, _) = poll().await.expect("poll after a new core");
+    assert_eq!(
+        cues.iter().map(|cue| cue.text.as_str()).collect::<Vec<_>>(),
+        ["first core", "second core"],
+        "the new core's cue is visible on the very next poll"
+    );
+    assert!(last_read() > leased_at, "the new manifest was leased");
+    // A held lease never stands in for the asset read: once the source is
+    // replaced, the very next poll of the same asset is refused.
+    poll().await.expect("a reused poll before the change");
+    f.state
+        .store
+        .upsert_file(
+            f.file.item_id,
+            &f.file.path.to_string_lossy(),
+            f.file.size + 1,
+            f.file.mtime + 1,
+            &ProbeResult {
+                video_codec: Some("h264".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("authoritative source replacement");
+    assert!(
+        poll().await.is_err(),
+        "the replaced source revokes the held lease's reads"
+    );
+}
+
+/// A held lease the store has since removed (cleanup, or a discarded
+/// asset) is acquired again, not served as an empty poll.
+#[tokio::test]
+async fn a_cue_poll_reacquires_a_held_lease_the_store_removed() {
+    let f = fixture().await;
+    let recipe = bound(&f, "de").await;
+    authorize(&f, &recipe.asset_id).await;
+    publish(&f, &recipe, "first core").await;
+    let poll = || ai_cue_window(&f.state, f.viewer.id, &recipe.asset_id, 30_000, 0, 60_000);
+    assert_eq!(poll().await.expect("first poll").0.len(), 1);
+    let connection = rusqlite::Connection::open(f._root.path().join("store.db"))
+        .expect("owned fixture connection");
+    let removed = connection
+        .execute(
+            "DELETE FROM subtitle_translation_read_leases WHERE asset_id=?1",
+            [&recipe.asset_id],
+        )
+        .expect("store-side lease removal");
+    assert_eq!(removed, 1);
+    let (cues, _) = poll().await.expect("poll after removal");
+    assert_eq!(cues.len(), 1, "a fresh lease serves the cue");
+}
+
 #[tokio::test]
 async fn leased_segments_and_pages_are_bound_to_account_asset_revision_and_actual_bytes() {
     let f = fixture().await;
