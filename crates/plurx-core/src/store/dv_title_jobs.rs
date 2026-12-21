@@ -1694,8 +1694,9 @@ const VIEWER_LIVE_SCAN: &str = r#"(SELECT live.id FROM background_jobs live
 /// concurrent source readers or the foreground owner's own priority: the scan
 /// still reads only in the gaps the viewer's playback leaves.
 ///
-/// The title reopening, the scan and the viewer's waiter commit together under
-/// one predicate: a scan is queued here only with the waiter that justifies it.
+/// The scan and the viewer's waiter commit together under one predicate: a scan
+/// is queued here only with the waiter that justifies it. A declined admission
+/// (a cancelling scan, a full queue) leaves the title reopened for a later try.
 pub(super) async fn attach_viewer<T: QueueSql>(
     store: &T,
     input: TitleViewerRequest,
@@ -1814,7 +1815,6 @@ FROM dv_title_jobs_demand d
 WHERE {revision} AND d.terminal=0 AND {VIEWER_MAY_ATTACH} AND {VIEWER_LIVE_SCAN} IS NOT NULL
 ON CONFLICT(request_scope,request_id) DO UPDATE SET state='pending',job_id=excluded.job_id,
  consumer_ref=excluded.consumer_ref,request_digest=excluded.request_digest,result_ref=NULL,last_error_code=NULL,
- failed_attempts=CASE WHEN background_job_waiters.job_id=excluded.job_id THEN background_job_waiters.failed_attempts ELSE 0 END,
  deadline_ms=excluded.deadline_ms,receipt_expires_ms=excluded.receipt_expires_ms,updated_at_ms=excluded.updated_at_ms"
         ),
         body.clone(),
