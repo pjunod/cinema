@@ -2236,6 +2236,13 @@ impl DecodeProbeIdentity {
         Self::discover_with_mode(bin, ProbeLaunchMode::Production).await
     }
 
+    /// Startup may publish the parser binding after its CPU compilation
+    /// completes. Image reads and executable version probes retain their own
+    /// deadlines, and admitted operations keep their original cutoff.
+    pub async fn discover_at_startup(bin: &str) -> Result<Self, DecodeFactError> {
+        Self::discover_with_mode_recording(bin, ProbeLaunchMode::Production, None, None, true).await
+    }
+
     /// P's original retained task waits for every discovery worker even when
     /// the ordinary discovery deadline returned first. The identity/version
     /// workers hold their singleflight permits through native hash, spawn,
@@ -2294,6 +2301,7 @@ impl DecodeProbeIdentity {
             ProbeLaunchMode::Production,
             Some((Arc::clone(&root), version_close_operation_id)),
             Some(Arc::clone(&custody)),
+            false,
         )
         .await;
         // Each successful identity and version operation already joined its
@@ -2380,7 +2388,7 @@ impl DecodeProbeIdentity {
         bin: &str,
         launch_mode: ProbeLaunchMode,
     ) -> Result<Self, DecodeFactError> {
-        Self::discover_with_mode_recording(bin, launch_mode, None, None).await
+        Self::discover_with_mode_recording(bin, launch_mode, None, None, false).await
     }
 
     async fn discover_with_mode_recording(
@@ -2391,6 +2399,7 @@ impl DecodeProbeIdentity {
             uuid::Uuid,
         )>,
         admitted_custody: Option<Arc<std::sync::Mutex<ProbeAdmittedCustody>>>,
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] retain_startup_compile: bool,
     ) -> Result<Self, DecodeFactError> {
         let discovery_started = std::time::Instant::now();
         // Unit fixtures are executable scripts and exercise many independent
@@ -2472,14 +2481,30 @@ impl DecodeProbeIdentity {
             {
                 let snapshot = Arc::clone(&executable_snapshot);
                 let expected_digest = before.content_digest.clone();
-                let compile_budget =
-                    admitted_probe_budget(admitted_custody.as_ref(), COLD_PARSER_COMPILE_DEADLINE)?;
-                let compile_custody = admitted_custody.clone();
-                run_bounded_identity_task(compile_budget, None, move || {
-                    admitted_probe_budget(compile_custody.as_ref(), Duration::MAX)?;
-                    compile_macos_parser(&snapshot, &expected_digest)
-                })
-                .await?;
+                if retain_startup_compile {
+                    let bytes = run_bounded_identity_task(IDENTITY_DEADLINE, None, move || {
+                        read_macos_parser(&snapshot, &expected_digest)
+                    })
+                    .await?;
+                    let snapshot = Arc::clone(&executable_snapshot);
+                    // This one worker has no file I/O. Keep its result even
+                    // if compilation outlasts the rest of startup.
+                    tokio::task::spawn_blocking(move || compile_macos_parser(&snapshot, &bytes))
+                        .await
+                        .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))??;
+                } else {
+                    let compile_budget = admitted_probe_budget(
+                        admitted_custody.as_ref(),
+                        COLD_PARSER_COMPILE_DEADLINE,
+                    )?;
+                    let compile_custody = admitted_custody.clone();
+                    run_bounded_identity_task(compile_budget, None, move || {
+                        admitted_probe_budget(compile_custody.as_ref(), Duration::MAX)?;
+                        let bytes = read_macos_parser(&snapshot, &expected_digest)?;
+                        compile_macos_parser(&snapshot, &bytes)
+                    })
+                    .await?;
+                }
             }
         }
         let version = probe_version_recording(
@@ -5559,13 +5584,11 @@ fn snapshot_executable_in(
 }
 
 #[cfg(target_os = "macos")]
-fn compile_macos_parser(
+fn read_macos_parser(
     snapshot: &ExecutableSnapshot,
     expected_digest: &str,
-) -> Result<(), DecodeFactError> {
+) -> Result<Vec<u8>, DecodeFactError> {
     use std::os::unix::fs::FileExt;
-
-    let started = std::time::Instant::now();
     let size = snapshot
         .file
         .metadata()
@@ -5584,7 +5607,16 @@ fn compile_macos_parser(
     if hex::encode(Sha256::digest(&bytes)) != expected_digest {
         return Err(DecodeFactError::ProbeChanged);
     }
-    let parser = macos_wasm::Parser::new(&bytes).map_err(DecodeFactError::ProbeIdentity)?;
+    Ok(bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn compile_macos_parser(
+    snapshot: &ExecutableSnapshot,
+    bytes: &[u8],
+) -> Result<(), DecodeFactError> {
+    let started = std::time::Instant::now();
+    let parser = macos_wasm::Parser::new(bytes).map_err(DecodeFactError::ProbeIdentity)?;
     snapshot
         .parser
         .set(Arc::new(parser))

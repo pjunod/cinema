@@ -587,8 +587,9 @@ impl TranscodeManager {
         &self,
         file: &plurx_core::domain::MediaFile,
         handle: Arc<std::fs::File>,
+        probe: Option<&crate::decode_facts::DecodeProbeIdentity>,
     ) -> Result<Option<crate::decode_facts::FreshSourceProbe>, String> {
-        self.probe_vod_source_with_budget(file, handle, Duration::from_secs(5), false)
+        self.probe_vod_source_with_budget(file, handle, Duration::from_secs(5), false, probe)
             .await
     }
 
@@ -598,11 +599,12 @@ impl TranscodeManager {
         handle: Arc<std::fs::File>,
         budget: Duration,
         join_collection: bool,
+        probe: Option<&crate::decode_facts::DecodeProbeIdentity>,
     ) -> impl std::future::Future<
         Output = Result<Option<crate::decode_facts::FreshSourceProbe>, String>,
     > + Send
            + 'static {
-        let inputs = self.decode_probe_identity.clone().map(|probe| {
+        let inputs = probe.cloned().map(|probe| {
             let catalog = DecodeCatalogMetadata::from_media_file(file).map_err(|error| {
                 vod_refusal_error("vod_source_rescan_required", error.to_string())
             })?;
@@ -654,7 +656,7 @@ impl TranscodeManager {
         prepared: &crate::decode_facts::FreshSourceProbe,
         absolute_stream: u32,
     ) -> Result<Option<Arc<crate::decode_facts::SourceFrameProbe>>, String> {
-        let Some(probe) = self.decode_probe_identity.as_ref() else {
+        let Some(probe) = self.decode_probe_identity.identity() else {
             return Ok(None);
         };
         let catalog =
@@ -699,7 +701,11 @@ impl TranscodeManager {
             }
         };
         let prepared = self
-            .probe_vod_source_once(file, Arc::clone(&handle))
+            .probe_vod_source_once(
+                file,
+                Arc::clone(&handle),
+                self.decode_probe_identity.identity(),
+            )
             .await?
             .ok_or("display targeting requires a bound held-source probe")?;
         let comparison = crate::ffmpeg::compare_probe_documents(stored, &prepared.document)?;
@@ -776,7 +782,7 @@ impl TranscodeManager {
         prepared: crate::decode_facts::FreshSourceProbe,
         font_digest: Option<&str>,
     ) -> Result<ResolvedTranscode, String> {
-        let probe = self.decode_probe_identity.as_ref().ok_or_else(|| {
+        let probe = self.decode_probe_identity.identity().ok_or_else(|| {
             vod_refusal_error(
                 "vod_decoder_plan_refused",
                 "bound probe identity disappeared",
@@ -848,10 +854,19 @@ impl TranscodeManager {
         encoder: Encoder,
         held_plan_handle: Arc<std::fs::File>,
     ) -> Result<ResolvedTranscode, String> {
-        self.resolve_vod_movie_plan_with_fonts(file, options, encoder, held_plan_handle, None, None)
-            .await
+        self.resolve_vod_movie_plan_with_fonts(
+            file,
+            options,
+            encoder,
+            held_plan_handle,
+            None,
+            None,
+            self.decode_probe_identity.identity(),
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)] // The held probe binding is captured alongside the source.
     pub(super) async fn resolve_vod_movie_plan_with_fonts(
         &self,
         file: &plurx_core::domain::MediaFile,
@@ -860,6 +875,7 @@ impl TranscodeManager {
         held_plan_handle: Arc<std::fs::File>,
         font_digest: Option<&str>,
         plan: Option<&crate::transcode::start_plan::StartPlan>,
+        probe: Option<&crate::decode_facts::DecodeProbeIdentity>,
     ) -> Result<ResolvedTranscode, String> {
         BoundPlanCaller::Vod.finish(
             self.resolve_held_movie_plan_with_fonts(
@@ -876,6 +892,7 @@ impl TranscodeManager {
                 None,
                 font_digest,
                 plan,
+                probe,
             )
             .await,
         )
@@ -903,6 +920,7 @@ impl TranscodeManager {
             cancelled,
             None,
             None,
+            self.decode_probe_identity.identity(),
         )
         .await
     }
@@ -918,6 +936,7 @@ impl TranscodeManager {
         cancelled: Option<&tokio_util::sync::CancellationToken>,
         font_digest: Option<&str>,
         plan: Option<&crate::transcode::start_plan::StartPlan>,
+        probe: Option<&crate::decode_facts::DecodeProbeIdentity>,
     ) -> Result<ResolvedTranscode, String> {
         // A node with no bound FFprobe (none configured, or discovery failed
         // at startup) plans from its stored probe, normalized geometry
@@ -926,7 +945,7 @@ impl TranscodeManager {
         // `resolve_movie_plan_with_facts`), so this is the plan it advertised;
         // `validate_prepared_candidate_recipe` refuses the start with
         // `candidate_recipe_changed` if the two ever differ.
-        let Some(probe) = self.decode_probe_identity.as_ref() else {
+        let Some(probe) = probe else {
             return self
                 .resolve_movie_plan_with_processing_exclusion(
                     file,

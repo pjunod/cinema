@@ -4350,6 +4350,11 @@ async fn health_endpoints() {
         .await
         .expect("resp");
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-plurx-ffprobe-identity"], "missing");
+    assert_eq!(
+        resp.headers()["x-plurx-ffprobe-identity-reason"],
+        "not_configured"
+    );
     let resp = app.oneshot(get("/readyz", None)).await.expect("resp");
     assert_eq!(resp.status(), StatusCode::OK);
 }

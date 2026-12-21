@@ -245,7 +245,7 @@ impl TranscodeManager {
             macos_video_probe,
             hooks: crate::seam_hooks::HookSlot::new(&NoopTranscodeManagerHooks),
             decode_facts: Arc::new(crate::decode_facts::DecodeFactCache::new()),
-            decode_probe_identity: None,
+            decode_probe_identity: Default::default(),
             candidate_production_proofs: Arc::new(
                 crate::vodencode::CandidateProductionProofs::default(),
             ),
@@ -454,10 +454,22 @@ impl TranscodeManager {
     }
 
     pub fn with_decode_probe(
-        mut self,
+        self,
         identity: Option<crate::decode_facts::DecodeProbeIdentity>,
     ) -> Self {
-        self.decode_probe_identity = identity;
+        let binding = identity.map(|identity| {
+            let binding = crate::system_info::DecodeProbeBinding::discovering();
+            binding.complete(Ok(identity));
+            binding
+        });
+        self.with_decode_probe_binding(binding.unwrap_or_default())
+    }
+
+    pub fn with_decode_probe_binding(
+        mut self,
+        binding: crate::system_info::DecodeProbeBinding,
+    ) -> Self {
+        self.decode_probe_identity = binding;
         self
     }
 

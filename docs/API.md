@@ -810,6 +810,10 @@ applied at startup; `encoder_selected` and `tone_map` report what its probes
 actually selected. `hwaccel_requested` is the saved node preference, and
 `hwaccel_restart_required` distinguishes a pending change from active state.
 
+`decode_probe_identity` reports the node's current FFprobe binding. Its
+`state` is `bound` or `missing`. While missing, `reason` describes the discovery
+phase or failure. The `build_digest` is present once discovery succeeds.
+
 `resource_limits` reports node-local `available_threads`, `cpu_ns_per_second`,
 `memory_ceiling_bytes`, `open_file_ceiling` and `age_ms`. Dimensioned values use
 `{"state":"known","value":123}` or `{"state":"unknown","value":"reason"}`;
@@ -4995,6 +4999,11 @@ returns `learner_route_ineligible` (§3.2).
 | GET | `/healthz` | none | Liveness |
 | GET | `/readyz` | none | Readiness |
 | GET | `/metrics` | none | Prometheus text exposition |
+
+A live `/healthz` response includes `x-plurx-ffprobe-identity` (`bound` or
+`missing`). For a missing binding it also includes
+`x-plurx-ffprobe-identity-reason`. The response still uses liveness status and
+the `ok` body.
 
 Every asset is embedded in the binary — the single-binary, works-offline
 promise, no CDN.

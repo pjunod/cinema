@@ -4279,8 +4279,8 @@ impl TranscodeManager {
         .map_err(|error| {
             start_infrastructure_error(format!("reading the stored source probe: {error}"))
         })?;
-        let needs_legacy_reporter =
-            source_evidence.is_none() && self.decode_probe_identity.is_none();
+        let decode_probe = self.decode_probe_identity.identity();
+        let needs_legacy_reporter = source_evidence.is_none() && decode_probe.is_none();
         let legacy_clock_reporter = if needs_legacy_reporter {
             Some(
                 crate::ffmpeg::EncodedExecutable::capture_program(&crate::ffmpeg::ffprobe_bin())
@@ -4303,7 +4303,9 @@ impl TranscodeManager {
                         format!("the held source could not be retained for verification: {error}"),
                     )
                 })?;
-                let collected = self.probe_vod_source_once(file, held_plan_handle).await?;
+                let collected = self
+                    .probe_vod_source_once(file, held_plan_handle, decode_probe)
+                    .await?;
                 Ok::<_, String>(match collected {
                     Some(mut collected) => (std::mem::take(&mut collected.document), Some(collected)),
                     // Platforms without a sealed probe keep their existing source
@@ -4335,7 +4337,7 @@ impl TranscodeManager {
                 .continuous_media
                 .as_ref()
                 .is_some_and(|media| media.role == ContinuousMediaRole::SharedAudio)
-                .then(|| split_held_probe(file.id, source.object_version()))
+                .then(|| split_held_probe(file.id, source.object_version(), decode_probe))
                 .flatten();
             match shared {
                 Some(cell) => {
@@ -4362,7 +4364,7 @@ impl TranscodeManager {
         note_phase("held_source_probe", phase_started);
         let clock_reporter = if let Some((evidence, _)) = source_evidence {
             evidence.clock_reporter().clone()
-        } else if let Some(probe) = self.decode_probe_identity.as_ref() {
+        } else if let Some(probe) = decode_probe {
             let captured =
                 crate::ffmpeg::EncodedExecutable::capture_at(probe.executable().to_owned())
                     .await
@@ -4720,6 +4722,7 @@ impl TranscodeManager {
                 held_plan_handle,
                 held_font_digest,
                 plan,
+                decode_probe,
             )
             .await?
         };
@@ -5331,7 +5334,7 @@ impl TranscodeManager {
         }
         let height = file.height.unwrap_or(0).max(2);
         let generation = uuid::Uuid::new_v4().to_string();
-        let _held_probe = hold_split_held_probe(file.id);
+        let _held_probe = hold_split_held_probe(file.id, self.decode_probe_identity.identity());
         let mut requests = Vec::with_capacity(file.audio_streams.len());
         let copy_index = encoded.then(|| req.encoded_copy_index(file)).flatten();
         for stream in &file.audio_streams {
@@ -8262,28 +8265,41 @@ mod processed_reuse_tests;
 type SplitHeldProbe = (String, Option<crate::decode_facts::FreshSourceProbe>);
 type SplitHeldProbeCell = tokio::sync::OnceCell<(String, SplitHeldProbe)>;
 
+type SplitHeldProbeKey = (i64, Option<String>);
+
 static SPLIT_HELD_PROBES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<i64, std::sync::Weak<SplitHeldProbeCell>>>,
+    std::sync::Mutex<
+        std::collections::HashMap<SplitHeldProbeKey, std::sync::Weak<SplitHeldProbeCell>>,
+    >,
 > = std::sync::LazyLock::new(Default::default);
 
 /// Held by a split copy start while its soundtracks prepare. The entry dies
 /// with the last holder, so nothing outlives one start.
-fn hold_split_held_probe(file_id: i64) -> Arc<SplitHeldProbeCell> {
+fn hold_split_held_probe(
+    file_id: i64,
+    probe: Option<&crate::decode_facts::DecodeProbeIdentity>,
+) -> Arc<SplitHeldProbeCell> {
+    let key = (file_id, probe.map(|probe| probe.build_digest().to_owned()));
     let mut probes = SPLIT_HELD_PROBES.lock().expect("split held probe memo");
     probes.retain(|_, cell| cell.strong_count() > 0);
-    if let Some(cell) = probes.get(&file_id).and_then(std::sync::Weak::upgrade) {
+    if let Some(cell) = probes.get(&key).and_then(std::sync::Weak::upgrade) {
         return cell;
     }
     let cell = Arc::new(SplitHeldProbeCell::new());
-    probes.insert(file_id, Arc::downgrade(&cell));
+    probes.insert(key, Arc::downgrade(&cell));
     cell
 }
 
 /// The held start's memo, only while unset or verified for this exact source
 /// revision; any other revision probes for itself.
-fn split_held_probe(file_id: i64, version: &str) -> Option<Arc<SplitHeldProbeCell>> {
+fn split_held_probe(
+    file_id: i64,
+    version: &str,
+    probe: Option<&crate::decode_facts::DecodeProbeIdentity>,
+) -> Option<Arc<SplitHeldProbeCell>> {
+    let key = (file_id, probe.map(|probe| probe.build_digest().to_owned()));
     let probes = SPLIT_HELD_PROBES.lock().expect("split held probe memo");
-    let cell = probes.get(&file_id).and_then(std::sync::Weak::upgrade)?;
+    let cell = probes.get(&key).and_then(std::sync::Weak::upgrade)?;
     cell.get()
         .is_none_or(|(verified, _)| verified == version)
         .then_some(cell)

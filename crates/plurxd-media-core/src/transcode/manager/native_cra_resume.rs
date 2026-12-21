@@ -185,6 +185,7 @@ impl TranscodeManager {
             Arc::new(handle),
             deadline.saturating_duration_since(Instant::now()),
             true,
+            self.decode_probe_identity.identity(),
         );
         let probe = wait_for_preview(deadline, Arc::clone(&permit), async move {
             let probe = probe

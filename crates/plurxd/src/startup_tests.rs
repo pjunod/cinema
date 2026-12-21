@@ -1865,8 +1865,7 @@ fn the_system_record_reports_the_encoder_the_probe_selected() {
         caps.clone(),
         Measured {
             ffmpeg_version: Some("ffmpeg version 7.1.1".to_owned()),
-            ffprobe_build_digest: Some("a".repeat(64)),
-            decode_probe_identity: None,
+            decode_probe_identity: DecodeProbeBinding::default(),
             measured_decoders:
                 plurx_core::transcode::decoder_inventory::MeasuredDecoders::from_measured(&[
                     (

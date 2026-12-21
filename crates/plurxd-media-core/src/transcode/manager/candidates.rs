@@ -1881,7 +1881,7 @@ impl TranscodeManager {
         {
             return Some(facts);
         }
-        let Some(probe) = self.decode_probe_identity.as_ref() else {
+        let Some(probe) = self.decode_probe_identity.identity() else {
             return Some(facts);
         };
         // Reopen against the already held object version and scanner identity;
@@ -4855,7 +4855,11 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                 TranscodeManager::selected_output_codec(Some(&context), Encoder::VideoToolbox);
             let handle = Arc::new(std::fs::File::open(&media).expect("held source"));
             let fresh = manager
-                .probe_vod_source_once(&snapshot.file, Arc::clone(&handle))
+                .probe_vod_source_once(
+                    &snapshot.file,
+                    Arc::clone(&handle),
+                    manager.decode_probe_identity.identity(),
+                )
                 .await
                 .expect("fresh verification")
                 .expect("bound parser");

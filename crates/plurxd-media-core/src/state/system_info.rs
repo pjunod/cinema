@@ -1,5 +1,68 @@
 use plurx_core::transcode::EncoderCaps;
 use serde::Serialize;
+use std::sync::{Arc, OnceLock};
+
+use crate::decode_facts::{DecodePlanFallbackReason, DecodeProbeIdentity};
+
+/// One discovery result shared by diagnostics and the planner. Once bound,
+/// the identity cannot change underneath a retained source or cache key.
+#[derive(Clone, Debug, Default)]
+pub struct DecodeProbeBinding(Option<Arc<OnceLock<DecodeProbeResult>>>);
+
+type DecodeProbeResult = Result<DecodeProbeIdentity, DecodePlanFallbackReason>;
+
+#[derive(Serialize)]
+pub struct DecodeProbeStatus {
+    pub state: &'static str,
+    pub reason: Option<&'static str>,
+    pub build_digest: Option<String>,
+}
+
+impl DecodeProbeBinding {
+    pub fn discovering() -> Self {
+        Self(Some(Arc::new(OnceLock::new())))
+    }
+
+    pub fn complete(&self, result: Result<DecodeProbeIdentity, DecodePlanFallbackReason>) {
+        if let Some(slot) = &self.0 {
+            let _ = slot.set(result);
+        }
+    }
+
+    pub fn identity(&self) -> Option<&DecodeProbeIdentity> {
+        self.0.as_ref()?.get()?.as_ref().ok()
+    }
+
+    pub fn status(&self) -> DecodeProbeStatus {
+        let (state, reason, build_digest) = match self.0.as_deref().map(OnceLock::get) {
+            Some(Some(Ok(identity))) => ("bound", None, Some(identity.build_digest().to_owned())),
+            Some(Some(Err(reason))) => ("missing", Some(reason.label()), None),
+            Some(None) => ("missing", Some("discovering"), None),
+            None => ("missing", Some("not_configured"), None),
+        };
+        DecodeProbeStatus {
+            state,
+            reason,
+            build_digest,
+        }
+    }
+}
+
+impl Serialize for DecodeProbeBinding {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Fields {
+            ffprobe_build_digest: Option<String>,
+            decode_probe_identity: DecodeProbeStatus,
+        }
+        let status = self.status();
+        Fields {
+            ffprobe_build_digest: status.build_digest.clone(),
+            decode_probe_identity: status,
+        }
+        .serialize(serializer)
+    }
+}
 
 /// Settings key for a node's hardware-acceleration override.
 pub fn node_hwaccel_key(node_id: &str) -> String {
@@ -24,12 +87,8 @@ pub struct SystemInfo {
     pub ffprobe: String,
     /// First line of `ffmpeg -version`, if ffmpeg ran at all.
     pub ffmpeg_version: Option<String>,
-    /// Digest of the canonical FFprobe executable bytes plus its complete
-    /// bounded `-version` output. Decoder facts are scoped to this identity.
-    pub ffprobe_build_digest: Option<String>,
-    /// Runtime-only binding to the executable that produced the digest.
-    #[serde(skip)]
-    pub decode_probe_identity: Option<crate::decode_facts::DecodeProbeIdentity>,
+    #[serde(flatten)]
+    pub decode_probe_identity: DecodeProbeBinding,
     /// Backend preference applied at startup, including any node override.
     pub hwaccel_pref: String,
     /// Node-specific choice applied at startup with the matching tone-map probe.
@@ -108,4 +167,49 @@ pub struct SystemInfo {
     /// this exact record, so a missing binary is named before any media work
     /// starts instead of after a 60–80 GB extraction.
     pub dv_disk: crate::dv_disk::DvDiskCapabilities,
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn decode_probe_binding_publishes_late_identity_and_failure_reason() {
+        let missing = DecodeProbeBinding::discovering();
+        missing.complete(Err(DecodePlanFallbackReason::Deadline));
+        assert!(missing.identity().is_none());
+        assert_eq!(missing.status().reason, Some("deadline"));
+
+        let slot = DecodeProbeBinding::discovering();
+        let system = SystemInfo {
+            decode_probe_identity: slot.clone(),
+            ..SystemInfo::default()
+        };
+        let pending = serde_json::to_value(&system).expect("serialize system information");
+        assert_eq!(pending["decode_probe_identity"]["state"], "missing");
+        assert_eq!(pending["decode_probe_identity"]["reason"], "discovering");
+        assert!(pending["ffprobe_build_digest"].is_null());
+
+        let temp = crate::test_tempdir().expect("test directory");
+        let executable = temp.path().join("ffprobe");
+        crate::write_test_executable(
+            &executable,
+            "#!/bin/sh\nprintf 'ffprobe version fixture\\n'\n",
+            0o755,
+        );
+        let identity = DecodeProbeIdentity::discover_fixture(executable.to_str().expect("path"))
+            .await
+            .expect("fixture identity");
+        let digest = identity.build_digest().to_owned();
+        slot.complete(Ok(identity));
+
+        let planner_binding = system
+            .decode_probe_identity
+            .identity()
+            .expect("late binding");
+        assert_eq!(planner_binding.build_digest(), digest);
+        let ready = serde_json::to_value(&system).expect("serialize system information");
+        assert_eq!(ready["decode_probe_identity"]["state"], "bound");
+        assert_eq!(ready["ffprobe_build_digest"], digest);
+    }
 }
