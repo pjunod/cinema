@@ -1,0 +1,92 @@
+# Dolby Vision two-track reader and Matroska seeks
+
+The existing FEL helper selects one HEVC stream, discards other streams and
+splits each access unit with `dovi_split`. The source probe reads the first
+video stream. A source whose Dolby Vision configuration belongs to a separate
+enhancement track needs stream association before route selection and a
+two-track reader before composition. This plan covers backlog P57 and
+E-F50C4EBE88 AC-3.
+
+## Source association
+
+Bind the base layer (BL), enhancement layer (EL) and metadata roles to stable
+stream identities at source open. Use the dependency signaled by MP4 or the
+transport-stream program when available. For Matroska, prefer a validated
+demuxer stream group when the runtime exposes one. Matroska's Dolby Vision
+block addition mappings carry decoder configuration for a track. On files
+without an explicit cross-track association, require one unambiguous BL/EL
+candidate and corroborate both roles with bounded access-unit inspection
+before admitting the source. Refuse missing or ambiguous associations,
+including an unrelated second video stream or competing EL candidates.
+
+Pass the association into the source-reader contract. The reader owns a
+single demux cursor and dispatches packets in file order to the two layer
+decoders. Keep each track's decode order, source time base and packet identity.
+Use signed rational timestamp conversion relative to the common source origin
+when comparing track times. A single-track source continues to use its
+existing access-unit split.
+
+## Seek and preroll
+
+1. Choose the requested base presentation time. For each selected track,
+   resolve the decoder-safe random-access point needed to reach the requested
+   picture. Validate cue candidates with packet and codec evidence. If cues
+   are missing or sparse, look back within the reader's bounded seek budget.
+   A cluster timestamp alone cannot establish a random-access point.
+2. Resolve each track's start to its containing cluster and block. Begin
+   demuxing at the earlier **file position** of the required clusters, even
+   when the EL starts in a cluster before the BL cue. Read forward once and
+   start submitting each track at its own resolved block. A seek to the BL
+   cue alone can skip the EL's only usable keyframe. Fail the seek explicitly
+   if the required earlier cluster cannot be reached or validated.
+3. Advance the seek generation, flush both decoders and discard queued
+   packets, pictures and metadata from the old generation. Decode preroll
+   independently for each layer, honoring leading-picture rules. Suppress
+   preroll output until the requested base picture can be paired.
+4. Establish correspondence using codec picture order in each track,
+   anchored to a verified common presentation timeline. Independent
+   random-access points reset picture-order counters independently. Equal
+   raw counters, equal timestamps and arrival rank cannot individually prove
+   correspondence. Carry each packet's identity through decoder reordering.
+   Require a unique, consistent mapping in the bounded decode window and
+   preserve the typed refusal when it cannot be proven. Keep exact pairs,
+   wrong pairs and base-only pictures separate in qualification.
+
+The cue and block rules are specified in
+[RFC 9559](https://www.rfc-editor.org/rfc/rfc9559.html), and the track-local
+Dolby Vision records are described in
+[Matroska's block addition mappings](https://www.matroska.org/technical/block_additional_mappings.html).
+
+## Qualification
+
+- Compare a cold seek with a linear decode oracle on a two-track Matroska
+  fixture with the required EL random-access point in an earlier cluster.
+  Run the inverse order too. Assert the first requested BL/EL pair and its
+  metadata match the oracle, then check the rest of the window and drain.
+- Exercise sparse and absent cues, an unreachable earlier cluster,
+  duplicate timestamps, independent picture-order resets, leading pictures,
+  and an in-flight seek replaced by another. Positive cases require zero
+  wrong pairs. Unprovable cases require a typed refusal. Report packets to
+  the first correct pair and peak live frames.
+- Keep authored seek fixtures separate from real-media evidence. Record
+  source association, route, and actual reader or player behavior for
+  dual-track MKV/MP4, dual-PID TS, Profile 10 AV1 and SDR/HLG base layers.
+  Profile 10 is a separate single-layer AV1 case.
+
+### Initial source probes
+
+FFprobe 9.1 probed all streams and stream groups on the public FATE fixtures
+and the first video stream on the iPhone sample.
+
+| Sample | Observed result |
+|---|---|
+| [FATE dual-track MP4](https://fate-suite.ffmpeg.org/mov/) (`dovi-p7.mp4`) | Two HEVC tracks. Profile 7 configuration is on track ID 2 only, with EL and RPU present and BL absent. |
+| [FATE dual-PID TS](https://fate-suite.ffmpeg.org/mpegts/) (`dovi-p7.ts`) | HEVC PIDs `0x1011` and `0x1015`. Profile 7 configuration is on the second PID only. FFprobe groups the two as split Dolby Vision layers. |
+| [FATE Profile 7 Matroska](https://fate-suite.ffmpeg.org/mkv/) (`dovi-p7-hvce.mkv`) | Single video track with BL, EL, RPU and an enhancement-layer configuration. Useful as a single-track control. |
+| [iPhone 13 Pro capture](https://www.photographyblog.com/reviews/apple_iphone_13_pro_review) (`4K60p.mov`) | HEVC, BT.2020, HLG transfer, Profile 8 configuration with compatibility ID 4 and no EL. Establishes an HLG sample for route verification. |
+
+The MP4 and TS fixtures establish that inspecting only the first video
+stream misses the Dolby Vision configuration in those files. The probes
+establish container metadata and stream layout. Seek, pairing and playback
+evidence remain open, as do separate-track Matroska, Profile 10 AV1 and
+SDR-base probes.
