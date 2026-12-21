@@ -11,7 +11,6 @@
 //! that list; this test fails until it does.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 
 /// Lockfile packages the parser compile does not run: build-time code
 /// generators and macros, the interpreter, fibers and debugger registration.
@@ -33,23 +32,13 @@ const NOT_IN_COMPILE_PATH: &[&str] = &[
 /// allocation, Wasm parsing and the ELF image writer.
 const EXTRA_COMPILE_PATH: &[&str] = &["gimli", "object", "regalloc2", "wasmparser"];
 
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("workspace root")
-}
-
-fn read_toml(name: &str) -> toml::Table {
-    let path = workspace_root().join(name);
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
-        .parse()
-        .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
+fn parse(name: &str, text: &str) -> toml::Table {
+    text.parse()
+        .unwrap_or_else(|error| panic!("parse workspace {name}: {error}"))
 }
 
 fn parser_compile_crates() -> BTreeSet<String> {
-    let lock = read_toml("Cargo.lock");
+    let lock = parse("Cargo.lock", include_str!("../../../Cargo.lock"));
     let packages = lock
         .get("package")
         .and_then(toml::Value::as_array)
@@ -75,7 +64,7 @@ fn parser_compile_crates() -> BTreeSet<String> {
 
 #[test]
 fn every_parser_compile_crate_is_optimized_in_the_dev_profile() {
-    let manifest = read_toml("Cargo.toml");
+    let manifest = parse("Cargo.toml", include_str!("../../../Cargo.toml"));
     let overrides = manifest
         .get("profile")
         .and_then(|profile| profile.get("dev"))
