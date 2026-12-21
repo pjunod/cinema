@@ -17,11 +17,11 @@ mod scan;
 pub use range_tap::RangeTap;
 pub use scan::Scan;
 
-/// The proof's evidence regime, part of every HEVC index identity. Revision 2
-/// reads the source's packets ([`Scan`]); revision 1 read FFmpeg's log. The
-/// index argv lost `trace_headers` with it, so every HEVC index has a new
-/// identity either way, and one revision keeps one kind of evidence.
-pub const REVISION: u32 = 2;
+/// The proof's evidence regime, part of every HEVC index identity. Revision 3
+/// requires a packet scan on every platform. Revision 2 was shared by Unix
+/// packet scans and Windows stderr traces, with no reader provenance on
+/// portable proofs. Older indexes must be rebuilt before they can be admitted.
+pub const REVISION: u32 = 3;
 /// The generation of the reader used for a node-local refusal. It is not part
 /// of [`REVISION`]. A refusal from an older generation is not a fact about the
 /// source and is analysed again; generation 3 is [`Scan`]. Permits are never

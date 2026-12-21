@@ -3880,6 +3880,14 @@ async fn build_with_args_owned(
         })
         .collect::<Result<Vec<_>, _>>();
     let tap_reader = tap.map(|tap| tap.into_reader(&child)).transpose();
+    let tap_setup_failure = tap_reader.as_ref().err().map(|error| {
+        IndexFailure::new(
+            IndexFailureCode::IndexProcessFailed,
+            format!("opening the HEVC source tap reader: {error}"),
+            0,
+        )
+        .transient(true)
+    });
     if let Some(execution) = source_owned {
         execution
             .hooks
@@ -3915,11 +3923,15 @@ async fn build_with_args_owned(
         if let Some(pid) = source_pause_pid {
             settle_original_index_group(pid).await;
         }
-        return all(IndexOutcome::Failed(Box::new(IndexFailure::new(
-            IndexFailureCode::IndexProcessFailed,
-            "the index pipe started without every output it was given",
-            0,
-        ))));
+        return all(IndexOutcome::Failed(Box::new(
+            tap_setup_failure.unwrap_or_else(|| {
+                IndexFailure::new(
+                    IndexFailureCode::IndexProcessFailed,
+                    "the index pipe started without every output it was given",
+                    0,
+                )
+            }),
+        )));
     };
 
     // stderr must be drained on its own task or ffmpeg blocks on a full pipe
@@ -4136,8 +4148,10 @@ async fn build_with_args_owned(
                     .filter(|(outcome, early)| !is_refusal(outcome, **early))
                     .map(|(outcome, _)| outcome)
                 {
-                    *outcome =
-                        IndexOutcome::Failed(Box::new(index_process_exit_failure(status, rows)));
+                    *outcome = IndexOutcome::Failed(Box::new(
+                        tap_read_failure_before_child_exit(tap_scan.as_ref(), rows)
+                            .unwrap_or_else(|| index_process_exit_failure(status, rows)),
+                    ));
                 }
             }
             Some(format!("{status}"))
@@ -4385,7 +4399,7 @@ fn finish_header_scans(
     let version = || expectation.source_object_version.clone();
     let proof = match evidence {
         Some(Ok(scan)) => Ok(scan.finish(version(), expectation.stream_index)),
-        Some(Err(reason)) => Err(reason),
+        Some(Err(error)) => Err(error.to_string()),
         None => Err("the pass ended before its HEVC source tap reader did".to_owned()),
     };
     for outcome in outcomes {
@@ -4426,7 +4440,41 @@ fn finish_header_scans(
 
 /// What a pass's HEVC source tap reader read to its end, or why it could
 /// not.
-type HevcEvidence = Result<plurx_core::hevc_configuration::Scan, String>;
+type HevcEvidence = Result<plurx_core::hevc_configuration::Scan, SourceTapError>;
+
+#[derive(Debug, thiserror::Error)]
+enum SourceTapError {
+    #[error("reading the HEVC source tap: {0}")]
+    Read(std::io::Error),
+    #[error("{0}")]
+    Incomplete(String),
+}
+
+/// A failed read can close the tap and cause the child to exit nonzero.
+/// EOF or a broken pipe can also be a consequence of an independent child
+/// failure, so those conditions leave the child's exit as the diagnosis.
+fn tap_read_failure_before_child_exit(
+    evidence: Option<&HevcEvidence>,
+    rows: usize,
+) -> Option<IndexFailure> {
+    let Some(Err(error @ SourceTapError::Read(cause))) = evidence else {
+        return None;
+    };
+    if matches!(
+        cause.kind(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+    ) {
+        return None;
+    }
+    Some(
+        IndexFailure::new(
+            IndexFailureCode::IndexProcessFailed,
+            error.to_string(),
+            rows,
+        )
+        .transient(true),
+    )
+}
 
 #[cfg(test)]
 fn finish_header_scan(
@@ -4498,7 +4546,7 @@ const SOURCE_TAP_BOUNDS: fmp4::FragmentReaderBounds = fmp4::FragmentReaderBounds
 async fn read_source_tap(
     reader: Option<impl AsyncRead + Unpin>,
     promotes_parameter_sets: bool,
-) -> Option<Result<plurx_core::hevc_configuration::Scan, String>> {
+) -> Option<HevcEvidence> {
     let mut scan = plurx_core::hevc_configuration::Scan::for_copy(promotes_parameter_sets);
     let read = scan_source_tap(reader?, &mut scan).await;
     Some(read.map(|()| scan))
@@ -4511,17 +4559,15 @@ async fn read_source_tap(
 async fn scan_source_tap(
     mut reader: impl AsyncRead + Unpin,
     scan: &mut plurx_core::hevc_configuration::Scan,
-) -> Result<(), String> {
-    let tap_error = |error: fmp4::Fmp4Error| format!("HEVC source tap: {error}");
+) -> Result<(), SourceTapError> {
+    let tap_error =
+        |error: fmp4::Fmp4Error| SourceTapError::Incomplete(format!("HEVC source tap: {error}"));
     let mut units = fmp4::BoundedFragmentReader::new(SOURCE_TAP_BOUNDS).map_err(tap_error)?;
     let mut track = None;
     let mut failed = None;
     let mut buf = vec![0u8; READ_CHUNK];
     loop {
-        let read = reader
-            .read(&mut buf)
-            .await
-            .map_err(|error| format!("reading the HEVC source tap: {error}"))?;
+        let read = reader.read(&mut buf).await.map_err(SourceTapError::Read)?;
         if read == 0 {
             break;
         }
@@ -4533,10 +4579,12 @@ async fn scan_source_tap(
         }
     }
     if let Some(error) = failed {
-        return Err(error);
+        return Err(SourceTapError::Incomplete(error));
     }
     if scan.refusal().is_none() && (track.is_none() || units.buffered() > 0) {
-        return Err("the HEVC source tap ended mid-unit".to_owned());
+        return Err(SourceTapError::Incomplete(
+            "the HEVC source tap ended mid-unit".to_owned(),
+        ));
     }
     Ok(())
 }

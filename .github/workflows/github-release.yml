@@ -944,15 +944,22 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $failed = @()
+          $filters = $env:WINDOWS_TEST_FILTERS -split ' '
+          $passed = @{}
           foreach ($exe in Get-ChildItem windows-tests -Filter *.exe) {
-            foreach ($filter in $env:WINDOWS_TEST_FILTERS -split ' ') {
+            foreach ($filter in $filters) {
               Write-Output "::group::$($exe.Name) $filter"
-              & $exe.FullName $filter
+              $output = & $exe.FullName $filter
               if ($LASTEXITCODE -ne 0) { $failed += "$($exe.Name) $filter" }
+              if ($output -match '^test result: ok\. [1-9][0-9]* passed;') { $passed[$filter] = $true }
+              $output | Write-Output
               Write-Output "::endgroup::"
             }
           }
           if ($failed) { throw "failed: $($failed -join ', ')" }
+          foreach ($filter in $filters) {
+            if (-not $passed[$filter]) { throw "no passing tests matched $filter" }
+          }
 
   desktop_metadata:
     name: validate complete desktop cohort (fixture signatures on dry runs)

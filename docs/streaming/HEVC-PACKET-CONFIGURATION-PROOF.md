@@ -212,11 +212,12 @@ The follow-up was one extra-output transport in `producer_spawn`, Unix fds
 and named pipes on Windows, landed before `Trace` was deleted.
 
 Every build now writes the tap, and `transcode::HevcProofReader` is gone
-with `Trace`. A Windows index's argv loses `trace_headers`, so its identity
-changes and an index the trace proved is never read as one the tap proved.
-`REVISION` stays 2: revision 2 means the source's packets, and that is now
-true on every platform. A revision-2 proof stored by a Windows trace pass is
-unreachable, because it hangs off the old identity.
+with `Trace`. The canonical index recipe did not include the trace filter
+appended at launch. Windows trace proofs and Unix packet proofs both carried
+revision 2, and a portable proof carries no reader or platform provenance.
+`REVISION` moves to 3 on every platform. Old local indexes and portable
+proofs leave the current recipe, so each HEVC title is prepared again on
+demand as in §5. There is no background sweep.
 
 ### The extra-output transport
 
@@ -257,7 +258,7 @@ windows-2022, in every dry run and release, as evidence and not a gate. A
 dry run can be dispatched on a branch, so each change's evidence is a dry run
 of its own commit. The transport landed first with the reader unchanged. The
 second pull request added `plurxd-media-core` and its fragindex HEVC tests to
-that list, with a pinned FFmpeg on the runner, and switched Windows to the
+that list, with pinned FFmpeg and FFprobe on the runner, and switched Windows to the
 tap. That needed main to build for Windows again: `plurxd-media-core` had not
 since 2026-12-08.
 

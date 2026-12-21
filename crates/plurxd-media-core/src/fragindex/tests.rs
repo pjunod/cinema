@@ -497,6 +497,39 @@ fn hdr10_metadata_revision_invalidates_local_copy_indexes() {
     );
 }
 
+#[test]
+fn revision_two_hevc_proofs_and_cached_indexes_are_retired() {
+    let file = hevc_file(Some("hdr10"), Some("HDR10"));
+    let video = transcode::CopyVideoOptions::new(true, false);
+    let mut old_recipe = transcode::indexed_copy_video_args(&file, video);
+    old_recipe.push(format!(
+        "--plurx-hdr10-index={}",
+        fmp4::HDR10_INDEX_METADATA_REVISION
+    ));
+    old_recipe.push("--plurx-hevc-proof=2".into());
+    assert_ne!(
+        identity_for(&file, video).argv_fingerprint,
+        plurx_core::segplan::argv_fingerprint(&old_recipe)
+    );
+
+    let digest = "a".repeat(64);
+    let mut old_proof = plurx_core::hevc_configuration::Proof {
+        revision: 2,
+        source_object_version: "source".into(),
+        source_node_id: "node".into(),
+        source_sha256: Some(digest.clone()),
+        stream_index: 0,
+        slices: 1,
+        refusal: None,
+        parser: 0,
+    };
+    assert!(!old_proof.permits_on_node("source", "node"));
+    assert!(!old_proof.bind_equivalent_source(&digest, "peer", "peer-source"));
+    old_proof.refusal = Some("HEVC parameter sets change".into());
+    old_proof.parser = plurx_core::hevc_configuration::PARSER;
+    assert!(old_proof.current_refusal().is_none());
+}
+
 /// The record a converting pass supplies — and, being `Some`, the way a
 /// caller says that this pass converts at all.
 fn converting_record() -> plurx_core::fmp4::DolbyVisionRecord {
@@ -955,6 +988,21 @@ async fn a_short_source_tap_is_a_transient_failure_never_a_stored_refusal() {
         panic!("{outcome:?}")
     };
     assert!(failure.transient_allowlisted, "{failure:?}");
+}
+
+#[test]
+fn an_independent_tap_read_failure_stays_transient_after_a_child_failure() {
+    use std::io::{Error, ErrorKind};
+
+    let read_fault = Err(SourceTapError::Read(Error::other("pipe read fault")));
+    let failure = tap_read_failure_before_child_exit(Some(&read_fault), 3)
+        .expect("the pipe read failure explains the pass");
+    assert!(failure.transient_allowlisted);
+    assert_eq!(failure.rows, 3);
+    assert!(failure.reason.contains("pipe read fault"));
+
+    let child_closed = Err(SourceTapError::Read(Error::from(ErrorKind::UnexpectedEof)));
+    assert!(tap_read_failure_before_child_exit(Some(&child_closed), 3).is_none());
 }
 
 /// The real index pass, FFmpeg and the source tap's transport included, on

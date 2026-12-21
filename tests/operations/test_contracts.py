@@ -6479,6 +6479,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("if ($hash -ne $env:FFMPEG_SHA256) { throw", run)
         self.assertIn('PLURX_FFPROBE=$ffprobe', run)
         self.assertIn("if ($failed) { throw", run)
+        self.assertIn('if (-not $passed[$filter]) { throw "no passing tests matched $filter" }', run)
         for name, block in jobs.items():
             needs = re.search(r"(?m)^    needs: \[?([^\]\n]+)\]?$", block)
             if needs and name != "windows_tests":
