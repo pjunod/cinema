@@ -658,7 +658,8 @@ pub(crate) mod tests {
         let thumbs =
             chapter_thumbs::title_dir(&fixture.state.runtime_cache_dir, 0, file.size, file.mtime);
         std::fs::create_dir_all(&thumbs).expect("thumbnail cache");
-        std::fs::write(thumbs.join("1.jpg"), JPEG).expect("cached thumbnail");
+        let stem = chapter_thumbs::cache_stem(1, 32_000);
+        std::fs::write(thumbs.join(format!("{stem}.jpg")), JPEG).expect("cached thumbnail");
         for suffix in [vtt_suffix(), "chapters/1/thumb".to_owned()] {
             let response = call(&fixture, &fixture.headers(), &suffix).await;
             assert_eq!(response.status(), StatusCode::OK, "{suffix}");

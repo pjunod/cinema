@@ -172,15 +172,14 @@ such as 404 or an undecodable image leaves the numbered tile in place.
 
 **What it is:** one JPEG up to 320 px wide per chapter, made the first time a
 watch page asks for it and kept under the runtime cache at
-`<runtime cache>/chapter-thumbs/<file id>-<size>-<mtime>-<recipe>/<n>.jpg`. The
+`<runtime cache>/chapter-thumbs/<file id>-<size>-<mtime>-<recipe>/<n>-<seek ms>.jpg`. The
 next request can reuse the JPEG from disk or the browser. The cache key names the
-file's identity and a digest of the extraction recipe (seek policy and
-ffmpeg arguments), so a recipe change invalidates old JPEGs without a manual
+file's identity and a digest of the extraction arguments, so a recipe change invalidates old JPEGs without a manual
 version bump. The shared playback disk budget covers the thumbnail
 directory, including obsolete versions. Video details expose size but omit
 mtime, so the browser revalidates the local route on each load even within
 its private seven-day freshness window. The ETag includes id, size, mtime,
-recipe digest and chapter index. A 304 reuses the JPEG. A new mtime at the
+recipe digest, chapter index and effective seek. A 304 reuses the JPEG. A new mtime at the
 same size, or a server upgrade that changes the recipe, fetches the
 replacement. A file change preserving id, size and mtime still collides.
 Shared chapter URLs use the revision-bound file locator without extra cache

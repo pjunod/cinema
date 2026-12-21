@@ -1718,8 +1718,8 @@ detail's `chapters` array for that file. The first request for a chapter
 runs one ffmpeg — an input-side seek to the chapter start plus two seconds
 (never past the chapter midpoint), one decoded frame, scaled to 320 px wide,
 JPEG — and keeps the result under the node's runtime cache at
-`chapter-thumbs/<file id>-<size>-<mtime>-<recipe>/<index>.jpg`, where
-`<recipe>` is a short digest of the seek policy and ffmpeg arguments; later requests are a
+`chapter-thumbs/<file id>-<size>-<mtime>-<recipe>/<index>-<seek ms>.jpg`, where
+`<recipe>` is a short digest of the extraction arguments; later requests are a
 file read. Two extractions run at once per node, each bounded to 15 s, 2 MiB
 and one CPU thread admitted as companion work beside playback. A request
 that cannot get an extraction slot within 10 s, or a CPU thread within a
@@ -1728,7 +1728,7 @@ viewer is waiting for capacity), is answered 503 with `Retry-After: 5` and
 `no-store`; so is an extraction stopped to give its thread to a waiting
 viewer. None of these leaves a failure marker. A failed extraction leaves a marker and the route answers 404
 for that chapter for an hour without running ffmpeg again. The response
-carries `ETag` (file id, size, mtime, recipe, index) and `private, max-age=604800`.
+carries `ETag` (file id, size, mtime, recipe, index, effective seek) and `private, max-age=604800`.
 When Settings → Playback → Chapter thumbnails is off the route answers 404
 and runs nothing. See [clients/WATCH-VIEW-LAYOUT.md](clients/WATCH-VIEW-LAYOUT.md).
 
