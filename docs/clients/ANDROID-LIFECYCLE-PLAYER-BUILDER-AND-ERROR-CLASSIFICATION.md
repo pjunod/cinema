@@ -295,8 +295,7 @@ Policy, each rule with its reason:
   was running tunnelled (requested, and Media3's own rule met: one sound and
   one picture renderer that both support it) and no tunnelled playhead has
   moved in this playback for that kind of sound (decoded, or passthrough). A
-  request alone is not blamed: an untunnelled retry of an open that was never
-  tunnelled changes nothing. The selector's tunnelling is turned off
+  request alone is not blamed. The selector's tunnelling is turned off
   and the same media reopens at the same position, before any transcode. On a
   Ugoos AM9 Pro the tunnelled output cannot open or clock sound the app
   decodes, plays it untunnelled, and tunnels passthrough; a transcode would
@@ -316,10 +315,10 @@ Policy, each rule with its reason:
     AM9 Pro that retry often never came and the player buffered for good. An
     open still failing 500 ms after the report, with no track opened and no
     attempt begun since (`openStillFailing`), is handed to this same ladder
-    as `ERROR_CODE_AUDIO_TRACK_INIT_FAILED`, tunnelled or not.
-  - The notices this rests on reach the app through `forwardingSinkListener`,
-    which writes out all twelve; a Kotlin `by` delegation drops the eight
-    that Media3 declares as Java default methods.
+    as `ERROR_CODE_AUDIO_TRACK_INIT_FAILED`, tunnelled or not. A playback
+    Media3 does fail ends that wait first (`playbackFailed`).
+  - `forwardingSinkListener` forwards all twelve sink notices; a Kotlin
+    `by` delegation drops Java default methods.
   - A refusal lasts for the playback and is proved only when the untunnelled
     reopen itself moves the playhead. Any other playback attempt in between
     (`beginPlaybackAttempt`: a stall reopen, a lower rung, a seek, a
@@ -335,12 +334,8 @@ Policy, each rule with its reason:
     Tunnelling returns only for a kind other than the one withheld, so one
     retry per sound track is the bound, not one per playback; a re-plan
     builds a new controller, which learns a not-yet-remembered refusal again.
-  - Media3 failing the playback takes a reported open over (`playbackFailed`
-    in `onPlayerError`), so the wait never answers a failure the ladder has
-    already answered with a route check, a rescue or a stop.
-  - No device name is read. Seen on one Android 14 television box
-    (2026-12-21); TrueHD passthrough hangs its audio service, which no
-    retry here can cure.
+  - No device name is read. TrueHD passthrough hangs the AM9 Pro's audio
+    service; no retry here cures that.
 - Otherwise `InitFailed` / `OffloadInitFailed` with `!transcodeRescueAlreadyUsed`
   → `TranscodeRescue`: the existing `compatibilityTranscodeUsed` budget, the
   existing path. `WriteFailed` after playback was established with the route
