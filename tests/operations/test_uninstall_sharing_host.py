@@ -44,6 +44,22 @@ class UninstallSharingHost(unittest.TestCase):
             "COMPOSE_PATH_SEPARATOR=;\nCOMPOSE_FILE=a.yml",
         )
 
+    def test_overlay_is_dropped_from_the_quoted_lines_the_installer_wrote(self):
+        self.assertEqual(
+            uninstall.without_overlay(
+                "PLURX_IMAGE=example\nCOMPOSE_FILE='/srv/c/docker-compose.yml:/srv/c/docker-compose.sharing-host.json'\nCOMPOSE_PATH_SEPARATOR=':'\n"
+            ),
+            "PLURX_IMAGE=example\nCOMPOSE_FILE='/srv/c/docker-compose.yml'\nCOMPOSE_PATH_SEPARATOR=':'\n",
+        )
+
+    def test_recreate_advice_uses_the_checked_target_only_where_it_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            deploy = Path(directory) / "deploy"
+            deploy.mkdir()
+            self.assertNotIn("make ", uninstall.recreate_advice(deploy))
+            (Path(directory) / "Makefile").write_text("")
+            self.assertIn("&& make docker-image-up\n", uninstall.recreate_advice(deploy))
+
     def test_overlay_removal_keeps_env_mode_and_never_follows_links(self):
         with tempfile.TemporaryDirectory() as directory:
             deploy = Path(directory)
