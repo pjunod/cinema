@@ -2400,7 +2400,9 @@ pattern = "RollingRetirementSettlement"
 # constructs nothing; the settlement is still created only by the retirement
 # path in `rolling/retirement.rs`.
 [module_symbols.occurrences]
-"crates/plurxd-media-core/src/transcode/rolling/retirement.rs" = 5
+# 5 -> 7 (#2468): the unconfirmed-local-range path takes the settlement its
+# owner made, and that path's test helper makes one; no new owner.
+"crates/plurxd-media-core/src/transcode/rolling/retirement.rs" = 7
 "crates/plurxd-media-core/src/transcode/rolling/session.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/seam_census.rs" = 1
@@ -5472,6 +5474,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/availability.rs" = 2
 "crates/plurxd-media-core/src/background_jobs/analysis_reconcile.rs" = 1
 "crates/plurxd-media-core/src/chapter_markers.rs" = 2
+# (#2468) a finished pass waits at most 30 s for a dispatcher, then drops its rows.
+"crates/plurxd-media-core/src/copy_analysis.rs" = 1
 # The pre-start owner reaps its unclaimed encoder at the rolling candidate cutoff.
 "crates/plurxd-media-core/src/copy_analysis/gap_fill_tests.rs" = 1
 "crates/plurxd-media-core/src/copy_analysis/lease.rs" = 2
@@ -5508,7 +5512,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/fragindex/copy_ride_tests.rs" = 1
 "crates/plurxd-media-core/src/fragindex/refit_acceptance_tests.rs" = 1
 "crates/plurxd-media-core/src/fragindex/ride_along_tests.rs" = 9
-"crates/plurxd-media-core/src/fragindex/tests.rs" = 2
+# +1 (#2468): bounds the wait for a ride to hear of a bad tap.
+"crates/plurxd-media-core/src/fragindex/tests.rs" = 3
 "crates/plurxd-media-core/src/fragment_index_cluster.rs" = 2
 "crates/plurxd-media-core/src/fragment_index_cluster/tests/legacy_opener.rs" = 3
 "crates/plurxd-media-core/src/fragment_index_cluster/tests/timed_opener.rs" = 5
@@ -8039,7 +8044,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/fontenv.rs" = 1
 "crates/plurxd-media-core/src/fontenv_tests.rs" = 2
 "crates/plurxd-media-core/src/fragindex.rs" = 3
-"crates/plurxd-media-core/src/fragindex/copy_ride_tests.rs" = 2
+# +1 (#2468): one waited fixture FFmpeg writes the live copy's source tap.
+"crates/plurxd-media-core/src/fragindex/copy_ride_tests.rs" = 3
 "crates/plurxd-media-core/src/fragindex/refit_acceptance_tests.rs" = 1
 "crates/plurxd-media-core/src/fragindex/tests.rs" = 12
 "crates/plurxd-media-core/src/hdr10plus_generation.rs" = 6
@@ -8345,7 +8351,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/ffmpeg/tests.rs" = 3
 "crates/plurxd-media-core/src/fontenv_tests.rs" = 2
 "crates/plurxd-media-core/src/fragindex.rs" = 1
-"crates/plurxd-media-core/src/fragindex/copy_ride_tests.rs" = 2
+# +1 (#2468): one waited fixture FFmpeg writes the live copy's source tap.
+"crates/plurxd-media-core/src/fragindex/copy_ride_tests.rs" = 3
 "crates/plurxd-media-core/src/fragindex/refit_acceptance_tests.rs" = 1
 "crates/plurxd-media-core/src/fragindex/tests.rs" = 5
 "crates/plurxd-media-core/src/hevc_census.rs" = 6
@@ -9630,7 +9637,8 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd-media-core/src/transcode/producer/attempt_child.rs" = 4
 "crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs" = 1
 "crates/plurxd-media-core/src/transcode/response.rs" = 1
-"crates/plurxd-media-core/src/transcode/rolling/retirement.rs" = 3
+# +1 (#2468): a test helper awaits a retirement settlement, not a process.
+"crates/plurxd-media-core/src/transcode/rolling/retirement.rs" = 4
 "crates/plurxd-media-core/src/transcode/rolling/session.rs" = 4
 "crates/plurxd-media-core/src/transcode/source_preparation.rs" = 4
 "crates/plurxd-media-core/src/transcode/source_resource.rs" = 1

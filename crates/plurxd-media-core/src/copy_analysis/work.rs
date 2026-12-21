@@ -101,8 +101,16 @@ impl PendingSource {
     /// Only a row-less demand takes a pass's whole-title rows (a set that
     /// holds playback's rows keeps them as its own), and only a pass that can
     /// ride delivers any. Waiting otherwise delays the fill and saves no read.
+    /// No pass rides off Unix: the ride's clock is an inherited descriptor.
     pub(super) fn waits_for_pass(&self) -> bool {
-        self.set().is_none() && crate::copy_ride_along::may_ride(&self.file)
+        #[cfg(unix)]
+        {
+            self.set().is_none() && crate::copy_ride_along::may_ride(&self.file)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
     fn set(&self) -> Option<&CopyObservationSet> {
         match &self.held {

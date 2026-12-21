@@ -4703,14 +4703,16 @@ const SOURCE_TAP_BOUNDS: fmp4::FragmentReaderBounds = fmp4::FragmentReaderBounds
 /// over-large unit, a missing record, an early end).
 ///
 /// `ride` observes the same scan: one inspection per packet as it is read,
-/// then the range the whole tap made, or why it made none.
+/// then the range the whole tap made, or why it made none. A tap that is
+/// refused or unreadable tells it at once, not at the end of the title: no
+/// inspection follows, and the ride would hold fragments it can never pair.
 async fn read_source_tap(
     reader: Option<impl AsyncRead + Unpin>,
     promotes_parameter_sets: bool,
-    ride: Option<&dyn TapInspections>,
+    mut ride: Option<&dyn TapInspections>,
 ) -> Option<HevcEvidence> {
     let mut scan = plurx_core::hevc_configuration::Scan::for_copy(promotes_parameter_sets);
-    let read = scan_source_tap(reader?, &mut scan, ride).await;
+    let read = scan_source_tap(reader?, &mut scan, &mut ride).await;
     if let Some(ride) = ride {
         ride.end(match &read {
             Ok(()) => scan.clone().finish_range(),
@@ -4742,11 +4744,12 @@ impl TapInspections for crate::copy_ride_along::CopyRideTap {
 /// Read the tap to its end. A parse error is kept and the rest of the tap is
 /// drained unread, like after a refusal: dropping the pipe would make FFmpeg
 /// exit on EPIPE, and that exit status would turn a transient tap failure
-/// into a terminal index failure that loses the tap's reason.
+/// into a terminal index failure that loses the tap's reason. Either end takes
+/// `ride`, so it is told once.
 async fn scan_source_tap(
     mut reader: impl AsyncRead + Unpin,
     scan: &mut plurx_core::hevc_configuration::Scan,
-    ride: Option<&dyn TapInspections>,
+    ride: &mut Option<&dyn TapInspections>,
 ) -> Result<(), SourceTapError> {
     let tap_error =
         |error: fmp4::Fmp4Error| SourceTapError::Incomplete(format!("HEVC source tap: {error}"));
@@ -4762,8 +4765,13 @@ async fn scan_source_tap(
         if failed.is_some() || scan.refusal().is_some() {
             continue;
         }
-        if let Err(error) = scan_tap_chunk(&mut units, &mut track, scan, ride, &buf[..read]) {
+        if let Err(error) = scan_tap_chunk(&mut units, &mut track, scan, *ride, &buf[..read]) {
             failed = Some(error);
+        }
+        if let Some(reason) = failed.as_deref().or(scan.refusal()) {
+            if let Some(ride) = ride.take() {
+                ride.end(Err(reason.to_owned()));
+            }
         }
     }
     if let Some(error) = failed {

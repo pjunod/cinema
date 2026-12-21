@@ -188,7 +188,7 @@ fn played_inspection(file: &MediaFile) -> plurx_core::hevc_configuration::RangeI
     let out = std::process::Command::new(plurx_core::testfixtures::ffmpeg())
         .args(["-v", "error", "-i"])
         .arg(&file.path)
-        .args(transcode::hevc_source_tap_args("pipe:1"))
+        .args(transcode::hevc_range_source_tap_args("pipe:1"))
         .output()
         .expect("the source tap");
     assert!(

@@ -960,6 +960,7 @@ async fn a_demand_waits_for_its_sources_fragment_index_pass_instead_of_filling()
 /// not fail. A set already holding a viewer's rows keeps them as its own and
 /// takes no pass rows, and a pass that cannot ride delivers none, so waiting
 /// for either only delayed the fill behind the library's index backlog.
+#[cfg(unix)]
 #[test]
 fn only_a_row_less_demand_a_pass_can_ride_waits_for_that_pass() {
     fn demand_over(file: plurx_core::domain::MediaFile) -> super::work::PendingSource {

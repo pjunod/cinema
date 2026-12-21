@@ -946,6 +946,55 @@ async fn a_malformed_source_tap_is_read_to_its_end_so_ffmpeg_never_sees_a_broken
     assert!(rest.is_empty(), "{} bytes left unread", rest.len());
 }
 
+/// A ride hears of an unreadable tap when it goes bad, once, while the rest of
+/// the title is still to come. Told only at the end, it would hold the pass's
+/// lead fragments against inspections that never arrive.
+#[tokio::test]
+async fn a_ride_is_told_at_once_that_its_source_tap_went_bad() {
+    #[derive(Default)]
+    struct Heard(std::sync::Mutex<Vec<String>>);
+    impl TapInspections for Heard {
+        fn packet(&self, _: plurx_core::hevc_configuration::PacketInspection) {}
+        fn end(&self, end: Result<plurx_core::hevc_configuration::RangeInspection, String>) {
+            let reason = end.expect_err("a malformed tap proves nothing");
+            self.0.lock().expect("heard").push(reason);
+        }
+    }
+
+    let mut malformed = include_bytes!(
+        "../../../plurx-core/tests/fixtures/hevc-configuration/x265-repeated-headers.tap.mp4"
+    )
+    .to_vec();
+    let at = malformed
+        .windows(4)
+        .position(|window| window == b"hvcC")
+        .expect("the init carries an hvcC");
+    malformed[at..at + 4].copy_from_slice(b"free");
+
+    use tokio::io::AsyncWriteExt as _;
+    let heard = Heard::default();
+    let (mut writer, reader) = tokio::io::duplex(READ_CHUNK);
+    let told_while_open = async {
+        writer.write_all(&malformed).await.expect("the tap is read");
+        let told = tokio::time::timeout(Duration::from_secs(10), async {
+            while heard.0.lock().expect("heard").is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        drop(writer);
+        told
+    };
+    let (read, told) = tokio::join!(
+        read_source_tap(Some(reader), false, Some(&heard)),
+        told_while_open
+    );
+    assert!(told, "the ride waited for the end of the title");
+    assert!(read.expect("a tap").is_err());
+    assert_eq!(heard.0.lock().expect("heard").len(), 1, "told once");
+}
+
 /// A tap that broke off says nothing about the source: the pass fails as
 /// transient and stores no refusal, so the next read decides.
 #[tokio::test]
