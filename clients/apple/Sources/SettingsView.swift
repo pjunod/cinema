@@ -58,7 +58,7 @@ enum TVSettingsCategory: String, CaseIterable, Identifiable {
 /// A menu picker on tvOS draws only its selected value. Keep its setting
 /// name outside the native control so both are visible before opening it.
 /// iPhone and iPad retain their ordinary Form picker presentation.
-struct SettingsPicker<Selection: Hashable, Content: View>: View {
+struct SettingsPicker<Selection: Hashable & Sendable, Content: View>: View {
     private let title: String
     private let selection: Binding<Selection>
     private let value: String
@@ -78,6 +78,52 @@ struct SettingsPicker<Selection: Hashable, Content: View>: View {
 
     @ViewBuilder var body: some View {
         #if os(tvOS)
+        SettingsMenu(title: title, value: value, identifier: identifier,
+                     controlIdentifier: controlIdentifier, selection: selection, content: content)
+            .equatable()
+        #else
+        Picker(title, selection: selection) { content }
+            .accessibilityIdentifier(identifier)
+        #endif
+    }
+}
+
+/// The Apple TV menu behind `SettingsPicker`, redrawn only when what it shows
+/// changes. SwiftUI rebuilds an open menu whenever this view is evaluated
+/// again, and a Down pressed during the rebuild restores focus instead of
+/// moving it. Settings observes the whole app model, so without this
+/// comparison any unrelated update could swallow a press. A caller whose choices vary by
+/// more than the current selection must reflect that in `value`.
+struct SettingsMenu<Selection: Hashable & Sendable, Content: View>: View, Equatable {
+    let title: String
+    let value: String
+    let identifier: String
+    let controlIdentifier: String
+    private let selected: Selection
+    /// Part of what is drawn: the theme can change while the value does not.
+    private let valueColor: Color
+    private let selection: Binding<Selection>
+    private let content: Content
+
+    init(title: String, value: String, identifier: String, controlIdentifier: String,
+         selection: Binding<Selection>, content: Content) {
+        self.title = title
+        self.value = value
+        self.identifier = identifier
+        self.controlIdentifier = controlIdentifier
+        self.selected = selection.wrappedValue
+        self.valueColor = Palette.muted
+        self.selection = selection
+        self.content = content
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.title == rhs.title && lhs.value == rhs.value && lhs.identifier == rhs.identifier
+            && lhs.controlIdentifier == rhs.controlIdentifier && lhs.selected == rhs.selected
+            && lhs.valueColor == rhs.valueColor
+    }
+
+    var body: some View {
         Menu {
             Picker(title, selection: selection) { content }
                 .pickerStyle(.inline)
@@ -85,17 +131,13 @@ struct SettingsPicker<Selection: Hashable, Content: View>: View {
             HStack {
                 Text(title).accessibilityIdentifier(identifier + "-title")
                 Spacer(minLength: 24)
-                Text(value).foregroundStyle(Palette.muted)
+                Text(value).foregroundStyle(valueColor)
             }
             .frame(maxWidth: .infinity)
         }
         .accessibilityIdentifier(controlIdentifier)
         .accessibilityLabel(title)
         .accessibilityValue(value)
-        #else
-        Picker(title, selection: selection) { content }
-            .accessibilityIdentifier(identifier)
-        #endif
     }
 }
 

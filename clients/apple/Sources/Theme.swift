@@ -1,3 +1,4 @@
+import os
 import SwiftUI
 import UIKit
 
@@ -30,6 +31,9 @@ private struct PaletteValues {
     /// separated the two leave these nil and keep `accent` / `buttonInk`.
     var accentFill: UInt32? = nil
     var onAccent: UInt32? = nil
+    /// A solid accent fill and its ink, where a palette does not name its own.
+    var resolvedAccentFill: UInt32 { accentFill ?? accent }
+    var resolvedOnAccent: UInt32 { onAccent ?? buttonInk }
 }
 
 private extension UIColor {
@@ -62,24 +66,38 @@ enum Palette {
     static var outline: Color { adaptive(\.outline) }
     /// A solid accent fill and its ink. Equal to `accent` and `buttonInk` in
     /// every palette except Marquee, whose light accent is too pale to be text.
-    static var accentFill: Color { adaptive { $0.accentFill ?? $0.accent } }
-    static var onAccent: Color { adaptive { $0.onAccent ?? $0.buttonInk } }
+    static var accentFill: Color { adaptive(\.resolvedAccentFill) }
+    static var onAccent: Color { adaptive(\.resolvedOnAccent) }
 
     /// Playback stays true black in every theme and appearance. These surfaces
     /// sit over the movie, not the app's room chrome.
     static let playerChrome = Color(red: 0x0A / 255, green: 0x0A / 255, blue: 0x0C / 255)
 
-    private static func adaptive(_ keyPath: KeyPath<PaletteValues, UInt32>) -> Color {
-        adaptive { $0[keyPath: keyPath] }
+    /// One colour object per theme and role. A dynamic `UIColor` equals only
+    /// itself, so a colour made afresh on each read looked like a new `tint`
+    /// whenever a view was evaluated, and every UIKit control below it was
+    /// updated: an open tvOS menu was rebuilt under the viewer's focus. Keyed
+    /// by theme, so a view given the colour still sees a new theme as a change.
+    private struct ColorKey: Hashable {
+        let theme: ViewerTheme
+        let role: KeyPath<PaletteValues, UInt32>
+    }
+    private static let colors = OSAllocatedUnfairLock<[ColorKey: Color]>(uncheckedState: [:])
+
+    private static var storedTheme: ViewerTheme {
+        ViewerTheme(rawValue: UserDefaults.standard.string(forKey: "plurx.theme") ?? "") ?? .noirr
     }
 
-    private static func adaptive(_ pick: @escaping (PaletteValues) -> UInt32) -> Color {
-        Color(uiColor: UIColor { traits in
-            let stored = UserDefaults.standard.string(forKey: "plurx.theme")
-            let theme = ViewerTheme(rawValue: stored ?? "") ?? .noirr
-            let values = values(theme: theme, dark: traits.userInterfaceStyle != .light)
-            return UIColor(rgb: pick(values))
-        })
+    private static func adaptive(_ role: KeyPath<PaletteValues, UInt32>) -> Color {
+        let key = ColorKey(theme: storedTheme, role: role)
+        return colors.withLockUnchecked { colors in
+            if let color = colors[key] { return color }
+            let color = Color(uiColor: UIColor { traits in
+                UIColor(rgb: values(theme: storedTheme, dark: traits.userInterfaceStyle != .light)[keyPath: role])
+            })
+            colors[key] = color
+            return color
+        }
     }
 
     private static func values(theme: ViewerTheme, dark: Bool) -> PaletteValues {
