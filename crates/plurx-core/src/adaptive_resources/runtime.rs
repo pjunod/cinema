@@ -416,17 +416,31 @@ impl NodeResourceRuntime {
     }
 
     /// The daemon's startup step after open: reconcile every supported exact
-    /// recovery, then refuse to start while anything stays unreconciled. Only
-    /// exact positively imported/committed dormant S can re-enter serving;
-    /// unknown producers, partial effects and unsupported old domains keep
-    /// every charge and cannot be bypassed through legacy startup. The one
-    /// exception is scratch protected for an exited rolling-copy job, which
-    /// stays charged and quarantined while serving continues. The daemon and
-    /// the restart tests both call exactly this.
+    /// recovery. A recovered job that stays unreconciled never stops the
+    /// daemon: its obligation keeps its full ledger charge (admission cannot
+    /// reuse that capacity), its paths stay excluded from every sweeper through
+    /// [`Self::protects_output_path`], and startup scratch cleanup preserves the
+    /// managed scratch root while any recovered obligation exists. Only that
+    /// job's own resources are withheld; everything else serves. Errors that
+    /// mean the journal itself cannot be trusted still fail startup. The daemon
+    /// and the restart tests both call exactly this.
     pub async fn finish_daemon_startup(&self) -> Result<(), RuntimeOpenError> {
-        self.reconcile_startup_recovery().await?;
-        if self.has_unreconciled_custody_outside_rolling_copy_quarantine() {
-            return Err(RuntimeOpenError::Unreconciled);
+        if let Err(error) = self.reconcile_startup_recovery().await {
+            if !(self.has_recovered_obligations() && error.can_retain_custody()) {
+                return Err(error);
+            }
+            tracing::warn!(
+                target: "plurxd::resource_runtime",
+                %error,
+                "a recovered job's custody stays held and charged; serving continues"
+            );
+        }
+        if self.has_unreconciled_custody() {
+            tracing::warn!(
+                target: "plurxd::resource_runtime",
+                recovered = self.recovered.obligations.len(),
+                "serving with unreconciled recovered job custody held and charged"
+            );
         }
         Ok(())
     }
@@ -462,8 +476,26 @@ pub enum RuntimeOpenError {
     Custody(#[from] CustodyError),
     #[error("resource custody accounting reconstruction unavailable")]
     Accounting(AdmissionRefusal),
-    #[error("unreconciled physical resource custody prevents cleanup and competing startup work")]
-    Unreconciled,
+}
+
+impl RuntimeOpenError {
+    /// A failure of one recovered job's reconciliation, which leaves that
+    /// job's custody durably held and charged, as opposed to a journal or
+    /// storage failure that makes every charge untrustworthy.
+    fn can_retain_custody(&self) -> bool {
+        use crate::resource_custody::ErrorKind;
+
+        match self {
+            Self::Accounting(_) => true,
+            Self::Custody(error) => matches!(
+                error.kind,
+                ErrorKind::Conflict
+                    | ErrorKind::QueueFull
+                    | ErrorKind::Deadline
+                    | ErrorKind::IdentityMismatch
+            ),
+        }
+    }
 }
 
 impl From<AdmissionRefusal> for RuntimeOpenError {
