@@ -1,6 +1,7 @@
 //! One serial text-model/caption pass on the existing subtitle worker loop.
 use super::TextWorker;
 use super::{artifacts, config, engine, text, ADAPTER_CONTRACT, MODEL_ID};
+use crate::subtitle_translation::ttfc::{FirstJob, Kind};
 use crate::{
     background_jobs::{ActiveBackgroundJob, JobFence},
     fragment_admission::FragmentAdmission,
@@ -110,6 +111,7 @@ async fn current_source(
 }
 async fn execute(
     state: &TextWorker<'_>,
+    job_id: &str,
     source: &JobPayload,
     fence: &JobFence,
     admission: Option<Arc<FragmentAdmission>>,
@@ -303,6 +305,18 @@ async fn execute(
                     .iter()
                     .map(|index| cues[*index].clone())
                     .collect::<Vec<_>>();
+                // Only a traced viewer job still waiting for its first
+                // slice records these.
+                let ttfc = |stage| {
+                    state.local.models.translation.ttfc.stage(
+                        crate::subtitle_translation::ttfc::Kind::Text,
+                        job_id,
+                        0,
+                        stage,
+                        crate::clock::clock_ms(),
+                    )
+                };
+                ttfc(crate::subtitle_translation::ttfc::Stage::Decoded);
                 let output = infer(
                     state,
                     bundle,
@@ -313,6 +327,7 @@ async fn execute(
                     (translated.len(), cues.len()),
                 )
                 .await?;
+                ttfc(crate::subtitle_translation::ttfc::Stage::Inferred);
                 if output.len() != chunk.len()
                     || output.iter().zip(&chunk).any(|(translated, original)| {
                         translated.id != original.id
@@ -425,6 +440,53 @@ async fn execute(
         _ => Ok(false),
     }
 }
+/// How long after its creation a watched text translation may still ask
+/// for the preempting admission before its first slice: a backstop for a job
+/// whose first slice keeps failing.
+const VIEWER_TEXT_PREEMPTS_FOR_MS: i64 = 10 * 60 * 1000;
+
+/// Whether this text translation takes the preempting viewer admission
+/// (asking background work to yield) instead of a single try at a free turn.
+/// Only a watched job's first slice does, which is all its first cue needs:
+/// later slices run ahead of the player and take free turns, so a watched
+/// track does not keep background work (and parked scans) yielding.
+fn viewer_text_preempts(viewer: bool, fresh: bool, created_at_ms: i64, now_ms: i64) -> bool {
+    viewer && fresh && now_ms.saturating_sub(created_at_ms) < VIEWER_TEXT_PREEMPTS_FOR_MS
+}
+
+/// Whether this job has published no slice yet.
+fn first_slice(candidate: &plurx_core::store::background_jobs::BackgroundJob) -> bool {
+    candidate
+        .checkpoint
+        .as_ref()
+        .and_then(|checkpoint| checkpoint["completed_cues"].as_u64())
+        .unwrap_or(0)
+        == 0
+}
+
+/// Whether a viewer still waits on this text translation: a pending live
+/// request, not one whose player released it into a background finish
+/// (`IntentAccess::ReleaseTextViewer`).
+async fn viewer_waiting(state: &TextWorker<'_>, job_id: &str) -> Result<bool, StoreError> {
+    let now = crate::clock::clock_ms();
+    Ok(state
+        .local
+        .store
+        .job_waiters(plurx_core::store::background_jobs::WaiterQuery {
+            job_id: job_id.into(),
+            after: None,
+            limit: 16,
+        })
+        .await?
+        .waiters
+        .iter()
+        .any(|waiter| {
+            waiter.consumer_kind == "subtitle_text_translation"
+                && waiter.state == "pending"
+                && waiter.deadline_ms.is_none_or(|deadline| deadline > now)
+        }))
+}
+
 pub async fn worker_pass(
     state: &TextWorker<'_>,
     shutdown: &CancellationToken,
@@ -451,12 +513,39 @@ pub async fn worker_pass(
         if shutdown.is_cancelled() || !authority.may_execute_job(source.kind()).await {
             continue;
         }
-        let admission = if matches!(
-            source,
-            JobPayload::SubtitleTextTranslate { .. }
-                | JobPayload::SubtitleTextTranslateArtifact { .. }
-        ) {
-            match state.local.transcode.admit_speech().await {
+        let file_id = match &source {
+            JobPayload::SubtitleTextTranslate { file_id, .. }
+            | JobPayload::SubtitleTextTranslateArtifact { file_id, .. } => Some(*file_id),
+            _ => None,
+        };
+        let viewer = match file_id {
+            Some(_) => viewer_waiting(state, &candidate.id).await?,
+            None => false,
+        };
+        let ttfc = &state.local.models.translation.ttfc;
+        let fresh = first_slice(&candidate);
+        let mut waited = std::time::Duration::ZERO;
+        let admission = if file_id.is_some() {
+            let started = std::time::Instant::now();
+            let transcode = state.local.transcode;
+            let admitted = if viewer_text_preempts(
+                viewer,
+                fresh,
+                candidate.created_at_ms,
+                crate::clock::clock_ms(),
+            ) {
+                transcode
+                    .admit_viewer_text(shutdown)
+                    .await
+                    .filter(|admission| transcode.speech_capacity_available(admission))
+            } else {
+                transcode.admit_speech().await
+            };
+            waited = started.elapsed();
+            if viewer {
+                ttfc.permit_wait(Kind::Text, waited, admitted.is_some());
+            }
+            match admitted {
                 Some(admission) => Some(Arc::new(admission)),
                 None => continue,
             }
@@ -483,6 +572,22 @@ pub async fn worker_pass(
         else {
             continue;
         };
+        let claimed_at_ms = crate::clock::clock_ms();
+        // A viewer job with no slice yet starts its time-to-first-cue trace;
+        // one resumed from earlier slices has no first cue left to measure.
+        if let (true, true, Some(file_id)) = (viewer, fresh, file_id) {
+            ttfc.claimed(
+                Kind::Text,
+                &candidate.id,
+                0,
+                file_id,
+                candidate.created_at_ms,
+                claimed_at_ms,
+            );
+        }
+        if viewer {
+            ttfc.waited(Kind::Text, &candidate.id, 0, waited);
+        }
         let active = ActiveBackgroundJob::start(
             state.local.store.clone(),
             authority.clone(),
@@ -497,12 +602,30 @@ pub async fn worker_pass(
         let cancel = fence.loss_token().child_token();
         let operation = plurx_core::process::bounded::cancellable(
             cancel.clone(),
-            execute(state, &source, &fence, admission, &cancel),
+            execute(state, &candidate.id, &source, &fence, admission, &cancel),
         );
         tokio::pin!(operation);
         let result = tokio::select! {result=&mut operation=>result,()=shutdown.cancelled()=>{cancel.cancel();operation.await}};
         match result {
-            Ok(true) => {}
+            Ok(true) => {
+                if let Some(report) = ttfc.published(
+                    Kind::Text,
+                    &candidate.id,
+                    0,
+                    FirstJob {
+                        claimed_at_ms,
+                        published_at_ms: crate::clock::clock_ms(),
+                    },
+                ) {
+                    crate::subtitle_translation::ttfc::log(&report, state.local.node_id);
+                }
+                // A viewer's next slice is due at once (its yield asks for
+                // the next millisecond); do not leave it to the loop's poll.
+                crate::subtitle_translation::manager::wake_after_viewer_progress(
+                    &state.local.models.translation.wake,
+                    viewer,
+                );
+            }
             Ok(false) => {
                 let _ = fence
                     .settle(JobSettlement::Stop {
@@ -563,4 +686,114 @@ pub(crate) fn safe_reason(message: &str) -> &'static str {
         }
     }
     "text_translation_failed"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A background producer holds the node's one heavy turn. The single
+    /// try a background text translation makes loses to it; a translation a
+    /// viewer waits on queues as a preempting viewer, takes the turn as soon
+    /// as the producer releases it, and reserves only the text engine's
+    /// threads. It honours an upgrade's background pause, and only the
+    /// job's first slice preempts.
+    #[tokio::test]
+    async fn a_viewer_text_translation_takes_the_heavy_turn_a_producer_releases() {
+        use crate::fragment_admission::SubtitleCapacity;
+        use plurx_core::transcode::{EncoderCaps, Pipeline};
+        use std::{future::Future, task::Poll};
+        let store: Arc<dyn plurx_core::store::Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let work = crate::test_tempdir().expect("work");
+        let manager = crate::transcode::TranscodeManager::new(
+            Arc::clone(&store),
+            work.path().to_path_buf(),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        let gate = manager.background_heavy_gate();
+        let shutdown = CancellationToken::new();
+        let title = Arc::clone(&gate)
+            .try_acquire_owned()
+            .expect("producer's current title");
+        assert!(
+            SubtitleCapacity::admit_speech(&manager).await.is_none(),
+            "a background text slice's single try loses to the held turn"
+        );
+        let mut viewer = Box::pin(SubtitleCapacity::admit_viewer_text(&manager, &shutdown));
+        std::future::poll_fn(|cx| {
+            assert!(viewer.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(title);
+        let admission = viewer
+            .await
+            .expect("the viewer's text slice takes the released turn");
+        assert_eq!(admission.cpu_threads(), engine::THREADS);
+        assert!(manager.speech_capacity_available(&admission));
+        assert!(
+            Arc::clone(&gate).try_acquire_owned().is_err(),
+            "the producer's next title waits behind the viewer"
+        );
+        drop(admission);
+        let upgrade = manager.pause_background_for_upgrade();
+        assert!(
+            SubtitleCapacity::admit_viewer_text(&manager, &shutdown)
+                .await
+                .is_none(),
+            "a viewer text slice waits out an upgrade's background pause"
+        );
+        drop(upgrade);
+
+        // Only a watched job's first slice preempts, within its backstop.
+        assert!(viewer_text_preempts(true, true, 1_000, 1_000));
+        assert!(viewer_text_preempts(
+            true,
+            true,
+            1_000,
+            1_000 + VIEWER_TEXT_PREEMPTS_FOR_MS - 1
+        ));
+        assert!(!viewer_text_preempts(
+            true,
+            true,
+            1_000,
+            1_000 + VIEWER_TEXT_PREEMPTS_FOR_MS
+        ));
+        assert!(
+            !viewer_text_preempts(true, false, 1_000, 1_000),
+            "later slices of a watched job take free turns"
+        );
+        assert!(!viewer_text_preempts(false, true, 1_000, 1_000));
+        let mut job = plurx_core::store::background_jobs::BackgroundJob {
+            id: "job".into(),
+            payload_version: 1,
+            payload: serde_json::Value::Null,
+            dedupe_key: String::new(),
+            priority: 1,
+            state: plurx_core::store::background_jobs::JobState::Queued,
+            token: None,
+            fence: 0,
+            revision: 0,
+            failed_attempts: 0,
+            attempt_limit: 1,
+            retry_deadline_ms: 0,
+            attempt_errors: String::new(),
+            index_diagnostic_json: String::new(),
+            yield_count: 0,
+            abandoned_count: 0,
+            not_before_ms: 0,
+            checkpoint: None,
+            result_ref: None,
+            last_error_code: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        assert!(first_slice(&job));
+        job.checkpoint = Some(serde_json::json!({"completed_cues": 0}));
+        assert!(first_slice(&job));
+        job.checkpoint = Some(serde_json::json!({"completed_cues": 8}));
+        assert!(!first_slice(&job));
+    }
 }

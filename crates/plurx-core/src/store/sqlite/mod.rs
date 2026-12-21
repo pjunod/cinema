@@ -235,6 +235,10 @@ const _: () = assert!(migration_is(
     NATIVE_AUTHORITY_VERSION,
     NATIVE_AUTHORITY_SCHEMA
 ));
+const _: () = assert!(migration_is(
+    super::dv_active_area::SQLITE_INTRODUCED_SCHEMA,
+    super::dv_active_area::SCHEMA
+));
 
 /// Ordered, append-only migration list. `PRAGMA user_version` tracks the last
 /// applied index + 1. Never edit an entry that has shipped — append instead.
@@ -1529,6 +1533,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::subtitle_translation_indexes::JOB_OPERATION_INDEX,
     // v165: consumer-addressed waiter writes seek their consumer's waiters.
     super::background_job_waiter_indexes::CONSUMER_INDEX,
+    // v166: each Dolby Vision title's Level 5 active-area outcome, written
+    // with its levels record.
+    super::dv_active_area::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -2541,6 +2548,7 @@ impl SqliteStore {
         super::analysis_source_scope::verify_sqlite(conn)?;
         super::dv_m7_attempts::verify_sqlite(conn)?;
         super::dv_m7_outcomes::verify_sqlite(conn)?;
+        super::dv_active_area::verify_sqlite(conn)?;
         if !Self::native_authority_schema_exists(conn)? {
             return Err(StoreError::Migration(
                 "missing native storage identity schema".into(),

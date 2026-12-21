@@ -14,7 +14,9 @@ A run record (schema RUN_SCHEMA) is what one arm produced on one node:
                   "frame_done_ns": [...], "peak_rss_bytes",
                   "input_sha256": [...], "output_sha256": [...],
                   "peak_device_bytes" (optional: GPU memory, where the node reports it)}],
-     "traffic": {"<counter>": {"bytes": int, "source": "<how it was read>"}}}
+     "traffic": {"<counter>": {"bytes": int, "source": "<how it was read>"}},
+     "build_sha256": "<identity of the helper and encoder builds>" (optional; required by
+                     compare(..., input_capture=...))}
 
 Astra's design (§5.6): same node, codec, grade, segment and bitrate; p95
 frame time, first-segment latency, sustained speed, peak memory,
@@ -35,6 +37,17 @@ CONTROL_KEYS = ("node", "codec", "encoder", "grade", "segment_seconds", "bitrate
 MIN_REPEATS = 3
 GAIN_RULE = (f"at least {MIN_REPEATS} runs per arm, pixel equivalence passed, and every candidate "
              "run better than every baseline run on that metric")
+EXACT = "exact"
+INPUT_BY_CAPTURE = "exact output; input by untimed capture"
+# Opt-in evidence mode (compare(..., input_capture=...)). Hashing encoder input
+# inside a timed run paces the producer, and a device-resident candidate's
+# encoder input exists only in a GPU surface. The input report may then come
+# from an untimed capture of the same builds, tied to every timed stream by
+# its decoded output (always checked per stream) and an encoder determinism
+# attestation. Results say which mode established them.
+INPUT_BY_CAPTURE_RULE = ("encoder-input equivalence from an untimed capture of the same builds "
+                         "(build_sha256 per arm), every timed stream's decoded output equal to the "
+                         "output report, and the encoder attested deterministic")
 # metric -> True when lower is better
 METRICS = {
     "frame_time_p95_s": True,
@@ -88,6 +101,8 @@ def validate_run(run):
     seconds = controls["segment_seconds"]
     if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
         raise RunError("invalid segment_seconds")
+    if "build_sha256" in run and not re.fullmatch(r"[0-9a-f]{64}", str(run["build_sha256"])):
+        raise RunError("invalid build_sha256")
     if not isinstance(run.get("run_id"), str) or not run["run_id"].strip():
         raise RunError("a capture needs a unique run_id")
     streams = run.get("streams")
@@ -198,8 +213,29 @@ def _controls(run):
     return {k: run["controls"][k] for k in CONTROL_KEYS}
 
 
-def _exact_samples(runs, reports):
-    """Match independent canonical hashes at both boundaries on every stream."""
+def _input_capture_holds(baseline_runs, candidate_runs, capture):
+    """The untimed input capture used the timed runs' builds; the encoder is deterministic."""
+    if not isinstance(capture, dict):
+        return False
+    builds, det = capture.get("builds"), capture.get("determinism")
+    if not isinstance(builds, dict) or not isinstance(det, dict):
+        return False
+    for arm, runs in (("baseline", baseline_runs), ("candidate", candidate_runs)):
+        build = builds.get(arm)
+        if not isinstance(build, str) or not re.fullmatch(r"[0-9a-f]{64}", build):
+            return False
+        if any(r.get("build_sha256") != build for r in runs):
+            return False
+    encodes = det.get("encodes")
+    distinct = det.get("distinct_bitstreams")
+    return (det.get("encoder") == baseline_runs[0]["controls"]["encoder"]
+            and type(encodes) is int and encodes >= 2 and type(distinct) is int and distinct == 1)
+
+
+def _exact_samples(runs, reports, optional=()):
+    """Match independent canonical hashes at both boundaries on every stream.
+    Every report is checked. A stage in `optional` excuses streams that carry
+    no digests for it, never digests that disagree."""
     if not isinstance(reports, dict):
         return False
     c = runs[0]["controls"]
@@ -224,14 +260,22 @@ def _exact_samples(runs, reports):
             if frame.get("candidate_sha256") != digest:
                 return False
             hashes.append(digest)
-        if any(s.get(stage + "_sha256") != hashes for r in runs for s in r["streams"]):
+        key = stage + "_sha256"
+        if any(s.get(key) != hashes for r in runs for s in r["streams"]
+               if not (stage in optional and key not in s)):
             return False
     return True
 
 
-def compare(baseline_runs, candidate_runs, equivalence=None):
+def compare(baseline_runs, candidate_runs, equivalence=None, input_capture=None):
     """Compare two arms. `equivalence` is a mapping of input and output
-    to exact handoff_equivalence reports. Both must match every capture."""
+    to exact handoff_equivalence reports. Both must match every capture.
+
+    `input_capture` opts into INPUT_BY_CAPTURE: {"builds": {"baseline": sha,
+    "candidate": sha}, "determinism": {"encoder", "encodes", "distinct_bitstreams"}}.
+    Then the input report must still be exact, but the timed streams need only
+    decoded-output digests, and every timed run's build_sha256 must equal its
+    arm's build in the untimed capture."""
     runs = list(baseline_runs) + list(candidate_runs)
     if not baseline_runs or not candidate_runs:
         raise RunError("both arms need runs")
@@ -263,7 +307,12 @@ def compare(baseline_runs, candidate_runs, equivalence=None):
     cand = [run_metrics(r) for r in candidate_runs]
     if not all(m["shared_steady_window"] for m in base + cand):
         raise RunError("streams need complete intervals in a shared steady window")
-    equivalent = _exact_samples(runs, equivalence)
+    if input_capture is None:
+        equivalent = _exact_samples(runs, equivalence)
+    else:
+        equivalent = (_input_capture_holds(baseline_runs, candidate_runs, input_capture)
+                      and _exact_samples(runs, equivalence, optional=("input",)))
+    mode = EXACT if input_capture is None else INPUT_BY_CAPTURE
     enough = len(base) >= MIN_REPEATS and len(cand) >= MIN_REPEATS
     metrics = {}
     for name, lower in METRICS.items():
@@ -283,8 +332,8 @@ def compare(baseline_runs, candidate_runs, equivalence=None):
         "subtitle_burn": burns.pop(),
         "baseline_route": baseline_runs[0]["route"],
         "candidate_route": candidate_runs[0]["route"],
-        "gain_rule": GAIN_RULE,
-        "equivalence": "exact" if equivalent else "missing or failed",
+        "gain_rule": GAIN_RULE if input_capture is None else f"{GAIN_RULE}; {INPUT_BY_CAPTURE_RULE}",
+        "equivalence": mode if equivalent else "missing or failed",
         "metrics": metrics,
         "gain_established": any(m["established"] for m in metrics.values()),
         "why_not": reasons,

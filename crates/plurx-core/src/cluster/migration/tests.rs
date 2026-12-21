@@ -2685,11 +2685,19 @@ fn admitted_peer_count_ignores_tombstones_and_missing_schema() {
         .join(HIQLITE_DATABASE_FILENAME);
     std::fs::create_dir_all(database.parent().expect("db dir")).expect("db dir");
 
+    // An absent state machine is unknown, not zero: reading it as "no peers"
+    // sent a voter of a live cluster down the sole-voter rebuild.
+    assert_eq!(
+        admitted_peer_count(&active, 1).expect("absent database"),
+        None
+    );
     // A store activated before the membership schema existed never admitted
-    // a peer, and an absent state machine cannot contradict that either.
-    assert_eq!(admitted_peer_count(&active, 1).expect("absent database"), 0);
+    // a peer.
     let connection = Connection::open(&database).expect("state machine");
-    assert_eq!(admitted_peer_count(&active, 1).expect("absent table"), 0);
+    assert_eq!(
+        admitted_peer_count(&active, 1).expect("absent table"),
+        Some(0)
+    );
     connection
         .execute_batch(
             "CREATE TABLE cluster_nodes (node_id TEXT PRIMARY KEY, raft_id INTEGER NOT NULL, \
@@ -2702,8 +2710,256 @@ fn admitted_peer_count_ignores_tombstones_and_missing_schema() {
         .expect("tombstoned peer");
     drop(connection);
 
-    assert_eq!(admitted_peer_count(&active, 1).expect("tombstoned peer"), 0);
-    assert_eq!(admitted_peer_count(&active, 2).expect("live peer"), 1);
+    assert_eq!(
+        admitted_peer_count(&active, 1).expect("tombstoned peer"),
+        Some(0)
+    );
+    assert_eq!(admitted_peer_count(&active, 2).expect("live peer"), Some(1));
+}
+
+/// A voter of a 4-voter cluster crashed, restarted, and Hiqlite's auto-heal
+/// deleted its state machine database; a second crash landed before the
+/// rebuild wrote it back. Every boot after that found the lock and no
+/// database, read that as "no admitted peers", and failed opening the missing
+/// file for the sole-voter snapshot. Recovery belongs to Hiqlite, which
+/// restores the latest local snapshot and catches up from the cluster.
+#[cfg(feature = "hiqlite-store")]
+#[test]
+fn readdress_leaves_a_missing_state_machine_after_a_crash_to_hiqlite() {
+    let dir = tempfile::tempdir().expect("port probe dir");
+    let config_probe = membership_test_config(dir.path());
+    let raft_port = config_probe.cluster.raft_bind.port();
+    let api_port = config_probe.cluster.api_bind.port();
+    let local = ClusterPeer {
+        raft_id: 6,
+        raft_address: format!("127.0.0.1:{raft_port}"),
+        api_address: format!("127.0.0.1:{api_port}"),
+    };
+    let membership = LocalMembership {
+        version: 1,
+        cluster_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+        node_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+        raft_id: 6,
+        local: local.clone(),
+        bootstrap: vec![local.clone()],
+        join_token_digest: None,
+        role: ClusterRole::Voter,
+    };
+    let activated = activated_dir_for_readdress(&membership);
+    let state_machine = activated
+        .path()
+        .join(HIQLITE_ACTIVE_DIRNAME)
+        .join("state_machine");
+    let snapshot_id = "01a2906f-54c2-7732-9457-698584ae5a45";
+    std::fs::create_dir_all(state_machine.join("snapshots")).expect("snapshots dir");
+    std::fs::write(state_machine.join("snapshots").join(snapshot_id), b"image")
+        .expect("local snapshot");
+    std::fs::write(state_machine.join("snapshots").join("current"), snapshot_id)
+        .expect("current snapshot pointer");
+    std::fs::write(state_machine.join("lock"), []).expect("ungraceful-shutdown lock");
+    assert!(!state_machine.join("db").exists());
+
+    let mut config = membership_test_config(activated.path());
+    config.cluster.advertise_host = "127.0.0.1".to_owned();
+    config.cluster.raft_bind = format!("127.0.0.1:{raft_port}").parse().expect("Raft bind");
+    config.cluster.api_bind = format!("127.0.0.1:{api_port}")
+        .parse()
+        .expect("cluster API bind");
+
+    readdress_single_voter_if_needed(&config)
+        .unwrap_or_else(|error| panic!("a missing state machine must be left to Hiqlite: {error}"));
+
+    assert!(
+        state_machine.join("lock").exists(),
+        "Hiqlite needs its lock to see the ungraceful shutdown"
+    );
+    assert_eq!(
+        read_local_membership(activated.path())
+            .expect("read membership")
+            .map(|membership| membership.local),
+        Some(local)
+    );
+    assert!(
+        !activated
+            .path()
+            .join(HIQLITE_READDRESS_BACKUP_DIRNAME)
+            .exists()
+            && !activated.path().join(HIQLITE_INCOMING_DIRNAME).exists(),
+        "a missing state machine was rebuilt as a sole voter"
+    );
+}
+
+/// Activation data lives only in the state machine, so with neither the
+/// database nor a local snapshot Hiqlite would open an empty store. Startup
+/// must refuse and name the cause instead.
+#[cfg(feature = "hiqlite-store")]
+#[test]
+fn readdress_refuses_a_missing_state_machine_with_no_snapshot_to_restore() {
+    let dir = tempfile::tempdir().expect("port probe dir");
+    let config_probe = membership_test_config(dir.path());
+    let raft_port = config_probe.cluster.raft_bind.port();
+    let api_port = config_probe.cluster.api_bind.port();
+    let local = ClusterPeer {
+        raft_id: 1,
+        raft_address: format!("127.0.0.1:{raft_port}"),
+        api_address: format!("127.0.0.1:{api_port}"),
+    };
+    let membership = LocalMembership {
+        version: 1,
+        cluster_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+        node_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+        raft_id: 1,
+        local: local.clone(),
+        bootstrap: vec![local],
+        join_token_digest: None,
+        role: ClusterRole::Voter,
+    };
+    let activated = activated_dir_for_readdress(&membership);
+    let state_machine = activated
+        .path()
+        .join(HIQLITE_ACTIVE_DIRNAME)
+        .join("state_machine");
+    std::fs::create_dir_all(state_machine.join("snapshots")).expect("snapshots dir");
+    // No snapshot has been taken yet.
+    std::fs::write(state_machine.join("snapshots").join("current"), "none")
+        .expect("empty current pointer");
+    std::fs::write(state_machine.join("lock"), []).expect("ungraceful-shutdown lock");
+
+    let mut config = membership_test_config(activated.path());
+    config.cluster.advertise_host = "127.0.0.1".to_owned();
+    config.cluster.raft_bind = format!("127.0.0.1:{raft_port}").parse().expect("Raft bind");
+    config.cluster.api_bind = format!("127.0.0.1:{api_port}")
+        .parse()
+        .expect("cluster API bind");
+
+    let message = readdress_single_voter_if_needed(&config)
+        .expect_err("nothing can restore the state machine")
+        .to_string();
+    assert!(
+        message.contains("is missing and there is no local snapshot"),
+        "{message}"
+    );
+    assert!(
+        !activated
+            .path()
+            .join(HIQLITE_READDRESS_BACKUP_DIRNAME)
+            .exists()
+            && !activated.path().join(HIQLITE_INCOMING_DIRNAME).exists(),
+        "refused startup still touched the active target"
+    );
+}
+
+/// Hiqlite restores a missing database from a pending snapshot first and
+/// otherwise from the snapshot `current` names; anything else leaves it
+/// nothing to restore.
+#[cfg(feature = "hiqlite-store")]
+#[test]
+fn local_state_machine_snapshot_follows_hiqlite_restore_sources() {
+    let dir = tempfile::tempdir().expect("active target");
+    let active = dir.path().join(HIQLITE_ACTIVE_DIRNAME);
+    let snapshots = active.join("state_machine").join("snapshots");
+    let id = "01a2906f-54c2-7732-9457-698584ae5a45";
+
+    assert!(!has_local_state_machine_snapshot(&active).expect("no snapshots dir"));
+    std::fs::create_dir_all(&snapshots).expect("snapshots dir");
+    assert!(!has_local_state_machine_snapshot(&active).expect("no pointer"));
+    std::fs::write(snapshots.join("current"), "none").expect("empty pointer");
+    assert!(!has_local_state_machine_snapshot(&active).expect("empty pointer"));
+    std::fs::write(snapshots.join("current"), "../../db/plurx.db").expect("bad pointer");
+    assert!(!has_local_state_machine_snapshot(&active).expect("malformed pointer"));
+    std::fs::write(snapshots.join("current"), format!("{id}\n")).expect("pointer");
+    assert!(!has_local_state_machine_snapshot(&active).expect("dangling pointer"));
+    std::fs::write(snapshots.join(id), b"image").expect("snapshot");
+    assert!(has_local_state_machine_snapshot(&active).expect("current snapshot"));
+    std::fs::remove_file(snapshots.join("current")).expect("drop pointer");
+    std::fs::write(snapshots.join("pending"), id).expect("pending pointer");
+    assert!(has_local_state_machine_snapshot(&active).expect("pending snapshot"));
+}
+
+/// With no recorded membership any advertise_host reads as a change, and
+/// there is no "previous" address to go back to; the refusal must say so.
+#[cfg(feature = "hiqlite-store")]
+#[test]
+fn readdress_refusal_without_recorded_membership_names_the_right_remedy() {
+    let membership = LocalMembership {
+        version: 1,
+        cluster_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+        node_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+        raft_id: 1,
+        local: ClusterPeer {
+            raft_id: 1,
+            raft_address: "127.0.0.1:32401".to_owned(),
+            api_address: "127.0.0.1:32402".to_owned(),
+        },
+        bootstrap: Vec::new(),
+        join_token_digest: None,
+        role: ClusterRole::Voter,
+    };
+    let activated = activated_dir_for_readdress(&membership);
+    std::fs::remove_file(activated.path().join(LOCAL_MEMBERSHIP_FILENAME))
+        .expect("drop recorded membership");
+
+    let mut config = membership_test_config(activated.path());
+    config.cluster.advertise_host = "plurx-a.lan".to_owned();
+
+    let message = readdress_single_voter_if_needed(&config)
+        .expect_err("nothing to advertise")
+        .to_string();
+    assert!(
+        message.contains("no recorded membership")
+            && message.contains("start once without advertise_host"),
+        "{message}"
+    );
+}
+
+/// An address change carries committed membership to the new address; with
+/// the state machine missing there is nothing to carry, so it must refuse
+/// with a message that says why rather than fail opening the missing file.
+#[cfg(feature = "hiqlite-store")]
+#[test]
+fn readdress_refuses_an_address_change_when_the_state_machine_is_missing() {
+    let membership = LocalMembership {
+        version: 1,
+        cluster_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+        node_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+        raft_id: 1,
+        local: ClusterPeer {
+            raft_id: 1,
+            raft_address: "127.0.0.1:32401".to_owned(),
+            api_address: "127.0.0.1:32402".to_owned(),
+        },
+        bootstrap: vec![ClusterPeer {
+            raft_id: 1,
+            raft_address: "127.0.0.1:32401".to_owned(),
+            api_address: "127.0.0.1:32402".to_owned(),
+        }],
+        join_token_digest: None,
+        role: ClusterRole::Voter,
+    };
+    let activated = activated_dir_for_readdress(&membership);
+
+    let mut config = membership_test_config(activated.path());
+    config.cluster.advertise_host = "plurx-a.lan".to_owned();
+    config.cluster.raft_bind = "127.0.0.1:32401".parse().expect("Raft bind");
+    config.cluster.api_bind = "127.0.0.1:32402".parse().expect("cluster API bind");
+
+    let error = readdress_single_voter_if_needed(&config)
+        .expect_err("an address change needs the committed state machine");
+    let message = error.to_string();
+    assert!(
+        message.contains("cluster.advertise_host changed")
+            && message.contains("is missing")
+            && !message.contains("unable to open database file"),
+        "{message}"
+    );
+    assert!(
+        !activated
+            .path()
+            .join(HIQLITE_READDRESS_BACKUP_DIRNAME)
+            .exists()
+            && !activated.path().join(HIQLITE_INCOMING_DIRNAME).exists(),
+        "refused readdress still touched the active target"
+    );
 }
 
 #[cfg(feature = "hiqlite-store")]

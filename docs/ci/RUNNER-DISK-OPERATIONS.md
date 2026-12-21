@@ -84,7 +84,7 @@ The choice follows the runner, never a configuration variable:
  runner-local, bounded:  $RUNNER_TOOL_CACHE/plurx-ci/cargo/<runner>/rust-<v>/
    · CARGO_HOME and CARGO_TARGET_DIR both live here
    · LRU-pruned to 30 G before the job and again after it
-   · under a filesystem floor of 20 % of the volume
+   · under a filesystem floor of 20 % of the volume, never below the 25 G a job needs
  and BuildKit:  a named `plurx-<runner>` builder, pruned to 50 G per job
 ```
 

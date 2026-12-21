@@ -19,6 +19,7 @@
 
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -133,11 +134,38 @@ pub(crate) async fn enabled(state: &AppState) -> bool {
     plurx_core::store::stored_switch(value.as_deref(), true)
 }
 
-/// The cache key names the file's identity, so a replaced file gets fresh
-/// thumbnails and the old ones become an orphan directory the operator can
-/// see counted on the Playback settings card and clear with the runtime cache.
-fn title_dir(runtime_cache: &FsPath, file_id: i64, size: i64, mtime: i64) -> PathBuf {
-    cache_root(runtime_cache).join(format!("{file_id}-{size}-{mtime}"))
+/// The cache key names the file's identity and the recipe that made the
+/// picture, so a replaced file or a changed recipe gets fresh thumbnails and
+/// the old ones become an orphan directory the operator can see counted on the
+/// Playback settings card, evicted with the playback budget or cleared with
+/// the runtime cache.
+pub(crate) fn title_dir(runtime_cache: &FsPath, file_id: i64, size: i64, mtime: i64) -> PathBuf {
+    cache_root(runtime_cache).join(format!("{file_id}-{size}-{mtime}-{}", recipe()))
+}
+
+/// Digest the extraction arguments with placeholder source and seek values.
+/// Each chapter's effective seek also keys its JPEG, failure marker and ETag.
+fn recipe() -> &'static str {
+    static RECIPE: OnceLock<String> = OnceLock::new();
+    RECIPE.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+        let placeholder = FsPath::new("source");
+        let command = extract_command("ffmpeg", placeholder, 0, FsPath::new("runtime"));
+        let mut digest = Sha256::new();
+        for arg in command.as_std().get_args() {
+            digest.update(arg.as_encoded_bytes());
+            digest.update(b"\0");
+        }
+        hex::encode(&digest.finalize()[..6])
+    })
+}
+
+pub(crate) fn cache_stem(index: usize, seek: i64) -> String {
+    format!("{index}-{seek}")
+}
+
+fn etag(file_id: i64, size: i64, mtime: i64, stem: &str) -> String {
+    format!("\"ch-{file_id}-{size}-{mtime}-{}-{stem}\"", recipe())
 }
 
 fn seek_ms(chapter: &ChapterDto) -> i64 {
@@ -196,7 +224,9 @@ async fn thumb_for_file(
     let chapters = chapters_from_probe_json(probe.as_deref());
     let chapter = chapters.get(index).ok_or(ApiError::NotFound("chapter"))?;
 
-    let etag = format!("\"ch-{file_id}-{}-{}-{index}\"", file.size, file.mtime);
+    let seek = seek_ms(chapter);
+    let stem = cache_stem(index, seek);
+    let etag = etag(file_id, file.size, file.mtime, &stem);
     if headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
@@ -211,7 +241,7 @@ async fn thumb_for_file(
     }
 
     let dir = title_dir(&state.runtime_cache_dir, file_id, file.size, file.mtime);
-    let path = dir.join(format!("{index}.jpg"));
+    let path = dir.join(format!("{stem}.jpg"));
     let read_pin = crate::playback_cache::pin(&path).map_err(|error| {
         ApiError::ServiceUnavailable(format!("chapter thumbnail cache is busy: {error}"))
     })?;
@@ -219,7 +249,7 @@ async fn thumb_for_file(
         SERVED_CACHED.fetch_add(1, Ordering::Relaxed);
         return Ok(jpeg_response(bytes, &etag, read_pin));
     }
-    let marker = dir.join(format!("{index}.fail"));
+    let marker = dir.join(format!("{stem}.fail"));
     if recent_failure(&marker).await {
         return Err(ApiError::NotFound("chapter thumbnail could not be made"));
     }
@@ -261,7 +291,7 @@ async fn thumb_for_file(
         ThumbnailJob {
             ffmpeg_bin: crate::ffmpeg::ffmpeg_bin(),
             source: file.path.clone(),
-            seek_ms: seek_ms(chapter),
+            seek_ms: seek,
             dir: dir.clone(),
             target: path.clone(),
             marker,
@@ -892,12 +922,69 @@ mod tests {
     }
 
     #[test]
-    fn cache_key_names_the_file_identity() {
+    fn cache_key_names_the_file_identity_and_the_recipe() {
         let dir = title_dir(FsPath::new("/cache"), 70, 7_100_000_000, 1_700_000_000);
         assert_eq!(
             dir,
-            PathBuf::from("/cache/chapter-thumbs/70-7100000000-1700000000")
+            PathBuf::from(format!(
+                "/cache/chapter-thumbs/70-7100000000-1700000000-{}",
+                recipe()
+            ))
         );
+        assert_eq!(recipe().len(), 12);
+        assert!(recipe().bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn etag_and_disk_key_carry_the_same_recipe() {
+        let dir = title_dir(FsPath::new("/cache"), 7, 123, 456);
+        let key = dir
+            .file_name()
+            .expect("title dir")
+            .to_string_lossy()
+            .into_owned();
+        let stem = cache_stem(3, seek_ms(&chapter(10_000, 13_000)));
+        let changed = cache_stem(3, seek_ms(&chapter(10_000, 14_000)));
+        assert_eq!(stem, "3-11500");
+        assert_ne!(stem, changed);
+        assert_eq!(etag(7, 123, 456, &stem), format!("\"ch-{key}-{stem}\""));
+        assert_ne!(etag(7, 123, 456, &stem), etag(7, 123, 456, &changed));
+    }
+
+    #[test]
+    fn recipe_covers_every_extraction_argument_but_the_source() {
+        // The digest must follow what the child is told to do: a different
+        // width or quality in the real command has to change the key. Rebuild
+        // the digest from a command whose one argument differs and check the
+        // derivation is sensitive to it, while the source path and runtime
+        // cache (per-node facts, not recipe) are left out by construction.
+        use sha2::{Digest, Sha256};
+        let digest_of = |args: &[std::ffi::OsString]| {
+            let mut digest = Sha256::new();
+            for arg in args {
+                digest.update(arg.as_encoded_bytes());
+                digest.update(b"\0");
+            }
+            hex::encode(&digest.finalize()[..6])
+        };
+        let args = |source: &str, runtime: &str| {
+            extract_command("ffmpeg", FsPath::new(source), 0, FsPath::new(runtime))
+                .as_std()
+                .get_args()
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let canonical = args("source", "runtime");
+        assert_eq!(digest_of(&canonical), recipe());
+        assert_eq!(
+            args("source", "/elsewhere"),
+            canonical,
+            "runtime cache is not recipe"
+        );
+        let mut changed = canonical.clone();
+        let quality = changed.iter().position(|arg| arg == "-q:v").expect("-q:v") + 1;
+        changed[quality] = "5".into();
+        assert_ne!(digest_of(&changed), recipe());
     }
 
     #[test]
