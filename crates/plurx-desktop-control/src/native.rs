@@ -277,7 +277,11 @@ fn settle_unfinished_in(
         } else {
             restore_running(&store, &j)?.unwrap_or(false)
         };
-        j.transition(Phase::Committed)?;
+        j.transition(if unchanged {
+            crate::transaction::unchanged_outcome(&j)
+        } else {
+            Phase::Committed
+        })?;
         j.start_permit_expires = None;
         let handover = "installed files verified; a later operation took over its daemon start";
         j.detail = Some(match j.detail.take() {

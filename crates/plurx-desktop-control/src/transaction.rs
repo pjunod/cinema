@@ -186,12 +186,20 @@ fn promoted_by(i: &InstallationV1, j: &JournalV1) -> bool {
 }
 /// A journal at `Restoring` that only starts the same files again: a restart,
 /// or recovery of an operation that stopped the daemon and went no further.
-/// Its closure was never touched, so nothing but the start is unfinished.
+/// Its files were never touched, so nothing but the start is unfinished: every
+/// path that replaces them, native or packaged, records its transaction in the
+/// installation before it reaches `Restoring`.
 pub(crate) fn restores_unchanged(i: &InstallationV1, j: &JournalV1) -> bool {
-    i.method == InstallMethod::MacosNative
-        && j.phase == Phase::Restoring
-        && !promoted_by(i, j)
-        && i.current_version == j.old_version
+    j.phase == Phase::Restoring && !promoted_by(i, j) && i.current_version == j.old_version
+}
+/// How a journal that changed no files ends: an upgrade that never installed
+/// anything did not complete.
+pub(crate) fn unchanged_outcome(j: &JournalV1) -> Phase {
+    if j.operation == Operation::Upgrade {
+        Phase::Cancelled
+    } else {
+        Phase::Committed
+    }
 }
 /// The installation retained when `j` began is still the one installed. `i`
 /// was validated when it loaded; the retained copy is only compared with it.
@@ -224,10 +232,10 @@ pub(crate) fn verify_unchanged(
 }
 fn recovery_message(i: &InstallationV1, j: &JournalV1, mut message: String) -> String {
     if matches!(i.method, InstallMethod::LinuxDeb | InstallMethod::LinuxRpm)
-        && matches!(
+        && (matches!(
             j.phase,
             Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop
-        )
+        ) || restores_unchanged(i, j))
     {
         message.push_str(&format!(
             "; run sudo {RECOVERY} --transaction {}",
@@ -623,6 +631,13 @@ pub fn guard(i: &InstallationV1) -> Result<()> {
                     "restoration worker is no longer the verified process",
                 ));
             }
+            Ok(())
+        }
+        // The start this journal waits for is the one being guarded. Refusing
+        // it after the permit lapsed would keep the server down across a boot.
+        RecoveryAction::HoldCandidateHealth
+            if restores_unchanged(i, &j) && j.initial_running && j.operation != Operation::Stop =>
+        {
             Ok(())
         }
         RecoveryAction::AllowUnchanged | RecoveryAction::AllowCommitted => Ok(()),

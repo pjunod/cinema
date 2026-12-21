@@ -806,8 +806,10 @@ pub fn recover(i: &InstallationV1, id: &str) -> Result<()> {
             restart_unchanged(i, &store, &mut j)
         }
         Phase::Restoring if transaction::restores_unchanged(i, &j) => {
+            // No files are replaced under the recorded policy, so a config
+            // edited to repair the failed start does not hold it; the start
+            // itself still refuses a masked or externally managed service.
             transaction::verify_unchanged(i, &store, &j)?;
-            transaction::revalidate_policy(i, &j)?;
             restart_unchanged(i, &store, &mut j)
         }
         Phase::Restoring if i.method == InstallMethod::MacosNative && j.operation == Operation::Upgrade => {
@@ -845,7 +847,7 @@ fn restart_unchanged(
             supervisor::request_start(i)?;
             wait_ready(i, j, None)?;
         }
-        j.transition(Phase::Committed)?;
+        j.transition(transaction::unchanged_outcome(j))?;
         j.start_permit_expires = None;
         j.detail = None;
         store.save(j)
