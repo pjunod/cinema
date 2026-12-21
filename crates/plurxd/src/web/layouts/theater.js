@@ -347,12 +347,8 @@ function theaterItemBody(p){
   const crumbs=pageHead(trail);
 
   // The kicker: kind above the title, the way a cinema detail page labels
-  // itself, with the year range beside it (a season's air dates when it has
-  // them; see itemSpanText). `p.years` is the MODEL's range —
-  // gathered from the seasons' air dates plus the item's own — and is not
-  // recomputed here. That single field is 12 lines of duplicated cascade in
-  // classicItemBody and catalogItemBody, and it is the headline example in the
-  // G3 record of the abstraction failing one layer down.
+  // itself, with the item's span beside it: a season's air dates, otherwise
+  // the MODEL's year range. Every layout formats it with itemSpanText.
   const yrs = itemSpanText(p);
   const kick=[esc(itemKindLabel(it)), esc(yrs)].filter(Boolean).join(' · ');
 
