@@ -1000,20 +1000,22 @@ class Controller internal constructor(
         val format = tracks.groups.firstOrNull { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }
             ?.let { group -> (0 until group.length).firstOrNull(group::isTrackSelected)?.let(group::getTrackFormat) }
             ?: return
-        val passthrough = format.sampleMimeType != androidx.media3.common.MimeTypes.AUDIO_RAW && runCatching {
-            androidx.media3.exoplayer.audio.AudioCapabilities
-                .getCapabilities(context, PLURX_MEDIA_AUDIO_ATTRIBUTES, null)
-                .isPassthroughPlaybackSupported(format, PLURX_MEDIA_AUDIO_ATTRIBUTES)
-        }.getOrDefault(false)
-        val kind = AudioPathKind.of(linearPcm = !passthrough)
+        val kind = passthroughEncoding(format)?.let(AudioPathKind::passthrough) ?: AudioPathKind.Decoded
         if (!tunneling.anticipates(player, kind, selectorTunneling = true)) return
         requestTunneling(player, false)
         reportTunnelingWithheld(kind, "selected")
     }
 
+    private fun passthroughEncoding(format: Format): Int? = runCatching {
+        androidx.media3.exoplayer.audio.AudioCapabilities
+            .getCapabilities(context, PLURX_MEDIA_AUDIO_ATTRIBUTES, null)
+            .getEncodingAndChannelConfigForPassthrough(format, PLURX_MEDIA_AUDIO_ATTRIBUTES)?.first
+    }.getOrNull()
+
     /** The track itself says what kind of sound it carries and whether it is tunnelled. */
     private fun noteSoundTrackOpened(config: AudioSink.AudioTrackConfig) {
-        val kind = AudioPathKind.of(androidx.media3.common.util.Util.isEncodingLinearPcm(config.encoding))
+        val kind = if (androidx.media3.common.util.Util.isEncodingLinearPcm(config.encoding)) AudioPathKind.Decoded
+            else AudioPathKind.passthrough(config.encoding)
         val request = tunneling.trackOpened(
             owner = player,
             kind = kind,
@@ -1645,7 +1647,8 @@ class Controller internal constructor(
                 else -> null
             }
             if (format != null) {
-                return AudioPathKind.of(format.sampleMimeType == androidx.media3.common.MimeTypes.AUDIO_RAW)
+                return if (format.sampleMimeType == androidx.media3.common.MimeTypes.AUDIO_RAW) AudioPathKind.Decoded
+                else passthroughEncoding(format)?.let(AudioPathKind::passthrough)
             }
             cause = cause?.cause
         }
@@ -2202,7 +2205,9 @@ class Controller internal constructor(
                 // Retrospective telemetry still records the final interruption
                 // duration, but recovery is owned by the open deadline below.
                 playbackTelemetry.sampleStall(establishedPlayback, observedAtMs)
-                tunneling.progress(player, tunnelingClockMs(), player.isPlaying)
+                val videoCounters = player.videoDecoderCounters
+                videoCounters?.ensureUpdated()
+                tunneling.progress(player, tunnelingClockMs(), player.isPlaying, videoCounters?.renderedOutputBufferCount)
                 val mediaPositionMs = realPosition()
                 val openStall = openStallTracker.sample(
                     playbackRequested = player.playWhenReady && audible() &&

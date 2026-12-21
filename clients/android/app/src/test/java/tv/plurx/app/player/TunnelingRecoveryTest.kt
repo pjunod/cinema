@@ -14,6 +14,8 @@ import org.junit.Test
  * mono track whose failed open Media3 reported once and never retried.
  */
 class TunnelingRecoveryTest {
+    private val dts = AudioPathKind.passthrough(androidx.media3.common.C.ENCODING_DTS)
+    private val eac3 = AudioPathKind.passthrough(androidx.media3.common.C.ENCODING_E_AC3)
     private val proved = mutableListOf<Pair<AudioPathKind, TunnelingEvidence>>()
     private var remembered = emptySet<AudioPathKind>()
     private val player = Any()
@@ -40,24 +42,25 @@ class TunnelingRecoveryTest {
         // The player says it is playing; the playhead stays at the start with
         // thirty seconds buffered. Media3's own "position advancing" callback
         // fires in this state, which is why it is not the evidence.
-        tunneling.progress(player, positionMs = 0, playing = true)
-        tunneling.progress(player, positionMs = 400, playing = true)
+        tunneling.progress(player, positionMs = 0, playing = true, renderedFrames = 12)
+        tunneling.progress(player, positionMs = 400, playing = true, renderedFrames = 12)
         assertEquals(AudioPathKind.Decoded, tunneling.blamesStall(player, true, 400, 30_000))
         tunneling.refuse(AudioPathKind.Decoded, TunnelingEvidence.Stall)
         tunneling.reopened(untunneledRetry = true)
         assertTrue(tunneling.refuses(AudioPathKind.Decoded))
-        assertFalse(tunneling.refuses(AudioPathKind.Passthrough))
+        assertFalse(tunneling.refuses(dts))
         // The reopened track is untunnelled; nothing more is asked of the selector.
         assertNull(tunneling.opened(AudioPathKind.Decoded, tunneled = false))
         assertNull(tunneling.blamesStall(player, false, 0, 30_000))
         // Opening is not proof, nor is a playhead short of a second, nor a paused one.
-        tunneling.progress(player, positionMs = 900, playing = true)
-        tunneling.progress(player, positionMs = 5_000, playing = false)
+        tunneling.progress(player, positionMs = 900, playing = true, renderedFrames = 12)
+        tunneling.progress(player, positionMs = 5_000, playing = false, renderedFrames = 12)
         assertTrue(proved.isEmpty())
-        tunneling.progress(player, positionMs = TUNNELED_START_PROGRESS_MS, playing = true)
+        tunneling.progress(player, positionMs = TUNNELED_START_PROGRESS_MS, playing = true, renderedFrames = 12)
+        tunneling.progress(player, positionMs = 2_000, playing = true, renderedFrames = 36)
         assertEquals(listOf(AudioPathKind.Decoded to TunnelingEvidence.Stall), proved)
         // Once.
-        tunneling.progress(player, positionMs = 9_000, playing = true)
+        tunneling.progress(player, positionMs = 9_000, playing = true, renderedFrames = 12)
         assertEquals(1, proved.size)
     }
 
@@ -71,7 +74,7 @@ class TunnelingRecoveryTest {
         failedAgain.abandonProof()
         failedAgain.reopened(untunneledRetry = false)
         failedAgain.opened(AudioPathKind.Decoded, tunneled = false)
-        failedAgain.progress(player, 60_000, playing = true)
+        failedAgain.progress(player, 60_000, playing = true, renderedFrames = 12)
         assertTrue(proved.isEmpty())
 
         // The viewer changes the sound track before the retry has played.
@@ -81,15 +84,15 @@ class TunnelingRecoveryTest {
         switched.reopened(untunneledRetry = true)
         switched.reopened(untunneledRetry = false)
         switched.opened(AudioPathKind.Decoded, tunneled = false)
-        switched.progress(player, 60_000, playing = true)
+        switched.progress(player, 60_000, playing = true, renderedFrames = 12)
         assertTrue(proved.isEmpty())
 
         // A retry that plays a different kind of sound than the one refused.
         val otherKind = recovery()
         otherKind.refuse(AudioPathKind.Decoded, TunnelingEvidence.SinkFailure)
         otherKind.reopened(untunneledRetry = true)
-        otherKind.opened(AudioPathKind.Passthrough, tunneled = false, withheld = false)
-        otherKind.progress(player, 60_000, playing = true)
+        otherKind.opened(dts, tunneled = false, withheld = false)
+        otherKind.progress(player, 60_000, playing = true, renderedFrames = 12)
         assertTrue(proved.isEmpty())
     }
 
@@ -98,7 +101,7 @@ class TunnelingRecoveryTest {
         val tunneling = recovery()
         // No sound track yet: the stream has not delivered one.
         assertNull(tunneling.blamesStall(player, true, 0, 30_000))
-        tunneling.opened(AudioPathKind.Passthrough, tunneled = true, at = 60_000)
+        tunneling.opened(dts, tunneled = true, at = 60_000)
         // Too little media in hand: the wait may be the network's.
         assertNull(tunneling.blamesStall(player, true, 60_000, 60_000 + TUNNELED_START_MEDIA_IN_HAND_MS - 1))
         // The playhead is a second past where the track opened.
@@ -107,18 +110,19 @@ class TunnelingRecoveryTest {
         assertNull(tunneling.blamesStall(player, false, 60_000, 90_000))
         // The track belongs to another player: a successor that has not served yet.
         assertNull(tunneling.blamesStall(Any(), true, 60_000, 90_000))
-        assertEquals(AudioPathKind.Passthrough, tunneling.blamesStall(player, true, 60_000, 90_000))
+        assertEquals(dts, tunneling.blamesStall(player, true, 60_000, 90_000))
         // Another player's playhead says nothing about this track.
-        tunneling.progress(Any(), 70_000, playing = true)
-        assertEquals(AudioPathKind.Passthrough, tunneling.blamesStall(player, true, 60_000, 90_000))
+        tunneling.progress(Any(), 70_000, playing = true, renderedFrames = 12)
+        assertEquals(dts, tunneling.blamesStall(player, true, 60_000, 90_000))
         // Once the tunnelled playhead moved, later stalls of this kind are
         // something else, including on the new track a seek or a reopen makes.
-        tunneling.progress(player, 61_000, playing = true)
+        tunneling.progress(player, 61_000, playing = true, renderedFrames = 12)
+        tunneling.progress(player, 62_000, playing = true, renderedFrames = 36)
         assertNull(tunneling.blamesStall(player, true, 61_000, 90_000))
         tunneling.reopened(untunneledRetry = false)
-        tunneling.opened(AudioPathKind.Passthrough, tunneled = true, at = 0)
+        tunneling.opened(dts, tunneled = true, at = 0)
         assertNull(tunneling.blamesStall(player, true, 0, 30_000))
-        assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, true, AudioPathKind.Passthrough))
+        assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, true, dts))
         assertTrue(proved.isEmpty())
     }
 
@@ -129,7 +133,7 @@ class TunnelingRecoveryTest {
         tunneling.opened(AudioPathKind.Decoded, tunneled = true, at = 600_000)
         tunneling.reopened(untunneledRetry = false)
         assertNull(tunneling.blamesStall(player, true, 0, 30_000))
-        tunneling.progress(player, 5_000, playing = true)
+        tunneling.progress(player, 5_000, playing = true, renderedFrames = 12)
         assertEquals(SinkBlame.Tunneled, tunneling.blamesSinkFailure(player, true, AudioPathKind.Decoded))
     }
 
@@ -142,16 +146,16 @@ class TunnelingRecoveryTest {
         // (mono on the box) is not made to fail first.
         assertTrue(tunneling.anticipates(player, AudioPathKind.Decoded, selectorTunneling = true))
         assertFalse(tunneling.anticipates(player, AudioPathKind.Decoded, selectorTunneling = false))
-        assertFalse(tunneling.anticipates(player, AudioPathKind.Passthrough, selectorTunneling = true))
+        assertFalse(tunneling.anticipates(player, dts, selectorTunneling = true))
         // When the track opens: passthrough is untouched; decoded sound that
         // was predicted wrongly and opened tunnelled is stopped.
-        assertNull(tunneling.opened(AudioPathKind.Passthrough, tunneled = true))
+        assertNull(tunneling.opened(dts, tunneled = true))
         assertEquals(false, tunneling.opened(AudioPathKind.Decoded, tunneled = true))
         assertNull(tunneling.opened(AudioPathKind.Decoded, tunneled = false))
         // The viewer switches to a passthrough track: tunnelling comes back,
         // but only on a player it was turned off on.
-        assertEquals(true, tunneling.opened(AudioPathKind.Passthrough, tunneled = false, withheld = true))
-        assertNull(tunneling.opened(AudioPathKind.Passthrough, tunneled = false, withheld = false))
+        assertEquals(true, tunneling.opened(dts, tunneled = false, withheld = true))
+        assertNull(tunneling.opened(dts, tunneled = false, withheld = false))
         assertTrue(proved.isEmpty())
         assertFalse(recovery().also { remembered = emptySet() }.refusesAny())
     }
@@ -164,10 +168,11 @@ class TunnelingRecoveryTest {
         assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, false, AudioPathKind.Decoded))
         // A failure that does not say what it carried is blamed while nothing has tunnelled.
         assertEquals(SinkBlame.Tunneled, tunneling.blamesSinkFailure(player, true, null))
-        tunneling.opened(AudioPathKind.Passthrough, tunneled = true)
-        tunneling.progress(player, 2_000, playing = true)
-        // Passthrough has tunnelled: its failures, and unexplained ones, are not tunnelling's.
-        assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, true, AudioPathKind.Passthrough))
+        tunneling.opened(dts, tunneled = true)
+        tunneling.progress(player, 2_000, playing = true, renderedFrames = 12)
+        tunneling.progress(player, 3_000, playing = true, renderedFrames = 36)
+        // This encoding has tunnelled, so its failures are not blamed on a failed tunnelled start.
+        assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, true, dts))
         assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, true, null))
         assertEquals(SinkBlame.Tunneled, tunneling.blamesSinkFailure(player, true, AudioPathKind.Decoded))
     }
@@ -177,22 +182,24 @@ class TunnelingRecoveryTest {
         val tunneling = recovery()
         tunneling.refuse(null, TunnelingEvidence.SinkFailure)
         tunneling.reopened(untunneledRetry = true)
-        assertTrue(AudioPathKind.entries.all(tunneling::refuses))
+        assertTrue(listOf(AudioPathKind.Decoded, dts, eac3).all(tunneling::refuses))
         tunneling.opened(AudioPathKind.Decoded, tunneled = false)
-        tunneling.progress(player, 5_000, playing = true)
+        tunneling.progress(player, 5_000, playing = true, renderedFrames = 12)
         assertTrue(proved.isEmpty())
     }
 
     @Test
     fun memoryIsPerSystemBuildAndAFailureMustBeCuredTwice() {
         val build = "vendor/box/box:14/UP1A/1:userdebug/test-keys"
-        val stored = mapOf(AudioPathKind.Decoded to build)
-        assertEquals(setOf(AudioPathKind.Decoded), TunnelingMemory.refusedOn(build, stored::get))
+        val stored = mapOf("tunneling-refused:decoded:9" to build, "tunneling-refused:${dts.wire}:9" to build,
+            "tunneling-refused:${eac3.wire}:8" to build)
+        assertEquals(setOf(AudioPathKind.Decoded, dts), TunnelingMemory.refusedOn(build, "9", stored))
+        assertEquals(setOf(eac3), TunnelingMemory.refusedOn(build, "8", stored))
         // A system update may have repaired it: try tunnelling again.
         assertEquals(emptySet<AudioPathKind>(),
-            TunnelingMemory.refusedOn("vendor/box/box:14/UP1A/2:userdebug/test-keys", stored::get))
-        assertEquals(emptySet<AudioPathKind>(), TunnelingMemory.refusedOn("", stored::get))
-        assertEquals(emptySet<AudioPathKind>(), TunnelingMemory.refusedOn(null, stored::get))
+            TunnelingMemory.refusedOn("vendor/box/box:14/UP1A/2:userdebug/test-keys", "9", stored))
+        assertEquals(emptySet<AudioPathKind>(), TunnelingMemory.refusedOn("", "9", stored))
+        assertEquals(emptySet<AudioPathKind>(), TunnelingMemory.refusedOn(null, "9", stored))
         // One cured failure, a frozen clock or a track that would not open,
         // can be a passing fault that any reopen cures. It takes a second.
         assertFalse(TunnelingMemory.remembersAfter(suspectedBefore = false))
@@ -269,31 +276,46 @@ class TunnelingRecoveryTest {
         remembered = emptySet()
         assertNull(tunneling.opened(AudioPathKind.Decoded, tunneled = false))
         // Another kind of sound is another matter.
-        assertEquals(true, tunneling.opened(AudioPathKind.Passthrough, tunneled = false, withheld = true))
+        assertEquals(true, tunneling.opened(dts, tunneled = false, withheld = true))
         // A kind this playback refused itself is held the same way.
         val refusedHere = recovery()
         refusedHere.refuse(AudioPathKind.Decoded, TunnelingEvidence.Stall)
         refusedHere.reopened(untunneledRetry = true)
         assertNull(refusedHere.opened(AudioPathKind.Decoded, tunneled = false))
-        assertEquals(true, refusedHere.opened(AudioPathKind.Passthrough, tunneled = false, withheld = true))
+        assertEquals(true, refusedHere.opened(dts, tunneled = false, withheld = true))
     }
 
     @Test
     fun aTunnelledStartThatPlaysIsReportedOnceSoAnEarlierSuspicionCanBeDropped() {
         val tunneling = recovery()
-        tunneling.opened(AudioPathKind.Passthrough, tunneled = true)
-        tunneling.progress(player, 500, playing = true)
+        tunneling.opened(dts, tunneled = true)
+        tunneling.progress(player, 500, playing = true, renderedFrames = 12)
         assertTrue(worked.isEmpty())
-        tunneling.progress(player, 1_500, playing = true)
+        tunneling.progress(player, 1_500, playing = true, renderedFrames = 12)
+        tunneling.progress(player, 2_500, playing = true, renderedFrames = 36)
         tunneling.reopened(untunneledRetry = false)
-        tunneling.opened(AudioPathKind.Passthrough, tunneled = true)
-        tunneling.progress(player, 5_000, playing = true)
-        assertEquals(listOf(AudioPathKind.Passthrough), worked)
+        tunneling.opened(dts, tunneled = true)
+        tunneling.progress(player, 5_000, playing = true, renderedFrames = 12)
+        assertEquals(listOf(dts), worked)
         // An untunnelled track playing says nothing about tunnelling.
         tunneling.reopened(untunneledRetry = false)
         tunneling.opened(AudioPathKind.Decoded, tunneled = false)
-        tunneling.progress(player, 9_000, playing = true)
-        assertEquals(listOf(AudioPathKind.Passthrough), worked)
+        tunneling.progress(player, 9_000, playing = true, renderedFrames = 12)
+        assertEquals(listOf(dts), worked)
+    }
+
+    @Test
+    fun anAdvancingPlayheadWithAStaticPictureDoesNotProveTunnellingWorks() {
+        val tunneling = recovery()
+        tunneling.opened(dts, tunneled = true)
+        tunneling.progress(player, 1_000, playing = true, renderedFrames = 12)
+        tunneling.progress(player, 5_000, playing = true, renderedFrames = 12)
+        assertTrue(worked.isEmpty())
+        assertEquals(SinkBlame.Tunneled, tunneling.blamesSinkFailure(player, true, dts))
+        tunneling.progress(player, 6_000, playing = true, renderedFrames = 36)
+        assertEquals(listOf(dts), worked)
+        assertEquals(SinkBlame.None, tunneling.blamesSinkFailure(player, true, dts))
+        assertEquals(SinkBlame.Tunneled, tunneling.blamesSinkFailure(player, true, eac3))
     }
 
     @Test
