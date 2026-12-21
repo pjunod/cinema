@@ -340,6 +340,9 @@ def budget_module() -> Any:
     loader = importlib.machinery.SourceFileLoader("validate_docker_startup_budget", str(path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
+    # dataclasses resolve the budget's string annotations through
+    # sys.modules (Python 3.14 fails on an unregistered module).
+    sys.modules[module.__name__] = module
     loader.exec_module(module)
     return module
 

@@ -155,6 +155,59 @@ const HDR10PLUS_FRAME_PURPOSE: &str = "catalogue HDR10+ re-probe of titles catal
 /// Frame reads one tick of that walk may start: each opens and decodes media.
 const HDR10PLUS_FRAME_READS_PER_TICK: usize = 16;
 
+/// The Activity purpose of the authored-HDR10+ walk's frame reads.
+const HDR10PLUS_AUTHORED_PURPOSE: &str =
+    "catalogue HDR10+ check of Dolby Vision titles with an HDR10 base";
+
+/// Frame reads one tick of that walk may start: each opens and decodes media.
+const HDR10PLUS_AUTHORED_READS_PER_TICK: usize = 16;
+
+/// Candidate pages one tick of that walk reads past titles it cannot read.
+const HDR10PLUS_AUTHORED_PAGES_PER_TICK: usize = 8;
+
+/// How long this node leaves a title whose first frame it could not read.
+const HDR10PLUS_AUTHORED_BACK_OFF: Duration = Duration::from_secs(3600);
+
+/// A title version the authored-HDR10+ check holds back: its id and the
+/// size and mtime it was read at, so a replaced file is read again at once.
+type AuthoredVersion = (i64, i64, i64);
+
+fn hdr10plus_authored_back_offs() -> &'static std::sync::Mutex<HashMap<AuthoredVersion, Instant>> {
+    static BACK_OFFS: OnceLock<std::sync::Mutex<HashMap<AuthoredVersion, Instant>>> =
+        OnceLock::new();
+    BACK_OFFS.get_or_init(Default::default)
+}
+
+fn authored_version(candidate: &plurx_core::store::MissingVideoCodecTag) -> AuthoredVersion {
+    (candidate.id, candidate.size, candidate.mtime)
+}
+
+/// Hold a title back from the authored-HDR10+ check on this node.
+fn hdr10plus_authored_back_off(version: AuthoredVersion) {
+    let mut held = hdr10plus_authored_back_offs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    held.retain(|_, until| *until > now);
+    held.insert(version, now + HDR10PLUS_AUTHORED_BACK_OFF);
+}
+
+fn hdr10plus_authored_backing_off(version: AuthoredVersion) -> bool {
+    hdr10plus_authored_back_offs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&version)
+        .is_some_and(|until| *until > Instant::now())
+}
+
+/// Where this node's next authored-HDR10+ tick resumes listing candidates.
+/// Node-local and advisory: the store's candidate query is the truth, and a
+/// tick that reaches the end starts over from the first id.
+pub(crate) fn hdr10plus_authored_cursor() -> &'static std::sync::atomic::AtomicI64 {
+    static CURSOR: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    &CURSOR
+}
+
 /// The Activity purpose of the Dolby Vision packet-sample walk's reads.
 const DV_PACKET_SAMPLE_PURPOSE: &str = "catalogue Dolby Vision re-probe of record-less HEVC titles";
 
@@ -5881,6 +5934,10 @@ impl JobManager {
         }
         {
             let state = Arc::clone(self);
+            tokio::spawn(async move { state.observe_hdr10plus_authored().await });
+        }
+        {
+            let state = Arc::clone(self);
             tokio::spawn(async move { state.backfill_dv_packet_sample().await });
         }
         Ok(())
@@ -7280,6 +7337,161 @@ impl JobManager {
             cursor = walked,
             "unsignalled-transfer re-probe: read first frames"
         );
+    }
+
+    async fn observe_hdr10plus_authored(self: Arc<Self>) {
+        self.observe_hdr10plus_authored_with(|path| async move {
+            plurx_core::scan::probe::first_frame_document(&path, HDR10PLUS_AUTHORED_PURPOSE).await
+        })
+        .await;
+    }
+
+    /// Record whether each Dolby Vision title with an HDR10 base carries
+    /// HDR10+ of its own, from the scanner's bounded first-frame read.
+    ///
+    /// A Dolby Vision file is labelled by its Dolby Vision record, so the
+    /// scan's HDR10+ relabel never reaches a hybrid: without this its HDR10
+    /// copies reported no HDR10+, its re-encodes dropped it, and generation
+    /// wrote plurx's own messages over it. Generation waits for this
+    /// observation (`hdr10plus_generated::CANDIDATES`), so every title is
+    /// checked before it could be scanned.
+    ///
+    /// One cluster lease (`catalogue:hdr10plus-authored`), at most
+    /// [`HDR10PLUS_AUTHORED_READS_PER_TICK`] reads and
+    /// [`HDR10PLUS_GENERATION_PAGES_PER_TICK`] pages a tick. The store's
+    /// candidate query skips every title observed for its current identity,
+    /// so no completion stamp is kept; a replaced file is a candidate again.
+    /// A title this node cannot read (changed and not yet rescanned, an
+    /// offline root, a read that fails or decodes no frame) records nothing
+    /// and is paged past, held back on this node for
+    /// [`HDR10PLUS_AUTHORED_BACK_OFF`] when the read itself gave no answer.
+    /// Each tick resumes where the last one stopped
+    /// ([`hdr10plus_authored_cursor`]) and wraps at the end, so any number
+    /// of unreadable titles only slows the titles behind them.
+    async fn observe_hdr10plus_authored_with<F, Fut>(&self, read_frame: F)
+    where
+        F: Fn(PathBuf) -> Fut,
+        Fut: std::future::Future<Output = Result<serde_json::Value, plurx_core::error::ProbeError>>,
+    {
+        const PAGE: i64 = 64;
+        let lease = match self
+            .acquire_job("catalogue:hdr10plus-authored".to_owned())
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "authored HDR10+ lease failed");
+                return;
+            }
+        };
+        let lost = lease.loss_token();
+        let cursor = hdr10plus_authored_cursor();
+        let start = cursor.load(std::sync::atomic::Ordering::Relaxed);
+        let mut after = start;
+        let mut wrapped = start == 0;
+        let mut reads = 0usize;
+        let (mut authored, mut plain, mut skipped) = (0usize, 0usize, 0usize);
+        // Pages past titles this tick cannot read, within a bounded tick.
+        'pages: for _ in 0..HDR10PLUS_AUTHORED_PAGES_PER_TICK {
+            let candidates = match self.store.hdr10plus_authored_candidates(after, PAGE).await {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    tracing::warn!(%error, "listing titles for the authored HDR10+ check");
+                    break;
+                }
+            };
+            if candidates.is_empty() {
+                after = 0;
+                if wrapped {
+                    break;
+                }
+                wrapped = true;
+                continue;
+            }
+            for candidate in candidates {
+                if lost.is_cancelled() || reads >= HDR10PLUS_AUTHORED_READS_PER_TICK {
+                    break 'pages;
+                }
+                // Back past the start after wrapping: every title was offered.
+                if wrapped && start > 0 && candidate.id > start {
+                    after = start;
+                    break 'pages;
+                }
+                after = candidate.id;
+                if hdr10plus_authored_backing_off(authored_version(&candidate)) {
+                    skipped += 1;
+                    continue;
+                }
+                let path = PathBuf::from(&candidate.path);
+                match scan::file_stat(&path).await {
+                    Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
+                    // Changed or unreachable: the next library scan settles it.
+                    _ => {
+                        skipped += 1;
+                        continue;
+                    }
+                }
+                reads += 1;
+                let carries = match read_frame(path).await {
+                    Ok(frame) => {
+                        match plurx_core::scan::probe::first_frame_carries_hdr10plus(&frame) {
+                            Some(carries) => carries,
+                            // A clean exit with no decoded frame is no answer:
+                            // recording "none" would let generation over it.
+                            None => {
+                                tracing::warn!(
+                                file_id = candidate.id,
+                                "authored HDR10+ check: no frame was decoded; holding the title back"
+                            );
+                                hdr10plus_authored_back_off(authored_version(&candidate));
+                                skipped += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            file_id = candidate.id,
+                            %error,
+                            verdict = error.is_file_verdict(),
+                            "authored HDR10+ check: the first frame could not be read; holding the title back"
+                        );
+                        hdr10plus_authored_back_off(authored_version(&candidate));
+                        skipped += 1;
+                        continue;
+                    }
+                };
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |at| at.as_millis() as i64);
+                match self
+                    .store
+                    .put_hdr10plus_authored(&candidate, carries, now)
+                    .await
+                {
+                    Ok(true) if carries => {
+                        authored += 1;
+                        tracing::info!(
+                            file_id = candidate.id,
+                            "authored HDR10+ check: the HDR10 base carries ST 2094-40 of its own"
+                        );
+                    }
+                    Ok(true) => plain += 1,
+                    // Rescanned since it was listed: the next pass reads it.
+                    Ok(false) => skipped += 1,
+                    Err(error) => {
+                        tracing::warn!(%error, file_id = candidate.id, "recording an authored HDR10+ check");
+                        break 'pages;
+                    }
+                }
+            }
+        }
+        cursor.store(after, std::sync::atomic::Ordering::Relaxed);
+        let _ = lease.release().await;
+        if authored + plain + skipped > 0 {
+            tracing::info!(authored, plain, skipped, "authored HDR10+ check: tick");
+        }
     }
 
     /// Ask the first frame of every title catalogued plain HDR10 (HEVC or
@@ -9689,11 +9901,21 @@ impl JobManager {
                 });
             }
         };
-        if !matches!(census, crate::hevc_census::IndexCensus::Ready) {
-            return Err(AnalysisResolutionError::Retry {
-                code: "hevc_census_pending",
-                charge_attempt: matches!(census, crate::hevc_census::IndexCensus::Failed),
-            });
+        match census {
+            crate::hevc_census::IndexCensus::Ready => {}
+            // Another owner is measuring this revision: a wait, not an attempt.
+            crate::hevc_census::IndexCensus::Deferred => {
+                return Err(AnalysisResolutionError::Retry {
+                    code: "hevc_census_pending",
+                    charge_attempt: false,
+                });
+            }
+            crate::hevc_census::IndexCensus::Failed(cause) => {
+                return Err(AnalysisResolutionError::Retry {
+                    code: cause.code(),
+                    charge_attempt: true,
+                });
+            }
         }
         if request.video_identity == HEVC_CENSUS_ANALYSIS_IDENTITY
             && request.target_node_id != node_id

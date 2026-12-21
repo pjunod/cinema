@@ -70,10 +70,14 @@ services:
         # Which daemon to build. Standalone is SQLite-only; cluster compiles in
         # cluster support. `make docker-up` asks scripts/plurxd-variant, which
         # picks cluster only for a configured cluster or existing cluster
-        # storage. Set PLURXD_VARIANT in .env to choose yourself; a bare
-        # `docker compose up --build` without it builds standalone, and a
-        # standalone daemon given cluster configuration refuses to start.
-        PLURXD_VARIANT: ${PLURXD_VARIANT:-standalone}
+        # storage. Set PLURXD_VARIANT in .env to choose yourself. Unset stays
+        # empty here: scripts/plurxd-variant reads this resolved argument as an
+        # explicit choice, so a `standalone` default would override detection
+        # and build every cluster member standalone (2026-12-20: two voters).
+        # The Dockerfile builds standalone for an empty value, so a bare
+        # `docker compose up --build` without it still builds standalone, and
+        # a standalone daemon given cluster configuration refuses to start.
+        PLURXD_VARIANT: ${PLURXD_VARIANT:-}
     image: ${PLURX_IMAGE:-plurx/plurxd:latest}
     container_name: plurxd
     # On a Raft voter plurxd must not be starved by another container

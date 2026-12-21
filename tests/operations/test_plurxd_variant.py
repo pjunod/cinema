@@ -7,6 +7,7 @@ from pathlib import Path
 import plistlib
 import re
 import runpy
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -46,6 +47,16 @@ class PlurxdVariantTests(unittest.TestCase):
         path = self.root / "plurx.toml"
         path.write_text(text)
         return path
+
+    def test_the_startup_budget_is_registered_before_it_runs(self):
+        # Python 3.14's dataclasses look up sys.modules[cls.__module__] for the
+        # budget's string annotations; an unregistered load broke docker-up.
+        sys.modules.pop("validate_docker_startup_budget", None)
+        try:
+            budget = VARIANT["budget_module"]()
+            self.assertIs(sys.modules.get("validate_docker_startup_budget"), budget)
+        finally:
+            sys.modules.pop("validate_docker_startup_budget", None)
 
     def test_a_fresh_installation_builds_standalone(self):
         self.assertEqual(native(default_data_dir=str(self.root / "missing"))[0], "standalone")
@@ -145,6 +156,29 @@ class PlurxdVariantTests(unittest.TestCase):
         self.assertEqual(self.compose(resolved), "standalone")
         fresh = self.compose_document(data=self.data("fresh"))
         self.assertEqual(self.compose(fresh, {"PLURXD_VARIANT": "cluster"}), "cluster")
+
+    def test_the_shipped_compose_default_does_not_override_detection(self):
+        # deploy/docker-compose.yml resolves PLURXD_VARIANT into a build argument,
+        # which this script reads as the operator's choice. A non-empty default
+        # there built every cluster member standalone; they then refused to start.
+        compose_file = (ROOT / "deploy" / "docker-compose.yml").read_text()
+        match = re.search(r"^\s*PLURXD_VARIANT:\s*\$\{PLURXD_VARIANT:-([^}]*)\}\s*$", compose_file, re.MULTILINE)
+        self.assertIsNotNone(match, "deploy/docker-compose.yml no longer passes PLURXD_VARIANT")
+        unset = match.group(1)
+        # The Dockerfile accepts only these; `auto` would detect here and then
+        # fail a bare `docker compose up --build`.
+        self.assertIn(unset, ("", "standalone", "cluster"))
+        voter = self.compose_document(data=self.data("voter", "cluster"), args={"PLURXD_VARIANT": unset})
+        self.assertEqual(self.compose(voter), "cluster")
+        fresh = self.compose_document(data=self.data("fresh"), args={"PLURXD_VARIANT": unset})
+        self.assertEqual(self.compose(fresh), "standalone")
+
+    def test_the_image_builds_standalone_for_an_empty_variant(self):
+        # The empty Compose default must still build and label a standalone image.
+        dockerfile = (ROOT / "Dockerfile").read_text()
+        self.assertIn('case "${PLURXD_VARIANT:-standalone}" in', dockerfile)
+        self.assertIn('LABEL tv.plurx.plurxd-variant="${PLURXD_VARIANT:-standalone}"', dockerfile)
+        self.assertNotIn('LABEL tv.plurx.plurxd-variant="${PLURXD_VARIANT}"', dockerfile)
 
     def test_compose_fails_closed_when_the_data_directory_is_opaque(self):
         document = {"services": {"plurxd": {

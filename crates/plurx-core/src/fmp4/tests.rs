@@ -4829,6 +4829,7 @@ fn the_pipe_declares_the_same_tracks_as_the_hls_muxer() {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(1_000_000),
         audio_streams: vec![],
         subtitle_streams: vec![],
@@ -4938,6 +4939,7 @@ fn encoded_vod_restarts_keep_init_identity_across_chapters() {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(1_000_000),
         audio_streams: vec![AudioStream {
             index: 0,

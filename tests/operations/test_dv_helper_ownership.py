@@ -62,10 +62,10 @@ class DvHelperOwnershipTests(unittest.TestCase):
         # A context copy: no --from, so the helper sources are this checkout's.
         self.assertIn("COPY tools/dv_processing /build-inputs/dv_processing", helpers)
         build = [line for line in helpers if line.startswith("RUN ")]
-        # The bundle build, then the active-area, libdovi unknown-level,
-        # scanner segment-endpoint, refit pairing-exit and base-renderer
-        # controls.
-        self.assertEqual(len(build), 6)
+        # The bundle build, then the active-area, closed-form golden,
+        # libdovi unknown-level, scanner segment-endpoint, refit pairing-exit
+        # and base-renderer controls.
+        self.assertEqual(len(build), 7)
         pairing = next(line for line in build if "test_refit_pairing_exit.py" in line)
         self.assertIn("LD_LIBRARY_PATH=/opt/dv-bundle/lib", pairing)
         self.assertIn("--helper /opt/dv-bundle/bin/segment_decode_render", pairing)
@@ -172,6 +172,31 @@ class DvHelperOwnershipTests(unittest.TestCase):
             self.assertIn(f"  RUN({case});", source)
             self.assertIn(case, wrapper)
         self.assertIn("test_l5_cm29_crop_domain_excludes_adversarial_bars", cases)
+
+    def test_application_build_runs_the_dv_dm_golden_control(self):
+        """test_dv_dm pins the closed-form model's outputs. Outside the image
+        build nothing ran it, so two model changes (3185bac989, db36550fe3)
+        moved its goldens unseen; the image build now fails instead."""
+        helpers = instructions(stage(DOCKERFILE.read_text(encoding="utf-8"), "dv-processing-helpers"))
+        control = [line for line in helpers if "test_dv_dm" in line]
+        self.assertEqual(len(control), 1)
+        run = control[0]
+        self.assertTrue(run.startswith("RUN "))
+        self.assertGreater(helpers.index(run), helpers.index(
+            next(line for line in helpers if "build-bundle.sh /opt/dv-dependencies" in line)))
+        self.assertIn("-Wall -Wextra -Werror", run)
+        self.assertIn("/build-inputs/dv_processing/controls/test_dv_dm.c /opt/dv-dependencies/lib/libdovi.a", run)
+        self.assertIn("-o /build-inputs/test_dv_dm", run)
+        # Executed last, on the committed tags: its status is the step's.
+        self.assertTrue(run.rstrip().endswith(
+            "/build-inputs/test_dv_dm /build-inputs/dv_processing/controls/tags"))
+        self.assertNotIn("NDEBUG", run)
+        self.assertNotIn("||", run)
+        self.assertNotIn(";", run)
+        # The goldens fail the control at the tolerance they were pinned with.
+        source = (ROOT / "tools/dv_processing/controls/test_dv_dm.c").read_text(encoding="utf-8")
+        self.assertIn("if (fabs(got[c] - golden[k].g[c]) > 2e-6) bad = 1;", source)
+        self.assertIn('if (bad) { fprintf(stderr, "golden values moved\\n"); return 1; }', source)
 
     def test_application_build_runs_the_scanner_segment_endpoint_controls(self):
         helpers = instructions(stage(DOCKERFILE.read_text(encoding="utf-8"), "dv-processing-helpers"))

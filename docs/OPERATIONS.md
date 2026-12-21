@@ -373,8 +373,9 @@ needs a qualification receipt, or `ci.yml`) can reach
 or image build, as P-01 option (a) requires. The `ci.yml` job waits for
 the full validation fan-out (the qualified-main job checks a qualification receipt instead), builds once on an X64 runner, verifies the
 immutable registry copy, and only then moves the fleet tag. It publishes
-`sha-<12hex>` for rollback and `main` for the newest manually qualified
-tree. A dispatch on another branch and a `v*` tag cannot reach this job.
+`sha-<12hex>` for rollback and `main` for the newest merge of a qualified
+effort head (the clean merge into the `main` it landed on; the qualified
+tree itself when `main` had not moved). A dispatch on another branch and a `v*` tag cannot reach this job.
 Versioned releases own `latest`; fleet images never overwrite that alias.
 The 2026-09-29 trigger decision and its first-tag limits are recorded in
 [LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md](ci/LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md)

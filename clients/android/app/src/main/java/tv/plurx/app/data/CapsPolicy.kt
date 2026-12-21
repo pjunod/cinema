@@ -120,7 +120,38 @@ data class ClientInfo(
     val kind: String,
     val build: String,
     val ua: String,
+    /** The system-on-chip ([socName]); left off the wire when unknown. */
+    val soc: String = "",
 )
+
+/**
+ * The document a shared-play request carries: this one without the fields a
+ * server may not know yet.
+ *
+ * A shared start is relayed as the client wrote it to the Source server,
+ * which may be older than the viewer's own and belong to someone else. Both
+ * servers close every field of the request against their own types, so one
+ * field either does not know fails the start. The chip name is diagnostic
+ * only and is left out here; on every other request an older server ignores
+ * it.
+ */
+internal fun DeviceCaps.forSharedPlay(): DeviceCaps =
+    if (client.soc.isEmpty()) this else copy(client = client.copy(soc = ""))
+
+/**
+ * The system-on-chip as the platform names it, for the device list and logs:
+ * "Amlogic S905X5", or empty when the platform does not say.
+ *
+ * It is reported, never consulted. Every ability this client claims comes
+ * from asking the decoders, the display and the audio route; a chip name
+ * would make a second, staler source of the same facts.
+ */
+internal fun socName(manufacturer: String?, model: String?): String =
+    listOfNotNull(manufacturer, model)
+        .map { it.trim() }
+        .filter { it.isNotEmpty() && !it.equals("unknown", ignoreCase = true) }
+        .joinToString(" ")
+        .take(64)
 
 @Serializable
 data class VideoEntry(
@@ -589,24 +620,101 @@ internal fun dolbyVisionCaps(profiles: List<Int>, displaySupportsDolbyVision: Bo
 internal fun capabilityDiagnostics(
     version: String,
     hdrTypes: Set<Int>,
-    decoderNames: List<String>,
-    rawProfiles: List<Int>,
+    decoders: List<DolbyVisionDecoderFacts>,
     claimedProfiles: List<Int>,
 ): Map<String, String> {
+    val rawProfiles = decoders.flatMap { it.levels.keys }.distinct()
     val status = when {
         HdrType.DOLBY_VISION !in hdrTypes -> "display-no-dv"
-        decoderNames.isEmpty() -> "decoder-missing"
+        decoders.isEmpty() -> "decoder-missing"
         rawProfiles.isEmpty() -> "decoder-no-profiles"
         claimedProfiles.isEmpty() -> "unsupported-profiles"
         else -> "ready"
     }
+    // Whole decoders only: `dvlevels` is read by position against
+    // `dvdecoders`, so a value cut mid-entry would describe the wrong decoder.
+    val reported = decodersWithinDiagnosticLimit(decoders)
     return mapOf(
         "capver" to version,
         "hdrtypes" to hdrTypes.sorted().joinToString(","),
-        "dvdecoders" to decoderNames.joinToString(",").take(512),
+        "dvdecoders" to reported.joinToString(",") { it.name },
         "dvraw" to rawProfiles.sorted().joinToString(","),
+        "dvlevels" to dolbyVisionLevelsValue(reported),
         "dvstatus" to status,
     )
+}
+
+/**
+ * The query of a capabilities-document decision. The abilities are the body;
+ * the probe evidence has no place in that document, and left off the query it
+ * reached the server only on the fallback an old server forces, so the log
+ * line that exists to explain a device's claim stayed empty.
+ */
+internal fun decisionDocumentQuery(
+    request: Map<String, String>,
+    diagnostics: Map<String, String>,
+): Map<String, String> = diagnostics.filterValues(String::isNotEmpty) + request
+
+/**
+ * What one Dolby Vision decoder says about itself: the highest level it lists
+ * for each profile, and whether it can be driven tunnelled. Kept per decoder
+ * because a device can carry several (HEVC, AVC and AV1 based) with different
+ * ceilings, and a list flattened across them describes none of them.
+ *
+ * [levels] maps `CodecProfileLevel` profile constants to level constants, both
+ * as the platform spells them; the levels are ordered, so the largest is the
+ * ceiling.
+ */
+internal data class DolbyVisionDecoderFacts(
+    val name: String,
+    val levels: Map<Int, Int>,
+    val tunneling: Boolean,
+)
+
+/** One raw decoder-selector row: name, its (profile, level) pairs, tunnelling. */
+internal data class DolbyVisionDecoderRow(
+    val name: String,
+    val profileLevels: List<Pair<Int, Int>>,
+    val tunneling: Boolean,
+)
+
+/**
+ * One entry per decoder name, in the selector's preference order. Media3 can
+ * return a component more than once (an alias, a fallback MIME); those rows
+ * describe the same hardware, so they merge instead of repeating.
+ */
+internal fun dolbyVisionDecoderFacts(rows: List<DolbyVisionDecoderRow>): List<DolbyVisionDecoderFacts> =
+    rows.groupBy { it.name }.map { (name, same) ->
+        DolbyVisionDecoderFacts(
+            name = name,
+            levels = same.flatMap { it.profileLevels }
+                .groupBy({ it.first }, { it.second })
+                .mapValues { (_, levels) -> levels.max() }
+                .toSortedMap(),
+            tunneling = same.any { it.tunneling },
+        )
+    }
+
+/** The longest value every client's file-context check admits for a diagnostic. */
+internal const val DIAGNOSTIC_VALUE_LIMIT = 256
+
+private fun dolbyVisionLevelsValue(decoders: List<DolbyVisionDecoderFacts>): String =
+    decoders.joinToString(";") { decoder ->
+        decoder.levels.entries.joinToString(",") { (profile, level) -> "$profile:$level" } +
+            if (decoder.tunneling) "|t" else ""
+    }
+
+private fun decodersWithinDiagnosticLimit(decoders: List<DolbyVisionDecoderFacts>): List<DolbyVisionDecoderFacts> {
+    var kept = decoders
+    while (
+        kept.isNotEmpty() && (
+            kept.joinToString(",") { it.name }.length > DIAGNOSTIC_VALUE_LIMIT ||
+                dolbyVisionLevelsValue(kept).length > DIAGNOSTIC_VALUE_LIMIT
+            )
+    ) {
+        kept = kept.dropLast(1)
+    }
+    return kept
 }
 
 internal const val DIRECT_PLAY_CONTAINERS =
