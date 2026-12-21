@@ -316,6 +316,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                 }
                 WriterEvent::Copy(Err(_)) => break,
             };
+            mark.stages.begin();
             match req {
                 WriterRequest::Query(query) => match query {
                     Query::Execute(q) => {
@@ -326,6 +327,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                         }
 
                         let res = {
+                            let started = Instant::now();
                             let mut stmt = match conn.prepare_cached(q.sql.as_ref()) {
                                 Ok(stmt) => stmt,
                                 Err(err) => {
@@ -341,6 +343,8 @@ CREATE TABLE IF NOT EXISTS _metadata
                                     continue;
                                 }
                             };
+
+                            let started = mark.stages.prepared(started, &stmt);
 
                             #[cfg(debug_assertions)]
                             check_stmt_params_count(&stmt, &q.params, &q.sql);
@@ -374,7 +378,9 @@ CREATE TABLE IF NOT EXISTS _metadata
                                 continue;
                             }
 
-                            stmt.raw_execute().map_err(Error::from)
+                            let res = stmt.raw_execute().map_err(Error::from);
+                            mark.stages.executed(started, &stmt);
+                            res
                         };
 
                         publish_then_send(
@@ -395,6 +401,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                         }
 
                         let res = {
+                            let started = Instant::now();
                             let mut stmt = match conn.prepare_cached(q.sql.as_ref()) {
                                 Ok(stmt) => stmt,
                                 Err(err) => {
@@ -410,6 +417,8 @@ CREATE TABLE IF NOT EXISTS _metadata
                                     continue;
                                 }
                             };
+
+                            let started = mark.stages.prepared(started, &stmt);
 
                             #[cfg(debug_assertions)]
                             check_stmt_params_count(&stmt, &q.params, &q.sql);
@@ -475,6 +484,9 @@ CREATE TABLE IF NOT EXISTS _metadata
                                 }
                             }
 
+                            drop(rows);
+                            mark.stages.executed(started, &stmt);
+
                             Ok(res)
                         };
 
@@ -530,6 +542,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                             let exact_layout_guard =
                                 is_exact_source_layout_guard(stmt_index, sql.as_ref(), &params);
 
+                            let started = Instant::now();
                             let mut stmt = match txn.prepare_cached(sql.as_ref()) {
                                 Ok(stmt) => stmt,
                                 Err(err) => {
@@ -539,6 +552,8 @@ CREATE TABLE IF NOT EXISTS _metadata
                                     break;
                                 }
                             };
+
+                            let started = mark.stages.prepared(started, &stmt);
 
                             #[cfg(debug_assertions)]
                             check_stmt_params_count(&stmt, &params, &sql);
@@ -632,6 +647,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                                     }
                                 }
                             };
+                            mark.stages.executed(started, &stmt);
                         }
 
                         if let Some(err) = query_err {
@@ -1054,7 +1070,10 @@ CREATE TABLE IF NOT EXISTS _metadata
         // SQLite (including its final checkpoint), then disconnect requests.
         // A failed close drops the ACK so retained startup stays failclosed.
         if let Err((conn, error)) = conn.close() {
-            error!(?error, "SQL writer connection close failed; no shutdown ACK");
+            error!(
+                ?error,
+                "SQL writer connection close failed; no shutdown ACK"
+            );
             drop(conn);
             return;
         }
