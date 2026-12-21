@@ -231,11 +231,11 @@ fn remove_tree(path: &PathBuf, owner: u32) -> Result<bool> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn installation(scratch: &Path) -> InstallationV1 {
+    pub(crate) fn installation(scratch: &Path) -> InstallationV1 {
         let uid = crate::installation::native_uid();
         let data = scratch.join("data");
         let runtime = data.join("runtime");

@@ -323,7 +323,7 @@ fn wait_bound_ready(
             ),
         };
         if Instant::now() >= until {
-            return Err(Error::new(ErrorCode::RecoveryRequired, detail));
+            return Err(supervisor::explain_failed_start(i, detail));
         }
         std::thread::sleep(Duration::from_millis(250));
     }

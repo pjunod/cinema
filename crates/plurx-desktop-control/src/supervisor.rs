@@ -15,6 +15,7 @@ use std::{
 
 pub const SYSTEMCTL: &str = "/usr/bin/systemctl";
 pub const LAUNCHCTL: &str = "/bin/launchctl";
+const FAILED_START_LOG_LINES: usize = 40;
 #[derive(Debug, Clone)]
 pub struct Observation {
     pub state: ServiceState,
@@ -560,6 +561,63 @@ pub fn set_startup(i: &InstallationV1, enabled: bool) -> Result<Observation> {
     }
     Ok(after)
 }
+/// What launchd says about a job, from `launchctl print` (its first, outermost
+/// value of each key; nested endpoints repeat `state`).
+fn launchd_summary(code: i32, text: &str) -> String {
+    if code == 113 {
+        return "launchd has no such job loaded".into();
+    }
+    if code != 0 {
+        return format!("launchctl print failed (exit {code})");
+    }
+    let known: Vec<String> = [
+        "state",
+        "pid",
+        "runs",
+        "last exit code",
+        "last terminating signal",
+    ]
+    .iter()
+    .filter_map(|key| {
+        text.lines()
+            .filter_map(|line| line.trim().split_once(" = "))
+            .find(|(name, _)| name == key)
+            .map(|(name, value)| format!("{name} = {value}"))
+    })
+    .collect();
+    if known.is_empty() {
+        return "launchctl print gave no job state".into();
+    }
+    format!("launchd: {}", known.join(", "))
+}
+
+/// Turn a readiness timeout into a report of why the daemon is not up: the
+/// supervisor's view in the message, the daemon log's last lines beside it.
+/// Best effort: a failed probe is named and never replaces `detail`.
+pub(crate) fn explain_failed_start(i: &InstallationV1, detail: String) -> Error {
+    let mut message = detail;
+    if i.method == InstallMethod::MacosNative {
+        let target = format!("{}/{}", i.service.domain, i.service.name);
+        let summary = match output(LAUNCHCTL, &s(&["print", &target]), Duration::from_secs(2)) {
+            Ok((code, text)) => launchd_summary(code, &text),
+            Err(e) => format!("launchd state unavailable: {}", e.message),
+        };
+        message = format!("{message}; {summary}");
+    }
+    let mut error = Error::new(ErrorCode::RecoveryRequired, message);
+    match logs(i, FAILED_START_LOG_LINES) {
+        Ok((lines, _)) if lines.is_empty() => {
+            error.message.push_str("; the daemon log is empty");
+        }
+        Ok((lines, _)) => error.log_tail = lines,
+        Err(e) => {
+            error
+                .message
+                .push_str(&format!("; daemon log unavailable: {}", e.message));
+        }
+    }
+    error
+}
 pub fn logs(i: &InstallationV1, lines: usize) -> Result<(Vec<String>, bool)> {
     if !(1..=1000).contains(&lines) {
         return Err(Error::new(
@@ -594,6 +652,54 @@ pub fn logs(i: &InstallationV1, lines: usize) -> Result<(Vec<String>, bool)> {
 mod start_tests {
     use super::*;
     use crate::protocol::SupervisorKind;
+
+    #[test]
+    fn launchd_summary_reports_the_job_and_not_its_nested_endpoints() {
+        let crashing = "gui/501/com.plurx.plurxd = {\n\tactive count = 1\n\tstate = spawn scheduled\n\n\truns = 7\n\tlast exit code = 1\n\tendpoints = {\n\t\tstate = active\n\t}\n}";
+        assert_eq!(
+            launchd_summary(0, crashing),
+            "launchd: state = spawn scheduled, runs = 7, last exit code = 1"
+        );
+        let killed = "x = {\n\tstate = not running\n\tlast terminating signal = Killed: 9\n}";
+        assert!(launchd_summary(0, killed).contains("last terminating signal = Killed: 9"));
+        assert_eq!(launchd_summary(113, ""), "launchd has no such job loaded");
+        assert!(launchd_summary(1, "").contains("exit 1"));
+        assert!(launchd_summary(0, "").contains("no job state"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_start_reports_launchd_and_the_daemon_log_but_keeps_the_log_off_the_wire() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/desktop-start-failure-tests")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&root).expect("scratch");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("private");
+        let root = root.canonicalize().expect("canonical scratch");
+        let uid = crate::installation::native_uid();
+        let mut i = crate::uninstall::tests::installation(&root);
+        // A label no launchd domain holds, so the probe is real but harmless.
+        i.service.name = format!("com.plurx.test.{}", uuid::Uuid::new_v4());
+        assert_eq!(i.owner_uid, uid);
+        let refusal = "legacy custody installation binding differs";
+        let mut log: String = (0..60).map(|n| format!("line {n}\n")).collect();
+        log.push_str(refusal);
+        std::fs::write(&i.paths.log, log).expect("daemon log");
+
+        let error = explain_failed_start(&i, "no exact supervisor process to bind".into());
+        assert!(error.message.starts_with("no exact supervisor process"));
+        assert!(error.message.contains("launchd"), "{}", error.message);
+        assert_eq!(error.log_tail.len(), FAILED_START_LOG_LINES);
+        assert_eq!(error.log_tail.last().map(String::as_str), Some(refusal));
+        assert!(!error.message.contains(refusal));
+
+        std::fs::remove_file(&i.paths.log).expect("remove log");
+        let missing = explain_failed_start(&i, "timed out".into());
+        assert!(missing.message.contains("daemon log unavailable"));
+        assert!(missing.log_tail.is_empty());
+        std::fs::remove_dir_all(&root).expect("clean scratch");
+    }
 
     #[test]
     fn macos_launchd_override_requires_an_authoritative_probe() {
