@@ -1661,6 +1661,97 @@ async fn output_past_the_bound_is_still_refused_and_names_the_bound() {
     assert_eq!(exact.len() as u64, ENGINE_PROBE_MAX_BYTES);
 }
 
+/// A bounded command's reader keeps no read buffer in its future. Every
+/// bounded ffmpeg command joins two of them, and that future is nested in
+/// its callers' (the preparation lane's among them): a 64 KiB chunk array
+/// held across the read overflowed an 8 MiB debug worker stack.
+#[test]
+fn a_bounded_reader_future_holds_no_read_buffer() {
+    let delivered = std::sync::atomic::AtomicU64::new(0);
+    let reader = read_bounded_counting(tokio::io::empty(), 16, "probe", &delivered);
+    let size = std::mem::size_of_val(&reader);
+    assert!(size < 4 * 1024, "the bounded reader future is {size} bytes");
+}
+
+/// A source scan paused for playback delivers nothing, and that is not a
+/// stalled disk: only time the owner let the read run counts toward its
+/// stall time and its ceiling. Once running again, a silent read still
+/// starves at its stall time, and a delivering one runs to its ceiling.
+#[tokio::test(start_paused = true)]
+async fn a_pause_for_playback_is_not_a_stalled_read() {
+    use plurx_core::process::bounded::{pausable, SourcePauseController};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+    const STALL: Duration = Duration::from_secs(120);
+    const CEILING: Duration = Duration::from_secs(600);
+
+    // Silent: 100 s running, a 10-minute pause, then the stall time's last
+    // 20 s (and up to one check) running again.
+    let owner = SourcePauseController::new(Duration::from_secs(3600));
+    let nothing = AtomicU64::new(0);
+    pausable(owner.clone(), async {
+        let quiet = quiet_while_running(STALL, Some(CEILING), &nothing);
+        tokio::pin!(quiet);
+        tokio::select! {
+            stop = &mut quiet => panic!("stopped while running quietly under its stall time: {stop:?}"),
+            () = tokio::time::sleep(Duration::from_secs(100)) => {}
+        }
+        let pause = owner.request_pause();
+        tokio::select! {
+            stop = &mut quiet => panic!("a pause read as {stop:?}"),
+            () = tokio::time::sleep(Duration::from_secs(600)) => {}
+        }
+        assert!(owner.resume(pause));
+        let stop = tokio::time::timeout(STALL, &mut quiet)
+            .await
+            .expect("a silent running read starves at its stall time");
+        assert_eq!(stop, Quiet::Stalled);
+    })
+    .await;
+
+    // Delivering: the ceiling is running time too.
+    let owner = SourcePauseController::new(Duration::from_secs(3600));
+    let delivered = AtomicU64::new(0);
+    pausable(owner.clone(), async {
+        let quiet = quiet_while_running(STALL, Some(CEILING), &delivered);
+        tokio::pin!(quiet);
+        let started = tokio::time::Instant::now();
+        // One pause, from 300 s to 1500 s; output every 10 s otherwise.
+        let mut pause = None;
+        let mut paused_once = false;
+        let stop = loop {
+            tokio::select! {
+                stop = &mut quiet => break stop,
+                () = tokio::time::sleep(Duration::from_secs(10)) => {}
+            }
+            let at = started.elapsed();
+            assert!(at < Duration::from_secs(3600), "never reached its ceiling");
+            match pause {
+                None if !paused_once && at >= Duration::from_secs(300) => {
+                    pause = Some(owner.request_pause());
+                    paused_once = true;
+                    continue;
+                }
+                Some(revision) if at >= Duration::from_secs(1500) => {
+                    assert!(owner.resume(revision));
+                    pause = None;
+                }
+                Some(_) => continue,
+                None => {}
+            }
+            delivered.fetch_add(1, Ordering::Relaxed);
+        };
+        assert_eq!(stop, Quiet::Ceiling);
+        // 600 s running plus the 1200 s pause, within a check of it.
+        let ran = started.elapsed();
+        assert!(
+            ran >= Duration::from_secs(1800) && ran <= Duration::from_secs(1800) + STALL,
+            "ran {ran:?}"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "nightly runner capability contract"]
 async fn nightly_runner_has_ffmpeg_readrate() {

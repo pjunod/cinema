@@ -1119,6 +1119,7 @@ mod tests {
                     bl_compat_id: Some(6),
                     el_present: Some(true),
                     rpu_present: Some(true),
+                    in_band_only: false,
                 }
             } else {
                 Default::default()

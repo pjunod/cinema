@@ -107,27 +107,8 @@ pub async fn open_before_cleanup(
     .await
     .context("resource custody startup owner failed")??;
     runtime
-        .reconcile_startup_recovery()
+        .finish_daemon_startup()
         .await
         .context("reconciling exact recovered resource custody")?;
-    require_no_unreconciled_custody(&runtime)?;
     Ok(Some(Arc::new(runtime)))
-}
-
-fn require_no_unreconciled_custody(runtime: &NodeResourceRuntime) -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
-    let blocked = runtime.has_unreconciled_custody_outside_rolling_copy_quarantine();
-    #[cfg(not(target_os = "linux"))]
-    let blocked = runtime.has_unreconciled_custody();
-    anyhow::ensure!(
-        !blocked,
-        "unreconciled physical resource custody prevents cleanup and competing startup work"
-    );
-    if runtime.has_unreconciled_custody() {
-        tracing::warn!(
-            target: "plurxd::resource_runtime",
-            "serving with protected scratch custody from an exited rolling-copy job"
-        );
-    }
-    Ok(())
 }

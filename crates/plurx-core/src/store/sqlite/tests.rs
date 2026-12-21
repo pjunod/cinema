@@ -894,8 +894,12 @@ async fn v6_rebuild_preserves_everything() {
     // v160 expands command-family dispatch.
     // v161 seeks the cursor in newest-airing DVR recording pages.
     // v162 records native storage identity and generation.
+    // v163 indexes live subtitle operations for the finish slots.
+    // v164 indexes subtitle jobs by operation for cancellation.
+    // v165 indexes waiters by consumer for consumer-addressed settlement.
+    // v166 records each Dolby Vision title's Level 5 active-area outcome.
     assert_eq!(
-        version, 162,
+        version, 166,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2641,7 +2645,7 @@ fn sqlite_v155_upgrades_published_history_and_prior_native_identity() {
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .expect("schema version"),
-                NATIVE_AUTHORITY_VERSION
+                SQLITE_SCHEMA_VERSION
             );
             super::super::analysis_history_sweep::verify_sqlite(&db).expect("history sweep");
             super::super::dv_refit_jobs::verify_sqlite(&db).expect("F+ retention");
@@ -2705,7 +2709,7 @@ fn sqlite_v157_upgrades_published_proofs_and_preserves_native_preview_identity()
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .expect("schema version"),
-                NATIVE_AUTHORITY_VERSION
+                SQLITE_SCHEMA_VERSION
             );
             super::super::subtitle_translation_schema::verify_sqlite(&db)
                 .expect("published provisional proof catalogue");
@@ -2765,7 +2769,7 @@ fn sqlite_v158_replays_published_sweep_and_indexes_under_native_preview_identity
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .expect("schema version"),
-                NATIVE_AUTHORITY_VERSION
+                SQLITE_SCHEMA_VERSION
             );
             super::super::analysis_history_sweep::verify_sqlite(&db).expect("history sweep v2");
             assert_eq!(
@@ -2839,7 +2843,7 @@ fn sqlite_v160_replays_published_dispatch_under_native_preview_identity() {
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .expect("schema version"),
-                NATIVE_AUTHORITY_VERSION
+                SQLITE_SCHEMA_VERSION
             );
             super::super::background_job_dispatch::verify_sqlite(&db)
                 .expect("published command dispatch");
@@ -2922,7 +2926,7 @@ fn sqlite_v161_replays_published_dvr_index_under_native_preview_identity() {
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .expect("schema version"),
-                NATIVE_AUTHORITY_VERSION
+                SQLITE_SCHEMA_VERSION
             );
             super::super::background_job_dispatch::verify_sqlite(&db)
                 .expect("published command dispatch");

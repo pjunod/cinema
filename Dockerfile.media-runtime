@@ -20,7 +20,7 @@ RUN --mount=type=bind,source=scripts/configure-debian-snapshot,target=/tmp/confi
     sh /tmp/configure-debian-snapshot "$DEBIAN_SNAPSHOT" \
     && apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl build-essential patch pkg-config ninja-build nasm python3-venv \
-      libvulkan-dev glslang-dev libxxhash-dev libva-dev libdrm-dev \
+      cmake libvulkan-dev libxxhash-dev libva-dev libdrm-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY tools/dv_processing/build-requirements.txt /build-inputs/build-requirements.txt
 RUN python3 -m venv /opt/dv-build-python \

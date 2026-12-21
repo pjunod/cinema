@@ -193,7 +193,7 @@ ORDER BY job.id
 );
 
 /// Closed metric labels: persisted unknown kinds never become labels.
-pub const JOB_METRIC_KINDS: [&str; 26] = [
+pub const JOB_METRIC_KINDS: [&str; 28] = [
     "transcode_prepare",
     "fragment_index_build",
     "artifact_hydrate",
@@ -220,6 +220,8 @@ pub const JOB_METRIC_KINDS: [&str; 26] = [
     "split_true_hd_prepare",
     "dv_levels_scan",
     "audio_equivalence_scan",
+    "audio_packet_prepare",
+    "hdr10plus_generation",
 ];
 pub const JOB_METRIC_STATES: [&str; 6] = [
     "queued",
@@ -337,8 +339,11 @@ pub fn job_group(kind: &str) -> &'static str {
         | "encoded_output_prepare"
         | "copy_output_prepare"
         | "split_true_hd_prepare"
+        | "audio_packet_prepare"
         | "artifact_hydrate"
         | "artifact_verify" => "prep",
+        // Generated HDR10+ is made from a Dolby Vision title's RPUs.
+        "hdr10plus_generation" => "dv",
         kind if kind.starts_with("dv_") => "dv",
         kind if kind.starts_with("subtitle_") => "subtitles",
         _ => "housekeeping",
@@ -365,8 +370,8 @@ macro_rules! job_group_sql {
         concat!(
             "(CASE WHEN ", $kind, " IN ('library_scan','metadata_refresh') THEN 'library'",
             " WHEN ", $kind, " IN ('fragment_index_build','fragment_index_publish','media_probe','semantic_embedding','audio_equivalence_scan') THEN 'analysis'",
-            " WHEN ", $kind, " IN ('transcode_prepare','encoded_output_prepare','copy_output_prepare','split_true_hd_prepare','artifact_hydrate','artifact_verify') THEN 'prep'",
-            " WHEN substr(", $kind, ",1,3) = 'dv_' THEN 'dv'",
+            " WHEN ", $kind, " IN ('transcode_prepare','encoded_output_prepare','copy_output_prepare','split_true_hd_prepare','audio_packet_prepare','artifact_hydrate','artifact_verify') THEN 'prep'",
+            " WHEN substr(", $kind, ",1,3) = 'dv_' OR ", $kind, " = 'hdr10plus_generation' THEN 'dv'",
             " WHEN substr(", $kind, ",1,9) = 'subtitle_' THEN 'subtitles'",
             " ELSE 'housekeeping' END)"
         )
@@ -416,8 +421,10 @@ impl GroupState {
 /// True while new work of kind `$kind` is declined at admission: its group,
 /// or all background work, is draining. Over the admission body `$body`.
 /// Only an admission that would create a job asks (joining live work is not
-/// new work), and a request a viewer waits on (urgent priority, or a playback
-/// consumer) is never declined, as a pause never holds one up.
+/// new work), and a request a viewer waits on (urgent priority, a playback
+/// consumer, or an admission marked `viewer_waited` because a viewer asked
+/// for it and attaches its waiter after) is never declined, as a pause never
+/// holds one up.
 macro_rules! job_draining_sql {
     ($body:literal, $kind:literal) => {
         concat!(
@@ -1296,8 +1303,8 @@ const REQUESTED_BY_SQL: &str = r#"(SELECT CASE
       OR json_extract(intent.input_json, '$.trigger') = 'manual' THEN 'manual'
     WHEN json_extract(intent.input_json, '$.trigger') IN ('scheduled','startup') THEN 'schedule'
     WHEN waiter.consumer_kind IN ('library_work','probe','pretranscode','hot_copy','semantic','artwork',
-       'artifact_verify','artifact_repair','dv_title_scan','dv_levels_scan','audio_equivalence_scan',
-       'dv_refit','fel_requalification','metadata','scan')
+       'artifact_verify','artifact_repair','dv_title_scan','dv_levels_scan','hdr10plus_generation',
+       'audio_equivalence_scan','dv_refit','fel_requalification','metadata','scan')
       THEN 'discovery'
     ELSE waiter.consumer_kind END
   FROM background_job_waiters waiter

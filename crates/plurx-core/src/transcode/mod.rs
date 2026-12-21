@@ -2113,10 +2113,7 @@ fn hls_args_inner(
     } else {
         opts
     };
-    let suffix = opts
-        .pipeline
-        .encoder_upload(encoder)
-        .filter(|_| !vendor_gpu);
+    let suffix = opts.pipeline.encoder_handoff(encoder, !vendor_gpu);
     let mut vf = String::new();
     if let Some(prefix) = &hwdownload {
         vf.push_str(prefix);
@@ -2506,36 +2503,58 @@ fn encode_input_args_for_plan(
 /// tracks out of sync. Copy sessions therefore use `-noaccurate_seek` so both
 /// tracks retain the same preroll and `-avoid_negative_ts make_zero` can shift
 /// them onto one shared output timeline.
-/// ffprobe arguments that answer the one question a copy session cannot
+/// ffmpeg arguments that answer the one question a copy session cannot
 /// answer from its own request: **where does its timeline actually begin in
 /// the source?**
 ///
 /// A copy session seeks with `-noaccurate_seek` (see below), so the media it
-/// emits starts at the keyframe *preceding* the requested offset, and
+/// emits starts at a keyframe near the requested offset, and
 /// `-avoid_negative_ts make_zero` then relabels that keyframe as t=0. The
-/// requested start and the real origin therefore differ by anything from zero
-/// to a full GOP — 1–6 s on a 4K film — and anything computed against the
+/// requested start and the real origin therefore differ by anything up to a
+/// full GOP — 1–6 s on a 4K film — and anything computed against the
 /// requested start (subtitle cue shifts, most of all) is wrong by exactly that
 /// much.
 ///
-/// `-read_intervals "{start}%+#4"` makes ffprobe perform the same backward
-/// seek the demuxer will, then read four packets: no decoding, no scan, one
-/// seek and a handful of packets even on a 19 GB remux over a NAS.
-pub fn keyframe_probe_args(source_path: &str, start_seconds: f64) -> Vec<String> {
-    vec![
-        "-hide_banner".into(),
-        "-v".into(),
-        "error".into(),
-        "-select_streams".into(),
-        "v:0".into(),
-        "-show_entries".into(),
-        "packet=pts_time,dts_time,flags".into(),
-        "-read_intervals".into(),
-        format!("{start_seconds:.3}%+#4"),
-        "-of".into(),
-        "csv=p=0".into(),
-        source_path.to_owned(),
-    ]
+/// The probe *is* the session's seek: the same [`copy_input_seek_args`], then
+/// one copied video packet printed by `framecrc`. Three things follow that a
+/// separate ffprobe seek got wrong:
+///
+/// - FFmpeg reads `-ss` on the source timeline (relative to the container's
+///   format start), while ffprobe's `-read_intervals` reads the raw container
+///   clock. On an MPEG-TS whose format start is 11.4 s those are 11.4 s apart.
+/// - Without `-copyts`, FFmpeg offsets the input by `-(format start + seek)`,
+///   so the packet's timestamp plus the seek is its position on the source
+///   timeline, the clock subtitle cues and `media_origin_ms` use. No format
+///   start has to be read or subtracted.
+/// - A stream copy drops leading non-keyframes. A demuxer whose seek lands
+///   mid-GOP (MPEG-TS) therefore begins at the *next* keyframe, after the
+///   requested start; the one packet printed is that keyframe.
+pub fn copy_origin_probe_args(source_path: &str, start_seconds: f64) -> Vec<String> {
+    let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-nostats", "-v", "error"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    args.extend(copy_input_seek_args(start_seconds));
+    args.extend(
+        [
+            "-i",
+            source_path,
+            "-map",
+            "0:v:0",
+            "-c",
+            "copy",
+            "-frames:v",
+            "1",
+            "-avoid_negative_ts",
+            "disabled",
+            "-f",
+            "framecrc",
+            "-",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    args
 }
 
 /// Shared canonical index recipe, before codec-specific output transforms.
@@ -2713,34 +2732,60 @@ pub fn strip_plurx_markers(args: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The source-timeline origin implied by [`keyframe_probe_args`] output.
+/// The first packet a copy session emits, read from [`copy_origin_probe_args`]
+/// output: its source-timeline position in seconds and whether it is a
+/// keyframe.
 ///
-/// Prefers the first keyframe packet's decode timestamp, because that is the
-/// value `-avoid_negative_ts make_zero` subtracts to build the output
-/// timeline; the presentation timestamp is the fallback for a demuxer that
-/// reports no DTS. `None` means the probe said nothing usable, and the caller
-/// should fall back to the requested start — which is today's behaviour, so a
+/// Prefers the decode timestamp, because that is the value
+/// `-avoid_negative_ts make_zero` subtracts to build the output timeline; the
+/// presentation timestamp is the fallback for a demuxer that reports no DTS.
+/// `None` means the probe said nothing usable, and the caller should fall
+/// back to the requested start — which is the behaviour without a probe, so a
 /// failed probe is no worse than not probing.
-pub fn parse_keyframe_origin(stdout: &str) -> Option<f64> {
-    let rows = stdout.lines().filter_map(|line| {
-        let mut fields = line.trim().split(',');
-        let pts = fields.next()?.trim();
-        let dts = fields.next()?.trim();
-        let flags = fields.next().unwrap_or("").trim();
-        let timestamp = dts
-            .parse::<f64>()
-            .ok()
-            .or_else(|| pts.parse::<f64>().ok())?;
-        Some((timestamp, flags.contains('K')))
-    });
-    let mut first = None;
-    for (timestamp, keyframe) in rows {
-        if keyframe {
-            return Some(timestamp.max(0.0));
+pub fn parse_copy_origin(stdout: &str, start_seconds: f64) -> Option<(f64, bool)> {
+    let mut time_base = None;
+    for line in stdout.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("#tb 0:") {
+            let (num, den) = rest.trim().split_once('/')?;
+            let (num, den) = (
+                num.trim().parse::<i64>().ok()?,
+                den.trim().parse::<i64>().ok()?,
+            );
+            time_base = (num > 0 && den > 0).then_some((num, den));
+            continue;
         }
-        first.get_or_insert(timestamp.max(0.0));
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // stream, dts, pts, duration, size, checksum[, flags, side data...]
+        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+        if fields.first() != Some(&"0") {
+            continue;
+        }
+        let (num, den) = time_base?;
+        let timestamp = [fields.get(1)?, fields.get(2)?]
+            .into_iter()
+            .filter_map(|field| field.parse::<i64>().ok())
+            .find(|ticks| *ticks != i64::MIN)?;
+        // framecrc prints `F=0x..` only when the flags are not exactly "key".
+        let keyframe = fields
+            .iter()
+            .find_map(|field| field.strip_prefix("F=0x"))
+            .is_none_or(|flags| i64::from_str_radix(flags, 16).is_ok_and(|flags| flags & 1 == 1));
+        let seconds = copy_seek_seconds(start_seconds) + timestamp as f64 * num as f64 / den as f64;
+        return seconds.is_finite().then_some((seconds.max(0.0), keyframe));
     }
-    first
+    None
+}
+
+/// The seek, in seconds, exactly as [`copy_input_seek_args`] hands it to FFmpeg.
+fn copy_seek_seconds(start_seconds: f64) -> f64 {
+    if start_seconds <= 0.0 {
+        return 0.0;
+    }
+    format!("{start_seconds:.3}")
+        .parse()
+        .unwrap_or(start_seconds)
 }
 
 pub fn copy_input_seek_args(start_seconds: f64) -> Vec<String> {
@@ -3046,29 +3091,6 @@ pub fn copy_index_pipe_args_with_input(
     copy_index_shared_args_with_input(source, input, &[video])
 }
 
-/// How an index pass proves an HEVC source's decoder configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HevcProofReader {
-    /// `hevc_configuration::Scan` over the source tap
-    /// ([`hevc_source_tap_args`]) on an inherited pipe.
-    SourceTap,
-    /// `hevc_configuration::Trace` over `trace_headers` on stderr, prepended
-    /// to the lead block's filters. A platform with no extra-output transport
-    /// keeps it; its pass has one output and no subtitle ride-along, so no
-    /// other muxer writes into the log the trace is read from
-    /// (`docs/streaming/HEVC-PACKET-CONFIGURATION-PROOF.md` §6).
-    Trace,
-}
-
-impl HevcProofReader {
-    /// This build's reader: the tap where the index pass can inherit pipes.
-    pub const NATIVE: Self = if cfg!(unix) {
-        Self::SourceTap
-    } else {
-        Self::Trace
-    };
-}
-
 /// One index pass that writes several copy identities from one read of the
 /// input: the global options and `-i` once, then one output block per
 /// identity. `videos[0]` writes to `pipe:1`; `videos[i]` writes to
@@ -3076,28 +3098,15 @@ impl HevcProofReader {
 ///
 /// Every option after `-i` is an output option, so each block is byte for
 /// byte what the one-identity argv emits after `-i`, with only its URL
-/// changed. With [`HevcProofReader::SourceTap`] no block traces its headers:
-/// the proof reads the source's packets from [`hevc_source_tap_args`], an
-/// output the pass appends after these blocks. HEVC keeps `-loglevel info`
+/// changed. No block traces its headers: the proof reads the source's
+/// packets from [`hevc_source_tap_args`], an output the pass appends after
+/// these blocks. HEVC keeps `-loglevel info`
 /// so the damaged-read scan (`hevc_configuration::SourceFaults`) sees what it
 /// did.
 pub fn copy_index_shared_args_with_input(
     source: &MediaFile,
     input: &str,
     videos: &[CopyVideoOptions],
-) -> Vec<String> {
-    copy_index_shared_args_with_reader(source, input, videos, HevcProofReader::NATIVE)
-}
-
-/// [`copy_index_shared_args_with_input`] for an explicit proof reader. With
-/// [`HevcProofReader::Trace`] the lead block alone carries `trace_headers`,
-/// before any other filter, so it sees the source's parameter sets; a trace
-/// per block would interleave N traces into one parser.
-pub fn copy_index_shared_args_with_reader(
-    source: &MediaFile,
-    input: &str,
-    videos: &[CopyVideoOptions],
-    reader: HevcProofReader,
 ) -> Vec<String> {
     let hevc = matches!(source.video_codec.as_deref(), Some("hevc" | "h265"));
     let mut args: Vec<String> = vec![
@@ -3117,8 +3126,7 @@ pub fn copy_index_shared_args_with_reader(
         } else {
             format!("pipe:{}", 3 + at)
         };
-        let trace = at == 0 && reader == HevcProofReader::Trace;
-        args.extend(copy_index_output_args(source, *video, &url, trace));
+        args.extend(copy_index_output_args(source, *video, &url));
     }
     args
 }
@@ -3201,24 +3209,19 @@ enum CopyMp4Timeline {
     SourceClock,
 }
 
-/// One identity's output block of the index pipe, writing to `url`. `trace`
-/// prepends `trace_headers` to an HEVC block's bitstream filters. The live
-/// copy's measurement output asks for it, and the index pass where its
-/// [`HevcProofReader`] is the trace.
+/// One identity's output block of the index pipe, writing to `url`.
 pub fn copy_index_output_args(
     source: &MediaFile,
     video: CopyVideoOptions,
     url: &str,
-    trace: bool,
 ) -> Vec<String> {
-    copy_index_output_args_with_timeline(source, video, url, trace, CopyMp4Timeline::Rebased)
+    copy_index_output_args_with_timeline(source, video, url, CopyMp4Timeline::Rebased)
 }
 
 fn copy_index_output_args_with_timeline(
     source: &MediaFile,
     video: CopyVideoOptions,
     url: &str,
-    trace: bool,
     timeline: CopyMp4Timeline,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -3231,15 +3234,6 @@ fn copy_index_output_args_with_timeline(
     ];
     args.extend(strip_plurx_markers(&copy_video_args(source, video)));
     append_copy_mp4_output_with_timeline(&mut args, url, timeline);
-    if trace && matches!(source.video_codec.as_deref(), Some("hevc" | "h265")) {
-        if let Some(index) = args.iter().position(|arg| arg == "-bsf:v") {
-            args[index + 1] = format!("trace_headers,{}", args[index + 1]);
-        } else {
-            // Insert before the output URL so this remains an output option.
-            let at = args.len() - 1;
-            args.splice(at..at, ["-bsf:v".to_owned(), "trace_headers".to_owned()]);
-        }
-    }
     args
 }
 
@@ -3553,7 +3547,6 @@ fn copy_pipe_args_with_index_measurement_timeline(
         source,
         video,
         measurement_url,
-        false,
         timeline,
     ));
     Ok(args)

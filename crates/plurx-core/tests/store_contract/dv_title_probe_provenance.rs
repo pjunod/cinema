@@ -3,7 +3,11 @@ use super::super::{acquired, for_each_backend, for_each_strandable_backend, Stra
 use super::{active, bound, demand, enqueue, probe, publication, reprobe, seed};
 use plurx_core::{
     domain::{MediaFile, ProbeResult},
-    scan::{dv_levels::DvLevelsRecord, dv_title::PROBE_FIELD},
+    scan::{
+        dv_active_area::{StoredKind, StoredOutcome},
+        dv_levels::DvLevelsRecord,
+        dv_title::PROBE_FIELD,
+    },
     store::{background_jobs::*, background_jobs_probe::*, Store},
 };
 use std::sync::Arc;
@@ -31,6 +35,13 @@ fn levels_record(top_level: u8) -> DvLevelsRecord {
         rpus: 4,
         unparsed: 0,
         parser: plurx_core::scan::dv_levels::PARSER,
+    }
+}
+
+fn active_area(runs: u32) -> StoredOutcome {
+    StoredOutcome {
+        outcome: StoredKind::Timeline,
+        body: Some(format!(r#"{{"runs":{runs}}}"#)),
     }
 }
 
@@ -952,35 +963,69 @@ async fn levels_job_contract(store: &Arc<dyn Store>, backend: &str) {
     let mut stale = token.clone();
     stale.claim_id = uuid::Uuid::new_v4().to_string();
     assert!(!store
-        .publish_dv_levels_job(stale, &levels_record(2), 1002)
+        .publish_dv_levels_job(stale, &levels_record(2), &active_area(2), 1002)
         .await
         .expect("refused"));
+    assert_eq!(
+        store.dv_active_area(file.id).await.expect("outcome"),
+        None,
+        "{backend}: a refused publication writes no outcome"
+    );
+    // An outcome that disagrees with its record is refused before any write.
+    assert!(store
+        .publish_dv_levels_job(
+            token.clone(),
+            &levels_record(4),
+            &StoredOutcome::unreadable(),
+            1002
+        )
+        .await
+        .is_err());
     // A pre-upgrade voter can finish its scan without acquiring this job.
     assert!(store
         .merge_file_probe_dv_levels(file.id, file.size, file.mtime, &levels_record(2))
         .await
         .expect("legacy publication"));
     assert!(!store
-        .publish_dv_levels_job(token.clone(), &levels_record(4), 1003)
+        .publish_dv_levels_job(token.clone(), &levels_record(4), &active_area(4), 1003)
         .await
         .expect("another result cannot acknowledge our publication"));
     assert_eq!(
         DvLevelsRecord::from_probe_json(&probe_text(store, file.id).await),
         Some(levels_record(2))
     );
+    assert_eq!(
+        store.dv_active_area(file.id).await.expect("outcome"),
+        None,
+        "{backend}: the outcome lands only with its graft"
+    );
     reprobe(store, &file).await;
     assert!(store
-        .publish_dv_levels_job(token.clone(), &levels_record(4), 1003)
+        .publish_dv_levels_job(token.clone(), &levels_record(4), &active_area(4), 1003)
         .await
         .expect("published"));
+    assert_eq!(
+        store.dv_active_area(file.id).await.expect("outcome"),
+        Some(active_area(4)),
+        "{backend}: the graft and its outcome commit together"
+    );
     assert!(store
-        .publish_dv_levels_job(token.clone(), &levels_record(4), 1004)
+        .publish_dv_levels_job(token.clone(), &levels_record(4), &active_area(4), 1004)
         .await
         .expect("replay"));
     assert!(!store
-        .publish_dv_levels_job(token.clone(), &levels_record(2), 1005)
+        .publish_dv_levels_job(token.clone(), &levels_record(2), &active_area(4), 1005)
         .await
         .expect("changed replay refused"));
+    assert!(!store
+        .publish_dv_levels_job(token.clone(), &levels_record(4), &active_area(2), 1005)
+        .await
+        .expect("changed outcome replay refused"));
+    assert_eq!(
+        store.dv_active_area(file.id).await.expect("outcome"),
+        Some(active_area(4)),
+        "{backend}: a refused replay leaves the outcome alone"
+    );
     let doc: serde_json::Value =
         serde_json::from_str(&probe_text(store, file.id).await).expect("probe document");
     assert_eq!(
@@ -1002,11 +1047,38 @@ async fn levels_job_contract(store: &Arc<dyn Store>, backend: &str) {
     ));
     reprobe(store, &file).await;
     assert!(store
-        .publish_dv_levels_job(token, &levels_record(4), 1006)
+        .publish_dv_levels_job(token, &levels_record(4), &active_area(4), 1006)
         .await
         .expect("committed receipt"));
     assert!(
         DvLevelsRecord::from_probe_json(&probe_text(store, file.id).await).is_none(),
         "{backend}: replay leaves fresh probe alone"
+    );
+    // The outcome describes the source's bytes, not its probe document: it
+    // survives a reprobe of the same size and mtime, and any other size or
+    // mtime reads as a miss.
+    assert_eq!(
+        store.dv_active_area(file.id).await.expect("outcome"),
+        Some(active_area(4))
+    );
+    let mut changed = file.clone();
+    changed.mtime += 1;
+    reprobe(store, &changed).await;
+    assert_eq!(
+        store.dv_active_area(file.id).await.expect("outcome"),
+        None,
+        "{backend}: a changed source is a miss"
+    );
+    reprobe(store, &file).await;
+    assert_eq!(
+        store.dv_active_area(file.id).await.expect("outcome"),
+        Some(active_area(4)),
+        "{backend}: the stamp, not a later write, decides"
+    );
+    store.delete_files(&[file.id]).await.expect("delete");
+    assert_eq!(
+        store.dv_active_area(file.id).await.expect("outcome"),
+        None,
+        "{backend}: removing the file removes its outcome"
     );
 }

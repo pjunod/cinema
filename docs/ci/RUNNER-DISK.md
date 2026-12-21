@@ -116,7 +116,7 @@ Forgejo registrations 62 (`gha-lab1-plurx-heavy-02`) and 63
 (`gha-lab2-plurx-heavy-01`) left CI eligibility on 2026-11-13: 62 shared
 `lab1`'s 20 GiB parent slice with 01; 63's service had a 20 GiB bound inside
 an Android guest with ~10 GiB actual memory. Both are stopped and disabled;
-registrations and caches remain. The roster also records the Store roles on lab1, lab2 and jump1.
+registrations and caches remain. The roster also records the Store roles on lab1 and jump1 (lab2's Store slot retired on 2026-12-19, when the host became the Forgejo host).
 The older `lab1` organization registration stays under maintenance labels,
 and its three previous GitHub/Forgejo schedulers remain stopped. Preserve
 those registrations and their private rollback backups.
@@ -384,7 +384,12 @@ state it decides `within budget` and deletes nothing. Then, only if the Docker
 filesystem is still under its reserve, it prunes stopped containers older than a week, images
 unused for two weeks, and daemon build cache older than a week. If still short
 and no job container has appeared, it finishes step 2 below (all daemon build
-cache, dangling images). Named `plurx-<runner>` buildx builders are untouched.
+cache, dangling images). If the host is still under its reserve after that,
+it removes idle named `plurx-<runner>` BuildKit state volumes
+(`buildx_buildkit_plurx-<runner>0_state` that no container mounts), oldest
+first, and stops as soon as the reserve is met. A builder in use is never
+touched: Docker refuses to remove a volume a container mounts. The receipt
+counts these as `builder_states`.
 
 On Linux, a cache smaller than 1 GiB is left warm unless deleting it can close
 the measured free-space gap. A Forgejo container in the created, running,
@@ -533,6 +538,33 @@ half a 78 GB guest, so that demand would be reported and ignored. Placement
 must provide the room. `test_no_lane_asks_for_more_disk_than_the_janitor_reserves`
 names and counts these exceptions, and fails if another lane copies the bar.
 
+### Every pruner keeps the job's reserve, not only the janitor
+
+The band above was closed in the janitor in September and left open in the two
+in-job pruners. `scripts/ci-cache-prune` (Cargo) and `scripts/ci-buildkit-prune`
+(the packaging lane's named builder) each kept 20 % of the filesystem free, and
+`ci-buildkit-prune` kept nothing at all when the runner could not enter the
+Docker root (root:root 0710), which is every Linux runner whose jobs run as
+`runner`. On 2026-12-19 `gha-lab1-plurx-heavy-01` showed the result: a 117 GiB
+guest holding a 30 GiB Cargo cache, ~16 GiB of images and a 34 GiB BuildKit
+state, each inside its own budget, with 22 G free. Every Rust job was refused
+(`22G available at /workspace/noirr/plurx, need 25G`), plurx lane runs 17238
+and 17244 among them. The janitor pruned everything it was allowed to and
+reported that pruning could not reach the reserve. The builder's state lived in
+a volume it was not allowed to take, and the in-job pruner that could shrink it
+runs only at the end of a packaging job. That runner was getting no packaging
+jobs.
+
+Now all three use one reserve: `max(their share rule, the job's disk
+requirement)`, with the requirement dropped on a filesystem too small to free
+it (the janitor's `floor_kb_for` rule). `ci-buildkit-prune` measures the space
+from inside the builder container, which is where `--min-free-space` is
+enforced, and falls back to the Docker root. Both in-job pruners report a
+reserve they cannot restore as a warning, not a failed job. What holds the rest
+of the disk is outside their caches, and the next build is guarded by
+`ci-require-disk` anyway. The janitor is the one that reaches the rest,
+including idle BuildKit state, as described above.
+
 ### Two side effects of raising the reserve, stated rather than discovered
 
 - **Docker prunes sooner.** The Docker block calls the same `floor_kb_for`, so
@@ -584,9 +616,11 @@ janitor becomes the thing that breaks CI.
 
 `tests/operations/test_ci_cache.py` — that the runner-local path is what a
 self-hosted runner takes, that no rollout input can move it, that the floor
-stays satisfiable on a 78 GiB volume, and that the audit reports and never
-deletes. `tests/operations/test_ci_janitor.py` — that the janitor leaves a
+stays satisfiable on a 78 GiB volume and keeps a job's 25 GiB on one, that the
+BuildKit reserve is measured in the builder and is never below a job's, and
+that the audit reports and never deletes. `tests/operations/test_ci_janitor.py` — that the janitor leaves a
 cache inside its budget completely alone, resets an over-budget one whole,
-never touches a working runner, never leaves a runner stopped, and refuses a
-`cache.dir` that is not one. `tests/operations/test_contracts.py` pins the same
+never touches a working runner, never leaves a runner stopped, refuses a
+`cache.dir` that is not one, and takes idle BuildKit state only below the
+reserve, oldest first, never a builder in use or one that is not plurx's. `tests/operations/test_contracts.py` pins the same
 shape per lane.

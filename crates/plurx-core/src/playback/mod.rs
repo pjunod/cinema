@@ -31,8 +31,9 @@ pub mod subtitle_timing;
 use crate::transcode::OutputGrade;
 pub use audio::{resolve_audio, AudioAction, AudioDelivery, AudioRoute, AudioSink, DownmixMatrix};
 pub use caps::{
-    DeviceCaps, LearnedLimit, LegacyCaps, Transfer, VideoCaps, DECODER_COMPACTION_CONTRACT,
-    HLS_SPLIT_AV_TRANSPORT, MAX_CLIENT_DECODER_ENTRIES,
+    DeviceCaps, LearnedLimit, LegacyCaps, Transfer, VideoCaps, CAPABILITY_FEATURES,
+    DECODER_COMPACTION_CONTRACT, HLS_SPLIT_AV_TRANSPORT, MAX_CLIENT_DECODER_ENTRIES,
+    VIDEO_PACKAGING_FEATURE,
 };
 pub use desired::{
     DesiredCodec, DesiredDynamicRange, DesiredQuality, DesiredSelection, DesiredSubtitles,
@@ -102,6 +103,7 @@ pub fn caps_profile(
         progressive_hevc_sample_entries: None,
         presents: BTreeMap::new(),
         profile_max_heights: BTreeMap::new(),
+        video_packaging: BTreeMap::new(),
         learned_limits: Vec::new(),
         // Set by the caller after construction, like `remux_dolby_vision` and
         // `dolby_vision_profiles`: adding a seventh positional argument to a
@@ -226,6 +228,12 @@ pub struct DeviceProfile {
     /// protect the Main10 one (PLAYBACK-CAPS-V2-PLAN §2, edge E5).
     #[serde(default)]
     pub profile_max_heights: BTreeMap<(String, String), i64>,
+    /// Per codec: the packagings this client said it reads the codec from.
+    /// A codec with no entry is read from any claimed container; a codec
+    /// with one direct-plays only a file packaged one of these ways
+    /// ([`caps::VideoCaps::packaging`]).
+    #[serde(default)]
+    pub video_packaging: BTreeMap<String, BTreeSet<caps::VideoPackaging>>,
     /// Decode limits this client learned itself and now applies. Reported by
     /// the client so the server's reasons can name the client's own words for
     /// a demotion the client asked for.
@@ -254,6 +262,58 @@ impl DeviceProfile {
             Some(c) => self.video_codecs.iter().any(|x| x.eq_ignore_ascii_case(c)),
             None => false,
         }
+    }
+    /// Whether the client reads this file's video codec from some packagings
+    /// only. Such a track is delivered as the file itself or re-encoded,
+    /// never copied: a copy re-packages it into fragmented MP4, and a
+    /// packaging claim names files, not that stream.
+    pub fn video_copy_needs_source_packaging(&self, file: &MediaFile) -> bool {
+        file.video_codec.as_deref().is_some_and(|codec| {
+            self.video_packaging
+                .contains_key(&codec.to_ascii_lowercase())
+        })
+    }
+
+    /// Whether `decision`'s video may be copied into a stream the server
+    /// builds: a remux, or a copy rendition of an HLS session. "Not a
+    /// transcode" is not enough. A direct play of a packaging-bound codec says
+    /// the file plays as it is, and every copy the server makes of it is the
+    /// fragmented MP4 nothing claimed.
+    pub fn admits_video_copy(&self, file: &MediaFile, decision: &Decision) -> bool {
+        decision.method != PlaybackMethod::Transcode
+            && !self.video_copy_needs_source_packaging(file)
+    }
+
+    /// Whether the client can read this file's video track where it sits.
+    /// Always true for a codec the client attached no packaging to.
+    /// `tags_recorded` is [`RenderCaps::video_codec_tags_recorded`].
+    fn reads_video_packaging(&self, file: &MediaFile, tags_recorded: bool) -> bool {
+        let Some(codec) = file.video_codec.as_deref() else {
+            return true;
+        };
+        let Some(readable) = self.video_packaging.get(&codec.to_ascii_lowercase()) else {
+            return true;
+        };
+        let Some(container) = file.container.as_deref() else {
+            return false;
+        };
+        // A row that cannot say how its track is carried is not readable
+        // "as claimed"; neither is a kind this server does not know, even
+        // when the file's own kind is unknown too. The tag backfill reads a
+        // row's stored probe, so a row without one was never looked at,
+        // whatever the stamp says.
+        let Some(track) = caps::VideoTrackKind::of(
+            container,
+            file.video_codec_tag.as_deref(),
+            tags_recorded && file.probed,
+        ) else {
+            return false;
+        };
+        readable.iter().any(|packaging| {
+            packaging.track == track
+                && packaging.track != caps::VideoTrackKind::Unknown
+                && packaging.container.eq_ignore_ascii_case(container)
+        })
     }
     fn allows_audio(&self, codec: &str) -> bool {
         self.audio_codecs
@@ -419,7 +479,15 @@ impl DeviceProfile {
     /// asked for; everything else is routed by `dv_handling` to the conversion
     /// where this node can build one, and to the compatible base layer or a
     /// re-encode where it cannot — all of which decode.
+    ///
+    /// A source whose RPUs were found only in its pictures, with no
+    /// configuration record, is never decoded *as Dolby Vision* by a copy:
+    /// the copy carries no signalling for a decoder to act on, and a Profile 5
+    /// base read without its RPUs is the wrong picture.
     pub fn decodes_dolby_vision_as_copied(&self, file: &MediaFile) -> bool {
+        if dolby_vision_in_band_only(file) {
+            return false;
+        }
         if dolby_vision_is_dual_layer(file) {
             return self.enumerates_dolby_vision_profile(file);
         }
@@ -495,6 +563,14 @@ pub struct RenderCaps {
     /// server-side answers, and it is a setting an operator can turn off
     /// without rebuilding.
     pub dolby_vision_convert: bool,
+    /// Whether every catalogue row has had its video codec tag recorded
+    /// (the scanner writes it for new files; a backfill fills the rest and
+    /// then stamps `jobs.video_codec_tag_backfilled`). Until then a Matroska
+    /// row without a tag may be a track nobody looked at, so it is not read
+    /// as the native mapping ([`caps::VideoTrackKind::of`]). False is the
+    /// safe answer: such a file is re-encoded for a client whose claim
+    /// depends on the mapping.
+    pub video_codec_tags_recorded: bool,
 }
 
 impl RenderCaps {
@@ -508,6 +584,7 @@ impl RenderCaps {
             hdr10_passthrough: false,
             hdr10_max_height: 0,
             dolby_vision_convert: false,
+            video_codec_tags_recorded: false,
         }
     }
 
@@ -519,6 +596,8 @@ impl RenderCaps {
             hdr10_passthrough: true,
             hdr10_max_height: HDR10_MAX_MEASURED_HEIGHT,
             dolby_vision_convert: true,
+            // A catalogue fact, not a renderer: a caller that knows it says so.
+            video_codec_tags_recorded: false,
         }
     }
 }
@@ -836,16 +915,29 @@ impl Checks {
 
 /// Run every compatibility check, collecting human reasons for the ones that
 /// fail (empty ⇒ direct-playable, profile-wise).
-fn evaluate(file: &MediaFile, profile: &DeviceProfile) -> (Checks, Vec<String>) {
+fn evaluate(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> (Checks, Vec<String>) {
     let mut reasons = Vec::new();
 
-    let video_ok = file.video_codec.is_none() || profile.allows_video(&file.video_codec);
-    if !video_ok {
+    let codec_ok = file.video_codec.is_none() || profile.allows_video(&file.video_codec);
+    if !codec_ok {
         reasons.push(format!(
             "video codec {} unsupported",
             file.video_codec.as_deref().unwrap_or("unknown")
         ));
     }
+    // A claimed codec the client cannot read from this file's packaging is
+    // not playable as it sits. It is re-encoded like any other video the
+    // client cannot take; [`decide`] keeps a readable one out of a remux.
+    let packaging_ok =
+        !codec_ok || profile.reads_video_packaging(file, node.video_codec_tags_recorded);
+    if !packaging_ok {
+        reasons.push(format!(
+            "{} video is not readable from this {} packaging on this client",
+            file.video_codec.as_deref().unwrap_or("unknown"),
+            file.container.as_deref().unwrap_or("unknown")
+        ));
+    }
+    let video_ok = codec_ok && packaging_ok;
 
     let codec_height = file
         .video_codec
@@ -888,7 +980,13 @@ fn evaluate(file: &MediaFile, profile: &DeviceProfile) -> (Checks, Vec<String>) 
     // negotiated is excused. Plain HDR10/HLG still needs `supports_hdr`, and
     // a client that never claimed DV (or claimed other profiles) still
     // tone-maps, so an SDR-only client cannot be handed HDR by this.
-    let dolby_vision_claimed = is_dolby_vision(file) && profile.allows_dolby_vision(file);
+    //
+    // An in-band-only source is not claimed by anyone: a copy of it is its
+    // base layer, so the base layer's own HDR has to be presentable, and the
+    // DV copy-remux normalization has nothing to normalize.
+    let dolby_vision_claimed = is_dolby_vision(file)
+        && !dolby_vision_in_band_only(file)
+        && profile.allows_dolby_vision(file);
     let hdr_ok = file.hdr.is_none() || profile.supports_hdr || dolby_vision_claimed;
     if !hdr_ok {
         reasons.push(format!(
@@ -1018,8 +1116,9 @@ fn progressive_hevc_normalization_reason(file: &MediaFile) -> String {
     }
 }
 
-/// Is this source Dolby Vision — i.e. does it carry a DV configuration a
-/// player either understands or chokes on?
+/// Is this source Dolby Vision — i.e. does it carry Dolby Vision RPUs,
+/// declared by a configuration record a player either understands or chokes
+/// on, or found in its own pictures ([`dolby_vision_in_band_only`])?
 pub fn is_dolby_vision(file: &MediaFile) -> bool {
     file.hdr.as_deref() == Some("dolby_vision")
 }
@@ -1129,27 +1228,51 @@ pub fn delivered_dynamic_range(
     }
 }
 
-/// The scan found HDR10+ (SMPTE ST 2094-40) dynamic metadata in the title's
-/// pictures. The grade column says `"hdr10"` for such a title; the scan's
-/// label is the fact that separates the two.
+/// The title carries HDR10+ (SMPTE ST 2094-40) dynamic metadata of its own
+/// in its HDR10 pictures: a plain HDR10 title the scan labelled HDR10+, or a
+/// Dolby Vision title whose HDR10 base layer was observed to carry it
+/// ([`MediaFile::hdr10plus_authored`]; its label stays the Dolby Vision one).
+/// The grade column says `"hdr10"` for a plain one; this is the fact that
+/// separates the two. Every "has HDR10+ of its own" question asks this, so a
+/// hybrid's own metadata is carried, reported, and never generated over.
 pub fn is_hdr10plus(file: &MediaFile) -> bool {
-    file.hdr_format.as_deref() == Some("HDR10+")
+    file.hdr_format.as_deref() == Some("HDR10+") || file.hdr10plus_authored == Some(true)
+}
+
+/// Whether the title was checked and carries no HDR10+ of its own, so
+/// plurx may generate HDR10+ for it. A Dolby Vision title with an HDR10
+/// base needs a negative check for its current identity
+/// ([`MediaFile::hdr10plus_authored`] `Some(false)`); a title not yet
+/// checked waits, as the store's generation candidates do.
+pub fn checked_without_own_hdr10plus(file: &MediaFile) -> bool {
+    !is_hdr10plus(file) && file.hdr10plus_authored == Some(false)
+}
+
+/// Whether a delivery of `file` counts its own HDR10+: only an HDR10 one.
+/// HDR10+ is an attribute of an `hdr10` delivery; a delivery that keeps
+/// Dolby Vision is answered by its profile, even when its bytes still carry
+/// a hybrid's ST 2094-40 messages, so it reports no HDR10+.
+pub fn delivery_counts_hdr10plus(file: &MediaFile, delivers_dolby_vision: bool) -> bool {
+    is_hdr10plus(file) && !delivers_dolby_vision
 }
 
 /// The decision's `delivered_hdr10plus`: what a copy, remux or direct play
 /// does with the title's HDR10+, which is to keep it — the pictures go out
 /// unchanged. A transcode answers nothing here: whether its encoding carries
 /// or generates the metadata is a fact of the session it starts, whose start
-/// response answers it ([`hdr10plus_rows::delivered_hdr10plus`]).
+/// response answers it ([`hdr10plus_rows::delivered_hdr10plus`]). A
+/// delivery that keeps Dolby Vision (`delivered_dynamic_range` is
+/// `"dolby_vision"`) answers nothing either ([`delivery_counts_hdr10plus`]).
 pub fn delivered_hdr10plus(
     file: &MediaFile,
     method: PlaybackMethod,
+    delivered_dynamic_range: &str,
 ) -> Option<hdr10plus_rows::Hdr10PlusDelivered> {
     if method == PlaybackMethod::Transcode {
         return None;
     }
     hdr10plus_rows::delivered_hdr10plus(
-        is_hdr10plus(file),
+        delivery_counts_hdr10plus(file, delivered_dynamic_range == "dolby_vision"),
         hdr10plus_rows::Hdr10PlusDelivery::Copied,
     )
 }
@@ -1273,7 +1396,18 @@ pub fn dolby_vision_is_dual_layer(file: &MediaFile) -> bool {
 /// to; SDR and none are not — which is exactly what the label's
 /// "(HDR10-compatible)" and "(HLG-compatible)" markers were derived from, so
 /// the column and the fallback answer the same question from the same fact.
-fn has_compatible_dv_base(file: &MediaFile) -> bool {
+/// Was this source's Dolby Vision found only in its pictures, with no
+/// configuration record for a copy to hand over?
+///
+/// Such a stream reaches every client as its base layer: a decoder without
+/// Dolby Vision ignores the RPU NAL units and has no configuration to
+/// reject, and one with Dolby Vision is told nothing that would make it read
+/// them.
+pub fn dolby_vision_in_band_only(file: &MediaFile) -> bool {
+    is_dolby_vision(file) && file.dolby_vision.in_band_only
+}
+
+pub fn has_compatible_dv_base(file: &MediaFile) -> bool {
     if let Some(compat) = file.dolby_vision.bl_compat_id {
         return matches!(compat, 1 | 4 | 6);
     }
@@ -1422,7 +1556,11 @@ fn dv_handling(
     node: &RenderCaps,
     target: OutputGrade,
 ) -> DvHandling {
-    if !is_dolby_vision(file) || profile.decodes_dolby_vision_as_copied(file) {
+    if !is_dolby_vision(file)
+        || profile.decodes_dolby_vision_as_copied(file)
+        // Nothing to strip: the compatible base is what every client decodes.
+        || (dolby_vision_in_band_only(file) && has_compatible_dv_base(file))
+    {
         DvHandling::None
     } else if dolby_vision_converts_to_p81(file, profile, node) {
         DvHandling::Convert
@@ -1445,7 +1583,7 @@ fn dv_handling(
 /// re-encode of any HDR source keeps its grade or tone-maps
 /// ([`target_grade`]).
 pub fn decide(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> Decision {
-    let (mut c, mut reasons) = evaluate(file, profile);
+    let (mut c, mut reasons) = evaluate(file, profile, node);
     // A converted stream carries Dolby Vision too, so it preserves. The two
     // flags are set together and read together: `preserve` decides whether the
     // copy's bitstream filter keeps the RPU NAL units, and `convert` decides
@@ -1588,6 +1726,27 @@ pub fn decide(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> D
         reasons.push(limit.reason(lost_range));
     }
 
+    // A manual A/V sync correction can only be applied by ffmpeg, so direct
+    // play is off the table for that file — remux at minimum.
+    let has_av_offset = file.audio_offset_ms != 0;
+
+    // A codec the client reads from named packagings only is never copied.
+    // The client vouched for files; a remux hands it the same stream in
+    // fragmented MP4, which nothing claimed. The file plays as it is or the
+    // video is re-encoded, as it was before the codec could be claimed. Decided
+    // here, before any reason below describes a copy that will not happen.
+    if !c.needs_transcode()
+        && (!c.container_ok || !c.audio_ok || has_av_offset)
+        && profile.video_copy_needs_source_packaging(file)
+    {
+        c.video_ok = false;
+        reasons.push(format!(
+            "{} video is claimed for whole files only on this client, so it is not copied \
+             into another container",
+            file.video_codec.as_deref().unwrap_or("unknown")
+        ));
+    }
+
     if stripped_dolby_vision {
         reasons.push(if c.needs_transcode() {
             // The strip was planned and then overtaken. Say what actually
@@ -1601,9 +1760,6 @@ pub fn decide(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> D
         });
     }
 
-    // A manual A/V sync correction can only be applied by ffmpeg, so direct
-    // play is off the table for that file — remux at minimum.
-    let has_av_offset = file.audio_offset_ms != 0;
     if has_av_offset {
         reasons.push(format!(
             "audio-sync correction {:+} ms",
@@ -1641,6 +1797,12 @@ pub fn decide(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> D
     // no copy pipe left to convert RPUs in and nothing to convert them for.
     let convert_dolby_vision = convert_dolby_vision && method != PlaybackMethod::Transcode;
     let audio = resolve_audio_for_method(file, profile, method);
+    let dynamic_range = delivered_dynamic_range(
+        file,
+        method,
+        preserve_dolby_vision && method != PlaybackMethod::Transcode,
+        transcode_grade,
+    );
     Decision {
         method,
         reasons,
@@ -1649,19 +1811,14 @@ pub fn decide(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> D
         preserve_dolby_vision: preserve_dolby_vision && method != PlaybackMethod::Transcode,
         convert_dolby_vision,
         container: "mp4",
-        delivered_dynamic_range: delivered_dynamic_range(
-            file,
-            method,
-            preserve_dolby_vision && method != PlaybackMethod::Transcode,
-            transcode_grade,
-        ),
+        delivered_dynamic_range: dynamic_range,
         delivered_dolby_vision_profile: delivered_dolby_vision_profile(
             file,
             method,
             preserve_dolby_vision && method != PlaybackMethod::Transcode,
             convert_dolby_vision,
         ),
-        delivered_hdr10plus: delivered_hdr10plus(file, method),
+        delivered_hdr10plus: delivered_hdr10plus(file, method, dynamic_range),
         transcode_grade,
     }
 }
@@ -1676,7 +1833,7 @@ pub fn decide_forced(
     match force {
         Force::Auto => decide(file, profile, node),
         Force::Transcode => {
-            let (_, mut reasons) = evaluate(file, profile);
+            let (_, mut reasons) = evaluate(file, profile, node);
             reasons.insert(0, "forced transcode (manual quality)".to_owned());
             // The quality menu's Transcode used to be pinned to SDR, on the
             // reasoning that widening it would be a grade change nobody asked
@@ -1715,7 +1872,7 @@ pub fn decide_forced(
             // Never re-encode video: direct-play when the browser can take the
             // container + audio, else a copy-video remux. If the pick turns out
             // undecodable, the client's error path falls back to transcode.
-            let (c, _) = evaluate(file, profile);
+            let (c, _) = evaluate(file, profile, node);
             let has_av_offset = file.audio_offset_ms != 0;
             // A DV source this client can't decode still may not be handed
             // over raw — Original means "no video re-encode", which a strip
@@ -1757,6 +1914,10 @@ pub fn decide_forced(
             let preserve_dolby_vision = convert_dolby_vision
                 || (is_dolby_vision(file) && profile.decodes_dolby_vision_as_copied(file));
             let audio = resolve_audio_for_method(file, profile, method);
+            // Original never re-encodes video, so there is no grade: the
+            // method is DirectPlay or Remux and the grade argument is inert.
+            let dynamic_range =
+                delivered_dynamic_range(file, method, preserve_dolby_vision, OutputGrade::Sdr);
             Decision {
                 method,
                 reasons,
@@ -1765,21 +1926,14 @@ pub fn decide_forced(
                 preserve_dolby_vision,
                 convert_dolby_vision,
                 container: "mp4",
-                // Original never re-encodes video, so there is no grade: the
-                // method is DirectPlay or Remux and this argument is inert.
-                delivered_dynamic_range: delivered_dynamic_range(
-                    file,
-                    method,
-                    preserve_dolby_vision,
-                    OutputGrade::Sdr,
-                ),
+                delivered_dynamic_range: dynamic_range,
                 delivered_dolby_vision_profile: delivered_dolby_vision_profile(
                     file,
                     method,
                     preserve_dolby_vision,
                     convert_dolby_vision,
                 ),
-                delivered_hdr10plus: delivered_hdr10plus(file, method),
+                delivered_hdr10plus: delivered_hdr10plus(file, method, dynamic_range),
                 transcode_grade: OutputGrade::Sdr,
             }
         }

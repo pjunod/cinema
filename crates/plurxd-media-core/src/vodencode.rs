@@ -8,6 +8,7 @@ pub mod dv_runtime;
 #[path = "dv_report_lifetime.rs"]
 pub(crate) mod dv_report_lifetime;
 
+#[cfg(any(test, not(unix)))]
 use plurx_core::transcode::audio_packets::source_audio_packet_evidence;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -425,7 +426,7 @@ pub(crate) fn carries_hdr10plus(
             plurx_core::transcode::dv_processing::DvSelection::Selected(_)
         )
         && options.pipeline == plurx_core::transcode::Pipeline::Hdr10Passthrough
-        && file.hdr_format.as_deref() == Some("HDR10+")
+        && plurx_core::playback::is_hdr10plus(file)
         && plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec::from_scan(
             file.video_codec.as_deref(),
         )
@@ -435,8 +436,9 @@ pub(crate) fn carries_hdr10plus(
 /// Whether an encoding may write HDR10+ generated from its Dolby Vision
 /// title's scan (E-3EDECE2CA6 AC-4..AC-6): the HDR10 passthrough grade of
 /// the base layer (Profile 7, or 8 with compatibility 1 or 6), for a display
-/// whose peak is unknown, of a title that carries no HDR10+ of its own (that
-/// one is carried instead, [`carries_hdr10plus`]). A known peak keeps the
+/// whose peak is unknown, of a title checked to carry no HDR10+ of its own
+/// (that one is carried instead, [`carries_hdr10plus`]; one not yet checked
+/// waits). A known peak keeps the
 /// delivery it has (AC-6). Whether a scan exists is the caller's read.
 pub(crate) fn generates_hdr10plus(
     file: &MediaFile,
@@ -454,7 +456,7 @@ pub(crate) fn generates_hdr10plus(
         && options.pipeline == plurx_core::transcode::Pipeline::Hdr10Passthrough
         && matches!(file.dolby_vision.profile, Some(7 | 8))
         && matches!(file.dolby_vision.bl_compat_id, Some(1 | 6))
-        && file.hdr_format.as_deref() != Some("HDR10+")
+        && plurx_core::playback::checked_without_own_hdr10plus(file)
         && file.video_codec.as_deref() == Some("hevc")
 }
 
@@ -2143,8 +2145,11 @@ impl Encoding {
         source: &std::fs::File,
         held_probe: &str,
         stream: &plurx_core::domain::AudioStream,
+        manager: &crate::transcode::TranscodeManager,
+        file: &plurx_core::domain::MediaFile,
+        reporter: &str,
     ) -> bool {
-        self.probe_split_source_audio(source, held_probe, stream)
+        self.probe_split_source_audio(source, held_probe, stream, manager, file, reporter)
             .await
             .is_some()
     }
@@ -2154,6 +2159,9 @@ impl Encoding {
         source: &std::fs::File,
         held_probe: &str,
         stream: &plurx_core::domain::AudioStream,
+        manager: &crate::transcode::TranscodeManager,
+        file: &plurx_core::domain::MediaFile,
+        reporter: &str,
     ) -> Option<()> {
         let track = self.shared_audio.as_mut()?;
         let probe: serde_json::Value = serde_json::from_str(held_probe).ok()?;
@@ -2194,22 +2202,45 @@ impl Encoding {
         }
         let index = u32::try_from(observed.get("index")?.as_u64()?).ok()?;
         let time_base = observed.get("time_base")?.as_str()?;
-        let bytes = crate::ffmpeg::held_source_audio_packets(
+        let probe = crate::ffmpeg::held_source_audio_packets(
             source,
             index,
             Duration::from_secs(2),
             64 * 1024 * 1024,
+        );
+        #[cfg(unix)]
+        let evidence = crate::copy_analysis::packet_work::foreground(
+            manager,
+            self.store.as_ref(),
+            file,
+            &self.source_object_version,
+            crate::copy_analysis::packet_work::Contract {
+                stream: index,
+                ordinal: stream.index,
+                codec: codec.into(),
+                channels,
+                rate,
+                time_base: time_base.into(),
+                origin: self.source_clock.origin_microseconds(),
+                ticks: packet_ticks,
+                clock_reporter: reporter.to_owned(),
+                scanner: String::new(),
+            },
+            probe,
         )
-        .await
-        .ok()?;
-        let evidence = source_audio_packet_evidence(
-            &bytes,
-            index,
-            time_base,
-            self.source_clock.origin_microseconds(),
-            packet_ticks,
-            rate,
-        )?;
+        .await?;
+        #[cfg(not(unix))]
+        let evidence = {
+            let _ = (manager, file, reporter);
+            source_audio_packet_evidence(
+                &probe.await.ok()?,
+                index,
+                time_base,
+                self.source_clock.origin_microseconds(),
+                packet_ticks,
+                rate,
+            )?
+        };
         track
             .select_source_copy(plurx_core::transcode::VodSourceAudio::at_rate(
                 codec,

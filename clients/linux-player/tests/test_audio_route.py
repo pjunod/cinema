@@ -675,8 +675,8 @@ class RouteRenegotiation(LauncherCase):
         settle = SessionPlayback.settle_quality
         attempts = []
 
-        def creating(player, position):
-            result = create(player, position)
+        def creating(player, position, **options):
+            result = create(player, position, **options)
             if player.changing:
                 attempts.append(player)
                 if when == "create":

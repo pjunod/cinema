@@ -73,6 +73,7 @@ def valid_choices(data):
         "quality": lambda v: isinstance(v, str) and (v == "original" or
                                                     re.fullmatch("[1-9][0-9]{0,3}", v) and int(v) <= 2160),
         "brightness": lambda v: v in ("absolute", "relative"),
+        "range": lambda v: v == "hdr10plus",
         "audio": valid_ref,
         "subtitle": lambda v: v == -1 or valid_ref(v),
         "zoom": lambda v: type(v) in (int, float) and -2 <= v <= 2,
@@ -136,7 +137,35 @@ def output_menu(native, tracks, default, selected):
          "reason": None if name == "auto" else reason}
         for name, label in (("auto", "Automatic mapping"), ("relative", "DV · Desktop"),
                             ("absolute", "DV · Absolute"))
-    ] + [{"label": "HDR10+", "reason": "No independent metadata selector"}]
+    ]
+
+
+def range_menu(decision, renderer, mode):
+    """Dolby Vision or the title's own HDR10+ on its HDR10 base.
+
+    Offered only for a Dolby Vision title the server checked
+    (`source.hdr10plus_authored`); the live decision, not the saved choice,
+    says which one plays. ``renderer`` is whether mpv can drop Dolby Vision
+    metadata, which only a direct play needs.
+    """
+    decision = decision if isinstance(decision, dict) else {}
+    source = decision.get("source") if isinstance(decision.get("source"), dict) else {}
+    if source.get("hdr") != "dolby_vision" or source.get("dv_profile") not in (7, 8):
+        return []
+    authored = source.get("hdr10plus_authored")
+    reason = None
+    if authored is None:
+        reason = "Not checked yet"
+    elif authored is not True:
+        reason = "No HDR10+ of its own"
+    elif mode == "transcode":
+        reason = "Original quality only"
+    elif mode == "direct" and not renderer:
+        reason = "Needs Cinema’s DV renderer"
+    playing = decision.get("delivered_hdr10plus") == "copied" and decision.get("delivered_dynamic_range") == "hdr10"
+    return [{"id": "auto", "label": "Dolby Vision", "selected": not playing, "choice": "range"},
+            {"id": "hdr10plus", "label": "HDR10+ (authored)", "selected": playing,
+             "choice": "range", "reason": reason}]
 
 
 def embedded_ids(kind, tracks, decision):
