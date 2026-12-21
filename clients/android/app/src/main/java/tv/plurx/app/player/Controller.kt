@@ -1171,7 +1171,9 @@ class Controller internal constructor(
      * player exists — so asking it per snapshot would be both illegal here and
      * wasteful.
      */
-    private var autoCatalog = plan.qualityCandidates
+    /** Every catalogue this playback adopts passes [autoCandidatesFor]. */
+    private var autoCatalog: List<tv.plurx.app.data.QualityCandidate> = plan.qualityCandidates
+        set(value) { field = autoCandidatesFor(value, forceCompatibilityTranscode) }
     private var continuousAutoRequest = 0L
     private var continuousAutoEpoch = 0L
     private var autoMeasuredOutputs = emptyList<tv.plurx.app.data.MeasuredCandidateOutput>()
@@ -1476,6 +1478,12 @@ class Controller internal constructor(
         val position = realPosition()
         compatibilityTranscodeUsed = true
         forceCompatibilityTranscode = true
+        // The standing Auto candidate names the bytes the device just refused.
+        // Re-reading the catalogue drops the copy routes, and the withdrawn
+        // candidate leaves the choice of an encoded route to the server.
+        autoCatalog = autoCatalog
+        autoDesiredCandidate = null
+        playbackIntent.requestAutomaticCandidate(null, null)
         subtitleDelivery = routeSubtitle(trackFor(selectedSubtitle), subtitleDelivery).delivery
         restartAt(position, "fallback")
         raiseRecoveryStep(refusal, "Switching to a compatible stream.")
@@ -4603,7 +4611,7 @@ class Controller internal constructor(
             else -> SubtitleMode.NATIVE
         }
         return ClientSelection(
-            quality = playbackIntent.retainedControlQuality ?: when (val requested = playbackIntent.desiredQuality) {
+            quality = executableQuality(playbackIntent.retainedControlQuality ?: when (val requested = playbackIntent.desiredQuality) {
                 PlaybackQuality.Auto -> if (tv.plurx.app.data.Session.displayAwareAuto &&
                     autoRouteProtocol == "route-v1" &&
                     tv.plurx.app.data.Session.displayAwareAutoProtocol == "route-v1") {
@@ -4617,7 +4625,7 @@ class Controller internal constructor(
                 else -> requested.rungHeight
                     ?.let(QualitySelection::Manual)
                     ?: QualitySelection.Auto
-            },
+            }, autoCatalog, forceCompatibilityTranscode),
             audioTrack = selectedAudio?.toInt(),
             subtitle = SubtitleSelection(
                 mode = mode,
