@@ -2,15 +2,17 @@
 //! side: read and write rates and the time the server takes to answer, per
 //! export, from `/proc/self/mountstats`.
 //!
-//! The library disks are shared. Curator imports to them, Runner publishes
-//! to them, playback and the catalogue walks read them, and a USB disk behind
+//! The library disks are shared. Curator imports to them, playback and the
+//! catalogue walks read them, and a USB disk behind
 //! a NAS serves one whole-file reader well and two badly. Cinema cannot see
 //! the others' I/O, but it can see what the server does with its own: an
 //! export whose reads take seconds is saturated, whoever saturated it.
 //!
 //! The reading is advisory: it decides nothing on the playback path. The
 //! catalogue walks and the Disks view read it, and `GET /api/v1/system/io`
-//! offers it to Curator and Runner, which publish the same shape.
+//! offers it to Curator, which publishes the same shape and reads this one.
+//! Runner is not a peer: it writes to its own processing volume, and the
+//! move onto a library disk is Curator's import (Curator ADR 0032).
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
