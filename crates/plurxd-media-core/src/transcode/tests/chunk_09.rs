@@ -3117,6 +3117,7 @@ async fn graph_holding(
         )
         .expect("origin"),
         native_bl: (64, 64),
+        enhancement_index: None,
         source_clock: plurx_core::transcode::VodSourceClock::ReportedOrigin(0),
         source_mastering: Ok(None),
         source_mastering_minimum: Ok(None),

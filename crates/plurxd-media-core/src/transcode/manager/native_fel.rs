@@ -362,6 +362,7 @@ impl TranscodeManager {
             source_origin,
             source_clock,
             native_bl: clock.native_raster,
+            enhancement_index: clock.enhancement_index,
             preferences,
             display_target: None,
             display: None,

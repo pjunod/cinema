@@ -86,6 +86,11 @@ pub fn split_layers(document: &Value) -> Option<SplitLayers> {
     })
 }
 
+/// The separate enhancement stream, numbered as the render helper takes it.
+pub fn enhancement_index(document: &Value) -> Option<u8> {
+    u8::try_from(split_layers(document)?.enhancement).ok()
+}
+
 /// The stream a viewer watches: the first picture, passing over a separate
 /// enhancement layer that the file puts before its base.
 pub fn picture_stream(document: &Value) -> Option<&Value> {

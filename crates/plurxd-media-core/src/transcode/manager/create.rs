@@ -4995,6 +4995,7 @@ impl TranscodeManager {
                     }
                     let mut runtime = RuntimeRecipe { adaptive_terminal: std::sync::OnceLock::new(), tools, source, source_offsets, source_frame_probe,
                         source_tick, source_origin, native_bl, source_clock, preferences,
+                        enhancement_index: plurx_core::scan::dv_layers::enhancement_index(&document),
                         display_target,
                         display: processed_work.and_then(|work| work.ask.canonical_caps.as_ref()).or_else(|| request_ask.as_ref().and_then(|ask| ask.canonical_caps.as_ref())).and_then(|caps| caps.display.clone()),
                         display_target_note: processed_work.and_then(|work| work.ask.display_target_note.clone()).or_else(|| request_ask.as_ref().and_then(|ask| ask.display_target_note.clone())),

@@ -669,15 +669,7 @@ pub(crate) async fn publish_title_with_tools_for_control(
 
 #[cfg(any(unix, test))]
 fn selected_video_stream(document: &serde_json::Value) -> Option<&serde_json::Value> {
-    document.get("streams")?.as_array()?.iter().find(|stream| {
-        stream.get("codec_type").and_then(serde_json::Value::as_str) == Some("video")
-            && stream
-                .get("disposition")
-                .and_then(|v| v.get("attached_pic"))
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0)
-                == 0
-    })
+    plurx_core::scan::dv_layers::picture_stream(document)
 }
 
 pub(super) fn selected_video_index(document: &serde_json::Value) -> Option<u8> {
