@@ -127,7 +127,7 @@ pub struct PlexSessionRow {
     /// The user whose own link plays (`user:` and `viewer:`); `None` under
     /// `admin:`.
     pub playing_user_id: Option<i64>,
-    /// That link's Plex `account_uuid` when it was chosen (v171). Set
+    /// That link's Plex `account_uuid` when it was chosen (v173). Set
     /// exactly when `playing_user_id` is: renewal and activation require
     /// the link to still be that account.
     pub playing_account_uuid: Option<String>,

@@ -2121,12 +2121,17 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
             max_bitrate_bps: _,
             present,
             dv_profiles,
+            packaging,
         } = entry;
         bytes = bytes
             .checked_add(codec.capacity())?
             .checked_add(requested_string_vec_bytes(profiles)?)?
             .checked_add(requested_vec_bytes(present)?)?
-            .checked_add(requested_vec_bytes(dv_profiles)?)?;
+            .checked_add(requested_vec_bytes(dv_profiles)?)?
+            .checked_add(requested_vec_bytes(packaging)?)?;
+        for readable in packaging {
+            bytes = bytes.checked_add(readable.container.capacity())?;
+        }
     }
     bytes = bytes
         .checked_add(requested_string_vec_bytes(audio)?)?

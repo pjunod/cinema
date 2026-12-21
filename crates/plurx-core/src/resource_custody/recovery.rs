@@ -313,7 +313,7 @@ impl PositivePreviousNamespaceExtinction {
             && same_owner(&self.current_owner, current)
             && self.old_owner.node_id == current.node_id
             && self.old_owner.cluster_id == current.cluster_id
-            && super::planning_exit::recycled_init_namespace(&self.old_owner, &self.witness)
+            && super::planning_exit::previous_init_exited(&self.old_owner, &self.witness)
             && matches!(ranks, (Some(old), Some(witness), Some(current))
                 if old < witness && witness <= current)
     }
@@ -321,10 +321,11 @@ impl PositivePreviousNamespaceExtinction {
 
 /// Select a witness for the old owner's PID namespace destruction from the
 /// complete validated journal, under the held installation lock. A recorded
-/// later same-boot init with the same nsfs token is the evidence; the current
-/// owner may be that witness only when this process is now PID 1 of the
-/// namespace it recorded. Anything else, including a different token, a
-/// non-init owner or an earlier witness, leaves the old obligations held.
+/// later same-boot init that either recycled the old nsfs token or is init of
+/// a different namespace is the evidence (`planning_exit::previous_init_exited`);
+/// the current owner may be that witness only when this process is now PID 1
+/// of the namespace it recorded. Anything else, including a non-init owner, an
+/// unknown boot or an earlier witness, leaves the old obligations held.
 pub(crate) fn prove_previous_namespace_extinction(
     options: &OpenOptions,
     connection: &Connection,
@@ -365,7 +366,7 @@ pub(crate) fn prove_previous_namespace_extinction(
     let mut witness: Option<(i64, &OwnerIdentity)> = None;
     for (rank, candidate) in &owners {
         let rank = *rank;
-        if !super::planning_exit::recycled_init_namespace(old, candidate) {
+        if !super::planning_exit::previous_init_exited(old, candidate) {
             continue;
         }
         if rank <= old_rank

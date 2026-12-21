@@ -40,6 +40,30 @@ struct SharedDecisionClient {
         return data
     }
 
+    /// The Source's Level 5 active-area timeline through B, under the same
+    /// signed subject as published captions. B applies `If-None-Match`
+    /// itself and relays the Source's `202` and typed `404`.
+    func dvActiveArea(context: PlaybackFileContext, ifNoneMatch: String?) async throws -> DVActiveAreaFetch {
+        try requireCurrent()
+        let resource = "dv/active-area.json"
+        guard context.reference != nil, let url = URL(string: origin + (try context.path(resource))) else { throw APIError.badURL }
+        var request = URLRequest(url: url); request.httpMethod = "GET"; request.timeoutInterval = 30
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        if let ifNoneMatch { request.setValue(ifNoneMatch, forHTTPHeaderField: "If-None-Match") }
+        try authorize(&request)
+        let response: SharedDecisionHTTPResponse
+        do {
+            response = try await SharedDecisionReadOperation(request: request, configuration: configuration,
+                statuses: [200, 202, 304], maxBytes: DVActiveAreaTimeline.maximumBytes, allowEmpty: true, typedRefusals: true,
+                current: { try requireCurrent(); _ = try context.path(resource) }).readResponse()
+        } catch let error as APIError where error.httpStatus == 404 && error.refusalCode != nil {
+            try requireCurrent()
+            return try DVActiveAreaFetch.read(status: 404, data: Data(), refusalCode: error.refusalCode)
+        }
+        try requireCurrent(); try Task.checkCancellation()
+        return try DVActiveAreaFetch.read(status: response.status, data: response.data)
+    }
+
     /// `force` replaces the quality's own force for one ask: the re-decide
     /// after a Plex server refused a direct play asks `transcode`.
     func decision(context: PlaybackFileContext, selection: PrePlaySelection = .none,

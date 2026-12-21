@@ -1855,18 +1855,21 @@ mod tests {
             // v165 adds only the waiter consumer index; the fixture rewind
             // drops it with the subtitle scheduling indexes.
             "CREATE INDEX background_job_waiters_consumer",
-            // v166–v168: the Plex accounts and the Plex import/session
+            // v166 adds the empty DV active-area table; the shared rewind
+            // drops it before v165.
+            "CREATE TABLE dv_active_area",
+            // v167–v169: the Plex accounts and the Plex import/session
             // adjuncts. The shared rewind drops them while they are empty.
             "CREATE TABLE plex_accounts",
             "CREATE TABLE sharing_plex_imports",
             "CREATE TABLE sharing_plex_sessions",
-            // v169: Plex server epochs, also dropped while empty.
+            // v170: Plex server epochs, also dropped while empty.
             "CREATE TABLE plex_server_epochs",
-            // v170: the Plex session player key, dropped with its table.
+            // v171: the Plex session player key, dropped with its table.
             "ADD COLUMN player_key",
-            // v171: the Plex session predecessor, dropped with its table.
+            // v172: the Plex session predecessor, dropped with its table.
             "ADD COLUMN predecessor",
-            // v172: the Plex session's playing account, dropped with its table.
+            // v173: the Plex session's playing account, dropped with its table.
             "ADD COLUMN playing_account_uuid",
         ];
 

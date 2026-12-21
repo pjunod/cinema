@@ -832,6 +832,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "active_hdr10plus_generation_job",
     "hdr10plus_generation_counts",
     "publish_hdr10plus_generation_job",
+    "dv_active_area",
     "active_audio_equivalence_job",
     "publish_audio_equivalence_job",
     // F+ curve fits: demand, the one-write fenced publication, the current
@@ -21578,6 +21579,7 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "delegation_clients",
             "delegation_codes",
             "delegation_grants",
+            "dv_active_area",
             "dv_conversions",
             "dv_recovery_guards",
             "dvr_recordings",
@@ -23974,7 +23976,12 @@ fn contract_inventory_matches_every_store_method() {
     // that snapshot. Named in `MEDIA_METHODS`, covered on both backends by
     // `authored_hdr10plus_is_fenced_to_the_file_and_gates_generation`.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 708, "review the Store method count");
+    // 708 -> 709: `dv_active_area` reads a title's Level 5 active-area
+    // outcome, which `publish_dv_levels_job` now writes with the levels
+    // graft. Named in BACKGROUND_JOB_METHODS, covered on both backends by
+    // dv_title_probe_provenance::dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 709, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

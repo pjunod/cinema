@@ -484,6 +484,9 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     assert!(names.contains(&"cluster_fragment_index_artifacts"));
     assert!(names.contains(&"cluster_fragment_index_locations"));
     assert!(names.contains(&"dv_conversions"));
+    // The active-area outcome travels with the levels record it was
+    // published with; the record alone would never be read again.
+    assert!(names.contains(&"dv_active_area"));
     assert!(names.contains(&"dv_recovery_guards"));
     assert!(names.contains(&"analysis_requests"));
     assert!(names.contains(&"analysis_attempts"));
@@ -628,10 +631,11 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // cues, progress and receipts originated in v112 and v119. Finished
     // stored tracks, server finish demand and revision exclusions arrived in v147.
     // 130 with personal access tokens and API-key end dates (SQLite v152).
-    // 131 with linked Plex accounts (SQLite v166; sealed `token`); 133 with
-    // Plex imports (v167; sealed `token_envelope`) and sessions (v168).
-    // 134 with Plex server epochs (v169).
-    assert_eq!(names.len(), 134, "review every imported durable table");
+    // 131 with the Dolby Vision Level 5 active-area outcome (SQLite v166).
+    // 132 with linked Plex accounts (v167; sealed token), 134 with Plex
+    // imports (v168; sealed token envelope) and sessions (v169), and
+    // 135 with Plex server epochs (v170).
+    assert_eq!(names.len(), 135, "review every imported durable table");
     assert!(names.contains(&"subtitle_translation_stored_tracks"));
     assert!(!names.contains(&"subtitle_translation_source_bindings"));
     assert!(!names.contains(&"subtitle_translation_read_leases"));

@@ -156,6 +156,25 @@ internal fun nodeFailoverEligible(errorCode: Int, responseCode: Int?): Boolean =
     else -> false
 }
 
+/**
+ * A source file whose picture the player cannot read does not fail. Media3
+ * drops a track its demuxer does not know and leaves one no decoder takes
+ * unselected, then plays the sound: no error is raised, and the viewer gets a
+ * black screen that looks like playback. When the plan says the file has a
+ * picture and the player's tracks hold none it could ever show, that is the
+ * same compatibility failure a decoder error is, and it takes the same rescue.
+ *
+ * Only a direct play hands Media3 the source file. [playableVideoGroups]
+ * counts groups with a track the player supports even beyond its declared
+ * limits, so a deliberately unselected or oversized picture is not a failure.
+ */
+internal fun pictureUnreadable(
+    deliveryMode: String,
+    planHasPicture: Boolean,
+    trackGroups: Int,
+    playableVideoGroups: Int,
+): Boolean = deliveryMode == "direct" && planHasPicture && trackGroups > 0 && playableVideoGroups == 0
+
 internal fun isCompatibilityPlaybackError(errorCode: Int): Boolean = errorCode in setOf(
     3001, // ERROR_CODE_PARSING_CONTAINER_MALFORMED
     3003, // ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED

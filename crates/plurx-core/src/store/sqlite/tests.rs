@@ -897,12 +897,13 @@ async fn v6_rebuild_preserves_everything() {
     // v163 indexes live subtitle operations for the finish slots.
     // v164 indexes subtitle jobs by operation for cancellation.
     // v165 indexes waiters by consumer for consumer-addressed settlement.
-    // v166 links a Plex account per user (Plex source connector); v167 and
-    // v168 record Plex imports and Plex playback sessions; v169 keeps each
-    // Plex server's catalogue epoch; v170-v172 add the Plex session's player
+    // v166 records each Dolby Vision title's Level 5 active-area outcome.
+    // v167 links a Plex account per user (Plex source connector); v168 and
+    // v169 record Plex imports and Plex playback sessions; v170 keeps each
+    // Plex server's catalogue epoch; v171-v173 add the Plex session's player
     // key, predecessor and playing account.
     assert_eq!(
-        version, 172,
+        version, 173,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

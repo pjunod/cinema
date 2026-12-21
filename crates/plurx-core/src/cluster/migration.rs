@@ -1833,6 +1833,13 @@ fn install_default_crypto_provider() {
 /// it, so the discarded log tail holds nothing a client was told was durable.
 /// A node with peers is left to Hiqlite, whose catch-up from the leader is the
 /// correct recovery there and does not fork membership.
+///
+/// **Missing state machine.** If the database is already gone (auto-heal
+/// deleted it and a crash landed before the rebuild wrote it back), there is
+/// nothing to preserve and the peer count is unknown. With the address
+/// unchanged and a local snapshot present, recovery is left to Hiqlite's
+/// start-up restore; with no snapshot, or with an address change, startup
+/// refuses and says why.
 #[cfg(feature = "hiqlite-store")]
 fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
     let active = config.storage.data_dir.join(HIQLITE_ACTIVE_DIRNAME);
@@ -1886,7 +1893,60 @@ fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
     // the bootstrap list once and is never refreshed, so a coordinator that has
     // since admitted a peer still reads as a lone voter and would rebuild
     // one-node Raft metadata that silently ejects it.
-    let admitted_peers = admitted_peer_count(&active, identity.raft_id)?;
+    //
+    // A missing state machine says nothing about peers, and leaves nothing for
+    // this rebuild to preserve. Hiqlite's auto-heal deletes the database when
+    // it finds its own lock and a crash can land before the rebuild writes it
+    // back, so the next boot finds the lock and no database. Reading that as
+    // "no admitted peers" sent a voter of a live cluster down the sole-voter
+    // snapshot below, which cannot open the missing file and failed every boot.
+    // Hiqlite's own recovery for an absent database restores the latest local
+    // snapshot and catches up from the cluster; that is the only recovery
+    // there is, for a sole voter as much as for a voter with peers.
+    let Some(admitted_peers) = admitted_peer_count(&active, identity.raft_id)? else {
+        let database = active
+            .join("state_machine")
+            .join("db")
+            .join(HIQLITE_DATABASE_FILENAME);
+        if address_changed {
+            return Err(StoreError::Migration(match existing_membership {
+                Some(_) => format!(
+                    "cluster.advertise_host changed, but the state machine database {} is \
+                     missing, so there is no committed membership to carry to the new address; \
+                     start once with the previous advertise_host so the node restores its state \
+                     machine, then change the address",
+                    database.display()
+                ),
+                None => format!(
+                    "cluster.advertise_host is set on a node with no recorded membership, and \
+                     the state machine database {} is missing, so there is nothing to advertise; \
+                     start once without advertise_host so the node restores its state machine, \
+                     then set it",
+                    database.display()
+                ),
+            }));
+        }
+        // Activation imports the operator's data straight into the state
+        // machine rather than through Raft, so replaying the log rebuilds none
+        // of it, and a node whose own log is intact is never sent a snapshot by
+        // a leader. Without a local snapshot to restore, Hiqlite would open an
+        // empty database; refuse here, where the cause can still be named.
+        if !has_local_state_machine_snapshot(&active)? {
+            return Err(StoreError::Migration(format!(
+                "the state machine database {} is missing and there is no local snapshot to \
+                 restore it from; starting would bring the node up without its activated data. \
+                 Restore this node from a backup, or remove it from the cluster and join it again",
+                database.display()
+            )));
+        }
+        tracing::warn!(
+            database = %database.display(),
+            "the state machine database is missing after an ungraceful shutdown; Hiqlite \
+             restores it from the latest local snapshot, replays the local Raft log, and catches \
+             up from the leader if this node has peers"
+        );
+        return Ok(());
+    };
     if admitted_peers > 0 {
         if address_changed {
             return Err(StoreError::Migration(format!(
@@ -1991,14 +2051,17 @@ fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
 /// before answering the joining node, and `remove_voter` tombstones it with
 /// `removed_at`. A store activated before the membership schema existed has no
 /// such table, which means no peer was ever admitted.
+///
+/// `None` means the state machine database is absent: the count is unknown,
+/// not zero, and the caller must not treat the node as a sole voter.
 #[cfg(feature = "hiqlite-store")]
-fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<u64, StoreError> {
+fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<Option<u64>, StoreError> {
     let database = active
         .join("state_machine")
         .join("db")
         .join(HIQLITE_DATABASE_FILENAME);
     if !path_exists(&database)? {
-        return Ok(0);
+        return Ok(None);
     }
     let connection = Connection::open_with_flags(
         &database,
@@ -2020,7 +2083,7 @@ fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<u64, StoreError> {
             StoreError::Migration(format!("inspecting replicated membership schema: {error}"))
         })?;
     if table_exists == 0 {
-        return Ok(0);
+        return Ok(Some(0));
     }
     let peers = connection
         .query_row(
@@ -2031,7 +2094,30 @@ fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<u64, StoreError> {
         .map_err(|error| {
             StoreError::Migration(format!("reading replicated cluster node records: {error}"))
         })?;
-    Ok(peers.max(0) as u64)
+    Ok(Some(peers.max(0) as u64))
+}
+
+/// Whether Hiqlite can rebuild a missing state machine database at startup
+/// from a local image: a pending snapshot it will recover, or a `current`
+/// pointer naming a snapshot file that exists. Mirrors the order
+/// `StateMachineSqlite::new` in vendor/hiqlite follows; a pointer of `none`
+/// means no snapshot has been taken yet.
+#[cfg(feature = "hiqlite-store")]
+fn has_local_state_machine_snapshot(active: &Path) -> Result<bool, StoreError> {
+    let snapshots = active.join("state_machine").join("snapshots");
+    if path_exists(&snapshots.join("pending"))? {
+        return Ok(true);
+    }
+    let pointer = snapshots.join("current");
+    let value = match std::fs::read_to_string(&pointer) {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(migration_io("reading", &pointer, error)),
+    };
+    let Ok(id) = uuid::Uuid::parse_str(value.trim()) else {
+        return Ok(false);
+    };
+    path_exists(&snapshots.join(id.to_string()))
 }
 
 #[cfg(feature = "hiqlite-store")]
