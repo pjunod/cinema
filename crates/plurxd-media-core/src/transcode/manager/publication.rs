@@ -35,6 +35,20 @@ fn native_fel_render_fits(
     needed <= lead
 }
 
+/// Prefer the latest candidate that fits and has an ordinary successor
+/// in hand. A longer segment can need more render time than its extra lead.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn newest_fitting_native_fel_candidate<T: Copy>(
+    pending: &[(u64, T)],
+    fits: &impl Fn(&(u64, T)) -> bool,
+) -> Option<(u64, T)> {
+    pending
+        .windows(2)
+        .rev()
+        .find(|pair| pair[0].0.checked_add(1) == Some(pair[1].0) && fits(&pair[0]))
+        .map(|pair| pair[0])
+}
+
 #[cfg(target_os = "linux")]
 async fn verified_native_fel_eof(
     session: &Session,
@@ -2189,14 +2203,7 @@ impl TranscodeManager {
             };
             // Keep a proved ordinary successor in hand before changing the
             // producer. Its exact open picture is checked independently.
-            // The newest such segment has the most lead; if it cannot be
-            // rendered in time, none can, and the renderer waits.
-            let mut target = pending
-                .windows(2)
-                .rev()
-                .find(|pair| pair[0].0.checked_add(1) == Some(pair[1].0))
-                .map(|pair| pair[0])
-                .filter(&fits);
+            let mut target = newest_fitting_native_fel_candidate(&pending, &fits);
             let continuation = last_committed.and_then(|index| index.checked_add(1));
             if let Some(next) = continuation {
                 // A contiguous segment can render privately as soon as its
@@ -2322,7 +2329,7 @@ impl TranscodeManager {
                 // Every render races the loss of its unpublished target: once
                 // the served frontier reaches the index, nothing can publish
                 // the render, and the next candidate needs the renderer.
-                let (windows, _) = {
+                let ((windows, _), render_elapsed) = {
                     // The ordinary writer can stop one cut short of a verified return
                     // when it reaches its soft time watermark. Keep this request
                     // scoped to the current Profile 8.1 candidate and exact successor.
@@ -2371,6 +2378,7 @@ impl TranscodeManager {
                             reason = &mut target_lost => return Err(reason.into()),
                         }
                     }
+                    let render_started_at = tokio::time::Instant::now();
                     let result = loop {
                         if return_verified {
                             if let Some(windows) = rendered.take() {
@@ -2381,7 +2389,9 @@ impl TranscodeManager {
                             outcome = &mut render, if !render_finished => {
                                 render_finished = true;
                                 match outcome {
-                                    Ok(windows) => rendered = Some(windows),
+                                    Ok(windows) => {
+                                        rendered = Some((windows, render_started_at.elapsed()));
+                                    }
                                     Err(error) => break Err(error),
                                 }
                             }
@@ -2441,25 +2451,21 @@ impl TranscodeManager {
                 {
                     return Err("native splice candidate budget expired".into());
                 }
-                Ok::<_, String>((bytes, report, prepared_init, rolling_deadline))
+                Ok::<_, String>((
+                    bytes,
+                    report,
+                    prepared_init,
+                    rolling_deadline,
+                    render_elapsed,
+                ))
             };
-            let (bytes, report, prepared_init, rolling_deadline) =
+            let (bytes, report, prepared_init, rolling_deadline, render_elapsed) =
                 match crate::source_custody::with_request(source_request.clone(), prepared).await {
-                    Ok(bytes) => {
-                        render_per_sample = u32::try_from(entry.samples.max(1))
-                            .ok()
-                            .map(|samples| started_at.elapsed() / samples);
-                        bytes
-                    }
+                    Ok(bytes) => bytes,
                     Err(error) => {
-                        if error == NATIVE_FEL_TARGET_LOST {
-                            // The render was still running: its cost is at
-                            // least the time it had.
-                            let floor = u32::try_from(entry.samples.max(1))
-                                .ok()
-                                .map(|samples| started_at.elapsed() / samples);
-                            render_per_sample = render_per_sample.max(floor);
-                        }
+                        // Only completed candidates update the estimate. A
+                        // target loss can occur at the return check or include
+                        // time spent settling the canceled renderer.
                         let error = session_log_text(&error, session_id);
                         tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
                         attempt, index, frontier, %error, "native FEL object declined");
@@ -2473,6 +2479,9 @@ impl TranscodeManager {
                         continue;
                     }
                 };
+            render_per_sample = u32::try_from(entry.samples.max(1))
+                .ok()
+                .map(|samples| render_elapsed / samples);
             let Some(_writer) = permit.ledger().register_writer(permit.key()) else {
                 return Ok(had_commit);
             };
@@ -3771,7 +3780,7 @@ mod prepublication_wait_tests {
 
 #[cfg(test)]
 mod native_fel_lead_tests {
-    use super::native_fel_render_fits;
+    use super::{native_fel_render_fits, newest_fitting_native_fel_candidate};
     use std::time::Duration;
 
     fn grid() -> plurx_core::transcode::VodFrameGrid {
@@ -3787,6 +3796,25 @@ mod native_fel_lead_tests {
         let per_sample = Some(Duration::from_millis(20_000) / 159);
         assert!(!native_fel_render_fits(grid(), per_sample, 159, 159));
         assert!(native_fel_render_fits(grid(), per_sample, 159, 720));
+    }
+
+    #[test]
+    fn the_latest_feasible_candidate_can_precede_a_longer_segment() {
+        let pending = [(1, 160), (2, 24), (3, 160), (4, 48)];
+        let render_per_sample = Some(Duration::from_millis(100));
+        let fits = |(index, samples): &(u64, u64)| {
+            let frames_ahead = pending
+                .iter()
+                .take_while(|(sealed, _)| sealed < index)
+                .map(|(_, frames)| frames)
+                .sum();
+            native_fel_render_fits(grid(), render_per_sample, *samples, frames_ahead)
+        };
+        assert!(!fits(&pending[2]));
+        assert_eq!(
+            newest_fitting_native_fel_candidate(&pending, &fits),
+            Some((2, 24))
+        );
     }
 
     #[test]
