@@ -1,13 +1,12 @@
 # Dolby Vision Level 5 as a caption placement hint on Apple
 
-**Status:** open — building (P69, effort E-ABBC02BC14). S1 (the levels pass
-records the active-area outcome) is in review as #2730; S2 (the
-`dv/active-area.json` endpoint, its sharing mirror and the §4.3 time-base
-tests) is in review, stacked on it; S3 (the Apple consumer) is in review,
-stacked on S2; S4 (real Dolby Vision device verification) is not started. It follows P55,
-the Apple caption placement that landed in #2552. The slices in §7 are the
-build order. Two adversarial review rounds on 2026-12-19 are
-recorded, with their resolutions, in §9.
+**Status.** The levels pass (S1, #2730), active-area endpoint and sharing
+mirror (S2, #2775), and source-clock origin correction (#2776) are on main.
+This slice adds the Apple consumer (S3). The Profile 8.1 fixtures are ready
+for S4 qualification on real decoded Dolby Vision frames with E-9DF17D04C0.
+P69 (E-ABBC02BC14) follows the P55 Apple caption placement in #2552. The
+slices in §7 give the build order. Section 9 records the adversarial reviews
+and their resolutions.
 
 ## 1. Problem
 
