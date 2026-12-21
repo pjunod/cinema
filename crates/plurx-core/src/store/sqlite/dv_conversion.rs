@@ -1855,6 +1855,9 @@ mod tests {
             // v165 adds only the waiter consumer index; the fixture rewind
             // drops it with the subtitle scheduling indexes.
             "CREATE INDEX background_job_waiters_consumer",
+            // v166 adds the empty DV active-area table; the shared rewind
+            // drops it before v165.
+            "CREATE TABLE dv_active_area",
         ];
 
         assert!(

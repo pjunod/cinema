@@ -247,6 +247,11 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # `cargo nextest list` the same feature arguments as `cargo nextest run`, which already had
 # them; a merge-base with no `cluster` feature gets none. No select, plan, shard, verdict,
 # report or archive step, command, filter, image or bound changes.
+# rust_units.py re-reviewed for targeted dev checks naming direct member dependencies:
+# devcheck_features also gives each named crate's direct member dependencies the lane's
+# features (plurx-core/hiqlite-store for crates with no cluster feature). It feeds only
+# compile.yml's targeted units check; every lane select, shard, verdict, merge-base and
+# archive command, filter, image, bound and the continuation schema are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '0ca8eda8814be345abc1104d9cdcb8592edbea8928a3e031fbfc6e2047cfd08e',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
@@ -256,7 +261,7 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': '96b5e36748e68c885c3cf741b7980d8a474607e5b87dcf6797a32e663faef524'}
+ 'validation/rust_units.py': 'f335495c825af9b50978baec0267d7f48915513eac48002e76ec3d4c61c9ca30'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.

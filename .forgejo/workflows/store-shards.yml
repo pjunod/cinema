@@ -244,6 +244,13 @@ jobs:
           retention-days: 14
       - name: Export the Store shard's exact line data
         if: inputs.measure-coverage && steps.store_shard.outcome == 'success'
+        # The binary was compiled in Dockerfile.store-shard's rust image, so
+        # its dependency sources sit under that image's homes, not this
+        # container's.
+        env:
+          CARGO_HOME: /usr/local/cargo
+          RUSTUP_HOME: /usr/local/rustup
+          CARGO_TARGET_DIR: ""
         run: >-
           python3 -m validation.coverage_profiles export --work "$STORE_COVERAGE_WORK"
           --object store-contract-export/store_contract --rustc-vv store-contract-export/rustc-vv.txt

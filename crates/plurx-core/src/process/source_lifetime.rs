@@ -10,8 +10,8 @@ mod descriptors;
 mod policy;
 pub use arguments::ArgumentProfile;
 pub use descriptors::{
-    register_daemon_file, DaemonFileRegistration, DescriptorManifest, InheritedFd, StdioFacts,
-    StdioMode,
+    named_pipe_path, register_daemon_file, DaemonFileRegistration, DescriptorManifest, InheritedFd,
+    StdioFacts, StdioMode,
 };
 pub use policy::{
     configure_brokered_cwd, configure_no_input_probe, daemon_roots_configured,

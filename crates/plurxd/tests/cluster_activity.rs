@@ -4357,6 +4357,22 @@ async fn node_a_forwards_intake_and_node_b_enters_and_leaves_maintenance() {
             );
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+        if accepting {
+            // Resuming is complete when it answers: node B's own readiness
+            // must not still report the fence it just lifted, with no wait.
+            let readiness = client
+                .get(format!("{b_base}/readyz"))
+                .send()
+                .await
+                .expect("node B readiness after resuming");
+            let readiness = readiness.text().await.unwrap_or_default();
+            assert_ne!(
+                readiness.trim(),
+                "maintenance",
+                "node B still reports maintenance after resuming\n{}",
+                cluster.diagnostics()
+            );
+        }
         let settled_by = Instant::now() + Duration::from_secs(30);
         loop {
             cluster.daemon(1).assert_running("after the intake change");
@@ -4439,7 +4455,13 @@ async fn node_a_forwards_intake_and_node_b_enters_and_leaves_maintenance() {
         .send()
         .await
         .expect("pause library work through node B");
-    assert_eq!(paused.status(), StatusCode::OK, "pause through node B");
+    let paused_status = paused.status();
+    let paused_body = paused.text().await.unwrap_or_default();
+    assert_eq!(
+        paused_status,
+        StatusCode::OK,
+        "pause through node B: {paused_body}"
+    );
     let media = root.path().join("control-media");
     std::fs::create_dir_all(&media).expect("control media directory");
     let library = client

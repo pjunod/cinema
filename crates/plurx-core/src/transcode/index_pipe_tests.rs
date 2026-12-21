@@ -1009,10 +1009,7 @@ fn playback_measurement_shares_one_input_and_preserves_both_output_recipes() {
                 }
                 assert_eq!(&measured[..playback.len()], playback.as_slice());
                 let measurement = &measured[playback.len()..];
-                assert_eq!(
-                    measurement,
-                    copy_index_output_args(&file, video, "pipe:4", false)
-                );
+                assert_eq!(measurement, copy_index_output_args(&file, video, "pipe:4"));
                 assert_eq!(
                     measured.iter().filter(|arg| arg.as_str() == "-i").count(),
                     1
@@ -1022,7 +1019,7 @@ fn playback_measurement_shares_one_input_and_preserves_both_output_recipes() {
                 // The live copy inspects its HEVC from a source tap, never
                 // from the log its other outputs' muxers also write.
                 assert!(!measured.iter().any(|arg| arg.contains("trace_headers")));
-                let index = copy_index_output_args(&file, video, "pipe:1", false);
+                let index = copy_index_output_args(&file, video, "pipe:1");
                 assert_eq!(
                     &index[index.len() - 9..index.len() - 1],
                     &playback[playback.len() - 9..playback.len() - 1]
@@ -1597,37 +1594,19 @@ fn rolling_copy_clock_maps_every_later_sample(kind: &str) {
     assert_eq!(index, observed.len(), "every picture was checked");
 }
 
-/// Both proof readers' shapes, whatever this build's `NATIVE` is: the tap
-/// reader traces nothing, and the trace reader traces the lead block alone,
-/// first in its chain, so it sees the source's parameter sets.
+/// No index block traces its headers on any platform: the proof reads the
+/// source tap, so FFmpeg's log carries no evidence.
 #[test]
-fn each_hevc_proof_reader_has_its_own_index_argv() {
+fn no_index_argv_traces_its_headers() {
     for file in index_fixture_files() {
-        let hevc = matches!(file.video_codec.as_deref(), Some("hevc"));
         for pair in every_copy_option().windows(2) {
-            let traced = |reader| {
-                copy_index_shared_args_with_reader(&file, "/dev/fd/3", pair, reader)
-                    .iter()
-                    .filter(|arg| arg.contains("trace_headers"))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            };
-            assert!(traced(HevcProofReader::SourceTap).is_empty());
-            let trace = traced(HevcProofReader::Trace);
-            assert_eq!(trace.len(), usize::from(hevc), "{trace:?}");
-            assert!(trace
-                .iter()
-                .all(|chain| chain == "trace_headers" || chain.starts_with("trace_headers,")));
+            let args = copy_index_shared_args_with_input(&file, "/dev/fd/3", pair);
+            assert!(
+                !args.iter().any(|arg| arg.contains("trace_headers")),
+                "{args:?}"
+            );
         }
     }
-    assert_eq!(
-        HevcProofReader::NATIVE,
-        if cfg!(unix) {
-            HevcProofReader::SourceTap
-        } else {
-            HevcProofReader::Trace
-        }
-    );
 }
 
 #[test]

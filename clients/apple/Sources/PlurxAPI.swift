@@ -657,6 +657,37 @@ struct PlurxAPI {
         }
     }
 
+    /// The Dolby Vision Level 5 active-area timeline, the caption placement
+    /// hint (docs/clients/DV-LEVEL5-CAPTION-HINT.md §4, §6.4). `ifNoneMatch`
+    /// is the cached generation's entity tag; a `304` keeps that copy.
+    func dvActiveArea(
+        fileId: Int,
+        fileContext: PlaybackFileContext? = nil,
+        ifNoneMatch: String?
+    ) async throws -> DVActiveAreaFetch {
+        let context = try PlaybackFileContext.localCall(fileId, context: fileContext)
+        guard let url = makeURL(try context.apiPath("dv/active-area.json")) else { throw APIError.badURL }
+        var request = URLRequest(url: url)
+        // The conditional request is ours; URLCache must not answer it.
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        if let ifNoneMatch { request.setValue(ifNoneMatch, forHTTPHeaderField: "If-None-Match") }
+        Session.shared.authorize(&request)
+        let data: Data
+        let response: URLResponse
+        do { (data, response) = try await ReadAfterHTTP.shared.data(for: request, using: session) }
+        catch { throw Self.transportError(from: error) }
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.transport("The active-area response was not HTTP.")
+        }
+        var code: String?
+        if http.statusCode == 404 {
+            do { try Self.check(http, data: data) } catch let error as APIError { code = error.refusalCode }
+        } else if ![200, 202, 304].contains(http.statusCode) {
+            try Self.check(http, data: data)
+        }
+        return try DVActiveAreaFetch.read(status: http.statusCode, data: data, refusalCode: code)
+    }
+
     func pgsOverlayObject(
         fileId: Int,
         trackIndex: Int,

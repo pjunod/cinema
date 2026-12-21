@@ -126,7 +126,7 @@ internal class SharedDecisionClient private constructor(private val auth: Sessio
         return SharedProgressResult.ResyncRequired(current)
     }
     suspend fun decision(context: PlaybackFileContext, device: Context, query: Map<String, String> = emptyMap()): Result {
-        val caps = Caps.snapshot(device).document
+        val caps = Caps.snapshot(device).document.forSharedPlay()
         return execute(context, caps, query)
     }
     /** Initial authenticated Shared Start; unsupported Local control fields are

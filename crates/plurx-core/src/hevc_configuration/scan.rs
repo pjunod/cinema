@@ -7,10 +7,10 @@
 //! in-band parameter sets included. [`Scan`] reads those bytes. Nothing here
 //! reads FFmpeg's log, so no other thread's output can change a verdict.
 //!
-//! The rules are the trace's ([`super::Trace`]), applied to bytes instead of
-//! printed fields: one VPS, SPS and PPS, every repetition byte-identical to
-//! the first, every slice on that PPS, the PPS on that SPS, the SPS on that
-//! VPS, and no unit of another layer.
+//! The rules are the ones the retired `trace_headers` reader applied to
+//! FFmpeg's printed fields, applied to bytes: one VPS, SPS and PPS, every
+//! repetition byte-identical to the first, every slice on that PPS, the PPS
+//! on that SPS, the SPS on that VPS, and no unit of another layer.
 
 use super::{
     PacketInspection, Proof, RangeInspection, MISSING_EXTRADATA_CONFIGURATION,
@@ -21,8 +21,7 @@ use super::{
 const VPS: u8 = 32;
 const SPS: u8 = 33;
 const PPS: u8 = 34;
-/// Larger than any legal parameter set; a bound on retained bytes, as the
-/// trace's `MAX_PARAMETER` was.
+/// Larger than any legal parameter set; a bound on retained bytes.
 const MAX_PARAMETER_SET: usize = 65536;
 /// `hvcC`'s fixed header, ISO/IEC 14496-15 8.3.3.1.
 const HVCC_HEADER: usize = 23;
@@ -56,14 +55,14 @@ pub struct Scan {
 
 /// The domain of [`Scan`]'s configuration digest: the raw bytes of the VPS,
 /// SPS and PPS it compares, in that order, each with a length prefix. The
-/// trace's `v1` digest was over FFmpeg's printed fields, so a `v1` and a
+/// retired trace reader's `v1` digest was over FFmpeg's printed fields, so a `v1` and a
 /// `v2` digest of one source never agree.
 const CONFIGURATION_DOMAIN: &[u8] = b"plurx.hevc-configuration.v2\0";
 
 impl Scan {
     /// The scan for a copy recipe; `promotes_parameter_sets` is
     /// `CopyVideoOptions::promotes_parameter_sets` of the identity the pass
-    /// proves, exactly as `Trace::for_copy` took it.
+    /// proves.
     pub fn for_copy(promotes_parameter_sets: bool) -> Self {
         Self {
             in_band_first: promotes_parameter_sets,

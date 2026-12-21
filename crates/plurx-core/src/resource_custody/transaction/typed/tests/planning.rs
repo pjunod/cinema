@@ -491,6 +491,30 @@ mod namespace_extinction {
         assert!(snapshot(&stuck.f.storage.connection, &stuck.f.storage.witness).is_err());
     }
 
+    /// Ordinary restarts never recycle the token: a later same-boot init of a
+    /// distinct namespace registered under the installation lock proves the
+    /// old init exited, and settles the family exactly as a recycled token.
+    #[test]
+    fn later_init_of_a_distinct_namespace_settles_the_stuck_planning_family() {
+        let mut stuck = stuck_family(init_owner(OLD_NAMESPACE, 89_914_803), &[]);
+        let later = init_owner("7:4026532811", 89_920_990);
+        let current = init_owner(OTHER_NAMESPACE, 92_690_680);
+        let closed = restart(&mut stuck, &[later.clone(), current.clone()]).unwrap();
+        assert!(closed.obligations.is_empty());
+        assert_eq!(closed.total, ResourceVector::default());
+        for obligation in [stuck.p, stuck.m] {
+            assert_eq!(phase(&stuck.f, obligation), "settled");
+            let record = audit(&stuck.f, obligation);
+            assert_eq!(record.witness_owner_id.uuid(), later.owner_id);
+            assert_eq!(record.closing_owner_id.uuid(), current.owner_id);
+        }
+        // Reconstruction re-derives the proof from the recorded owners.
+        snapshot(&stuck.f.storage.connection, &stuck.f.storage.witness).unwrap();
+    }
+
+    /// The test process is not PID 1, so the current owner cannot witness by
+    /// itself here; in production the restarted daemon is PID 1 of its own
+    /// fresh namespace and witnesses the old init's exit.
     #[test]
     fn a_different_namespace_token_without_a_witness_keeps_refusing() {
         let mut stuck = stuck_family(init_owner(OLD_NAMESPACE, 89_914_803), &[]);
