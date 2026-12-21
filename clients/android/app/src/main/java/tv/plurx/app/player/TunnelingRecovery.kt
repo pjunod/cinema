@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 
 /** PCM shares one refusal. A bitstream refusal applies to the sink's exact encoding. */
+@ConsistentCopyVisibility
 internal data class AudioPathKind private constructor(val encoding: Int?) {
     val wire: String get() = encoding?.let { "passthrough-$it" } ?: "decoded"
 
