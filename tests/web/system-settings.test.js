@@ -255,7 +255,7 @@ test('Reservations keep unknown task and memory peaks distinct from reserved min
   assert.match(html,/<span>Peak kernel tasks seen<\/span><span><span class="system-warn">Unknown<\/span> · unbounded/);
   assert.match(html,/Other playback paths are outside this accounting/i);
   assert.match(html,/2 held · <span class="system-warn">1 uncertain<\/span> · <span class="system-warn">custody unresolved<\/span>/);
-  assert.match(html,/<span class="system-warn">Unreconciled<\/span> · held, and blocks competing startup work/);
+  assert.match(html,/<span class="system-warn">Unreconciled<\/span> · held and charged; only that job’s resources are withheld, everything else serves/);
   assert.doesNotMatch(html,/type="checkbox"|disabled|>0<|NaN|Admitting/);
   const missing=card({state:'accounting_unavailable',unreconciled_custody:null,accounting:null});
   assert.match(missing,/Accounting is unknown \(accounting unavailable\)/);

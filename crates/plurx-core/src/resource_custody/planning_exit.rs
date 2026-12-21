@@ -111,7 +111,9 @@ fn later_init_of_distinct_namespace(old: &OwnerIdentity, witness: &OwnerIdentity
         && old_boot == witness_boot
         && old.node_id == witness.node_id
         && old.cluster_id == witness.cluster_id
-        && [old, witness].iter().all(|owner| init_of_recorded_namespace(owner))
+        && [old, witness]
+            .iter()
+            .all(|owner| init_of_recorded_namespace(owner))
         && old.platform_domain.namespace != witness.platform_domain.namespace
         && matches!(markers, (Some(old), Some(witness)) if old != 0 && witness > old)
 }
@@ -419,9 +421,7 @@ fn retired_rolling_copy_candidate(record: &ObligationRecord, snapshot: &Recovery
     {
         return false;
     }
-    let Some((scratch, _)) =
-        codec_v2::scratch::bootstrap::rolling_copy_scratch(manifest)
-    else {
+    let Some((scratch, _)) = codec_v2::scratch::bootstrap::rolling_copy_scratch(manifest) else {
         return false;
     };
     members.iter().any(|member| {
@@ -518,7 +518,9 @@ pub(super) mod tests {
             version: 1,
         }));
         assert!(refuses(&|o, _| o.platform_domain.namespace = None));
-        assert!(refuses(&|_, w| w.platform_domain.namespace = Some(String::new())));
+        assert!(refuses(
+            &|_, w| w.platform_domain.namespace = Some(String::new())
+        ));
         assert!(refuses(&|o, _| o.platform_domain.continuity_provider = None));
         assert!(refuses(&|_, w| w.platform_domain.platform = "macos".into()));
         assert!(refuses(&|_, w| w.daemon_process.domain = "other".into()));

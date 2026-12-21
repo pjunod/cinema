@@ -417,7 +417,6 @@ impl NodeResourceRuntime {
         Ok(())
     }
 
-
     /// The daemon's startup step after open: reconcile every supported exact
     /// recovery. A recovered job that stays unreconciled never stops the
     /// daemon: its obligation keeps its full ledger charge (admission cannot

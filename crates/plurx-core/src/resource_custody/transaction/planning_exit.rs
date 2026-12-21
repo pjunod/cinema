@@ -81,7 +81,8 @@ fn require_retired_scratch(
     members: &[TypedMemberRecord],
 ) -> Result<(), CustodyError> {
     let (member, plan, state) = rolling_copy_scratch_state(manifest, members)?;
-    let fold = scratch::bootstrap::restore(connection, obligation, graph, member, plan, Some(state))?;
+    let fold =
+        scratch::bootstrap::restore(connection, obligation, graph, member, plan, Some(state))?;
     let closed = fold.state();
     if closed != *state || !scratch_retired_closed(&closed) || !fold.files().is_empty() {
         return Err(codec::invalid());
