@@ -7,6 +7,12 @@ enhancement track needs stream association before route selection and a
 two-track reader before composition. This plan covers backlog P57 and
 E-F50C4EBE88 AC-3.
 
+**Status, 2026-12-21.** The reader exists as an
+[offline diagnostic](../../tools/dv_processing/diagnostics/two_track_reader/README.md)
+and passes the authored cold-seek comparison below. Nothing in the product
+uses it. Next is a count of dual-track titles in the library, which decides
+whether scanning and composition should follow. Real media stays open.
+
 ## Source association
 
 Bind the base layer (BL), enhancement layer (EL) and metadata roles to stable
@@ -26,7 +32,16 @@ Use signed rational timestamp conversion relative to the common source origin
 when comparing track times. A single-track source continues to use its
 existing access-unit split.
 
+Real Matroska files often set the base-layer flag in the enhancement track's
+record, so that record alone does not separate a split source from a
+single-track one. The access units do.
+
 ## Seek and preroll
+
+The reader finds the start by reading forward from each candidate seek point
+instead of comparing cluster positions. A demuxer seek can drop the other
+track's packets even within the cluster it lands in, so a computed position
+does not prove which packets will be read.
 
 1. Choose the requested base presentation time. For each selected track,
    resolve the decoder-safe random-access point needed to reach the requested
@@ -56,6 +71,17 @@ The cue and block rules are specified in
 [RFC 9559](https://www.rfc-editor.org/rfc/rfc9559.html), and the track-local
 Dolby Vision records are described in
 [Matroska's block addition mappings](https://www.matroska.org/technical/block_additional_mappings.html).
+
+## What the product does today
+
+Read from `scan/probe.rs` at `c71a514517` and from FFprobe on the authored
+source. No session was played.
+
+- The scanner and the `0:v:0` maps take the first video stream. When the
+  enhancement track comes first, that is the picture they select.
+- When the base comes first and has its own configuration record, that record
+  says Profile 7 with no RPU and no enhancement layer. The label follows the
+  record's presence, so it still reads Dolby Vision.
 
 ## Qualification
 
