@@ -3245,6 +3245,24 @@ fn placement_view_names_each_node_and_why_it_cannot_own() {
         json["nodes"][0]["status"]["media_protocol"],
         crate::media_pool::PROTOCOL_VERSION
     );
+
+    for node in &mut aggregate.nodes[..2] {
+        node.status
+            .as_mut()
+            .expect("placement fixture")
+            .startup_job_quarantine = true;
+    }
+    annotate_placement(
+        &mut aggregate,
+        "node-1",
+        &placement_test_snapshot("node-1"),
+        &peers,
+    );
+    for node in &aggregate.nodes[..2] {
+        let placement = node.placement.as_ref().expect("placement view");
+        assert!(!placement.eligible_owner);
+        assert_eq!(placement.reason.as_deref(), Some("local_job_quarantine"));
+    }
 }
 
 #[test]

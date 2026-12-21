@@ -363,7 +363,14 @@ fn annotate_placement(
     let local_protocol = crate::media_pool::PROTOCOL_VERSION;
     for node in &mut aggregate.nodes {
         let node_id = node.membership.node_id.as_str();
-        let reason = if node_id == local_node_id {
+        let quarantined = node.observation == ObservationState::Answered
+            && node
+                .status
+                .as_ref()
+                .is_some_and(|status| status.node_id == node_id && status.startup_job_quarantine);
+        let reason = if quarantined {
+            Some("local_job_quarantine".to_owned())
+        } else if node_id == local_node_id {
             crate::media_pool::placement_refusal(local).map(str::to_owned)
         } else {
             match peers.get(node_id) {
