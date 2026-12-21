@@ -1375,32 +1375,41 @@ async fn decode_window(
     let filter = format!(
         "asettb=1/16000,ashowinfo,aresample=16000:async=1:first_pts={begin_sample}:min_comp=0:min_hard_comp=0:max_soft_comp=0,atrim=start_pts={begin_sample}:end_pts={end_sample},ashowinfo,asetpts=PTS-STARTPTS"
     );
-    decode
-        .args([
-            "-nostdin",
-            // Progress uses carriage returns and can prefix the next clock
-            // record on the same stderr line. Keep observed frames separate.
-            "-nostats",
-            "-v",
-            "info",
-            "-xerror",
-            "-err_detect",
-            "explode",
-            "-y",
-            "-copyts",
-            "-start_at_zero",
-            "-protocol_whitelist",
-            if source_input.is_some() {
-                "file,pipe,http,tcp"
-            } else {
-                "file,pipe"
-            },
-            "-threads",
-            "1",
-            "-filter_threads",
-            "1",
+    decode.args([
+        "-nostdin",
+        // Progress uses carriage returns and can prefix the next clock
+        // record on the same stderr line. Keep observed frames separate.
+        "-nostats",
+        "-v",
+        "info",
+        "-xerror",
+        "-err_detect",
+        "explode",
+        "-y",
+        "-copyts",
+        "-start_at_zero",
+        "-protocol_whitelist",
+        if source_input.is_some() {
+            "file,pipe,http,tcp"
+        } else {
+            "file,pipe"
+        },
+        "-threads",
+        "1",
+        "-filter_threads",
+        "1",
+    ]);
+    // An input seek to zero is not a no-op. Matroska resumes after an audio
+    // priming packet that sits before zero, and the decoder then loses the
+    // first real frame. A window that starts at zero reads from the start.
+    if preroll > 0 {
+        decode.args([
             "-ss",
             &format!("{}.{:03}", preroll / 1_000, preroll % 1_000),
+        ]);
+    }
+    decode
+        .args([
             "-i",
             source_input
                 .as_ref()
@@ -2933,6 +2942,70 @@ mod tests {
         assert_eq!(decoded.clock.anchor_sample, 32_000);
         assert_eq!(decoded.clock.samples, 640_000);
         assert!(decoded.has_signal);
+    }
+
+    #[tokio::test]
+    async fn opening_window_keeps_the_first_frame_after_matroska_audio_priming() {
+        let root = tempfile::tempdir().expect("owned priming fixture");
+        let root = root.path().canonicalize().expect("canonical fixture root");
+        let source_path = root.join("primed.mkv");
+        let decoder = test_decoder();
+        let mut generate = tokio::process::Command::new(&decoder);
+        // The AAC priming packet lands at -21 ms and real audio starts at zero.
+        generate
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=8",
+                "-c:a",
+                "aac",
+                "-avoid_negative_ts",
+                "disabled",
+                "-f",
+                "matroska",
+            ])
+            .arg(&source_path);
+        child_output(&mut generate, Duration::from_secs(20), 8192, false)
+            .await
+            .expect("actual primed fixture encoder");
+        let source = plurx_core::fs_secure::open_read_nofollow(&source_path)
+            .await
+            .expect("held primed fixture")
+            .into_std()
+            .await;
+        // 33 samples is the measured allowance for a 1 ms container clock.
+        for (index, (begin_ms, end_ms)) in [(0, 4_000), (3_000, 7_000)].into_iter().enumerate() {
+            let scratch = root.join(format!("decode-{index}"));
+            std::fs::create_dir(&scratch).expect("owned decode directory");
+            let decoded = decode_window(
+                &source,
+                Window {
+                    purpose: Purpose::Range,
+                    begin_ms,
+                    end_ms,
+                    core_begin_ms: begin_ms,
+                    core_end_ms: end_ms,
+                    audio_index: 0,
+                    audio_start_samples: 0,
+                    input_tolerance_samples: 33,
+                    source_end_ms: None,
+                },
+                &scratch,
+                &decoder,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("primed Matroska audio keeps a verified source clock");
+            assert!(decoded.clock.raw_first_sample <= begin_ms * 16);
+            assert_eq!(decoded.clock.anchor_sample, begin_ms * 16);
+            assert_eq!(decoded.clock.samples, 64_000);
+            assert!(decoded.has_signal);
+        }
     }
 
     #[tokio::test]
