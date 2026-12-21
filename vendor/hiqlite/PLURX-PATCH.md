@@ -738,7 +738,9 @@ patch description remains the historical/local contract; row 19 stays
   recompiled statement from extra work or a writer that was not running. Time
   outside prepare and execute is channel wait, commit and reply. A batch or
   migration reports zeros. The
-  `stages_separate_a_recompiled_statement_from_a_cached_one` test covers it.
+  `stages_separate_a_recompiled_statement_from_a_cached_one` and
+  `stages_count_failed_statements_and_survive_later_writer_requests` tests
+  cover it.
   Files: `src/store/state_machine/sqlite/apply_stages.rs`, `writer.rs`,
   `state_machine.rs` and `state_machine/apply_diagnostics.rs` beside it, and
   `src/applied_mark.rs`.

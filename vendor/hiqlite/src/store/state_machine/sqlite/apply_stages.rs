@@ -3,8 +3,10 @@
 //! The slow-apply warning has one wall-clock figure, which cannot tell a
 //! statement that was compiled again from one that did more work or a writer
 //! that was not running. The writer records these while it serves an entry and
-//! the apply loop reads them after that entry's reply. Applies are serial, so
-//! the reply orders the two and relaxed atomics are enough.
+//! the apply loop reads them after that entry's reply. Only the apply loop
+//! clears them: the writer also serves snapshots and metadata, which can run
+//! between the reply and the read. Applies are serial, so the channel orders
+//! the two sides and relaxed atomics are enough.
 use rusqlite::{Statement, StatementStatus};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -31,7 +33,7 @@ pub(crate) struct ApplyStageTotals {
 }
 
 impl ApplyStages {
-    /// Forget the previous entry.
+    /// Forget the previous entry. The apply loop calls this before it sends one.
     pub(crate) fn begin(&self) {
         for total in [
             &self.prepare_us,
@@ -60,8 +62,9 @@ impl ApplyStages {
             (&self.vm_steps, StatementStatus::VmStep),
             (&self.recompiles, StatementStatus::RePrepare),
         ] {
-            let count = u64::try_from(statement.get_status(status)).unwrap_or(0);
-            total.fetch_add(count, Relaxed);
+            // SQLite counts in 32 bits; read a wrapped sign bit as a high count.
+            let count = statement.get_status(status).cast_unsigned();
+            total.fetch_add(u64::from(count), Relaxed);
         }
     }
 

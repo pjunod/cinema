@@ -542,6 +542,12 @@ async fn analysis_history_shows_request_attempts_when_no_job_exists() {
             // A history the old sweep overwrote ends in attempt_limit.
             claim(conn, "legacy", 1, "source_unavailable")?;
             claim(conn, "legacy", 2, "attempt_limit")?;
+            conn.execute(
+                "UPDATE analysis_attempts SET phase = 'failed'
+                  WHERE claim_epoch IN (SELECT MAX(claim_epoch) FROM analysis_attempts
+                                         GROUP BY request_id)",
+                [],
+            )?;
             Ok(())
         })
         .await
@@ -574,7 +580,7 @@ async fn analysis_history_shows_request_attempts_when_no_job_exists() {
     );
     assert_eq!(codes("legacy"), "source_unavailable");
     assert!(
-        page.rows.iter().all(|row| row.phase == "retry_wait"),
+        page.rows.iter().all(|row| row.phase == "failed"),
         "a request's phase is its newest attempt's"
     );
 }

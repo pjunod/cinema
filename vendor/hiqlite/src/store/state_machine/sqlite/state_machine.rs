@@ -1229,6 +1229,7 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
             let backup_owner = committed_backup_owner(&entry.log_id);
             let last_applied_log_id = Some(entry.log_id);
             let apply_started = std::time::Instant::now();
+            self.applied_mark.stages.begin();
             let diagnostic = apply_diagnostics::ApplyDiagnostic::capture(&entry.payload);
 
             #[cfg(feature = "validation-test-helpers")]

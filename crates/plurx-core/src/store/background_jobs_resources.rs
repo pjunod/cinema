@@ -3598,6 +3598,8 @@ pub(super) async fn claim_analysis_phase_service<T: QueueSql>(
 /// Both lease views resolve every live lease on each evaluation, and the
 /// grant's gates name them many times over. These CTEs shadow the views, so one
 /// statement resolves the leases once however many gates consult them.
+/// Goes after `custody`: the slow-apply fingerprint reads only the statement's
+/// first 512 bytes, and the custody text is what tells the owners apart.
 const SOURCE_LEASE_VIEWS_ONCE: &str = "source_lease_effective_resources AS MATERIALIZED (
         SELECT lease_id,resource_key FROM main.source_lease_effective_resources),
       source_lease_permissions AS MATERIALIZED (
@@ -3643,8 +3645,8 @@ fn background_service_sql(
     // its local spend ledger therefore cannot be reset by a resumed reader.
     format!(
         r#"INSERT INTO {command_table}(id,operation,request_json,result_json)
-      WITH {SOURCE_LEASE_VIEWS_ONCE},
-      custody AS ({custody}),
+      WITH custody AS ({custody}),
+      {SOURCE_LEASE_VIEWS_ONCE},
       prior AS (SELECT * FROM background_source_service_grants WHERE owner_key=json_extract($1,'$.owner_key') AND epoch_id=json_extract($1,'$.epoch_id')),
       resource_set AS (SELECT CASE WHEN EXISTS(SELECT 1 FROM source_lease_permissions fg WHERE fg.resource_key='source_io'
           AND (fg.expires_at_ms>json_extract($1,'$.now_ms') OR (fg.expires_at_ms>json_extract($1,'$.now_ms')-60000 AND fg.source_quiescent=0)))
