@@ -15,6 +15,9 @@ use std::{
     time::Duration,
 };
 
+const NOT_LISTENING: &str =
+    "the daemon is running but its control socket is not open; it is starting or shutting down, so wait and retry";
+
 pub struct BoundDaemon {
     stream: UnixStream,
     peer: KernelProcess,
@@ -39,10 +42,7 @@ impl BoundDaemon {
         crate::secure_fs::open_dir(parent, i.service_uid)?;
         let m = std::fs::symlink_metadata(&i.paths.socket).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                Error::new(
-                    ErrorCode::Unavailable,
-                    "the daemon is running but has not opened its control socket yet; it is still starting, so wait for it and retry",
-                )
+                Error::new(ErrorCode::Unavailable, NOT_LISTENING)
             } else {
                 e.into()
             }
@@ -56,7 +56,14 @@ impl BoundDaemon {
                 "socket ownership/type/permissions mismatch",
             ));
         }
-        let stream = UnixStream::connect(&i.paths.socket)?;
+        // A crashed daemon leaves its socket file behind until the next bind.
+        let stream = UnixStream::connect(&i.paths.socket).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                Error::new(ErrorCode::Unavailable, NOT_LISTENING)
+            } else {
+                e.into()
+            }
+        })?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         let peer = process::socket_peer(&stream)?;

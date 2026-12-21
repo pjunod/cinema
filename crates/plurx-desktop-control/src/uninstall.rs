@@ -37,6 +37,9 @@ pub fn uninstall(i: &InstallationV1, record: &Path) -> Result<ControlResultV1> {
     }
     let store = TransactionStore::locked(i)?;
     stop(i, &store)?;
+    // Launchd may respawn the job until bootout. Holding the launch lock
+    // proves no daemon is alive and refuses any start until removal ends.
+    let _launch = crate::launch_lock::acquire_for_installation(i)?;
     let mut removed = Vec::new();
     let mut kept = Vec::new();
 

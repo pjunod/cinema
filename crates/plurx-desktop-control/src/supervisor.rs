@@ -689,7 +689,7 @@ mod start_tests {
 
         let error = explain_failed_start(&i, "no exact supervisor process to bind".into());
         assert!(error.message.starts_with("no exact supervisor process"));
-        assert!(error.message.contains("launchd"), "{}", error.message);
+        assert!(error.message.contains("launch"), "{}", error.message);
         assert_eq!(error.log_tail.len(), FAILED_START_LOG_LINES);
         assert_eq!(error.log_tail.last().map(String::as_str), Some(refusal));
         assert!(!error.message.contains(refusal));

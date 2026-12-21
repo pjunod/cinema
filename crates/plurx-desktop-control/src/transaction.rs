@@ -457,7 +457,23 @@ pub(crate) fn shutdown_receipt(i: &InstallationV1, j: &JournalV1) -> Result<Shut
     i.receipt_dir()?
         .json(&format!("{}.json", j.transaction_id))
         .map_err(|e: Error| {
-            if e.os_error == Some(libc::ENOENT) {
+            if e.os_error != Some(libc::ENOENT) {
+                return e;
+            }
+            let alive = j.process.as_ref().is_some_and(|p| {
+                process::still_same(&process::KernelProcess {
+                    pid: p.pid,
+                    uid: p.uid,
+                    generation: p.start_generation.clone(),
+                })
+                .unwrap_or(true)
+            });
+            if alive {
+                Error::new(
+                    ErrorCode::Busy,
+                    "the daemon is still shutting down; wait for it to exit and retry",
+                )
+            } else {
                 Error::new(
                     ErrorCode::UnsafeShutdown,
                     format!(
@@ -465,8 +481,6 @@ pub(crate) fn shutdown_receipt(i: &InstallationV1, j: &JournalV1) -> Result<Shut
                         j.transaction_id
                     ),
                 )
-            } else {
-                e
             }
         })
 }
