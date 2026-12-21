@@ -328,6 +328,12 @@ frame-synchronous, not driven by display ticks.
 
 ### 6.3 Trust and the cross-check
 
+The caption monitor requests uncompressed video-output formats supported by
+its luma reader, including 10-bit YCbCr with wide color allowed. AVFoundation
+can otherwise deliver lossless-compressed Dolby Vision buffers that the CPU
+probe cannot sample. The analysis output is attached only while local
+generated captions are shown. The player layer keeps its own rendering path.
+
 The hint starts unconfirmed for each item and each (file, generation), and
 no hint animations are installed. A rebind of the same item to the same
 generation keeps its confirmation; a new item, a new file key or a new

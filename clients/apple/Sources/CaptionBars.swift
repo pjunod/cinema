@@ -153,7 +153,20 @@ struct CaptionBars {
 final class CaptionBarMonitor: NSObject, AVPlayerItemOutputPullDelegate {
     private weak var item: AVPlayerItem?
     private weak var surface: PlayerSurfaceView?
-    private lazy var output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+    /// The analysis output asks AVFoundation for formats the CPU luma reader
+    /// supports. Keep wide color enabled so the negotiated buffer can carry PQ.
+    static let analysisOutputSettings: [String: any Sendable] = [
+        kCVPixelBufferPixelFormatTypeKey as String: [
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelFormatType_32BGRA,
+        ],
+        AVVideoAllowWideColorKey: true,
+    ]
+
+    private lazy var output = AVPlayerItemVideoOutput(outputSettings: Self.analysisOutputSettings)
     private var link: CADisplayLink?
     private var bars = CaptionBars()
     private var lastFrameTime: Double?

@@ -216,6 +216,15 @@ extension CaptionPlacementTests {
         return pixels
     }
 
+    func testCaptionAnalysisRequestsReadableHDRPixelBuffers() throws {
+        let settings = CaptionBarMonitor.analysisOutputSettings
+        let formats = try XCTUnwrap(settings[kCVPixelBufferPixelFormatTypeKey as String] as? [OSType])
+        XCTAssertEqual(formats.first, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        XCTAssertTrue(formats.contains(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange))
+        XCTAssertFalse(formats.contains(kCVPixelFormatType_Lossless_420YpCbCr10PackedBiPlanarVideoRange))
+        XCTAssertEqual(settings[AVVideoAllowWideColorKey] as? Bool, true)
+    }
+
     func testBarEvidenceRejectsDarkFramesAsymmetryAndWrongAspect() throws {
         for depth in [false, true] {
             for full in [false, true] {
