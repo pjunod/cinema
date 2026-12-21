@@ -1,6 +1,6 @@
 # Dolby Vision Level 5 as a caption placement hint on Apple
 
-**Status.** The levels pass (S1, #2730), active-area endpoint and sharing
+**Status:** open — building and qualifying. The levels pass (S1, #2730), active-area endpoint and sharing
 mirror (S2, #2775), and source-clock origin correction (#2776) are on main.
 This slice adds the Apple consumer (S3). The Profile 8.1 fixtures are ready
 for S4 qualification on real decoded Dolby Vision frames with E-9DF17D04C0.
