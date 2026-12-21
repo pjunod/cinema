@@ -23992,22 +23992,54 @@ async fn fresh_index_files_follow_publication_and_settle_fenced() {
         let b = publish("/fresh/b.mkv", 10).await;
         let c = publish("/fresh/c.mkv", 10).await;
         let ids = |rows: &[FreshIndexFile]| rows.iter().map(|row| row.file_id).collect::<Vec<_>>();
-        assert_eq!(ids(&fresh(16).await), vec![a, b, c], "{backend}: every publication is fresh, oldest first");
-        assert_eq!(ids(&fresh(2).await), vec![a, b], "{backend}: the limit holds");
+        assert_eq!(
+            ids(&fresh(16).await),
+            vec![a, b, c],
+            "{backend}: every publication is fresh, oldest first"
+        );
+        assert_eq!(
+            ids(&fresh(2).await),
+            vec![a, b],
+            "{backend}: the limit holds"
+        );
 
         // Settled once examined.
         let read = fresh(16).await;
-        assert!(store.settle_fragment_index_fresh(read[0]).await.unwrap(), "{backend}: settle a");
-        assert!(!store.settle_fragment_index_fresh(read[0]).await.unwrap(), "{backend}: settled once");
-        assert_eq!(ids(&fresh(16).await), vec![b, c], "{backend}: a no longer fresh");
+        assert!(
+            store.settle_fragment_index_fresh(read[0]).await.unwrap(),
+            "{backend}: settle a"
+        );
+        assert!(
+            !store.settle_fragment_index_fresh(read[0]).await.unwrap(),
+            "{backend}: settled once"
+        );
+        assert_eq!(
+            ids(&fresh(16).await),
+            vec![b, c],
+            "{backend}: a no longer fresh"
+        );
 
         // Published again while being examined: the stale settle misses.
-        let before = fresh(16).await.into_iter().find(|row| row.file_id == b).expect("b");
+        let before = fresh(16)
+            .await
+            .into_iter()
+            .find(|row| row.file_id == b)
+            .expect("b");
         assert_eq!(publish("/fresh/b.mkv", 11).await, b, "{backend}: same file");
-        assert!(!store.settle_fragment_index_fresh(before).await.unwrap(), "{backend}: a newer publication stays");
-        let after = fresh(16).await.into_iter().find(|row| row.file_id == b).expect("b still fresh");
+        assert!(
+            !store.settle_fragment_index_fresh(before).await.unwrap(),
+            "{backend}: a newer publication stays"
+        );
+        let after = fresh(16)
+            .await
+            .into_iter()
+            .find(|row| row.file_id == b)
+            .expect("b still fresh");
         assert!(after.revision > before.revision, "{backend}: revision rose");
-        assert!(store.settle_fragment_index_fresh(after).await.unwrap(), "{backend}: settle the current one");
+        assert!(
+            store.settle_fragment_index_fresh(after).await.unwrap(),
+            "{backend}: settle the current one"
+        );
 
         // A deleted file leaves the list.
         store

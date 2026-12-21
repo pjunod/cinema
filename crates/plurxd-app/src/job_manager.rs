@@ -8679,10 +8679,8 @@ impl JobManager {
             let Ok(probe) = self.store.get_file_probe_json(file.id).await else {
                 return FileIndexDiscovery::Retry;
             };
-            if plurx_core::transcode::hevc_census::needs_conclusive_census(
-                &file,
-                probe.as_deref(),
-            ) {
+            if plurx_core::transcode::hevc_census::needs_conclusive_census(&file, probe.as_deref())
+            {
                 return match self
                     .request_file_analysis_for_identity(
                         file_id,

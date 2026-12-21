@@ -2906,8 +2906,7 @@ pub async fn build(
     runtime_cache: &Path,
     budget: Duration,
 ) -> IndexOutcome {
-    first_build(build_shared_fenced(file, &[video], runtime_cache, budget).await)
-        .outcome
+    first_build(build_shared_fenced(file, &[video], runtime_cache, budget).await).outcome
 }
 
 /// [`build`] for several identities from one read of a source this function

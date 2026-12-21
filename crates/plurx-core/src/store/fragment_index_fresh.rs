@@ -154,10 +154,12 @@ mod tests {
         .unwrap();
         assert_eq!(oldest(&conn), vec![(1, 1), (2, 1)]);
         // A write that is not a publication leaves the row alone.
-        conn.execute("UPDATE files SET size = 9 WHERE id = 1", []).unwrap();
+        conn.execute("UPDATE files SET size = 9 WHERE id = 1", [])
+            .unwrap();
         assert_eq!(oldest(&conn), vec![(1, 1), (2, 1)]);
         // Published again in the same second: a settle read before it misses.
-        conn.execute("UPDATE files SET scanned_at = 100 WHERE id = 1", []).unwrap();
+        conn.execute("UPDATE files SET scanned_at = 100 WHERE id = 1", [])
+            .unwrap();
         assert_eq!(conn.execute(SETTLE, [1, 1]).unwrap(), 0);
         assert_eq!(conn.execute(SETTLE, [1, 2]).unwrap(), 1);
         assert_eq!(oldest(&conn), vec![(2, 1)]);

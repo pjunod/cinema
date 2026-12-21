@@ -2650,7 +2650,10 @@ async fn cluster_discovery_puts_a_published_file_ahead_of_its_backlog() {
     // Examined long ago: nothing is fresh, and the cursor sits on the last
     // file, so the backlog walks a, b, c, d, e and reaches f last.
     for row in store.fragment_index_fresh(64).await.expect("fresh") {
-        assert!(store.settle_fragment_index_fresh(row).await.expect("settle"));
+        assert!(store
+            .settle_fragment_index_fresh(row)
+            .await
+            .expect("settle"));
     }
     let last = *files.last().expect("files");
     // The scan republishes f. Nothing tells any JobManager.
@@ -2687,11 +2690,16 @@ async fn cluster_discovery_puts_a_published_file_ahead_of_its_backlog() {
         "the published file first, then the backlog, four files a pass"
     );
     assert!(
-        store.fragment_index_fresh(64).await.expect("fresh").is_empty(),
+        store
+            .fragment_index_fresh(64)
+            .await
+            .expect("fresh")
+            .is_empty(),
         "settled once its work is queued"
     );
     assert_eq!(
-        jobs.job_stamp(&jobs.local_job_key(keys::JOB_VOD_INDEX_CURSOR)).await,
+        jobs.job_stamp(&jobs.local_job_key(keys::JOB_VOD_INDEX_CURSOR))
+            .await,
         Some(files[2]),
         "only backlog entries move the cursor"
     );
@@ -6003,7 +6011,10 @@ fn fresh_files_go_before_the_backlog() {
         .into_iter()
         .map(|file_id| (file_id, PathBuf::from(format!("/{file_id}.mkv"))))
         .collect();
-    let row = |file_id| FreshIndexFile { file_id, revision: 1 };
+    let row = |file_id| FreshIndexFile {
+        file_id,
+        revision: 1,
+    };
     let (listed, unlisted) = fresh_first(
         ordered_index_paths(paths, Some(17)),
         &[row(9), row(404), row(1), row(5910)],
