@@ -77,6 +77,151 @@ pub(super) async fn actual_resource_request(
     let _ = driver.await;
     axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
 }
+/// Production 2026-12-21 (3 Body Problem S1E1 and the film Air): a
+/// receiver plays a whole share over a few keep-alive connections, and each
+/// finished response kept its place among the 64 open ones until its
+/// connection closed. Forty seconds in, every Status and segment was refused
+/// and the play died. A finished response is no open transfer: the connection
+/// carries any number of them, and one owner per connection is all settlement
+/// still waits for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_finished_responses_leave_a_keep_alive_connection_usable() {
+    use std::time::{Duration, Instant};
+    for h2 in [false, true] {
+        let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
+        fixture.keep_fixture_membership_stable().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(crate::serve_http(
+            listener,
+            super::super::sharing::peer_router((*fixture.state).clone()),
+            async move {
+                let _ = stopped.await;
+            },
+            crate::HTTP_TIMEOUTS,
+        ));
+        let sessions = format!(
+            "http://{address}/sharing/v1/items/{}/files/{}/sessions",
+            fixture.reference.item_id.as_str(),
+            fixture.reference.file_id.as_str()
+        );
+        // The Start's own connection closes, so what follows is one connection.
+        let response = actual_resource_request(
+            address,
+            true,
+            &sessions,
+            fixture.headers.clone(),
+            fixture.request.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "range Start");
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("Start envelope");
+        let decoded = super::super::decode_source_start_response(&bytes, &fixture.reference)
+            .expect("strict Source envelope");
+        let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
+        let request = recipe["session"]["request_id"]
+            .as_str()
+            .expect("request")
+            .to_owned();
+        recipe["incarnation_id"] = json!(decoded.incarnation_id());
+        recipe["session_id"] = json!(decoded.response().session_id);
+        recipe["control_epoch"] = json!(
+            decoded
+                .response()
+                .control
+                .as_ref()
+                .expect("control")
+                .control_epoch
+        );
+        let body = serde_json::to_vec(&recipe).expect("status body");
+        let entry = fixture
+            .state
+            .source_http_starts
+            .entries
+            .lock()
+            .expect("registry")
+            .first()
+            .cloned()
+            .expect("actual entry");
+        let actor = entry
+            .wait(Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("actual actor")
+            .actor
+            .clone();
+        let settled_to = |bodies: usize, writers: usize| {
+            let actor = actor.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while (
+                        actor.source_body_count_for_test(),
+                        actor.source_writer_count_for_test(),
+                    ) != (bodies, writers)
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "h2={h2}: wanted {bodies} bodies and {writers} writers, have {} and {}",
+                        actor.source_body_count_for_test(),
+                        actor.source_writer_count_for_test()
+                    )
+                });
+            }
+        };
+        settled_to(0, 0).await;
+
+        // One pooled connection, as the receiver and the node forwarder use.
+        let builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(1);
+        let client = if h2 {
+            builder.http2_prior_knowledge()
+        } else {
+            builder.http1_only()
+        }
+        .build()
+        .expect("keep-alive client");
+        // Past both former bounds: 32 monitors on a connection, 64 open bodies.
+        for round in 0..80 {
+            let response = client
+                .post(format!("{sessions}/{request}/status"))
+                .headers(fixture.headers.clone())
+                .body(body.clone())
+                .send()
+                .await
+                .unwrap_or_else(|error| panic!("h2={h2} response {round}: {error}"));
+            assert_eq!(response.status(), StatusCode::OK, "h2={h2} Status {round}");
+            response.bytes().await.expect("whole Status");
+        }
+        settled_to(0, 1).await;
+        assert_eq!(actor.settlement_status(), None, "the session is live");
+
+        // The connection still has an owner: retiring the Source closes it,
+        // and settles only after it has closed.
+        let retire = tokio::spawn({
+            let actor = actor.clone();
+            async move { actor.retire_for_test().await }
+        });
+        tokio::time::timeout(Duration::from_secs(20), retire)
+            .await
+            .expect("retirement closes the idle keep-alive connection")
+            .expect("retire task")
+            .expect("settled retirement");
+        assert_eq!(actor.source_writer_count_for_test(), 0);
+        drop(client);
+        stop.send(()).expect("stop");
+        server.await.expect("server task").expect("server shutdown");
+        fixture.shutdown().await;
+    }
+}
 /// Planning may wait on actual filesystem/Store work longer than the five-
 /// second member-proof lifetime. This ages the old placement of that proof,
 /// not the intent or the actual singleton's continuously running heartbeat.
