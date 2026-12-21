@@ -475,7 +475,7 @@ pub(super) mod tests {
         assert!(!recycled_init_namespace(&witness, &old));
     }
 
-    /// The nynuc incident: every restart got a fresh namespace inode, so no
+    /// The stuck-node incident: every restart got a fresh namespace inode, so no
     /// recycled token ever appeared and the old graph stayed held forever.
     #[test]
     fn later_same_boot_init_of_a_distinct_namespace_proves_the_old_init_exited() {
