@@ -5428,13 +5428,21 @@ async fn split_copy_admission_prepares_every_soundtrack_only_for_an_eligible_cop
         .is_err());
 }
 
-#[tokio::test]
-async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
+/// A started title whose soundtracks all begin 120 ms late, so the split's
+/// packet census cannot prove any of them as a source copy.
+struct DelayedSplitStart {
+    base: tempfile::TempDir,
+    manager: TranscodeManager,
+    started: StartInfo,
+    delivery: plurx_core::playback::audio::AudioDelivery,
+}
+
+async fn start_delayed_split(codec: &str, channels: u8, tracks: usize) -> DelayedSplitStart {
     use plurx_core::playback::audio::{resolve_audio, AudioAction};
     use plurx_core::store::SqliteStore;
 
     let base = crate::test_tempdir().expect("indexed split fixture");
-    let source = base.path().join("delayed-eac3.mp4");
+    let source = base.path().join("delayed-audio.mp4");
     let output = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
         .args([
             "-v",
@@ -5450,6 +5458,11 @@ async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
             "lavfi",
             "-i",
             "sine=frequency=440:sample_rate=48000:duration=5.8",
+            "-map",
+            "0:v",
+        ])
+        .args(std::iter::repeat_n(["-map", "1:a"], tracks).flatten())
+        .args([
             "-c:v",
             "libx264",
             "-preset",
@@ -5459,13 +5472,13 @@ async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
             "-pix_fmt",
             "yuv420p",
             "-c:a",
-            "eac3",
+            codec,
             "-ac",
-            "6",
+            &channels.to_string(),
         ])
         .arg(&source)
         .output()
-        .expect("make delayed E-AC-3 fixture");
+        .expect("make delayed audio fixture");
     assert!(
         output.status.success(),
         "{}",
@@ -5510,7 +5523,7 @@ async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
     )
     .await
     else {
-        panic!("delayed E-AC-3 fixture must have an AVC index");
+        panic!("delayed fixture must have an AVC index");
     };
     store
         .put_fragment_index(file_id, &index)
@@ -5524,11 +5537,13 @@ async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
     );
 
     let mut claim = plurx_core::playback::audio::canonical_producer_claim();
-    claim.decoders.push("eac3".into());
-    let mut sink = claim.sinks[0].clone();
-    sink.codec = "eac3".into();
-    sink.max_channels = 6;
-    claim.sinks.push(sink);
+    if codec != "aac" {
+        claim.decoders.push(codec.into());
+        let mut sink = claim.sinks[0].clone();
+        sink.codec = codec.into();
+        sink.max_channels = channels;
+        claim.sinks.push(sink);
+    }
     let delivery = resolve_audio(
         file.audio_streams.first(),
         &claim.profile(),
@@ -5538,8 +5553,8 @@ async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
     assert_eq!(
         delivery.action,
         AudioAction::Copy {
-            codec: "eac3".into(),
-            channels: 6
+            codec: codec.into(),
+            channels,
         }
     );
     let mut request = SessionRequest {
@@ -5555,17 +5570,40 @@ async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
         audio_delivery: Some(delivery.clone()),
         presentation: Presentation::Vod,
         vod_only: true,
-        request_id: Some("delayed-eac3-fallback".into()),
+        request_id: Some("delayed-split-start".into()),
         previous_session_id: None,
         reopen_reason: None,
         automatic: false,
         start_seconds: 0.0,
-        ..reopen_request(file_id, "delayed-eac3-fallback", "unused", "unused")
+        ..reopen_request(file_id, "delayed-split-start", "unused", "unused")
     };
     request.prepare_vod_copy_layout();
+    // The split itself prepares: only the copy proof is missing.
+    let soundtracks = manager
+        .prepare_vod_split_soundtracks(&request, &file, None)
+        .await
+        .expect("split soundtracks prepare");
+    assert_eq!(soundtracks.len(), tracks);
+    assert!(soundtracks.iter().all(|(_, track)| !track.is_source_copy()));
     let started = create_local_vod(&manager, &request, "test")
         .await
-        .expect("VOD fallback");
+        .expect("VOD start");
+    DelayedSplitStart {
+        base,
+        manager,
+        started,
+        delivery,
+    }
+}
+
+#[tokio::test]
+async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
+    let DelayedSplitStart {
+        base,
+        manager,
+        started,
+        delivery,
+    } = start_delayed_split("eac3", 6, 1).await;
     assert_eq!(
         started.vod_copy_layout,
         Some(crate::transcode::VodCopyLayout::Muxed)
@@ -5605,6 +5643,41 @@ async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
     assert_eq!(streams[0]["codec_tag_string"], "ec-3");
     assert_eq!(streams[0]["channels"], 6);
     manager.stop_session(&started.session_id, "test").await;
+}
+
+/// Nothing but a same-codec, same-layout encode is at stake here, so the
+/// title keeps its split and the viewer keeps in-place language switching.
+#[tokio::test]
+async fn indexed_split_keeps_unproven_stereo_aac_soundtracks_switchable() {
+    let DelayedSplitStart {
+        base: _base,
+        manager,
+        started,
+        ..
+    } = start_delayed_split("aac", 2, 2).await;
+    let Some(crate::transcode::VodCopyLayout::SplitV1 { soundtracks, .. }) =
+        started.vod_copy_layout.as_ref()
+    else {
+        panic!("expected indexed split, got {:?}", started.vod_copy_layout);
+    };
+    assert_eq!(soundtracks.len(), 2);
+    assert!(soundtracks.iter().all(|track| !track.source_copy));
+    manager.stop_session(&started.session_id, "test").await;
+}
+
+/// The same title in a codec the split would have to replace goes muxed.
+#[tokio::test]
+async fn indexed_split_with_two_unproven_eac3_soundtracks_keeps_the_selected_copy() {
+    let start = start_delayed_split("eac3", 6, 2).await;
+    assert_eq!(
+        start.started.vod_copy_layout,
+        Some(crate::transcode::VodCopyLayout::Muxed)
+    );
+    assert_eq!(start.started.audio_delivery, Some(start.delivery));
+    start
+        .manager
+        .stop_session(&start.started.session_id, "test")
+        .await;
 }
 
 /// A staged, ordinary (uncaptured) VOD successor on a node whose encoded

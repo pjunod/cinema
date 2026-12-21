@@ -2685,10 +2685,16 @@ impl VodServe {
                         .filter_map(|(request, _)| request.audio_index)
                         .min()
                 });
-                default.filter(|_| {
-                    matches!(delivery.action, AudioAction::Copy { .. })
-                        && delivery.delivered_index(default) == default
-                })
+                // Encoding a stereo AAC source to AAC keeps its codec and
+                // layout, so a title with several soundtracks keeps the split
+                // and its in-place switching. Any other copy is worth more.
+                let copy_matters = match &delivery.action {
+                    AudioAction::Copy { codec, channels } => {
+                        prepared.split_soundtracks.len() == 1 || codec != "aac" || *channels > 2
+                    }
+                    _ => false,
+                };
+                default.filter(|_| copy_matters && delivery.delivered_index(default) == default)
             })
         } else {
             None
