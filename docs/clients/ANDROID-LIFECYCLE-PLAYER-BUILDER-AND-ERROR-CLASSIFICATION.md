@@ -337,7 +337,13 @@ Policy, each rule with its reason:
     Tunnelling returns only for a kind other than the one withheld, so one
     retry per sound track is the bound, not one per playback; a re-plan
     builds a new controller, which learns a not-yet-remembered refusal again.
-  - No device name is read. Not yet verified on a device.
+  - Media3 failing the playback takes a reported open over (`playbackFailed`
+    in `onPlayerError`), so the wait never answers a failure the ladder has
+    already answered with a route check, a rescue or a stop.
+  - No device name is read. Seen on one Android 14 television box on
+    2026-12-21: 5.1 AAC refused tunnelled, played untunnelled, and the
+    refusal was remembered; E-AC-3 played tunnelled. TrueHD passthrough on
+    that box hangs its audio service, which no retry here can cure.
 - Otherwise `InitFailed` / `OffloadInitFailed` with `!transcodeRescueAlreadyUsed`
   → `TranscodeRescue`: the existing `compatibilityTranscodeUsed` budget, the
   existing path. `WriteFailed` after playback was established with the route
@@ -345,8 +351,9 @@ Policy, each rule with its reason:
   encode).
 - Budget: `sinkRetryUsed` is per attach and reset in `attachRecipe`; the
   transcode rescue is the same one-shot flag the ladder already uses, so the
-  total spend for an audio failure is at most one re-snapshot plus one
-  untunnelled retry plus one rescue plus Fail.
+  total spend for an audio failure is at most one re-snapshot, one
+  untunnelled retry per kind of sound (and one reopen of an open that was
+  overtaken), one rescue, then Fail.
 - The rescue lasts for the rest of the playback, and it narrows Auto with it:
   the `original` and `remux` rows of the quality catalogue deliver the bytes
   the device just refused, so `autoCandidatesFor` drops them from every

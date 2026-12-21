@@ -341,6 +341,11 @@ class TunnelingRecoveryTest {
         val answered = tunneling.openFailing(player)
         tunneling.refuse(AudioPathKind.Decoded, TunnelingEvidence.SinkFailure)
         assertFalse(tunneling.openStillFailing(player, answered))
+        // And when it is answered by a route check, a rescue or a stop, none
+        // of which begins an attempt at once: the wait must not answer again.
+        val failed = tunneling.openFailing(player)
+        tunneling.playbackFailed()
+        assertFalse(tunneling.openStillFailing(player, failed))
     }
 
     @Test
@@ -354,6 +359,18 @@ class TunnelingRecoveryTest {
         // Media3 has its time first, and its own outcome wins.
         assertTrue(note.contains("delay(SOUND_OPEN_RETRY_GRACE_MS)"))
         assertTrue(note.contains("if (owner !== player || !tunneling.openStillFailing(owner, ticket)) return@launch"))
+        // A released controller answers nothing, and the answer is given once.
+        assertTrue(note.contains("return@launch\n" +
+            "            // The screen's scope outlives a released controller.\n" +
+            "            if (!playbackControlBootstrapFence.isActive()) return@launch\n" +
+            "            tunneling.playbackFailed()\n" +
+            "            handleAudioSinkFailure("))
+        // Media3 failing the playback takes the open over before any handler runs.
+        assertTrue(source.contains(
+            "        override fun onPlayerError(error: PlaybackException) {\n" +
+                "            // Before anything is posted: this failure is now the outcome of\n" +
+                "            // any open reported as failing, on every branch that handles it.\n" +
+                "            tunneling.playbackFailed()\n"))
         // One handler decides, tunnelled or not: an untunnelled open that
         // stays failed (TrueHD on the box) must reach the transcode rescue.
         assertTrue(note.contains("handleAudioSinkFailure("))

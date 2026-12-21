@@ -1049,6 +1049,9 @@ class Controller internal constructor(
         scope.launch {
             delay(SOUND_OPEN_RETRY_GRACE_MS)
             if (owner !== player || !tunneling.openStillFailing(owner, ticket)) return@launch
+            // The screen's scope outlives a released controller.
+            if (!playbackControlBootstrapFence.isActive()) return@launch
+            tunneling.playbackFailed()
             handleAudioSinkFailure(
                 PlaybackException(
                     "A sound track failed to open and was not tried again.",
@@ -1719,6 +1722,9 @@ class Controller internal constructor(
 
     private val listener = object : Player.Listener {
         override fun onPlayerError(error: PlaybackException) {
+            // Before anything is posted: this failure is now the outcome of
+            // any open reported as failing, on every branch that handles it.
+            tunneling.playbackFailed()
             val failure = decoderCompatibilityFailure(error)
             scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { handlePlayerError(failure) }
         }

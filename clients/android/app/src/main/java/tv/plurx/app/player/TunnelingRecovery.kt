@@ -163,6 +163,15 @@ internal class TunnelingRecovery(
     fun openStillFailing(owner: Any, ticket: Any): Boolean =
         failingOpen?.let { it.first === owner && it.second === ticket } == true
 
+    /**
+     * Media3 failed the playback. Whatever answers that failure owns the
+     * outcome, including a reported open that never recovered; the wait
+     * started by [openFailing] must not answer it a second time.
+     */
+    fun playbackFailed() {
+        failingOpen = null
+    }
+
     /** Whether this playback will not tunnel [kind]: refused here, or remembered for the device. */
     fun refuses(kind: AudioPathKind): Boolean = refusesAllHere || kind in refusedHere || kind in remembered()
 
