@@ -3974,8 +3974,9 @@ pub trait BackgroundJobStore: Send + Sync {
     async fn dv_fel_verdict_counts(&self, identity: &str) -> Result<(u64, u64), StoreError>;
     /// The complete FEL titles under `scanner` whose verdict another FEL
     /// identity measured that `node`'s `Requalify` turns should take: first
-    /// those its sweep already reopened and it may claim now, then settled
-    /// ones with no title job in flight.
+    /// those its sweep already reopened and it may claim now, then those whose
+    /// queued job any node may claim, then settled ones with no title job in
+    /// flight.
     async fn dv_fel_stale_titles(
         &self,
         identity: &str,

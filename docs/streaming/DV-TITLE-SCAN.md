@@ -219,7 +219,8 @@ them explicitly instead: each node periodically lists the FEL titles whose
 verdict another FEL identity measured and takes them one at a time. A reopen
 it queues names no recipe; the node measures the one it runs when it claims
 the reopen, so a deploy in between cannot end it without a verdict. A title
-has one job at a time, so when an M7 reopen already holds it, the node runs
-that job itself, which measures the verdict before evaluating M7. On the
+has one job at a time, so when an M7 reopen already holds it, the node
+measures its verdict under that job and hands the job back to the queue for
+M7. On the
 first deploy every demand rebinds once to the new key, so titles published
 under the old key are rescanned.

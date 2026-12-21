@@ -1503,6 +1503,12 @@ impl DeviceProof {
         (state.proved || waiting).then_some(state.proved)
     }
 
+    /// Whether a caller would run the probe now.
+    #[cfg(any(test, target_os = "linux"))]
+    fn due(&self) -> bool {
+        self.settled().is_none() && self.probe.try_lock().is_ok()
+    }
+
     /// The proof, running `probe` when one is due. A caller that finds one
     /// running waits for its answer, or with `wait` false answers `false`.
     async fn prove<F: std::future::Future<Output = bool>>(
@@ -4114,6 +4120,15 @@ pub async fn has_hdr10_passthrough_qsv() -> bool {
             passed
         })
         .await
+}
+
+/// Whether [`has_hdr10_passthrough_vaapi`] would run its probe now: not
+/// proved, not backing off, and no probe already running.
+#[cfg(target_os = "linux")]
+pub(crate) fn hdr10_passthrough_vaapi_due(
+    policy: Option<plurx_core::transcode::VaapiHdrPolicy>,
+) -> bool {
+    HDR10_PASSTHROUGH_VAAPI[usize::from(policy.is_some())].due()
 }
 
 /// Plain PQ/BT.2020 scale and P010 upload into the VAAPI Main10 encoder.

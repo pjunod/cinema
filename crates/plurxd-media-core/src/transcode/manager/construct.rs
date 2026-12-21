@@ -393,14 +393,18 @@ impl TranscodeManager {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Ask again for a VA-API Main10 proof this node does not hold. The probe
-    /// paces its own retries (`ffmpeg::has_hdr10_passthrough_vaapi`), and a
-    /// proof once held is kept.
+    /// Whether this VA-API node lacks the Main10 proof and its probe may run
+    /// again (`ffmpeg::hdr10_passthrough_vaapi_due` paces the retries).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hdr10_passthrough_vaapi_recheck_due(&self) -> bool {
+        self.caps.vaapi
+            && !self.hdr10_passthrough_vaapi()
+            && crate::ffmpeg::hdr10_passthrough_vaapi_due(self.caps.vaapi_hdr_policy)
+    }
+
+    /// Ask again for that proof. Once held it is kept.
     #[cfg(target_os = "linux")]
     pub(crate) async fn recheck_hdr10_passthrough_vaapi(&self) {
-        if !self.caps.vaapi || self.hdr10_passthrough_vaapi() {
-            return;
-        }
         if crate::ffmpeg::has_hdr10_passthrough_vaapi(self.caps.vaapi_hdr_policy).await {
             self.hdr10_passthrough_vaapi
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -1966,8 +1970,8 @@ impl TranscodeManager {
     /// deliberate: a fit runs for minutes, no viewer waits for its result, and
     /// it resumes at its last whole scene, so it never takes CPU from a
     /// playing session. Companion admission would, and is for work a current
-    /// viewer is waiting on. `coexist` only spares it the exact-usage check,
-    /// so other background permits do not preempt it.
+    /// viewer is waiting on. `coexist` lets it run beside other background
+    /// permits.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) async fn admit_dv_refit(&self, threads: usize) -> Option<FragmentAdmission> {
         let restart_admission = self.serving_authority.try_restart_admission().await?;

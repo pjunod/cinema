@@ -1259,10 +1259,10 @@ const QUEUED_STALE_LISTING: u32 = 32;
 ///   the maintenance walk.
 /// - then titles whose queued title job is for no node in particular (an M7
 ///   reopen) and which `node` may claim now. A title has one job at a time, so
-///   no reopen can be queued beside it; `node` runs that job itself, which
-///   measures its verdict before the job's own work, instead of leaving it to
-///   the maintenance walk (file 5420 waited behind one from 2026-12-20). Only
-///   with a current aggregate: the turn never starts a whole-title read.
+///   no reopen can be queued beside it; `node` measures its verdict under that
+///   job and hands it back, instead of leaving both to the maintenance walk
+///   (file 5420 waited behind one from 2026-12-20). Only with a current
+///   aggregate, so the turn never starts a whole-title scan.
 /// - then settled titles with no title job in flight.
 ///
 /// All are complete Profile 7 FEL titles under `scanner` whose stored

@@ -1523,7 +1523,7 @@ impl TranscodeManager {
             {
                 return Ok(OutputGrade::Sdr);
             }
-            // No RPU to prove: this graph needs the boot capability proof and,
+            // No RPU to prove: this graph needs the encode capability proof and,
             // for the fixed VAAPI level, the source cadence contract. `require_dovi_renderer` below is a
             // per-source check that this file's RPU actually changes pixels,
             // which is a question this route never asks.
