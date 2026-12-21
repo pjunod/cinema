@@ -118,6 +118,32 @@ establish container metadata and stream layout. Real-media seek, pairing and
 playback evidence remain open, as do separate-track Matroska and SDR-base
 source probes.
 
+### The reader on the public samples
+
+Run on 2026-12-21 with FFmpeg 9.1 and the reader as of `02c5aa5ddd`. The two
+dual-track fixtures hold ten pictures each and one keyframe per layer, and
+both layers decode to the same flat picture. They test structure, not
+whether the right pictures were paired.
+
+| Sample | Reader result |
+|---|---|
+| `dovi-p7.ts`, from the start | Associated through the container's dependency. Refused at the first pair: neither picture carries an RPU. |
+| `dovi-p7.ts`, decoder without `AV_EF_CAREFUL` | Seven pairs with equal times, each with one RPU on the EL. Then refused: the last access unit of each layer has no presentation time. |
+| `dovi-p7.ts`, seek just after the start, same decoder | Refused. No random-access picture was found in both layers. |
+| `dovi-p7.mp4` | Refused. The file has no `vdep` track reference and FFmpeg forms no group. |
+| `dovi-p7-hvce.mkv` | Refused, as it should be: it has one track. |
+
+- The sample's RPUs use metadata compression, which FFmpeg reports as wrong
+  for Profile 7. With `AV_EF_CAREFUL` its decoder drops them without failing.
+  The shipped helper sets the same flag. The refusal is safe, but its reason
+  hides the cause.
+- A transport-stream seek to the first keyframe lands at byte 2068, past the
+  BL's keyframe at byte 752. The reader needs a candidate at the start of the
+  file for that format. It has none, so a target before the second keyframe
+  is refused.
+- An MP4 with two tracks and no reference is refused by design. Accepting one
+  needs another proof of which track is the base.
+
 ### Authored Matroska seek probe
 
 Created a four-second Matroska file with two HEVC tracks at four pictures per

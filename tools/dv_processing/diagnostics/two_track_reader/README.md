@@ -76,9 +76,13 @@ picture, and its RPU identifies its place in a cycle of six.
 
 ## Not covered
 
-- Real media, the VAAPI decoder, transport streams (FFmpeg's muxer writes no
-  dependency, so none is authored here), layers of different size, open
-  groups, and sources over HTTP.
+- Real media, the VAAPI decoder, layers of different size, open groups, and
+  sources over HTTP.
+- Transport streams. FFmpeg's muxer writes no dependency, so none is authored
+  here. On FATE's `dovi-p7.ts` a target before the second keyframe is refused,
+  because the demuxer's seek cannot reach the first one.
+- RPUs with metadata compression. The strict decoder drops them, and the
+  refusal then says only that neither picture has metadata.
 - A whole-track shift of the EL by a constant number of pictures. The
   container's times are the only claim there, and the reader believes them.
 - MP4 whose clock rounds picture times. Durations there follow decode order,
