@@ -159,6 +159,7 @@ async fn ai_intent_pins_the_route_and_viewer_release_is_scoped_to_its_playback()
         producer_id: None,
         stored_track_id: None,
         text_input_sha256: None,
+        viewer_released: false,
     };
     let reserved = store
         .ai_subtitle_intent(

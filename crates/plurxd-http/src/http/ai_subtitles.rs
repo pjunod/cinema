@@ -1,5 +1,6 @@
 //! Authenticated AI subtitle endpoints.
 pub(crate) mod routes;
+pub(crate) mod text_start;
 use crate::{
     ai_subtitles::{readiness, settings},
     api_error::ApiError,

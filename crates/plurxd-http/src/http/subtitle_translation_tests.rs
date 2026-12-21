@@ -2084,7 +2084,7 @@ async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
     let id = uuid();
     let request_id = uuid();
     let reserve = IntentAccess::Reserve {
-        request_id: request_id.clone(),
+        request_id,
         intent: Intent {
             id: id.clone(),
             digest: f.sha256.clone(),
@@ -2103,11 +2103,11 @@ async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
             producer_id: None,
             stored_track_id: None,
             text_input_sha256: Some(f.sha256.clone()),
+            viewer_released: false,
         },
     };
     // The receipt outlives the queue's terminal-job retention window.
     let link = IntentAccess::Link {
-        request_id,
         id: id.clone(),
         producer_id: uuid(),
     };
@@ -2153,6 +2153,217 @@ async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
     assert_eq!(cues["state"], "failed");
     assert_eq!(cues["cues"], json!([]));
     assert_eq!(cues["ready_to_ms"], 0);
+}
+
+#[tokio::test]
+async fn a_text_start_answers_before_its_track_is_extracted_and_keeps_its_viewer() {
+    use crate::{
+        http::ai_subtitles::{routes, text_start},
+        subtitle_text_translation::TEST_WORKER_OBSERVATIONS,
+    };
+    use plurx_core::{
+        domain::SubtitleStream,
+        store::ai_subtitles::{Intent, IntentAccess, IntentRoute, TEXT_PREPARATION_MS},
+        store::subtitle_translation::SourceRevision,
+    };
+    let f = fixture().await;
+    f.state
+        .store
+        .put_setting(
+            "subtitles.ai.v1",
+            &crate::ai_subtitles::settings::TEST_ADMINS_ALL_ON
+                .replace("admins", "everyone")
+                .replace(r#""download_match":true"#, r#""download_match":false"#),
+        )
+        .await
+        .expect("allow text starts");
+    // An embedded track nobody has extracted, in a film that cannot be read.
+    let file_id = f
+        .state
+        .store
+        .upsert_file(
+            f.file.item_id,
+            &f._root.path().join("embedded.mkv").to_string_lossy(),
+            100,
+            20,
+            &ProbeResult {
+                duration_ms: Some(61_000),
+                raw_json: Some("{}".into()),
+                subtitle_streams: vec![SubtitleStream {
+                    index: 0,
+                    codec: "subrip".into(),
+                    language: Some("de".into()),
+                    title: None,
+                    default: false,
+                    forced: false,
+                    hearing_impaired: false,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("file with an embedded track");
+    let file = f
+        .state
+        .store
+        .get_file(file_id)
+        .await
+        .expect("read file")
+        .expect("file");
+    let uuid = || uuid::Uuid::new_v4().to_string();
+    let verified = || vec![json!({"status":"verified"})];
+
+    let started = TEST_WORKER_OBSERVATIONS
+        .scope(
+            verified(),
+            routes::start(
+                AuthUser(f.viewer.clone()),
+                State(f.state.clone()),
+                ApiPath(file_id),
+                Json(input(
+                    json!({"request_id":uuid(),"route":"text","target":"en","playback_id":uuid()}),
+                )),
+            ),
+        )
+        .await
+        .expect("a start does not wait for the extraction")
+        .0;
+    assert_eq!(started["state"], "queued");
+    assert_eq!(started["reason"], "preparing_source");
+    let id = started["id"].as_str().expect("operation").to_owned();
+    let failed = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let answer = routes::status(
+                AuthUser(f.viewer.clone()),
+                State(f.state.clone()),
+                ApiPath(id.clone()),
+            )
+            .await
+            .expect("a pending start is readable")
+            .0;
+            if answer["state"] != "queued" {
+                break answer;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a preparation that cannot succeed ends");
+    assert_eq!(failed["state"], "failed");
+    assert!(failed["reason"].is_string());
+
+    // Another request, whose viewer seeks and leaves during the extraction.
+    let now = crate::clock::clock_ms();
+    let source = SourceRevision {
+        file_id,
+        source_size: 100,
+        source_mtime: 20,
+    };
+    let playback = uuid();
+    let access = |now, access| f.state.store.ai_subtitle_intent(f.viewer.id, now, access);
+    let intent = access(
+        now,
+        IntentAccess::Reserve {
+            request_id: uuid(),
+            intent: Intent {
+                id: uuid(),
+                digest: f.sha256.clone(),
+                source: source.clone(),
+                route: IntentRoute::Text,
+                track_index: 0,
+                language: Some("de".into()),
+                speech_profile_id: None,
+                playback_id: Some(playback.clone()),
+                position_ms: 0,
+                issued_at_ms: now,
+                producer_id: None,
+                stored_track_id: None,
+                text_input_sha256: None,
+                viewer_released: false,
+            },
+        },
+    )
+    .await
+    .expect("reserve")
+    .expect("receipt");
+    let latest = |now| {
+        access(
+            now,
+            IntentAccess::Latest {
+                source: source.clone(),
+            },
+        )
+    };
+    assert_eq!(
+        latest(now).await.expect("latest").expect("pending").id,
+        intent.id,
+        "the title page shows a start that is still being prepared"
+    );
+    assert!(latest(now + TEXT_PREPARATION_MS)
+        .await
+        .expect("latest later")
+        .is_none());
+    let watch = |position_ms| {
+        access(
+            now,
+            IntentAccess::MoveTextViewer {
+                id: intent.id.clone(),
+                playback_id: playback.clone(),
+                position_ms,
+            },
+        )
+    };
+    assert_eq!(
+        watch(30_000)
+            .await
+            .expect("seek")
+            .expect("receipt")
+            .position_ms,
+        30_000
+    );
+    access(
+        now,
+        IntentAccess::ReleaseTextViewer {
+            id: intent.id.clone(),
+            playback_id: playback.clone(),
+        },
+    )
+    .await
+    .expect("leave during the extraction");
+    assert_eq!(
+        watch(5_000)
+            .await
+            .expect("late report")
+            .expect("receipt")
+            .position_ms,
+        30_000
+    );
+    // The extraction finishes.
+    let sidecar = crate::subtitles::vtt_path(&f.state.subs_dir, &file, 0);
+    std::fs::create_dir_all(sidecar.parent().expect("subtitle directory"))
+        .expect("subtitle directory");
+    std::fs::write(
+        &sidecar,
+        "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nGuten Tag\n",
+    )
+    .expect("extracted track");
+    let linked = TEST_WORKER_OBSERVATIONS
+        .scope(
+            verified(),
+            text_start::link(&f.state, &f.viewer, &file, &intent),
+        )
+        .await
+        .expect("submit the prepared translation");
+    assert!(linked.producer_id.is_some());
+    assert_eq!(
+        f.state
+            .store
+            .ai_subtitle_active_work(f.viewer.id, None, crate::clock::clock_ms())
+            .await
+            .expect("active work"),
+        0,
+        "a viewer who left during the extraction holds no slot"
+    );
 }
 
 #[tokio::test]

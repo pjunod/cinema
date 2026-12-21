@@ -296,7 +296,11 @@ async fn execute(
                     },
                 );
             }
-            let playheads = viewer_playheads(state, job_id).await?;
+            let playheads = viewer_requests(state, job_id)
+                .await?
+                .into_iter()
+                .map(|request| request.position_ms)
+                .collect::<Vec<_>>();
             let missing = next_slice(&cues, &translated, &playheads);
             if !missing.is_empty() {
                 let chunk = missing
@@ -489,11 +493,15 @@ fn next_slice(
         .collect()
 }
 
-/// Where each viewer waiting on this translation is watching.
-async fn viewer_playheads(state: &TextWorker<'_>, job_id: &str) -> Result<Vec<i64>, StoreError> {
+/// The request of each viewer waiting on this translation: where they are
+/// watching, and when they asked.
+async fn viewer_requests(
+    state: &TextWorker<'_>,
+    job_id: &str,
+) -> Result<Vec<plurx_core::store::ai_subtitles::Intent>, StoreError> {
     use plurx_core::store::ai_subtitles::IntentAccess;
     let now = crate::clock::clock_ms();
-    let mut playheads = Vec::new();
+    let mut requests = Vec::new();
     for waiter in waiting_viewers(state, job_id).await? {
         let Some(user) = waiter
             .scope
@@ -515,10 +523,10 @@ async fn viewer_playheads(state: &TextWorker<'_>, job_id: &str) -> Result<Vec<i6
             )
             .await?
         {
-            playheads.push(intent.position_ms);
+            requests.push(intent);
         }
     }
-    Ok(playheads)
+    Ok(requests)
 }
 
 /// Whether a viewer still waits on this text translation.
@@ -641,12 +649,19 @@ pub async fn worker_pass(
         // A viewer job with no slice yet starts its time-to-first-cue trace;
         // one resumed from earlier slices has no first cue left to measure.
         if let (true, true, Some(file_id)) = (viewer, fresh, file_id) {
+            // The viewer's wait began with the request, which may have had to
+            // extract the source track before this job could exist.
+            let demand_at_ms = viewer_requests(state, &candidate.id)
+                .await?
+                .iter()
+                .map(|request| request.issued_at_ms)
+                .fold(candidate.created_at_ms, i64::min);
             ttfc.claimed(
                 Kind::Text,
                 &candidate.id,
                 0,
                 file_id,
-                candidate.created_at_ms,
+                demand_at_ms,
                 claimed_at_ms,
             );
         }

@@ -13,7 +13,8 @@ packaged acceptance in the [completion record](PROGRESSIVE-SUBTITLE-TRANSLATION-
 
 **Time to first cue (2026-12-19).** The producing node measures each
 viewer operation from the creation of the work the request queued (audio:
-the current preparation job; text: the translation job) to the first
+the current preparation job; text: the viewer's request, so extracting the
+source track counts) to the first
 accepted viewer-window publication. Read it in the INFO line "first AI
 subtitle cue readable" (target `plurxd::subtitle_ttfc`: `ttfc_ms`,
 `demand_to_prepare_claim_ms`, `prepare_run_ms`, `queue_wait_ms`,

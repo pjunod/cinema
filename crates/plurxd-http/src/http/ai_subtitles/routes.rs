@@ -4,7 +4,7 @@ use crate::ai_subtitles::{
     settings,
 };
 use crate::{
-    http::{error::ApiError, extract::AuthUser},
+    http::{ai_subtitles::text_start, error::ApiError, extract::AuthUser},
     state::AppState,
 };
 use axum::{
@@ -183,7 +183,7 @@ pub(crate) async fn start(
             for choice in choices {
                 match choice {
                     selection::Source::Text(track, language) if text_ready => {
-                        match crate::subtitle_text_translation::input_bytes(
+                        match crate::subtitle_text_translation::cached_input_bytes(
                             &crate::subtitle_translation_app::text_worker(&state),
                             &file,
                             track.index,
@@ -191,26 +191,21 @@ pub(crate) async fn start(
                         .await
                         {
                             Ok(bytes) => {
+                                if bytes.is_none() {
+                                    // Extraction runs after this answer, so
+                                    // refuse now what it would only refuse then.
+                                    text_start::admit(&state, &user).await?;
+                                }
                                 chosen = Some((
                                     IntentRoute::Text,
                                     track.index,
                                     Some(language),
-                                    Some(hex::encode(Sha256::digest(bytes))),
+                                    bytes.map(|bytes| hex::encode(Sha256::digest(bytes))),
                                 ));
                                 break;
                             }
-                            // The text track is fine but no CPU thread came
-                            // free to read it: ask again rather than falling
-                            // through to a far costlier route.
-                            Err(why) if crate::subtitles::is_sidecar_pending_error(&why) => {
-                                return Err(ApiError::TypedRetry {
-                                    status: StatusCode::SERVICE_UNAVAILABLE,
-                                    code: "subtitle_pending",
-                                    message: why,
-                                    retry_after_seconds:
-                                        crate::http::hls::SIDECAR_PENDING_RETRY_AFTER_SECS,
-                                });
-                            }
+                            // Unusable, or its extraction just failed: the
+                            // next choice may still work.
                             Err(_) => {}
                         }
                     }
@@ -270,6 +265,7 @@ pub(crate) async fn start(
                             .and_then(|index| file.downloaded_subtitle(index))
                             .map(|caption| caption.stable_id()),
                         text_input_sha256,
+                        viewer_released: false,
                     },
                 },
             )
@@ -296,42 +292,25 @@ pub(crate) async fn start(
                 return Ok(Json(operation(&state, &user, &file, &intent).await?));
             }
             IntentRoute::Text => {
-                let language = intent
-                    .language
-                    .clone()
-                    .ok_or_else(|| ApiError::Internal("Missing subtitle language".into()))?;
-                let response = crate::subtitle_text_translation::api::create(
+                let cached = crate::subtitle_text_translation::cached_input_bytes(
                     &crate::subtitle_translation_app::text_worker(&state),
-                    &user,
-                    file.id,
+                    &file,
                     intent.track_index,
-                    crate::subtitle_text_translation::api::CreateRequest::ai_start(
-                        intent.id.clone(),
-                        &file,
-                        language,
-                        intent.text_input_sha256.clone(),
-                    ),
                 )
-                .await?;
-                response["job_id"]
-                    .as_str()
-                    .ok_or_else(|| ApiError::Internal("Missing text translation job".into()))?
-                    .to_owned()
+                .await;
+                if matches!(cached, Ok(None)) {
+                    text_start::prepare(&state, &user, &file, &intent);
+                } else {
+                    intent = text_start::link(&state, &user, &file, &intent).await?;
+                }
+                return Ok(Json(operation(&state, &user, &file, &intent).await?));
             }
             IntentRoute::Audio => start_audio(&state, &user, &file, &intent).await?,
         };
         let id = intent.id.clone();
         intent = state
             .store
-            .ai_subtitle_intent(
-                user.id,
-                now(),
-                IntentAccess::Link {
-                    request_id: input.request_id,
-                    id,
-                    producer_id,
-                },
-            )
+            .ai_subtitle_intent(user.id, now(), IntentAccess::Link { id, producer_id })
             .await?
             .ok_or_else(|| conflict("request_conflict", "The subtitle request changed"))?;
     }
@@ -646,6 +625,17 @@ async fn operation_with_text_payload(
                 language,
             )
         }
+        IntentRoute::Text if intent.producer_id.is_none() => {
+            let (status, reason) = text_start::progress(intent);
+            (
+                status,
+                None,
+                file.duration_ms.unwrap_or_default(),
+                0.0,
+                json!(reason),
+                None,
+            )
+        }
         IntentRoute::Text => {
             // Receipt and job retention differ. A missing terminal job must
             // not make the file's next subtitle choice return a 404.
@@ -734,6 +724,7 @@ pub(crate) async fn status(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let (intent, file) = resolved_intent(&state, &user, id).await?;
+    text_start::resume(&state, &user, &file, &intent);
     Ok(Json(operation(&state, &user, &file, &intent).await?))
 }
 
@@ -826,6 +817,7 @@ pub(crate) async fn cues(
         ));
     }
     let (intent, file) = resolved_intent(&state, &user, id).await?;
+    text_start::resume(&state, &user, &file, &intent);
     let (summary, text_payload) =
         operation_with_text_payload(&state, &user, &file, &intent).await?;
     let (cues, coverage): (Vec<Value>, Option<(i64, i64)>) = if summary["state"] == "complete" {
@@ -945,6 +937,7 @@ pub(crate) async fn update_viewer(
                 },
             )
             .await?;
+        text_start::resume(&state, &user, &file, &intent);
     } else if intent.route == IntentRoute::Audio {
         let playback_id = playback(&intent, input.playback_id)?;
         let operation_id = intent
