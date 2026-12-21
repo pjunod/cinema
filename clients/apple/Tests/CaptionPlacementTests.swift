@@ -707,6 +707,18 @@ extension CaptionPlacementTests {
         }
     }
 
+    func testTimelineRejectsAnUnrepresentableRunDuration() {
+        let timeline = DVActiveAreaTimeline(
+            format: DVActiveAreaTimeline.format, generation: Self.generation,
+            frame: .init(width: 3840, height: 2160), timeBase: .init(num: 1, den: 24000),
+            runs: [.init(start: .min, end: .max, step: 1001, area: nil)],
+            malformed: 0
+        )
+        XCTAssertThrowsError(try timeline.validated()) { error in
+            XCTAssertTrue(error is DVActiveAreaError)
+        }
+    }
+
     func testBindReadKeepsTheGenerationAndAnythingButACurrentOneMeansNoHint() async throws {
         guard case .timeline(let timeline) = try DVActiveAreaFetch.read(status: 200, data: Data(Self.servedBody.utf8)) else {
             return XCTFail("not a timeline")

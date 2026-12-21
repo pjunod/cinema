@@ -65,8 +65,9 @@ struct DVActiveAreaTimeline: Decodable, Equatable {
               !runs.isEmpty else { throw DVActiveAreaError.invalid }
         var previousEnd = Int64.min
         for run in runs {
-            guard run.start < run.end, run.start >= previousEnd, run.step > 0,
-                  run.step <= run.end - run.start else { throw DVActiveAreaError.invalid }
+            let (duration, overflow) = run.end.subtractingReportingOverflow(run.start)
+            guard !overflow, duration > 0, run.start >= previousEnd, run.step > 0,
+                  run.step <= duration else { throw DVActiveAreaError.invalid }
             if let area = run.area {
                 let edges = [area.top, area.bottom, area.left, area.right]
                 guard edges.allSatisfy({ $0.isFinite && $0 >= 0 && $0 < 0.5 }) else { throw DVActiveAreaError.invalid }
