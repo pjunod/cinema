@@ -2661,8 +2661,6 @@ pub struct SettingsDto {
     pub decoder_health_qualified_artifacts: bool,
     /// Explicit operator override, applied to new copy starts.
     pub hevc_unverified_copy: bool,
-    /// Advisory engine observation, never used to authorize a settings save.
-    pub hevc_header_trace_available: Option<bool>,
     /// What this node measured about itself, and the identity it therefore
     /// plans into. Read-only.
     pub decoder_health_qualification: DecoderHealthQualification,
@@ -3177,7 +3175,6 @@ async fn settings_dto(
             setting(keys::HEVC_UNVERIFIED_COPY).as_deref(),
             false,
         ),
-        hevc_header_trace_available: crate::ffmpeg::hevc_header_trace_available().await,
         decoder_health_qualification: DecoderHealthQualification::of(
             &state.transcode.published_artifact_qualification(),
             decoder_health_requested,
@@ -4780,7 +4777,7 @@ pub async fn update_settings(
     }
     if let Some(on) = req.hevc_unverified_copy {
         // The saved preference is authoritative. No readiness condition is
-        // consulted here, including on a node without trace_headers.
+        // consulted here.
         state
             .store
             .put_setting(keys::HEVC_UNVERIFIED_COPY, if on { "1" } else { "0" })

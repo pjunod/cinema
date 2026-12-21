@@ -57,6 +57,17 @@ impl ExtraOutput {
     pub const FFMPEG_GLOBAL_ARGS: &'static [&'static str] =
         if cfg!(windows) { &["-y"] } else { &[] };
 
+    /// Output options FFmpeg needs right before an extra output's URL. Its
+    /// file protocol opens an output `O_CREAT | O_TRUNC` by default, which
+    /// asks Windows to recreate the file (`CREATE_ALWAYS`); `-truncate 0`
+    /// opens the named pipe as it exists (`OPEN_ALWAYS`), the open this
+    /// module's tests run on Windows.
+    pub const FFMPEG_OUTPUT_ARGS: &'static [&'static str] = if cfg!(windows) {
+        &["-truncate", "0"]
+    } else {
+        &[]
+    };
+
     /// Make the output. `target` is the child descriptor it is written to on
     /// Unix (`pipe:{target}`); a named pipe needs none. On Windows this must
     /// run inside a Tokio runtime, and the pipe's connection is already
