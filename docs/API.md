@@ -415,7 +415,7 @@ families. No `/api/v1/cluster/*` path matches either.
 | GET | `/api/v1/features` | bearer | Which optional sections to list in navigation: `live_tv`, `recordings` (the DVR switch), `shared_libraries`, `library_channels`. Presentation only — the routes stay reachable |
 | GET | `/api/v1/me/devices` | bearer | This account's bounded token inventory; eight-hex digest prefixes only, plus `expires_at` (null while sign-ins do not expire) and `expired` |
 | DELETE | `/api/v1/me/devices/{prefix}` | bearer | Revokes one other device through the cluster revocation fence; the current device must use logout |
-| GET | `/api/v1/playback/devices` | bearer, or scoped key `playback:read` | Signed-in devices with the capabilities each last sent on a `POST /files/{id}/decision` that succeeded: `devices[{id (token prefix), user, device, client, last_seen_at, recorded_at (when the abilities last changed), hdr{dolby_vision, dv_profiles, fel, profile5, hdr10, hlg, peak_nits_bucket, hdr10plus}}]`, most recently used first. `peak_nits_bucket` is the HDR10 target bucket of the display's reported peak (null when none was reported); `hdr10plus` is the display's own HDR10+ claim (null when the client cannot ask). A user sees their own (at most 256); the key sees every account's (at most 1024), for Curator's HDR ranking (Curator ADR 0031). The record is a row owned by the native login token (`playback_device_caps_r1`, foreign keys cascading from `tokens` and `users`): logout, `DELETE /me/devices/{prefix}`, a password reset and deleting the user remove it with the token; an idle-expired sign-in is not listed. A handoff token and a Jellyfin login record nothing; volatile fields (client build and user agent, window size, peak provenance, learned-limit wording) are not kept, and a document over 16 KiB is not kept |
+| GET | `/api/v1/playback/devices` | bearer, or scoped key `playback:read` | Signed-in devices with the capabilities each last sent on a `POST /files/{id}/decision` that succeeded: `devices[{id (token prefix), user, device, client, soc (the chip the device named, kept as at most 64 printable characters, or null; never an input to a decision), last_seen_at, recorded_at (when the abilities, or the chip the device names, last changed), hdr{dolby_vision, dv_profiles, fel, profile5, hdr10, hlg, peak_nits_bucket, hdr10plus}}]`, most recently used first. `peak_nits_bucket` is the HDR10 target bucket of the display's reported peak (null when none was reported); `hdr10plus` is the display's own HDR10+ claim (null when the client cannot ask). A user sees their own (at most 256); the key sees every account's (at most 1024), for Curator's HDR ranking (Curator ADR 0031). The record is a row owned by the native login token (`playback_device_caps_r1`, foreign keys cascading from `tokens` and `users`): logout, `DELETE /me/devices/{prefix}`, a password reset and deleting the user remove it with the token; an idle-expired sign-in is not listed. A handoff token and a Jellyfin login record nothing; volatile fields (client build and user agent, window size, peak provenance, learned-limit wording) are not kept, and a document over 16 KiB is not kept |
 | GET | `/api/v1/users` | admin | Every user; never any password hash |
 | POST | `/api/v1/users` | admin | Creates a user |
 | PUT | `/api/v1/users/{id}` | admin | Sets password and/or admin flag |
@@ -1814,7 +1814,7 @@ Flat query keys, all optional; absent caps fall back to the named `profile`
 | `hdr` | `1` when HDR may be shown directly — a *display* fact |
 | `dv`, `dvprofile`, `dvhls` | Dolby Vision decode, probed profiles (authoritative over `dv`), and whether preserved DV needs the copy-video HLS envelope |
 | `hdr10t` | `1` **only** when the client proved HEVC Main10 → PQ presentation |
-| `capver`, `hdrtypes`, `dvdecoders`, `dvraw`, `dvstatus` | Android probe evidence; logged only |
+| `capver`, `hdrtypes`, `dvdecoders`, `dvraw`, `dvlevels`, `dvstatus` | Android probe evidence; logged only. `dvlevels` is per decoder in `dvdecoders` order, `;`-separated: `profile:level` pairs (the highest level listed for each profile, platform constants), then `\|t` when that decoder can tunnel. Read from the query string of both forms: the `POST` keeps these in its query beside the capabilities document in its body |
 | `force` | `auto` (default) · `original` · `transcode` |
 | `audio`, `subtitle` | Request-local track indices; `subtitle=-1` is Off |
 
@@ -1835,6 +1835,18 @@ handed a stream it never claimed. Inside: `video[]` (per codec: `profiles`,
 An unrecognized `present` value deserializes to `Unknown` and matches nothing
 rather than failing the whole document. Empty `containers` defaults to
 `mp4,webm,mov`; empty `audio` to `aac,mp3`.
+
+The body may also carry `"overrides": {"compatible_hdr_base": true}`, the same
+named override HLS create accepts ([PLAYBACK.md](PLAYBACK.md)). It is a
+per-title choice to play the HDR10-compatible base instead of Dolby Vision; for
+example, a hybrid's authored HDR10+ (`source.hdr10plus_authored`). It only
+lowers the plan. A copy or direct play that would keep Dolby Vision answers
+`preserve_dolby_vision: false`, `delivered_dynamic_range: "hdr10"` (or `"hlg"`)
+and the base's `delivered_hdr10plus`, and the server still picks the method. A
+plan that was not Dolby Vision, a transcode, a title without an
+HDR10-compatible base, or a remux on a node that cannot strip Dolby Vision is
+unchanged apart from a `reasons` note. `caps` stays the device's own report. The shared-title decision
+ignores the override.
 
 `progressive_hevc_sample_entries` is an additive, bounded progressive
 packaging constraint. Missing or `null` preserves legacy behavior; `[]`
@@ -1905,7 +1917,7 @@ verdict for the same hardware.
 | `delivered_dynamic_range` | What the plan actually delivers: `dolby_vision` · `hdr10` · `hlg` · `sdr` |
 | `delivered_dolby_vision_profile` | Omitted when the delivery carries no DV at all — which is not the same as unknown |
 | `delivered_hdr10plus` | What the delivery does with HDR10+ (ST 2094-40) dynamic metadata: `copied` · `carried` · `generated` · `not_carried`. An attribute of an `hdr10` delivery, as the profile is of `dolby_vision`: the grade stays `hdr10`, and a label composes HDR10+ from the two. Omitted when no HDR10+ is involved or a transcode's carriage is known only once its session starts — no answer, never `not_carried`. Shared decisions omit it |
-| `source` | Container, codec, profile, dimensions, bit depth, HDR format, DV profile, bitrate, duration |
+| `source` | Container, codec, profile, dimensions, bit depth, HDR format, DV profile, bitrate, duration. `hdr10plus_authored`: for a Dolby Vision title, whether its HDR10 base carries HDR10+ of its own (an `hdr10` delivery keeps it, reported as `delivered_hdr10plus: copied`); omitted until the server has checked the file's current version, and for non-Dolby-Vision titles, whose `hdr_format` already says HDR10+. Shared decisions omit it |
 | `audio[]`, `subtitles[]` | The selectable tracks |
 | `selection` | Present only when `audio=` or `subtitle=` was sent |
 | `markers[]` | Skippable regions |
@@ -3815,7 +3827,12 @@ characters; `limit=` defaults to 25 and is echoed back clamped to `10..=100`;
 in.
 
 Each row carries, among others, `job_attempt_errors` — the code each charged
-attempt ended with, oldest first. That field exists because the terminal
+attempt ended with, oldest first. A row with an attached worker job takes it
+from the job; any other request row (one that failed before it resolved to a
+job, or an older generation) takes it from its own claims in
+`analysis_attempts`, the last claim at each attempt number, capped at the
+last 32. Uncharged waits are not listed; the detail view's `attempt_history`
+shows every claim. That field exists because the terminal
 `job_error_code` for an exhausted budget is always `attempt_limit`, which
 names no cause. Fragment-index rows may also include `index_diagnostic`,
 `index_retry_deadline_ms`, `effective_retry_at_ms`, and `terminal_reason`.

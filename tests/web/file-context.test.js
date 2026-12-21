@@ -276,7 +276,7 @@ test("shipped remux and session-start callers preserve legitimate full engine ca
   const remote=new URL(h.remux(shared,1,2),"http://cinema.invalid");
   assert.ok(remote.pathname.startsWith(detail().file_base+"/stream.mp4"));
   for(const [key,value]of original)assert.equal(remote.searchParams.get(key),value,key);
-  const extra={achannels:6,capver:"2",hdrtypes:"1,2",dvdecoders:"decoder-1",dvraw:"5,8",dvstatus:"proven"};
+  const extra={achannels:6,capver:"2",hdrtypes:"1,2",dvdecoders:"decoder-1",dvraw:"5,8",dvlevels:"32:256,256:64|t;512:256",dvstatus:"proven"};
   assert.ok(h.url(shared,"decision",extra).includes("achannels=6"));
   assert.throws(()=>h.url(shared,"stream.mp4",extra));
   assert.throws(()=>h.url(shared,"decision",{achannels:17}));

@@ -5844,6 +5844,57 @@ assert.equal(context.ACT_TIMER, null);
         with self.assertRaises(ValueError):
             runner_fleet_module.scaler_pools({"scaler_pools": [pool, pool]})
 
+    def test_no_job_outgrows_its_label_class(self):
+        # ci-fleet refuses a label-class job that needs more than its class's
+        # max_profile, and the job then waits until someone acts. The roster's
+        # [[label_classes]] rows repeat each ceiling, so the workflow change
+        # that outgrows a class fails here, on its own pull request.
+        workflows = [runner_fleet_module.parse_workflow(path.relative_to(ROOT).as_posix(),
+                                                        read(path.relative_to(ROOT).as_posix()))
+                     for path in all_workflow_paths()]
+        self.assertEqual(runner_fleet_module.class_ceiling_breaches(workflows, runner_fleet()), [])
+
+    def test_a_label_class_ceiling_names_the_job_and_the_fix(self):
+        row = {"label": "ci-fleet-plurx-light-v1", "max_vcpus": 3, "max_memory_mib": 9216, "max_disk_gib": 16,
+               "guest_overhead_mib": 2048}
+        workflow = runner_fleet_module.parse_workflow(".forgejo/workflows/example.yml", textwrap.dedent("""\
+            jobs:
+              fits:
+                runs-on: ci-fleet-plurx-light-v1
+                container:
+                  image: example
+                  options: --memory 7g --cpus 3 --pids-limit 4096
+                steps:
+                  - run: true
+              grown:
+                runs-on: [ci-fleet-plurx-light-v1]
+                container:
+                  image: example
+                  options: --memory 8g --cpus 3
+                steps:
+                  - run: true
+              unreadable:
+                runs-on: ci-fleet-plurx-light-v1
+                container:
+                  image: example
+                  options: |
+                    --memory 64g
+                steps:
+                  - run: true
+            """))
+        found = runner_fleet_module.class_ceiling_breaches([workflow], {"label_classes": [row]})
+        self.assertEqual(len(found), 2)
+        self.assertIn("job `unreadable`", found[1])
+        self.assertIn("cannot be checked", found[1])
+        for part in ("job `grown`", "needs 3 vCPU / 10240 MiB", "maximum is 3 vCPU / 9216 MiB",
+                     "move the job to a larger class", "max_profile in the ci-fleet controller config"):
+            self.assertIn(part, found[0])
+        for broken in ({**row, "max_vcpus": 0}, {**row, "extra": 1}, {**row, "label": "two words"}):
+            with self.subTest(row=broken), self.assertRaises(ValueError):
+                runner_fleet_module.label_classes({"label_classes": [broken]})
+        with self.assertRaises(ValueError):
+            runner_fleet_module.label_classes({"label_classes": [row, row]})
+
     def test_an_ephemeral_selector_cannot_be_reused_by_a_quoted_job(self):
         profile = next(profile for profile in runner_fleet()["ephemeral_jobs"]
                        if profile["job"] == "validation-markers")

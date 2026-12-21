@@ -16,11 +16,12 @@ use plurx_core::transcode::CopyVideoOptions;
 use crate::dv_refit_serving::digest_bytes;
 
 /// Whether a file's stripped copy is HDR10 that generated HDR10+ can join:
-/// Dolby Vision with an HDR10 base, HEVC, and no HDR10+ of its own.
+/// Dolby Vision with an HDR10 base, HEVC, and checked to carry no HDR10+ of
+/// its own (a title not yet checked waits).
 pub fn eligible(file: &MediaFile) -> bool {
     matches!(file.dolby_vision.profile, Some(7 | 8))
         && matches!(file.dolby_vision.bl_compat_id, Some(1 | 6))
-        && file.hdr_format.as_deref() != Some("HDR10+")
+        && plurx_core::playback::checked_without_own_hdr10plus(file)
         && matches!(file.video_codec.as_deref(), Some("hevc" | "h265"))
 }
 
@@ -203,6 +204,22 @@ mod tests {
         assert!(!strips(&copy(true, false)));
         assert!(!strips(&copy(false, true)));
         assert!(!strips(&SessionKind::Transcode { height: 1080 }));
+    }
+
+    /// A Dolby Vision hybrid whose HDR10 base carries HDR10+ of its own is
+    /// never generated for: its own messages ride on its copies instead.
+    #[test]
+    fn a_hybrid_with_authored_hdr10plus_is_not_eligible_for_generation() {
+        let mut file = plurx_core::testfixtures::hevc_media_file("/fixture/hybrid.mkv".into());
+        file.hdr = Some("dolby_vision".to_owned());
+        file.hdr_format = Some("Dolby Vision · Profile 8.1 (HDR10-compatible)".to_owned());
+        file.dolby_vision.profile = Some(8);
+        file.dolby_vision.bl_compat_id = Some(1);
+        assert!(!eligible(&file), "not yet checked: it waits");
+        file.hdr10plus_authored = Some(false);
+        assert!(eligible(&file));
+        file.hdr10plus_authored = Some(true);
+        assert!(!eligible(&file));
     }
 
     /// Each picture carries its own shot's message, and none past the shots.

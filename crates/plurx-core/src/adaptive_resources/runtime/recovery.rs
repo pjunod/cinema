@@ -808,21 +808,32 @@ impl NodeResourceRuntime {
             .values()
             .cloned()
             .collect();
+        // One job's failure leaves only that job held and charged; every
+        // other recovered job is still reconciled. The first error is
+        // returned for the caller to classify.
+        let mut failed = None;
         for operation in operations {
-            let mut operation = operation.lock().await;
-            if !operation.acknowledged && operation.pending.is_none() {
-                operation.submit(&self.journal, deadline)?;
+            let result: Result<(), RuntimeOpenError> = async {
+                let mut operation = operation.lock().await;
+                if !operation.acknowledged && operation.pending.is_none() {
+                    operation.submit(&self.journal, deadline)?;
+                }
+                operation.resolve(self).await?;
+                if operation.preparation.is_none() {
+                    let (handle, sequence) = operation.handle.as_ref().ok_or_else(unavailable)?;
+                    let preparation = self
+                        .install_recovered_finite_preparation(handle.clone(), *sequence)
+                        .map_err(|_| unavailable())?;
+                    operation.preparation = Some(preparation);
+                }
+                Ok(())
             }
-            operation.resolve(self).await?;
-            if operation.preparation.is_none() {
-                let (handle, sequence) = operation.handle.as_ref().ok_or_else(unavailable)?;
-                let preparation = self
-                    .install_recovered_finite_preparation(handle.clone(), *sequence)
-                    .map_err(|_| unavailable())?;
-                operation.preparation = Some(preparation);
+            .await;
+            if let Err(error) = result {
+                failed.get_or_insert(error);
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     /// Close and refund every adopted cleanup-only S (indexed output) through
@@ -840,61 +851,72 @@ impl NodeResourceRuntime {
             .values()
             .cloned()
             .collect();
+        // One job's failure leaves only that job held and charged; every
+        // other recovered job is still reconciled. The first error is
+        // returned for the caller to classify.
+        let mut failed = None;
         for operation in operations {
-            let (preparation, id) = {
-                let operation = operation.lock().await;
-                if !operation.acknowledged {
+            let result: Result<(), RuntimeOpenError> = async {
+                let (preparation, id) = {
+                    let operation = operation.lock().await;
+                    if !operation.acknowledged {
+                        return Err(unavailable());
+                    }
+                    (
+                        operation
+                            .preparation
+                            .as_ref()
+                            .ok_or_else(unavailable)?
+                            .clone(),
+                        operation.obligation_id,
+                    )
+                };
+                let member = {
+                    let owners = self.recovered_s.lock().map_err(|_| unavailable())?;
+                    let claim = owners.get(&id).ok_or_else(unavailable)?.claim();
+                    if !claim.is_cleanup_only() {
+                        return Ok(());
+                    }
+                    claim.member_id().uuid()
+                };
+                if !self
+                    .ledger
+                    .inner
+                    .lock()
+                    .map_err(|_| unavailable())?
+                    .entries
+                    .contains_key(
+                        &self
+                            .recovered_bindings
+                            .get(&id)
+                            .ok_or_else(unavailable)?
+                            .reservation,
+                    )
+                {
+                    return Ok(());
+                }
+                self.prepare_retained_finite_output_close(&preparation, 0, member, deadline)
+                    .await
+                    .map_err(|_| unavailable())?;
+                let app_state = self
+                    .finite_app_state(&preparation, 0)
+                    .map_err(|_| unavailable())?;
+                if !app_state.wait_released(deadline).await {
                     return Err(unavailable());
                 }
-                (
-                    operation
-                        .preparation
-                        .as_ref()
-                        .ok_or_else(unavailable)?
-                        .clone(),
-                    operation.obligation_id,
-                )
-            };
-            let member = {
-                let owners = self.recovered_s.lock().map_err(|_| unavailable())?;
-                let claim = owners.get(&id).ok_or_else(unavailable)?.claim();
-                if !claim.is_cleanup_only() {
-                    continue;
-                }
-                claim.member_id().uuid()
-            };
-            if !self
-                .ledger
-                .inner
-                .lock()
-                .map_err(|_| unavailable())?
-                .entries
-                .contains_key(
-                    &self
-                        .recovered_bindings
-                        .get(&id)
-                        .ok_or_else(unavailable)?
-                        .reservation,
-                )
-            {
-                continue;
+                drop(app_state);
+                let mut selection = Some(preparation);
+                self.finish_finite_close(&mut selection, 0, deadline)
+                    .await
+                    .map_err(|_| unavailable())?;
+                Ok(())
             }
-            self.prepare_retained_finite_output_close(&preparation, 0, member, deadline)
-                .await
-                .map_err(|_| unavailable())?;
-            let app_state = self
-                .finite_app_state(&preparation, 0)
-                .map_err(|_| unavailable())?;
-            if !app_state.wait_released(deadline).await {
-                return Err(unavailable());
+            .await;
+            if let Err(error) = result {
+                failed.get_or_insert(error);
             }
-            drop(app_state);
-            let mut selection = Some(preparation);
-            self.finish_finite_close(&mut selection, 0, deadline)
-                .await
-                .map_err(|_| unavailable())?;
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     /// Select only the exact imported/adopted, complete fixed-software cache.

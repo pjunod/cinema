@@ -87,6 +87,7 @@ struct PlurxApp: App {
                 #if os(tvOS)
                 .onAppear { remotePhysical.start { remotePlayback.physicalInput(); remoteNavigation.physicalInput() } }
                 #endif
+                .onAppear { ScreenCapture.shared.start() }
                 .preferredColorScheme(model.appearance.preferredColorScheme)
                 .fontDesign(model.theme.fontDesign)
                 .tint(Palette.accent)

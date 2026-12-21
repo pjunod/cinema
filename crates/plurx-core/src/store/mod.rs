@@ -19,6 +19,7 @@ pub mod adaptive_resource_attempts;
 pub mod analysis_coordination;
 mod analysis_source_scope;
 mod copy_index_v3;
+pub mod hdr10plus_authored;
 pub mod hdr10plus_generated;
 pub mod playback_device_caps;
 pub use playback_device_caps::PlaybackDeviceCaps;
@@ -1764,7 +1765,7 @@ pub const ANALYSIS_LIFECYCLE_METRICS: [(&str, &str); 27] = [
 /// the failure codes Activity → Analysis explains
 /// (`crates/plurxd/src/web/pages/analysis.js`, `analysisErrorInfo`), with
 /// every other code — including none — counted as the final `other`.
-pub const ANALYSIS_FAILURE_CODES: [&str; 33] = [
+pub const ANALYSIS_FAILURE_CODES: [&str; 42] = [
     "foreground_preempted",
     "request_reconciled",
     "source_unavailable",
@@ -1797,6 +1798,15 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 33] = [
     "encode_failed",
     "pipeline_version_unavailable",
     "local_publish_failed",
+    "hevc_census_pending",
+    "hevc_census_source_unreadable",
+    "hevc_census_interrupted",
+    "hevc_census_inconclusive",
+    "copy_index_busy",
+    "copy_quarantine_retry",
+    "copy_gap_fill_retry",
+    "copy_publication_retry",
+    "copy_observation_refused",
     "other",
 ];
 pub const ANALYSIS_FAILURE_CODE_SLOTS: usize = ANALYSIS_FAILURE_CODES.len();
@@ -4166,6 +4176,25 @@ pub trait MediaStore: Send + Sync + 'static {
     async fn set_file_hdr10plus(
         &self,
         candidate: &MissingVideoCodecTag,
+    ) -> Result<bool, StoreError>;
+    /// Dolby Vision titles with an HDR10 base (Profile 7, or 8 with
+    /// compatibility 1 or 6), HEVC, with no authored-HDR10+
+    /// observation for their current identity, strictly after `after_id` in
+    /// ascending id order. The identity projection fences the write below.
+    async fn hdr10plus_authored_candidates(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError>;
+    /// Record whether the title's first frame carried authored HDR10+, only
+    /// while the row is still the exact source and probe snapshot
+    /// `hdr10plus_authored_candidates` returned. Answers whether it was
+    /// written. File reads carry it as [`MediaFile::hdr10plus_authored`].
+    async fn put_hdr10plus_authored(
+        &self,
+        candidate: &MissingVideoCodecTag,
+        authored: bool,
+        now: i64,
     ) -> Result<bool, StoreError>;
     /// Rows that may be record-less in-band Dolby Vision: HEVC, 10-bit or
     /// deeper (or of unknown depth), no Dolby Vision columns or label, a

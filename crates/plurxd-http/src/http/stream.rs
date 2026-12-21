@@ -210,6 +210,10 @@ pub struct Caps {
     pub hdrtypes: Option<String>,
     pub dvdecoders: Option<String>,
     pub dvraw: Option<String>,
+    /// Per decoder, in `dvdecoders` order and separated by `;`: the highest
+    /// `level` it lists for each `profile` as `profile:level` pairs, then
+    /// `|t` when that decoder can be driven tunnelled.
+    pub dvlevels: Option<String>,
     pub dvstatus: Option<String>,
     /// Manual override: `auto` (default) | `original` | `transcode`.
     pub force: Option<String>,
@@ -233,6 +237,11 @@ pub struct Caps {
     /// differently.
     #[serde(skip)]
     pub caps_v2: Option<playback::DeviceCaps>,
+    /// The viewer asked for the title's HDR10-compatible base instead of its
+    /// Dolby Vision (`overrides.compatible_hdr_base` on `POST /decision`).
+    /// A body field like [`Caps::caps_v2`], never read from the query.
+    #[serde(skip)]
+    pub compatible_hdr_base: bool,
 }
 
 fn deserialize_audio_channels<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
@@ -572,6 +581,67 @@ fn apply_processed_hdr10(
     true
 }
 
+/// Lower a Dolby Vision copy or direct play to the title's HDR10-compatible
+/// base when the viewer asked for it (`overrides.compatible_hdr_base`).
+///
+/// The same bytes reach the client, read without their Dolby Vision: the
+/// grade and HDR10+ carriage are answered as for any delivery that does not
+/// keep it, so a hybrid with authored HDR10+ reports `copied`. A transcode
+/// already chose its own grade, and a plan that was never Dolby Vision has
+/// nothing to decline; both only leave a note. So does a title with no
+/// HDR10- or HLG-compatible base (Profile 5), and a copy this node cannot
+/// strip: the same conditions under which the automatic plan would ever
+/// strip one ([`playback::has_compatible_dv_base`], `dv_strippable`).
+fn apply_compatible_hdr_base(
+    decision: &mut Decision,
+    file: &MediaFile,
+    node: &playback::RenderCaps,
+    asked: bool,
+) {
+    if !asked {
+        return;
+    }
+    if decision.method == playback::PlaybackMethod::Transcode
+        || !(decision.preserve_dolby_vision || decision.convert_dolby_vision)
+    {
+        decision.reasons.push(
+            "override compatible_hdr_base had nothing to decline: the plan was not Dolby Vision"
+                .to_owned(),
+        );
+        return;
+    }
+    if !playback::has_compatible_dv_base(file) {
+        decision.reasons.push(
+            "override compatible_hdr_base declined nothing: the title has no HDR10-compatible base"
+                .to_owned(),
+        );
+        return;
+    }
+    if decision.method == playback::PlaybackMethod::Remux && !node.dv_strippable {
+        decision.reasons.push(
+            "override compatible_hdr_base declined nothing: this server cannot strip Dolby Vision \
+             from a copy"
+                .to_owned(),
+        );
+        return;
+    }
+    decision.preserve_dolby_vision = false;
+    decision.convert_dolby_vision = false;
+    decision.delivered_dynamic_range = playback::delivered_dynamic_range(
+        file,
+        decision.method,
+        false,
+        plurx_core::transcode::OutputGrade::Sdr,
+    );
+    decision.delivered_dolby_vision_profile = None;
+    decision.delivered_hdr10plus =
+        playback::delivered_hdr10plus(file, decision.method, decision.delivered_dynamic_range);
+    decision.reasons.push(
+        "override compatible_hdr_base: Dolby Vision declined for the HDR10-compatible base"
+            .to_owned(),
+    );
+}
+
 /// The audio track the server's language policy plays when the viewer chose
 /// none.
 fn policy_audio_index(file: &MediaFile, prefs: &plurx_core::tracks::LangPrefs) -> Option<i64> {
@@ -799,6 +869,7 @@ fn source_summary(file: &MediaFile, probe_json: Option<&str>) -> SourceSummary {
         hdr_format: file.hdr_format.clone(),
         dv_profile: file.dolby_vision.profile,
         dv_el_present: file.dolby_vision.el_present,
+        hdr10plus_authored: file.hdr10plus_authored,
         bitrate: file.bitrate,
         duration_ms: file.duration_ms,
         frame_rate: source_frame_rate(probe_json),
@@ -1196,6 +1267,23 @@ async fn stored_chapters(state: &AppState, file: &MediaFile) -> Option<Vec<serde
 #[derive(Deserialize)]
 pub struct DecisionBody {
     pub caps: playback::DeviceCaps,
+    /// Named choices that only ever ask for less than the capabilities
+    /// allow, as on HLS create ([`DecisionOverrides`]).
+    #[serde(default)]
+    pub overrides: Option<DecisionOverrides>,
+}
+
+/// The decision's named overrides. Like HLS create's, they can only lower a
+/// plan the capabilities justify, never claim one they deny, and the
+/// capabilities themselves stay the device's true report (they are recorded
+/// for `/playback/devices`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DecisionOverrides {
+    /// Play the title's HDR10-compatible base instead of its Dolby Vision,
+    /// so a hybrid's own HDR10+ is what the viewer sees: a per-title choice,
+    /// not a device limit.
+    #[serde(default)]
+    pub compatible_hdr_base: Option<bool>,
 }
 
 /// Validate the additive packaging claim before any caller can fall through
@@ -1282,6 +1370,10 @@ fn decision_document(mut q: Caps, body: DecisionBody) -> Result<Caps, ApiError> 
         )));
     }
     q.caps_v2 = Some(body.caps);
+    q.compatible_hdr_base = body
+        .overrides
+        .and_then(|overrides| overrides.compatible_hdr_base)
+        .unwrap_or(false);
     Ok(q)
 }
 
@@ -1515,13 +1607,9 @@ async fn decision_for_file(
     } else {
         None
     };
-    let mut decision = capability_verdict(
-        &file,
-        &q,
-        render_caps(state).await,
-        decision_now_ms,
-        geometry.as_ref(),
-    );
+    let node = render_caps(state).await;
+    let mut decision = capability_verdict(&file, &q, node, decision_now_ms, geometry.as_ref());
+    apply_compatible_hdr_base(&mut decision, &file, &node, q.compatible_hdr_base);
 
     // The grade of the plan **with no subtitle burn**. Read here, before
     // `apply_selected_subtitle` can rewrite it, because both users below are
@@ -1578,19 +1666,22 @@ async fn decision_for_file(
         requested_audio,
         container_default_audio,
     );
-    let processed_hdr10 = apply_processed_hdr10(
-        &mut decision,
-        &file,
-        q.caps_v2.as_ref(),
-        plurx_core::store::stored_switch(
-            state
-                .applied
-                .setting(plurx_core::store::keys::DV_HDR_PROCESSING)
-                .await?
-                .as_deref(),
-            false,
-        ),
-    );
+    // A viewer who asked for the HDR10 base asked for the title's own
+    // pictures, which the processed (re-encoded) route would replace.
+    let processed_hdr10 = !q.compatible_hdr_base
+        && apply_processed_hdr10(
+            &mut decision,
+            &file,
+            q.caps_v2.as_ref(),
+            plurx_core::store::stored_switch(
+                state
+                    .applied
+                    .setting(plurx_core::store::keys::DV_HDR_PROCESSING)
+                    .await?
+                    .as_deref(),
+                false,
+            ),
+        );
     // Subtitle burn and an explicit non-default track can change the method
     // after the pure decision ran. Resolve audio again against that final
     // method. The legacy bool intentionally keeps its old compatibility
@@ -1728,6 +1819,7 @@ async fn decision_for_file(
         hdrtypes = q.hdrtypes.as_deref().unwrap_or(""),
         dvdecoders = q.dvdecoders.as_deref().unwrap_or(""),
         dvraw = q.dvraw.as_deref().unwrap_or(""),
+        dvlevels = q.dvlevels.as_deref().unwrap_or(""),
         dvstatus = q.dvstatus.as_deref().unwrap_or(""),
         caps_v2_version,
         caps_v2_transports = ?caps_v2_transports,
@@ -2565,6 +2657,7 @@ impl StreamQuery {
             hdrtypes: None,
             dvdecoders: None,
             dvraw: None,
+            dvlevels: None,
             dvstatus: None,
             force: self.force.clone(),
             transport: None,
@@ -2572,6 +2665,7 @@ impl StreamQuery {
             audio_offset_ms: None,
             subtitle: None,
             caps_v2: None,
+            compatible_hdr_base: false,
         }
     }
 }
