@@ -4586,8 +4586,10 @@ impl MediaStore for HiqliteAuthStore {
                         AND json_extract(probe_json, '$.plurx_hevc_parameter_sets.mtime') IS json_extract($1, '$.mtime') \
                         AND (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.verdict'), '') IN ('constant', 'varying') \
                              OR (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.verdict'), '') = 'inconclusive' \
-                                 AND COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.index_attempts'), 0) \
-                                    >= COALESCE(json_extract($1, '$.index_attempts'), 0))))",
+                                 AND (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.reader'), 0) > COALESCE(json_extract($1, '$.reader'), 0) \
+                                      OR (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.reader'), 0) = COALESCE(json_extract($1, '$.reader'), 0) \
+                                          AND COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.index_attempts'), 0) \
+                                             >= COALESCE(json_extract($1, '$.index_attempts'), 0))))))",
                 params!(census_json, file_id, size, mtime),
             )
             .await

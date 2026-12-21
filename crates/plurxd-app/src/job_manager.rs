@@ -1494,7 +1494,7 @@ impl AnalysisRetryPolicy {
 /// A census request has no copy recipe yet. Its versioned identity gives it
 /// a stable generation independent of both provisional and canonical recipes.
 /// Advance this when a new census regime must reopen historical requests.
-const HEVC_CENSUS_ANALYSIS_IDENTITY: &str = "hevc-census/v1";
+const HEVC_CENSUS_ANALYSIS_IDENTITY: &str = "hevc-census/v2";
 
 /// Why a cluster-job attestation did not produce a usable source.
 ///
