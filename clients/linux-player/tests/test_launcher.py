@@ -1089,6 +1089,47 @@ class TelevisionRoute(LauncherCase):
                                            tv_controls=self.controls_window), 0)
         self.assertIn(["quit"], self.mpv.commands())
 
+    def test_a_control_window_closed_while_playback_starts_is_a_stop_and_not_an_error(self):
+        self.choose_tv()
+        self.controls_window = lambda ipc, connector, env: (
+            self.controls.append(connector) or subprocess.Popen([sys.executable, "-c", "pass"]))
+        watch = launcher_module._watch_controls
+
+        def watch_until_mpv_has_quit(controls, mpv, *rest):
+            result = watch(controls, mpv, *rest)
+            deadline = time.monotonic() + 10
+            while not mpv.closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(mpv.closed)
+            return result
+        with mock.patch.object(launcher_module, "_watch_controls", watch_until_mpv_has_quit):
+            self.assertEqual(self.run_launcher(tv_restore=lambda env, log: None, tv_probe=self.probe,
+                                               tv_controls=self.controls_window), 0)
+        self.assertEqual(self.errors, [])
+
+    def end_mpv_as_playback_starts(self, how):
+        """mpv ends on the desktop before the first command of playback."""
+        start = playback_module.Playback.start
+
+        def ended(playback):
+            getattr(self.mpv, how)()
+            deadline = time.monotonic() + 10
+            while not playback.mpv.closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(playback.mpv.closed)
+            return start(playback)
+        return mock.patch.object(playback_module.Playback, "start", ended)
+
+    def test_closing_the_player_while_playback_starts_is_a_stop_and_not_an_error(self):
+        with self.end_mpv_as_playback_starts("close"):
+            self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(self.errors, [])
+
+    def test_a_crash_while_playback_starts_is_still_reported(self):
+        with self.end_mpv_as_playback_starts("crash"):
+            self.assertEqual(self.run_launcher(), launcher_module.EXIT_PLAYBACK)
+        self.assertEqual(len(self.errors), 1)
+
     def test_an_unavailable_television_says_why_and_plays_on_the_desktop(self):
         self.choose_tv()
         self.reason = "No television output is offered for lease"

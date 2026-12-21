@@ -23,7 +23,7 @@ from .api import ApiError, Http, error_text
 from .audio_route import RouteMonitor
 from .caps import device_caps
 from .handoff import HandoffUrlError, normalize_origin, parse_handoff_url
-from .mpv import Mpv, MpvError, audio_driver_for, loader_environment, pipewire_output, resolve_renderer
+from .mpv import Mpv, MpvClosed, MpvError, audio_driver_for, loader_environment, pipewire_output, resolve_renderer
 from .playback import Playback, PlaybackError, Timing
 from . import tv_route
 from .trust import TrustStore, default_config_dir, ensure_trusted, zenity_confirm, zenity_error
@@ -313,10 +313,17 @@ def _redeem_and_play(args, deps, handoff, http, gate):
             playback.finish()
             playback.title.prepare_next()
     except (PlaybackError, MpvError) as error:
-        if playback is not None and playback.failure is None:
-            playback.failure = str(error)
-        log(str(error))
-        failure, code = f"plurx Player: {error}", EXIT_PLAYBACK
+        if isinstance(error, MpvClosed) and mpv.exit_status() == 0:
+            # The viewer closed the player, or the TV control window ended,
+            # while a command was on its way to mpv. That is a stop, exactly
+            # as when playback's loop sees mpv close; a crash has a status.
+            log(f"mpv closed: {error}")
+            code = 0
+        else:
+            if playback is not None and playback.failure is None:
+                playback.failure = str(error)
+            log(str(error))
+            failure, code = f"plurx Player: {error}", EXIT_PLAYBACK
     except Exception as error:
         if playback is not None and playback.failure is None:
             playback.failure = f"plurx Player crashed: {type(error).__name__}"
