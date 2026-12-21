@@ -99,10 +99,14 @@ DOCS_ONLY_PATHS = (
 
 # Markdown under a shipped source tree is still a release-path change. Client
 # build counters and crate packaging rules own those trees independently of a
-# file's extension, so the documentation lane must never hide them.
+# file's extension, so the documentation lane must never hide them. The brand
+# tokens and exported icons live under docs/ but are build inputs too: the
+# tray app copies the icons.
 SHIPPED_SOURCE_PATHS = (
     "clients/**",
     "crates/**",
+    "docs/brand/export/**",
+    "docs/brand/tokens.css",
 )
 
 # The pull-request lane is the iteration loop, so client suites run only when
@@ -322,7 +326,6 @@ CONTAINER_PATHS = (
     "vendor/bitvec_helpers/**",
     "crates/plurx-core/tests/fixtures/dv-synthetic/**",
     "deploy/**",
-    "deploy/plurx.example.toml",
     "rust-toolchain.toml",
     "scripts/container-smoke",
     "scripts/container-restore-smoke",
