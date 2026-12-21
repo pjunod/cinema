@@ -113,7 +113,7 @@ pub(super) fn resume(state: &AppState, user: &User, file: &MediaFile, intent: &I
                 target: "plurxd::ai_subtitles::text_start",
                 file_id = file.id,
                 operation_id = %intent.id,
-                %error,
+                ?error,
                 "AI subtitle preparation was interrupted"
             );
         }

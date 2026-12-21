@@ -36,6 +36,10 @@ impl Drop for Fixture {
     }
 }
 
+/// What a probe reported about the fixture's film: one video, one audio track.
+fn probe_json() -> String {
+    json!({"format":{"start_time":"0.000","duration":"61.000"},"streams":[{"index":0,"codec_type":"video","start_time":"0.000"},{"index":1,"codec_type":"audio","start_time":"0.000","duration":"61.000"}]}).to_string()
+}
 async fn fixture() -> Fixture {
     let root = crate::test_tempdir().expect("owned translation fixture");
     let directory = root.path().canonicalize().expect("canonical fixture root");
@@ -127,7 +131,20 @@ async fn fixture() -> Fixture {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("epoch")
         .as_secs() as i64;
-    let probe = ProbeResult { duration_ms: Some(61_000), container: Some("mp4".into()), video_codec: Some("h264".into()), audio_streams: vec![AudioStream { index: 0, codec: "aac".into(), language: Some("deu".into()), default: true, ..Default::default() }], raw_json: Some(json!({"format":{"start_time":"0.000","duration":"61.000"},"streams":[{"index":0,"codec_type":"video","start_time":"0.000"},{"index":1,"codec_type":"audio","start_time":"0.000","duration":"61.000"}]}).to_string()), ..Default::default() };
+    let probe = ProbeResult {
+        duration_ms: Some(61_000),
+        container: Some("mp4".into()),
+        video_codec: Some("h264".into()),
+        audio_streams: vec![AudioStream {
+            index: 0,
+            codec: "aac".into(),
+            language: Some("deu".into()),
+            default: true,
+            ..Default::default()
+        }],
+        raw_json: Some(probe_json()),
+        ..Default::default()
+    };
     let file_id = state
         .store
         .upsert_file(
@@ -2471,7 +2488,7 @@ async fn embed_track(f: &Fixture) -> plurx_core::domain::MediaFile {
                 container: f.file.container.clone(),
                 video_codec: f.file.video_codec.clone(),
                 audio_streams: f.file.audio_streams.clone(),
-                raw_json: f.file.probe_json.clone(),
+                raw_json: Some(probe_json()),
                 subtitle_streams: vec![SubtitleStream {
                     index: 0,
                     codec: "subrip".into(),
