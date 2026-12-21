@@ -2481,17 +2481,16 @@ impl DecodeProbeIdentity {
             {
                 let snapshot = Arc::clone(&executable_snapshot);
                 let expected_digest = before.content_digest.clone();
-                if retain_startup_compile {
+                let parser = if retain_startup_compile {
                     let bytes = run_bounded_identity_task(IDENTITY_DEADLINE, None, move || {
                         read_macos_parser(&snapshot, &expected_digest)
                     })
                     .await?;
-                    let snapshot = Arc::clone(&executable_snapshot);
-                    // This one worker has no file I/O. Keep its result even
-                    // if compilation outlasts the rest of startup.
-                    tokio::task::spawn_blocking(move || compile_macos_parser(&snapshot, &bytes))
+                    // Keep the sealed image with the async owner so shutdown can
+                    // remove it even while the compiler is still working.
+                    tokio::task::spawn_blocking(move || compile_macos_parser(&bytes))
                         .await
-                        .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))??;
+                        .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))??
                 } else {
                     let compile_budget = admitted_probe_budget(
                         admitted_custody.as_ref(),
@@ -2501,10 +2500,15 @@ impl DecodeProbeIdentity {
                     run_bounded_identity_task(compile_budget, None, move || {
                         admitted_probe_budget(compile_custody.as_ref(), Duration::MAX)?;
                         let bytes = read_macos_parser(&snapshot, &expected_digest)?;
-                        compile_macos_parser(&snapshot, &bytes)
+                        drop(snapshot);
+                        compile_macos_parser(&bytes)
                     })
-                    .await?;
-                }
+                    .await?
+                };
+                executable_snapshot
+                    .parser
+                    .set(Arc::new(parser))
+                    .map_err(|_| DecodeFactError::CacheInvariant)?;
             }
         }
         let version = probe_version_recording(
@@ -5611,21 +5615,14 @@ fn read_macos_parser(
 }
 
 #[cfg(target_os = "macos")]
-fn compile_macos_parser(
-    snapshot: &ExecutableSnapshot,
-    bytes: &[u8],
-) -> Result<(), DecodeFactError> {
+fn compile_macos_parser(bytes: &[u8]) -> Result<macos_wasm::Parser, DecodeFactError> {
     let started = std::time::Instant::now();
     let parser = macos_wasm::Parser::new(bytes).map_err(DecodeFactError::ProbeIdentity)?;
-    snapshot
-        .parser
-        .set(Arc::new(parser))
-        .map_err(|_| DecodeFactError::CacheInvariant)?;
     tracing::debug!(
         elapsed_ms = started.elapsed().as_millis(),
         "compiled the pinned macOS source parser"
     );
-    Ok(())
+    Ok(parser)
 }
 
 #[cfg(windows)]

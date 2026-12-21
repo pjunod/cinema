@@ -399,7 +399,6 @@ impl ResourceOwnershipDto {
 
 #[derive(Serialize)]
 pub struct SystemDto {
-    pub decode_probe_identity: plurxd_media_core::system_info::DecodeProbeStatus,
     pub platform: &'static str,
     /// Measured effective constraints where supported. An unset limit is the
     /// machine's own (MemTotal, fs.nr_open); only containment that cannot be
@@ -601,7 +600,6 @@ pub async fn system_info(
     );
     let executable = std::env::current_exe().ok();
     Ok(Json(SystemDto {
-        decode_probe_identity: state.system.decode_probe_identity.status(),
         platform: std::env::consts::OS,
         resource_limits: plurx_core::resource_limits::snapshot(),
         resource_graphs: plurx_core::process::observation::managed_graphs(),

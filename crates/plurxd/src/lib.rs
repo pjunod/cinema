@@ -1839,6 +1839,36 @@ fn create_dirs(data_dir: &std::path::Path) -> anyhow::Result<crate::dirs::Dirs> 
     })
 }
 
+async fn start_decode_probe_discovery(
+    discovery: impl std::future::Future<
+            Output = Result<
+                crate::decode_facts::DecodeProbeIdentity,
+                crate::decode_facts::DecodeFactError,
+            >,
+        > + Send
+        + 'static,
+) -> DecodeProbeBinding {
+    let binding = DecodeProbeBinding::discovering();
+    let discover = {
+        let binding = binding.clone();
+        async move {
+            let result = discovery.await.map_err(|error| {
+                tracing::warn!(%error, "FFprobe identity is unavailable");
+                error.fallback_reason()
+            });
+            binding.complete(result);
+        }
+    };
+    // macOS must compile the packaged parser. Allow the same discovery to
+    // finish after startup while the other platforms keep boot-time binding.
+    if cfg!(target_os = "macos") {
+        tokio::spawn(discover);
+    } else {
+        discover.await;
+    }
+    binding
+}
+
 /// Measure this node's encoders and tone-map graph, and record what was found.
 ///
 /// The subprocess shell of startup: everything here that decides something —
@@ -1854,28 +1884,11 @@ async fn probe_system(
     let ffmpeg = crate::ffmpeg::ffmpeg_bin();
     let configured_ffprobe = crate::ffmpeg::ffprobe_bin();
     let configured_bound_ffprobe = crate::ffmpeg::bound_ffprobe_bin();
-    let decode_probe_identity = DecodeProbeBinding::discovering();
-    let discover = {
-        let binding = decode_probe_identity.clone();
-        async move {
-            let result = crate::decode_facts::DecodeProbeIdentity::discover_at_startup(
-                &configured_bound_ffprobe,
-            )
+    let decode_probe_identity = start_decode_probe_discovery(async move {
+        crate::decode_facts::DecodeProbeIdentity::discover_at_startup(&configured_bound_ffprobe)
             .await
-            .map_err(|error| {
-                tracing::warn!(%error, "FFprobe identity is unavailable");
-                error.fallback_reason()
-            });
-            binding.complete(result);
-        }
-    };
-    // macOS must compile the packaged parser. Allow the same discovery to
-    // finish after startup while the other platforms keep boot-time binding.
-    if cfg!(target_os = "macos") {
-        tokio::spawn(discover);
-    } else {
-        discover.await;
-    }
+    })
+    .await;
     let ffprobe = configured_ffprobe;
     // Detect available hardware encoders once at startup.
     let encoder_caps = plurx_core::transcode::detect_encoders(&ffmpeg).await;

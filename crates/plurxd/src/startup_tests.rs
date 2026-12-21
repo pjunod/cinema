@@ -9,6 +9,50 @@ use plurx_core::store::Store;
 
 include!("startup_fixtures.rs");
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_startup_publishes_ffprobe_identity_after_discovery_finishes() {
+    use std::time::Duration;
+
+    let temp = crate::test_tempdir().expect("fixture directory");
+    let executable = temp.path().join("ffprobe");
+    crate::write_test_executable(
+        &executable,
+        "#!/bin/sh\nprintf 'ffprobe version fixture\n'\n",
+        0o755,
+    );
+    let identity = crate::decode_facts::DecodeProbeIdentity::discover_fixture(
+        executable.to_str().expect("fixture path"),
+    )
+    .await
+    .expect("fixture identity");
+    let digest = identity.build_digest().to_owned();
+    let (finish, wait_for_finish) = tokio::sync::oneshot::channel();
+    let binding = tokio::time::timeout(
+        Duration::from_secs(5),
+        start_decode_probe_discovery(async move {
+            wait_for_finish.await.expect("allow discovery to finish");
+            Ok(identity)
+        }),
+    )
+    .await
+    .expect("startup returned while discovery is pending");
+    assert_eq!(binding.status().reason, Some("discovering"));
+
+    finish.send(()).expect("discovery is still running");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while binding.identity().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("late identity published");
+    assert_eq!(
+        binding.identity().expect("bound identity").build_digest(),
+        digest
+    );
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn daemon_allocator_preserves_explicit_glibc_arena_settings() {

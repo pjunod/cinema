@@ -460,7 +460,7 @@ async fn normalized_vod_plan_without_bound_probe_matches_the_catalog_plan() {
         .expect("media file");
     let (manager, _work, _cache) = cached_manager(&store);
     assert!(
-        manager.decode_probe_identity.is_none(),
+        manager.decode_probe_identity.identity().is_none(),
         "the node under test has no bound FFprobe"
     );
     let mut options = manager.options_for_tone_map(
