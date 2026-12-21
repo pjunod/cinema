@@ -10664,12 +10664,3 @@ source = "clients/linux-player/debian/changelog"
 source_anchor = "Sat, 21 Nov 2026 22:41:14 -0500"
 test = "clients/linux-player/tests/test_packaging.py"
 test_anchor = "def test_no_changelog_entry_is_dated_in_the_future(self):"
-
-# The renderer can reconstruct FEL even when physical display mapping is skipped.
-[[fixes]]
-id = "linux-player.fel-without-physical-mapping"
-commits = ["bf26b530c7bdfb20f18bd06642a930be6e380085"]
-source = "clients/linux-player/plurx_player/presentation.py"
-source_anchor = "def native_frame(state):"
-test = "clients/linux-player/tests/test_presentation.py"
-test_anchor = "def test_reconstruction_without_physical_mapping(self):"
