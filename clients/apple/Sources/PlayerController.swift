@@ -725,10 +725,10 @@ final class PlayerController: ObservableObject {
     }
 
     /// The client log's record of a contradicted Level 5 timeline (§6.5).
-    private func reportCaptionHintDistrust(_ event: CaptionHintDistrust) {
+    private func reportCaptionHintDistrust(_ distrust: CaptionHintDistrust) {
         reportMarkerEvent("caption_hint_distrusted",
-                          detail: "key=\(event.key) generation=\(event.generation) item_ms=\(Int((event.itemSeconds * 1_000).rounded()))",
-                          message: event.reason)
+                          detail: "key=\(distrust.key) generation=\(distrust.generation) item_ms=\(Int((distrust.itemSeconds * 1_000).rounded()))",
+                          message: distrust.reason)
     }
     @Published private(set) var lastTTFFMs: Int?
     /// This attachment has presented a frame (or, without a local picture,
