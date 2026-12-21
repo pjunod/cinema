@@ -7,7 +7,7 @@ enhancement track needs stream association before route selection and a
 two-track reader before composition. This plan covers backlog P57 and
 E-F50C4EBE88 AC-3.
 
-**Status, 2026-12-21.** The reader exists as an
+**Status:** open (2026-12-21). The reader exists as an
 [offline diagnostic](../../tools/dv_processing/diagnostics/two_track_reader/README.md)
 and passes the authored cold-seek comparison below. Nothing in the product
 uses it. Next is a count of dual-track titles in the library, which decides
