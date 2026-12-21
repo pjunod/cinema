@@ -72,6 +72,39 @@ fn ordinary_turn_may_take(demand: &TitleDemand, node_id: &str) -> bool {
             .is_none_or(|node| node == node_id)
 }
 
+/// Whether this node's `Requalify` turn may claim the title as it stands: its
+/// own reopen, or a queued job for no node in particular (an M7 reopen) over a
+/// current aggregate. That job holds the title's only job slot, so nothing
+/// else can be requested beside it; running it measures this node's verdict
+/// first and then does its own work.
+#[cfg(target_os = "linux")]
+fn requalify_turn_may_take(demand: &TitleDemand, node_id: &str) -> bool {
+    match demand.fel_head_target.as_deref() {
+        Some(node) => node == node_id,
+        None => {
+            !demand.playback_requested && demand.aggregate_current && demand.queued_job_id.is_some()
+        }
+    }
+}
+
+/// The recipe a maintenance title job measures. A head's or the sweep's
+/// target measures its native recipe: the exact one a viewer's head names, or
+/// for the sweep's reopen whatever this node runs now. The reopen can wait
+/// days, over a deploy that changes the recipe; held to the recipe of the day
+/// it was queued, it ended with no verdict (file 5420, 2026-12-20).
+#[cfg(target_os = "linux")]
+fn maintenance_recipe(
+    demand: &TitleDemand,
+    prewarm_target: bool,
+) -> super::fel_qualification::MaintenanceRecipe<'_> {
+    use super::fel_qualification::MaintenanceRecipe;
+    if prewarm_target || demand.fel_head_target.is_some() {
+        MaintenanceRecipe::Native(demand.fel_head_recipe.as_deref())
+    } else {
+        MaintenanceRecipe::PendingOrNative
+    }
+}
+
 /// How long this node leaves a requested title it could not start alone.
 const PREPARED_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -315,13 +348,15 @@ impl TitleTask {
             // reopened here claims it without requesting again: a refused
             // claim retries every backoff, and the request is a replicated
             // write. The measurement only, on the existing aggregate (a
-            // non-prewarm target renders no head and runs no M7).
+            // non-prewarm target renders no head and runs no M7). A title
+            // whose one job is already queued for any node (an M7 reopen) is
+            // claimed as it is: no reopen can be queued beside that job.
             #[cfg(target_os = "linux")]
             TitleDispatch::Requalify(file_id) => {
-                let ours_now = |demand: &Option<plurx_core::store::dv_title_jobs::TitleDemand>| {
-                    demand.as_ref().is_some_and(|demand| {
-                        demand.fel_head_target.as_deref() == Some(state.node_id.as_str())
-                    })
+                let ours_now = |demand: &Option<TitleDemand>| {
+                    demand
+                        .as_ref()
+                        .is_some_and(|demand| requalify_turn_may_take(demand, &state.node_id))
                 };
                 let mut open = state
                     .store
@@ -353,13 +388,11 @@ impl TitleTask {
                         .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
                         .await?;
                 }
-                let ours = open.filter(|demand| {
-                    demand.fel_head_target.as_deref() == Some(state.node_id.as_str())
-                });
+                let ours = open.filter(|demand| requalify_turn_may_take(demand, &state.node_id));
                 if ours.is_none() {
-                    // Nothing reopened for this node: the request's own
+                    // Nothing here for this node: the request's own
                     // preconditions rule the title out for now, or other
-                    // work (another node's reopen, an ordinary title scan)
+                    // work (another node's reopen, a running title job)
                     // holds its job until it settles. Either waits the long
                     // retry, not the turn backoff.
                     state.transcode.fel_requalification_unrequestable(file_id);
@@ -404,8 +437,8 @@ impl TitleTask {
                 (demands, Some(after))
             }
         };
-        // Not gated on an empty page: a helper-bundle change rebuilds the
-        // title backlog, so an idle-only pass would never run while it drains.
+        // Not gated on an empty page: a scanner change rebuilds the title
+        // backlog, so an idle-only pass would never run while it drains.
         #[cfg(target_os = "linux")]
         if dispatch == TitleDispatch::Maintenance && state.transcode.fel_stale_pass_due() {
             stale_fel_pass(state, &tools, &scanner).await;
@@ -955,7 +988,9 @@ async fn eligible_file(
 /// identity or table, each with a queued title job; the next maintenance turn
 /// runs them from their stored aggregate, without rescanning the title. The
 /// store marks each reopen so a title reopens at most once per identity and
-/// table.
+/// table. Only on an empty page, unlike the stale-FEL pass: an M7 outcome is
+/// a record of the experiment that no playback decision waits for, so it
+/// yields to every title still to be scanned or measured.
 async fn reopen_stale_m7_titles(state: &ProbeDeps, tools: &ToolSet) {
     if state.m7_experiment_dir.is_none() {
         return;
@@ -989,11 +1024,15 @@ async fn reopen_stale_m7_titles(state: &ProbeDeps, tools: &ToolSet) {
 /// first, read from their durable waiters, so a refused claim or a restart
 /// does not drop them. With FEL re-encoding off, or no FEL backend, the
 /// listing is emptied and this node's queued sweep reopens are ended: only
-/// this node may claim them, and it can no longer measure.
+/// this node may claim them, and while it cannot measure they would hold each
+/// title's one job from the nodes that can. Nothing is lost with them: the
+/// title stays stale, so the first pass that can measure lists it again. A
+/// VA-API proof that failed is tried again here first.
 #[cfg(target_os = "linux")]
 async fn stale_fel_pass(state: &ProbeDeps, tools: &ToolSet, scanner: &str) {
     const STALE_LISTING: u32 = 128;
     retire_obsolete_fel(state).await;
+    state.transcode.recheck_hdr10_passthrough_vaapi().await;
     let titles = match stale_fel_listing(state, tools, scanner, STALE_LISTING).await {
         Some(titles) => titles,
         None => {
@@ -1505,14 +1544,10 @@ async fn qualify_owned(
                 )
                 .await
             } else {
-                use super::fel_qualification::MaintenanceRecipe;
-                let recipe = if state.transcode.native_fel_head_target_file() == Some(file.id)
-                    || demand.fel_head_recipe.is_some()
-                {
-                    MaintenanceRecipe::Native(demand.fel_head_recipe.as_deref())
-                } else {
-                    MaintenanceRecipe::PendingOrNative
-                };
+                let recipe = maintenance_recipe(
+                    demand,
+                    state.transcode.native_fel_head_target_file() == Some(file.id),
+                );
                 let verdict = super::fel_qualification::qualify_maintenance_if_due(
                     deps,
                     file,

@@ -1518,7 +1518,7 @@ impl TranscodeManager {
                 return Ok(OutputGrade::Sdr);
             }
             if encoder == Encoder::Vaapi
-                && (!self.hdr10_passthrough_vaapi
+                && (!self.hdr10_passthrough_vaapi()
                     || !self.vaapi_hdr10_source_fits(file, target_height).await)
             {
                 return Ok(OutputGrade::Sdr);
@@ -1538,7 +1538,7 @@ impl TranscodeManager {
             return Ok(OutputGrade::Sdr);
         }
         if encoder == Encoder::Vaapi
-            && (!self.hdr10_passthrough_vaapi
+            && (!self.hdr10_passthrough_vaapi()
                 || !self.vaapi_hdr10_source_fits(file, target_height).await)
         {
             return Ok(OutputGrade::Sdr);
@@ -1741,7 +1741,7 @@ impl TranscodeManager {
             } else if preferred == Encoder::Qsv && qsv_proved {
                 Encoder::Qsv
             } else if preferred == Encoder::Vaapi
-                && self.hdr10_passthrough_vaapi
+                && self.hdr10_passthrough_vaapi()
                 && target_height == HDR10_HEIGHT
             {
                 Encoder::Vaapi

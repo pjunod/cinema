@@ -40,8 +40,12 @@ pub struct TitleDemand {
     pub scanner_generation: i64,
     #[serde(default)]
     pub aggregate_current: bool,
+    /// The node a live viewer head or the stale-verdict sweep's reopen is for.
     #[serde(default)]
     pub fel_head_target: Option<String>,
+    /// The exact recipe a viewer's head was requested for. `None` for the
+    /// sweep's reopen, which has no deadline: its node measures the recipe it
+    /// runs when the reopen is claimed, not the one it ran when queued.
     #[serde(default)]
     pub fel_head_recipe: Option<String>,
 }
@@ -258,7 +262,8 @@ pub struct PublishTitleJob {
 const DEMAND_ROWS: &str = r#"
 WITH candidates AS (
  SELECT d.revision,d.terminal,d.scanner_digest,d.scanner_generation,d.aggregate_revision,file.id,file.size,file.mtime,file.probe_json,
- (SELECT json_object('node',w.target_node_id,'recipe',w.request_digest)
+ (SELECT json_object('node',w.target_node_id,
+   'recipe',CASE w.consumer_kind WHEN 'native_fel_head' THEN w.request_digest END)
   FROM background_jobs j JOIN background_job_waiters w ON w.job_id=j.id
   WHERE ((w.consumer_kind='native_fel_head' AND w.deadline_ms>json_extract($1,'$.now'))
     OR (w.consumer_kind='fel_requalification' AND w.deadline_ms IS NULL))
@@ -1239,9 +1244,9 @@ WHERE f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json) AND ((",
    WHERE CASE WHEN r.type='object' THEN COALESCE(json_extract(r.value,'$.recipe_version'),0)<4 ELSE 1 END))"#
 );
 
-/// The most of `node`'s own queued sweep reopens one listing returns, so a
-/// pile of them cannot crowd out titles not yet reopened.
-const OWN_REOPEN_LISTING: u32 = 32;
+/// The most of each kind of queued title one listing returns, so a pile of
+/// them cannot crowd out titles not yet reopened.
+const QUEUED_STALE_LISTING: u32 = 32;
 
 /// The titles `node`'s `Requalify` turns should take, oldest generation
 /// first within each part, bounded by `limit`:
@@ -1252,9 +1257,15 @@ const OWN_REOPEN_LISTING: u32 = 32;
 ///   which is served first). The waiter is durable, so this listing is too:
 ///   a turn the reader cap refused, or a restart, does not lose the title to
 ///   the maintenance walk.
+/// - then titles whose queued title job is for no node in particular (an M7
+///   reopen) and which `node` may claim now. A title has one job at a time, so
+///   no reopen can be queued beside it; `node` runs that job itself, which
+///   measures its verdict before the job's own work, instead of leaving it to
+///   the maintenance walk (file 5420 waited behind one from 2026-12-20). Only
+///   with a current aggregate: the turn never starts a whole-title read.
 /// - then settled titles with no title job in flight.
 ///
-/// Both are complete Profile 7 FEL titles under `scanner` whose stored
+/// All are complete Profile 7 FEL titles under `scanner` whose stored
 /// verdict was measured under another FEL identity (reconstruction, recipe
 /// or encoder class): what a head measurement on the existing aggregate can
 /// re-qualify (the same conditions its enqueue admits).
@@ -1296,6 +1307,18 @@ pub(super) async fn stale_fel_titles<T: QueueSql>(
     );
     use super::background_jobs_observation::job_paused_sql;
     let claim = claim_state!();
+    let queued = "job.kind='dv_title_scan' AND job.payload_version=1 AND job.state='queued'
+     AND json_extract(job.payload_json,'$.file_id')=f.id
+     AND json_extract(job.payload_json,'$.probe_revision')=d.revision
+     AND json_extract(job.payload_json,'$.scanner_digest')=d.scanner_digest
+     AND json_extract(job.payload_json,'$.source_size')=f.size
+     AND json_extract(job.payload_json,'$.source_mtime')=f.mtime";
+    // The claim's own job gates (pause, retry backoff and deadline, attempt
+    // budget, this node's membership): a job they refuse is not offered, or
+    // its turn would retry every backoff until they lift.
+    let claimable = format!(
+        "EXISTS(SELECT 1 FROM background_jobs WHERE background_jobs.id=job.id AND {claim})"
+    );
     let rows = store
         .queue_sql(
             format!(
@@ -1304,24 +1327,28 @@ pub(super) async fn stale_fel_titles<T: QueueSql>(
   FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
   WHERE d.terminal=0 AND d.scanner_digest=json_extract($1,'$.scanner') AND {stale}
    AND EXISTS(SELECT 1 FROM background_jobs job JOIN background_job_waiters w ON w.job_id=job.id
-    WHERE job.kind='dv_title_scan' AND job.payload_version=1 AND job.state='queued'
-     AND json_extract(job.payload_json,'$.file_id')=f.id
-     AND json_extract(job.payload_json,'$.probe_revision')=d.revision
-     AND json_extract(job.payload_json,'$.scanner_digest')=d.scanner_digest
-     AND json_extract(job.payload_json,'$.source_size')=f.size
-     AND json_extract(job.payload_json,'$.source_mtime')=f.mtime
+    WHERE {queued}
      AND w.consumer_kind='fel_requalification' AND w.state='pending'
      AND w.target_node_id=json_extract($1,'$.node')
      AND NOT EXISTS(SELECT 1 FROM background_job_waiters v WHERE v.job_id=job.id
       AND v.consumer_kind='native_fel_head' AND v.state IN ('pending','awaiting_hydration')
       AND v.deadline_ms>json_extract($1,'$.now'))
-     -- The claim's own job gates (pause, retry backoff and deadline,
-     -- attempt budget, this node's membership): a reopen they refuse is not
-     -- offered, or its turn would retry every backoff until they lift.
-     AND EXISTS(SELECT 1 FROM background_jobs WHERE background_jobs.id=job.id AND {claim}))
-  ORDER BY d.revision LIMIT json_extract($1,'$.own'))
+     AND {claimable})
+  ORDER BY d.revision LIMIT json_extract($1,'$.queued'))
  UNION ALL
  SELECT * FROM (SELECT f.id,1 AS part,d.revision AS revision
+  FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
+  WHERE d.terminal=0 AND d.scanner_digest=json_extract($1,'$.scanner')
+   AND d.aggregate_revision=d.revision AND {stale}
+   AND EXISTS(SELECT 1 FROM background_jobs job WHERE {queued}
+     AND NOT EXISTS(SELECT 1 FROM background_job_waiters v WHERE v.job_id=job.id
+      AND v.consumer_kind IN ('fel_requalification','native_fel_head','playback_qualification')
+      AND v.state IN ('pending','awaiting_hydration')
+      AND (v.deadline_ms IS NULL OR v.deadline_ms>json_extract($1,'$.now')))
+     AND {claimable})
+  ORDER BY d.revision LIMIT json_extract($1,'$.queued'))
+ UNION ALL
+ SELECT * FROM (SELECT f.id,2 AS part,d.revision AS revision
   FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
   WHERE d.terminal=1 AND d.scanner_digest=json_extract($1,'$.scanner') AND {stale}
    AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='dv_title_scan'
@@ -1337,7 +1364,7 @@ pub(super) async fn stale_fel_titles<T: QueueSql>(
                 "now": now_ms,
                 "node_id": node,
                 "now_ms": now_ms,
-                "own": limit.min(OWN_REOPEN_LISTING),
+                "queued": limit.min(QUEUED_STALE_LISTING),
                 "limit": limit,
             }))?,
             false,

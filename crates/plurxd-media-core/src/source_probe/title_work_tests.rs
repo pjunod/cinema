@@ -908,6 +908,73 @@ fn prepared_dispatch_uses_ordinary_admission_and_skips_viewer_demand() {
     assert!(!arm.contains("queue_missing_native_fel_head"));
 }
 
+/// A sweep's reopen names no recipe, so it measures the one this node runs
+/// when it is claimed; a viewer's head keeps the exact recipe it asked for.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reopen_measures_the_recipe_its_node_runs_now() {
+    use super::super::fel_qualification::MaintenanceRecipe;
+    let reopen = TitleDemand {
+        fel_head_target: Some("node-a".into()),
+        ..stored_title()
+    };
+    assert!(matches!(
+        maintenance_recipe(&reopen, false),
+        MaintenanceRecipe::Native(None)
+    ));
+    let viewer = TitleDemand {
+        fel_head_recipe: Some("recipe".into()),
+        ..reopen
+    };
+    assert!(matches!(
+        maintenance_recipe(&viewer, false),
+        MaintenanceRecipe::Native(Some("recipe"))
+    ));
+    assert!(matches!(
+        maintenance_recipe(&stored_title(), true),
+        MaintenanceRecipe::Native(None)
+    ));
+    assert!(matches!(
+        maintenance_recipe(&stored_title(), false),
+        MaintenanceRecipe::PendingOrNative
+    ));
+}
+
+/// A Requalify turn claims its own reopen, or a queued job for no node in
+/// particular that needs no whole-title read; never another node's, a
+/// viewer's, or a job that is not queued.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_requalify_turn_takes_its_reopen_or_an_untargeted_queued_job() {
+    let queued = TitleDemand {
+        queued_job_id: Some("m7".into()),
+        ..stored_title()
+    };
+    assert!(requalify_turn_may_take(&queued, "node-a"));
+    assert!(!requalify_turn_may_take(&stored_title(), "node-a"));
+    for refused in [
+        TitleDemand {
+            aggregate_current: false,
+            ..queued.clone()
+        },
+        TitleDemand {
+            playback_requested: true,
+            ..queued.clone()
+        },
+        TitleDemand {
+            fel_head_target: Some("node-b".into()),
+            ..queued.clone()
+        },
+    ] {
+        assert!(!requalify_turn_may_take(&refused, "node-a"));
+    }
+    let own = TitleDemand {
+        fel_head_target: Some("node-a".into()),
+        ..stored_title()
+    };
+    assert!(requalify_turn_may_take(&own, "node-a"));
+}
+
 /// A stale-FEL title is requested and claimed in the same turn: the arm asks
 /// for the measurement (never the prewarm's rendered head) and takes only the
 /// demand reopened for this node. A reopen already queued here is claimed
@@ -949,7 +1016,7 @@ fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
         call.ends_with("now_ms(),false,)"),
         "measurement only, no rendered head: {call}"
     );
-    assert!(arm.contains("fel_head_target.as_deref() == Some(state.node_id.as_str())"));
+    assert!(arm.contains("requalify_turn_may_take(demand, &state.node_id)"));
     assert!(!arm.contains("queue_missing_native_fel_head"));
     // Nothing reopened for this node: the long retry, not the turn backoff.
     let unrequestable = arm
@@ -978,6 +1045,12 @@ fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
         .and_then(|rest| rest.split("\n}\n").next())
         .expect("stale FEL pass");
     assert!(pass.contains("list_stale_fel_titles"));
+    // A VA-API proof that failed at startup is retried before the pass
+    // decides this node cannot measure.
+    let recheck = pass
+        .find("recheck_hdr10_passthrough_vaapi")
+        .expect("retries a failed device proof");
+    assert!(recheck < pass.find("stale_fel_listing(").expect("lists"));
     assert!(!pass.contains("request_native_fel_measurement"));
     let retire = pass
         .find("retire_dv_fel_requalification(&state.node_id")

@@ -672,6 +672,8 @@ pub async fn system_info(
         info: {
             let mut info = (*state.system).clone();
             info.tone_map.census = Some(tone_map_census_view(&state).await);
+            // Proved after boot when the startup probe failed.
+            info.hdr10_passthrough_vaapi = state.transcode.hdr10_passthrough_vaapi();
             info
         },
     }))

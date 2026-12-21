@@ -6,10 +6,10 @@
 //!
 //! It runs while at least one client platform's F+ switch is on, or a
 //! pending disk conversion requires a fit before discarding a FEL,
-//! (`playback.dolby_vision_refit_*`, Settings → Developer). It coexists with
-//! live sessions on an explicit thread reservation and yields only when a
-//! viewer waits for capacity, or to an ordinary media probe or exact playback
-//! qualification; a yield keeps
+//! (`playback.dolby_vision_refit_*`, Settings → Developer). It is background
+//! work on an explicit thread reservation: it starts only while no live
+//! session holds a permit, and yields as soon as a viewer's start registers,
+//! or to an ordinary media probe or exact playback qualification; a yield keeps
 //! the helper's whole scene lines in the node-local spool and the next
 //! attempt resumes there. It is listed, cancellable and retryable from the
 //! background-jobs page; a failed or cancelled identity is not demanded

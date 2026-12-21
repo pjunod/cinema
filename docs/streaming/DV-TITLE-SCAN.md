@@ -215,7 +215,11 @@ backend (renderer, libraries, parser, every helper source), so any renderer,
 shader or libplacebo change re-queued every title. FEL verdicts keep the
 backend key (`backend_digest`), because they measure the renderer. Since a
 renderer change no longer re-queues titles, the title worker re-qualifies
-them explicitly instead: on an idle tick it asks again, throttled per title,
-for settled FEL titles whose verdict another FEL identity measured. On the
+them explicitly instead: each node periodically lists the FEL titles whose
+verdict another FEL identity measured and takes them one at a time. A reopen
+it queues names no recipe; the node measures the one it runs when it claims
+the reopen, so a deploy in between cannot end it without a verdict. A title
+has one job at a time, so when an M7 reopen already holds it, the node runs
+that job itself, which measures the verdict before evaluating M7. On the
 first deploy every demand rebinds once to the new key, so titles published
 under the old key are rescanned.
