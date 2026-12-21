@@ -230,7 +230,7 @@ pub(crate) fn verify_unchanged(
     }
     Ok(())
 }
-fn recovery_message(i: &InstallationV1, j: &JournalV1, mut message: String) -> String {
+pub(crate) fn recovery_message(i: &InstallationV1, j: &JournalV1, mut message: String) -> String {
     if matches!(i.method, InstallMethod::LinuxDeb | InstallMethod::LinuxRpm)
         && (matches!(
             j.phase,
