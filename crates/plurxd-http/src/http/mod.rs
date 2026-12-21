@@ -63,6 +63,7 @@ pub(crate) use jellyfin::{
     StandardPortStatus as JellyfinStandardPortStatus,
 };
 mod access_tokens;
+mod dv_active_area;
 mod keys;
 mod libraries;
 pub(crate) mod library_channels;
@@ -631,8 +632,10 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/files/{id}/subs/{subtitle}"
         | "/api/v1/files/{id}/subs/{index}/overlay.json"
         | "/api/v1/files/{id}/subs/{index}/overlay/{generation}/objects/{object}"
+        | "/api/v1/files/{id}/dv/active-area.json"
         | "/api/v1/shared/imports/{import}/files/{locator}/subs/{subtitle}"
         | "/api/v1/shared/imports/{import}/files/{locator}/subs/{index}/overlay.json"
+        | "/api/v1/shared/imports/{import}/files/{locator}/dv/active-area.json"
         | "/api/v1/shared/imports/{import}/files/{locator}/subs/{index}/overlay/{generation}/objects/{object}"
         | "/api/v1/shared/imports/{import}/files/{locator}/stream.mp4"
         | "/api/v1/shared/imports/{import}/files/{locator}/direct"
@@ -2358,6 +2361,12 @@ pub fn router(state: AppState) -> Router {
             "/files/{id}/subs/{index}/overlay/{generation}/objects/{object}",
             get(pgs_overlay::object),
         )
+        // The Dolby Vision Level 5 caption placement hint, from the durable
+        // outcome the levels job writes (docs/clients/DV-LEVEL5-CAPTION-HINT.md).
+        .route(
+            "/files/{id}/dv/active-area.json",
+            get(dv_active_area::timeline),
+        )
         // How a progressive remux is doing. Session auth, not capability: the
         // id is the client's own playback id, so the check is that the asker
         // owns the stream.
@@ -3181,6 +3190,11 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
             segments.as_slice(),
             ["api", "v1", "files", _, "subs", _]
                 | ["api", "v1", "files", _, "subs", _, "overlay.json"]
+                // A replica read of the durable outcome. A miss enqueues the
+                // levels job with a store write, which a learner's hiqlite
+                // client sends to the leader over its client stream
+                // (vendor/hiqlite/src/client/execute.rs, non-leader branch).
+                | ["api", "v1", "files", _, "dv", "active-area.json"]
                 | [
                     "api",
                     "v1",

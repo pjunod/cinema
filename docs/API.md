@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-19, Cinema has 494 routes declared by the ordinary listener's
+As of 2026-12-20, Cinema has 496 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 494 routes across the registered routers.
+plurx has 496 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -3123,6 +3123,7 @@ No user credentials are forwarded and all discovery responses are uncacheable.
 | POST | `/api/v1/files/{id}/subtitles/download` | bearer | Accept `{language, provider_file_id}`, revalidate against search results, acquire and return `{subtitle_index, already_downloaded}` |
 | GET | `/api/v1/files/{id}/subs/{index}/overlay.json` | bearer | The `pgs-v1` overlay manifest |
 | GET | `/api/v1/files/{id}/subs/{index}/overlay/{generation}/objects/{object}` | bearer | One immutable overlay PNG, addressed by content hash |
+| GET | `/api/v1/files/{id}/dv/active-area.json` | bearer | The `dv-active-area-v1` Dolby Vision Level 5 active-area timeline, a caption placement hint ([design](clients/DV-LEVEL5-CAPTION-HINT.md)). `200` with `ETag`, `304` for a matching `If-None-Match`, `202 {"state":"preparing"}` while the levels job reads the title, `404` with a typed code otherwise |
 
 The optional `revision` query is the opaque `delivery.subtitle_revision`
 from the current playback-control response. It reads cached bytes only and
@@ -3190,6 +3191,42 @@ generation vanished and is being rebuilt. Before these codes, a remembered
 failure was a plain 503, which both native clients read as "still preparing"
 and polled for ten minutes while showing nothing. Clients keep treating a
 codeless 503 on `overlay.json` as a wait, for older servers.
+
+The active-area route answers from the durable outcome the Dolby Vision
+levels pass records per source generation (`dv_active_area`), never from
+work done per request. A `200` body is:
+
+```json
+{"format":"dv-active-area-v1","generation":"<64 hex>",
+ "frame":{"width":3840,"height":2160},"time_base":{"num":1,"den":24000},
+ "runs":[{"start":0,"end":1950000,"step":1001,
+          "area":{"top":0.1204,"bottom":0.1204,"left":0,"right":0}},
+         {"start":1950000,"end":2316000,"step":1001,"area":null}],
+ "malformed":0}
+```
+
+Run `start` and `end` are ticks of `time_base` on the source timeline of
+`pgs-v1` cue times: raw source PTS minus the container's format start, so a
+session's `media_origin_ms` is that timeline's value at player-local zero.
+`step` is the shortest frame duration in the run, `area` the active area as
+fractions of `frame` (`null` when unknown, all zero for a run without a bar),
+and `malformed` the pictures whose Level 5 could not be trusted. `ETag` is
+the quoted `generation`, and an `If-None-Match` naming it (weakly, in a list
+or as `*`) answers `304` with no body. A miss (no outcome for the file's
+current size and mtime) asks for the levels job under its usual dedupe key
+and answers `202`; the source is read in the background, so a client asks
+again on its next bind rather than polling. A file whose probe has not run
+yet is also `202`.
+
+| Code | Status | Means |
+|---|---|---|
+| `no_active_area` | 404 | Not a Dolby Vision HEVC profile 5, 7 or 8 source with an RPU, or Level 5 is zero or unknown in every picture |
+| `unreadable` | 404 | The levels record is unreadable: no RPU, nothing parsable, or the read degraded after its attempt limit |
+| `too_variable` | 404 | The timeline's JSON is over 256 KiB |
+| `refused` | 404 | The levels were read, but the packet listing, timing, frame size or container origin cannot yield a trustworthy timeline |
+
+Each code holds for the source generation that recorded it; a changed source
+is read again. A codeless 404 means the file does not exist.
 
 ---
 
@@ -5233,6 +5270,7 @@ retain their copy semantics; H.264 remux can still build its index on demand.
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/subs/{subtitle}` | One text subtitle track as WebVTT (`{n}` or `{n}.vtt`), read fresh from the pinned Source (at most 2 MiB, `text/vtt`, never cached on B). Caller: the signed-in viewer (header or `?token=`), or `?session=` naming a live Shared session that plays exactly this file revision; an account sent alongside a session must be that session's viewer. A bitmap track answers `422 sharing_asset_unsupported`. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/subs/{index}/overlay.json` | The track's `pgs-v1` manifest with its generation, cue geometry, source-time intervals and relative object names preserved, the file ID replaced by the canonical Source string plus the full reference (Source body at most 1 MiB). `202 {"state":"preparing","retry_after_ms":1000}` while the Source prepares it. Same callers as the subtitle route. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/subs/{index}/overlay/{generation}/objects/{object}` | One immutable overlay PNG (at most 1 MiB). A generation of another track or revision is `404 sharing_asset_not_found`. Same callers as the subtitle route. |
+| GET | `/api/v1/shared/imports/{import}/files/{locator}/dv/active-area.json` | The Source's `dv-active-area-v1` timeline (Source body at most 1 MiB), read as exactly the document the Local route serves and re-serialized, with its generation as the `ETag`; this viewer's matching `If-None-Match` answers `304`. As with every shared asset it is `Cache-Control: no-store` and never cached on B, where the Local route says `private, no-cache`. `202 {"state":"preparing"}` while the Source's levels job reads the title, and the Source's typed `404` (`no_active_area`, `unreadable`, `too_variable`, `refused`) with the same code. Same callers as the subtitle route. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/chapters/{index}/thumb` | One chapter thumbnail JPEG (at most 1 MiB) made or read by the Source under its own chapter-thumbnail switch. Same callers as the subtitle route. |
 | any | `/api/v1/shared/imports/{import}/files/{locator}/stream.mp4` | Always `422 sharing_resource_unsupported`, for every method and before any import, account or Local lookup: progressive remux is not offered for shared files (Copy HLS covers it). |
 | GET/HEAD | `/api/v1/shared/imports/{import}/files/{locator}/direct` | Shared direct-play bytes. Requires exactly one `session=<B session>` query naming a live direct session bound to this file alias, login and delivery grant; account headers are optional and, when present, must name the session's viewer. Range, If-Range, 206 and 416 behave exactly as `/api/v1/files/{id}/direct`. Never admits a session; an unknown session is 404, a missing one 400. |

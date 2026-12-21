@@ -157,7 +157,7 @@ struct PlaybackFileContext: Hashable {
         let sharedCaption = reference != nil && Self.matches(resource, "^captions(?:/[0-9a-f]{64}/(?:manifest|segments/[0-9a-f]{64}))?$")
         let localStartup = reference == nil && sessionId == nil
             && (resource == "hls/startup-decision" || (resource == "hls/prepare-startup" && query.isEmpty))
-        guard sharedCaption || localStartup || Self.matches(resource, "^(decision|hls/sessions|direct|stream\\.mp4|subs/[0-9]{1,6}(\\.vtt|/overlay\\.json|/overlay/[0-9a-f]{64}/objects/[0-9a-f]{64}\\.png)?|chapters/[0-9]{1,6}/thumb)$")
+        guard sharedCaption || localStartup || Self.matches(resource, "^(decision|hls/sessions|direct|stream\\.mp4|subs/[0-9]{1,6}(\\.vtt|/overlay\\.json|/overlay/[0-9a-f]{64}/objects/[0-9a-f]{64}\\.png)?|chapters/[0-9]{1,6}/thumb|dv/active-area\\.json)$")
         else { throw APIError.badURL }
         if reference != nil, !Self.sharedAssetIndexIsCanonical(resource) { throw APIError.badURL }
         if reference != nil && (resource == "direct" || resource == "stream.mp4") && sessionId == nil {
@@ -173,7 +173,7 @@ struct PlaybackFileContext: Hashable {
     }
     /// B's Shared suffix grammar names a subtitle or chapter by its canonical
     /// index, 0 through 4095: no leading zero, nothing wider. The Local route
-    /// keeps its own wider pattern.
+    /// keeps its own wider pattern. `dv/active-area.json` has no index.
     static func sharedAssetIndexIsCanonical(_ resource: String) -> Bool {
         let parts = resource.split(separator: "/", omittingEmptySubsequences: false)
         guard parts.count >= 2, parts[0] == "subs" || parts[0] == "chapters" else { return true }
@@ -263,6 +263,7 @@ struct PlaybackFileContext: Hashable {
             return
         }
         let capabilities = ["client", "device", "profile", "vcodec", "vmaxheight", "acodec", "container", "maxheight", "hdr", "dv", "dvprofile", "dvhls", "hdr10t"]
+        // `dv/active-area.json` takes no query: its freshness is the ETag.
         let allowed = resource == "decision" ? capabilities + ["force", "audio", "subtitle", "audio_offset_ms", "achannels", "capver", "hdrtypes", "dvdecoders", "dvraw", "dvlevels", "dvstatus"]
             : resource == "stream.mp4" ? capabilities + ["force", "audio", "audio_offset_ms", "start", "stream"]
             : resource.hasPrefix("chapters/") ? ["v"] : []

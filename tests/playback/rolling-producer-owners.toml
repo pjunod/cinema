@@ -3324,6 +3324,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 9
 "crates/plurxd-http/src/http/shared_receiver_retirement.rs" = 4
 "crates/plurxd-http/src/http/shared_receiver_successor_tests.rs" = 1
+# Level 5 peer parity serves an in-memory connection; the fixture aborts and joins it.
+"crates/plurxd-http/src/http/shared_source_assets.rs" = 1
 "crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 5
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 5
 # One statfs per owner locate, off the runtime because a hung network
@@ -8044,7 +8046,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # Level 5 active area: no new production command (the levels read still
 # launches its one fenced child through the bounded helper); five more
 # test-only FFmpeg/ffprobe fixture commands.
-"crates/plurxd-media-core/src/source_probe/levels_work.rs" = 8
+# S2 clock fixtures add one FFmpeg and two FFprobe commands, all synchronously reaped.
+"crates/plurxd-media-core/src/source_probe/levels_work.rs" = 11
 "crates/plurxd-media-core/src/source_probe/m7_candidate/production.rs" = 3
 "crates/plurxd-media-core/src/source_probe/m7_comparison.rs" = 1
 "crates/plurxd-media-core/src/source_probe/m7_title.rs" = 1
@@ -8182,6 +8185,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/desktop_control/tests.rs" = 4
 "crates/plurxd-http/src/http/developer.rs" = 1
 "crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 2
+# Level 5 conditional response status reads launch no process.
+"crates/plurxd-http/src/http/dv_active_area.rs" = 4
 "crates/plurxd-http/src/http/dvr_http_tests.rs" = 5
 "crates/plurxd-http/src/http/hls/control.rs" = 3
 "crates/plurxd-http/src/http/hls/create.rs" = 6
@@ -8244,7 +8249,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_library.rs" = 4
 "crates/plurxd-http/src/http/shared_library/tests.rs" = 32
 "crates/plurxd-http/src/http/shared_playback.rs" = 2
-"crates/plurxd-http/src/http/shared_receiver_assets.rs" = 1
+# S2 adds HTTP status reads; they do not launch processes.
+"crates/plurxd-http/src/http/shared_receiver_assets.rs" = 4
 "crates/plurxd-http/src/http/shared_receiver_control.rs" = 2
 "crates/plurxd-http/src/http/shared_receiver_direct.rs" = 4
 "crates/plurxd-http/src/http/shared_receiver_fixture.rs" = 11
@@ -8257,7 +8263,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_receiver_orphans.rs" = 6
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 2
 # Includes the fixture-only split HTTP client.
-"crates/plurxd-http/src/http/shared_source_assets.rs" = 25
+"crates/plurxd-http/src/http/shared_source_assets.rs" = 29
 "crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 17
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 16
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 14
@@ -8338,7 +8344,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 1
 # Level 5 active area: the same five test-only fixtures' output()/status()
 # launches.
-"crates/plurxd-media-core/src/source_probe/levels_work.rs" = 7
+# FFmpeg and FFprobe fixture children are synchronously reaped.
+"crates/plurxd-media-core/src/source_probe/levels_work.rs" = 10
 "crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 2
 "crates/plurxd-media-core/src/subtitle_models/artifacts.rs" = 2
 "crates/plurxd-media-core/src/subtitle_ranges.rs" = 2

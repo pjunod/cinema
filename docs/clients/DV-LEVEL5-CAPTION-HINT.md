@@ -1,8 +1,11 @@
 # Dolby Vision Level 5 as a caption placement hint on Apple
 
-**Status:** open — design only, nothing built (P69, effort E-ABBC02BC14). It
-follows P55, the Apple caption placement that landed in #2552. The slices in
-§7 are the build order. Two adversarial review rounds on 2026-12-19 are
+**Status:** open — building (P69, effort E-ABBC02BC14). S1 (the levels pass
+records the active-area outcome) is in review as #2730; S2 (the
+`dv/active-area.json` endpoint, its sharing mirror and the §4.3 time-base
+tests) is in review, stacked on it; S3 onward are not started. It follows P55,
+the Apple caption placement that landed in #2552. The slices in §7 are the
+build order. Two adversarial review rounds on 2026-12-19 are
 recorded, with their resolutions, in §9.
 
 ## 1. Problem
