@@ -124,8 +124,8 @@ pub(crate) struct ProvenPackets {
 }
 
 impl ProvenPackets {
-    /// All retained proofs together; the least recently used goes first. One
-    /// title may hold this much, so a title never evicts its own proofs.
+    /// All retained proofs together; the least recently used goes first.
+    /// This is also what one title's soundtracks may hold between them.
     const MAX_BYTES: usize = 64 * 1024 * 1024;
 
     fn turn(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -245,9 +245,10 @@ where
     use crate::media_pool::advisory_share;
     let mut queue = false;
     if manager.cache_location().is_some() {
-        // An eighth of the window: 250 ms of a fresh start's two seconds, and
-        // enough for an issued layout to load its proof from a slow store.
-        let found = tokio::time::timeout_at(advisory_share(deadline, window / 8), async {
+        // 250 ms of a fresh start's two seconds. An issued layout can wait
+        // longer for a slow store, but not hold up the read it may still need.
+        let share = (window / 8).min(Duration::from_secs(2));
+        let found = tokio::time::timeout_at(advisory_share(deadline, share), async {
             let scanner = EncodedExecutable::capture_program(&ffprobe_bin())
                 .await
                 .ok()?;
@@ -267,7 +268,7 @@ where
     }
     let submit = || async {
         // A finished probe never waits longer than this for the durable write.
-        let limit = deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
+        let limit = deadline.min(tokio::time::Instant::now() + Duration::from_secs(3));
         match tokio::time::timeout_at(limit, lookup(manager, store, file, version, &request, true))
             .await
         {

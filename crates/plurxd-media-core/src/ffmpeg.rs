@@ -1020,8 +1020,8 @@ pub(crate) async fn held_source_audio_packets(
 }
 
 /// A payload census authorizes copying the whole track, and the packets
-/// before a break are still contiguous. Like the durable census, accept it
-/// only when FFprobe reported no error on the way.
+/// before a break are still contiguous. Without a source input to record a
+/// failed read, FFprobe's own report is the only sign of one.
 fn whole_payload_census(stderr: &[u8]) -> Result<(), HeldPacketProbeError> {
     if stderr.trim_ascii().is_empty() {
         return Ok(());
@@ -1123,16 +1123,11 @@ async fn held_source_packet_probe(
     if let Some(input) = input {
         let cap = usize::try_from(max_stdout_bytes.saturating_add(1))
             .map_err(|error| HeldPacketProbeError::Process(error.to_string()))?;
-        #[cfg(unix)]
-        let opened = input.source_object_version();
         let output = brokered_packet_probe_output(&mut command, timeout, cap).await;
         // FFprobe exits successfully when its input ends early, so a failed
-        // read leaves a shorter census that looks complete.
-        #[cfg(unix)]
-        let changed = input.source_object_version() != opened;
-        #[cfg(not(unix))]
-        let changed = false;
-        let interrupted = input.source_read_failed() || changed;
+        // read leaves a shorter census that looks complete. The input checks
+        // the source revision around every read and records any failure.
+        let interrupted = input.source_read_failed();
         input.close_and_wait().await.map_err(|error| {
             HeldPacketProbeError::Source(format!("joining packet source input: {error}"))
         })?;
@@ -1153,9 +1148,6 @@ async fn held_source_packet_probe(
             return Err(HeldPacketProbeError::Source(
                 "the source could not be read through the packet probe".to_owned(),
             ));
-        }
-        if payload_hash {
-            whole_payload_census(&output.stderr)?;
         }
         return Ok(output.stdout);
     }
