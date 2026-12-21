@@ -126,6 +126,52 @@ async fn analysis_projections_use_the_result_key_history_index() {
     }
 }
 
+/// The canonical relation covers every retained request, so an attempt lookup
+/// in it runs once per request in history instead of once per returned row.
+#[tokio::test]
+async fn analysis_history_reads_attempts_only_for_the_returned_page() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let relation = explain(
+        &store,
+        format!(
+            "EXPLAIN QUERY PLAN {ANALYSIS_CANONICAL_CTE}
+             SELECT {ANALYSIS_HISTORY_COLS} FROM classified"
+        ),
+    )
+    .await;
+    assert!(
+        relation.iter().any(|detail| detail.contains("request")),
+        "the relation must still read requests: {relation:?}"
+    );
+    assert!(
+        !relation.iter().any(|detail| detail.contains("attempt")),
+        "the unpaged relation must not look up attempts: {relation:?}"
+    );
+    let page = explain(
+        &store,
+        format!(
+            "EXPLAIN QUERY PLAN {ANALYSIS_CANONICAL_CTE}, page AS (
+               SELECT {ANALYSIS_HISTORY_COLS} FROM classified LIMIT 10)
+             SELECT {ANALYSIS_HISTORY_PAGE_COLS} FROM page"
+        ),
+    )
+    .await;
+    let lookups = page
+        .iter()
+        .filter(|detail| detail.contains("attempt"))
+        .collect::<Vec<_>>();
+    assert!(
+        !lookups.is_empty(),
+        "the page must resolve attempts: {page:?}"
+    );
+    assert!(
+        lookups
+            .iter()
+            .all(|detail| detail.contains("SEARCH attempt") && detail.contains("request_id=?")),
+        "each page lookup must seek one request's attempts: {page:?}"
+    );
+}
+
 #[tokio::test]
 async fn analysis_summary_preserves_request_ranking_and_attention_ties() {
     let store = SqliteStore::open_in_memory().expect("store");
@@ -527,6 +573,10 @@ async fn analysis_history_shows_request_attempts_when_no_job_exists() {
          hevc_census_interrupted,hevc_census_interrupted"
     );
     assert_eq!(codes("legacy"), "source_unavailable");
+    assert!(
+        page.rows.iter().all(|row| row.phase == "retry_wait"),
+        "a request's phase is its newest attempt's"
+    );
 }
 
 #[tokio::test]

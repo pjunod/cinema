@@ -10,7 +10,8 @@ use super::fragment_index_cluster::{
     new_analysis_request_id_is_valid, valid_subtitle_source_publication,
 };
 use super::fragment_index_cluster::{
-    ANALYSIS_CANONICAL_CTE, ANALYSIS_TERMINAL_IDENTITY_INDEX_SCHEMA, SUBTITLE_BACKFILL_CANDIDATES,
+    ANALYSIS_CANONICAL_CTE, ANALYSIS_HISTORY_COLS, ANALYSIS_HISTORY_PAGE_COLS,
+    ANALYSIS_TERMINAL_IDENTITY_INDEX_SCHEMA, SUBTITLE_BACKFILL_CANDIDATES,
     SUBTITLE_BACKFILL_DIAGNOSTICS, SUBTITLE_BACKFILL_QUEUED, SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS,
 };
 use super::hiqlite::{database_error, validate_sql, HiqliteAuthStore};
@@ -1328,40 +1329,6 @@ impl From<&mut Row<'_>> for LabelRow {
         })
     }
 }
-
-const HISTORY_COLS: &str = "row_key, request_id, job_id, file_id, item_id, title,
-    component, force_rebuild, target_node_id, request_state, job_state, state, disposition,
-    action, owner_node_id, claim_epoch, lease_expires_ms, attempts, not_before_ms, request_error_code,
-    job_error_code, created_at_ms, updated_at_ms, pipeline_version, requested_generation,
-    priority, trigger, cancel_requested, phase, source_size, job_attempt_errors,
-    index_retry_deadline_ms, index_diagnostic_json";
-
-const HISTORY_PAGE_COLS: &str = "COALESCE(page.row_key, '') AS row_key,
-    COALESCE(page.request_id, '') AS request_id, COALESCE(page.job_id, '') AS job_id,
-    COALESCE(page.file_id, 0) AS file_id, COALESCE(page.item_id, 0) AS item_id,
-    COALESCE(page.title, '') AS title, COALESCE(page.component, '') AS component,
-    COALESCE(page.force_rebuild, 0) AS force_rebuild,
-    COALESCE(page.target_node_id, '') AS target_node_id,
-    COALESCE(page.request_state, '') AS request_state,
-    COALESCE(page.job_state, '') AS job_state, COALESCE(page.state, '') AS state,
-    COALESCE(page.disposition, '') AS disposition, COALESCE(page.action, 'none') AS action,
-    COALESCE(page.owner_node_id, '') AS owner_node_id,
-    COALESCE(page.claim_epoch, 0) AS claim_epoch,
-    COALESCE(page.lease_expires_ms, 0) AS lease_expires_ms,
-    COALESCE(page.attempts, 0) AS attempts, COALESCE(page.not_before_ms, 0) AS not_before_ms,
-    COALESCE(page.request_error_code, '') AS request_error_code,
-    COALESCE(page.job_error_code, '') AS job_error_code,
-    COALESCE(page.created_at_ms, 0) AS created_at_ms,
-    COALESCE(page.updated_at_ms, 0) AS updated_at_ms,
-    COALESCE(page.pipeline_version, '') AS pipeline_version,
-    COALESCE(page.requested_generation, '') AS requested_generation,
-    COALESCE(page.priority, '') AS priority, COALESCE(page.trigger, '') AS trigger,
-    COALESCE(page.cancel_requested, 0) AS cancel_requested,
-    COALESCE(page.phase, '') AS phase,
-    COALESCE(page.source_size, 0) AS source_size,
-    COALESCE(page.job_attempt_errors, '') AS job_attempt_errors,
-    COALESCE(page.index_retry_deadline_ms, 0) AS index_retry_deadline_ms,
-    COALESCE(page.index_diagnostic_json, '') AS index_diagnostic_json";
 
 struct HistoryRow(AnalysisHistoryRow, AnalysisHistoryCursor, i64);
 
@@ -3712,7 +3679,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                     WHEN state = 'cancelled' THEN 'canceled'
                     ELSE state END || ',') > 0)
              ), page AS (
-               SELECT {HISTORY_COLS}, sort_rank FROM matching
+               SELECT {ANALYSIS_HISTORY_COLS}, sort_rank FROM matching
                 WHERE $5 < 0 OR sort_rank > $5
                    OR (sort_rank = $5 AND updated_at_ms < $6)
                    OR (sort_rank = $5 AND updated_at_ms = $6 AND row_key > $7)
@@ -3721,7 +3688,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
              ), totals AS (
                SELECT COUNT(*) AS filtered_total FROM matching
              )
-             SELECT {HISTORY_PAGE_COLS}, COALESCE(page.sort_rank, -1) AS sort_rank,
+             SELECT {ANALYSIS_HISTORY_PAGE_COLS}, COALESCE(page.sort_rank, -1) AS sort_rank,
                     totals.filtered_total
                FROM totals LEFT JOIN page ON 1 = 1
               ORDER BY page.sort_rank, page.updated_at_ms DESC, page.row_key"

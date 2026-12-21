@@ -1250,25 +1250,10 @@ pub(super) const ANALYSIS_CANONICAL_CTE: &str = r#"WITH request_ranked AS (
               THEN job.not_before_ms ELSE request.not_before_ms END AS not_before_ms,
          COALESCE(request.last_error_code, '') AS request_error_code,
          CASE WHEN request.cache_rank = 1 THEN COALESCE(job.last_error_code, '') ELSE '' END AS job_error_code,
-         -- The attached job's history, or for a request without one (one that
-         -- failed before it resolved to a worker row, or an older generation)
-         -- its own charged attempts, oldest first and bounded to the last 32.
-         -- An uncharged retry gives its attempt number back, so the last claim
-         -- at each attempt number is the one that spent it.
+         -- NULL means no attached job: the page reads the request's own
+         -- attempts (ANALYSIS_HISTORY_PAGE_COLS).
          CASE WHEN request.cache_rank = 1 AND job.cache_key IS NOT NULL
               THEN COALESCE(job.attempt_errors, '')
-              ELSE COALESCE((SELECT group_concat(code, ',') FROM (
-                     SELECT code FROM (
-                       SELECT terminal_code AS code, claim_epoch AS epoch FROM (
-                         SELECT attempt.terminal_code, attempt.claim_epoch,
-                                ROW_NUMBER() OVER (PARTITION BY attempt.attempt
-                                  ORDER BY attempt.claim_epoch DESC) AS spent
-                           FROM analysis_attempts attempt
-                          WHERE attempt.request_id = request.request_id)
-                        WHERE spent = 1
-                          AND COALESCE(terminal_code, '') NOT IN ('', 'attempt_limit')
-                        ORDER BY claim_epoch DESC LIMIT 32)
-                      ORDER BY epoch)), '')
          END AS job_attempt_errors,
          CASE WHEN request.cache_rank = 1 THEN COALESCE(job.index_retry_deadline_ms, 0) ELSE 0 END AS index_retry_deadline_ms,
          CASE WHEN request.cache_rank = 1 THEN COALESCE(job.index_diagnostic_json, '') ELSE '' END AS index_diagnostic_json,
@@ -1284,9 +1269,8 @@ pub(super) const ANALYSIS_CANONICAL_CTE: &str = r#"WITH request_ranked AS (
          CASE WHEN request.cache_rank = 1 AND job.cache_key IS NOT NULL
               THEN job.trigger ELSE request.trigger END AS trigger,
          request.cancel_requested AS cancel_requested,
-         COALESCE((SELECT attempt.phase FROM analysis_attempts attempt
-                    WHERE attempt.request_id = request.request_id
-                    ORDER BY attempt.claim_epoch DESC LIMIT 1), '') AS phase,
+         -- Resolved per page row (ANALYSIS_HISTORY_PAGE_COLS).
+         NULL AS phase,
          CASE WHEN request.cache_rank = 1 AND job.cache_key IS NOT NULL
               THEN job.source_size ELSE request.source_size END AS source_size
     FROM request_ranked request
@@ -1355,6 +1339,60 @@ pub(super) const ANALYSIS_CANONICAL_CTE: &str = r#"WITH request_ranked AS (
          END AS action
     FROM classified_base
 )"#;
+
+pub(super) const ANALYSIS_HISTORY_COLS: &str = "row_key, request_id, job_id, file_id, item_id, title,
+    component, force_rebuild, target_node_id, request_state, job_state, state, disposition,
+    action, owner_node_id, claim_epoch, lease_expires_ms, attempts, not_before_ms, request_error_code,
+    job_error_code, created_at_ms, updated_at_ms, pipeline_version, requested_generation,
+    priority, trigger, cancel_requested, phase, source_size, job_attempt_errors,
+    index_retry_deadline_ms, index_diagnostic_json";
+
+/// The returned page. Per-request attempt lookups live here because the
+/// canonical relation covers every retained request, not just the page.
+/// `phase` is a request's newest attempt's. `job_attempt_errors` is the attached
+/// job's history, or for a request without one (one that failed before it
+/// resolved to a worker row, or an older generation) its own charged attempts,
+/// oldest first and bounded to the last 32. An uncharged retry gives its attempt
+/// number back, so the last claim at each attempt number is the one that spent it.
+pub(super) const ANALYSIS_HISTORY_PAGE_COLS: &str = "COALESCE(page.row_key, '') AS row_key,
+    COALESCE(page.request_id, '') AS request_id, COALESCE(page.job_id, '') AS job_id,
+    COALESCE(page.file_id, 0) AS file_id, COALESCE(page.item_id, 0) AS item_id,
+    COALESCE(page.title, '') AS title, COALESCE(page.component, '') AS component,
+    COALESCE(page.force_rebuild, 0) AS force_rebuild,
+    COALESCE(page.target_node_id, '') AS target_node_id,
+    COALESCE(page.request_state, '') AS request_state,
+    COALESCE(page.job_state, '') AS job_state, COALESCE(page.state, '') AS state,
+    COALESCE(page.disposition, '') AS disposition, COALESCE(page.action, 'none') AS action,
+    COALESCE(page.owner_node_id, '') AS owner_node_id,
+    COALESCE(page.claim_epoch, 0) AS claim_epoch,
+    COALESCE(page.lease_expires_ms, 0) AS lease_expires_ms,
+    COALESCE(page.attempts, 0) AS attempts, COALESCE(page.not_before_ms, 0) AS not_before_ms,
+    COALESCE(page.request_error_code, '') AS request_error_code,
+    COALESCE(page.job_error_code, '') AS job_error_code,
+    COALESCE(page.created_at_ms, 0) AS created_at_ms,
+    COALESCE(page.updated_at_ms, 0) AS updated_at_ms,
+    COALESCE(page.pipeline_version, '') AS pipeline_version,
+    COALESCE(page.requested_generation, '') AS requested_generation,
+    COALESCE(page.priority, '') AS priority, COALESCE(page.trigger, '') AS trigger,
+    COALESCE(page.cancel_requested, 0) AS cancel_requested,
+    COALESCE(page.phase, (SELECT attempt.phase FROM analysis_attempts attempt
+        WHERE attempt.request_id = page.request_id
+        ORDER BY attempt.claim_epoch DESC LIMIT 1), '') AS phase,
+    COALESCE(page.source_size, 0) AS source_size,
+    COALESCE(page.job_attempt_errors, (SELECT group_concat(code, ',') FROM (
+        SELECT code FROM (
+          SELECT terminal_code AS code, claim_epoch AS epoch FROM (
+            SELECT attempt.terminal_code, attempt.claim_epoch,
+                   ROW_NUMBER() OVER (PARTITION BY attempt.attempt
+                     ORDER BY attempt.claim_epoch DESC) AS spent
+              FROM analysis_attempts attempt
+             WHERE attempt.request_id = page.request_id)
+           WHERE spent = 1
+             AND COALESCE(terminal_code, '') NOT IN ('', 'attempt_limit')
+           ORDER BY claim_epoch DESC LIMIT 32)
+         ORDER BY epoch)), '') AS job_attempt_errors,
+    COALESCE(page.index_retry_deadline_ms, 0) AS index_retry_deadline_ms,
+    COALESCE(page.index_diagnostic_json, '') AS index_diagnostic_json";
 
 /// Compact projection for the frequently polled status cards.
 pub(super) const ANALYSIS_SUMMARY_CTE: &str = r#"WITH summary_job_keys AS (
