@@ -415,6 +415,109 @@ async fn held_plan_fallback_reasons() {
     }
 }
 
+/// An iPhone whose screen is captured reports an SDR display, so an HDR10
+/// title starts as a tone-mapped Auto encode at a normalized candidate height.
+/// On a node whose FFprobe identity is unavailable (the QA Mac's startup parser
+/// compile overran its deadline) the VOD start refused that request with
+/// `candidate_geometry_unavailable: no bound FFprobe identity`, though the
+/// candidate catalog had planned and offered the same rendition from the
+/// stored probe. The start must resolve the plan the catalog advertised.
+#[tokio::test]
+async fn normalized_vod_plan_without_bound_probe_matches_the_catalog_plan() {
+    use plurx_core::store::SqliteStore;
+    use plurx_core::transcode::PlanSourceBinding;
+
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    // The scanner's stored probe of an HDR10 HEVC 2160p title, as the QA
+    // files carry: square samples, no rotation, progressive 24 fps.
+    let probe = serde_json::json!({"streams":[{"index":0,"codec_type":"video",
+        "codec_name":"hevc","profile":"Main 10","width":3840,"height":2160,
+        "pix_fmt":"yuv420p10le","color_transfer":"smpte2084","color_primaries":"bt2020",
+        "color_space":"bt2020nc","color_range":"tv","field_order":"progressive",
+        "sample_aspect_ratio":"1:1","avg_frame_rate":"24/1","r_frame_rate":"24/1",
+        "side_data_list":[{"side_data_type":"Display Matrix","rotation":0,
+        "displaymatrix":"00000000: 65536 0 0\n00000001: 0 65536 0\n00000002: 0 0 1073741824\n"}],
+        "disposition":{"attached_pic":0}}]});
+    let file_id = seed_file_with_probe_at(
+        &store,
+        placeholder_source(),
+        plurx_core::domain::ProbeResult {
+            duration_ms: Some(6_000_000),
+            container: Some("mkv".into()),
+            video_codec: Some("hevc".into()),
+            width: Some(3840),
+            height: Some(2160),
+            hdr: Some("hdr10".into()),
+            raw_json: Some(probe.to_string()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let file = store
+        .get_file(file_id)
+        .await
+        .expect("get file")
+        .expect("media file");
+    let (manager, _work, _cache) = cached_manager(&store);
+    assert!(
+        manager.decode_probe_identity.is_none(),
+        "the node under test has no bound FFprobe"
+    );
+    let mut options = manager.options_for_tone_map(
+        Encoder::Software,
+        &file,
+        1080,
+        0.0,
+        None,
+        None,
+        Some(1),
+        ToneMap::Zscale,
+        OutputGrade::Sdr,
+    );
+    options.normalized_geometry = true;
+
+    // What the candidate catalog resolves for this rendition on such a node.
+    let stored = store
+        .get_file_probe_json(file.id)
+        .await
+        .expect("stored probe");
+    let probe: serde_json::Value =
+        serde_json::from_str(stored.as_deref().expect("the scan stored its probe"))
+            .expect("stored probe json");
+    let facts = TranscodeManager::quality_facts_from_probe(&file, &probe).expect("stored facts");
+    let catalog = manager
+        .resolve_movie_plan_with_facts(
+            &file,
+            &options,
+            Encoder::Software,
+            &facts,
+            &AttemptRestrictions::none(),
+        )
+        .expect("the catalog offers the normalized rendition");
+    assert!(catalog.output_contract().normalized_geometry().is_some());
+
+    let held = Arc::new(std::fs::File::open(placeholder_source()).expect("open held source"));
+    let started = manager
+        .resolve_vod_movie_plan(&file, &options, Encoder::Software, held)
+        .await
+        .expect("the display-aware Auto start resolves without a bound probe");
+    assert_eq!(started, catalog, "the start runs the plan the catalog bound");
+    assert_eq!(started.source_binding(), PlanSourceBinding::CatalogRow);
+
+    // A node that has a probe but whose probe falls back (deadline, failed or
+    // replaced FFprobe) plans the same catalog rendition instead of refusing.
+    let fallback = manager
+        .resolve_held_movie_plan_facts(
+            &file,
+            &options,
+            Encoder::Software,
+            Err(crate::decode_facts::DecodeFactError::Deadline),
+        )
+        .await
+        .expect("a probe fallback keeps the normalized rendition producible");
+    assert_eq!(fallback, catalog);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn source_change_refuses_bound_plan() {
@@ -2443,6 +2546,7 @@ fn profile5_file() -> plurx_core::domain::MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(20_000_000),
         audio_streams: vec![],
         subtitle_streams: vec![],

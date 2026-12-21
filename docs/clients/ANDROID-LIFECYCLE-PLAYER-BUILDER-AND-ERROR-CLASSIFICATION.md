@@ -347,6 +347,17 @@ Policy, each rule with its reason:
   transcode rescue is the same one-shot flag the ladder already uses, so the
   total spend for an audio failure is at most one re-snapshot plus one
   untunnelled retry plus one rescue plus Fail.
+- The rescue lasts for the rest of the playback, and it narrows Auto with it:
+  the `original` and `remux` rows of the quality catalogue deliver the bytes
+  the device just refused, so `autoCandidatesFor` drops them from every
+  catalogue the controller adopts from then on, the standing Auto candidate
+  is withdrawn before the reopen, and `executableQuality` sends an identity
+  the catalogue no longer holds as plain Auto. Without this the rescue's
+  create carried a transcode carrier that still named the direct-play
+  decision's `remux` candidate, and the server refused it with 409
+  `candidate_copy_no_longer_compatible`: the one stream the device could
+  play never started (found with TrueHD on a receiver path that would not
+  open, 2026-12-21).
 
 Wiring: in `onPlayerError`, after failover and before `playbackErrorAction`,
 `if (audioSinkFailure(code) != None)` route through `audioSinkAction`;

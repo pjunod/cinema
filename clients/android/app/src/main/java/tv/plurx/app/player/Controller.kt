@@ -1369,7 +1369,9 @@ class Controller internal constructor(
      * player exists — so asking it per snapshot would be both illegal here and
      * wasteful.
      */
-    private var autoCatalog = plan.qualityCandidates
+    /** Every catalogue this playback adopts passes [autoCandidatesFor]. */
+    private var autoCatalog: List<tv.plurx.app.data.QualityCandidate> = plan.qualityCandidates
+        set(value) { field = autoCandidatesFor(value, forceCompatibilityTranscode) }
     private var continuousAutoRequest = 0L
     private var continuousAutoEpoch = 0L
     private var autoMeasuredOutputs = emptyList<tv.plurx.app.data.MeasuredCandidateOutput>()
@@ -1703,6 +1705,13 @@ class Controller internal constructor(
         val position = realPosition()
         compatibilityTranscodeUsed = true
         forceCompatibilityTranscode = true
+        // The standing Auto candidate names the bytes the device just refused.
+        // Re-reading the catalogue drops the copy routes, and the withdrawn
+        // candidate leaves the choice of an encoded route to the server.
+        autoCatalog = autoCandidatesFor(autoCatalog, compatibilityTranscode = true)
+        autoDesiredCandidate = null
+        autoBoundaryReplan.clear()
+        playbackIntent.requestAutomaticCandidate(null, null)
         subtitleDelivery = routeSubtitle(trackFor(selectedSubtitle), subtitleDelivery).delivery
         restartAt(position, "fallback")
         raiseRecoveryStep(refusal, "Switching to a compatible stream.")
@@ -4835,7 +4844,11 @@ class Controller internal constructor(
      * made a choice it has not made.
      */
     private fun playbackControlSelection(): ClientSelection =
-        pendingPreparedControlHandoff?.standingSelection ?: intentSelection()
+        executable(pendingPreparedControlHandoff?.standingSelection ?: intentSelection())
+
+    /** No selection leaves this controller naming a route the playback gave up. */
+    private fun executable(selection: ClientSelection): ClientSelection =
+        selection.copy(quality = executableQuality(selection.quality, autoCatalog, forceCompatibilityTranscode))
 
     /**
      * The selection a new session is created with. A presented prepared
@@ -4844,10 +4857,10 @@ class Controller internal constructor(
      * predecessor reporter, which the new session's create ends anyway.
      */
     private fun sessionCreateSelection(delivery: SubtitleDelivery): ClientSelection {
-        val handoff = pendingPreparedControlHandoff ?: return intentSelection(delivery)
-        if (!handoff.framePresented) return handoff.standingSelection
+        val handoff = pendingPreparedControlHandoff ?: return executable(intentSelection(delivery))
+        if (!handoff.framePresented) return executable(handoff.standingSelection)
         if (handoff.adoptInto(playbackIntent)) autoActiveCandidateId = handoff.action.effectiveSelection?.candidateId
-        return intentSelection(delivery)
+        return executable(intentSelection(delivery))
     }
 
     private fun intentSelection(delivery: SubtitleDelivery = subtitleDelivery): ClientSelection {

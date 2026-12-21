@@ -497,6 +497,39 @@ fn hdr10_metadata_revision_invalidates_local_copy_indexes() {
     );
 }
 
+#[test]
+fn revision_two_hevc_proofs_and_cached_indexes_are_retired() {
+    let file = hevc_file(Some("hdr10"), Some("HDR10"));
+    let video = transcode::CopyVideoOptions::new(true, false);
+    let mut old_recipe = transcode::indexed_copy_video_args(&file, video);
+    old_recipe.push(format!(
+        "--plurx-hdr10-index={}",
+        fmp4::HDR10_INDEX_METADATA_REVISION
+    ));
+    old_recipe.push("--plurx-hevc-proof=2".into());
+    assert_ne!(
+        identity_for(&file, video).argv_fingerprint,
+        plurx_core::segplan::argv_fingerprint(&old_recipe)
+    );
+
+    let digest = "a".repeat(64);
+    let mut old_proof = plurx_core::hevc_configuration::Proof {
+        revision: 2,
+        source_object_version: "source".into(),
+        source_node_id: "node".into(),
+        source_sha256: Some(digest.clone()),
+        stream_index: 0,
+        slices: 1,
+        refusal: None,
+        parser: 0,
+    };
+    assert!(!old_proof.permits_on_node("source", "node"));
+    assert!(!old_proof.bind_equivalent_source(&digest, "peer", "peer-source"));
+    old_proof.refusal = Some("HEVC parameter sets change".into());
+    old_proof.parser = plurx_core::hevc_configuration::PARSER;
+    assert!(old_proof.current_refusal().is_none());
+}
+
 /// The record a converting pass supplies — and, being `Some`, the way a
 /// caller says that this pass converts at all.
 fn converting_record() -> plurx_core::fmp4::DolbyVisionRecord {
@@ -802,6 +835,7 @@ async fn content_analysis_ffmpeg_accepts_complete_video_with_a_longer_audio_tail
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: None,
         audio_streams: vec![],
         subtitle_streams: vec![],
@@ -853,23 +887,20 @@ async fn hevc_incomplete_stderr_cannot_publish_a_proofless_index() {
             std::task::Poll::Ready(Err(std::io::Error::other("failed stderr")))
         }
     }
-    let (_, _, faults, trace) = read_stderr_tail(
+    let (_, _, faults) = read_stderr_tail(
         FailedRead,
         None,
         Some(plurx_core::hevc_configuration::SourceFaults::default()),
-        Some(plurx_core::hevc_configuration::Trace::default()),
     )
     .await;
     assert!(faults.is_none());
-    assert!(trace.is_none());
     let mut outcome = built_for_proof();
-    finish_header_scan(
-        &mut outcome,
-        true,
-        faults,
-        trace.map(|trace| HevcEvidence::Trace(Box::new(trace))),
-        &proof_expectation(),
+    // A complete, proving tap does not stand in for an unfinished stderr.
+    let tap = include_bytes!(
+        "../../../plurx-core/tests/fixtures/hevc-configuration/x265-repeated-headers.tap.mp4"
     );
+    let whole = read_source_tap(Some(&tap[..]), false).await;
+    finish_header_scan(&mut outcome, true, faults, whole, &proof_expectation());
     assert!(matches!(outcome, IndexOutcome::Failed(_)));
 }
 
@@ -928,7 +959,7 @@ async fn a_short_source_tap_is_a_transient_failure_never_a_stored_refusal() {
         &mut outcome,
         true,
         Some(Default::default()),
-        Some(HevcEvidence::SourceTap(whole)),
+        Some(whole),
         &proof_expectation(),
     );
     let IndexOutcome::Built(index) = &outcome else {
@@ -950,13 +981,89 @@ async fn a_short_source_tap_is_a_transient_failure_never_a_stored_refusal() {
         &mut outcome,
         true,
         Some(Default::default()),
-        Some(HevcEvidence::SourceTap(short)),
+        Some(short),
         &proof_expectation(),
     );
     let IndexOutcome::Failed(failure) = &outcome else {
         panic!("{outcome:?}")
     };
     assert!(failure.transient_allowlisted, "{failure:?}");
+}
+
+#[test]
+fn an_independent_tap_read_failure_stays_transient_after_a_child_failure() {
+    use std::io::{Error, ErrorKind};
+
+    let read_fault = Err(SourceTapError::Read(Error::other("pipe read fault")));
+    let failure = tap_read_failure_before_child_exit(Some(&read_fault), 3)
+        .expect("the pipe read failure explains the pass");
+    assert!(failure.transient_allowlisted);
+    assert_eq!(failure.rows, 3);
+    assert!(failure.reason.contains("pipe read fault"));
+
+    let child_closed = Err(SourceTapError::Read(Error::from(ErrorKind::UnexpectedEof)));
+    assert!(tap_read_failure_before_child_exit(Some(&child_closed), 3).is_none());
+}
+
+/// The real index pass, FFmpeg and the source tap's transport included, on
+/// every platform: a stream that repeats its record in band is proved and one
+/// whose SPS changes mid-stream is refused. The sources are committed
+/// captures, so the test needs FFmpeg but no encoder; on Windows it is the
+/// only run of FFmpeg opening the tap's named pipe as its output file.
+#[tokio::test]
+async fn the_real_index_pass_proves_through_the_source_tap_on_every_platform() {
+    testfixtures::require_ffmpeg();
+    let temp = crate::test_tempdir().expect("tempdir");
+    for (name, bytes, duration_ms, verified) in [
+        (
+            "repeated.mp4",
+            &include_bytes!(
+                "../../../plurx-core/tests/fixtures/hevc-configuration/x265-repeated-headers.tap.mp4"
+            )[..],
+            1000,
+            true,
+        ),
+        (
+            "sps-change.mp4",
+            &include_bytes!(
+                "../../../plurx-core/tests/fixtures/hevc-configuration/x265-sps-change.tap.mp4"
+            )[..],
+            2000,
+            false,
+        ),
+    ] {
+        let path = temp.path().join(name);
+        std::fs::write(&path, bytes).expect("HEVC capture");
+        let source = std::fs::File::open(&path).expect("HEVC capture");
+        let mut file = hevc_file(None, None);
+        file.path = path;
+        file.container = Some("mp4".into());
+        file.size = i64::try_from(bytes.len()).expect("small capture");
+        file.duration_ms = Some(duration_ms);
+        let result = build_from_attested_file(
+            &file,
+            &source,
+            "fixture-object",
+            transcode::CopyVideoOptions::new(false, false),
+            temp.path(),
+            Duration::from_secs(60),
+        )
+        .await;
+        let IndexOutcome::Built(index) = result else {
+            panic!("{name}: {result:?}")
+        };
+        let proof = index.promotion.hevc_configuration.expect("a tap proof");
+        assert_eq!(proof.permits("fixture-object"), verified, "{name}: {proof:?}");
+        if !verified {
+            assert!(
+                proof
+                    .refusal
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("parameter sets change")),
+                "{name}: {proof:?}"
+            );
+        }
+    }
 }
 
 /// A real encode, rather than fabricated PromotionInputs: the second
@@ -1475,6 +1582,7 @@ pub(super) fn hevc_file(hdr: Option<&str>, hdr_format: Option<&str>) -> MediaFil
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(60_000_000),
         audio_streams: vec![],
         subtitle_streams: vec![],
@@ -2719,16 +2827,35 @@ fn an_hevc_pass_ends_with_its_source_tap_on_the_fd_after_its_identities() {
     let hevc = hevc_file(None, None);
     let pass = index_pass(&hevc, video, Some("/dev/fd/3"), proof_expectation(), None)
         .expect("an HEVC pass");
-    let unix = transcode::HevcProofReader::NATIVE == transcode::HevcProofReader::SourceTap;
-    assert_eq!(pass.source_tap, unix);
-    if unix {
-        let tap = transcode::hevc_source_tap_args(&format!("pipe:{}", source_tap_fd(1)));
-        assert_eq!(source_tap_fd(1), 4);
-        assert!(pass.args.ends_with(&tap), "{:?}", pass.args);
-        assert_eq!(pass.args.iter().filter(|arg| *arg == "-i").count(), 1);
-    }
+    assert!(pass.source_tap);
     let identity = transcode::copy_index_pipe_args_with_input(&hevc, "/dev/fd/3", video);
-    assert!(pass.args.starts_with(&identity));
+    assert_eq!(pass.args, identity, "the tap is appended at the spawn");
+    assert_eq!(source_tap_fd(1), 4);
+    let url = format!("pipe:{}", source_tap_fd(1));
+    let spawned = with_source_tap(pass.args.clone(), &url);
+    let tap = source_tap_output_args(&url);
+    assert!(spawned.ends_with(&tap), "{spawned:?}");
+    let output = crate::producer_spawn::ExtraOutput::FFMPEG_OUTPUT_ARGS;
+    assert_eq!(tap.last(), Some(&url));
+    assert!(tap[..tap.len() - 1]
+        .iter()
+        .map(String::as_str)
+        .rev()
+        .take(output.len())
+        .eq(output.iter().rev().copied()));
+    assert_eq!(
+        output.is_empty(),
+        cfg!(unix),
+        "only Windows needs output options"
+    );
+    assert_eq!(spawned.iter().filter(|arg| *arg == "-i").count(), 1);
+    let global = crate::producer_spawn::ExtraOutput::FFMPEG_GLOBAL_ARGS;
+    assert!(spawned
+        .iter()
+        .take(global.len())
+        .map(String::as_str)
+        .eq(global.iter().copied()));
+    assert!(spawned[global.len()..].starts_with(&identity));
 
     let mut avc = hevc_file(None, None);
     avc.video_codec = Some("h264".into());

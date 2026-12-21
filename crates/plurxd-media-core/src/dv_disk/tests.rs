@@ -100,6 +100,7 @@ fn media_file(path: PathBuf) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         dolby_vision: DolbyVisionFacts::default(),
         bitrate: None,
         audio_streams: vec![],

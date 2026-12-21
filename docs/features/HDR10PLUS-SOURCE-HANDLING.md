@@ -37,6 +37,42 @@ devices are not yet checked.**
   (`catalogue:hdr10plus-frames`). It is a sibling of the unsignalled-transfer
   walk, with the same lease, cursor, fence and per-digest completion stamp.
 
+## Built: authored HDR10+ in Dolby Vision hybrids (E-A5CB6B03B7 AC-3)
+
+A Dolby Vision file is labelled from its Dolby Vision record, so the HDR10+
+relabel above never reached a hybrid: a Profile 7, or 8 with compatibility 1
+or 6, whose HDR10 base also carries HDR10+ of its own. Such a title read as
+having no HDR10+, which had three effects. Its HDR10 copies reported none. Its
+re-encodes dropped the metadata. And generation (task 4) wrote plurx's own
+messages over the title's own.
+
+- **The fact:** `store::hdr10plus_authored` is an additive extension in the
+  `hdr10plus_generated` pattern. `hdr10plus_authored_r1` holds one row per
+  file, fenced to the `size` and `mtime` it was read for, with its own marker
+  and no schema version bump. File reads project the row for the file's
+  current identity as `MediaFile::hdr10plus_authored`. A replaced file reads
+  `None` until it is checked again. The Dolby Vision label is unchanged.
+- **The check:** a walk (`catalogue:hdr10plus-authored`) gives each Dolby
+  Vision title with an HDR10 base the scanner's bounded first-frame read. It
+  records positive and negative answers (`scan::probe::first_frame_carries_hdr10plus`,
+  the same ST 2094-40 test as the relabel). A title whose frame cannot be read
+  records nothing and is held back on that node for an hour.
+- **One question:** `playback::is_hdr10plus` answers "does the title carry
+  HDR10+ of its own" from the label or the authored fact, and every carriage,
+  generation and reporting rule asks it. A hybrid's HDR10 copies report
+  `copied`, its HDR10 re-encodes carry its messages, and it is never generated
+  for:
+  - `hdr10plus_copy_serving::eligible` and `vodencode::generates_hdr10plus`
+    refuse it;
+  - generation candidates require a negative check for the current identity,
+    so a title not yet checked waits.
+- **Dolby Vision deliveries:** HDR10+ stays an attribute of an `hdr10`
+  delivery (`playback::delivery_counts_hdr10plus`). A delivery that keeps
+  Dolby Vision reports no HDR10+, even though its bytes still carry the
+  hybrid's messages.
+- **Not covered:** shared (Source) titles. `SourcePlayableFile` is a frozen
+  wire vocabulary and does not carry the fact.
+
 ## Built: re-encode carriage (task 2)
 
 Design decision: plurx writes the metadata itself after the encoder (ask
@@ -148,11 +184,22 @@ HDR10+ display tone-maps each shot from that shot's own statistics.
   to full-range 10-bit R'G'B' and subsampled by nearest neighbour to at least
   half the width, so each kept pixel is real. A filtered downscale would
   average small highlights away.
-- **Scan:** a catalogue walk (`catalogue:hdr10plus-generation`) scans one
-  title a tick at background priority: Profile 7, or 8 with compatibility 1
-  or 6, not already HDR10+. Results live in the replicated
-  `hdr10plus_generated_r1` table, fenced to the file identity and scan
-  version. A failed scan keeps its reason.
+- **Scan:** a durable `hdr10plus_generation` job per title (Profile 7, or 8
+  with compatibility 1 or 6, not already HDR10+), run by the source-probe
+  lane below every other occupant, under the node's background source-read
+  admission so playback goes first. A read that delivers nothing for its
+  stall time, counting only time the scan was let run, leaves the disk alone
+  for a while (Activity's Disks tab, "Retry now"). Progress is kept on the
+  node (each finished 600 s RPU span, then the pixel read's finished shots
+  about every ten minutes of film), and each kept step ends the scan's turn:
+  title scans, F+ fits, DV levels and audio equivalence get the node's heavy
+  background read first, playback qualification retires the scan outright,
+  and the scan resumes where it stopped. Results live
+  in the replicated `hdr10plus_generated_r1` table, fenced to the file
+  identity and scan version. A read that fails is retried after 15 minutes,
+  doubling to a day; once its attempts are spent the failure is recorded with
+  its reason and the title is not scanned again until the file or the scan
+  version changes.
 - **Serving:** VOD re-encodes of the HDR10 passthrough grade (the base layer)
   for a display with no known peak write the pinned scan's message on every
   picture of its shot, with the same post-encode insertion as carried HDR10+.

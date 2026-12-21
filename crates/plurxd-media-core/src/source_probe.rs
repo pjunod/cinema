@@ -8,6 +8,8 @@ mod equivalence_work;
 #[cfg(target_os = "linux")]
 pub(crate) mod fel_qualification;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod hdr10plus_work;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod levels_work;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod m7_candidate;
@@ -142,6 +144,11 @@ pub struct ProbeDeps {
     pub ffmpeg: String,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub renditions: &'static dyn rendition::RenditionFactory,
+    /// Where an interrupted HDR10+ scan keeps its finished spans, under the
+    /// node's data directory so they outlive a restart; `None` when the node
+    /// has no data directory (tests), and every scan starts from its first span.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub hdr10plus_progress_dir: Option<std::path::PathBuf>,
 }
 
 fn now_ms() -> i64 {
@@ -149,6 +156,68 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|t| t.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
+}
+
+/// The levels job for `file`'s current source: the active one under its
+/// dedupe key ([`plurx_core::scan::dv_levels::job_key`], one per source
+/// generation and parser), or a newly enqueued one. `None` when the queue
+/// declines it: no demand (the source no longer needs a read), a full queue,
+/// a draining group or a cancelled job.
+///
+/// The background walker and the active-area endpoint's miss
+/// (`docs/clients/DV-LEVEL5-CAPTION-HINT.md` §3.5) both come through here,
+/// so a request never adds a second job for a generation the walker is
+/// already reading, and repeated requests find the active job first.
+pub async fn dv_levels_job(
+    store: &dyn plurx_core::store::Store,
+    file: &plurx_core::domain::MediaFile,
+) -> Result<Option<plurx_core::store::background_jobs::BackgroundJob>, plurx_core::error::StoreError>
+{
+    use plurx_core::store::background_jobs::{
+        EnqueueJob, EnqueueOutcome, JobPayload, JobRequest, REQUEST_RETENTION_MS,
+    };
+    use sha2::{Digest, Sha256};
+    let key = plurx_core::scan::dv_levels::job_key(file.id, file.size, file.mtime);
+    if let Some(existing) = store.active_dv_levels_job(&key).await? {
+        return Ok(Some(existing));
+    }
+    let request = uuid::Uuid::new_v4().to_string();
+    let now = now_ms();
+    let outcome = store
+        .enqueue_job(EnqueueJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            payload: JobPayload::DvLevelsScan {
+                file_id: file.id,
+                source_size: file.size,
+                source_mtime: file.mtime,
+            },
+            dedupe_key: key.clone(),
+            priority: 0,
+            not_before_ms: now,
+            now_ms: now,
+            request: JobRequest {
+                scope: "dv-levels".into(),
+                request_id: request,
+                request_digest: hex::encode(Sha256::digest(key.as_bytes())),
+                consumer_kind: "dv_levels_scan".into(),
+                consumer_ref: file.id.to_string(),
+                target_node_id: None,
+                // Discovery renews demand only for still-missing catalogue records.
+                // A removed or replaced source eventually releases a queued waiter.
+                deadline_ms: Some(now.saturating_add(REQUEST_RETENTION_MS)),
+                retain_identity: false,
+            },
+        })
+        .await?;
+    match outcome {
+        EnqueueOutcome::Accepted { job_id, .. }
+        | EnqueueOutcome::Existing {
+            job_id,
+            cancelled: false,
+            ..
+        } => store.background_job(&job_id).await,
+        _ => Ok(None),
+    }
 }
 async fn snapshot(path: &Path) -> Option<(i64, i64)> {
     let meta = tokio::fs::metadata(path).await.ok()?;
@@ -166,20 +235,39 @@ async fn snapshot(path: &Path) -> Option<(i64, i64)> {
     .ok()?;
     Some((size, mtime))
 }
-/// Keep the current lane owner polled while a higher-priority admission waits.
-/// Pressure retires that owner before the pending admission can acquire its lane.
+/// Keep the lane's lower occupants (an F+ fit, a DV levels or audio
+/// equivalence read, an HDR10+ generation scan) polled while a playback
+/// admission waits for the node's heavy permit one of them holds. Pressure
+/// retires them all before the pending admission can take the permit: they
+/// are futures only the lane polls, so a holder left unpolled would keep the
+/// permit until the admission gave up.
 #[cfg(target_os = "linux")]
 async fn drive_playback_admission<T>(
     admission: impl std::future::Future<Output = T>,
     pressure: impl std::future::Future<Output = ()>,
     refit: &mut Option<refit_work::RefitTask>,
+    levels: &mut Option<levels_work::LevelsTask>,
+    hdr10plus: &mut Option<hdr10plus_work::Hdr10PlusTask>,
     shutdown: &CancellationToken,
 ) -> Option<T> {
     tokio::pin!(admission, pressure);
+    let mut pressed = false;
     loop {
-        let has_refit = refit.is_some();
+        let occupied = refit.is_some() || levels.is_some() || hdr10plus.is_some();
         let fit = async {
             match refit.as_mut() {
+                Some(work) => work.work.as_mut().await,
+                None => std::future::pending().await,
+            }
+        };
+        let read = async {
+            match levels.as_mut() {
+                Some(work) => work.work.as_mut().await,
+                None => std::future::pending().await,
+            }
+        };
+        let generation = async {
+            match hdr10plus.as_mut() {
                 Some(work) => work.work.as_mut().await,
                 None => std::future::pending().await,
             }
@@ -187,14 +275,35 @@ async fn drive_playback_admission<T>(
         tokio::select! {
             result = &mut admission => return Some(result),
             _ = fit => { refit.take(); }
-            () = &mut pressure, if has_refit => {
-                if let Some(work) = refit.take() { work.stop().await; }
+            _ = read => { levels.take(); }
+            _ = generation => { hdr10plus.take(); }
+            () = &mut pressure, if occupied && !pressed => {
+                pressed = true;
+                retire_lower_occupants(refit, levels, hdr10plus).await;
             }
             () = shutdown.cancelled() => {
-                if let Some(work) = refit.take() { work.stop().await; }
+                retire_lower_occupants(refit, levels, hdr10plus).await;
                 return None;
             }
         }
+    }
+}
+
+/// Stop and reap every lower occupant of the lane.
+#[cfg(target_os = "linux")]
+async fn retire_lower_occupants(
+    refit: &mut Option<refit_work::RefitTask>,
+    levels: &mut Option<levels_work::LevelsTask>,
+    hdr10plus: &mut Option<hdr10plus_work::Hdr10PlusTask>,
+) {
+    if let Some(work) = refit.take() {
+        work.stop().await;
+    }
+    if let Some(work) = levels.take() {
+        work.stop().await;
+    }
+    if let Some(work) = hdr10plus.take() {
+        work.stop().await;
     }
 }
 
@@ -331,6 +440,13 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     let mut levels: Option<levels_work::LevelsTask> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut levels_after = 0;
+    // Generated HDR10+ is below even the levels pass: a scan reads and
+    // decodes a whole title, keeps its finished spans, and resumes after any
+    // occupant above it has taken the lane.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut hdr10plus: Option<hdr10plus_work::Hdr10PlusTask> = None;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut hdr10plus_after = 0;
     // Start with DV levels, then give the other reader first refusal.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut read_turn = ReadTurn::Levels;
@@ -352,6 +468,10 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(work) = levels.take() {
+                work.stop().await;
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(work) = hdr10plus.take() {
                 work.stop().await;
             }
             return;
@@ -395,7 +515,16 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     title_work::TitleDispatch::Playback,
                 )
             });
-            match drive_playback_admission(admission, requested, &mut refit, &shutdown).await {
+            match drive_playback_admission(
+                admission,
+                requested,
+                &mut refit,
+                &mut levels,
+                &mut hdr10plus,
+                &shutdown,
+            )
+            .await
+            {
                 Some(Ok(work)) => title = work,
                 Some(Err(error)) => {
                     tracing::warn!(%error,"playback qualification demand unavailable")
@@ -429,6 +558,25 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                 });
             if yield_now {
                 if let Some(work) = levels.take() {
+                    work.stop().await;
+                }
+                cursor = None;
+                yielded = true;
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(work) = hdr10plus.as_mut() {
+            // Every other occupant of the lane, and any locally runnable
+            // ordinary probe, takes it from a generation scan.
+            let yield_now = title.is_some()
+                || refit.is_some()
+                || levels.is_some()
+                || work.should_yield(&state).await.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "HDR10+ generation priority observation unavailable");
+                    false
+                });
+            if yield_now {
+                if let Some(work) = hdr10plus.take() {
                     work.stop().await;
                 }
                 cursor = None;
@@ -490,7 +638,8 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
             }
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let ordinary_idle = title.is_none() && refit.is_none() && levels.is_none();
+        let ordinary_idle =
+            title.is_none() && refit.is_none() && levels.is_none() && hdr10plus.is_none();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let ordinary_idle = true;
         let published = if ordinary_idle {
@@ -688,6 +837,14 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     break;
                 }
             }
+            if title.is_none() && refit.is_none() && levels.is_none() && hdr10plus.is_none() {
+                match hdr10plus_work::Hdr10PlusTask::start(&state, &mut hdr10plus_after, &boot)
+                    .await
+                {
+                    Ok(work) => hdr10plus = work,
+                    Err(error) => tracing::warn!(%error, "HDR10+ generation demand unavailable"),
+                }
+            }
         }
         // Any title scan or F+ fit that started this tick takes the lane from
         // a levels read at once, so the lane never runs two children. With a
@@ -696,6 +853,12 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if (title.is_some() || refit.is_some()) && levels.is_some() {
             if let Some(work) = levels.take() {
+                work.stop().await;
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if (title.is_some() || refit.is_some() || levels.is_some()) && hdr10plus.is_some() {
+            if let Some(work) = hdr10plus.take() {
                 work.stop().await;
             }
         }
@@ -719,6 +882,12 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                     None => std::future::pending().await,
                 }
             };
+            let hdr10plus_poll = async {
+                match hdr10plus.as_mut() {
+                    Some(work) => work.work.as_mut().await,
+                    None => std::future::pending().await,
+                }
+            };
             // Viewer admission (and its wake hint) exists only on Linux.
             #[cfg(target_os = "linux")]
             let viewer_wake = state.jobs.title_viewer_wake();
@@ -730,6 +899,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                 _ = title_poll => { title = None; },
                 _ = refit_poll => { refit = None; },
                 _ = levels_poll => { levels = None; },
+                _ = hdr10plus_poll => { hdr10plus = None; },
                 () = tokio::time::sleep(idle.after_completion(published)) => {},
             }
         }
@@ -1852,7 +2022,9 @@ mod tests {
         let shutdown = CancellationToken::new();
         let admitted = tokio::time::timeout(
             Duration::from_secs(1),
-            drive_playback_admission(admission, requested, &mut refit, &shutdown),
+            drive_playback_admission(
+                admission, requested, &mut refit, &mut None, &mut None, &shutdown,
+            ),
         )
         .await
         .expect("admission cannot wait behind an unpolled fit")
@@ -1861,6 +2033,64 @@ mod tests {
             .await
             .expect("fit physically completed before successor");
         assert!(refit.is_none());
+        drop(admitted);
+    }
+
+    /// An HDR10+ generation scan holds the node's heavy permit for its turn.
+    /// A playback admission waiting for that permit retires the scan (its
+    /// progress is kept) instead of waiting out the turn behind a future
+    /// nobody polls.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn playback_admission_reaps_the_hdr10plus_scan_that_holds_the_permit() {
+        let heavy = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = Arc::clone(&heavy)
+            .acquire_owned()
+            .await
+            .expect("scan permit");
+        let cancel = CancellationToken::new();
+        let stopped = cancel.clone();
+        let (reaped, observed) = tokio::sync::oneshot::channel();
+        let scan = async move {
+            stopped.cancelled().await;
+            drop(held);
+            reaped.send(()).expect("reap observed");
+            true
+        };
+        let mut hdr10plus = Some(hdr10plus_work::Hdr10PlusTask::owned_lane_fixture(
+            Box::pin(scan),
+            cancel,
+        ));
+        let (waiters, mut pressure) = tokio::sync::watch::channel(0usize);
+        let admission = async {
+            waiters.send_replace(1);
+            heavy
+                .acquire_owned()
+                .await
+                .expect("qualified successor permit")
+        };
+        let requested = async {
+            pressure.wait_for(|n| *n > 0).await.expect("pressure");
+        };
+        let shutdown = CancellationToken::new();
+        let admitted = tokio::time::timeout(
+            Duration::from_secs(1),
+            drive_playback_admission(
+                admission,
+                requested,
+                &mut None,
+                &mut None,
+                &mut hdr10plus,
+                &shutdown,
+            ),
+        )
+        .await
+        .expect("admission cannot wait behind an unpolled scan")
+        .expect("not shut down");
+        observed
+            .await
+            .expect("scan physically completed before successor");
+        assert!(hdr10plus.is_none());
         drop(admitted);
     }
 

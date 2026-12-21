@@ -2511,5 +2511,6 @@ pub(crate) use plurxd_media_core::transcoder_optimization;
 pub(crate) use plurxd_media_core::vodserve;
 pub(crate) use plurxd_version::version;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use plurxd_http::desktop_control;
 use plurxd_http::http;

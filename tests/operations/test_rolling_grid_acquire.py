@@ -1,5 +1,6 @@
 """Small synthetic ownership contracts; never corpus/browser evidence."""
 import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,10 @@ import time
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-ACQUIRE = importlib.machinery.SourceFileLoader("rolling_acquire", str(ROOT / "scripts/rolling-grid-acquire")).load_module()
+_loader = importlib.machinery.SourceFileLoader("rolling_acquire", str(ROOT / "scripts/rolling-grid-acquire"))
+ACQUIRE = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
+sys.modules[ACQUIRE.__name__] = ACQUIRE
+_loader.exec_module(ACQUIRE)
 
 
 class RollingAcquireOwnershipTests(unittest.TestCase):

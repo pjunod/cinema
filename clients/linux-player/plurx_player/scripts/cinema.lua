@@ -590,7 +590,9 @@ local function rows()
             local id,reason=choice.id,clean(choice.reason)
             r[#r+1]={text=clean(choice.label)..(reason~='' and ' · '..reason or ''),
                 selected=choice.selected,disabled=reason~='',
-                action=reason=='' and function() title_choice('brightness',id) end}
+                action=reason=='' and function()
+                    title_choice(choice.choice=='range' and 'range' or 'brightness',id)
+                end}
         end
         if cinema().remember==false then
             r[#r+1]={text='Session only · Viewer or route unknown',disabled=true}

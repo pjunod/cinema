@@ -229,6 +229,38 @@ internal fun audioSinkAction(
     else -> AudioSinkRecovery.Fail
 }
 
+/**
+ * The Auto candidates a playback may still choose and name.
+ *
+ * A compatibility transcode exists because this device refused the source's
+ * own bytes, and it lasts for the rest of the playback. `original` and `remux`
+ * rows deliver exactly those bytes, so from then on they are not candidates:
+ * Auto must not move back to one, and no create may name one. The server
+ * refuses a create whose transcode carrier names a copy-route identity
+ * (`candidate_copy_no_longer_compatible`), which ended the rescue the device
+ * needed.
+ */
+internal fun autoCandidatesFor(
+    candidates: List<tv.plurx.app.data.QualityCandidate>,
+    compatibilityTranscode: Boolean,
+): List<tv.plurx.app.data.QualityCandidate> =
+    if (compatibilityTranscode) candidates.filter { it.route == "encode" } else candidates
+
+/**
+ * [quality] as a create or control exchange may carry it. An Auto identity
+ * that [candidates] no longer holds (see [autoCandidatesFor]) describes a
+ * route this playback gave up, so it is sent as plain Auto and the server
+ * picks among the routes the request can execute.
+ */
+internal fun executableQuality(
+    quality: QualitySelection,
+    candidates: List<tv.plurx.app.data.QualityCandidate>,
+    compatibilityTranscode: Boolean,
+): QualitySelection =
+    if (compatibilityTranscode && quality is QualitySelection.AutoCandidate &&
+        candidates.none { it.id == quality.candidateId && it.route == "encode" }
+    ) QualitySelection.Auto else quality
+
 // ---- M5: the two bounded recovery additions this client owns ----------------
 
 /**

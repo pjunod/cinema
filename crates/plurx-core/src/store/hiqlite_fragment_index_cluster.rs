@@ -2432,7 +2432,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                     (
                         format!("UPDATE analysis_attempts
                             SET phase = 'failed', phase_updated_at_ms = $1,
-                                terminal_code = 'attempt_limit'
+                                terminal_code = COALESCE(NULLIF(terminal_code, ''), 'attempt_limit')
                           WHERE (request_id, claim_epoch) IN (
                             SELECT request_id, fence FROM analysis_requests
                              WHERE {component} AND attempts >= $2 AND state = 'queued' AND not_before_ms <= $1)"),
