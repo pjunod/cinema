@@ -95,15 +95,25 @@ def renderer_import(state):
             "enhancement": _layer(state, "enhancement")}
 
 
+def native_frame(state):
+    """Older renderers only attest composition on an active physical target."""
+    if not isinstance(state, dict) or type(state.get("active")) is not bool:
+        return {}
+    generation = _uint(state.get("generation"))
+    if generation is None or generation >= 2**63:
+        return {}
+    if not state["active"] and state.get("physical-mapped") is not False:
+        return {}
+    return state
+
+
 def observations(props):
     sync = _bool(props.get("display-sync-active"))
     outputs = props.get("display-names")
-    native = props.get("native-dovi-target-state")
+    native = native_frame(props.get("native-dovi-target-state"))
     passes = props.get("vo-passes")
     if not isinstance(passes, dict):
         passes = {}
-    if not isinstance(native, dict) or native.get("active") is not True or _uint(native.get("generation")) is None:
-        native = {}
     composed = _bool(native.get("enhancement-layer-composed"))
     layers = renderer_import(props.get("native-dovi-import-state"))
     counted = bool(layers) and None not in (layers["renders"], layers["composed_fresh"],
@@ -126,6 +136,7 @@ def observations(props):
         "paused": _bool(props.get("pause")),
         "seeking": _bool(props.get("seeking")),
         "native_generation": native.get("generation"),
+        "physical_mapped": _bool(native.get("physical-mapped")),
         "el_composed": composed,
         "el_nlq_active": _bool(native.get("enhancement-layer-nlq-active")) if composed else None,
         "vo_pass_history": {kind: _passes(passes.get(kind)) for kind in ("fresh", "redraw")},
