@@ -41,12 +41,12 @@ fn the_source_origin_is_recovered_only_from_an_exact_and_witnessed_clock() {
         time_base_den: 1000,
     };
     assert_eq!(
-        clock.source_origin(&packet(-62, 21)),
+        clock.source_origin(&packet(-62, 21), None),
         Ok((source, StartShift::FormatStart)),
         "FFmpeg 8"
     );
     assert_eq!(
-        clock.source_origin(&packet(-83, 0)),
+        clock.source_origin(&packet(-83, 0), None),
         Ok((source, StartShift::None)),
         "FFmpeg 9"
     );
@@ -54,7 +54,7 @@ fn the_source_origin_is_recovered_only_from_an_exact_and_witnessed_clock() {
     // nor that picture moved by exactly the format start.
     for (dts, pts) in [(-62, 62), (-82, 1), (-104, -21)] {
         assert_eq!(
-            clock.source_origin(&packet(dts, pts)),
+            clock.source_origin(&packet(dts, pts), None),
             Err("copy_clock_unknown".to_owned()),
             "{dts}/{pts}"
         );
@@ -62,21 +62,39 @@ fn the_source_origin_is_recovered_only_from_an_exact_and_witnessed_clock() {
     // Another time base than the probed stream's.
     let mut other = packet(-62, 21);
     other.time_base_den = 90_000;
-    assert!(clock.source_origin(&other).is_err());
+    assert!(clock.source_origin(&other, Some(16_000)).is_err());
+
+    // Jellyfin's packet-clock output uses the planned MP4 timescale.
+    // The audio lead and nonzero first video PTS must both be in MP4 ticks.
+    let mut muxed = packet(-62 * 16, (3 + 21) * 16);
+    muxed.time_base_den = 16_000;
+    let nonzero = clock.with_start_pts_for_test(3);
+    assert_eq!(
+        nonzero.source_origin(&muxed, Some(16_000)),
+        Ok((
+            SourceTimestamp {
+                dts: -83 * 16,
+                time_base_num: 1,
+                time_base_den: 16_000,
+            },
+            StartShift::FormatStart,
+        ))
+    );
+    assert!(nonzero.source_origin(&muxed, None).is_err());
     // A start that is not a whole number of stream ticks is never rounded,
     // and an unmoved clock never needed it.
     let inexact = ProbedCopyClock::from_probe(&PROBE.replace("-0.021000", "-0.021500"))
         .expect("a probed clock");
-    assert!(inexact.source_origin(&packet(-62, 21)).is_err());
+    assert!(inexact.source_origin(&packet(-62, 21), None).is_err());
     assert_eq!(
-        inexact.source_origin(&packet(-83, 0)),
+        inexact.source_origin(&packet(-83, 0), None),
         Ok((source, StartShift::None))
     );
     // A zero start is the source's own clock.
     let zero =
         ProbedCopyClock::from_probe(&PROBE.replace("-0.021000", "0.000000")).expect("a clock");
     assert_eq!(
-        zero.source_origin(&packet(-83, 0)),
+        zero.source_origin(&packet(-83, 0), None),
         Ok((source, StartShift::None))
     );
 

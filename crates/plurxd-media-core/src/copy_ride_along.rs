@@ -140,28 +140,42 @@ impl ProbedCopyClock {
     fn source_origin(
         &self,
         first: &SourcePacketObservation,
+        packet_clock_timescale: Option<u32>,
     ) -> Result<(SourceTimestamp, StartShift), String> {
         let unknown = || "copy_clock_unknown".to_owned();
-        if (first.time_base_num, first.time_base_den) != self.time_base {
+        let (num, den) = (first.time_base_num, first.time_base_den);
+        // The lead's packet-clock output may use the configured MP4 timescale.
+        // Compare its first packet with the probe's first picture in those same
+        // ticks. An unexpected time base or fractional conversion is no witness.
+        if (num, den) != self.time_base
+            && (num != 1 || den == 0 || Some(den) != packet_clock_timescale)
+        {
             return Err(unknown());
         }
+        let numerator =
+            i128::from(self.video_start_pts) * i128::from(self.time_base.0) * i128::from(den);
+        let denominator = i128::from(self.time_base.1) * i128::from(num);
+        if numerator % denominator != 0 {
+            return Err(unknown());
+        }
+        let video_start_pts = i64::try_from(numerator / denominator).map_err(|_| unknown())?;
         let origin = |dts: i64| SourceTimestamp {
             dts,
-            time_base_num: first.time_base_num,
-            time_base_den: first.time_base_den,
+            time_base_num: num,
+            time_base_den: den,
         };
-        if first.pts == self.video_start_pts {
+        if first.pts == video_start_pts {
             return Ok((origin(first.dts), StartShift::None));
         }
-        let numerator = i128::from(self.format_start_micros) * i128::from(self.time_base.1);
-        let denominator = 1_000_000_i128 * i128::from(self.time_base.0);
+        let numerator = i128::from(self.format_start_micros) * i128::from(den);
+        let denominator = 1_000_000_i128 * i128::from(num);
         if numerator % denominator != 0 {
             return Err(unknown());
         }
         let start = i64::try_from(numerator / denominator).map_err(|_| unknown())?;
         let dts = first.dts.checked_add(start).ok_or_else(unknown)?;
         let pts = first.pts.checked_add(start).ok_or_else(unknown)?;
-        if pts != self.video_start_pts {
+        if pts != video_start_pts {
             return Err(unknown());
         }
         Ok((origin(dts), StartShift::FormatStart))
@@ -740,7 +754,9 @@ impl CanonicalObserver {
             };
             if self.origin.is_none() {
                 self.origin = Some(head_origin(&packet)?);
-                let (source_origin, shift) = self.probed.source_origin(&packet)?;
+                let (source_origin, shift) = self
+                    .probed
+                    .source_origin(&packet, self.video.packet_clock_timescale())?;
                 tracing::info!(
                     file_id = self.file.id,
                     start_shift = shift.label(),
