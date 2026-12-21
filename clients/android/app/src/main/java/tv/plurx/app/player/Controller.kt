@@ -1481,8 +1481,9 @@ class Controller internal constructor(
         // The standing Auto candidate names the bytes the device just refused.
         // Re-reading the catalogue drops the copy routes, and the withdrawn
         // candidate leaves the choice of an encoded route to the server.
-        autoCatalog = autoCatalog
+        autoCatalog = autoCandidatesFor(autoCatalog, compatibilityTranscode = true)
         autoDesiredCandidate = null
+        autoBoundaryReplan.clear()
         playbackIntent.requestAutomaticCandidate(null, null)
         subtitleDelivery = routeSubtitle(trackFor(selectedSubtitle), subtitleDelivery).delivery
         restartAt(position, "fallback")
@@ -4588,7 +4589,11 @@ class Controller internal constructor(
      * made a choice it has not made.
      */
     private fun playbackControlSelection(): ClientSelection =
-        pendingPreparedControlHandoff?.standingSelection ?: intentSelection()
+        executable(pendingPreparedControlHandoff?.standingSelection ?: intentSelection())
+
+    /** No selection leaves this controller naming a route the playback gave up. */
+    private fun executable(selection: ClientSelection): ClientSelection =
+        selection.copy(quality = executableQuality(selection.quality, autoCatalog, forceCompatibilityTranscode))
 
     /**
      * The selection a new session is created with. A presented prepared
@@ -4597,10 +4602,10 @@ class Controller internal constructor(
      * predecessor reporter, which the new session's create ends anyway.
      */
     private fun sessionCreateSelection(delivery: SubtitleDelivery): ClientSelection {
-        val handoff = pendingPreparedControlHandoff ?: return intentSelection(delivery)
-        if (!handoff.framePresented) return handoff.standingSelection
+        val handoff = pendingPreparedControlHandoff ?: return executable(intentSelection(delivery))
+        if (!handoff.framePresented) return executable(handoff.standingSelection)
         if (handoff.adoptInto(playbackIntent)) autoActiveCandidateId = handoff.action.effectiveSelection?.candidateId
-        return intentSelection(delivery)
+        return executable(intentSelection(delivery))
     }
 
     private fun intentSelection(delivery: SubtitleDelivery = subtitleDelivery): ClientSelection {
@@ -4611,7 +4616,7 @@ class Controller internal constructor(
             else -> SubtitleMode.NATIVE
         }
         return ClientSelection(
-            quality = executableQuality(playbackIntent.retainedControlQuality ?: when (val requested = playbackIntent.desiredQuality) {
+            quality = playbackIntent.retainedControlQuality ?: when (val requested = playbackIntent.desiredQuality) {
                 PlaybackQuality.Auto -> if (tv.plurx.app.data.Session.displayAwareAuto &&
                     autoRouteProtocol == "route-v1" &&
                     tv.plurx.app.data.Session.displayAwareAutoProtocol == "route-v1") {
@@ -4625,7 +4630,7 @@ class Controller internal constructor(
                 else -> requested.rungHeight
                     ?.let(QualitySelection::Manual)
                     ?: QualitySelection.Auto
-            }, autoCatalog, forceCompatibilityTranscode),
+            },
             audioTrack = selectedAudio?.toInt(),
             subtitle = SubtitleSelection(
                 mode = mode,

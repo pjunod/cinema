@@ -72,15 +72,20 @@ class CompatibilityTranscodeCandidatesTest {
         val rescue = source.substringAfter("private fun retryAsCompatibilityTranscode(")
             .substringBefore("restartAt(position, \"fallback\")")
         val forced = rescue.indexOf("forceCompatibilityTranscode = true")
-        val narrowed = rescue.indexOf("autoCatalog = autoCatalog")
+        val narrowed = rescue.indexOf("autoCatalog = autoCandidatesFor(autoCatalog, compatibilityTranscode = true)")
         val withdrawn = rescue.indexOf("playbackIntent.requestAutomaticCandidate(null, null)")
         assertTrue("the catalogue is re-read after the rescue is forced", forced in 0 until narrowed)
         assertTrue("the standing candidate is withdrawn before the reopen", withdrawn > narrowed)
         assertTrue(rescue.contains("autoDesiredCandidate = null"))
-        val selection = source.substringAfter("private fun intentSelection(")
-            .substringBefore("audioTrack = selectedAudio?.toInt(),")
-        assertTrue("creates and control exchanges carry the executable quality",
-            selection.contains("quality = executableQuality(") &&
-                selection.contains("}, autoCatalog, forceCompatibilityTranscode),"))
+        // Both ways a selection leaves the controller: control exchanges and creates.
+        val control = source.substringAfter("private fun playbackControlSelection(): ClientSelection =")
+            .substringBefore("private fun executable(")
+        assertTrue(control.trim().startsWith("executable("))
+        val create = source.substringAfter("private fun sessionCreateSelection(")
+            .substringBefore("private fun intentSelection(")
+        assertEquals("every return of the create selection is narrowed",
+            Regex("\\breturn ").findAll(create).count(), Regex("return executable\\(").findAll(create).count())
+        assertTrue(source.contains(
+            "selection.copy(quality = executableQuality(selection.quality, autoCatalog, forceCompatibilityTranscode))"))
     }
 }
