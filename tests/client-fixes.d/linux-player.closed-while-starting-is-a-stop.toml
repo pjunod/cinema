@@ -1,0 +1,9 @@
+# E-90A3817DCA: closing the player, or losing the TV control window, while
+# the launcher's first commands are on their way to mpv is a stop.
+[[fixes]]
+id = "linux-player.closed-while-starting-is-a-stop"
+commits = ["18386ac23afa8cff185dff6da71efc057b245fb3"]
+source = "clients/linux-player/plurx_player/launcher.py"
+source_anchor = "if isinstance(error, MpvClosed) and mpv.exit_status() == 0:"
+test = "clients/linux-player/tests/test_launcher.py"
+test_anchor = "def test_a_control_window_closed_while_playback_starts_is_a_stop_and_not_an_error(self):"
