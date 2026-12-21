@@ -596,16 +596,53 @@ impl OwnedContainedChild {
 /// Startup queries only. A zero-size NULL clone3 request cannot create a
 /// process. Unavailable or rejected syscalls leave the trusted route selected
 /// before any factory/domain ownership is acquired.
-pub(crate) fn finite_native_startup_available() -> bool {
-    if !cfg!(target_arch = "x86_64")
-        || unsafe { libc::geteuid() } == 0
-        || sandbox::available_abi() < sandbox::MIN_ABI
-    {
-        return false;
-    }
-    let status =
+pub(crate) fn finite_native_startup_available() -> io::Result<()> {
+    let clone3 =
         unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0usize) };
-    status == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL)
+    let clone3_errno = if clone3 == -1 {
+        io::Error::last_os_error().raw_os_error()
+    } else {
+        None
+    };
+    finite_native_startup_verdict(
+        cfg!(target_arch = "x86_64"),
+        unsafe { libc::geteuid() },
+        sandbox::available_abi(),
+        clone3_errno,
+    )
+}
+
+/// The rule behind [`finite_native_startup_available`], over observed facts.
+/// The kernel answers EINVAL to the empty clone3 request when the syscall is
+/// usable; a container seccomp profile that blocks it answers ENOSYS.
+fn finite_native_startup_verdict(
+    x86_64: bool,
+    euid: libc::uid_t,
+    landlock_abi: libc::c_long,
+    clone3_errno: Option<i32>,
+) -> io::Result<()> {
+    if !x86_64 {
+        return Err(io::Error::other("native containment supports x86_64 only"));
+    }
+    if euid == 0 {
+        return Err(io::Error::other(
+            "native containment requires a daemon that does not run as root",
+        ));
+    }
+    if landlock_abi < sandbox::MIN_ABI {
+        return Err(io::Error::other(format!(
+            "native containment requires Landlock ABI {}, this kernel offers {landlock_abi}",
+            sandbox::MIN_ABI
+        )));
+    }
+    match clone3_errno {
+        Some(libc::EINVAL) => Ok(()),
+        Some(errno) => Err(io::Error::other(format!(
+            "clone3 is unavailable, a container seccomp profile may block it: {}",
+            io::Error::from_raw_os_error(errno)
+        ))),
+        None => Err(io::Error::other("clone3 accepted an empty request")),
+    }
 }
 
 pub(crate) fn prepare_reaper() -> io::Result<()> {
@@ -965,6 +1002,27 @@ mod tests {
             "{class}: {error}; retained inode {}",
             failure.domain.identity().inode
         )
+    }
+
+    #[test]
+    fn startup_refusal_names_the_missing_native_facility() {
+        let abi = sandbox::MIN_ABI;
+        let verdict = finite_native_startup_verdict;
+        assert!(verdict(true, 1000, abi, Some(libc::EINVAL)).is_ok());
+        for (refused, named) in [
+            (verdict(false, 1000, abi, Some(libc::EINVAL)), "x86_64"),
+            (verdict(true, 0, abi, Some(libc::EINVAL)), "run as root"),
+            (
+                verdict(true, 1000, abi - 1, Some(libc::EINVAL)),
+                "Landlock ABI",
+            ),
+            // Docker's default seccomp profile.
+            (verdict(true, 1000, abi, Some(libc::ENOSYS)), "seccomp"),
+            (verdict(true, 1000, abi, None), "empty request"),
+        ] {
+            let message = refused.unwrap_err().to_string();
+            assert!(message.contains(named), "{message:?} should name {named:?}");
+        }
     }
 
     #[test]
