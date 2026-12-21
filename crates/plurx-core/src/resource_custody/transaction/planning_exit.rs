@@ -5,8 +5,7 @@ use super::*;
 use crate::resource_custody::codec_v2 as v2;
 use crate::resource_custody::planning_exit::{previous_init_exited, registration_rank};
 
-fn request_fingerprint(
-    kind: &v2::PlanningNamespaceExitKind,
+fn request_body(
     obligation: Uuid,
     graph: Uuid,
     owner: Uuid,
@@ -15,11 +14,19 @@ fn request_fingerprint(
     prior_operation: Uuid,
     prior_sequence: i64,
 ) -> serde_json::Value {
-    let body = serde_json::json!({
+    serde_json::json!({
         "obligation": obligation, "graph": graph, "owner": owner,
         "witness": witness, "closing_owner": closing_owner,
         "prior_operation": prior_operation, "prior_sequence": prior_sequence,
-    });
+    })
+}
+
+/// The immutable request fingerprint, keyed by exit kind so planning and
+/// rolling-copy closes can never be confused in history.
+fn request_fingerprint(
+    kind: &v2::PlanningNamespaceExitKind,
+    body: serde_json::Value,
+) -> serde_json::Value {
     match kind {
         v2::PlanningNamespaceExitKind::PlanningPidNamespaceExtinctV1 => {
             serde_json::json!({ "close_previous_planning_v1": body })
@@ -97,13 +104,15 @@ pub(super) fn fingerprint(
 ) -> serde_json::Value {
     request_fingerprint(
         &claim.kind,
-        claim.obligation,
-        claim.graph,
-        proof.owner_id(),
-        proof.witness_owner_id(),
-        proof.closing_owner_id(),
-        claim.prior_operation,
-        claim.prior_sequence,
+        request_body(
+            claim.obligation,
+            claim.graph,
+            proof.owner_id(),
+            proof.witness_owner_id(),
+            proof.closing_owner_id(),
+            claim.prior_operation,
+            claim.prior_sequence,
+        ),
     )
 }
 
@@ -168,13 +177,15 @@ pub(super) fn validate_audit(
     // original head and witness. Edited audit fields cannot match history.
     let expected = request_fingerprint(
         &audit.kind,
-        obligation,
-        graph,
-        old.owner_id,
-        witness.owner_id,
-        closing.owner_id,
-        audit.prior_operation_id.uuid(),
-        audit.prior_sequence,
+        request_body(
+            obligation,
+            graph,
+            old.owner_id,
+            witness.owner_id,
+            closing.owner_id,
+            audit.prior_operation_id.uuid(),
+            audit.prior_sequence,
+        ),
     );
     let fingerprint = hex::encode(Sha256::digest(
         serde_json::to_vec(&expected).map_err(|_| codec::invalid())?,
