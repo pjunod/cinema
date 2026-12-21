@@ -438,7 +438,6 @@ impl NodeResourceRuntime {
         if self.has_unreconciled_custody() {
             tracing::warn!(
                 target: "plurxd::resource_runtime",
-                recovered = self.recovered.obligations.len(),
                 "serving with unreconciled recovered job custody held and charged"
             );
         }

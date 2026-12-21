@@ -361,13 +361,22 @@ fn close_previous_retired_rolling_copies(
                 proof,
             },
         };
-        let OperationResult::Changed(ack) =
-            transaction::execute(storage, &operation, options.owner.owner_id)?
-        else {
-            return Err(codec::invalid());
-        };
-        if ack.obligation_id != obligation || ack.phase != Phase::Settled {
-            return Err(codec::invalid());
+        match transaction::execute(storage, &operation, options.owner.owner_id) {
+            Ok(OperationResult::Changed(ack))
+                if ack.obligation_id == obligation && ack.phase == Phase::Settled => {}
+            // A refusal that certainly did not commit leaves only this graph
+            // held and charged; it must never stop the daemon. An unknown
+            // COMMIT outcome is a journal fault and still aborts startup.
+            Err(error) if error.certainty != CommitCertainty::Unknown => {
+                tracing::warn!(
+                    target: "plurxd::resource_runtime",
+                    %obligation,
+                    %error,
+                    "interrupted rolling copy stays held; its exit settlement was refused"
+                );
+            }
+            Err(error) => return Err(error),
+            Ok(_) => return Err(codec::invalid()),
         }
         snapshot = transaction::snapshot(&storage.connection, &storage.witness)?;
     }
