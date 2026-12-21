@@ -66,6 +66,69 @@ pub(super) fn recycled_init_namespace(old: &OwnerIdentity, witness: &OwnerIdenti
         && matches!(markers, (Some(old), Some(witness)) if old != 0 && witness > old)
 }
 
+/// Positive evidence that the old owner's init, and with it every process of
+/// its PID namespace, has exited. Pure comparison of recorded owners; the
+/// caller checks journal registration order (`witness` strictly after `old`).
+///
+/// Either form suffices:
+///
+/// * [`recycled_init_namespace`]: a later same-boot init recorded the same
+///   nsfs token, so the old namespace had already been freed.
+/// * [`later_init_of_distinct_namespace`]: a later same-boot daemon that is
+///   init of a different PID namespace registered under the installation lock.
+///
+/// The second form is the one ordinary restarts produce. Container restarts
+/// get fresh namespace inodes, so waiting for a recycled token alone would
+/// leave an interrupted job's custody held forever.
+pub(crate) fn previous_init_exited(old: &OwnerIdentity, witness: &OwnerIdentity) -> bool {
+    recycled_init_namespace(old, witness) || later_init_of_distinct_namespace(old, witness)
+}
+
+/// Every daemon instance holds the installation lock (`DAEMON_LOCK_FILENAME`,
+/// an exclusive OFD lock on a CLOEXEC descriptor) from before its owner row is
+/// inserted until its `File` is dropped, and owner rows are only inserted under
+/// that held lock. The only release while the process continues is the
+/// in-process successor handoff, which stays in the same process and hence the
+/// same PID namespace. So a strictly later owner registered on the same boot as
+/// init of a *different* PID namespace proves the old daemon had released the
+/// lock by exiting. The old daemon was init (PID 1) of its namespace, and an
+/// init's exit makes the kernel SIGKILL every remaining member of that
+/// namespace (pid_namespaces(7)), with every descendant regardless of session
+/// or process group. No member can run user code again; nothing here reopens a
+/// native object or mints a refund capability.
+fn later_init_of_distinct_namespace(old: &OwnerIdentity, witness: &OwnerIdentity) -> bool {
+    let (Some(old_boot), Some(witness_boot)) = (
+        known_linux_boot(&old.os_boot),
+        known_linux_boot(&witness.os_boot),
+    ) else {
+        return false;
+    };
+    let markers = (
+        old.daemon_process.creation_marker,
+        witness.daemon_process.creation_marker,
+    );
+    old.owner_id != witness.owner_id
+        && old_boot == witness_boot
+        && old.node_id == witness.node_id
+        && old.cluster_id == witness.cluster_id
+        && [old, witness].iter().all(|owner| init_of_recorded_namespace(owner))
+        && old.platform_domain.namespace != witness.platform_domain.namespace
+        && matches!(markers, (Some(old), Some(witness)) if old != 0 && witness > old)
+}
+
+fn init_of_recorded_namespace(owner: &OwnerIdentity) -> bool {
+    owner.platform_domain.platform == "linux"
+        && owner.platform_domain.continuity_provider.as_deref() == Some(PID_NAMESPACE_PROVIDER)
+        && owner
+            .platform_domain
+            .namespace
+            .as_deref()
+            .is_some_and(|token| !token.is_empty())
+        && owner.daemon_process.version == 1
+        && owner.daemon_process.domain == "local_process_observation_v1"
+        && owner.daemon_process.pid == 1
+}
+
 /// Both boot identities are known Linux kernel boot ids of one node, and they
 /// differ. Pure comparison of recorded owners; journal order is the caller's.
 pub(super) fn earlier_boot_of_same_node(old: &OwnerIdentity, current: &OwnerIdentity) -> bool {
@@ -271,6 +334,57 @@ pub(super) mod tests {
         assert!(recycled_init_namespace(&old, &witness));
         // The relation is ordered: an earlier init proves nothing later.
         assert!(!recycled_init_namespace(&witness, &old));
+    }
+
+    /// The nynuc incident: every restart got a fresh namespace inode, so no
+    /// recycled token ever appeared and the old graph stayed held forever.
+    #[test]
+    fn later_same_boot_init_of_a_distinct_namespace_proves_the_old_init_exited() {
+        let old = init_owner("7:4026532760", 89_914_803);
+        let later = init_owner("7:4026532811", 89_920_990);
+        assert!(!recycled_init_namespace(&old, &later));
+        assert!(previous_init_exited(&old, &later));
+        assert!(!previous_init_exited(&later, &old));
+        // The recycled-token form still proves it as before.
+        assert!(previous_init_exited(
+            &old,
+            &init_owner("7:4026532760", 89_920_990)
+        ));
+    }
+
+    #[test]
+    fn distinct_namespace_exit_refuses_every_weaker_identity() {
+        let old = init_owner("7:4026532760", 89_914_803);
+        let later = init_owner("7:4026532811", 89_920_990);
+        let refuses = |change: &dyn Fn(&mut OwnerIdentity, &mut OwnerIdentity)| {
+            let (mut old, mut later) = (old.clone(), later.clone());
+            change(&mut old, &mut later);
+            !later_init_of_distinct_namespace(&old, &later)
+        };
+        // Same namespace is an in-process successor or a recycled token, never
+        // this form.
+        assert!(refuses(
+            &|o, w| w.platform_domain.namespace = o.platform_domain.namespace.clone()
+        ));
+        // A non-init daemon's exit does not take its namespace's members.
+        assert!(refuses(&|o, _| o.daemon_process.pid = 2));
+        assert!(refuses(&|_, w| w.daemon_process.pid = 2));
+        assert!(refuses(&|o, w| w.owner_id = o.owner_id));
+        assert!(refuses(&|_, w| w.daemon_process.creation_marker = Some(1)));
+        assert!(refuses(&|_, w| w.daemon_process.creation_marker = None));
+        assert!(refuses(&|o, _| o.daemon_process.creation_marker = Some(0)));
+        assert!(refuses(&|_, w| w.os_boot = BootIdentity::Known {
+            value: Uuid::new_v4(),
+            provider: "linux_kernel_boot_id".into(),
+            version: 1,
+        }));
+        assert!(refuses(&|o, _| o.platform_domain.namespace = None));
+        assert!(refuses(&|_, w| w.platform_domain.namespace = Some(String::new())));
+        assert!(refuses(&|o, _| o.platform_domain.continuity_provider = None));
+        assert!(refuses(&|_, w| w.platform_domain.platform = "macos".into()));
+        assert!(refuses(&|_, w| w.daemon_process.domain = "other".into()));
+        assert!(refuses(&|_, w| w.node_id = "other-node".into()));
+        assert!(refuses(&|_, w| w.cluster_id = "other-cluster".into()));
     }
 
     #[test]

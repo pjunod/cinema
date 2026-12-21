@@ -3,7 +3,7 @@
 //! rows it names; it is never accepted as a live physical close proof.
 use super::*;
 use crate::resource_custody::codec_v2 as v2;
-use crate::resource_custody::planning_exit::{recycled_init_namespace, registration_rank};
+use crate::resource_custody::planning_exit::{previous_init_exited, registration_rank};
 
 fn request_fingerprint(
     obligation: Uuid,
@@ -50,7 +50,7 @@ pub(super) fn validate_audit(
     let old_rank = registration_rank(connection, old.owner_id)?;
     let witness_rank = registration_rank(connection, witness.owner_id)?;
     let closing_rank = registration_rank(connection, closing.owner_id)?;
-    if !recycled_init_namespace(&old, &witness)
+    if !previous_init_exited(&old, &witness)
         || old_rank >= witness_rank
         || witness_rank > closing_rank
         || old.owner_id == closing.owner_id

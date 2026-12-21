@@ -79,11 +79,11 @@ fn validate_reader_extinction_audit(
     let old = super::super::direct_exit::owner_for_audit(connection, owner_id.uuid())?;
     let witness = super::super::direct_exit::owner_for_audit(connection, witness_owner_id.uuid())?;
     let closing = super::super::direct_exit::owner_for_audit(connection, closing_owner_id.uuid())?;
-    use crate::resource_custody::planning_exit::{recycled_init_namespace, registration_rank};
+    use crate::resource_custody::planning_exit::{previous_init_exited, registration_rank};
     let old_rank = registration_rank(connection, old.owner_id)?;
     let witness_rank = registration_rank(connection, witness.owner_id)?;
     let closing_rank = registration_rank(connection, closing.owner_id)?;
-    if !recycled_init_namespace(&old, &witness)
+    if !previous_init_exited(&old, &witness)
         || old_rank >= witness_rank
         || witness_rank > closing_rank
         || old.node_id != closing.node_id
