@@ -884,6 +884,87 @@ fn planned(method: playback::PlaybackMethod) -> Decision {
     }
 }
 
+/// An explicit choice of a track the container does not flag as default
+/// cannot be direct-played, and a remux is the cheapest delivery that maps
+/// it. A video codec the client claims for whole files only is not copied
+/// into that remux: its picture is re-encoded.
+#[test]
+fn a_selected_audio_track_never_remuxes_a_packaging_bound_codec() {
+    let mut file = hevc_file(None);
+    file.audio_streams = [(1, true), (2, false)]
+        .into_iter()
+        .map(|(index, default)| plurx_core::domain::AudioStream {
+            index,
+            codec: "aac".into(),
+            default,
+            ..Default::default()
+        })
+        .collect();
+    let direct = || {
+        let mut decision = planned(playback::PlaybackMethod::DirectPlay);
+        decision.preserve_dolby_vision = false;
+        decision.delivered_dynamic_range = "sdr";
+        decision.delivered_dolby_vision_profile = None;
+        decision
+    };
+
+    let mut ordinary = direct();
+    apply_unselectable_direct_audio(&mut ordinary, &file, Some(2), Some(1), None);
+    assert_eq!(ordinary.method, playback::PlaybackMethod::Remux);
+
+    // The transcode is a whole decision of its own, so nothing a direct play
+    // said about the delivery survives into it.
+    let transcode = || {
+        let mut decision = planned(playback::PlaybackMethod::Transcode);
+        decision.preserve_dolby_vision = false;
+        decision.delivered_dynamic_range = "hdr10";
+        decision.transcode_grade = plurx_core::transcode::OutputGrade::Hdr10;
+        decision.reasons = vec![
+            "forced transcode (manual quality)".into(),
+            "from the transcode decision".into(),
+        ];
+        decision
+    };
+    let mut bound = direct();
+    bound.reasons = vec!["kept".into()];
+    apply_unselectable_direct_audio(&mut bound, &file, Some(2), Some(1), Some(transcode()));
+    assert_eq!(bound.method, playback::PlaybackMethod::Transcode);
+    assert_eq!(bound.delivered_dynamic_range, "hdr10");
+    assert_eq!(
+        bound.transcode_grade,
+        plurx_core::transcode::OutputGrade::Hdr10
+    );
+    assert_eq!(bound.reasons.first().map(String::as_str), Some("kept"));
+    assert!(bound
+        .reasons
+        .contains(&"from the transcode decision".to_owned()));
+    assert!(!bound
+        .reasons
+        .iter()
+        .any(|reason| reason.starts_with("forced transcode")));
+    assert!(
+        bound
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("claimed for whole files only")),
+        "{:?}",
+        bound.reasons
+    );
+
+    // The container's own default, or no selection, is still direct play.
+    for selected in [Some(1), None] {
+        let mut untouched = direct();
+        apply_unselectable_direct_audio(
+            &mut untouched,
+            &file,
+            selected,
+            Some(1),
+            Some(transcode()),
+        );
+        assert_eq!(untouched.method, playback::PlaybackMethod::DirectPlay);
+    }
+}
+
 /// `/decision` must put the delivered Dolby Vision profile at the *top*
 /// level of its body, because that is where both mobile clients read it
 /// (`decision.delivered_dolby_vision_profile` in Android's `DecisionDto`

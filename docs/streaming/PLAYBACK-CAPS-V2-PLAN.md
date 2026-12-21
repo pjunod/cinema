@@ -180,7 +180,9 @@ means "not claimed", never "unknown-so-assume-yes" — the same rule
       "present": ["sdr", "pq", "hlg"],
       "dv_profiles": [5, 8] },
     { "codec": "h264", "max_height": 2160, "present": ["sdr"] },
-    { "codec": "av1", "profiles": ["main"], "max_height": 2160, "present": ["sdr", "pq"] }
+    { "codec": "av1", "profiles": ["main"], "max_height": 2160, "present": ["sdr", "pq"] },
+    { "codec": "mpeg4", "max_height": 1080, "present": ["sdr"],
+      "packaging": [ { "container": "mp4" }, { "container": "mkv", "track": "native" } ] }
   ],
   "audio": ["aac", "ac3", "eac3", "flac", "opus"],
   "containers": ["mp4", "mov", "m4a"],
@@ -202,6 +204,7 @@ Field semantics, and what each replaces:
 | `video[].profiles` | codec profiles the decoder proved at `max_height` (`main`/`main10` for HEVC). A 10-bit ceiling lower than 8-bit is expressed as **two entries** for the same codec with different `max_height`, which is exactly what the web's min-of-rungs hack was working around | the `hevcTierSummary` min |
 | `video[].present` | transfer functions the device can *present* for this codec: `sdr`, `pq` (HDR10/HDR10+), `hlg`. `pq` here is what `hdr10t=1` meant, generalised | `hdr`, `hdr10t` |
 | `video[].dv_profiles` | DV profiles this codec's decoder takes, exhaustively; `[]` means none. `7` only when the decoder enumeration says so — Android `MediaCodec` `DolbyVisionProfileDvheDtb` — never from a display bit (§6) | `dv`, `dvprofile` |
+| `video[].packaging` | where the client can read this codec's track from, exhaustively: a list of `{container, track}` with `track` `native` (default) or `vfw` (a Matroska `V_MS/VFW/FOURCC` track, which is how a remux from AVI and a Blu-ray VC-1 track are written). Absent or `[]` makes no statement and `containers` alone decides. A codec is constrained only when every entry for it carries the field; a file packaged any other way is transcoded, because a decoder whose demuxer drops the track plays sound with no picture. The server reads the file's track kind from the stored codec tag. Added 2026-12-20 | — (new) |
 | `dv_transport` | `hls` when preserved DV must ride the copy-video HLS envelope; `progressive` when raw MP4 is fine | `dvhls` |
 | `display` | facts about the attached output, separate from decode: Apple `eligibleForHDRPlayback`/`availableHDRModes`, web `(dynamic-range: high)` + a DV probe, Android `Display.HdrCapabilities` | folded into `hdr`/`dv` today |
 | `learned_limits` | the web's `plurx_decode_limits` entries, verbatim (§4.6) | nothing — invisible today |

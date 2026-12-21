@@ -763,7 +763,36 @@ pub(super) async fn render_caps(state: &AppState) -> playback::RenderCaps {
         // latched at boot would keep telling clients this node converts long
         // after it stopped.
         state.transcode.dv_convert_enabled().await,
+        video_codec_tags_recorded(state).await,
     )
+}
+
+/// The backfill stamp, once this process has seen it.
+static VIDEO_CODEC_TAGS_RECORDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the catalogue's video codec tag backfill has stamped itself
+/// complete ([`playback::RenderCaps::video_codec_tags_recorded`]).
+///
+/// The stamp is written once and never removed, so a `true` is kept for the
+/// life of the process and costs no further reads. A read that fails answers
+/// `false`, the safe side.
+async fn video_codec_tags_recorded(state: &AppState) -> bool {
+    use std::sync::atomic::Ordering;
+    if VIDEO_CODEC_TAGS_RECORDED.load(Ordering::Relaxed) {
+        return true;
+    }
+    let recorded = matches!(
+        state
+            .store
+            .get_setting(plurx_core::store::keys::JOB_VIDEO_CODEC_TAG_BACKFILL_DONE)
+            .await,
+        Ok(Some(_))
+    );
+    if recorded {
+        VIDEO_CODEC_TAGS_RECORDED.store(true, Ordering::Relaxed);
+    }
+    recorded
 }
 
 /// [`render_caps`] from the two settings answers a caller already read.
@@ -771,6 +800,7 @@ pub(super) fn render_caps_with(
     state: &AppState,
     hdr10_max_height: i64,
     dolby_vision_convert: bool,
+    video_codec_tags_recorded: bool,
 ) -> playback::RenderCaps {
     playback::RenderCaps {
         dv_strippable: state.system.dovi_rpu,
@@ -778,6 +808,7 @@ pub(super) fn render_caps_with(
         hdr10_passthrough: state.system.hdr10_passthrough,
         hdr10_max_height,
         dolby_vision_convert,
+        video_codec_tags_recorded,
     }
 }
 
@@ -801,6 +832,11 @@ pub(super) fn render_caps_from_snapshot(
                 .map(String::as_str),
             true,
         ),
+        // A planning snapshot carries a fixed list of settings and the stamp
+        // is not one of them, so this is what [`render_caps`] last saw. Every
+        // caller reviews a plan `render_caps` decided earlier in the same
+        // request, so the two agree.
+        VIDEO_CODEC_TAGS_RECORDED.load(std::sync::atomic::Ordering::Relaxed),
     )
 }
 
@@ -1092,11 +1128,18 @@ fn container_default_audio_index(audio: &[plurx_core::domain::AudioStream]) -> O
 /// and the viewer who asked for the Japanese track silently gets the English
 /// one. Only an explicit `audio=` reaches here, so an unselected request keeps
 /// its previous verdict.
+///
+/// `whole_file_only` is present when the video codec is one the client reads
+/// from named file packagings only
+/// ([`playback::DeviceProfile::video_copy_needs_source_packaging`]): it is not
+/// copied into the remux's fragmented MP4, so the selection is honored by
+/// this transcode decision instead, with every field a transcode's.
 fn apply_unselectable_direct_audio(
     decision: &mut Decision,
     file: &MediaFile,
     selected: Option<i64>,
     container_default: Option<i64>,
+    whole_file_only: Option<Decision>,
 ) {
     if decision.method != playback::PlaybackMethod::DirectPlay {
         return;
@@ -1111,15 +1154,35 @@ fn apply_unselectable_direct_audio(
         .find(|track| track.index == selected)
         .and_then(|track| track.language.as_deref())
         .unwrap_or("untagged");
+    decision.reasons.push(format!(
+        "selected audio track {selected} ({language}) is not the container default; \
+         direct play cannot map it"
+    ));
+    if let Some(transcode) = whole_file_only {
+        // A whole decision, not this one with its method changed: the grade,
+        // the delivered range and the audio answer are a transcode's.
+        let mut reasons = std::mem::take(&mut decision.reasons);
+        *decision = transcode;
+        // What the transcode says about its own picture stays; that it was
+        // "forced" does not, because nobody chose it from the quality menu.
+        reasons.extend(
+            std::mem::take(&mut decision.reasons)
+                .into_iter()
+                .filter(|reason| !reason.starts_with("forced transcode")),
+        );
+        reasons.push(format!(
+            "{} video is claimed for whole files only on this client, so it is not copied \
+             into another container",
+            file.video_codec.as_deref().unwrap_or("unknown")
+        ));
+        decision.reasons = reasons;
+        return;
+    }
     // Only the transport changes: the video is still copied and the selected
     // codec already passed the profile check (or the verdict would not have
     // been direct play), so `transcode_audio`, `preserve_dolby_vision` and the
     // delivered dynamic range all read the same for a remux as they did here.
     decision.method = playback::PlaybackMethod::Remux;
-    decision.reasons.push(format!(
-        "selected audio track {selected} ({language}) is not the container default; \
-         direct play cannot map it"
-    ));
 }
 
 /// Apply a chosen burn-only subtitle to the plan, unless doing so would cost
@@ -1660,11 +1723,31 @@ async fn decision_for_file(
     // remaining gap is recorded on #265 rather than closed silently under a
     // criterion that forbids it.
     let requested_audio = q.audio.and(selected_audio);
+    // Built only when it will be used: the node's facts cost two reads.
+    let whole_file_only = if decision.method == playback::PlaybackMethod::DirectPlay
+        && requested_audio.is_some_and(|selected| container_default_audio != Some(selected))
+    {
+        let profile = q.profile(decision_now_ms);
+        if profile.video_copy_needs_source_packaging(&file) {
+            let node = decision_render_caps(render_caps(state).await, q.caps_v2.as_ref());
+            Some(playback::decide_forced(
+                &file,
+                &profile,
+                playback::Force::Transcode,
+                &node,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     apply_unselectable_direct_audio(
         &mut decision,
         &file,
         requested_audio,
         container_default_audio,
+        whole_file_only,
     );
     // A viewer who asked for the HDR10 base asked for the title's own
     // pictures, which the processed (re-encoded) route would replace.

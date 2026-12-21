@@ -118,12 +118,17 @@ impl ProcessedCandidateHints {
 impl TranscodeManager {
     /// Ordinary catalog and source-copy enhancement use the same current
     /// routing decision, including expiring learned decoder limits.
+    ///
+    /// The second value is whether that decision lets the video be copied
+    /// into a rendition ([`plurx_core::playback::DeviceProfile::admits_video_copy`]):
+    /// a direct play of a codec the client claims for whole files only does
+    /// not.
     fn catalog_copy_decision(
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
         file: &plurx_core::domain::MediaFile,
         caps: &plurx_core::playback::DeviceCaps,
         strip_dovi: bool,
-    ) -> plurx_core::playback::Decision {
+    ) -> (plurx_core::playback::Decision, bool) {
         let mut profile = plurx_core::playback::DeviceProfile::from_caps_v2(caps);
         profile.retain_applicable_learned_limits(crate::media_sessions::unix_ms());
         let mut node = plurx_core::playback::RenderCaps::strip_only(strip_dovi);
@@ -131,7 +136,9 @@ impl TranscodeManager {
             snapshot.settings.get(keys::DV_CONVERT).map(String::as_str),
             true,
         );
-        plurx_core::playback::decide(file, &profile, &node)
+        let decision = plurx_core::playback::decide(file, &profile, &node);
+        let copy_admitted = profile.admits_video_copy(file, &decision);
+        (decision, copy_admitted)
     }
 
     /// Resolve one of two server-derived HDR10-E recipes before executing a
@@ -231,8 +238,7 @@ impl TranscodeManager {
         let copy_allowed = native.is_some()
             && request.subtitle_burn.is_none()
             && request.continuous_media.is_none()
-            && Self::catalog_copy_decision(snapshot, file, caps, strip_dovi).method
-                != plurx_core::playback::PlaybackMethod::Transcode
+            && Self::catalog_copy_decision(snapshot, file, caps, strip_dovi).1
             && copy_decoder_compatible(file, caps, rate);
         let (width, height) = transcode::output_size(file, options.target_height)
             .and_then(|(w, h)| u32::try_from(w).ok().zip(u32::try_from(h).ok()))
@@ -1155,7 +1161,8 @@ impl TranscodeManager {
         };
         let mut result = Vec::new();
         let strip_dovi = crate::ffmpeg::has_dovi_rpu().await;
-        let copy_decision = Self::catalog_copy_decision(snapshot, file, caps, strip_dovi);
+        let (copy_decision, copy_admitted) =
+            Self::catalog_copy_decision(snapshot, file, caps, strip_dovi);
         // Discovery has no retained Copy tuple. Resolve its canonical selected
         // track with the same sink/route/offset contract as session creation;
         // decide() alone still inspects the source's default audio track.
@@ -1198,7 +1205,7 @@ impl TranscodeManager {
             copy_decision.preserve_dolby_vision,
             copy_decision.convert_dolby_vision,
         ));
-        let copy_possible = copy_decision.method != plurx_core::playback::PlaybackMethod::Transcode
+        let copy_possible = copy_admitted
             && subtitle.is_none()
             && selected.is_none_or(|candidate| candidate.route != CandidateRoute::Encode);
         let mut selected_unavailable = None;
@@ -1257,8 +1264,7 @@ impl TranscodeManager {
             file.width.and_then(|value| u32::try_from(value).ok()),
             file.height.and_then(|value| u32::try_from(value).ok()),
         ) {
-            let compatible = copy_decision.method
-                != plurx_core::playback::PlaybackMethod::Transcode
+            let compatible = copy_admitted
                 && copy_source.is_some()
                 && copy_engine.is_some()
                 && copy_runtime_engine.is_some()
@@ -1266,10 +1272,9 @@ impl TranscodeManager {
                 && copy_decoder_compatible(file, caps, coded_rate);
             if compatible {
                 if let (Some(caps), Some(receipts)) = (receipt_caps, create_receipts.as_mut()) {
-                    let decision = Self::catalog_copy_decision(snapshot, file, caps, strip_dovi);
-                    if decision.method != plurx_core::playback::PlaybackMethod::Transcode
-                        && copy_decoder_compatible(file, caps, coded_rate)
-                    {
+                    let (decision, receipt_copy_admitted) =
+                        Self::catalog_copy_decision(snapshot, file, caps, strip_dovi);
+                    if receipt_copy_admitted && copy_decoder_compatible(file, caps, coded_rate) {
                         let fallback = (
                             copy_audio_claim
                                 .as_ref()
@@ -6808,5 +6813,72 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
             );
         }
         assert!(rows.iter().all(|row| row.decoder_compatible));
+    }
+
+    /// A client that reads a codec from named file packagings claimed whole
+    /// files. The catalogue's copy decision for such a file is a direct play,
+    /// which is "not a transcode" and was read here as "a copy rendition is
+    /// possible": the same stream in fragmented MP4, which nothing claimed.
+    #[tokio::test]
+    async fn a_whole_file_claim_admits_no_copy_rendition() {
+        let store: Arc<dyn Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let (mut file, _) = macos_test_sdr_source(&store).await;
+        file.container = Some("mp4".into());
+        file.video_codec = Some("mpeg4".into());
+        file.audio_streams = vec![plurx_core::domain::AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
+            profile: None,
+            index: 1,
+            codec: "aac".into(),
+            channels: Some(2),
+            sample_rate: Some(48_000),
+            channel_layout: Some("stereo".into()),
+            language: None,
+            title: None,
+            default: true,
+        }];
+        let snapshot = plurx_core::store::PlaybackPlanningSnapshot {
+            file: file.clone(),
+            probe_json: None,
+            settings: Default::default(),
+            capacity: plurx_core::store::PlanningCapacity::unverified(&Default::default()),
+            generation: 1,
+            item_title: None,
+        };
+        let client = |video: serde_json::Value| -> plurx_core::playback::DeviceCaps {
+            serde_json::from_value(serde_json::json!({
+                "v":2,"video":[video],"containers":["mp4"],"transports":["hls"],"audio":["aac"],
+                "audio_sinks":[{"codec":"aac","max_channels":2,"sample_rates_hz":[48000]}],
+            }))
+            .expect("client")
+        };
+
+        let packaged = client(serde_json::json!({
+            "codec":"mpeg4","packaging":[{"container":"mp4"}]
+        }));
+        let (decision, copy_admitted) =
+            TranscodeManager::catalog_copy_decision(&snapshot, &file, &packaged, false);
+        assert_eq!(
+            decision.method,
+            plurx_core::playback::PlaybackMethod::DirectPlay,
+            "{:?}",
+            decision.reasons
+        );
+        assert!(!copy_admitted);
+
+        // The same file to a client that claims the codec wherever it sits.
+        let plain = client(serde_json::json!({"codec":"mpeg4"}));
+        let (decision, copy_admitted) =
+            TranscodeManager::catalog_copy_decision(&snapshot, &file, &plain, false);
+        assert_eq!(
+            decision.method,
+            plurx_core::playback::PlaybackMethod::DirectPlay,
+            "{:?}",
+            decision.reasons
+        );
+        assert!(copy_admitted);
     }
 }
