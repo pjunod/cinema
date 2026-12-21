@@ -27,6 +27,8 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.unit.Density
@@ -176,17 +178,13 @@ class NightViewsLayoutTest {
                             PlayerDockBackdrop(stage)
                             Controls(
                                 stage = stage, window = window,
-                                foldOptions = nightPlayerOptions(nightOptions(hinge = true, coverWindow = true, propped = !case.timer, docked = false)),
+                                foldOptions = nightPlayerOptions(nightOptions(hinge = true, coverWindow = true, docked = false), propped = !case.timer) {},
                                 title = "The Causeway", subtitle = "S1 E5",
                                 positionMs = 121_000, durationMs = 3_726_000, isPlaying = true, requestInitialFocus = false,
                                 onClose = {}, onPlayPause = {}, onSeekBack30 = {}, onSeekBack = {}, onSeekForward = {}, onSeekForward30 = {},
                                 onScrub = {}, onScrubEnd = {}, onTracks = {}, onSettings = {}, onInfo = {}, onPip = {},
                                 marquee = case.marquee,
                             )
-                            // Propped: the labelled offer in the picture's corner.
-                            if (!case.timer) Box(Modifier.fillMaxSize()) {
-                                BedsideOffer(onClick = {}, modifier = Modifier.align(Alignment.TopEnd).padding(top = 12.dp, end = 12.dp))
-                            }
                         }
                     }
                 }
@@ -236,7 +234,109 @@ class NightViewsLayoutTest {
         compose.onNodeWithContentDescription("Listen with the picture off").assertExists()
         check(Case("cover-transport-standard", View.CoverTransport, marquee = false))
         check(Case("cover-transport-large-text", View.CoverTransport, fontScale = 1.5f))
-        check(Case("cover-transport-propped-offer", View.CoverTransport, timer = false))
+        check(Case("cover-transport-propped", View.CoverTransport, timer = false))
+        // Each option draws its word under its icon, inside its own button.
+        val labels = compose.onAllNodesWithTag("player-option-label", useUnmergedTree = true).fetchSemanticsNodes().map(::bounds)
+        listOf("Bedside view", "Listen with the picture off").forEach { name ->
+            val button = bounds(compose.onNode(hasContentDescription(name) and hasClickAction()).fetchSemanticsNode())
+            assertTrue("$name has no word under its icon", labels.any { button.contains(it.topLeft) && button.contains(it.bottomRight - androidx.compose.ui.geometry.Offset(1f, 1f)) })
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w462dp-h393dp-land-xxhdpi")
+    fun coverTransportWithHugeText() {
+        check(Case("cover-transport-huge-text", View.CoverTransport, fontScale = 2f))
+    }
+
+    // Narrower covers: the labelled options give up width down to their 48 dp targets.
+    @Test
+    @Config(qualifiers = "w430dp-h388dp-land-xxhdpi")
+    fun coverTransportOnANarrowerCover() {
+        check(Case("cover-transport-430", View.CoverTransport))
+        check(Case("cover-transport-430-large-text", View.CoverTransport, fontScale = 1.5f))
+    }
+
+    @Test
+    @Config(qualifiers = "w408dp-h388dp-land-xxhdpi")
+    fun coverTransportOnTheNarrowestCoverItFits() {
+        check(Case("cover-transport-408", View.CoverTransport))
+        compose.onNodeWithContentDescription("Back 30 seconds").assertExists()
+        compose.onNodeWithContentDescription("Forward 30 seconds").assertExists()
+    }
+
+    // An upright cover too narrow for all five buttons beside the options: the
+    // ±30 s skips are left out, the ±10 s ones and both options stay.
+    @Test
+    @Config(qualifiers = "w393dp-h388dp-land-xxhdpi")
+    fun coverTransportOnAnUprightCover() {
+        check(Case("cover-transport-393", View.CoverTransport))
+        assertCompactTransport()
+        check(Case("cover-transport-393-propped", View.CoverTransport, timer = false))
+        check(Case("cover-transport-393-large-text", View.CoverTransport, fontScale = 1.5f))
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h380dp-land-xxhdpi")
+    fun coverTransportOnASmallUprightCover() {
+        check(Case("cover-transport-360", View.CoverTransport))
+        assertCompactTransport()
+    }
+
+    // Focus aimed at a ±30 s skip that is left out lands on the ±10 s skip beside it.
+    @Test
+    @Config(qualifiers = "w393dp-h388dp-land-xxhdpi")
+    fun focusForALeftOutSkipLandsBesideIt() {
+        val focus = PlayerControlFocus()
+        val focused = mutableListOf<PlayerControlId>()
+        var input: androidx.compose.ui.input.InputModeManager? = null
+        val remote = tv.plurx.app.remote.RemoteNavigationCoordinator()
+        compose.setContent {
+          CompositionLocalProvider(tv.plurx.app.remote.LocalRemoteNavigation provides remote) {
+            // A remote or keyboard drives focus; under touch the buttons take none.
+            input = androidx.compose.ui.platform.LocalInputModeManager.current
+            val metrics = compose.activity.resources.displayMetrics
+            val window = DpSize((metrics.widthPixels / metrics.density).dp, (metrics.heightPixels / metrics.density).dp)
+            val stage = playerStage(window.width, window.height, null, 16f / 9f, television = false,
+                pictureInPicture = false, audioOnly = false, companionShown = true)
+            assertTrue("$stage is not the cover", stage is PlayerStage.Cover)
+            PlurxTheme(ThemeId.Marquee, Appearance.Dark) {
+                Controls(
+                    stage = stage, window = window,
+                    foldOptions = nightPlayerOptions(nightOptions(hinge = true, coverWindow = true, docked = false), propped = false) {},
+                    title = "The Causeway", subtitle = "S1 E5",
+                    positionMs = 121_000, durationMs = 3_726_000, isPlaying = true, requestInitialFocus = false,
+                    focus = focus, onControlFocused = { focused += it },
+                    onClose = {}, onPlayPause = {}, onSeekBack30 = {}, onSeekBack = {}, onSeekForward = {}, onSeekForward30 = {},
+                    onScrub = {}, onScrubEnd = {}, onTracks = {}, onSettings = {}, onInfo = {}, onPip = {},
+                )
+            }
+          }
+        }
+        // The phone remote's order holds only skips that are on screen: it can
+        // move focus to Back 10, never to the left-out Back 30.
+        compose.runOnIdle {
+            remote.restoreFocus(remote.scope, "player:SkipBack30")
+            assertTrue("the remote can still aim at Back 30", remote.requestedFocus == null)
+            remote.restoreFocus(remote.scope, "player:SkipBack")
+            assertTrue("the remote cannot aim at Back 10", remote.requestedFocus == "player:SkipBack")
+        }
+        compose.runOnIdle { input!!.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard) }
+        compose.waitForIdle()
+        listOf(PlayerControlId.SkipBack30 to PlayerControlId.SkipBack, PlayerControlId.SkipForward30 to PlayerControlId.SkipForward).forEach { (aimed, lands) ->
+            compose.runOnIdle { focus.requester(aimed).requestFocus() }
+            compose.waitForIdle()
+            assertTrue("focus aimed at $aimed reached $focused", focused.lastOrNull() == lands)
+        }
+    }
+
+    private fun assertCompactTransport() {
+        listOf("Back 10 seconds", "Forward 10 seconds", "Bedside view", "Listen with the picture off").forEach {
+            compose.onNodeWithContentDescription(it).assertExists()
+        }
+        listOf("Back 30 seconds", "Forward 30 seconds").forEach {
+            compose.onNodeWithContentDescription(it).assertDoesNotExist()
+        }
     }
 
     // The clamshell's inner screen: Listen chosen with the phone open.

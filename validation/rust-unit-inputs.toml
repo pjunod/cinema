@@ -123,7 +123,7 @@ reason = "The four SQL censuses inspect production code in the store and daemon 
 crate = "plurxd-http"
 file = "crates/plurxd-http/src/http/applied_settings_inventory.rs"
 function = "sources"
-reads = ["crates/plurxd/src/**", "crates/plurxd-app/src/**", "crates/plurxd-media-core/src/**"]
+reads = ["crates/plurxd*/src/**"]
 tests = [
     "http::applied_route_inventory::every_route_read_is_pinned_by_function_and_site",
     "http::applied_route_inventory::every_caller_of_the_cached_route_lookups_is_pinned",
@@ -134,16 +134,49 @@ tests = [
     "http::applied_settings_inventory::every_plan_argument_is_pinned_by_call",
     "http::applied_settings_inventory::every_applied_view_handle_is_named_applied",
     "http::applied_settings_inventory::the_save_response_fences_and_admission_stay_quorum_reads",
+    "http::applied_settings_inventory::every_lower_daemon_crate_is_inventoried_and_never_reads_the_applied_settings_view",
 ]
-reason = "Route and settings inventories still inspect daemon startup and its services after the HTTP move."
+reason = "Route and settings inventories inspect every daemon crate's sources: the named four by path, the rest found on disk."
+
+[[dynamic]]
+crate = "plurxd-http"
+file = "crates/plurxd-http/src/http/applied_settings_inventory.rs"
+function = "every_lower_daemon_crate_is_inventoried_and_never_reads_the_applied_settings_view"
+reads = ["crates/plurxd*/src/**"]
+tests = [
+    "http::applied_settings_inventory::every_lower_daemon_crate_is_inventoried_and_never_reads_the_applied_settings_view",
+]
+reason = "The scope test lists the daemon crates on disk and checks the lower ones read no applied settings view."
 
 [[dynamic]]
 crate = "plurxd-http"
 file = "crates/plurxd-http/src/cluster/census.rs"
 function = "census"
-reads = ["crates/plurxd/src/**", "crates/plurxd-app/src/**", "crates/plurxd-media-core/src/**"]
+reads = ["crates/plurxd*/src/**"]
 tests = ["cluster_census::reach_arounds_match_the_pinned_census"]
-reason = "The HTTP cluster census walks sibling sources at run time, including the daemon startup and CLI."
+reason = "The HTTP cluster census walks every counted daemon crate's sources at run time."
+
+[[dynamic]]
+crate = "plurxd-http"
+file = "crates/plurxd-http/src/cluster/census.rs"
+function = "census_siblings"
+reads = ["crates/plurxd*/src/**"]
+tests = [
+    "cluster_census::reach_arounds_match_the_pinned_census",
+    "cluster_census::every_exemption_names_a_real_path_and_a_reason",
+    "cluster_census::the_census_counts_every_daemon_crate_but_the_uncounted",
+    "cluster_census::nameable_packages_follow_this_crate_s_manifest",
+    "cluster_census::the_standalone_backend_reaches_no_cluster_mechanism",
+]
+reason = "The census finds the daemon crates it counts on disk, so a new or removed crate changes what it reads."
+
+[[dynamic]]
+crate = "plurxd-http"
+file = "crates/plurxd-http/src/cluster/census.rs"
+function = "the_census_counts_every_daemon_crate_but_the_uncounted"
+reads = ["crates/plurxd*/src/**"]
+tests = ["cluster_census::the_census_counts_every_daemon_crate_but_the_uncounted"]
+reason = "The scope test compares the daemon crates on disk with the workspace members."
 
 [[dynamic]]
 crate = "plurxd-http"

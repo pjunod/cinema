@@ -2884,6 +2884,45 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    /// A recovery reopen after the server's build changed names an Auto
+    /// candidate the new catalog no longer has, and the server refuses it as
+    /// stale (iPhone, 2026-12-18: 410, then 409 identity_absent). That one
+    /// answer is retried once as unnamed Auto instead of failing playback.
+    func testAStaleNamedAutoCandidateIsRetriedOnceAsUnnamedAuto() throws {
+        func body(_ quality: QualitySelection) -> CreateSessionRequest {
+            var body = createBody(height: 2_160)
+            body.intent = MediaIntentEnvelope(lifetimeId: "player", recipeRevision: 2,
+                destinationRevision: 1, transportRevision: 1,
+                selection: MediaIntentSelection(quality: quality, codec: .auto, dynamicRange: .auto,
+                    audioTrack: 1, audioOffsetMs: 0, subtitles: SubtitleSelection(mode: .off, track: nil)))
+            body.qualityAuto = true
+            return body
+        }
+        let named = body(.autoCandidate(height: 2_160, candidateId: "0a7ba9bab6fbdd31bab5e5e362a3fac7"))
+        for code in PlayerController.staleCandidateCodes {
+            let refusal = APIError.conflict(code: code, message: "not available here")
+            let retry = try XCTUnwrap(PlayerController.staleCandidateRetry(for: named, after: refusal, routeReopen: false))
+            XCTAssertEqual(retry.intent?.selection.quality, .auto)
+            XCTAssertNil(retry.height, "the named candidate's height is not the server's to keep")
+            XCTAssertEqual(retry.qualityAuto, true)
+            XCTAssertNotEqual(retry.requestId, named.requestId)
+            XCTAssertEqual(retry.playbackId, named.playbackId)
+            XCTAssertEqual(retry.intent?.selection.audioTrack, 1)
+        }
+        let stale = APIError.conflict(code: "candidate_identity_absent", message: "not available here")
+        // The viewer's own qualities are not replanned.
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: body(.auto), after: stale, routeReopen: false))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: body(.original), after: stale, routeReopen: false))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: body(.manual(height: 1_080)), after: stale, routeReopen: false))
+        // Other conflicts and statuses keep the existing path.
+        XCTAssertNil(PlayerController.staleCandidateRetry(
+            for: named, after: APIError.conflict(code: "owner_changed", message: "moved"), routeReopen: false))
+        // An Auto route switch keeps its still-playing incumbent instead.
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: named, after: stale, routeReopen: true))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: named, after: APIError.http(409), routeReopen: false))
+        XCTAssertNil(PlayerController.staleCandidateRetry(for: named, after: APIError.http(400), routeReopen: false))
+    }
+
     func testRelativeSeeksAccumulateFromTheLatestTargetAndClampToTheFilm() {
         var state = PlayerSeekState()
 
@@ -2986,7 +3025,8 @@ final class AppleClientTests: XCTestCase {
         // The call site, not just the table: the iOS ✕ and the failure
         // view's Close both go through `closePlayer()`, which walks
         // `closeSteps`; neither routes `PlayerContractInput.back`, which the
-        // touch table answers with `hide` while chrome is visible.
+        // touch table answers with `hide` while chrome is visible. The ✕
+        // lives in `PlayerChrome`, whose `closePlayer` is the player's own.
         let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         let playerSource = try String(
             contentsOf: testsDirectory
@@ -3002,6 +3042,11 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(closeButtonBody.contains("closePlayer()"), "the ✕ must run the close control")
         XCTAssertFalse(closeButtonBody.contains("PlayerInputRouting.route("), "the ✕ must not be routed as a key")
         XCTAssertFalse(closeButtonBody.contains("ContractInput.back"), "the ✕ must not be the back key")
+        XCTAssertTrue(playerSource.contains("    let closePlayer: () -> Void\n"), "the chrome is handed the close control")
+        XCTAssertTrue(
+            try makePlayerChromeBody(playerSource).contains("            closePlayer: closePlayer\n"),
+            "…and it is PlayerView's closePlayer()"
+        )
         XCTAssertTrue(playerSource.contains("Button(\"Close\") { closePlayer() }"))
         let closePlayer = try XCTUnwrap(
             playerSource.range(of: "private func closePlayer() {")
@@ -4992,12 +5037,51 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(playerSource.contains("PlayerRevealSurface(state: inputState, apply: applyPlayerInputOutcome)"))
         XCTAssertTrue(adapterSource.contains("NativePlaybackRevealTarget"))
         XCTAssertTrue(playerSource.contains(".playerRemoteAdapter(\n            .timeline"))
+        // The timeline is drawn by `PlayerChrome`; the state and the outcome
+        // it routes through are the player's own operations.
+        let chromeInputs = try makePlayerChromeBody(playerSource)
+        XCTAssertTrue(chromeInputs.contains("            inputState: inputState,\n"))
+        XCTAssertTrue(chromeInputs.contains("applyPlayerInputOutcome: { applyPlayerInputOutcome($0, input: $1) },"))
         let handlerSuffixes = ["MoveCommand", "ExitCommand", "PlayPauseCommand"]
         for token in handlerSuffixes.map({ ".on" + $0 }) {
             XCTAssertFalse(playerSource.contains(token), "PlayerView must not own \(token)")
             XCTAssertTrue(adapterSource.contains(token), "the adapter must own \(token)")
         }
         XCTAssertTrue(adapterSource.contains("PlayerInputRouting.route("))
+    }
+
+    func testThePlayerChromeIsItsOwnViewWithExplicitInputs() throws {
+        // `PlayerView.body` copies its whole view value at each of its
+        // modifiers in an unoptimised build, so the chrome is a separate
+        // `View` (PlayerChromeStackTests measures the frame). Its inputs are
+        // explicit: a struct holding a copy of `PlayerView` would carry
+        // `@State` and `@FocusState` that SwiftUI never installs there.
+        let source = try playerViewSource()
+        let viewStart = try XCTUnwrap(source.range(of: "\nstruct PlayerView: View {\n"))
+        let viewEnd = try XCTUnwrap(source.range(of: "\n}\n", range: viewStart.upperBound..<source.endIndex))
+        let playerView = String(source[viewStart.upperBound..<viewEnd.lowerBound])
+        let chromeStart = try XCTUnwrap(source.range(of: "\nprivate struct PlayerChrome: View {\n"))
+        let chromeEnd = try XCTUnwrap(source.range(of: "\n}\n", range: chromeStart.upperBound..<source.endIndex))
+        let chrome = String(source[chromeStart.upperBound..<chromeEnd.lowerBound])
+
+        XCTAssertTrue(playerView.contains("makePlayerChrome()"))
+        XCTAssertFalse(source.contains("PlayerChromeLayer"))
+        for property in [
+            "private var playerChrome", "private var fullPlayerChrome", "private var compactPlayerChrome",
+            "private var playbackControls", "private var touchPlaybackRows", "private var tvTimeline",
+            "private var playbackOptionItems", "private var settingsMenu", "private func markerButton",
+        ] {
+            XCTAssertFalse(playerView.contains(property), "\(property) belongs to PlayerChrome")
+            XCTAssertTrue(chrome.contains(property), "\(property) belongs to PlayerChrome")
+        }
+        XCTAssertTrue(chrome.contains("@ObservedObject var controller: PlayerController"))
+        XCTAssertTrue(chrome.contains("@ObservedObject var model: AppModel"))
+        XCTAssertTrue(chrome.contains("@FocusState.Binding var focusedControl: PlayerControl?"))
+        XCTAssertFalse(chrome.contains("@State "), "the chrome owns no state of its own")
+        XCTAssertNil(
+            chrome.range(of: #"(let|var) \w+: PlayerView[\s?!]"#, options: .regularExpression),
+            "the chrome holds no copy of the player"
+        )
     }
 
     func testTheStripIsNotThePanelAndTheInfoStateIsThePanelOnly() throws {
@@ -5062,6 +5146,13 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(PlaybackServerJobState.reading(producerState: "failed", suspended: nil, holdReason: nil)?.value, "Failed")
     }
 
+    /// The body of `PlayerView.makePlayerChrome()`: where the chrome's inputs are wired.
+    private func makePlayerChromeBody(_ source: String) throws -> String {
+        let start = try XCTUnwrap(source.range(of: "private func makePlayerChrome() -> PlayerChrome {"))
+        let end = try XCTUnwrap(source.range(of: "\n    }\n", range: start.upperBound..<source.endIndex))
+        return String(source[start.upperBound..<end.lowerBound])
+    }
+
     private func playerViewSource() throws -> String {
         try sharedClientSource("PlayerView.swift")
     }
@@ -5110,8 +5201,15 @@ final class AppleClientTests: XCTestCase {
             playerSource.range(of: "private var autoplaySettingsButton", range: settingsStart.upperBound..<playerSource.endIndex)
         )
         let settings = String(playerSource[settingsStart.lowerBound..<settingsEnd.upperBound])
-        XCTAssertTrue(settings.contains("gearshape.fill"))
+        // The touch settings button is the gear menu; its panel folds autoplay
+        // and the reusable copy (PlayerOptionMenuControl, `.settings`).
+        XCTAssertTrue(settings.contains("optionMenu(.settings)"))
         XCTAssertTrue(settings.contains("autoplaySettingsButton"))
+        let menuStart = try XCTUnwrap(playerSource.range(of: "private struct PlayerOptionMenuControl"))
+        let menuEnd = try XCTUnwrap(playerSource.range(of: "\n}\n#endif", range: menuStart.upperBound..<playerSource.endIndex))
+        let menu = String(playerSource[menuStart.lowerBound..<menuEnd.lowerBound])
+        XCTAssertTrue(menu.contains("case .settings:\n            Image(systemName: \"gearshape.fill\")"))
+        XCTAssertTrue(menu.contains("optionMenuPanel(\"Playback settings\") {\n                PlayerAutoplaySettingButton"))
     }
 
     private func playerInputContractFixture() throws -> PlayerInputContractFixture {
@@ -9058,6 +9156,81 @@ final class AppleClientTests: XCTestCase {
         ))
     }
 
+    /// `selectSubtitle` publishes the selection and awaits the control
+    /// intent before `applySubtitleSelection` installs the overlay or the
+    /// reopen sets `activeBurnedSubtitle`. The intent's mode therefore has to
+    /// come from the selected track's route, with the applied presentation
+    /// still describing the previous choice. A PGS overlay reported as
+    /// `native` there is refused by the server ("the selected subtitle
+    /// requires burn-in") and the viewer is told it could not be prepared.
+    @MainActor
+    func testPendingSubtitleSelectionReportsTheSelectedTracksRouteNotTheAppliedOne() {
+        let tracks = [
+            SubtitleTrack(
+                index: 0, codec: "subrip", language: "eng", title: "Text",
+                default: false, forced: false, text: true
+            ),
+            SubtitleTrack(
+                index: 1, codec: "hdmv_pgs_subtitle", language: "eng", title: "PGS",
+                default: false, forced: false, text: false, native: false, overlay: "pgs-v1"
+            ),
+            SubtitleTrack(
+                index: 2, codec: "ass", language: "eng", title: "Styled",
+                default: false, forced: false, text: true, native: false
+            ),
+            SubtitleTrack(
+                index: 3, codec: "hdmv_pgs_subtitle", language: "eng", title: "PGS",
+                default: false, forced: false, text: false, native: false, overlay: "pgs-v2"
+            ),
+        ]
+        func mode(_ selected: Int?) -> SubtitleMode {
+            PlayerController.subtitleIntentMode(selected: selected, tracks: tracks)
+        }
+
+        // The state the intent is reported in: the selection is published,
+        // nothing about it is applied yet (no overlay track, no burn).
+        XCTAssertFalse(PlayerController.isPGSOverlayActive(overlayTrackIndex: nil, selectedSubtitle: 1))
+        XCTAssertEqual(
+            PlayerController.subtitleSelectionRoute(
+                for: 1, tracks: tracks, activeBurn: nil, isDirectPlayback: false, activeOverlay: nil
+            ),
+            .bitmapOverlay
+        )
+        XCTAssertEqual(mode(1), .overlay, "a recognised PGS overlay stays on the current item")
+
+        XCTAssertEqual(
+            PlayerController.subtitleSelectionRoute(
+                for: 2, tracks: tracks, activeBurn: nil, isDirectPlayback: false, activeOverlay: nil
+            ),
+            .reopen
+        )
+        XCTAssertEqual(PlayerController.sessionSubtitleFields(selected: 2, tracks: tracks).burn, 2)
+        XCTAssertEqual(mode(2), .burn, "the reopen it leads to burns, so its intent must say so")
+
+        // Leaving a burn: `activeBurnedSubtitle` still names the old track
+        // until the reopen attaches, but the intent is the new choice.
+        XCTAssertEqual(mode(0), .native)
+        XCTAssertEqual(mode(nil), .off)
+
+        // An overlay protocol this client does not speak keeps the burn route.
+        XCTAssertEqual(mode(3), .burn)
+    }
+
+    /// A prepared successor is the session that plays after its commit, so
+    /// its burn replaces the incumbent's, as `open()` does for its own create.
+    func testPreparedCommitAdoptsTheSuccessorsBurn() throws {
+        let source = try String(contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().appendingPathComponent("../Sources/PlayerController.swift")
+            .standardizedFileURL, encoding: .utf8)
+        let commit = try XCTUnwrap(source.range(of: "func commitPreparedSuccessor("))
+        let body = source[commit.upperBound...]
+        let session = try XCTUnwrap(body.range(of: "sessionId = action.sessionId"))
+        let burn = try XCTUnwrap(body.range(of: "activeBurnedSubtitle = action.effectiveSelection.subtitleBurn"))
+        XCTAssertLessThan(session.lowerBound, burn.lowerBound)
+        let end = try XCTUnwrap(body.range(of: "\n    func "))
+        XCTAssertLessThan(burn.lowerBound, end.lowerBound, "adopted inside the commit itself")
+    }
+
     func testPGSOverlayMenuDistinguishesOverlayFromBurnIn() {
         let overlay = SubtitleTrack(
             index: 0,
@@ -9632,6 +9805,11 @@ final class AppleClientTests: XCTestCase {
          "start_seconds":10.5,"media_origin_ms":10000,"vod":false}
         """#.utf8))
         XCTAssertEqual(copied.mediaOriginMs, 10_000)
+        XCTAssertFalse(PlayerController.sessionMediaOriginIsExact(copied))
+
+        var rollingZero = copied
+        rollingZero.mediaOriginMs = 0
+        XCTAssertFalse(PlayerController.sessionMediaOriginIsExact(rollingZero))
         XCTAssertEqual(
             PlayerController.sessionMediaOriginMs(copied, requestedStartMs: 10_500),
             10_000
@@ -9642,6 +9820,7 @@ final class AppleClientTests: XCTestCase {
          "start_seconds":10.5,"vod":false}
         """#.utf8))
         XCTAssertNil(legacy.mediaOriginMs)
+        XCTAssertFalse(PlayerController.sessionMediaOriginIsExact(legacy))
         XCTAssertEqual(
             PlayerController.sessionMediaOriginMs(legacy, requestedStartMs: 10_500),
             10_500
@@ -9651,6 +9830,7 @@ final class AppleClientTests: XCTestCase {
         {"session_id":"cached","playlist_url":"/hls/cached/index.m3u8",
          "start_seconds":0,"media_origin_ms":123000,"vod":true}
         """#.utf8))
+        XCTAssertTrue(PlayerController.sessionMediaOriginIsExact(cached))
         XCTAssertEqual(
             PlayerController.sessionMediaOriginMs(cached, requestedStartMs: 123_000),
             0

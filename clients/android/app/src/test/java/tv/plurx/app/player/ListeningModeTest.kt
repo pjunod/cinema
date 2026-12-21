@@ -56,11 +56,48 @@ class ListeningModeTest {
     }
 
     @Test fun foldOptionsAppearOnlyOnAFoldableAndNeverInADock() {
-        assertEquals(emptyList<NightOption>(), nightOptions(hinge = false, coverWindow = true, propped = false, docked = false))
-        assertEquals(listOf(NightOption.Listen), nightOptions(hinge = true, coverWindow = false, propped = false, docked = false))
-        assertEquals(listOf(NightOption.Listen, NightOption.Bedside), nightOptions(true, coverWindow = true, propped = false, docked = false))
-        assertEquals("propped, the labelled offer stands in for the moon", listOf(NightOption.Listen), nightOptions(true, true, propped = true, docked = false))
-        assertEquals(emptyList<NightOption>(), nightOptions(true, false, false, docked = true))
+        assertEquals(emptyList<NightOption>(), nightOptions(hinge = false, coverWindow = true, docked = false))
+        assertEquals(listOf(NightOption.Listen), nightOptions(hinge = true, coverWindow = false, docked = false))
+        assertEquals(listOf(NightOption.Listen, NightOption.Bedside), nightOptions(true, coverWindow = true, docked = false))
+        assertEquals(emptyList<NightOption>(), nightOptions(true, false, docked = true))
+    }
+
+    // The Razr's cover screen docks its transport, so it never hides: the
+    // offer lives in it, not over the picture, propped or not.
+    @Test fun nightOptionsGiveUpWidthDownToTheirTargets() {
+        assertEquals(androidx.compose.ui.unit.Dp(64f), nightOptionSlot(androidx.compose.ui.unit.Dp(430f)))
+        assertEquals(androidx.compose.ui.unit.Dp(56f), nightOptionSlot(androidx.compose.ui.unit.Dp(392f)))
+        assertEquals(androidx.compose.ui.unit.Dp(48f), nightOptionSlot(androidx.compose.ui.unit.Dp(376f)))
+        // Under 376 dp the buttons leave out their ±30 s skips, which frees the options' full width again.
+        assertEquals(androidx.compose.ui.unit.Dp(64f), nightOptionSlot(androidx.compose.ui.unit.Dp(375f)))
+        assertEquals(androidx.compose.ui.unit.Dp(64f), nightOptionSlot(androidx.compose.ui.unit.Dp(300f)))
+    }
+
+    @Test fun theTransportLeavesOutItsThirtySecondSkipsOnlyWhereTheyCannotFit() {
+        val dp = { v: Float -> androidx.compose.ui.unit.Dp(v) }
+        assertEquals(dp(280f), transportButtonsWidth(1f))
+        assertEquals(dp(168f), transportButtonsWidth(1f, compact = true))
+        assertFalse(transportCompact(dp(376f), sides = 2))
+        assertTrue(transportCompact(dp(375f), sides = 2))
+        assertFalse(transportCompact(dp(280f), sides = 0))
+        assertTrue(transportCompact(dp(279f), sides = 0))
+        // A compact row with both options still fits the narrowest phone width.
+        assertTrue(transportButtonsWidth(1f, compact = true) + nightOptionSlot(dp(296f)) * 2 <= dp(296f))
+    }
+
+    @Test fun bedsideFromTheTransportIsRememberedOnlyWhenPropped() {
+        val remembered = mutableListOf<Boolean>()
+        try {
+            nightPlayerOptions(listOf(NightOption.Bedside), propped = true) { remembered += it }.single().onClick()
+            assertEquals(BedsideReason.Manual, PlaybackCarry.bedside)
+            assertEquals(listOf(true), remembered)
+            PlaybackCarry.bedside = null
+            nightPlayerOptions(listOf(NightOption.Bedside), propped = false) { remembered += it }.single().onClick()
+            assertEquals(BedsideReason.Manual, PlaybackCarry.bedside)
+            assertEquals("unpropped, the memory is untouched", listOf(true), remembered)
+        } finally {
+            PlaybackCarry.bedside = null
+        }
     }
 
     @Test fun aTimerSetOnTheCoverEntersBedside() {

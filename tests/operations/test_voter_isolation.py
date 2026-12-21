@@ -221,8 +221,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     WORKFLOWS = (".forgejo/workflows/ci.yml", ".forgejo/workflows/effort-ci.yml",
                  ".forgejo/workflows/main-fast-lane.yml")
     ROUTE = "[ci-nonvoter-heavy-amd64]"
-    # Publishing jobs run on the one fixed release host; its label promises
-    # the same bounds as the heavy pool.
+    # Publishing jobs run on the release pool; its label promises the same
+    # bounds as the heavy pool.
     RELEASE_ROUTE = "[ci-nonvoter-release-amd64]"
     # Jobs whose container the workflow bounds run on the two-carrier
     # compile pool; host-mode jobs stay on the heavy test pool.
@@ -602,7 +602,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         build_stage = dockerfile.split(" AS build\n", 1)[1].split("\nFROM ", 1)[0]
         builds = [line.strip() for line in build_stage.splitlines() if "cargo build " in line]
         self.assertEqual(len(builds), 2)
-        self.assertTrue(all(line.startswith("&& CARGO_TARGET_DIR=") for line in builds))
+        # The cluster-check build runs inside the cluster-variant `if`.
+        self.assertTrue(all(line.removeprefix("&& ").startswith("CARGO_TARGET_DIR=") for line in builds))
         self.assertTrue(all(" --locked --release " in line for line in builds))
         self.assertNotIn("CARGO_PROFILE_", dockerfile)
         code = [line for line in build_stage.splitlines() if not line.lstrip().startswith("#")]

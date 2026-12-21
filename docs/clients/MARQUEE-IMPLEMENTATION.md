@@ -61,7 +61,7 @@ one branch and went through one pull request into the effort; §6 says why.
 | W — web | `crates/plurxd/src/web/**`, `tests/web/**`, the `WEB_ASSETS` table in `crates/plurxd/src/http/web.rs`, [WEB-SHELL-LAYOUT.md](WEB-SHELL-LAYOUT.md) | Registry entries and picker; Marquee shell (sidebar, rail, bottom bar; top tabs on the TV surface); Home, library, item page; player chrome with pills and playback-method badge; Settings → Cluster per the rendering; the contrast test | `web-library` · `web-cluster`, and the TV renderings for the TV surface |
 | A — Apple | `clients/apple/**` | Enum cases, store, pickers; tvOS top tab pill, Home, item detail, player overlay content, Live TV mini-guide, each with a written focus map; iPad `.sidebarAdaptable` shell; iPhone detail and floating tab bar | `Main` · `tv-detail` · `tv-player` · `tv-live` · `ipad-home` · `phone-detail` |
 | D — Android | `clients/android/**` | Enum cases, store, pickers; phone, tablet and Android TV shells and the same screens, from the contract | none drawn |
-| Coordinator | This file, the two shared documents, [README.md](README.md) rows, the backlog row, `status.d/` | Effort branch, integration, review, lane, landing | — |
+| Coordinator | This file, the two shared documents, [README.md](README.md) rows, the backlog row, `docs/status/` | Effort branch, integration, review, lane, landing | — |
 
 Task W can be built and tested without lab access. Tasks A and D need the
 Apple build loop and the Android toolchain; they are not to be written blind.

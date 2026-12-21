@@ -9,6 +9,7 @@ use crate::sharing::asset_wire::{
     MAX_MANIFEST_BYTES, MAX_SUBTITLE_REVISION_BYTES, MAX_VTT_BYTES, REFERENCE_HEADER,
     SUBTITLE_REVISION_HEADER,
 };
+use plurx_core::scan::dv_active_area::StoredKind;
 use plurx_core::sharing_resources::{SharingFileResource, SharingFileResourceKind as Kind};
 use plurxd_media_core::transcode::source_playback::SourcePlaybackTarget;
 
@@ -21,10 +22,15 @@ pub enum PeerFileAsset {
         mime: &'static str,
         complete: Option<bool>,
     },
-    /// The Source answered 202: the overlay generation is still being made.
+    /// The Source answered 202: the overlay generation is still being made,
+    /// or the Dolby Vision levels job is still reading the title.
     Preparing,
     /// A cached revision is no longer available; no extraction was started.
     Absent,
+    /// The Source's durable active-area outcome is negative: its typed `404`
+    /// named one of these kinds (`docs/clients/DV-LEVEL5-CAPTION-HINT.md`
+    /// §4.1), so the receiver can answer with the same code.
+    NoActiveArea(StoredKind),
 }
 
 /// The closed representation per asset kind: exact media type, B's byte cap
@@ -55,6 +61,9 @@ fn representation(kind: Kind) -> Option<Representation> {
             })
         }
         Kind::CaptionSegment => ("application/json", MAX_CAPTION_SEGMENT_BYTES, |bytes| {
+            bytes.first() == Some(&b'{')
+        }),
+        Kind::DvActiveArea => ("application/json", MAX_MANIFEST_BYTES, |bytes| {
             bytes.first() == Some(&b'{')
         }),
         Kind::Decision | Kind::Start | Kind::Direct | Kind::Progressive => return None,
@@ -120,15 +129,31 @@ impl PeerConnection {
             let status = response.status();
             let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
             if status != StatusCode::OK {
-                // Bounded and discarded: a refusal's text is never relayed.
-                axum::body::to_bytes(Body::new(response.into_body()), MANAGEMENT_RESPONSE_BYTES)
-                    .await
-                    .map_err(|_| PeerError::InvalidResponse)?;
+                // Bounded, and never relayed as text: only an active-area
+                // refusal's closed code is read from it.
+                let refusal = axum::body::to_bytes(
+                    Body::new(response.into_body()),
+                    MANAGEMENT_RESPONSE_BYTES,
+                )
+                .await
+                .map_err(|_| PeerError::InvalidResponse)?;
                 return match status {
                     StatusCode::ACCEPTED
-                        if matches!(resource.kind(), Kind::SubtitleManifest { .. }) =>
+                        if matches!(
+                            resource.kind(),
+                            Kind::SubtitleManifest { .. } | Kind::DvActiveArea
+                        ) =>
                     {
                         Ok(PeerFileAsset::Preparing)
+                    }
+                    StatusCode::NOT_FOUND if resource.kind() == Kind::DvActiveArea => {
+                        match active_area_refusal(&refusal) {
+                            Some(kind) => Ok(PeerFileAsset::NoActiveArea(kind)),
+                            None => Err(crate::sharing_client::peer_status_refusal(
+                                status,
+                                retry_after.as_ref(),
+                            )),
+                        }
                     }
                     StatusCode::NO_CONTENT if revision.is_some() => Ok(PeerFileAsset::Absent),
                     StatusCode::UNAUTHORIZED => Err(PeerError::Authentication),
@@ -195,6 +220,14 @@ impl PeerConnection {
         .await
         .map_err(|_| PeerError::Unavailable)?
     }
+}
+
+/// The negative outcome a Source's active-area `404` names, if its body is
+/// a typed error with one of the closed codes. Anything else (an unknown
+/// file, an older Source's untyped answer) is an ordinary refusal.
+fn active_area_refusal(body: &[u8]) -> Option<StoredKind> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    StoredKind::refusal(value.get("code")?.as_str()?)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -543,5 +576,108 @@ mod tests {
                 "{suffix}: nothing sent"
             );
         }
+    }
+
+    /// The active-area timeline: a JSON body is ready, a `202` is still
+    /// preparing (the levels job), and a typed `404` keeps its outcome so the
+    /// receiver answers with the same code. An untyped `404` stays a refusal.
+    #[tokio::test]
+    async fn sharing_receiver_dv_active_area_ready_preparing_and_typed_refusal() {
+        const SUFFIX: &str = "dv/active-area.json";
+        let document = br#"{"format":"dv-active-area-v1","generation":"g"}"#.to_vec();
+        let (ready, seen) = exchange(
+            move || {
+                full(
+                    StatusCode::OK,
+                    &[("content-type", "application/json")],
+                    document.clone(),
+                )
+            },
+            SUFFIX,
+        )
+        .await;
+        assert!(matches!(
+            ready,
+            Ok(PeerFileAsset::Ready {
+                mime: "application/json",
+                ..
+            })
+        ));
+        assert_eq!(
+            seen.lock().expect("seen")[0].0,
+            format!("/sharing/v1/items/9223372036854775807/files/0/{SUFFIX}")
+        );
+        let (preparing, _) = exchange(
+            || {
+                full(
+                    StatusCode::ACCEPTED,
+                    &[("content-type", "application/json")],
+                    br#"{"state":"preparing"}"#.to_vec(),
+                )
+            },
+            SUFFIX,
+        )
+        .await;
+        assert!(matches!(preparing, Ok(PeerFileAsset::Preparing)));
+        for kind in [
+            StoredKind::NoActiveArea,
+            StoredKind::Unreadable,
+            StoredKind::TooVariable,
+            StoredKind::Refused,
+        ] {
+            let body = serde_json::json!({"code": kind.as_str(), "message": "x"}).to_string();
+            let (refused, _) = exchange(
+                move || {
+                    full(
+                        StatusCode::NOT_FOUND,
+                        &[("content-type", "application/json")],
+                        body.clone().into_bytes(),
+                    )
+                },
+                SUFFIX,
+            )
+            .await;
+            assert!(
+                matches!(refused, Ok(PeerFileAsset::NoActiveArea(seen)) if seen == kind),
+                "{kind:?}"
+            );
+        }
+        for body in [
+            br#"{"error":"file not found"}"#.to_vec(),
+            br#"{"code":"timeline"}"#.to_vec(),
+            b"not json".to_vec(),
+        ] {
+            let (refused, _) = exchange(
+                move || {
+                    full(
+                        StatusCode::NOT_FOUND,
+                        &[("content-type", "application/json")],
+                        body.clone(),
+                    )
+                },
+                SUFFIX,
+            )
+            .await;
+            assert!(matches!(
+                refused,
+                Err(PeerError::Rejected(StatusCode::NOT_FOUND))
+            ));
+        }
+        // A typed active-area code on another resource is not read.
+        let (overlay, _) = exchange(
+            || {
+                full(
+                    StatusCode::NOT_FOUND,
+                    &[("content-type", "application/json")],
+                    br#"{"code":"no_active_area"}"#.to_vec(),
+                )
+            },
+            "subs/2/overlay.json",
+        )
+        .await;
+        assert!(matches!(
+            overlay,
+            Err(PeerError::Rejected(StatusCode::NOT_FOUND))
+        ));
     }
 }

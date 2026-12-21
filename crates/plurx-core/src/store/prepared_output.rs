@@ -69,6 +69,24 @@ impl PreparedOutputSeal {
             )
     }
 
+    /// Whether a route row still carries this reservation's own recipe and
+    /// response: exactly as reserved, or as its own sealed capture. Sealing
+    /// rewrites both values, so exact equality alone stops recognizing the
+    /// row the moment its capture completes. Every other value stays exact.
+    pub fn reserved_json_matches(
+        preparation: &crate::domain::MediaSessionPreparation,
+        route: &crate::domain::MediaSessionRoute,
+    ) -> bool {
+        (route.recipe_json == preparation.recipe_json
+            && route.response_json == preparation.response_json)
+            || sealed_reservation_matches(
+                &preparation.recipe_json,
+                &preparation.response_json,
+                &route.recipe_json,
+                &route.response_json,
+            )
+    }
+
     pub(crate) fn sealed_json(&self) -> Result<(String, String), StoreError> {
         let invalid = || StoreError::Task("invalid first-preparation output seal".into());
         let response: Value =
@@ -302,6 +320,43 @@ fn prepared_paired_audio_is_sealed_only_for_the_reserved_encode() {
     let mut altered = response;
     altered["prepared_paired_audio"]["action"]["channels"] = json!(6);
     assert!(seal_values(recipe, altered, None, Some(&layout)).is_none());
+}
+
+#[test]
+fn a_pending_reservation_is_recognized_exact_and_sealed_but_not_altered() {
+    use serde_json::json;
+    let id = uuid::Uuid::new_v4().to_string();
+    let recipe = json!({"retained_output_receiver":1, "request":{"file_id":7874}});
+    let response = json!({"session_id":id,"playlist_url":format!("/api/v1/hls/{id}/index.m3u8"),
+        "height":2160,"prepared_output_capture_pending":true});
+    let (sealed, output) =
+        seal_values(recipe.clone(), response.clone(), None, None).expect("sealed");
+    assert!(output.get("prepared_output_capture_pending").is_none());
+    assert_eq!(output["prepared_output_capture_complete"], true);
+    let (recipe, response) = (recipe.to_string(), response.to_string());
+    assert!(sealed_reservation_matches(
+        &recipe,
+        &response,
+        &sealed.to_string(),
+        &output.to_string()
+    ));
+    let mut altered = output.clone();
+    altered["height"] = json!(1080);
+    assert!(!sealed_reservation_matches(
+        &recipe,
+        &response,
+        &sealed.to_string(),
+        &altered.to_string()
+    ));
+    // A sealed row for a different request is not this reservation's seal.
+    let mut other = sealed.clone();
+    other["request"]["file_id"] = json!(7875);
+    assert!(!sealed_reservation_matches(
+        &recipe,
+        &response,
+        &other.to_string(),
+        &output.to_string()
+    ));
 }
 
 // The ownership predicate one seal must satisfy. Shared by the conditional

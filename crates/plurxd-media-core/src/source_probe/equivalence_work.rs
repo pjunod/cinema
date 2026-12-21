@@ -4,9 +4,12 @@
 //! the playback decision needs before it copies a sibling soundtrack instead
 //! of encoding the selected one (`scan::audio_equivalence`).
 //!
-//! It shares the Dolby Vision levels pass's lane, admission and job
+//! It shares the Dolby Vision levels pass's lane slot, admission and job
 //! discipline: one durable job per source generation, claimed and budgeted,
 //! published atomically under the claim, and preempted by ordinary probes.
+//! Its priority differs: because its record feeds decisions, it takes every
+//! other turn against background title and F+ work (`BackgroundTurn` in
+//! `source_probe::run`), and those starts leave a running read alone.
 use std::{sync::Arc, time::Duration};
 
 use crate::background_jobs::{claim_with_resolution, ActiveBackgroundJob};
@@ -173,6 +176,17 @@ pub(super) async fn start(
         *cursor = next;
         return Ok(None);
     };
+    // Either scan can go first. Both must leave the shared reader
+    // available when a requested subtitle job is due on this source.
+    if !state
+        .store
+        .scans_behind_subtitles(&[file.id], &state.node_id, super::now_ms())
+        .await?
+        .is_empty()
+    {
+        *cursor = next;
+        return Ok(None);
+    }
     let Some(probe_pipeline) = plurx_core::scan::probe::pipeline_digest().await else {
         return Ok(None);
     };

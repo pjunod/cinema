@@ -778,7 +778,15 @@ assert.equal(context.ACT_TIMER, null);
     def test_compose_keeps_identity_data_and_host_ports_explicit(self):
         compose = read("deploy/docker-compose.yml")
         self.assertRegex(compose, r"(?m)^name: plurx$")
-        self.assertIn('${PLURX_DATA:-/srv/plurx}:/var/lib/plurx', compose)
+        self.assertIn(
+            "      - type: bind\n"
+            "        source: ${PLURX_DATA:-/srv/plurx}\n"
+            "        target: /var/lib/plurx\n"
+            "        bind:\n"
+            "          create_host_path: false\n",
+            compose,
+        )
+        self.assertNotIn(':/var/lib/plurx\n', compose)
         self.assertIn('${PLURX_HTTP_PORT:-32400}:32400', compose)
         self.assertIn('${PLURX_GDM_PORT:-32414}:32414/udp', compose)
         self.assertIn('user: "${PUID:-1000}:${PGID:-1000}"', compose)
@@ -3791,29 +3799,31 @@ assert.equal(context.ACT_TIMER, null);
             self.assertEqual((row["os"], row["arch"]), ("Linux", "X64"))
             # Every heavy slot also serves the bounded compile pool.
             self.assertIn("ci-nonvoter-compile-amd64", row["labels"])
-        # Exactly one release carrier, on lab1, which also carries Store and incus.
         release = [row for row in fleet["runners"] if "ci-nonvoter-release-amd64" in row["labels"]]
-        self.assertEqual(len(release), 1, "exactly one fixed build host may carry the release label")
-        self.assertEqual(release[0]["host"], "lab1", "the release worker is bound to its verified physical nonvoter")
-        self.assertEqual(set(release[0]["labels"]),
-                         {"ci-nonvoter-release-amd64", "ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64",
-                          "ci-nonvoter-store", "incus"})
+        self.assertCountEqual([row["host"] for row in release], ["lab1", "jump1"])
+        release_roles = {"ci-nonvoter-release-amd64", "ci-nonvoter-heavy-amd64",
+                         "ci-nonvoter-compile-amd64", "ci-nonvoter-store"}
+        for row in release:
+            self.assertNotIn(row["host"], fleet["voter_hosts"])
+            self.assertIs(row.get("implicit_labels"), False)
+            self.assertEqual((row["os"], row["arch"]), ("Linux", "X64"))
+            expected_roles = release_roles | {"incus"} if row["host"] == "lab1" else release_roles
+            self.assertEqual(set(row["labels"]), expected_roles)
         compile_pool = [row for row in fleet["runners"] if "ci-nonvoter-compile-amd64" in row["labels"]]
         self.assertIn("lab5", {row["host"] for row in compile_pool})
         self.assertTrue(all(row["host"] not in fleet["voter_hosts"] for row in compile_pool))
         self.assertTrue(all(row.get("implicit_labels") is False for row in compile_pool))
         self.assertTrue(all((row["os"], row["arch"]) == ("Linux", "X64") for row in compile_pool))
         store = [row for row in fleet["runners"] if "ci-nonvoter-store" in row["labels"]]
-        self.assertEqual(len(store), 2, "two actual nonvoter Store carriers are required")
-        self.assertEqual({row["host"] for row in store}, {"lab1", "lab2"})
+        self.assertCountEqual([row["host"] for row in store], ["lab1", "jump1"])
         self.assertTrue(all(row["host"] not in fleet["voter_hosts"] for row in store))
         self.assertTrue(all((row["os"], row["arch"]) == ("Linux", "X64") for row in store))
 
     def test_new_role_carriers_reject_singleton_voter_and_swapped_physical_owners(self):
         # Unit fixtures exercise the new aliases' affirmative host boundary;
         # they are not enrollment evidence for an actually registered worker.
-        heavy = {"name": "fixture-heavy", "host": "lab1", "os": "Linux", "arch": "X64",
-                 "labels": ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus",
+        lab1 = {"name": "fixture-lab1", "host": "lab1", "os": "Linux", "arch": "X64",
+                "labels": ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus",
                             "ci-nonvoter-release-amd64"],
                  "implicit_labels": False}
         compile_carrier = {"name": "fixture-compile", "host": "lab5", "os": "Linux", "arch": "X64",
@@ -3821,23 +3831,30 @@ assert.equal(context.ACT_TIMER, null);
         store = {"name": "fixture-store", "host": "lab2", "os": "Linux", "arch": "X64",
                  "labels": ["ci-nonvoter-store"]}
         protected = ["media1", "lab3", "lab4", "lab6"]
-        def check_carriers(first, second):
-            fixture = {"voter_hosts": protected, "runners": [first, second, compile_carrier]}
+        backup = {**lab1, "name": "fixture-release-backup", "host": "jump1",
+                  "labels": [label for label in lab1["labels"] if label != "incus"]}
+
+        def check_carriers(first, second=None, alternate=backup):
+            # The dedicated lab2 Store slot retired on 2026-12-19, so
+            # lab1 and its jump1 backup are the whole Store pool; any extra
+            # Store-only carrier is unrostered capacity and must be refused.
+            runners = [first, alternate, compile_carrier] + ([second] if second else [])
+            fixture = {"voter_hosts": protected, "runners": runners}
             with mock.patch(__name__ + ".runner_fleet", return_value=fixture):
                 self.test_full_unit_suite_has_dedicated_bounded_resident_capacity()
-        check_carriers(heavy, store)
-        for first, second in (({**heavy, "host": "lab5"}, store),
-                              (heavy, {**store, "host": "lab5"}),
-                              ({**heavy, "host": "lab2"}, {**store, "host": "lab1"}),
-                              (heavy, {**store, "host": "lab1"})):
-            with self.subTest(heavy=first["host"], store=second["host"]), self.assertRaises(AssertionError):
+        check_carriers(lab1)
+        for first, second in (({**lab1, "host": "lab5"}, None),
+                              (lab1, store),
+                              (lab1, {**store, "host": "lab5"}),
+                              ({**lab1, "host": "lab2"}, {**store, "host": "lab1"}),
+                              (lab1, {**store, "host": "lab1"})):
+            with self.subTest(primary=first["host"], store=second["host"] if second else None), self.assertRaises(AssertionError):
                 check_carriers(first, second)
+        for host in ("lab1", "lab4"):
+            with self.subTest(backup_host=host), self.assertRaises(AssertionError):
+                check_carriers(lab1, alternate={**backup, "host": host})
 
-    def test_every_publishing_job_runs_on_the_one_release_host(self):
-        # A release image must not change build host with queue order. The
-        # heavy test pool may span hosts, so the publishing jobs that ran on
-        # heavy ask for the release label instead, and exactly one rostered
-        # runner carries it. Publishers on the general pools are not pinned yet.
+    def test_publishing_jobs_use_the_qualified_release_pool(self):
         release = ("ci-nonvoter-release-amd64",)
         publishing = {
             (".forgejo/workflows/ci.yml", "publish_main"),
@@ -3862,7 +3879,9 @@ assert.equal(context.ACT_TIMER, null);
                         self.assertEqual(amd64, [release])
         self.assertEqual(asking, publishing)
         carriers = [row for row in runner_fleet()["runners"] if release[0] in row["labels"]]
-        self.assertEqual([row["name"] for row in carriers], ["gha-lab1-plurx-heavy-01"])
+        self.assertCountEqual([row["name"] for row in carriers],
+                              ["gha-lab1-plurx-heavy-01", "gha-jump1-plurx-heavy-01"])
+        self.assertIn(release[0], runner_fleet()["host_exclusive_labels"])
 
     def test_web_layout_budget_covers_cold_build_and_all_browser_stages(self):
         job = workflow_job_blocks(".forgejo/workflows/ci.yml")["web_layout"]
@@ -5807,6 +5826,57 @@ assert.equal(context.ACT_TIMER, null);
         with self.assertRaises(ValueError):
             runner_fleet_module.scaler_pools({"scaler_pools": [pool, pool]})
 
+    def test_no_job_outgrows_its_label_class(self):
+        # ci-fleet refuses a label-class job that needs more than its class's
+        # max_profile, and the job then waits until someone acts. The roster's
+        # [[label_classes]] rows repeat each ceiling, so the workflow change
+        # that outgrows a class fails here, on its own pull request.
+        workflows = [runner_fleet_module.parse_workflow(path.relative_to(ROOT).as_posix(),
+                                                        read(path.relative_to(ROOT).as_posix()))
+                     for path in all_workflow_paths()]
+        self.assertEqual(runner_fleet_module.class_ceiling_breaches(workflows, runner_fleet()), [])
+
+    def test_a_label_class_ceiling_names_the_job_and_the_fix(self):
+        row = {"label": "ci-fleet-plurx-light-v1", "max_vcpus": 3, "max_memory_mib": 9216, "max_disk_gib": 16,
+               "guest_overhead_mib": 2048}
+        workflow = runner_fleet_module.parse_workflow(".forgejo/workflows/example.yml", textwrap.dedent("""\
+            jobs:
+              fits:
+                runs-on: ci-fleet-plurx-light-v1
+                container:
+                  image: example
+                  options: --memory 7g --cpus 3 --pids-limit 4096
+                steps:
+                  - run: true
+              grown:
+                runs-on: [ci-fleet-plurx-light-v1]
+                container:
+                  image: example
+                  options: --memory 8g --cpus 3
+                steps:
+                  - run: true
+              unreadable:
+                runs-on: ci-fleet-plurx-light-v1
+                container:
+                  image: example
+                  options: |
+                    --memory 64g
+                steps:
+                  - run: true
+            """))
+        found = runner_fleet_module.class_ceiling_breaches([workflow], {"label_classes": [row]})
+        self.assertEqual(len(found), 2)
+        self.assertIn("job `unreadable`", found[1])
+        self.assertIn("cannot be checked", found[1])
+        for part in ("job `grown`", "needs 3 vCPU / 10240 MiB", "maximum is 3 vCPU / 9216 MiB",
+                     "move the job to a larger class", "max_profile in the ci-fleet controller config"):
+            self.assertIn(part, found[0])
+        for broken in ({**row, "max_vcpus": 0}, {**row, "extra": 1}, {**row, "label": "two words"}):
+            with self.subTest(row=broken), self.assertRaises(ValueError):
+                runner_fleet_module.label_classes({"label_classes": [broken]})
+        with self.assertRaises(ValueError):
+            runner_fleet_module.label_classes({"label_classes": [row, row]})
+
     def test_an_ephemeral_selector_cannot_be_reused_by_a_quoted_job(self):
         profile = next(profile for profile in runner_fleet()["ephemeral_jobs"]
                        if profile["job"] == "validation-markers")
@@ -6324,7 +6394,7 @@ assert.equal(context.ACT_TIMER, null);
                         elif name == "desktop_qualification":
                             expected_gate += " && needs.resolve.outputs.mode == 'qualification'"
                         elif name != "resolve":
-                            self.assertIn(name, {"linux", "macos_source_parser", "macos_build", "macos", "windows", "windows_smoke", "desktop_metadata"})
+                            self.assertIn(name, {"linux", "macos_source_parser", "macos_build", "macos", "windows", "windows_smoke", "windows_tests_build", "windows_tests", "desktop_metadata"})
                             expected_gate += " && needs.resolve.outputs.mode != 'qualification'"
                     self.assertEqual([expected_gate], conditions, f"{path}:{name}")
                     if path == ".github/workflows/github-release.yml" and name == "desktop_qualification":
@@ -6345,6 +6415,9 @@ assert.equal(context.ACT_TIMER, null);
                     grants = re.findall(r"(?m)^    permissions:(.*)\n((?:      .*\n)*)", block)
                     if grants:
                         self.assertFalse(qualification, f"{path}:{name} may not hold job permission overrides")
+                        if path == ".github/workflows/github-release.yml" and name == "windows_tests":
+                            self.assertEqual([(" {}", "")], grants, f"{path}:{name}")
+                            continue
                         self.assertEqual([("", "      contents: write\n")], grants, f"{path}:{name}")
                         writers.append(name)
                         # The writer runs nothing it was handed: no build, and
@@ -6356,6 +6429,44 @@ assert.equal(context.ACT_TIMER, null);
                         ):
                             self.assertNotIn(builder, block, f"{path}:{name} writes and runs {builder}")
                 self.assertLessEqual(len(writers), 1, f"{path} has several writing jobs")
+
+    def test_github_release_runs_windows_library_tests_as_evidence(self):
+        # Nothing else runs Windows-only code before it ships, and
+        # windows_smoke checks only --version. Dry runs and releases
+        # cross-build a reviewed, fixed set of library tests and run them on
+        # Windows; no dispatch input selects them. Publication needs no
+        # Windows test result, so no job waits on them.
+        path = ".github/workflows/github-release.yml"
+        jobs = workflow_job_blocks(path)
+        build = jobs["windows_tests_build"]
+        run = jobs["windows_tests"]
+        self.assertIn("    needs: resolve\n", build)
+        self.assertIn("    runs-on: ubuntu-24.04\n", build)
+        self.assertIn("      WINDOWS_TEST_PACKAGES: plurxd-media plurxd-media-core\n", build)
+        self.assertIn("      WINDOWS_TEST_FEATURES: plurxd-media-core/cluster\n", build)
+        self.assertIn("COMMIT: ${{ needs.resolve.outputs.commit }}", build)
+        self.assertIn("uses: ./.github/actions/windows-cross", build)
+        self.assertIn("cargo xwin test --no-run --lib --locked --target x86_64-pc-windows-msvc", build)
+        self.assertIn("    needs: [resolve, windows_tests_build]\n", run)
+        self.assertIn("    runs-on: windows-2022\n", run)
+        self.assertIn("        producer_spawn::\n", run)
+        self.assertIn(
+            "        fragindex::tests::the_real_index_pass_proves_through_the_source_tap_on_every_platform\n",
+            run,
+        )
+        # The FFmpeg the index test runs is pinned by digest, checked before
+        # use, and the job holds no token permissions.
+        self.assertIn("    permissions: {}\n", run)
+        self.assertRegex(run, r"(?m)^      FFMPEG_SHA256: [0-9a-f]{64}$")
+        self.assertIn("if ($hash -ne $env:FFMPEG_SHA256) { throw", run)
+        self.assertIn('PLURX_FFPROBE=$ffprobe', run)
+        self.assertIn("if ($failed) { throw", run)
+        self.assertIn('if (-not $passed[$filter]) { throw "no passing tests matched $filter" }', run)
+        for name, block in jobs.items():
+            needs = re.search(r"(?m)^    needs: \[?([^\]\n]+)\]?$", block)
+            if needs and name != "windows_tests":
+                self.assertNotIn("windows_tests", needs.group(1).split(", "), name)
+        self.assertNotIn("inputs.", build + run)
 
     def test_github_release_packages_what_the_workflow_publishes(self):
         workflow = read(".github/workflows/github-release.yml")

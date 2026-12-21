@@ -539,6 +539,12 @@ COVERAGE_WORKFLOW_BASES = {
     '234a909788dc7657eda142a46091ac4561480b6b34589327d4bc0884c0d40686': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # Workspace coverage uploads the failed campaign log and host receipt from
+    # its separate qualification job. The continued preflight and Rust check
+    # jobs have the same recipe as 234a9097 above.
+    'aec888f25e9066fcebd982512aa6d21bbb9bdf5ceb73696bb32946a5a3a10e6e': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
 }
 
 

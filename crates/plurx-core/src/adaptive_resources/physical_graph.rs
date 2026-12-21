@@ -103,6 +103,10 @@ struct Root {
     exit_status: Option<std::process::ExitStatus>,
     pipes_claimed: bool,
     unclaimed_pipes_closed: bool,
+    /// The root's own process group, recorded only when it was launched with
+    /// kernel-denied process creation (`process::no_fork_root`). Absent for
+    /// every other root.
+    no_fork_group: Option<u32>,
 }
 
 struct Members {
@@ -364,7 +368,8 @@ impl OwnedPhysicalGraph {
         command: &mut Command,
         work: ChildWork,
     ) -> io::Result<GraphRoot> {
-        self.spawn_root_inner(command, work, None, None).await
+        self.spawn_root_inner(command, work, None, None, false)
+            .await
     }
 
     pub(super) async fn spawn_durable_root(
@@ -373,7 +378,8 @@ impl OwnedPhysicalGraph {
         work: ChildWork,
         arm: super::runtime::DurableArm,
     ) -> io::Result<GraphRoot> {
-        self.spawn_root_inner(command, work, Some(arm), None).await
+        self.spawn_root_inner(command, work, Some(arm), None, false)
+            .await
     }
 
     #[cfg(unix)]
@@ -384,6 +390,7 @@ impl OwnedPhysicalGraph {
         arm: super::runtime::DurableArm,
         entered: &mut bool,
         #[cfg(target_os = "linux")] native: Option<finite_native::NativeRootEntry<'_>>,
+        process_creation_denied: bool,
     ) -> io::Result<GraphRoot> {
         #[cfg(target_os = "linux")]
         if let Some(native) = native {
@@ -391,16 +398,26 @@ impl OwnedPhysicalGraph {
                 .spawn_finite_native_root(work, arm, entered, native)
                 .await;
         }
-        self.spawn_root_inner(command, work, Some(arm), Some(entered))
-            .await
+        self.spawn_root_inner(
+            command,
+            work,
+            Some(arm),
+            Some(entered),
+            process_creation_denied,
+        )
+        .await
     }
 
+    /// `process_creation_denied` states that `command` carries the
+    /// `process::no_fork_root` hook and its own process group. Only then is
+    /// the root's group recorded for the copy closure's extinction check.
     async fn spawn_root_inner(
         &mut self,
         command: &mut Command,
         work: ChildWork,
         arm: Option<super::runtime::DurableArm>,
         mut entered: Option<&mut bool>,
+        process_creation_denied: bool,
     ) -> io::Result<GraphRoot> {
         let custody = self.custody();
         let mut members = custody.members.lock().await;
@@ -440,7 +457,12 @@ impl OwnedPhysicalGraph {
                 return Err(error);
             }
         };
-        Ok(retain_root(custody, &mut members, child.into(), Some(job)))
+        // The hook made a successful spawn imply an installed filter, and
+        // process_group(0) made the root's pid its group id.
+        let group = child.id().filter(|_| process_creation_denied);
+        let root = retain_root(custody, &mut members, child.into(), Some(job));
+        members.roots[root.index].no_fork_group = group;
+        Ok(root)
     }
 
     /// Core starts and retains the actual task, not a task-owned completion
@@ -532,6 +554,7 @@ fn retain_root(
         exit_status: None,
         pipes_claimed: false,
         unclaimed_pipes_closed: false,
+        no_fork_group: None,
     });
     let owned = &mut members.roots[index];
     if let Some(pid) = owned.child.id() {

@@ -228,6 +228,12 @@ function activityRecDoneRow(r){
 // in the store: they stopped counting a minute after expiry, so nothing waits
 // on them, but the sweep that deletes them every minute is not running. Null
 // when there is no fresh observation to judge by.
+// True when the server sent an analysis summary without a lease observation:
+// the store read behind it failed. A missing summary is not a warning.
+function activitySourceUnreported(d){
+  const summary=d.analysis;
+  return !!summary&&typeof summary==="object"&&(summary.available!==true||!Number.isSafeInteger(summary.now_ms)||summary.now_ms<=0||!Array.isArray(summary.source_io_holders));
+}
 function activitySourceRecovery(d){
   const summary=d.analysis,observed=summary?.now_ms;
   // The summary is one Store observation. Browser time only bounds its age;
@@ -252,10 +258,15 @@ function activityAttentionItems(d){
     // or is struggling; the counts behind it are on Work › Analysis.
     const said=analysisVerdictSaid(d&&d.analysis);
     if(said&&(d.analysis.health.verdict==="dead"||d.analysis.health.verdict==="degraded"))items.push({key:"attn:analysis-health",tone:said[0]==="bad"?"bad":"warn",t:said[1],s:said[2],acts:`<button onclick="activityShowWork('analysis','all')">Open Analysis</button>`});
-    if(o.overdue_manual)items.push({key:"attn:manual",tone:"warn",t:`${actPlural(o.overdue_manual,"manual library job")} waiting more than 5 minutes`,s:"A request you made has not started. Check the node that should run it and its source readers.",acts:`<button onclick="activityShowWork('library','queued')">Show them</button>`});
+    if(o.overdue_manual)items.push({key:"attn:manual",tone:"warn",t:`${actPlural(o.overdue_manual,"manual library job")} waiting more than 5 minutes`,s:`A request you made has not started. Check ${activityClustered(d)?"the node that should run it":"this server"} and its source readers.`,acts:`<button onclick="activityShowWork('library','queued')">Show them</button>`});
   }
   for(const row of (ACTIVITY_DVR.rows||[])){const p=dvrRowPresentation(row);if(p.tone==="warning")items.push({key:"attn:rec:"+(row.recording_id||row.id),tone:"warn",t:`Recording “${row.title}” is ${p.label.toLowerCase()}`,s:p.detail||"",acts:`<button onclick='activityOpenRow("rec:${esc(row.recording_id||row.id)}")'>Open recording</button>`});}
   for(const raw of (ACTIVITY_DVR.attention||[])){const r=raw.recording||raw;items.push({key:"attn:recdone:"+r.id,tone:"warn",t:`Recording “${r.title}” ${dvrSavedLabel(r).toLowerCase()}`,s:r.state_reason||"",acts:`<a class="act-btn" href="#/recordings/attention">Review</a>`});}
+  // Unknown is said, never shown as "no leases": when the server's own answer
+  // carries no lease observation (the store could not be read), source
+  // capacity is unknown, as the old page said. Judged from the answer alone,
+  // never from this browser's clock.
+  if(admin&&activitySourceUnreported(d))items.push({key:"attn:leases-unknown",tone:"warn",t:"Source capacity unknown",s:"The server could not read reader leases from the store, so leases that were not collected cannot be checked.",acts:""});
   if(admin){const holders=activitySourceRecovery(d);if(holders&&holders.length)items.push({key:"attn:leases",tone:"warn",t:`${actPlural(holders.length,"source lease")} not collected`,s:"They expired more than three minutes ago and stopped counting against source capacity, but the store sweep that deletes them is not running.",
     acts:`<button aria-expanded="${activityIsOpen("attn:leases")}" onclick="activityToggle('attn:leases')">${activityIsOpen("attn:leases")?"Hide them":"Show them"}</button>`,det:()=>activityLeasesHtml(d,holders)});}
   for(const sc of activityNodeWork(d,"scans").filter(sc=>sc.status?.running&&sc.status?.phase==="queued"&&sc.status?.error))
@@ -280,7 +291,8 @@ function activityLeasesHtml(d,holders){
   const a=d.analysis||{},roots=a.source_capacity&&a.source_capacity.roots||[],at=a.now_ms;
   const rows=holders.map(h=>[h.origin_job_kind&&h.work_id?`<a href="#/activity" onclick='activityOpenJob(${esc(JSON.stringify(String(h.work_id)))});return false'>${esc(String(h.origin_job_kind).replace(/_/g," "))}</a>`:esc(String(h.kind||"source read").replace(/_/g," ")),
     esc(h.origin_job_state?String(h.origin_job_state).replace(/_/g," "):"no job"),esc(analysisSourceResourceLabel(h.resource_key,roots)),esc(activityNodeName(h.origin_node_id)||"—"),esc(`${actSpan(at-h.lease_expires_at_ms)} ago`)]);
-  return actBox(actSection("Uncollected leases",actPlural(rows.length,"lease"),[["Work","22%"],["Job state","14%"],["Reads","34%"],["Node","14%"],["Lapsed","16%","mono"]],rows,"")
+  const [head,cells]=activityClustered(d)?[[["Work","22%"],["Job state","14%"],["Reads","34%"],["Node","14%"],["Lapsed","16%","mono"]],rows]:actOmitColumn([["Work","22%"],["Job state","14%"],["Reads","34%"],["Node","14%"],["Lapsed","16%","mono"]],rows,3);
+  return actBox(actSection("Uncollected leases",actPlural(rows.length,"lease"),head,cells,"")
     +actFoot("Nothing waits on them. They stay in the store until its sweep runs again.",""));
 }
 

@@ -62,10 +62,10 @@ class DvHelperOwnershipTests(unittest.TestCase):
         # A context copy: no --from, so the helper sources are this checkout's.
         self.assertIn("COPY tools/dv_processing /build-inputs/dv_processing", helpers)
         build = [line for line in helpers if line.startswith("RUN ")]
-        # The bundle build, then the active-area, libdovi unknown-level,
-        # scanner segment-endpoint, refit pairing-exit and base-renderer
-        # controls.
-        self.assertEqual(len(build), 6)
+        # The bundle build, then the active-area, closed-form golden,
+        # libdovi unknown-level, scanner segment-endpoint, refit pairing-exit
+        # and base-renderer controls.
+        self.assertEqual(len(build), 7)
         pairing = next(line for line in build if "test_refit_pairing_exit.py" in line)
         self.assertIn("LD_LIBRARY_PATH=/opt/dv-bundle/lib", pairing)
         self.assertIn("--helper /opt/dv-bundle/bin/segment_decode_render", pairing)
@@ -172,6 +172,31 @@ class DvHelperOwnershipTests(unittest.TestCase):
             self.assertIn(f"  RUN({case});", source)
             self.assertIn(case, wrapper)
         self.assertIn("test_l5_cm29_crop_domain_excludes_adversarial_bars", cases)
+
+    def test_application_build_runs_the_dv_dm_golden_control(self):
+        """test_dv_dm pins the closed-form model's outputs. Outside the image
+        build nothing ran it, so two model changes (3185bac989, db36550fe3)
+        moved its goldens unseen; the image build now fails instead."""
+        helpers = instructions(stage(DOCKERFILE.read_text(encoding="utf-8"), "dv-processing-helpers"))
+        control = [line for line in helpers if "test_dv_dm" in line]
+        self.assertEqual(len(control), 1)
+        run = control[0]
+        self.assertTrue(run.startswith("RUN "))
+        self.assertGreater(helpers.index(run), helpers.index(
+            next(line for line in helpers if "build-bundle.sh /opt/dv-dependencies" in line)))
+        self.assertIn("-Wall -Wextra -Werror", run)
+        self.assertIn("/build-inputs/dv_processing/controls/test_dv_dm.c /opt/dv-dependencies/lib/libdovi.a", run)
+        self.assertIn("-o /build-inputs/test_dv_dm", run)
+        # Executed last, on the committed tags: its status is the step's.
+        self.assertTrue(run.rstrip().endswith(
+            "/build-inputs/test_dv_dm /build-inputs/dv_processing/controls/tags"))
+        self.assertNotIn("NDEBUG", run)
+        self.assertNotIn("||", run)
+        self.assertNotIn(";", run)
+        # The goldens fail the control at the tolerance they were pinned with.
+        source = (ROOT / "tools/dv_processing/controls/test_dv_dm.c").read_text(encoding="utf-8")
+        self.assertIn("if (fabs(got[c] - golden[k].g[c]) > 2e-6) bad = 1;", source)
+        self.assertIn('if (bad) { fprintf(stderr, "golden values moved\\n"); return 1; }', source)
 
     def test_application_build_runs_the_scanner_segment_endpoint_controls(self):
         helpers = instructions(stage(DOCKERFILE.read_text(encoding="utf-8"), "dv-processing-helpers"))
@@ -379,7 +404,7 @@ class DvHelperOwnershipTests(unittest.TestCase):
             media = (root / "docker/Dockerfile.media-runtime").read_text(encoding="utf-8")
             for old, new in (("ARG DEBIAN_SNAPSHOT=20260928T000000Z\nARG TARGETARCH\nARG PLURX_DV_BUILD_JOBS",
                               "ARG DEBIAN_SNAPSHOT=20261001T000000Z\nARG TARGETARCH\nARG PLURX_DV_BUILD_JOBS"),
-                             ("libvulkan-dev glslang-dev", "libvulkan-dev libfoo-dev glslang-dev"),
+                             ("cmake libvulkan-dev", "cmake libvulkan-dev libfoo-dev"),
                              ("AS dv-processing-dependencies\n", "AS dv-processing-dependencies\nARG EXTRA=1\n")):
                 self.assertEqual(media.count(old), 1, old)
                 (root / "docker/Dockerfile.media-runtime").write_text(media.replace(old, new), encoding="utf-8")
@@ -403,6 +428,27 @@ class DvHelperOwnershipTests(unittest.TestCase):
             pins[0][1], media_runtime.UNPUBLISHED,
             "the DV build dependencies are not published yet: run the publish media runtime workflow, "
             "copy the DV-Build-Dependencies index public and run scripts/media-runtime pin-dv-dependencies")
+
+    def test_libplacebo_links_the_pinned_shader_compiler(self):
+        # glslang older than 15.1 maps a Vulkan 1.4 target to SPIR-V 1.0 rules,
+        # so its optimizer rejects every shader and libplacebo silently ships
+        # unoptimized SPIR-V. The compiler is built from pinned sources only.
+        dependencies = instructions(stage(MEDIA_DOCKERFILE.read_text(encoding="utf-8"),
+                                          "dv-processing-dependencies"))
+        self.assertFalse([line for line in dependencies if re.search(r"\bglslang", line)],
+                         "the dependency stage must not install a distribution glslang")
+        fetcher = runpy.run_path(str(ROOT / "tools/dv_processing/fetch_renderer_sources.py"))
+        sources = {source["component"]: source for source in fetcher["SOURCES"]}
+        self.assertEqual(sources["glslang"]["revision"], "16.6.0")
+        for name in ("glslang", "SPIRV-Tools", "SPIRV-Headers"):
+            self.assertRegex(sources[name]["sha256"], r"^[0-9a-f]{64}$", name)
+        build = (ROOT / "tools/dv_processing/build-dependencies.sh").read_text(encoding="utf-8")
+        self.assertIn("-DENABLE_OPT=ON", build)
+        self.assertIn("-Dglslang=enabled", build)
+        self.assertIn("-Dprefer_static=true", build)
+        guard = 'grep -q "$root/glslang/lib/libSPIRV-Tools-opt.a" "$root/placebo-build/build.ninja"'
+        self.assertIn(guard, build)
+        self.assertLess(build.index("meson install -C \"$root/placebo-build\""), build.index(guard))
 
 
 if __name__ == "__main__":

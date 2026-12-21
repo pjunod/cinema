@@ -1219,6 +1219,7 @@ async fn active_durable_route_without_local_worker_maps_to_owner_transition() {
         prior_kbps: None,
         delivered_dynamic_range: Some("sdr".to_owned()),
         delivered_dolby_vision_profile: None,
+        delivered_hdr10plus: None,
         control: crate::playback_control::ControlBootstrap::new(
             &session_id,
             &generation,
@@ -2231,6 +2232,7 @@ async fn a_switch_releases_the_drain_through_the_relay_and_only_when_accepted() 
         prior_kbps: None,
         delivered_dynamic_range: Some("sdr".to_owned()),
         delivered_dolby_vision_profile: None,
+        delivered_hdr10plus: None,
         control: crate::playback_control::ControlBootstrap::new(
             &session_id,
             &generation,
@@ -2516,6 +2518,7 @@ async fn terminal_control_cancellation_and_reaper_preserve_one_durable_reply() {
         prior_kbps: None,
         delivered_dynamic_range: Some("sdr".to_owned()),
         delivered_dolby_vision_profile: None,
+        delivered_hdr10plus: None,
         control: crate::playback_control::ControlBootstrap::new(
             &session_id,
             &generation,
@@ -2812,6 +2815,7 @@ async fn settled_rolling_and_vod_routes_replay_the_durable_terminal_ack() {
             prior_kbps: None,
             delivered_dynamic_range: Some("sdr".to_owned()),
             delivered_dolby_vision_profile: None,
+            delivered_hdr10plus: None,
             control: crate::playback_control::ControlBootstrap::new(
                 &session_id,
                 &generation,
@@ -3624,6 +3628,30 @@ fn effective_processing_report_is_omitted_and_cannot_be_restored_from_wire() {
     assert!(
         retained.effective_processing.is_none(),
         "durable JSON cannot grant current authority"
+    );
+}
+
+#[test]
+fn delivered_hdr10plus_survives_the_persisted_response_and_older_json_has_no_answer() {
+    use plurx_core::playback::hdr10plus_rows::Hdr10PlusDelivered;
+    let mut wire = serde_json::json!({
+        "session_id": "00000000-0000-0000-0000-000000000001",
+        "playlist_url": "/api/v1/hls/test/master.m3u8", "duration_ms": null,
+        "start_seconds": 0.0, "height": 2160, "encoder": "copy", "vod": false,
+        "ladder": [], "prior_kbps": null, "delivered_dynamic_range": "hdr10"
+    });
+    let old: StartResponse = serde_json::from_value(wire.clone()).expect("older response");
+    assert_eq!(old.delivered_hdr10plus, None, "absent is no answer");
+    wire["delivered_hdr10plus"] = serde_json::json!("copied");
+    let replayed: StartResponse = serde_json::from_value(wire).expect("persisted response");
+    assert_eq!(
+        replayed.delivered_hdr10plus,
+        Some(Hdr10PlusDelivered::Copied),
+        "a durable replay answers what the create answered"
+    );
+    assert_eq!(
+        serde_json::to_value(&replayed).expect("serialize")["delivered_hdr10plus"],
+        serde_json::json!("copied")
     );
 }
 

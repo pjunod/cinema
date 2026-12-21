@@ -6,16 +6,12 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Headphones
@@ -48,23 +44,34 @@ internal enum class NightOption { Listen, Bedside }
 
 /**
  * Which extra options the overlay and cover transports show. Listen on any
- * foldable; the moon on a cover-sized window while the phone is not propped
- * (propped, the labelled Bedside offer stands in for it). A dock has no room
- * for either: there they are in the Settings panel.
+ * foldable; Bedside on a cover-sized window, propped or not. A cover window's
+ * transport is where both live: docked it never hides, so anything drawn over
+ * the picture instead would never go away. A dock has no room for either:
+ * there they are in the Settings panel.
  */
-internal fun nightOptions(hinge: Boolean, coverWindow: Boolean, propped: Boolean, docked: Boolean): List<NightOption> = buildList {
+internal fun nightOptions(hinge: Boolean, coverWindow: Boolean, docked: Boolean): List<NightOption> = buildList {
     if (!hinge || docked) return@buildList
     add(NightOption.Listen)
-    if (coverWindow && !propped) add(NightOption.Bedside)
+    if (coverWindow) add(NightOption.Bedside)
 }
 
-internal fun nightPlayerOptions(options: List<NightOption>): List<PlayerOption> = options.map { option ->
+/**
+ * The options as transport buttons. Bedside chosen while the phone stands
+ * propped like a tent is remembered, so later tents open the view by
+ * themselves; chosen unpropped it touches nothing.
+ */
+internal fun nightPlayerOptions(
+    options: List<NightOption>,
+    propped: Boolean,
+    onRememberBedside: (Boolean) -> Unit,
+): List<PlayerOption> = options.map { option ->
     when (option) {
         NightOption.Listen -> PlayerOption(Icons.Filled.Headphones, "Listen with the picture off", "Listen") {
             PlaybackCarry.listen = ListenReason.Asked
         }
         NightOption.Bedside -> PlayerOption(Icons.Filled.Bedtime, "Bedside view", "Bedside") {
             PlaybackCarry.bedside = BedsideReason.Manual
+            if (propped) onRememberBedside(true)
         }
     }
 }
@@ -136,15 +143,14 @@ internal class NightPlayback(
 )
 
 /**
- * The listening view, the bedside view, the propped offer, the timer's
- * choices and its offer of more time, over the player's surface.
+ * The listening view, the bedside view, the timer's choices and its offer of
+ * more time, over the player's surface.
  */
 @Composable
 internal fun PlayerNightLayer(
     night: FoldNight,
     coverWindow: Boolean,
     playback: NightPlayback,
-    transportShown: Boolean,
     onRememberBedside: (Boolean) -> Unit,
 ) {
     var timerOpen by remember { mutableStateOf(false) }
@@ -189,17 +195,6 @@ internal fun PlayerNightLayer(
                 onRememberBedside(false)
             },
         )
-        night.propped && transportShown -> Box(Modifier.fillMaxSize()) {
-            BedsideOffer(
-                onClick = {
-                    PlaybackCarry.bedside = BedsideReason.Manual
-                    onRememberBedside(true)
-                },
-                modifier = Modifier.align(Alignment.TopEnd)
-                    .windowInsetsPadding(stageInsets.only(WindowInsetsSides.Top + WindowInsetsSides.End))
-                    .padding(top = 12.dp, end = 12.dp),
-            )
-        }
     }
     if (timerOpen) {
         SleepTimerPanel(playback.item, onDismiss = { timerOpen = false }) { choice ->
@@ -243,36 +238,67 @@ private fun rememberNightNow(ticking: Boolean): Long {
 
 /**
  * The cover transport's buttons with the foldable's options at either end:
- * the moon before them, Listen after. The row of options beside the title has
- * no room for them at a cover screen's width.
+ * Bedside before them, Listen after, each its icon over its word like every
+ * docked option ([DockOption]). The row of options beside the title has no
+ * room for them at a cover screen's width. Each option takes what the row
+ * leaves beside the buttons, from [NightOptionWidth] down to a 48 dp target
+ * ([nightOptionSlot]), so neither is ever squeezed out on a narrow cover.
+ * Where even 48 dp each would not leave room for all five buttons (a row
+ * under 376 dp across, as on an upright cover), the buttons leave out their
+ * ±30 s skips ([transportCompact]); without options the row does that only
+ * once the five buttons alone no longer fit.
  */
 @Composable
-internal fun ButtonsBetween(options: List<PlayerOption>, buttons: @Composable () -> Unit) {
-    if (options.isEmpty()) {
-        buttons()
-        return
-    }
+internal fun ButtonsBetween(options: List<PlayerOption>, buttons: @Composable (compact: Boolean) -> Unit) {
     val start = options.firstOrNull { it.label == "Bedside" }
     val end = options.firstOrNull { it.label == "Listen" }
-    androidx.compose.foundation.layout.Row(
-        Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        NightOptionButton(start)
-        androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
-        buttons()
-        androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
-        NightOptionButton(end)
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        if (options.isEmpty()) {
+            buttons(transportCompact(maxWidth, sides = 0))
+            return@BoxWithConstraints
+        }
+        val compact = transportCompact(maxWidth, sides = 2)
+        val slot = nightOptionSlot(maxWidth, compact)
+        androidx.compose.foundation.layout.Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            NightOptionButton(start, slot)
+            androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
+            buttons(compact)
+            androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
+            NightOptionButton(end, slot)
+        }
     }
 }
 
+/** Each option's width in a buttons row [width] wide: what the buttons leave, 48 to 64 dp. */
+internal fun nightOptionSlot(
+    width: androidx.compose.ui.unit.Dp,
+    compact: Boolean = transportCompact(width, sides = 2),
+): androidx.compose.ui.unit.Dp =
+    ((width - transportButtonsWidth(1f, compact)) / 2).coerceIn(DockTarget, NightOptionWidth)
+
+/** Wide enough for "Bedside" under its icon at the label's size. */
+internal val NightOptionWidth = 64.dp
+
 @Composable
-private fun NightOptionButton(option: PlayerOption?) {
+private fun NightOptionButton(option: PlayerOption?, width: androidx.compose.ui.unit.Dp) {
     if (option == null) {
-        androidx.compose.foundation.layout.Spacer(Modifier.size(48.dp))
+        androidx.compose.foundation.layout.Spacer(Modifier.size(width, DockTarget))
         return
     }
-    tv.plurx.app.ui.components.TvIconButton(onClick = option.onClick, modifier = option.modifier.size(48.dp)) {
-        androidx.compose.material3.Icon(option.icon, contentDescription = option.description, tint = tv.plurx.app.ui.theme.VideoChrome.text)
+    // The cover strip has a fixed height (CoverTransportHeight): past this
+    // scale the word under the icon would be cut off, so it stops growing.
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    androidx.compose.runtime.CompositionLocalProvider(
+        androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(
+            density.density, density.fontScale.coerceAtMost(NightLabelMaxFontScale),
+        ),
+    ) {
+        DockOption(option, Modifier.width(width))
     }
 }
+
+/** The largest text scale at which a night option's word fits under its icon in the cover strip. */
+internal const val NightLabelMaxFontScale = 1.25f

@@ -1,0 +1,8 @@
+# A rolling HLS response may use the requested seek as its numeric origin.
+[[fixes]]
+id = "apple.caption-hint-requires-proved-origin"
+commits = ["3e285e4227ff3291cbd3653228a136f536d4b5fe"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "func sessionMediaOriginIsExact(_ hls: HlsStart) -> Bool"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testHlsMediaOriginPrefersTheActualKeyframeAndFallsBackCompatibly()"

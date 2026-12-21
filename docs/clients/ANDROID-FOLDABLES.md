@@ -313,6 +313,10 @@ rendered one at a time under the existing render lock with the same bitmap
 bounds, and travel with the spread they were rendered for
 (`RenderedSpread`): while a page turn renders, the old bitmaps are never drawn
 under the new spread's layout or label. Without a hinge the reader is unchanged.
+`PdfSpreadPinchTest` pinches the real spread with a finger on each side of the
+hinge: both pages zoom together, zoom stops at 4x and returns to the whole
+spread at 1x, a zoomed spread pans with the fingers as far as its edge, and
+the next spread starts unzoomed.
 
 ## 7. The TV remote on a cover screen
 
@@ -448,19 +452,32 @@ leaves 25 to 160. A device without the sensor, or one that reports nothing,
 is never propped; the manual doors below still work.
 
 **The first tent is an offer, not a takeover.** Propped, the ordinary cover
-player stays and shows a labelled "Bedside" control (the moon and the word)
-in the picture's corner. Tapping it, or choosing a sleep timer on the cover
+player stays; its transport's Bedside control (the moon over the word) is the
+offer. Tapping it while propped, or choosing a sleep timer on the cover
 screen, opens the bedside view and remembers that (`bedsideOnTent`, off by
 default), so later tents open it by themselves; leaving the tent ends a view
 the tent opened (`bedsideAfterPosture`). Watch (or Back) leaves the view and
 clears the memory, so a viewer who watches films in tent mode is not dimmed
-every time. Unpropped, the moon in the cover transport opens the view
-without touching the memory. Opening the phone leaves it.
+every time. Unpropped, the same control opens the view without touching the
+memory. Opening the phone leaves it.
 
-The cover transport has no room beside the title for more options, so the
-moon and Listen sit at either end of its buttons row (`ButtonsBetween`),
-only on a device with a hinge; a docked transport (408 dp clamshell dock: at
-most seven 48 dp options) gets neither, and has both in its Settings panel.
+Nothing about the offer is drawn over the picture. The cover stage docks its
+transport, which never hides, so a control in the picture's corner would stay
+on the picture for as long as the phone stood propped.
+
+The cover transport has no room beside the title for more options, so
+Bedside and Listen sit at either end of its buttons row (`ButtonsBetween`),
+each its icon over its word like every docked option (`DockOption`), only
+on a device with a hinge. Each takes what the buttons leave, from 64 dp down
+to its 48 dp target (`nightOptionSlot`), so a cover down to 408 dp keeps both
+whole beside all five buttons, and its word stops growing at 1.25x text so the
+fixed strip never cuts it off. A narrower cover (an upright one, about 393 dp)
+has no room for five buttons and two 48 dp options, so the buttons leave out
+their ±30 s skips (`transportCompact`) and keep ±10 s and play at full size:
+shrinking every target or wrapping the row onto the picture would cost more.
+Focus sent to a left-out skip lands on the ±10 s one beside it. A docked transport (408 dp clamshell
+dock: at most seven 48 dp options) gets neither, and has both in its
+Settings panel.
 
 ## 10. Close it and keep listening
 

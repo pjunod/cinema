@@ -864,8 +864,13 @@ def verify_identity(api, raw, expected_digest, binding, candidate, attachment_id
         else:
             r.require(candidate == binding['head_sha'], 'Post-merge evidence source is neither parent nor landing')
     else:
+        # An effort promotion's live main may have moved past the bound base
+        # during the run; qualification proves main still contains it (the
+        # caller's `main_may_move` binding). An ordinary PR's base stays exact.
+        from validation.qualification import promotion_ref
+
         r.require(candidate == binding['head_sha'] and pull['state'] == 'open' and pull.get('merged') is False
-                  and pull['base']['sha'] == binding['base_sha'],
+                  and (pull['base']['sha'] == binding['base_sha'] or promotion_ref(binding['head_ref'])),
                   'Retention live promotion identity mismatch')
     r.require(pull['head']['repo']['id'] == repository == pull['base']['repo']['id']
               and pull['head']['sha'] == binding['head_sha']

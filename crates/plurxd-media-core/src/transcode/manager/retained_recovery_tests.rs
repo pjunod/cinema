@@ -608,6 +608,25 @@ fn cached_recovery_purpose_requires_downward_auto_identity_grade_and_decoder() {
     assert!(!prepared_cached_recovery_recipe_matches(
         &incumbent, &changed
     ));
+    // Create stamps its own revision while control numbers decoder
+    // observations independently; only the constraints decide.
+    changed = automatic.clone();
+    changed.decoder_caps.as_mut().expect("decoder").revision = 5;
+    assert!(
+        prepared_cached_recovery_recipe_matches(&incumbent, &changed),
+        "a revision from another numbering domain is the same decoder"
+    );
+    changed = automatic.clone();
+    changed
+        .decoder_caps
+        .as_mut()
+        .expect("decoder")
+        .video
+        .clear();
+    assert!(
+        !prepared_cached_recovery_recipe_matches(&incumbent, &changed),
+        "changed decoder constraints are a different decoder"
+    );
     changed = automatic.clone();
     changed
         .candidate_catalog

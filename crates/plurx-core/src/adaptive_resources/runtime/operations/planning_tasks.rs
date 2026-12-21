@@ -1193,7 +1193,19 @@ impl NodeResourceRuntime {
         // other original task. Join any retained handles above, but never
         // turn partial completion into a successful planning report.
         if task.unknown {
-            return Err(hold_error.unwrap_or(OperationError::State));
+            // A probe whose image was refused (a dynamically linked FFprobe,
+            // say) is this node's media tools refusing the plan, not an unknown
+            // runtime state. Only that refusal is typed: an I/O fault while
+            // identifying the probe may be transient and stays `State`. The
+            // native owners above stay retained for cleanup either way.
+            return Err(hold_error.unwrap_or_else(|| {
+                match task.probe_failure.as_ref().map(|failure| &failure.error) {
+                    Some(error @ crate::process::fixed_probe::DecodeFactError::ProbeImage(_)) => {
+                        OperationError::Planning(error.clone())
+                    }
+                    _ => OperationError::State,
+                }
+            }));
         }
         if task.engine_prelaunch_close.is_some() {
             // A positively closed probe alone cannot publish a planning report.

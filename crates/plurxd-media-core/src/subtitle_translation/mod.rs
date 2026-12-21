@@ -1,5 +1,6 @@
 //! Progressive foreign-speech translation over durable source and core fences.
 pub mod config;
+pub mod cue_lease;
 pub mod manager;
 pub mod profile;
 mod promotion;
@@ -7,6 +8,7 @@ mod read_attestation;
 pub(crate) use read_attestation::ReadPreparationSlot;
 pub mod runtime;
 pub mod sweep;
+pub mod ttfc;
 
 use crate::{api_error::ApiError, subtitle_models::artifacts};
 use plurx_core::{
@@ -41,6 +43,10 @@ pub struct Runtime {
     adopted: std::sync::Mutex<VecDeque<Adopted>>,
     reads: Arc<read_attestation::ReadAttestations>,
     pub wake: Notify,
+    /// Time to first cue of this boot's viewer work, audio and text.
+    pub ttfc: ttfc::Ttfc,
+    /// Cue read leases this node holds, reused across a viewer's polls.
+    pub cue_leases: cue_lease::CueLeases,
     operation_cursor: RwLock<Option<String>>,
     candidate_cursor: RwLock<Option<plurx_core::store::background_jobs::CandidateCursor>>,
     turn: std::sync::atomic::AtomicUsize,
@@ -63,6 +69,8 @@ impl Runtime {
             turn: std::sync::atomic::AtomicUsize::new(0),
             maintenance_at: std::sync::atomic::AtomicI64::new(0),
             wake: Notify::new(),
+            ttfc: ttfc::Ttfc::default(),
+            cue_leases: cue_lease::CueLeases::default(),
         }
     }
     fn paused(&self) -> std::sync::MutexGuard<'_, VecDeque<runtime::PausedVerification>> {

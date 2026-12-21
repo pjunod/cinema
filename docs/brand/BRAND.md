@@ -98,8 +98,8 @@ accessibility labels prioritize clarity over character.
 ## Assets — masters first, generated exports second
 
 Each repository owns its product icon master and generated export set under
-`brand/`. The `icon-master.svg` file is the canonical geometry. Lockup SVGs are
-self-contained and are the canonical typography. PNGs in `brand/export/` and
+`docs/brand/`. The `icon-master.svg` file is the canonical geometry. Lockup SVGs are
+self-contained and are the canonical typography. PNGs in `docs/brand/export/` and
 platform asset folders are generated outputs.
 
 Before release, verify the three icons together at 16, 32, 64, 180, 512, and

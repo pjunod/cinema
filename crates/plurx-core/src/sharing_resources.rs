@@ -64,13 +64,24 @@ pub enum SharingFileResourceKind {
     Start,
     Direct,
     Progressive,
-    Subtitle { index: u16 },
-    SubtitleManifest { index: u16 },
-    SubtitleObject { index: u16 },
-    ChapterThumbnail { index: u16 },
+    Subtitle {
+        index: u16,
+    },
+    SubtitleManifest {
+        index: u16,
+    },
+    SubtitleObject {
+        index: u16,
+    },
+    ChapterThumbnail {
+        index: u16,
+    },
     Captions,
     CaptionManifest,
     CaptionSegment,
+    /// The Dolby Vision Level 5 active-area timeline
+    /// (`docs/clients/DV-LEVEL5-CAPTION-HINT.md` §4).
+    DvActiveArea,
 }
 
 /// A file-relative suffix only. Authentication, exact file/revision membership
@@ -132,6 +143,7 @@ impl SharingFileResource {
             ["chapters", chapter, "thumb"] => SharingFileResourceKind::ChapterThumbnail {
                 index: index(chapter)?,
             },
+            ["dv", "active-area.json"] => SharingFileResourceKind::DvActiveArea,
             _ => return Err(SharingResourceUnsupported),
         };
         match kind {
@@ -734,6 +746,29 @@ mod tests {
             SharingFileResource::parse(&object.replace(&"a".repeat(64), &"A".repeat(64))).is_err()
         );
     }
+
+    /// The active-area timeline is one closed suffix beside the overlay
+    /// manifest: no index, no query, no other spelling.
+    #[test]
+    fn the_dv_active_area_suffix_is_closed() {
+        let resource = SharingFileResource::parse("dv/active-area.json").expect("timeline suffix");
+        assert_eq!(resource.kind(), SharingFileResourceKind::DvActiveArea);
+        assert_eq!(resource.as_str(), "dv/active-area.json");
+        for suffix in [
+            "dv/active-area.json?generation=a",
+            "dv/active-area.json?",
+            "dv/active-area",
+            "dv/active_area.json",
+            "dv/0/active-area.json",
+            "dv/active-area.json/extra",
+            "DV/active-area.json",
+            "dv//active-area.json",
+            "dv/../dv/active-area.json",
+            "dv",
+        ] {
+            assert!(SharingFileResource::parse(suffix).is_err(), "{suffix}");
+        }
+    }
     #[test]
     fn sharing_hls_resources_refuse_proxy_and_query_escapes() {
         for uri in [
@@ -947,7 +982,8 @@ mod tests {
                 | SharingFileResourceKind::ChapterThumbnail { .. }
                 | SharingFileResourceKind::Captions
                 | SharingFileResourceKind::CaptionManifest
-                | SharingFileResourceKind::CaptionSegment => "asset",
+                | SharingFileResourceKind::CaptionSegment
+                | SharingFileResourceKind::DvActiveArea => "asset",
             };
             assert_eq!(row["b"], route, "{suffix:?}");
         }
