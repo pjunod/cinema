@@ -1,12 +1,12 @@
 # Dolby Vision Level 5 as a caption placement hint on Apple
 
-**Status:** open — building and qualifying. The levels pass (S1, #2730), active-area endpoint and sharing
-mirror (S2, #2775), and source-clock origin correction (#2776) are on main.
-This slice adds the Apple consumer (S3). The Profile 8.1 fixtures are ready
-for S4 qualification on real decoded Dolby Vision frames with E-9DF17D04C0.
-P69 (E-ABBC02BC14) follows the P55 Apple caption placement in #2552. The
-slices in §7 give the build order. Section 9 records the adversarial reviews
-and their resolutions.
+**Status:** built and qualified on iPhone Air. The levels pass (S1, #2730),
+active-area endpoint and sharing mirror (S2, #2775), and source-clock origin
+correction (#2776) preceded the Apple consumer (S3, #2778). S4 checked the
+Profile 8.1 frame transitions, detector fallback, and distrust across a seek
+on real decoded Dolby Vision frames. P69 (E-ABBC02BC14) follows P55 Apple
+caption placement in #2552. Section 9 records the adversarial reviews and
+their resolutions.
 
 ## 1. Problem
 
@@ -331,8 +331,8 @@ frame-synchronous, not driven by display ticks.
 The caption monitor requests uncompressed video-output formats supported by
 its luma reader, including 10-bit YCbCr with wide color allowed. AVFoundation
 can otherwise deliver lossless-compressed Dolby Vision buffers that the CPU
-probe cannot sample. The analysis output is attached only while local
-generated captions are shown. The player layer keeps its own rendering path.
+probe cannot sample. The analysis output is attached while the device
+renders generated captions. The player layer keeps its own rendering path.
 
 The hint starts unconfirmed for each item and each (file, generation), and
 no hint animations are installed. A rebind of the same item to the same
