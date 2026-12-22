@@ -44,6 +44,7 @@ use plurx_core::metadata::genres::GenreBackfillReport;
 use plurx_core::metadata::local::LocalArtReport;
 use plurx_core::metadata::{self, AniListClient, EnrichReport, TmdbClient};
 use plurx_core::scan::{self, PlacedFile, ScanProgress, ScanReport, TargetError, TargetedScan};
+use plurx_core::store::fragment_index_fresh::FreshIndexFile;
 use plurx_core::store::{
     cluster_fragment_index_blob_sha256, cluster_fragment_index_generation_key,
     cluster_fragment_index_key, encode_cluster_fragment_index_blob, keys, AnalysisRequest,
@@ -566,11 +567,6 @@ pub struct JobManager {
     /// Without it, more fitting rows than one tick examines would hide every
     /// oversized row behind them forever.
     oversized_copy_drain_cursor: Mutex<Option<String>>,
-    /// Files this node's scans added or changed, oldest first, which its
-    /// fragment-index discovery examines before the round-robin backlog.
-    /// Without it a changed title waited for the cursor to wrap the whole
-    /// library — about 56 hours behind 900 files (lab N4, 2026-10-11).
-    fresh_index_files: std::sync::Mutex<std::collections::VecDeque<i64>>,
     /// Process-local discovery count shown in the Developer backfill item.
     subtitle_backfill_enqueued_process: AtomicU64,
     /// A genre-backfill pass is running. Same reasoning as `producing`: the
@@ -1118,9 +1114,9 @@ struct ArtworkSweepResult {
 /// Ceiling on one indexing pass. Small so a backfill shares the node with
 /// foreground playback instead of trying to drain the whole library at once.
 const INDEX_MAX_PER_PASS: usize = 4;
-/// Files one pass will even look at. An already-indexed library attempts
-/// nothing, so without this the pass would query every file every minute for
-/// the life of the server.
+/// Files one pass will even look at. Gone and non-copy-capable files cost no
+/// attempt, so without this a library of them would be queried whole every
+/// pass for the life of the server.
 const INDEX_MAX_EXAMINED_PER_PASS: usize = 200;
 /// Stop *starting* new files after this much wall time. A file already in
 /// flight owns its independently bounded budget below.
@@ -1236,29 +1232,70 @@ fn measured_index_budget_secs(
     )
 }
 
-/// The discovery order: files this node's scans added or changed, oldest
-/// first, then `ordered` (the round-robin backlog from the cursor). Only
-/// files still in a library are returned, each once; the flag marks the
-/// backlog entries, the only ones that advance the cursor.
-fn fresh_first(ordered: Vec<(i64, PathBuf)>, fresh: &[i64]) -> Vec<(i64, PathBuf, bool)> {
-    let wanted: HashSet<i64> = fresh.iter().copied().collect();
+/// One file's discovery: what [`JobManager::discover_file_index_work`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileIndexDiscovery {
+    /// Gone, or not copy-capable: costs no share of [`INDEX_MAX_PER_PASS`].
+    NotCopyable,
+    /// Copy-capable with every identity indexed. Counts toward
+    /// [`INDEX_MAX_PER_PASS`] as it always has: the rate is the owner's
+    /// call (docs/streaming/QUEUE-REPAIR-VERIFICATION-PROMPT.md §7).
+    Indexed,
+    /// It lacked its census or an identity, and the queue now holds a
+    /// request for each; `new` of them were not already queued.
+    Requested { new: usize },
+    /// A read or a queue write failed. Counts toward the pass; the backlog
+    /// walk looks again.
+    Retry,
+    /// The shared queue refused for capacity: end the pass.
+    QueueFull,
+}
+
+/// The shared queue turned a background request away for capacity.
+fn queue_refused(error: &plurx_core::error::StoreError) -> bool {
+    use plurx_core::error::{AnalysisAdmissionRefusal, StoreError};
+    matches!(
+        error,
+        StoreError::AnalysisAdmission(
+            AnalysisAdmissionRefusal::QueueFull | AnalysisAdmissionRefusal::BacklogFull
+        )
+    )
+}
+
+/// One file for a discovery pass: its id, its path, and the fresh row to
+/// settle once examined (`None` for a round-robin backlog entry).
+type DiscoveryEntry = (i64, PathBuf, Option<FreshIndexFile>);
+
+/// The discovery order: the files a scan published that discovery has not
+/// examined since (any node's scan, oldest first), then `ordered` (the
+/// round-robin backlog from the cursor). Only files a library still lists are
+/// returned, each once; a fresh entry carries the row to settle, and the
+/// backlog entries (`None`) are the only ones that advance the cursor. Fresh
+/// rows no listing names come back separately.
+fn fresh_first(
+    ordered: Vec<(i64, PathBuf)>,
+    fresh: &[FreshIndexFile],
+) -> (Vec<DiscoveryEntry>, Vec<FreshIndexFile>) {
+    let wanted: HashSet<i64> = fresh.iter().map(|row| row.file_id).collect();
     let mut found = HashMap::new();
     let mut backlog = Vec::new();
     for (file_id, path) in ordered {
         if wanted.contains(&file_id) {
             found.insert(file_id, path);
         } else {
-            backlog.push((file_id, path, true));
+            backlog.push((file_id, path, None));
         }
     }
     let mut paths = Vec::with_capacity(found.len() + backlog.len());
-    for file_id in fresh {
-        if let Some(path) = found.remove(file_id) {
-            paths.push((*file_id, path, false));
+    let mut unlisted = Vec::new();
+    for row in fresh {
+        match found.remove(&row.file_id) {
+            Some(path) => paths.push((row.file_id, path, Some(*row))),
+            None => unlisted.push(*row),
         }
     }
     paths.extend(backlog);
-    paths
+    (paths, unlisted)
 }
 
 fn ordered_index_paths(mut paths: Vec<(i64, PathBuf)>, cursor: Option<i64>) -> Vec<(i64, PathBuf)> {
@@ -2470,7 +2507,6 @@ impl JobManager {
             subtitle_source_sweep_cursor: Mutex::new(None),
             subtitle_sidecar_sweep_cursor: Mutex::new(None),
             oversized_copy_drain_cursor: Mutex::new(None),
-            fresh_index_files: std::sync::Mutex::new(std::collections::VecDeque::new()),
             subtitle_backfill_enqueued_process: AtomicU64::new(0),
             backfilling_genres: std::sync::atomic::AtomicBool::new(false),
             retrying_artwork: std::sync::atomic::AtomicBool::new(false),
@@ -4697,7 +4733,6 @@ impl JobManager {
             )
             .await?,
         );
-        self.note_fresh_index_files(out.items.iter().map(|placed| placed.file_id).collect());
         for request in requests {
             library_work::check_active()?;
             for problem in self.apply_ids(request, &out.items, publisher).await {
@@ -5399,12 +5434,6 @@ impl JobManager {
         .await
         {
             Ok(report) => {
-                self.note_fresh_index_files(std::mem::take(
-                    &mut *progress
-                        .changed_files
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                ));
                 status.last_scan = Some(report);
             }
             Err(e) => {
@@ -8299,36 +8328,6 @@ impl JobManager {
         }
     }
 
-    /// Discovery has examined `file_id`: it no longer goes ahead of the
-    /// backlog.
-    fn settle_fresh_index_file(&self, file_id: i64) {
-        self.fresh_index_files
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|fresh| *fresh != file_id);
-    }
-
-    /// Put the files a scan added or changed ahead of this node's discovery
-    /// backlog.
-    ///
-    /// Bounded: the oldest fall back to the backlog, which is where they
-    /// would have been without this.
-    pub(crate) fn note_fresh_index_files(&self, changed: Vec<i64>) {
-        const FRESH_INDEX_CAP: usize = 4_096;
-        if changed.is_empty() {
-            return;
-        }
-        let mut fresh = self
-            .fresh_index_files
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        fresh.retain(|file_id| !changed.contains(file_id));
-        fresh.extend(changed);
-        while fresh.len() > FRESH_INDEX_CAP {
-            fresh.pop_front();
-        }
-    }
-
     async fn build_fragment_indexes(self: Arc<Self>, transcode: Arc<TranscodeManager>) {
         if self.indexing.swap(true, Ordering::Relaxed) {
             return;
@@ -8597,6 +8596,21 @@ impl JobManager {
                 tracing::warn!(%error, "reconciling local fragment-index blobs");
             }
         }
+        // Replicated, so the files any node's scan published come first on
+        // whichever node holds this slot, and survive a restart. Read before
+        // the libraries are listed: a file published in between is then in
+        // the listing too, never settled below as unlisted unexamined.
+        let fresh = match self
+            .store
+            .fragment_index_fresh(INDEX_MAX_EXAMINED_PER_PASS as i64)
+            .await
+        {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                tracing::warn!(%error, "reading fresh files for cluster fragment indexing");
+                Vec::new()
+            }
+        };
         let libraries = match self.store.list_libraries().await {
             Ok(libraries) => libraries,
             Err(error) => {
@@ -8605,32 +8619,38 @@ impl JobManager {
             }
         };
         let mut paths = Vec::new();
+        let mut listed_every_library = true;
         for library in libraries {
             match self.store.library_file_paths(library.id).await {
                 Ok(library_paths) => paths.extend(library_paths),
-                Err(error) => tracing::warn!(
-                    library = library.id,
-                    %error,
-                    "listing files for cluster fragment indexing"
-                ),
+                Err(error) => {
+                    listed_every_library = false;
+                    tracing::warn!(
+                        library = library.id,
+                        %error,
+                        "listing files for cluster fragment indexing"
+                    );
+                }
             }
         }
         let cursor_key = self.local_job_key(keys::JOB_VOD_INDEX_CURSOR);
         let cursor = self.job_stamp(&cursor_key).await;
-        let fresh: Vec<i64> = self
-            .fresh_index_files
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .copied()
-            .collect();
-        let paths = fresh_first(ordered_cluster_index_paths(paths, cursor, &node_id), &fresh);
+        let (paths, unlisted) =
+            fresh_first(ordered_cluster_index_paths(paths, cursor, &node_id), &fresh);
+        // A fresh row no library lists has nothing to index; with every
+        // listing in hand it would otherwise hold the head of the list.
+        if listed_every_library {
+            for stale in unlisted {
+                self.settle_fresh_index_file(stale).await;
+            }
+        }
         let deadline = std::time::Instant::now() + INDEX_WINDOW;
         let mut attempted = 0_usize;
         let mut enqueued = 0_usize;
         let mut last_examined = None;
+        let mut looked = false;
 
-        for (examined, (file_id, _, backlog)) in paths.into_iter().enumerate() {
+        for (examined, (file_id, _, fresh)) in paths.into_iter().enumerate() {
             if permit_lost.is_cancelled()
                 || attempted >= INDEX_MAX_PER_PASS
                 || examined >= INDEX_MAX_EXAMINED_PER_PASS
@@ -8641,98 +8661,31 @@ impl JobManager {
             if !transcode.pretranscode_worker_idle() {
                 break;
             }
-            self.settle_fresh_index_file(file_id);
-            if backlog {
+            looked = true;
+            let outcome = self.discover_file_index_work(file_id, &transcode).await;
+            if matches!(outcome, FileIndexDiscovery::QueueFull) {
+                // Nothing more can be queued this pass. The file stays where
+                // it is: fresh, or the cursor's next.
+                break;
+            }
+            if fresh.is_none() {
                 last_examined = Some(file_id);
             }
-            let Ok(Some(file)) = self.store.get_file(file_id).await else {
-                continue;
-            };
-            if !crate::copyseg::supports(file.video_codec.as_deref()) {
-                continue;
+            match outcome {
+                FileIndexDiscovery::NotCopyable => {}
+                FileIndexDiscovery::Indexed => attempted += 1,
+                FileIndexDiscovery::Requested { new } => {
+                    attempted += 1;
+                    enqueued += new;
+                }
+                // A fresh file is settled anyway: it falls back to its place
+                // in the backlog, which looks again, rather than holding the
+                // head of the fresh list for every pass it keeps failing.
+                FileIndexDiscovery::Retry => attempted += 1,
+                FileIndexDiscovery::QueueFull => continue,
             }
-            attempted += 1;
-            if matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
-                let Ok(probe) = self.store.get_file_probe_json(file.id).await else {
-                    continue;
-                };
-                if plurx_core::transcode::hevc_census::needs_conclusive_census(
-                    &file,
-                    probe.as_deref(),
-                ) {
-                    match self
-                        .request_file_analysis_for_identity(
-                            file_id,
-                            false,
-                            "fragment_index",
-                            "background",
-                            HEVC_CENSUS_ANALYSIS_IDENTITY,
-                        )
-                        .await
-                    {
-                        Ok((_, false)) => enqueued += 1,
-                        Ok((_, true)) => {}
-                        Err(error) => {
-                            tracing::warn!(file_id, %error, "queueing background HEVC census");
-                        }
-                    }
-                    continue;
-                }
-            }
-            // One request per copy-video identity this file lacks, rather
-            // than one request for whichever identity happened to be first.
-            //
-            // The old shape is why no converting Dolby Vision index exists
-            // anywhere on the fleet: a request resolved the first identity
-            // missing an index, and its row then became the dedup tombstone
-            // that stopped discovery ever asking for the others. A P7 title
-            // got its stripped identity and never its converting one, so
-            // only a play attempt or an admin request could reach it.
-            //
-            // `attempted` still counts files, so the per-pass budget means
-            // what it always meant: this widens what one file asks for, not
-            // how many files a pass walks.
-            let identities = match fragment_index_video_identity_options(
-                self.store.as_ref(),
-                &file,
-                transcode.dv_strippable(),
-                transcode.dv_convert_enabled().await,
-            )
-            .await
-            {
-                Ok(identities) => identities,
-                Err(error) => {
-                    tracing::warn!(file_id, %error, "listing copy-video identities to index");
-                    continue;
-                }
-            };
-            for (video, fingerprint) in identities {
-                if self
-                    .store
-                    .fragment_index(file_id, &crate::fragindex::identity_for(&file, video))
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    continue;
-                }
-                match self
-                    .request_file_analysis_for_identity(
-                        file_id,
-                        false,
-                        "fragment_index",
-                        "background",
-                        &fingerprint,
-                    )
-                    .await
-                {
-                    Ok((_, false)) => enqueued += 1,
-                    Ok((_, true)) => {}
-                    Err(error) => {
-                        tracing::warn!(file_id, %error, "queueing background fragment analysis");
-                    }
-                }
+            if let Some(fresh) = fresh {
+                self.settle_fresh_index_file(fresh).await;
             }
         }
 
@@ -8744,6 +8697,10 @@ impl JobManager {
             {
                 tracing::warn!(%error, key = cursor_key, "recording cluster index cursor failed");
             }
+        }
+        // Any file looked at uses the interval, fresh or backlog: a pass of
+        // fresh files alone moves no cursor but must not stay due every tick.
+        if looked {
             self.stamp_local(keys::JOB_LAST_VOD_INDEX).await;
         }
 
@@ -8753,6 +8710,124 @@ impl JobManager {
                 enqueued,
                 "cluster fragment-index discovery pass finished"
             );
+        }
+    }
+
+    /// Queue what one file still lacks: its HEVC census, or each copy-video
+    /// identity with no index. See [`FileIndexDiscovery`].
+    async fn discover_file_index_work(
+        &self,
+        file_id: i64,
+        transcode: &Arc<TranscodeManager>,
+    ) -> FileIndexDiscovery {
+        let file = match self.store.get_file(file_id).await {
+            Ok(Some(file)) => file,
+            Ok(None) => return FileIndexDiscovery::NotCopyable,
+            Err(_) => return FileIndexDiscovery::Retry,
+        };
+        if !crate::copyseg::supports(file.video_codec.as_deref()) {
+            return FileIndexDiscovery::NotCopyable;
+        }
+        if matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
+            let Ok(probe) = self.store.get_file_probe_json(file.id).await else {
+                return FileIndexDiscovery::Retry;
+            };
+            if plurx_core::transcode::hevc_census::needs_conclusive_census(&file, probe.as_deref())
+            {
+                return match self
+                    .request_file_analysis_for_identity(
+                        file_id,
+                        false,
+                        "fragment_index",
+                        "background",
+                        HEVC_CENSUS_ANALYSIS_IDENTITY,
+                    )
+                    .await
+                {
+                    Ok((_, joined)) => FileIndexDiscovery::Requested {
+                        new: usize::from(!joined),
+                    },
+                    Err(error) if queue_refused(&error) => FileIndexDiscovery::QueueFull,
+                    Err(error) => {
+                        tracing::warn!(file_id, %error, "queueing background HEVC census");
+                        FileIndexDiscovery::Retry
+                    }
+                };
+            }
+        }
+        // One request per copy-video identity this file lacks, rather
+        // than one request for whichever identity happened to be first.
+        //
+        // The old shape is why no converting Dolby Vision index exists
+        // anywhere on the fleet: a request resolved the first identity
+        // missing an index, and its row then became the dedup tombstone
+        // that stopped discovery ever asking for the others. A P7 title
+        // got its stripped identity and never its converting one, so
+        // only a play attempt or an admin request could reach it.
+        //
+        // `attempted` still counts files, so the per-pass budget means
+        // what it always meant: this widens what one file asks for, not
+        // how many files a pass walks.
+        let identities = match fragment_index_video_identity_options(
+            self.store.as_ref(),
+            &file,
+            transcode.dv_strippable(),
+            transcode.dv_convert_enabled().await,
+        )
+        .await
+        {
+            Ok(identities) => identities,
+            Err(error) => {
+                tracing::warn!(file_id, %error, "listing copy-video identities to index");
+                return FileIndexDiscovery::Retry;
+            }
+        };
+        let mut needed = false;
+        let mut new = 0;
+        let mut failed = false;
+        for (video, fingerprint) in identities {
+            if self
+                .store
+                .fragment_index(file_id, &crate::fragindex::identity_for(&file, video))
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                continue;
+            }
+            needed = true;
+            match self
+                .request_file_analysis_for_identity(
+                    file_id,
+                    false,
+                    "fragment_index",
+                    "background",
+                    &fingerprint,
+                )
+                .await
+            {
+                Ok((_, false)) => new += 1,
+                Ok((_, true)) => {}
+                Err(error) if queue_refused(&error) => return FileIndexDiscovery::QueueFull,
+                Err(error) => {
+                    failed = true;
+                    tracing::warn!(file_id, %error, "queueing background fragment analysis");
+                }
+            }
+        }
+        match (needed, failed) {
+            (_, true) => FileIndexDiscovery::Retry,
+            (true, false) => FileIndexDiscovery::Requested { new },
+            (false, false) => FileIndexDiscovery::Indexed,
+        }
+    }
+
+    /// Discovery has examined a fresh file: it no longer goes ahead of the
+    /// backlog, unless a scan published it again since it was read.
+    async fn settle_fresh_index_file(&self, fresh: FreshIndexFile) {
+        if let Err(error) = self.store.settle_fragment_index_fresh(fresh).await {
+            tracing::warn!(file_id = fresh.file_id, %error, "settling a fresh file for fragment indexing");
         }
     }
 
@@ -10002,7 +10077,6 @@ impl JobManager {
                 // A census request has no recipe, and a persisted verdict can
                 // supersede historical recipes. Queue missing canonical variants
                 // with their ordinary generations.
-                self.note_fresh_index_files(vec![file.id]);
                 let identities = fragment_index_video_identity_options(
                     self.store.as_ref(),
                     &file,
