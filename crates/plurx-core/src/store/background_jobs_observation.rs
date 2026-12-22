@@ -553,7 +553,28 @@ pub struct KindAttemptWindow {
     pub last: Option<FinishedAttempt>,
     #[serde(default)]
     pub nodes: Vec<String>,
+    /// What the succeeded jobs found; only `library_scan` has it.
+    #[serde(default)]
+    pub scan: Option<ScanTotals>,
 }
+
+/// What the library scans in the window recorded, summed from their durable
+/// request results. `jobs` is how many jobs those results cover: a retired
+/// request takes its result with it, and at most [`SCAN_TOTALS_JOBS`] jobs are
+/// read, so the sums describe every scan only when `jobs` equals the kind's
+/// `succeeded`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanTotals {
+    pub jobs: i64,
+    pub added: i64,
+    pub updated: i64,
+    pub unchanged: i64,
+    pub removed: i64,
+}
+
+/// The most finished scans one overview read sums (each result can hold up to
+/// [`super::background_jobs_library::MAX_LIBRARY_RESULT_BYTES`]).
+pub(super) const SCAN_TOTALS_JOBS: i64 = 64;
 
 /// Retained failures of one kind and last error code that no later run has
 /// superseded (see [`later_run_ctes`]).
@@ -662,7 +683,8 @@ pub struct CauseActivity {
 }
 
 /// A kind's terminal attempts in the last [`JOB_FINISHED_WINDOW_MS`].
-/// `last` is the newest (its job, node and duration).
+/// `last` is the newest (its job, node and duration). `scan` is set only when
+/// it covers every succeeded job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FinishedActivity {
     pub group: &'static str,
@@ -674,6 +696,7 @@ pub struct FinishedActivity {
     pub last_ms: Option<i64>,
     pub nodes: Vec<String>,
     pub last: Option<FinishedAttempt>,
+    pub scan: Option<ScanTotals>,
 }
 
 /// The overview's server-side arithmetic over [`JobOverviewObservation`].
@@ -756,6 +779,7 @@ pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySumma
                 last_ms,
                 nodes: row.nodes.clone(),
                 last: row.last.clone(),
+                scan: row.scan.filter(|scan| scan.jobs == row.succeeded),
             });
         }
     }
@@ -940,6 +964,32 @@ FROM background_job_attempts attempt JOIN background_jobs job ON job.id = attemp
 WHERE attempt.finished_at_ms > json_extract($1, '$.finished_after_ms')
   AND attempt.finished_at_ms <= json_extract($1, '$.now_ms')
 GROUP BY job.kind ORDER BY job.kind LIMIT 128
+"#;
+
+/// What the newest succeeded library scans in the window recorded; see
+/// [`ScanTotals`]. Requests that shared one scan each hold a copy of its
+/// result, so equal results for the same input count once; a targeted request
+/// for another path, or scanned again later, holds its own.
+pub(super) const SCAN_TOTALS_SQL: &str = r#"
+WITH finished AS (
+  SELECT attempt.job_id FROM background_job_attempts attempt JOIN background_jobs job ON job.id = attempt.job_id
+  WHERE attempt.finished_at_ms > json_extract($1, '$.finished_after_ms')
+    AND attempt.finished_at_ms <= json_extract($1, '$.now_ms')
+    AND attempt.outcome = 'succeeded' AND job.kind = 'library_scan'
+  ORDER BY attempt.finished_at_ms DESC, attempt.job_id DESC LIMIT json_extract($1, '$.scan_jobs')
+), reports AS (
+  SELECT DISTINCT request.job_id AS job_id, json_extract(request.input_json, '$.kind') AS kind,
+    json_extract(request.input_json, '$.path') AS path,
+    json_extract(request.result_json, '$.scan.report') AS report
+  FROM finished JOIN background_library_requests request ON request.job_id = finished.job_id
+  WHERE json_extract(request.result_json, '$.outcome') = 'completed'
+)
+SELECT json_object('jobs', COUNT(DISTINCT job_id),
+    'added', COALESCE(SUM(json_extract(report, '$.added')), 0),
+    'updated', COALESCE(SUM(json_extract(report, '$.updated')), 0),
+    'unchanged', COALESCE(SUM(json_extract(report, '$.unchanged')), 0),
+    'removed', COALESCE(SUM(json_extract(report, '$.removed_files')), 0)) AS result_json
+FROM reports
 "#;
 
 /// The indexes the later-run lookups seek on: SQLite migration v157, and on

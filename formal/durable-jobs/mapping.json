@@ -99,7 +99,7 @@
         "table": "proposal \u00a74.1 shared queue adapter",
         "scope": "item",
         "item": "impl<T: QueueSql> BackgroundJobStore for T",
-        "item_sha256": "e4d6c22d4506b14de70c5a197c35d7efe4708277875fde31c8da0d86075a17f0"
+        "item_sha256": "754eee0507dc519a0fc368110f00f4b5efc6000814c4e01d61e70a9ef982d81e"
       },
       {
         "anchor": "            || self.now_ms.saturating_sub(self.dispatched_at_ms) >= CLAIM_RESOLUTION_WINDOW_MS",

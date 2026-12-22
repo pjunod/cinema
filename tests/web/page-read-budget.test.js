@@ -182,7 +182,7 @@ test("Activity suppresses duplicate and overlapping cluster polls", async () => 
   assert.match(globalPoll, /\|\|ACT_POLLING\) return/);
   assert.match(globalPoll, /finally\{ ACT_POLLING=false; \}/);
 
-  const activity = { style: {}, innerHTML: "" };
+  const activity = { className: "activity", innerHTML: "" };
   const document = {
     visibilityState: "visible",
     getElementById: (id) => id === "activity" ? activity : null,
@@ -194,7 +194,8 @@ test("Activity suppresses duplicate and overlapping cluster polls", async () => 
   const harness = new Function(
     "document", "location", "api", "esc",
     `let TOKEN="token",ME={is_admin:false},ACT_POLLING=false,PAGE_RENDER_GENERATION=1;
-     ${shippedSource("paintActivity")};
+     ${shippedSource("activityPillText")}
+     ${shippedSource("paintActivity")}
      ${globalPoll};
      return {pollActivity,busy:()=>ACT_POLLING,navigate:(hash)=>{location.hash=hash;PAGE_RENDER_GENERATION++;}};`,
   )(document, location, api, (value) => String(value));
@@ -215,7 +216,7 @@ test("Activity suppresses duplicate and overlapping cluster polls", async () => 
   assert.equal(requests.length, 2);
   requests[1].resolve([{ label: "Scanning" }]);
   await current;
-  assert.equal(activity.style.display, "flex");
+  assert.equal(activity.className, "activity on");
   assert.match(activity.innerHTML, /class="activitytext"/,
     "the header gives long activity copy its truncation hook");
 
@@ -246,13 +247,13 @@ function activityPillHarness(detail, extra = {}) {
 }
 
 test("Activity detail response keeps the shared header indicator current", () => {
-  const activity = { style: {}, innerHTML: "" };
+  const activity = { className: "activity", innerHTML: "" };
   const working = [];
   const document = {
-    getElementById: () => activity,
+    getElementById: (id) => id === "activity" ? activity : null,
     documentElement: { classList: { toggle: (_, value) => working.push(value) } },
   };
-  const paintActivity = new Function("document", "esc", `${shippedSource("paintActivity")}; return paintActivity;`)(
+  const paintActivity = new Function("document", "esc", `${shippedSource("activityPillText")}\n${shippedSource("paintActivity")}\nreturn paintActivity;`)(
     document, (value) => String(value),
   );
   const detail = {
@@ -263,7 +264,7 @@ test("Activity detail response keeps the shared header indicator current", () =>
     deliveries: [{ id: "stream" }],
   };
   const overview = { groups: [{ id: "analysis", running: 2 }, { id: "library", running: 1 }] };
-  // The painter shows the first row and a count, so check the rows themselves.
+  // The painter shows counts, so check the rows themselves.
   const labels = activityPillHarness(detail, { overview, recording: [{ title: "News" }] })().map((row) => row.label);
   assert.deepEqual(labels, [
     "Recording News", "Scanning library", "1 active stream", "3 background jobs running", "1 offline download",
@@ -271,20 +272,42 @@ test("Activity detail response keeps the shared header indicator current", () =>
   const pill = activityPillHarness(detail, { overview });
   paintActivity(pill());
   assert.equal(working.at(-1), true);
-  assert.equal(activity.style.display, "flex");
-  assert.match(activity.innerHTML, /Scanning library/);
+  assert.equal(activity.className, "activity on");
+  assert.equal(activity.innerHTML.replace(/<[^>]*>/g, ""), "1 watching · 3 jobs running · 1 download",
+    "the running scan is one of the three jobs, not a fourth thing");
+  assert.match(activity.title, /Scanning library/);
   detail.scans[0].status.phase = "queued";
   paintActivity(pill());
-  assert.match(activity.innerHTML, /Library work queued/);
-  assert.doesNotMatch(activity.innerHTML, /Scanning library/);
+  assert.match(activity.title, /Library work queued/);
+  assert.doesNotMatch(activity.title, /Scanning library/);
   detail.scans[0].status.phase = "enriching";
   paintActivity(pill());
-  assert.match(activity.innerHTML, /Fetching metadata/);
-  assert.match(shippedSource("activityLoadDetail"), /paintActivity\(activityPillSummary\(\)\)/);
+  assert.match(activity.title, /Fetching metadata/);
+  assert.match(shippedSource("activityLoadDetail"), /paintActivity\(activityPillSummary\(\),!!ACTIVITY_DVR\.error\)/);
 
   paintActivity([]);
   assert.equal(working.at(-1), false);
-  assert.equal(activity.style.display, "none");
+  assert.equal(activity.className, "activity on");
+  assert.match(activity.innerHTML, />Idle</);
+  paintActivity([], true);
+  assert.equal(activity.className, "activity", "an unread picture is not Idle");
+});
+
+test("The header pill leaves recordings to the chip beside it and never calls them Idle", () => {
+  const nodes = { activity: { className: "activity" }, "dvr-global": { className: "dvr-global on" } };
+  const paintActivity = new Function("document", "esc",
+    `${shippedSource("activityPillText")}\n${shippedSource("paintActivity")}\nreturn paintActivity;`)(
+    { getElementById: (id) => nodes[id], documentElement: { classList: { toggle() {} } } }, String);
+  const text = (rows) => { paintActivity(rows); return nodes.activity.innerHTML.replace(/<[^>]*>/g, ""); };
+  const capture = { kind: "record", label: "Recording News" };
+  const rows = [capture, { kind: "stream", count: 3 }, { kind: "live_tv", count: 1 }, { kind: "background_jobs", count: 1 }];
+  assert.equal(text(rows), "4 watching · 1 job running");
+  assert.equal(text([capture]), "", "the chip already says it");
+  assert.equal(text([]), "", "a capture on another node is only on the chip");
+  nodes["dvr-global"].className = "dvr-global";
+  assert.equal(text(rows), "4 watching · 1 recording · 1 job running");
+  assert.equal(text([{ kind: "produce", label: "Pre-transcoding Willow" }]), "Pre-transcoding Willow");
+  assert.equal(text([]), "Idle");
 });
 
 test("Activity names missing cluster nodes in the header pill", () => {
@@ -304,6 +327,7 @@ test("Activity names missing cluster nodes in the header pill", () => {
     "node-b", "node-c", "node-d", "node-e", "node-f",
   ]);
   assert.deepEqual(activityPillHarness(detail)(), [{
+    kind: "cluster_degraded",
     label: "Activity incomplete",
     detail: "5 cluster nodes did not answer",
   }]);

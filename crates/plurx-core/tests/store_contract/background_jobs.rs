@@ -2201,6 +2201,22 @@ async fn background_library_publication_requires_both_live_owners() {
     .await;
 }
 
+fn scan_report(
+    added: usize,
+    updated: usize,
+    unchanged: usize,
+    removed: usize,
+) -> plurx_core::scan::ScanReport {
+    let mut report = plurx_core::scan::ScanReport::default();
+    (
+        report.added,
+        report.updated,
+        report.unchanged,
+        report.removed_files,
+    ) = (added, updated, unchanged, removed);
+    report
+}
+
 #[tokio::test]
 async fn background_library_intents_preserve_hints_and_do_not_settle_late_arrivals() {
     use super::acquired;
@@ -2242,13 +2258,21 @@ async fn background_library_intents_preserve_hints_and_do_not_settle_late_arriva
         // hint for the same path. It joins the computation but owes its own work.
         assert!(matches!(store.enqueue_library_work(different).await.expect("late join"),
             EnqueueOutcome::Accepted { job_id: joined, .. } if joined == job_id), "{backend}");
+        let mut shared = input.clone();
+        shared.request_id = "scan-request-shared".into();
+        assert!(matches!(store.enqueue_library_work(shared.clone()).await.expect("shared join"),
+            EnqueueOutcome::Accepted { job_id: joined, .. } if joined == job_id), "{backend}");
         let completion = CompleteLibraryWork { token: token.clone(), lease: lease.clone(),
             request_id: input.request_id.clone(), now_ms: now + 1,
             result: LibraryWorkResult::Completed { scan: plurx_core::scan::TargetedScan {
-                report: plurx_core::scan::ScanReport::default(), items: vec![] } },
+                report: scan_report(3, 1, 2114, 0),
+                items: vec![] } },
         };
         assert!(store.complete_library_work(completion.clone()).await.expect("first completion"), "{backend}");
         assert!(!store.complete_library_work(completion.clone()).await.expect("completion replay"), "{backend}");
+        // One scan answered both requests, so its counts must not double.
+        let copy = CompleteLibraryWork { request_id: shared.request_id, ..completion.clone() };
+        assert!(store.complete_library_work(copy).await.expect("shared completion"), "{backend}");
         assert_eq!(store.background_job(&job_id).await.expect("job").expect("job").state, JobState::Running, "{backend}");
         let pending = store.library_work_requests(LibraryWorkQuery {
             job_id: Some(job_id.clone()), pending_only: true, limit: 256, ..Default::default()
@@ -2256,12 +2280,20 @@ async fn background_library_intents_preserve_hints_and_do_not_settle_late_arriva
         assert_eq!(pending.len(), 1, "{backend}");
         assert_eq!(pending[0].request_id, "scan-request-two", "{backend}");
         assert!(matches!(&pending[0].input, LibraryWorkInput::Targeted { ids: Some(ids), .. } if ids.tmdb == Some(456)), "{backend}");
-        let second = CompleteLibraryWork { request_id: "scan-request-two".into(), ..completion };
+        assert!(store.job_overview(now + 1).await.expect("running overview").attempts.iter().all(|row| row.scan.is_none()),
+            "{backend}: nothing is summed before the job succeeds");
+        // The late request was scanned again, for one more file.
+        let mut second = CompleteLibraryWork { request_id: "scan-request-two".into(), ..completion };
+        second.result = LibraryWorkResult::Completed { scan: plurx_core::scan::TargetedScan {
+            report: scan_report(1, 0, 0, 2), items: vec![] } };
         assert!(store.complete_library_work(second).await.expect("second completion"), "{backend}");
         assert_eq!(store.background_job(&job_id).await.expect("job").expect("job").state, JobState::Succeeded, "{backend}");
+        let summary = summarize_activity(&store.job_overview(now + 2).await.expect("overview"));
+        assert_eq!(summary.finished.iter().find(|row| row.kind == "library_scan").and_then(|row| row.scan),
+            Some(ScanTotals { jobs: 1, added: 4, updated: 1, unchanged: 2114, removed: 2 }), "{backend}");
         let results = store.library_work_requests(LibraryWorkQuery { job_id: Some(job_id), limit: 256, ..Default::default() })
             .await.expect("durable results");
-        assert_eq!(results.len(), 2, "{backend}");
+        assert_eq!(results.len(), 3, "{backend}");
         assert!(results.iter().all(|row| row.state == "succeeded" && row.result.is_some()), "{backend}");
     }).await;
 }

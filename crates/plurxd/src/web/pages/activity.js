@@ -129,7 +129,7 @@ async function activityLoadDetail(generation){
     else try{dvrSetOverview(d.dvr);ACTIVITY_DVR.rows=d.dvr.active||[];}
     catch(e){ACTIVITY_DVR.rows=[];ACTIVITY_DVR.error=e.message||String(e);}
     ACTIVITY_DVR.loaded=true;
-    paintActivity(activityPillSummary());
+    paintActivity(activityPillSummary(),!!ACTIVITY_DVR.error);
     loadDvrRecent(generation);
   }catch(e){if(e&&e.status===401)return;if(epoch===ACTIVITY_EPOCH&&activityCurrent(generation))s.detailError=e.message||String(e);}
   finally{if(epoch===ACTIVITY_EPOCH){s.detailBusy=false;ACTIVITY_DETAIL_BUSY=0;activityRepaint();}}
