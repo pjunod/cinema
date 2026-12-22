@@ -4393,19 +4393,7 @@ impl TranscodeManager {
                 .flatten();
             match shared {
                 Some(cell) => {
-                    let (verified, held) = cell
-                        .get_or_try_init(|| async {
-                            probe.await.map(|held| (source.object_version().to_owned(), held))
-                        })
-                        .await?;
-                    if verified != source.object_version() {
-                        // Another start verified a different revision first.
-                        return Err(vod_refusal_error(
-                            "vod_source_rescan_required",
-                            "the source changed while its soundtracks were being prepared",
-                        ));
-                    }
-                    held.clone()
+                    cell.get_or_try_init(|| probe).await?.clone()
                 }
                 None => probe.await?,
             }
@@ -5257,7 +5245,8 @@ impl TranscodeManager {
             hooks: Box::new(crate::vodencode::NoopEncodingHooks),
         };
         if let Some((handle, stream)) = split_copy_audio {
-            if !encoding.prefer_split_source_audio(&handle, &held_probe, stream, self, file, &clock_reporter.digest).await
+            let window = crate::vodencode::source_audio_probe_window(req.vod_copy_layout.as_ref());
+            if !encoding.prefer_split_source_audio(&handle, &held_probe, stream, self, file, &clock_reporter.digest, window).await
                 && matches!(req.vod_copy_layout, Some(VodCopyLayout::SplitV1 { .. }))
             {
                 return Err(vod_refusal_error(
@@ -8316,33 +8305,59 @@ mod processed_reuse_tests;
 
 /// A held-source verification for one split copy start's soundtracks.
 type SplitHeldProbe = (String, Option<crate::decode_facts::FreshSourceProbe>);
-type SplitHeldProbeCell = tokio::sync::OnceCell<(String, SplitHeldProbe)>;
+type SplitHeldProbeCell = tokio::sync::OnceCell<SplitHeldProbe>;
+/// One file's verifications, each keyed by the source revision it read.
+type SplitHeldProbes = std::sync::Mutex<std::collections::HashMap<String, Arc<SplitHeldProbeCell>>>;
 
 static SPLIT_HELD_PROBES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<i64, std::sync::Weak<SplitHeldProbeCell>>>,
+    std::sync::Mutex<std::collections::HashMap<i64, std::sync::Weak<SplitHeldProbes>>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// Held by a split copy start while its soundtracks prepare. The entry dies
 /// with the last holder, so nothing outlives one start.
-fn hold_split_held_probe(file_id: i64) -> Arc<SplitHeldProbeCell> {
-    let mut probes = SPLIT_HELD_PROBES.lock().expect("split held probe memo");
-    probes.retain(|_, cell| cell.strong_count() > 0);
-    if let Some(cell) = probes.get(&file_id).and_then(std::sync::Weak::upgrade) {
-        return cell;
+fn hold_split_held_probe(file_id: i64) -> Arc<SplitHeldProbes> {
+    let mut files = SPLIT_HELD_PROBES.lock().expect("split held probe memo");
+    files.retain(|_, held| held.strong_count() > 0);
+    if let Some(held) = files.get(&file_id).and_then(std::sync::Weak::upgrade) {
+        return held;
     }
-    let cell = Arc::new(SplitHeldProbeCell::new());
-    probes.insert(file_id, Arc::downgrade(&cell));
-    cell
+    let held = Arc::new(SplitHeldProbes::default());
+    files.insert(file_id, Arc::downgrade(&held));
+    held
 }
 
-/// The held start's memo, only while unset or verified for this exact source
-/// revision; any other revision probes for itself.
+/// The held start's memo for this exact source revision. Overlapping starts
+/// that hold different revisions of one file each verify their own.
 fn split_held_probe(file_id: i64, version: &str) -> Option<Arc<SplitHeldProbeCell>> {
-    let probes = SPLIT_HELD_PROBES.lock().expect("split held probe memo");
-    let cell = probes.get(&file_id).and_then(std::sync::Weak::upgrade)?;
-    cell.get()
-        .is_none_or(|(verified, _)| verified == version)
-        .then_some(cell)
+    let held = SPLIT_HELD_PROBES
+        .lock()
+        .expect("split held probe memo")
+        .get(&file_id)
+        .and_then(std::sync::Weak::upgrade)?;
+    let mut revisions = held.lock().expect("split held probe revisions");
+    Some(Arc::clone(revisions.entry(version.to_owned()).or_default()))
+}
+
+#[cfg(test)]
+#[test]
+fn overlapping_starts_verify_their_own_source_revision() {
+    // No library file has this id, so parallel tests cannot share the entry.
+    let file = i64::MIN;
+    assert!(split_held_probe(file, "a").is_none(), "nothing holds it");
+    let first = hold_split_held_probe(file);
+    let second = hold_split_held_probe(file);
+    assert!(Arc::ptr_eq(&first, &second));
+    let a = split_held_probe(file, "a").expect("held");
+    assert!(a.set(("a facts".to_owned(), None)).is_ok());
+    let again = split_held_probe(file, "a").expect("held");
+    assert!(Arc::ptr_eq(&a, &again), "one revision is verified once");
+    let b = split_held_probe(file, "b").expect("held");
+    assert!(b.get().is_none(), "another revision verifies itself");
+    drop((first, second));
+    assert!(
+        split_held_probe(file, "a").is_none(),
+        "dies with its starts"
+    );
 }
 
 #[cfg(test)]

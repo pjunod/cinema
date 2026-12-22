@@ -116,6 +116,15 @@ impl SourceViewerActor {
         self.0.state.lock().expect("Source worker state").bodies
     }
 
+    pub fn source_writer_count_for_test(&self) -> usize {
+        self.0
+            .state
+            .lock()
+            .expect("Source worker state")
+            .writers
+            .len()
+    }
+
     pub fn source_finished_for_test(&self) -> bool {
         self.0.state.lock().expect("Source worker state").finished
     }
