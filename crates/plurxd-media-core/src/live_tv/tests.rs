@@ -2533,10 +2533,11 @@ async fn a_start_is_counted_once_on_its_worker() {
 fn an_abandoned_start_counts_only_once_it_is_out_of_time() {
     use crate::cluster_features::Reason;
     let started = tokio::time::Instant::now();
-    let outcome = |millis: u64, tuner_bytes: u64| {
+    let stopped = |millis: u64, tuner_bytes: u64, awaited: bool| {
         let ended = started + Duration::from_millis(millis);
-        abandoned_start(started, ended, tuner_bytes, 0).worker_outcome()
+        abandoned_start(started, ended, tuner_bytes, 0, awaited).worker_outcome()
     };
+    let outcome = |millis, tuner_bytes| stopped(millis, tuner_bytes, false);
     assert_eq!(outcome(14_900, 0), None);
     assert_eq!(outcome(15_000, 0), Some(Reason::Failed), "a silent tuner");
     assert_eq!(
@@ -2548,6 +2549,11 @@ fn an_abandoned_start_counts_only_once_it_is_out_of_time() {
         outcome(19_900, 4_000_000),
         Some(Reason::Failed),
         "a relayed start its ingress gave up on"
+    );
+    assert_eq!(
+        stopped(19_900, 4_000_000, true),
+        None,
+        "the cluster took the attempt away while its viewer still waited"
     );
 }
 

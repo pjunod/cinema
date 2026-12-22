@@ -7518,6 +7518,7 @@ async fn run_live_session(
     let result = run_live_session_inner(&manager, &session, &config, kind).await;
     // Before the cleanup below, which can take seconds of its own.
     let ended = tokio::time::Instant::now();
+    let awaited = session.startup_waiters.load(Ordering::Acquire) > 0;
     session.cancel.cancel();
     // Detach before anything slower: the transport's fan-out sees this
     // viewer gone on its next chunk, and if it was the last consumer the
@@ -7561,8 +7562,8 @@ async fn run_live_session(
         });
         if let Some(owner) = manager.upgrade() {
             // Stopping an unpublished session ends it with one of these two,
-            // wherever the start had got to. A published one is already
-            // counted.
+            // wherever the start had got to, and so does the cluster taking
+            // the attempt away. A published one is already counted.
             let abandoned =
                 matches!(result, Ok(()) | Err(LiveTvError::CapabilityExpired(_))).then(|| {
                     let listed = session
@@ -7577,6 +7578,7 @@ async fn run_live_session(
                         ended,
                         session.tuner_bytes.load(Ordering::Acquire),
                         listed,
+                        awaited,
                     )
                 });
             owner.record_session_start(&session, Err(abandoned.as_ref().unwrap_or(&error)));
@@ -8497,17 +8499,20 @@ fn startup_overdue(
     })
 }
 
-/// What a start that nobody waits for any more says about this worker: it
-/// failed if it had run out of time, and otherwise the viewer only left.
+/// What a start that was stopped before it published says about this worker:
+/// it failed if it had run out of time. Otherwise the viewer only left, or,
+/// if the request is still `awaited`, something else ended it, such as Live TV
+/// being disabled or the cluster reassigning the attempt.
 fn abandoned_start(
     started: tokio::time::Instant,
     ended: tokio::time::Instant,
     tuner_bytes: u64,
     listed: usize,
+    awaited: bool,
 ) -> LiveTvError {
     if let Some(reason) = startup_overdue(started, ended, tuner_bytes, listed) {
         LiveTvError::StartupTimeout(reason)
-    } else if ended.duration_since(started) >= ABANDONED_START_BUDGET {
+    } else if !awaited && ended.duration_since(started) >= ABANDONED_START_BUDGET {
         LiveTvError::StartupTimeout("the start outlasted the request waiting for it".into())
     } else {
         LiveTvError::CapabilityExpired("the live-TV start was abandoned".into())
