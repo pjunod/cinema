@@ -921,22 +921,46 @@ pub(in crate::http) fn projected_processed_candidate(
 /// overlap bound. Four seconds at staging leaves both room after priming.
 pub(super) const SUCCESSOR_MAX_HEAD_START_MS: i64 = 4_000;
 
-const ANDROID_SWITCH_RUNWAY_MS: i64 = 3_000;
+/// Media past the furthest switch point a client may still choose.
+const FEL_SWITCH_RUNWAY_MS: i64 = 3_000;
 
-pub(super) fn android_fel_minimum_runway(floor_ms: i64) -> std::ops::Range<i64> {
-    floor_ms..floor_ms.saturating_add(ANDROID_SWITCH_RUNWAY_MS)
+/// How far before the successor's first prepared entry its client may acquire
+/// it, for the clients whose offer waits for a private runway.
+///
+/// Android begins its overlap at the prepared entry. Apple acquires at the
+/// viewer's own position, so an offer made earlier sends AVPlayer to entries
+/// that were never prepared, and rendering those on demand spends its overlap.
+pub(super) fn fel_offer_head_start_ms(
+    platform: Option<crate::playback_control::ClientPlatform>,
+) -> Option<i64> {
+    use crate::playback_control::ClientPlatform;
+    match platform? {
+        ClientPlatform::Android => Some(SUCCESSOR_MAX_HEAD_START_MS),
+        ClientPlatform::Apple => Some(0),
+        ClientPlatform::Web | ClientPlatform::Linux => None,
+    }
 }
 
-/// Delay the offer until the private Android rendition covers acquisition
-/// and a full switch runway. Keep the floor from the exact trial so the
-/// worker fills a fixed interval even before the viewer is close to it.
-pub(super) fn android_fel_offer_interval(
+pub(super) fn fel_minimum_runway(floor_ms: i64) -> std::ops::Range<i64> {
+    floor_ms..floor_ms.saturating_add(FEL_SWITCH_RUNWAY_MS)
+}
+
+/// Delay the offer until the private rendition covers acquisition and a full
+/// switch runway. Keep the floor from the exact trial so the worker fills a
+/// fixed interval even before the viewer is close to it.
+pub(super) fn fel_offer_interval(
     viewer_ms: i64,
     floor_ms: i64,
+    head_start_ms: i64,
 ) -> Option<std::ops::Range<i64>> {
-    let target = viewer_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS);
-    (floor_ms <= target && viewer_ms <= floor_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS))
-        .then(|| floor_ms..target.saturating_add(ANDROID_SWITCH_RUNWAY_MS))
+    (floor_ms <= viewer_ms.saturating_add(head_start_ms)
+        && viewer_ms <= floor_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS))
+    .then(|| {
+        floor_ms
+            ..viewer_ms
+                .saturating_add(SUCCESSOR_MAX_HEAD_START_MS)
+                .saturating_add(FEL_SWITCH_RUNWAY_MS)
+    })
 }
 
 /// A future prepared entry is met at its actual start. If it is still too

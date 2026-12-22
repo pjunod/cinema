@@ -2935,7 +2935,7 @@ pub(super) enum PreparationStageRefusal {
     ReservationSettlementDeadline,
     PrimeFailed,
     PrimeNotReady,
-    AndroidFelRunwayUnavailable,
+    FelRunwayUnavailable,
     ActivationRefused,
     ActivationError,
     ActivationTaskClosed,
@@ -3947,12 +3947,16 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                 PreparationStageRefusal::PrimeNotReady,
             );
         }
-        if successor_owner == state.node_id
-            && single_variant
-            && processing.is_some_and(|delivery| delivery.may_wait_for_private_runway)
-        {
+        let private_runway_head_start = super::processed_upgrade::fel_offer_head_start_ms(platform)
+            .filter(|_| {
+                successor_owner == state.node_id
+                    && staged_request.presentation == crate::transcode::Presentation::Vod
+                    && candidate.continuous_media.is_none()
+                    && processing.is_some_and(|delivery| delivery.may_wait_for_private_runway)
+            });
+        if let Some(head_start_ms) = private_runway_head_start {
             use super::processed_upgrade::{
-                android_fel_minimum_runway, android_fel_offer_interval, SUCCESSOR_MAX_HEAD_START_MS,
+                fel_minimum_runway, fel_offer_interval, SUCCESSOR_MAX_HEAD_START_MS,
             };
 
             let runway = tokio::select! {
@@ -3967,7 +3971,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             let Some(runway) = runway else {
                 return PreparationStageOutcome::refused(
                     session_id,
-                    PreparationStageRefusal::AndroidFelRunwayUnavailable,
+                    PreparationStageRefusal::FelRunwayUnavailable,
                 );
             };
             let fill = async {
@@ -3981,9 +3985,10 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                     }) {
                         return false;
                     }
-                    let offer = viewer.and_then(|ms| android_fel_offer_interval(ms, resume_ms));
+                    let offer =
+                        viewer.and_then(|ms| fel_offer_interval(ms, resume_ms, head_start_ms));
                     let in_offer_window = offer.is_some();
-                    let interval = offer.unwrap_or_else(|| android_fel_minimum_runway(resume_ms));
+                    let interval = offer.unwrap_or_else(|| fel_minimum_runway(resume_ms));
                     if runway.prepare(interval).await && in_offer_window {
                         return true;
                     }
@@ -4007,7 +4012,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             if !ready {
                 return PreparationStageOutcome::refused(
                     session_id,
-                    PreparationStageRefusal::AndroidFelRunwayUnavailable,
+                    PreparationStageRefusal::FelRunwayUnavailable,
                 );
             }
         }
