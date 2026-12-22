@@ -1,0 +1,8 @@
+# A wide picture in a tall poster took taps meant for the cards beside it.
+[[fixes]]
+id = "apple.wide-poster-tap-area"
+commits = ["0ec31c6b8b793ef26f4a6243b429e5a71cf4bb38"]
+source = "clients/apple/Sources/Components.swift"
+source_anchor = "// rest but leaves it tappable, over the cards on either side."
+test = "clients/apple/UITests/LibraryRowsNavigationTests.swift"
+test_anchor = "func testTappingAPosterWithWideArtworkOpensThatFilm() throws {"
