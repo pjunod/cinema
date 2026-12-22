@@ -14,8 +14,8 @@ Nothing is built yet.
 
 ## 1. What the viewer sees
 
-On Overview, the sentence is the second line of the existing Playback health
-row, with the warning glyph and colour that row already uses for buffering:
+On Overview, the sentence is a second line on the existing Playback health
+row, with its own warning glyph:
 
 ```
  Playback health   28.4 s buffered · 0 interruptions
@@ -33,9 +33,12 @@ The Playback health page opens with the same sentence and the suggestion:
 | --- | --- | --- |
 | Frames keep dropping, and the viewer can choose a lower quality | Frames keep dropping during playback. | Try a lower quality. |
 | Frames keep dropping, and there is no lower quality to choose | Frames keep dropping during playback. | None |
-| Auto is already changing quality because of the drops | None | None |
+| Auto is reopening the stream because of the drops | None until the new stream plays | None |
 | Nothing found, or the player cannot count dropped frames | None | None |
 
+- The glyph on the first line keeps its meaning, which is buffering. The two
+  lines can both carry one. While the player is buffering, the first line
+  changes and the second stays as it was.
 - The panel never says that playback is fine. No sentence means only that
   nothing was found.
 - The sentence does not name a cause. Dropped frames alone do not show whether
@@ -54,35 +57,40 @@ Apple and Android already decide when drops are sustained, in
 The sentence uses the same rule, so the panel and Auto cannot disagree about
 what counts:
 
-- two samples in a row, each 1 to 5 seconds after the one before;
-- at least 3 more dropped frames in each;
+- two intervals in a row, which takes three samples, each interval 1 to 5
+  seconds long;
+- at least 3 more dropped frames in each interval;
+- playback moved forward by at least half of each interval;
 - at least 4 seconds from the first sample to the last;
-- playback moved forward by at least half of the elapsed time;
 - the picture was playing with at least 10 seconds buffered, and no seek,
   pause or stream change was in progress. On the web the page must also be
   visible, because browsers drop frames in hidden tabs.
 
 The sentence goes away after 30 seconds of normal playback without another
-such pair, and at once when the player attaches to a new stream. Time spent
+qualifying pair of intervals, and at once when the player attaches to a new stream. Time spent
 paused, seeking or buffering does not count towards the 30 seconds. The 30
 seconds is a new number, chosen so that the line does not flicker. Confirm it
 on devices.
 
-**The existing detectors cannot be reused as they run today.** They run only
-while Auto has a quality candidate. On Original or a fixed quality, where a
-suggestion helps most, nothing is watching. Each client needs a second
-instance of the same window that depends only on the attached stream. Auto's
+**The existing detectors are not enough by themselves.** They run whenever the
+stream has a quality candidate, which the server also sends for direct play and
+for a chosen quality. But only Auto acts on the result. On Original or a fixed
+quality, where a suggestion helps most, the result is discarded and the viewer
+is told nothing. The window also starts again when the candidate changes. Each
+client needs a second instance that depends only on the attached stream. Auto's
 own instance and its behaviour do not change.
 
 **Sample on a timer, every 2 seconds.** Android's detector takes a sample only
-when Media3 reports dropped frames, and Media3 reports them in batches. A
+when Media3 reports dropped frames, and it reports them in batches of 50. A
 steady loss of a few frames a second can arrive too slowly for the window to
 see it. The new instance reads the decoder's dropped-frame counter instead.
+Apple already samples every 2 seconds.
 
 On Apple and Android, Auto reacts to sustained drops once in a player's
-lifetime, by reopening the stream at a lower quality. The sentence waits for
-that. If frames still drop afterwards, it appears with its suggestion. On the
-web, Auto does not react to dropped frames, so the sentence can appear while
+lifetime, by reopening the stream at a lower quality, and only when a lower
+candidate exists. The sentence is held back only while that reopen is under
+way. In every other case it shows as soon as the rule is met, Auto included. On
+the web, Auto does not react to dropped frames, so the sentence can appear while
 Auto is on.
 
 ## 3. Where it applies
@@ -104,22 +112,30 @@ client that draws it:
 
 | Key | Value |
 | --- | --- |
-| `id` | `finding` |
+| `id`, `label` | `finding`, "Playback finding" |
+| `section`, `format`, `modes` | `NOW DECODING`, `text`, and standard, details and debug, as for `stalls` |
 | `home` | `health`, drawn above the first group |
 | `summary` | `overview` |
 | `applies_to` | D R T C |
 | `available_on` | the clients that draw it |
 
 It is not a planned field: the contract test reserves those for Live TV. The
-same change corrects the `frames` note, which says AVPlayer does not expose
+same change updates the field count in the design (§2.7) and corrects the `frames` note, which says AVPlayer does not expose
 dropped frames. Copy report and Share report include the sentence because they
 include every field.
 
 A screen reader hears one phrase: "Playback health, 28.4 seconds buffered, 0
 interruptions, warning, frames keep dropping during playback, button." The
 sentence appearing or going never moves focus, and it is not announced by
-itself. It adds no focus stop on televisions. On television pages the two
-lines count towards the page height.
+itself. When the player is buffering too, the phrase says so first:
+"Playback health, warning, buffering, 0.0 seconds buffered, 1 interruption,
+warning, frames keep dropping during playback, button."
+
+It adds no focus stop on televisions. Google TV divides Overview into pages by
+height, so a row that grows while the panel is open could move other rows to
+another page. On televisions the Playback health row therefore always keeps
+the space for its second line, on every session kind in the field's
+`applies_to`.
 
 ## 5. What stays a reading
 
@@ -142,12 +158,13 @@ The Playback info files are being changed by `E-662EA958FD` (web),
 `E-4226F41408` (Apple) and `E-88E46B6247` (Android). Each client starts after
 its effort lands.
 
-1. **Contract and web.** The window's tests cover a single burst, two samples
-   that qualify, a seek, a pause, a hidden tab, a counter that resets, a new
+1. **Contract and web.** The window's tests cover a single burst, two
+   qualifying intervals, a seek, a pause, a hidden tab, a counter that resets, a new
    stream, and the 30 seconds. *Check:* a row test draws the sentence only for
    D, R, T and C and never draws an empty one.
 2. **Android, then Apple.** *Check:* the same cases on each client's window,
-   and one test that the window runs on Original quality. Apple starts with
+   one test that the sentence shows on Original quality, and one that the
+   television pages do not change when it appears. Apple starts with
    the device check in §3.
 3. **On a real device per surface.** *Check:* a title that the device cannot
    play smoothly shows the sentence on Original, and a normal title played for
