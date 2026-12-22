@@ -260,7 +260,9 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # promotion gate; rust-units select, verdict and gate) run on ci-fleet-plurx-light-v1, whose
  # VM has no swap, so --memory-swap goes and --memory/--cpus shrink. Every compile and test
  # command, filter, image, needs edge and shard step is unchanged.
- '.github/workflows/main-fast-lane.yml': '32d3125756cd66448ef06874675e7506ee3fb40c74550734440e727956f714eb',
+ # Then web_compile alone went back to `general` and its earlier container
+ # options: a guest cannot download its pinned tsc. No step changed.
+ '.github/workflows/main-fast-lane.yml': '5a62f558cf9959dcfa3edae48c538857099d78d915f88318b27038b1bbe348d3',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
