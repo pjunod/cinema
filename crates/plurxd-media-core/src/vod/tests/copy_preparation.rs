@@ -790,7 +790,7 @@ async fn the_claim_and_the_waiting_reason_share_one_capacity_rule() {
 /// An encoded output reserves room by the same rule as a copy.
 #[test]
 fn an_encoded_output_reserves_room_on_its_target_node() {
-    use plurx_core::playback::audio::{AudioClaim, AudioDelivery};
+    use plurx_core::playback::audio::{AudioAction, AudioClaim, AudioDelivery};
     use plurx_core::store::background_jobs::{EncodedOutputIntent, JobPayload};
     let payload = JobPayload::EncodedOutputPrepare {
         encoded_output_version: 1, file_id: 1, source_generation: "source:1".into(),
