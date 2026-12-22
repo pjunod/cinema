@@ -341,6 +341,9 @@ function handlePreparedReplacementAction(p,action,exchange){
     return existing;
   }
   if(existing) abandonPreparedReplacement(p,"aborted","superseded by a newer preparation");
+  // A refusal or an expiry can start a reopen, which owns a new intent and its
+  // own chip.
+  const offerIntent=p.controlIntentGeneration||0;
   const deadline=exchange?preparedOfferDeadline(action,exchange):null;
   if(deadline!=null&&exchange.clock.sample()>=deadline){
     // Already past the local deadline on arrival: never fetch a byte of it.
@@ -351,23 +354,25 @@ function handlePreparedReplacementAction(p,action,exchange){
         `(expires_in_ms=${action.expires_in_ms})`},playbackContext()));
     raisePlaybackSurface("log_only",{attached:playbackSurfaceGeneration(p)});
     fallBackDirectedChange(p,p.directedChange,"failed");
+    declineUnstagedEnhancement(p,action,offerIntent,"offer_expired");
     return null;
   }
-  // A refusal can start a reopen, which owns a new intent and its own chip.
-  const offerIntent=p.controlIntentGeneration||0;
   const shared=preparedSharedSuccessor(p,action);
   if(shared===false){
-    // Refused before a preparation state exists, so no later failure path can
-    // settle the enhancement stage this offer was meant to finish.
-    const enhancement=typeof playbackEnhancementFromWire==="function"?playbackEnhancementFromWire(action.enhancement):null;
-    if(enhancement&&preparedEnhancementPending(enhancement))
-      declinePreparedEnhancement(p,{enhancementStatus:{stage:"preparing"},
-        enhancementIntent:offerIntent},"offer_unbound");
+    declineUnstagedEnhancement(p,action,offerIntent,"offer_unbound");
     return null;
   }
   const state=beginPreparedReplacement(p,action,shared);
   if(state&&exchange) notePreparedDeadline(p,state,action,exchange);
   return state;
+}
+// An offer that ends before a preparation state exists: no later failure path
+// can settle the enhancement stage it was meant to finish.
+function declineUnstagedEnhancement(p,action,offerIntent,reasonCode){
+  const enhancement=typeof playbackEnhancementFromWire==="function"?playbackEnhancementFromWire(action.enhancement):null;
+  if(enhancement&&preparedEnhancementPending(enhancement))
+    declinePreparedEnhancement(p,{enhancementStatus:{stage:"preparing"},
+      enhancementIntent:offerIntent},reasonCode);
 }
 // ---- the preparation deadline (docs/playback-control/PREPARATION-DEADLINE-ON-THE-WIRE.md)
 //
@@ -426,8 +431,13 @@ function notePreparedDeadline(p,state,action,exchange){
     d.atElapsed=Math.min(d.atElapsed,deadline);
   }
   armPreparedDeadline(p,state);
-  // A staging held at its commit point while it revalidated resumes here.
-  if(revalidated&&preparedState(p)===state&&!d.revalidating&&state.state!=="committing")
+  // A staging held while it revalidated resumes here: first the step that was
+  // deferred, then its commit point.
+  if(!revalidated||d.revalidating||preparedState(p)!==state) return;
+  const deferred=state.deferredStep;
+  state.deferredStep=null;
+  if(deferred) deferred();
+  if(preparedState(p)===state&&!d.revalidating&&state.state!=="committing")
     notePreparedBuffer(p,state);
 }
 function preparedDeadlineLive(p,state,actionId){
@@ -449,7 +459,7 @@ function preparedDeadlineLapsed(p,state){
 // ordinary `failed`. `expired` is this client's own word, in its log only;
 // the acknowledgement carries no reason.
 function expirePreparedReplacement(p,state,detail){
-  failPreparedReplacement(p,state,`expired: ${detail}`);
+  failPreparedReplacement(p,state,`expired: ${detail}`,"offer_expired");
 }
 // One timer for the remaining budget, re-armed from elapsed time after every
 // firing, and a per-frame clock check while the page is painting. A queued
@@ -498,6 +508,12 @@ function preparedDeadlineAllows(p,state){
   if(!state||!state.deadline) return true;
   if(preparedDeadlineLapsed(p,state)) return false;
   return preparedState(p)===state&&!state.deadline.revalidating;
+}
+// Run a one-shot reversible step (a metadata event that will not come again)
+// now, or once the staging revalidates. A withdrawn staging drops it.
+function preparedReversibleStep(p,state,step){
+  if(preparedDeadlineAllows(p,state)) step();
+  else if(preparedState(p)===state&&state.deadline?.revalidating) state.deferredStep=step;
 }
 // A clock discontinuity on the attachment's control clock. Elapsed time across
 // it is unknown, so a staging with a deadline may continue only after a
@@ -607,7 +623,7 @@ function beginPreparedReplacement(p,action,sharedContext=null){
     selection:action.effective_selection,
     startAtSec:preparedLocalPositionMs(filmMs+startLeadMs,originMs)/1000,
     stageAtMs,bufferReadyAtMs:null,overlapProofReadyAtMs:null,
-    state:"building",hls:null,metadata:false,buffered:false,
+    state:"building",hls:null,metadata:false,buffered:false,deferredStep:null,
     warmFrameReady:false,warmFrameCallbackId:null,
     exposeFrameTimer:null,exposeFrameCallbackId:null,handoffFrameCallbackId:null,
     overlapPhase:null,
@@ -736,11 +752,14 @@ function preparedHlsAttach(p,state,spare){
   hls.attachMedia(spare);
   hls.on(Hls.Events.MANIFEST_PARSED,()=>{
     if(!current()) return;
-    notePreparedMetadata(p,state);
-    // Muted and hidden, and playing: a paused successor's clock does not track
-    // the incumbent's, and every second of drift is a corrective seek at the
-    // switch.
-    try{ const started=spare.play(); if(started&&started.catch) started.catch(()=>{}); }catch(e){}
+    preparedReversibleStep(p,state,()=>{
+      if(!current()) return;
+      notePreparedMetadata(p,state);
+      // Muted and hidden, and playing: a paused successor's clock does not track
+      // the incumbent's, and every second of drift is a corrective seek at the
+      // switch.
+      try{ const started=spare.play(); if(started&&started.catch) started.catch(()=>{}); }catch(e){}
+    });
   });
   if(Hls.Events.BUFFER_APPENDED) hls.on(Hls.Events.BUFFER_APPENDED,()=>{
     checkReadiness();
@@ -900,6 +919,9 @@ function preparedNativeAttach(p,state,spare){
   const current=()=>preparedState(p)===state&&PLAYER===p;
   const onMetadata=()=>{
     spare.removeEventListener("loadedmetadata",onMetadata);
+    if(current()) preparedReversibleStep(p,state,onMetadataAllowed);
+  };
+  const onMetadataAllowed=()=>{
     if(!current()) return;
     // Aim at the incumbent's second NOW, not at the one recorded at staging:
     // opening a 4K Dolby Vision stream can take longer than the whole staging
@@ -1027,6 +1049,9 @@ function notePreparedBuffer(p,state){
     if(!preparedQualityProofReady(p,state)) return;
   }
   if(state.chasing) return;
+  // No re-aim, buffer claim or commit past the deadline or while revalidating;
+  // revalidation calls back in here.
+  if(!preparedDeadlineAllows(p,state)) return;
   const filmMs=playbackFilmPositionMs(v,p);
   if(preparedSuccessorBehind(p,state,spare,filmMs)){
     preparedChaseIncumbent(p,state,v,spare,filmMs);

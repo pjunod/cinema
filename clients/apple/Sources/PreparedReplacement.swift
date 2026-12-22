@@ -818,8 +818,9 @@ struct PreparedOfferWait: Equatable {
     enum Step: Equatable {
         /// Keep the incumbent playing; exchange again after `nextExchangeMs`.
         case keepWaiting(nextExchangeMs: Int)
-        /// A `prepare` for this ask arrived — hand it to the coordinator.
-        case offered(PreparedReplacementAction)
+        /// A `prepare` for this ask arrived — hand it to the coordinator with
+        /// the instant its request was sent, which starts its deadline.
+        case offered(PreparedReplacementAction, sentAt: ContinuousClock.Instant?)
         /// The server said `none` after accepting the ask, or the bound
         /// expired: reopen in place now, at the CURRENT film position.
         case reopen(reason: String)
@@ -894,7 +895,7 @@ struct PreparedOfferWait: Equatable {
         // progress reporting, and a `prepare` is the thing it was reporting
         // progress towards.
         if let action = answer.action, let prepared = PreparedReplacementAction(action) {
-            return .offered(prepared)
+            return .offered(prepared, sentAt: answer.sentAt)
         }
         let dispatch = dispatchSequence ?? answer.requestSequence
         dispatchSequence = dispatch
@@ -1058,6 +1059,9 @@ final class PreparedReplacementCoordinator {
     /// carried one. Only ever moves earlier while the same staging is live,
     /// and governs only the reversible phase.
     private(set) var reversibleDeadline: ContinuousClock.Instant?
+    /// The running commit has passed its last reversible point. From here the
+    /// offer deadline neither moves nor decides anything.
+    private var exposing = false
     init(host: PreparedSuccessorHost?, now: @escaping () -> Int = {
         Int(Date().timeIntervalSince1970 * 1_000)
     }, deadlineNow: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }) {
@@ -1112,7 +1116,13 @@ final class PreparedReplacementCoordinator {
         case .alreadyOpen:
             noteOfferDeadline(action, deadline: deadline)
             return offer
-        case .alreadySettled, .busy:
+        case .busy:
+            // The switch is not disturbed, but until it exposes the successor
+            // a replay of its own offer still tightens the deadline the host
+            // checks at its last reversible point.
+            noteOfferDeadline(action, deadline: deadline)
+            return offer
+        case .alreadySettled:
             return offer
         case .declined:
             // Nothing is built, and the staging is settled at once rather than
@@ -1143,9 +1153,10 @@ final class PreparedReplacementCoordinator {
     }
 
     private func noteOfferDeadline(_ action: PreparedReplacementAction, deadline: ContinuousClock.Instant?) {
-        // Same staging, still reversible. A deadline for another `action_id`
-        // or for a staging already switching is not this one's to move.
-        guard let deadline, ledger.active?.actionId == action.actionId, !ledger.isSwitching else { return }
+        // Same staging, still reversible — which includes the hidden alignment
+        // of a switch that has exposed nothing yet. A deadline for another
+        // `action_id`, or for a staging already exposed, is not this one's.
+        guard let deadline, ledger.active?.actionId == action.actionId, !exposing else { return }
         reversibleDeadline = PreparedReversibleDeadline.earlier(reversibleDeadline, deadline)
     }
 
@@ -1162,6 +1173,13 @@ final class PreparedReplacementCoordinator {
     func reversibleDeadlineElapsed(for action: PreparedReplacementAction) -> Bool {
         guard ledger.active?.actionId == action.actionId, let reversibleDeadline else { return false }
         return deadlineNow() >= reversibleDeadline
+    }
+
+    /// The host is about to expose this staging: its last reversible check has
+    /// passed, and nothing suspends between the two.
+    func noteExposing(_ action: PreparedReplacementAction) {
+        guard ledger.isSwitching, ledger.active?.actionId == action.actionId else { return }
+        exposing = true
     }
 
     /// Milliseconds left on the live staging's offer deadline, or nil when it
@@ -1309,7 +1327,9 @@ final class PreparedReplacementCoordinator {
         if expireIfDeadlineElapsed() { return }
         guard let action = ledger.active, ledger.noteSwitching(action) else { return }
         let startedAt = now()
+        exposing = false
         let outcome = await host?.commitPreparedSuccessor(action) ?? .refused
+        exposing = false
         openedAtMs = nil
         let expiredDeadline = reversibleDeadline
         reversibleDeadline = nil

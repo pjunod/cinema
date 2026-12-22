@@ -122,7 +122,7 @@ final class PreparedOfferWaitTests: XCTestCase {
                 answer: answer(sequence: 4, action: prepareAction(), preparation: preparation),
                 nowMs: 10_100
             )
-            guard case .offered(let action) = step else {
+            guard case .offered(let action, _) = step else {
                 XCTFail("preparation=\(preparation ?? "nil") should still offer, got \(step)")
                 continue
             }
@@ -276,7 +276,7 @@ final class PreparedOfferWaitTests: XCTestCase {
             answer: answer(sequence: 6, action: prepareAction(), preparation: "offered"),
             nowMs: 12_050
         )
-        guard case .offered(let action) = step else {
+        guard case .offered(let action, _) = step else {
             return XCTFail("the staging finished and should have been offered, got \(step)")
         }
         XCTAssertEqual(action.sessionId, offerSessionId)

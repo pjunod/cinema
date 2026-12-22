@@ -3610,18 +3610,18 @@ final class PlayerController: ObservableObject {
             preparation: playbackControl.latestPreparation
         )
         switch step {
-        case .offered(let prepared):
+        case .offered(let prepared, let sentAt):
             // Idempotent against the reporter's own return path, which offers
             // the same staging from `onPreparedReplacement`: whichever arrives
-            // second is a replay and builds nothing. That path also carries
-            // the answer's send instant, so it is the one that sets the offer
-            // deadline whichever of the two opens the staging. The offer decides whether
+            // second is a replay and builds nothing. Both carry the answer's
+            // send instant, so the deadline is set by whichever opens the
+            // staging, before anything is fetched. The offer decides whether
             // the prepared path actually took the change — a staging this
             // client has already settled, or one offered while a switch is in
             // flight, changes nothing, and returning true for those would drop
             // the viewer's tap.
             return preparedReplacement.offer(
-                prepared, filmPositionMs: positionForPlaybackIntent()
+                prepared, filmPositionMs: positionForPlaybackIntent(), sentAt: sentAt
             ).ownsTheChange
         case .reopen(let reason):
             noteSurfaceLogOnly("prepared_offer_ended:reason=\(Self.preparedOfferOutcome(reason)):seek_pending=\(seekState.pendingMs != nil)")
@@ -11949,6 +11949,7 @@ extension PlayerController: PreparedSuccessorHost {
             noteSurfaceLogOnly("prepared_commit_failed:checkpoint=offer-deadline:delta_ms=unknown")
             return .expiredBeforeExposure
         }
+        preparedReplacement.noteExposing(action)
         restorePreparedIncumbentBufferPreference()
         let incumbentPlayer = player
         let incumbentVolume = incumbentPlayer.volume

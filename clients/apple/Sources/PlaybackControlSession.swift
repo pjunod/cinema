@@ -319,7 +319,8 @@ final class PlaybackControlSession {
                     requestSequence: exchange.request.sequence,
                     generation: generation,
                     ownerChanged: exchange.failure == "transport:409:owner_changed",
-                    preparation: exchange.response?.delivery?.preparation
+                    preparation: exchange.response?.delivery?.preparation,
+                    sentAt: exchange.sentAt
                 )
                 scheduleSubtitleReady { [weak self] in
                     guard self?.activeGeneration == generation,
@@ -762,6 +763,10 @@ struct PlaybackControlAnswer: Equatable {
     /// `delivery.preparation` off the same response: `staging`, `offered`,
     /// `none`, or nil on a server or relay that does not send it.
     var preparation: String?
+    /// The sleep-inclusive instant that request was sent. An offer's time left
+    /// is counted from it, so it travels with the answer: a waiter can be woken
+    /// before the reporter's own `onPreparedReplacement` callback runs.
+    var sentAt: ContinuousClock.Instant? = nil
 }
 
 private final class PlaybackControlAnswers: @unchecked Sendable {
@@ -823,7 +828,8 @@ private final class PlaybackControlAnswers: @unchecked Sendable {
         requestSequence: Int,
         generation: Int,
         ownerChanged: Bool = false,
-        preparation: String? = nil
+        preparation: String? = nil,
+        sentAt: ContinuousClock.Instant? = nil
     ) {
         lock.lock()
         guard generation == self.generation else {
@@ -833,7 +839,8 @@ private final class PlaybackControlAnswers: @unchecked Sendable {
         answered += 1
         if ownerChanged { ownerChanges += 1 }
         latest = Answer(
-            requestSequence: requestSequence, action: action, preparation: preparation
+            requestSequence: requestSequence, action: action, preparation: preparation,
+            sentAt: sentAt
         )
         let active = Array(listeners.values)
         lock.unlock()

@@ -298,6 +298,54 @@ class SharedPreparedHandoffTest {
         owner.stop()
     }
 
+    /** Deciding the successor's plan suspends: an offer that runs out meanwhile fetches nothing. */
+    @Test fun anOfferThatExpiresWhileItsPlanIsDecidedFetchesNothing(): Unit = runBlocking {
+        val f = SharedFixture("409"); f.login()
+        val renderer = Renderer(f.log)
+        var elapsed = 1_000L
+        var offered = false
+        val owner = owner(this, f, renderer) { elapsed }
+        owner.start(f.plan(f.context()))
+        // 4 s left clears the 3 s reserve on arrival; the decision takes 2 s.
+        f.decisionWire = { if (offered) elapsed += 2_000; f.decision("transcode") }
+        f.control = { _, body -> when {
+            body.getValue("sequence").jsonPrimitive.long == 1L -> 200 to f.accepted(body, "staging")
+            else -> { offered = true; 200 to offer(f, body, expiresInMs = 4_000) }
+        } }
+        owner.change(manual720)
+        until("the change reopens") { f.starts == 2 }
+        val states = f.bodies.filter { it.first == "control ${f.session(1)}" }
+            .mapNotNull { ack(Json.parseToJsonElement(it.second).jsonObject)?.getValue("state")?.jsonPrimitive?.content }
+        assertTrue("the decision ran after the offer", elapsed >= 3_000L)
+        assertEquals(listOf("failed"), states)
+        assertFalse(f.log.any { it.startsWith("prepare successor") })
+        assertFalse(f.log.contains("switch"))
+        owner.stop()
+    }
+
+    /** The answer to `metadata_ready` can spend the budget: nothing is parked for it. */
+    @Test fun aMetadataAnswerThatSpendsTheBudgetParksNothing(): Unit = runBlocking {
+        val f = SharedFixture("410"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = owner(this, f, renderer) { 1_000L }
+        owner.start(f.plan(f.context()))
+        f.decisionWire = { f.decision("transcode") }
+        f.control = { _, body -> when {
+            body.getValue("sequence").jsonPrimitive.long == 1L -> 200 to f.accepted(body, "staging")
+            ack(body) != null -> 200 to offer(f, body, expiresInMs = 3_000)
+            else -> 200 to offer(f, body, expiresInMs = 60_000)
+        } }
+        owner.change(manual720)
+        until("the change reopens") { f.starts == 2 }
+        val states = f.bodies.filter { it.first == "control ${f.session(1)}" }
+            .mapNotNull { ack(Json.parseToJsonElement(it.second).jsonObject)?.getValue("state")?.jsonPrimitive?.content }
+        assertEquals(listOf("metadata_ready", "failed"), states)
+        assertTrue(f.log.any { it.startsWith("prepare successor") })
+        assertFalse("no park past the deadline", f.log.contains("park"))
+        assertTrue(f.log.contains("release successor"))
+        owner.stop()
+    }
+
     /** Once the switch is recorded, the deadline passing changes nothing: settlement decides. */
     @Test fun theDeadlineLapsingAfterTheSwitchLeavesTheCommitToSettlement(): Unit = runBlocking {
         val f = SharedFixture("408"); f.login()

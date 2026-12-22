@@ -166,6 +166,20 @@ Revised after Astra review R-3B9AA7CB round 1 (findings F-1 to F-6).
   (`SharedPlaybackOwner.kt:609-617`). That path also applies the earlier deadline
   while the same handoff is reversible, so readiness and cadence exchanges during
   priming can tighten the bound.
+- **Suspensions before exposure (code review R-C0AC9A89).** Each of these
+  rechecks the deadline after it suspends, before the next reversible step:
+  - **Apple offer wait.** The answer carries its request's send instant, because
+    the waiter can open the staging before the reporter's own callback runs.
+  - **Apple hidden alignment.** A switch that has not exposed anything is still
+    reversible. A matching reply tightens its deadline without disturbing the
+    switch; from exposure on it changes nothing.
+  - **Android Shared.** The owner rechecks after deciding the successor's plan
+    and after the `metadata_ready` exchange.
+  - **Web.** While revalidating, the metadata seek and play, the buffer chase,
+    `buffer_ready` and the commit all wait. The metadata step is deferred and
+    runs once when a fresh `expires_in_ms` arrives. Requests hls.js or the
+    browser already has under way are not interrupted; the running deadline
+    bounds them.
 - **Carry and recheck.** The deadline travels with the staging through every
   queue. It is checked when each staging step is dispatched, when the client
   resumes from suspension or backgrounding, and at the last reversible point

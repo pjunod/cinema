@@ -1547,6 +1547,27 @@ final class PreparedDeadlineCoordinatorTests: XCTestCase {
         XCTAssertEqual(host.expired.count, 1)
     }
 
+    /// The offer wait can be woken before the reporter's own callback runs, so
+    /// the step it returns must be enough to refuse an exhausted offer alone.
+    func testAnExhaustedOfferTakenByTheWaiterFirstBuildsNothing() throws {
+        let host = RecordingHost(), clocks = DeadlineClocks()
+        let coordinator = coordinator(host, clocks)
+        var wire = prepareAction()
+        wire.expiresInMs = 0
+        var wait = PreparedOfferWait(tappedAtMs: 0, floorSequence: 1)
+        let answer = PlaybackControlAnswer(requestSequence: 1, action: wire, preparation: "offered", sentAt: clocks.at(0))
+        guard case .offered(let prepared, let sentAt) = wait.observe(answer: answer, nowMs: 1) else {
+            return XCTFail("the wait takes the offer")
+        }
+        XCTAssertEqual(sentAt, clocks.at(0))
+        coordinator.offer(prepared, filmPositionMs: 1_000, sentAt: sentAt)
+        XCTAssertTrue(host.started.isEmpty, "nothing is fetched")
+        XCTAssertEqual(coordinator.pendingAcknowledgement?.state, .failed)
+        // The reporter's callback, second, finds a settled staging.
+        XCTAssertEqual(coordinator.offer(prepared, filmPositionMs: 1_000, sentAt: clocks.at(0)), .alreadySettled)
+        XCTAssertTrue(host.started.isEmpty)
+    }
+
     func testAResponseThatArrivesLateIsChargedFromItsSendInstant() {
         let host = RecordingHost(), clocks = DeadlineClocks()
         let coordinator = coordinator(host, clocks)
@@ -1620,6 +1641,38 @@ final class PreparedDeadlineCoordinatorTests: XCTestCase {
         await commit.value
         XCTAssertEqual(coordinator.pendingAcknowledgement?.state, .committed, "settlement decides, not the deadline")
         XCTAssertTrue(host.abandonments.isEmpty)
+        XCTAssertTrue(host.expired.isEmpty)
+    }
+
+    func testAReplyDuringHiddenAlignmentTightensTheDeadlineAndOneAfterExposureDoesNot() async {
+        let host = RecordingHost(), clocks = DeadlineClocks()
+        let gate = CommitGate()
+        host.commitGate = gate
+        let coordinator = coordinator(host, clocks)
+        let action = preparedAction(expiresInMs: 60_000)
+        coordinator.offer(action, filmPositionMs: 1_000, sentAt: clocks.continuous)
+        coordinator.successorIsMetadataReady()
+        coordinator.successorIsBuffered(throughMs: 40_000)
+        let commit = Task { await coordinator.commit() }
+        while host.commits.isEmpty { await Task.yield() }
+        XCTAssertEqual(coordinator.phase, .switching)
+        XCTAssertFalse(coordinator.reversibleDeadlineElapsed(for: action))
+        // Suspended in alignment: the switch lock holds, the deadline moves.
+        XCTAssertEqual(coordinator.offer(preparedAction(expiresInMs: 20_000), filmPositionMs: 1_000, sentAt: clocks.continuous), .busy)
+        XCTAssertEqual(coordinator.reversibleDeadline, clocks.at(17_000))
+        coordinator.noteOfferDeadline(preparedAction(expiresInMs: 0), sentAt: clocks.continuous)
+        XCTAssertTrue(coordinator.reversibleDeadlineElapsed(for: action), "the host refuses to expose it")
+        XCTAssertEqual(host.started.count, 1)
+        // Exposed: a later reply moves nothing.
+        coordinator.noteExposing(action)
+        let settled = coordinator.reversibleDeadline
+        clocks.continuousMs = -5_000
+        coordinator.offer(preparedAction(expiresInMs: 0), filmPositionMs: 1_000, sentAt: clocks.continuous)
+        coordinator.noteOfferDeadline(preparedAction(expiresInMs: 0), sentAt: clocks.continuous)
+        XCTAssertEqual(coordinator.reversibleDeadline, settled)
+        gate.open()
+        await commit.value
+        XCTAssertEqual(coordinator.pendingAcknowledgement?.state, .committed)
         XCTAssertTrue(host.expired.isEmpty)
     }
 

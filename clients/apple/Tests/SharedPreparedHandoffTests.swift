@@ -168,7 +168,7 @@ final class SharedPreparedHandoffTests: XCTestCase {
         XCTAssertNil(SharedPreparedHandoff.answer(.retry(afterMs: 500), sequence: 3))
         XCTAssertNil(SharedPreparedHandoff.answer(.refused, sequence: 3))
         XCTAssertEqual(wait.observe(answer: nil, nowMs: 1_000), .keepWaiting(nextExchangeMs: 1_000))
-        XCTAssertEqual(wait.observe(answer: SharedPreparedHandoff.answer(.offered(offer, preparation: "offered"), sequence: 3), nowMs: 2_000), .offered(offer.action))
+        XCTAssertEqual(wait.observe(answer: SharedPreparedHandoff.answer(.offered(offer, preparation: "offered"), sequence: 3), nowMs: 2_000), .offered(offer.action, sentAt: nil))
         var declined = PreparedOfferWait(tappedAtMs: 0, floorSequence: 2)
         XCTAssertEqual(declined.observe(answer: SharedPreparedHandoff.answer(.accepted(preparation: "none"), sequence: 2), nowMs: 10), .keepWaiting(nextExchangeMs: 1_000))
         XCTAssertEqual(declined.observe(answer: SharedPreparedHandoff.answer(.accepted(preparation: "none"), sequence: 3), nowMs: 1_100), .reopen(reason: "declined"))

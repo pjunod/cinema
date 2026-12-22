@@ -434,6 +434,9 @@ internal class SharedPlaybackOwner(
         val view = renderer.snapshot()
         try {
             val plan = successorPlan(h, view.positionMs)
+            // Building the plan can suspend on a new decision: fetch nothing
+            // if the budget ran out meanwhile.
+            check(!deadlinePassed(h)) { "the preparation expired while its plan was decided" }
             val successor = SharedStart.successor(requireNotNull(h.offer), current, plan.request)
             h.successorPlan = plan; h.successor = successor; h.preparedAtMs = clock()
             renderer.prepareSuccessor(client.playlistUrl(successor), view.positionMs, h.next.subtitle != null && !h.next.burn, successor.start.response)
@@ -458,6 +461,9 @@ internal class SharedPlaybackOwner(
         }
         if (!ready.ready) return
         h.ledger.metadataReady()?.let { acknowledge(it) }
+        // That exchange suspended, and its answer may have tightened the
+        // deadline or withdrawn the offer: park nothing for it.
+        if (h.withdrawn || sessionEnded || deadlinePassed(h)) { abandon(h, failed = true); fallBack(h); return }
         val hold = h.hold ?: RendezvousHold().also { created ->
             h.hold = created
             renderer.parkSuccessor(created.park(clock(), renderer.snapshot().positionMs).rendezvousFilmMs)

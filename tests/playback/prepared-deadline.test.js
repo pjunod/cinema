@@ -42,6 +42,7 @@ function harness(){
       incumbentElement:incumbent,hls:{destroyed:false}};
     p.prepared=state;begun.push(state);return state;
   };
+  const shippedNotePreparedBuffer=ctx.notePreparedBuffer;
   ctx.notePreparedBuffer=(p,state)=>{resumed.push(state);};
   const clock=new control.ElapsedClock({perfNow:()=>perf,wallNow:()=>wall,
     onDiscontinuity:reason=>ctx.notePreparedClockDiscontinuity(player,clock,reason)});
@@ -54,7 +55,7 @@ function harness(){
     if(prepare) ctx.handlePreparedReplacementAction(player,prepare,exchange);
     ctx.notePreparedDeadlineReply(player,exchange,prepare);
   }
-  return {ctx,player,clock,reporter,incumbent,timers,frames,acks,logs,begun,resumed,notified,reply,
+  return {ctx,player,clock,reporter,incumbent,spare,shippedNotePreparedBuffer,timers,frames,acks,logs,begun,resumed,notified,reply,
     // A control request leaving, as `Reporter.drain` marks it.
     send:()=>clock.mark(),
     // Both clocks advance together; due timers fire.
@@ -263,6 +264,77 @@ test("a revalidation reply that leaves the offer out holds the staging, never wi
   // A later current reply that carries the offer with a TTL completes it.
   h.reply(h.send(),offer({expires_in_ms:100_000}));
   assert.equal(state.deadline.revalidating,false);
+});
+
+// A native successor on the shipped attach path, at the point where only its
+// `loadedmetadata` is still to come.
+function nativeStaging(h){
+  const listeners=new Map(),calls=[];
+  let at=0;
+  Object.assign(h.spare,{readyState:1,seeking:false,buffered:{length:0},
+    addEventListener:(name,fn)=>listeners.set(name,fn),
+    removeEventListener:(name,fn)=>{if(listeners.get(name)===fn) listeners.delete(name);},
+    play(){calls.push("play");}});
+  Object.defineProperty(h.spare,"currentTime",{configurable:true,get:()=>at,
+    set(value){at=value;calls.push(`seek ${value}`);}});
+  Object.assign(h.ctx,{tok:url=>url,playbackFilmPositionMs:()=>10_000,
+    preparedChaseTargetSec:()=>13});
+  h.reply(h.send(),offer({expires_in_ms:120_000}));
+  const state=h.begun[0];
+  Object.assign(state,{hls:null,metadata:false,buffered:false,mediaOriginMs:0,startAtSec:0});
+  h.ctx.preparedNativeAttach(h.player,state,h.spare);
+  return {state,calls,metadata:()=>listeners.get("loadedmetadata")()};
+}
+
+test("metadata that lands while revalidating seeks, plays and acknowledges only once revalidated",()=>{
+  const h=harness(),native=nativeStaging(h);
+  h.ctx.notePlaybackClockDiscontinuity("resume");
+  h.reply(h.send(),{type:"none"});
+  native.metadata();
+  assert.deepEqual(native.calls,[],"no seek and no play while the time left is unknown");
+  assert.deepEqual(h.acks,[]);
+  h.reply(h.send(),offer());
+  assert.deepEqual(native.calls,[],"a reply without a TTL still holds it");
+  h.reply(h.send(),offer({expires_in_ms:100_000}));
+  assert.deepEqual(native.calls,["seek 13","play"],"the deferred step runs once");
+  assert.deepEqual(h.acks,[[ACTION,"metadata_ready"]]);
+  h.ctx.notePlaybackClockDiscontinuity("visible");
+  h.reply(h.send(),offer({expires_in_ms:90_000}));
+  assert.deepEqual(native.calls,["seek 13","play"],"and never again");
+});
+
+test("a deferred metadata step is dropped when revalidation withdraws the staging",()=>{
+  const h=harness(),native=nativeStaging(h);
+  h.ctx.notePlaybackClockDiscontinuity("resume");
+  native.metadata();
+  h.reply(h.send(),offer({expires_in_ms:0}));
+  assert.deepEqual(native.calls,[]);
+  assert.deepEqual(h.acks,[[ACTION,"failed"]]);
+});
+
+test("without a discontinuity metadata runs at once",()=>{
+  const h=harness(),native=nativeStaging(h);
+  native.metadata();
+  assert.deepEqual(native.calls,["seek 13","play"]);
+  assert.deepEqual(h.acks,[[ACTION,"metadata_ready"]]);
+});
+
+test("the buffer chase waits for revalidation, and never starts past the deadline",()=>{
+  const h=harness(),{state}=nativeStaging(h);
+  const chased=[];
+  h.ctx.preparedSuccessorBehind=()=>true;
+  h.ctx.preparedChaseIncumbent=()=>{chased.push(1);};
+  h.ctx.notePlaybackClockDiscontinuity("resume");
+  h.shippedNotePreparedBuffer(h.player,state);
+  assert.deepEqual(chased,[],"held while revalidating");
+  h.reply(h.send(),offer({expires_in_ms:100_000}));
+  h.shippedNotePreparedBuffer(h.player,state);
+  assert.deepEqual(chased,[1]);
+  h.timers.clear();h.frames.clear();
+  h.advance(100_000);
+  h.shippedNotePreparedBuffer(h.player,state);
+  assert.deepEqual(chased,[1]);
+  assert.deepEqual(h.failed(),[[ACTION,"failed"]]);
 });
 
 test("a second discontinuity during revalidation restarts it",()=>{

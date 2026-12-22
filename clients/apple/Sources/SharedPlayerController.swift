@@ -1138,6 +1138,7 @@ extension SharedPlayerController: PreparedSuccessorHost {
             discardPreparedSuccessor()
             return .expiredBeforeExposure
         }
+        preparation?.noteExposing(action)
         successor.replaceCurrentItem(with: nil)
         guard successor.currentItem == nil else { discardPreparedSuccessor(); return .refused }
         preparedPlayer = nil; preparedItem = nil; preparedOutput = nil
