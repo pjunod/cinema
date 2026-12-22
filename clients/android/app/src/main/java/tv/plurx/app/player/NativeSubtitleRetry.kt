@@ -15,8 +15,22 @@ internal fun HlsMultivariantPlaylist.storedSubtitleFormatId(trackId: String): St
     subtitles.singleOrNull { it.url?.getQueryParameter("track_id") == trackId }?.format?.id
 
 internal fun Tracks.exactTextTrack(formatId: String): Pair<TrackGroup, Int>? =
+    singleTextTrack { it == formatId }
+
+/**
+ * A sidecar attached to a directly played file. Media3 merges it with the file
+ * and publishes every format as `<source index>:<configured id>`, so the
+ * configured id never appears on its own there.
+ */
+internal fun Tracks.sidecarTextTrack(configuredId: String): Pair<TrackGroup, Int>? =
+    singleTextTrack { id ->
+        val source = id.substringBefore(':', missingDelimiterValue = "")
+        source.isNotEmpty() && source.all(Char::isDigit) && id.substringAfter(':') == configuredId
+    }
+
+private fun Tracks.singleTextTrack(matches: (String) -> Boolean): Pair<TrackGroup, Int>? =
     groups.asSequence().filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { group ->
-        (0 until group.length).asSequence().filter { group.getTrackFormat(it).id == formatId }
+        (0 until group.length).asSequence().filter { group.getTrackFormat(it).id?.let(matches) == true }
             .map { group.mediaTrackGroup to it }
     }.singleOrNull()
 
