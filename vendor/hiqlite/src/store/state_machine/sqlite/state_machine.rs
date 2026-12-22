@@ -22,6 +22,7 @@ use openraft::{
     EntryPayload, LogId, OptionalSend, Snapshot, SnapshotId, SnapshotMeta, StorageError,
     StorageIOError, StoredMembership,
 };
+use rusqlite::config::DbConfig;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{OpenFlags, OptionalExtension, ToSql};
 use serde::{Deserialize, Serialize};
@@ -683,6 +684,9 @@ impl StateMachineSqlite {
         Ok(())
     }
 
+    /// The writer's page cache, in SQLite's negative-KiB form (64 MiB).
+    const WRITER_CACHE_SIZE_KIB: i64 = -65_536;
+
     fn apply_pragmas(
         conn: &rusqlite::Connection,
         read_only: bool,
@@ -714,7 +718,17 @@ impl StateMachineSqlite {
         if read_only {
             enforce_read_pool_contract(conn)?;
         } else {
-            // conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+            // Replicated writes reuse prepared statements with different values.
+            // Bind-sensitive planning can recompile expensive triggers inside
+            // the serialized apply path. Keep writer plans stable across binds
+            // while SQLite continues to reprepare after schema changes.
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
+            // Every replicated apply runs on this one connection, serially.
+            // SQLite's 2 MiB default page cache re-reads the hot indexes and
+            // trigger targets of a database hundreds of MiB large on each
+            // apply; 64 MiB keeps them resident. The read pool keeps the
+            // default, so the cost is one connection's cache per node.
+            conn.pragma_update(None, "cache_size", Self::WRITER_CACHE_SIZE_KIB)?;
         }
 
         // TODO make configurable
@@ -1652,6 +1666,68 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
                 }))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod writer_plan_contracts {
+    use super::{DbConfig, StateMachineSqlite};
+    use rusqlite::{Connection, StatementStatus};
+
+    #[test]
+    fn only_the_writer_gets_the_larger_page_cache() -> rusqlite::Result<()> {
+        let cache_size = |conn: &Connection| -> rusqlite::Result<i64> {
+            conn.pragma_query_value(None, "cache_size", |row| row.get(0))
+        };
+        let writer = Connection::open_in_memory()?;
+        StateMachineSqlite::apply_pragmas(&writer, false, 32)?;
+        let reader = Connection::open_in_memory()?;
+        let reader_default = cache_size(&reader)?;
+        StateMachineSqlite::apply_pragmas(&reader, true, 32)?;
+
+        assert_eq!(cache_size(&writer)?, -65_536);
+        assert_eq!(cache_size(&reader)?, reader_default);
+        assert_ne!(reader_default, -65_536);
+        Ok(())
+    }
+
+    #[test]
+    fn bind_stable_writer_reprepares_after_trigger_ddl() -> rusqlite::Result<()> {
+        let writer = Connection::open_in_memory()?;
+        StateMachineSqlite::apply_pragmas(&writer, false, 32)?;
+        let reader = Connection::open_in_memory()?;
+        let reader_default = reader.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG)?;
+        StateMachineSqlite::apply_pragmas(&reader, true, 32)?;
+
+        assert!(writer.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG)?);
+        assert_eq!(
+            reader.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG)?,
+            reader_default
+        );
+        writer.execute_batch(
+            "CREATE TABLE media (id INTEGER PRIMARY KEY, owner TEXT, revision INTEGER DEFAULT 0);
+             CREATE INDEX media_owner ON media(owner);
+             CREATE TABLE audit (id INTEGER);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+             INSERT INTO media (id, owner)
+             SELECT i, CASE WHEN i<990 THEN 'common' ELSE 'rare' END FROM n;
+             ANALYZE;",
+        )?;
+        let mut update =
+            writer.prepare_cached("UPDATE media SET revision=revision+1 WHERE owner=?1")?;
+        assert_eq!(update.execute(["common"])?, 989);
+        assert_eq!(update.execute(["rare"])?, 11);
+        assert_eq!(update.get_status(StatementStatus::RePrepare), 0);
+
+        writer.execute_batch(
+            "CREATE TRIGGER audit_media AFTER UPDATE ON media
+             BEGIN INSERT INTO audit VALUES (NEW.id); END;",
+        )?;
+        assert_eq!(update.execute(["rare"])?, 11);
+        assert!(update.get_status(StatementStatus::RePrepare) > 0);
+        let audited: i64 = writer.query_row("SELECT COUNT(*) FROM audit", [], |row| row.get(0))?;
+        assert_eq!(audited, 11);
+        Ok(())
     }
 }
 

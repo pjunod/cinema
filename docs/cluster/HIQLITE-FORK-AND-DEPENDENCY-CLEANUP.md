@@ -58,7 +58,7 @@ compiles, stop and flag it — each is refused in §4, with its reason.
    ownership the finding actually asks for.
 5. **`cluster-wal-check` already runs on PRs.** F-build-ops-codehealth-5
    asks to "run `cluster-wal-check` + `cluster-store-check` on a schedule".
-   [ci.yml:818-835](../../.github/workflows/ci.yml) runs
+   [ci.yml:818-835](../../.forgejo/workflows/ci.yml) runs
    `make cluster-wal-check` whenever the scope selector says
    `cluster_auth == 'true'`, and `vendor/hiqlite/**` is in `cluster.auth`'s
    path list ([points.toml:490-493](../../validation/points.toml)). The
@@ -291,7 +291,7 @@ tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 ```
 
 One consumer:
-[crates/plurxd/src/library_search/semantic.rs](../../crates/plurxd/src/library_search/semantic.rs),
+[crates/plurxd-app/src/library_search/semantic.rs](../../crates/plurxd-app/src/library_search/semantic.rs),
 423 lines. Subtree: 13 `gemm*` crates, `pulp`, `rayon`/`rayon-core`, `half`,
 `safetensors`, `onig` + `onig_sys` (a C build in `cargo check` too),
 `esaxx-rs`, `spm_precompiled`, `fancy-regex 0.18`. Nothing in the workspace
@@ -307,7 +307,7 @@ The lanes that would and would not compile a non-default feature:
 
 | Lane | Command | Compiles `plurxd` default features? |
 |---|---|---|
-| main fast lane, Rust gate ([main-fast-lane.yml:127-130](../../.github/workflows/main-fast-lane.yml)) | `make effort-rust-check` → `cargo check --workspace --locked --all-targets`, then `make hiqlite-vendor-clippy` | yes |
+| main fast lane, Rust gate ([main-fast-lane.yml:127-130](../../.forgejo/workflows/main-fast-lane.yml)) | `make effort-rust-check` → `cargo check --workspace --locked --all-targets`, then `make hiqlite-vendor-clippy` | yes |
 | `make unit` ([Makefile:44-46](../../Makefile)) | `cargo test --workspace --exclude plurx-cluster-check --no-fail-fast` | yes |
 | Docker ([Dockerfile:21](../../Dockerfile)) | `cargo build --locked --release -p plurxd` | yes |
 | vendor clippy ([Makefile:156-159](../../Makefile)) | `cargo clippy --manifest-path vendor/hiqlite/Cargo.toml --lib --no-default-features --features auto-heal,cache,macros,sqlite` | n/a — and note it enables `cache`, which production does not |
@@ -609,7 +609,7 @@ stays a runtime setting, unchanged.
 - `Dockerfile:21` becomes `cargo build --locked --release -p plurxd
   --features semantic-search`.
 - The main fast lane's Rust gate
-  ([main-fast-lane.yml:127-130](../../.github/workflows/main-fast-lane.yml))
+  ([main-fast-lane.yml:127-130](../../.forgejo/workflows/main-fast-lane.yml))
   gains a second step: `cargo check --locked -p plurxd --features
   semantic-search`. Required, not optional — this is correction 17 and it is
   non-negotiable.
@@ -660,7 +660,7 @@ So `onig` stays until a candle release stops forcing `tokenizers/onig`
 on `plan/K-08-3-lean-probe`, which made the four inference crates optional
 behind a non-default `semantic-search` feature; the branch was deleted after
 the run and nothing from it is merged. To re-measure (for example after a
-candle upgrade), dispatch `.github/workflows/k08-build-measure.yml` on any
+candle upgrade), dispatch `.forgejo/workflows/k08-build-measure.yml` on any
 branch; it measures both sides whenever plurxd has that feature.
 
 **(d) The rayon pool, bounded without touching the global one.** The review
@@ -687,7 +687,7 @@ internal `par_iter` runs on this pool and the global pool is never built.
 `rayon` becomes a direct dependency of `plurxd`, gated by the same feature.
 
 **As built (2026-09-26, [#558](http://forge.lan:3000/noirr/plurx/pulls/558)).** `on_embed_pool` in
-[semantic.rs](../../crates/plurxd/src/library_search/semantic.rs) wraps the
+[semantic.rs](../../crates/plurxd-app/src/library_search/semantic.rs) wraps the
 whole of `Encoder::embed` (tokenize and forward). Two things were checked in
 candle 0.11.0's source first. Its CPU matmul passes gemm
 `Parallelism::Rayon(get_num_threads())`, and gemm-common runs those tasks as
@@ -811,7 +811,7 @@ runner's identity, and the M5 decision in §3.7(c) cites it.
 
 **As measured (2026-09-26, [#558](http://forge.lan:3000/noirr/plurx/pulls/558)).** Taken on the fast Rust gate's own
 runner class and container rather than by the prompt below, through the
-dispatch-only [`k08-build-measure.yml`](../../.github/workflows/k08-build-measure.yml)
+dispatch-only [`k08-build-measure.yml`](../../.forgejo/workflows/k08-build-measure.yml)
 running [`scripts/k08-build-measure`](../../scripts/k08-build-measure).
 Runner: `gha-media1-general-01`…`04` are four runners on one host, `media1`
 (`nproc` 16), with labels `self-hosted, Linux, X64, lab, general, high-cpu`
@@ -950,7 +950,7 @@ that proves it still handshakes.
 
 §3.7(a)'s benchmark only. No manifest change yet.
 
-Acceptance: `cargo test -p plurxd library_search::semantic::tokenizer_backends_agree
+Acceptance: `cargo test -p plurxd-app --lib library_search::semantic::tests::tokenizer_backends_agree
 -- --ignored` compares `onig` and `fancy-regex` token ids over the fixture
 corpus and prints the corpus size; the PR body records pass or the first
 divergence. On divergence, M5 drops (a) and says so.

@@ -21,7 +21,7 @@ from validation.runner import load_catalog
 ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = ROOT / "Dockerfile"
 MEDIA_DOCKERFILE = ROOT / "Dockerfile.media-runtime"
-DAEMON = ROOT / "crates/plurxd/src/dv_tools.rs"
+DAEMON = ROOT / "crates/plurxd-media-core/src/dv_tools.rs"
 PACKAGING = runpy.run_path(str(ROOT / "tools/dv_processing/bundle-manifest.py"))
 loader = SourceFileLoader("media_runtime_for_dv_helpers", str(ROOT / "scripts/media-runtime"))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -62,9 +62,19 @@ class DvHelperOwnershipTests(unittest.TestCase):
         # A context copy: no --from, so the helper sources are this checkout's.
         self.assertIn("COPY tools/dv_processing /build-inputs/dv_processing", helpers)
         build = [line for line in helpers if line.startswith("RUN ")]
-        # The bundle build, then the active-area, base-renderer and scanner
-        # segment-endpoint controls.
-        self.assertEqual(len(build), 4)
+        # The bundle build, then the active-area, closed-form golden,
+        # libdovi unknown-level, scanner segment-endpoint, refit pairing-exit
+        # and base-renderer controls.
+        self.assertEqual(len(build), 7)
+        pairing = next(line for line in build if "test_refit_pairing_exit.py" in line)
+        self.assertIn("LD_LIBRARY_PATH=/opt/dv-bundle/lib", pairing)
+        self.assertIn("--helper /opt/dv-bundle/bin/segment_decode_render", pairing)
+        self.assertIn("COPY vendor/dolby_vision /build-inputs/vendor/dolby_vision/", helpers)
+        libdovi = next(line for line in build if "test_libdovi_unknown_levels" in line)
+        self.assertIn("/opt/dv-dependencies/lib/libdovi.a", libdovi)
+        self.assertIn("for name in p81 p7-fel; do", libdovi)
+        self.assertIn("SYNTHETIC-cm4plus-$name.hevc", libdovi)
+        self.assertIn("check_unknown_levels.py", libdovi)
         self.assertIn("sh /build-inputs/dv_processing/build-bundle.sh /opt/dv-dependencies /opt/dv-bundle", build[0])
         self.assertIn("bundle-manifest.py /opt/dv-bundle/sources /opt/dv-bundle --verify", build[0])
         runtime = instructions(stage(source, "runtime"))
@@ -82,10 +92,10 @@ class DvHelperOwnershipTests(unittest.TestCase):
         self.assertEqual(runtime[runtime.index(verdict) - 1], "USER plurx")
         self.assertLess(runtime.index("COPY --from=build /plurxd /usr/local/bin/plurxd"), runtime.index(verdict))
         self.assertNotIn("dv-helper-source-sha256", source)
-        main = (ROOT / "crates/plurxd/src/main.rs").read_text(encoding="utf-8")
+        main = (ROOT / "crates/plurxd/src/lib.rs").read_text(encoding="utf-8")
         self.assertIn("crate::dv_tools::installed_helper_identity().await", main)
         capture = DAEMON.read_text(encoding="utf-8")
-        capture = capture[capture.index("pub(crate) async fn installed_helper_identity()"):]
+        capture = capture[capture.index("pub async fn installed_helper_identity()"):]
         self.assertIn("ToolSet::capture()", capture[:capture.index("\n}\n")])
         # The bundle is installed nowhere else, and the pinned bases stay untouched.
         self.assertEqual(source.count("/usr/lib/plurx/dv-processing\n"), 2)
@@ -162,6 +172,31 @@ class DvHelperOwnershipTests(unittest.TestCase):
             self.assertIn(f"  RUN({case});", source)
             self.assertIn(case, wrapper)
         self.assertIn("test_l5_cm29_crop_domain_excludes_adversarial_bars", cases)
+
+    def test_application_build_runs_the_dv_dm_golden_control(self):
+        """test_dv_dm pins the closed-form model's outputs. Outside the image
+        build nothing ran it, so two model changes (3185bac989, db36550fe3)
+        moved its goldens unseen; the image build now fails instead."""
+        helpers = instructions(stage(DOCKERFILE.read_text(encoding="utf-8"), "dv-processing-helpers"))
+        control = [line for line in helpers if "test_dv_dm" in line]
+        self.assertEqual(len(control), 1)
+        run = control[0]
+        self.assertTrue(run.startswith("RUN "))
+        self.assertGreater(helpers.index(run), helpers.index(
+            next(line for line in helpers if "build-bundle.sh /opt/dv-dependencies" in line)))
+        self.assertIn("-Wall -Wextra -Werror", run)
+        self.assertIn("/build-inputs/dv_processing/controls/test_dv_dm.c /opt/dv-dependencies/lib/libdovi.a", run)
+        self.assertIn("-o /build-inputs/test_dv_dm", run)
+        # Executed last, on the committed tags: its status is the step's.
+        self.assertTrue(run.rstrip().endswith(
+            "/build-inputs/test_dv_dm /build-inputs/dv_processing/controls/tags"))
+        self.assertNotIn("NDEBUG", run)
+        self.assertNotIn("||", run)
+        self.assertNotIn(";", run)
+        # The goldens fail the control at the tolerance they were pinned with.
+        source = (ROOT / "tools/dv_processing/controls/test_dv_dm.c").read_text(encoding="utf-8")
+        self.assertIn("if (fabs(got[c] - golden[k].g[c]) > 2e-6) bad = 1;", source)
+        self.assertIn('if (bad) { fprintf(stderr, "golden values moved\\n"); return 1; }', source)
 
     def test_application_build_runs_the_scanner_segment_endpoint_controls(self):
         helpers = instructions(stage(DOCKERFILE.read_text(encoding="utf-8"), "dv-processing-helpers"))
@@ -282,7 +317,8 @@ class DvHelperOwnershipTests(unittest.TestCase):
         catalog = load_catalog(ROOT / "validation/points.toml")
         for path in ("tools/dv_processing/dv_dm.h", "tools/dv_processing/mux_rgb.c",
                      "tools/dv_processing/hevc-rasl-frame-thread.patch",
-                     "tools/dv_quality/backends/parsed-rpu/resolved-Cargo.lock"):
+                     "tools/dv_processing/dovi_tool.Cargo.lock",
+                     "vendor/dolby_vision/src/rpu/extension_metadata/mod.rs"):
             scope = scope_for_paths(catalog, (path,))
             for lane in ("rust", "release_build", "container"):
                 self.assertTrue(scope[lane], f"{path} must select {lane}")
@@ -305,6 +341,9 @@ class DvHelperOwnershipTests(unittest.TestCase):
         for line in instructions(dependencies):
             if line.startswith("COPY ") and "--from=" not in line:
                 copied.update(part for part in line.split()[1:-1] if part.startswith("tools/"))
+                # A vendored crate is copied whole: every file of it is an input.
+                copied.update(part.rstrip("/") + "/**" for part in line.split()[1:-1]
+                              if part.startswith("vendor/"))
         listed = {f"{directory}/{pattern}" for directory, patterns in media_runtime.DV_DEPENDENCY_INPUTS
                   for pattern in patterns}
         self.assertEqual(copied - {"tools/dv_processing/dependency-inputs.sh"}, listed)
@@ -312,6 +351,35 @@ class DvHelperOwnershipTests(unittest.TestCase):
             printed = subprocess.run(["sh", str(ROOT / "tools/dv_processing/dependency-inputs.sh")],
                                      check=True, capture_output=True).stdout
             self.assertEqual("sha256:" + hashlib.sha256(printed).hexdigest(), recorded[0])
+
+    def test_runtime_dovi_tool_must_be_built_from_this_trees_parser(self):
+        # The media runtime records the parser sources its dovi_tool was built
+        # from; the application image prints the same list from its own tree
+        # and refuses a runtime whose dovi_tool came from another parser.
+        media = MEDIA_DOCKERFILE.read_text(encoding="utf-8")
+        dovi = stage(media, "dovi-tool-build")
+        self.assertIn("tools/dv_processing/dovi-tool-inputs.sh ./", dovi)
+        self.assertIn("sh dovi-tool-inputs.sh /build-inputs /build-inputs/vendor "
+                      "> /opt/dovi-tool/doc/build-inputs.sha256", dovi)
+        self.assertIn("COPY --from=dovi-tool-build /opt/dovi-tool/doc/ /usr/share/doc/dovi_tool/",
+                      stage(media, "runtime-assets"))
+        source = DOCKERFILE.read_text(encoding="utf-8")
+        self.assertIn("sh /build-inputs/dv_processing/dovi-tool-inputs.sh /build-inputs/dv_processing "
+                      "/build-inputs/vendor", stage(source, "dv-processing-helpers"))
+        self.assertIn("cmp /opt/dv-controls/dovi-tool-inputs.sha256 "
+                      "/usr/share/doc/dovi_tool/build-inputs.sha256", stage(source, "runtime"))
+        if shutil.which("sha256sum"):
+            tools = ROOT / "tools/dv_processing"
+            printed = subprocess.run(["sh", str(tools / "dovi-tool-inputs.sh"), str(tools), str(ROOT / "vendor")],
+                                     check=True, capture_output=True, text=True).stdout.splitlines()
+            # A subset of the dependency inputs, so publishing new dependencies
+            # for a parser change is also the signal to publish a new runtime.
+            dependencies = subprocess.run(["sh", str(tools / "dependency-inputs.sh")],
+                                          check=True, capture_output=True, text=True).stdout.splitlines()
+            self.assertTrue(printed)
+            self.assertLessEqual(set(printed), set(dependencies))
+            self.assertTrue(any(line.endswith("  dolby_vision/src/rpu/extension_metadata/mod.rs")
+                                for line in printed))
 
     def test_dependency_recipe_has_not_changed_since_the_pinned_publication(self):
         source = DOCKERFILE.read_text(encoding="utf-8")
@@ -336,7 +404,7 @@ class DvHelperOwnershipTests(unittest.TestCase):
             media = (root / "Dockerfile.media-runtime").read_text(encoding="utf-8")
             for old, new in (("ARG DEBIAN_SNAPSHOT=20260928T000000Z\nARG TARGETARCH\nARG PLURX_DV_BUILD_JOBS",
                               "ARG DEBIAN_SNAPSHOT=20261001T000000Z\nARG TARGETARCH\nARG PLURX_DV_BUILD_JOBS"),
-                             ("libvulkan-dev glslang-dev", "libvulkan-dev libfoo-dev glslang-dev"),
+                             ("cmake libvulkan-dev", "cmake libvulkan-dev libfoo-dev"),
                              ("AS dv-processing-dependencies\n", "AS dv-processing-dependencies\nARG EXTRA=1\n")):
                 self.assertEqual(media.count(old), 1, old)
                 (root / "Dockerfile.media-runtime").write_text(media.replace(old, new), encoding="utf-8")
@@ -360,6 +428,27 @@ class DvHelperOwnershipTests(unittest.TestCase):
             pins[0][1], media_runtime.UNPUBLISHED,
             "the DV build dependencies are not published yet: run the publish media runtime workflow, "
             "copy the DV-Build-Dependencies index public and run scripts/media-runtime pin-dv-dependencies")
+
+    def test_libplacebo_links_the_pinned_shader_compiler(self):
+        # glslang older than 15.1 maps a Vulkan 1.4 target to SPIR-V 1.0 rules,
+        # so its optimizer rejects every shader and libplacebo silently ships
+        # unoptimized SPIR-V. The compiler is built from pinned sources only.
+        dependencies = instructions(stage(MEDIA_DOCKERFILE.read_text(encoding="utf-8"),
+                                          "dv-processing-dependencies"))
+        self.assertFalse([line for line in dependencies if re.search(r"\bglslang", line)],
+                         "the dependency stage must not install a distribution glslang")
+        fetcher = runpy.run_path(str(ROOT / "tools/dv_processing/fetch_renderer_sources.py"))
+        sources = {source["component"]: source for source in fetcher["SOURCES"]}
+        self.assertEqual(sources["glslang"]["revision"], "16.6.0")
+        for name in ("glslang", "SPIRV-Tools", "SPIRV-Headers"):
+            self.assertRegex(sources[name]["sha256"], r"^[0-9a-f]{64}$", name)
+        build = (ROOT / "tools/dv_processing/build-dependencies.sh").read_text(encoding="utf-8")
+        self.assertIn("-DENABLE_OPT=ON", build)
+        self.assertIn("-Dglslang=enabled", build)
+        self.assertIn("-Dprefer_static=true", build)
+        guard = 'grep -q "$root/glslang/lib/libSPIRV-Tools-opt.a" "$root/placebo-build/build.ninja"'
+        self.assertIn(guard, build)
+        self.assertLess(build.index("meson install -C \"$root/placebo-build\""), build.index(guard))
 
 
 if __name__ == "__main__":

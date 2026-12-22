@@ -311,7 +311,7 @@ async fn scan_request_removed_paths_round_trip_on_every_backend() {
 /// whole-library work.
 #[tokio::test]
 async fn probe_only_requests_are_their_own_job_on_every_backend() {
-    for_each_backend(|store, backend| async move {
+    for_each_fresh_backend(|store, backend| async move {
         let library = store
             .create_library(&NewLibrary {
                 name: format!("Probe only {backend}"),

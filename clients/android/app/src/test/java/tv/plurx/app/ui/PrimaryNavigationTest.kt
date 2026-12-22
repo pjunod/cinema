@@ -1,0 +1,114 @@
+package tv.plurx.app.ui
+
+import android.app.Application
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.ViewModelStore
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.ComposeNavigator
+import androidx.navigation.compose.composable
+import androidx.navigation.createGraph
+import androidx.navigation.navigation
+import org.junit.Assert.assertEquals
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+/** The shell's tab presses, against a controller shaped like MainActivity's graph. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+class PrimaryNavigationTest {
+    private val primaries = listOf("home", "libraries", "live-tv", "search", "shared-libraries", "settings")
+
+    private fun controller(): NavHostController {
+        val owner = object : LifecycleOwner {
+            val registry = LifecycleRegistry.createUnsafe(this).apply { currentState = Lifecycle.State.RESUMED }
+            override val lifecycle: Lifecycle get() = registry
+        }
+        return NavHostController(RuntimeEnvironment.getApplication()).apply {
+            navigatorProvider.addNavigator(ComposeNavigator())
+            setLifecycleOwner(owner)
+            setViewModelStore(ViewModelStore())
+            graph = createGraph(startDestination = "viewer") {
+                navigation(startDestination = "home", route = "viewer") {
+                    (primaries + listOf("sharing-settings", "live-tv-settings", "remote-devices", "detail")).forEach { composable(it) {} }
+                }
+            }
+        }
+    }
+
+    private val NavHostController.route get() = currentDestination?.route
+
+    @Test
+    fun homeLeavesSettingsThatWasOpenedOverHome() {
+        // Standard opens Settings on top of Home; switching layout there keeps that stack.
+        val nav = controller()
+        nav.navigate("settings")
+        nav.navigatePrimary("home", primaries)
+        assertEquals("home", nav.route)
+        nav.navigatePrimary("home", primaries)
+        assertEquals("home", nav.route)
+    }
+
+    @Test
+    fun homeStillWinsAfterVisitingAnotherTab() {
+        val nav = controller()
+        nav.navigate("settings")
+        nav.navigatePrimary("libraries", primaries)
+        assertEquals("libraries", nav.route)
+        nav.navigatePrimary("home", primaries)
+        assertEquals("home", nav.route)
+    }
+
+    @Test
+    fun aTabKeepsItsOwnPagesAcrossTabSwitches() {
+        listOf("sharing-settings", "live-tv-settings", "remote-devices").forEach { page ->
+            val nav = controller()
+            nav.navigatePrimary("settings", primaries)
+            nav.navigate(page)
+            nav.navigatePrimary("home", primaries)
+            assertEquals("home", nav.route)
+            nav.navigatePrimary("settings", primaries)
+            assertEquals(page, nav.route)
+        }
+    }
+
+    @Test
+    fun pressingTheShowingTabReturnsToItsFirstPage() {
+        val nav = controller()
+        nav.navigate("detail")
+        nav.navigatePrimary("home", primaries)
+        assertEquals("home", nav.route)
+
+        nav.navigatePrimary("settings", primaries)
+        nav.navigate("sharing-settings")
+        nav.navigate("shared-libraries")
+        nav.navigatePrimary("settings", primaries)
+        assertEquals("settings", nav.route)
+    }
+
+    @Test
+    fun pressingLiveTvOpenedFromHomeKeepsThatScreen() {
+        // A second Live TV screen would restart playback and take a second tuner lease.
+        val nav = controller()
+        nav.navigate("live-tv")
+        val watching = nav.currentBackStackEntry?.id
+        nav.navigatePrimary("live-tv", primaries)
+        assertEquals("live-tv", nav.route)
+        assertEquals(watching, nav.currentBackStackEntry?.id)
+        nav.navigatePrimary("home", primaries)
+        assertEquals("home", nav.route)
+    }
+
+    @Test
+    fun primaryOfCountsQueryRoutesAsTheirTab() {
+        val tabs = listOf("live-tv", "library-channels", "settings")
+        assertEquals("live-tv", primaryOf("live-tv?channel={channel}", tabs))
+        assertEquals("library-channels", primaryOf("library-channels?item={item}", tabs))
+        assertEquals(null, primaryOf("live-tv-settings", tabs))
+        assertEquals(null, primaryOf(null, tabs))
+    }
+}

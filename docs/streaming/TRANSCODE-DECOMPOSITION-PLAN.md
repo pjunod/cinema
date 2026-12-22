@@ -795,7 +795,7 @@ points, four faults as return values (`staged_read_fault`,
 return value that replaces the `#[cfg(not(test))]` stage-and-prime twin
 (production primes; hooks that decline stage the durable row only, on this node,
 as a selection change). The keyed module statics became `HlsRouteTestHooks`'
-per-state tables. The test-only `AppState::new` installs the test hooks with
+per-state tables. The daemon test fixture `test_state::new` installs the test hooks with
 priming off, because the stage-only choice applied to every test build (Decision
 D-M8-K), and `prime_prepared_successors` turns it on; `AppState::new_unhooked`
 leaves the no-op, and arming a point on such a state installs test hooks that

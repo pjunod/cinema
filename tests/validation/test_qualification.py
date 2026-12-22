@@ -16,7 +16,7 @@ class QualificationReceiptCase(unittest.TestCase):
             "GITHUB_HEAD_REF": "effort/playback-control",
             "GITHUB_BASE_REF": "main",
             "GITHUB_SHA": "a" * 40,
-            "GITHUB_WORKFLOW_REF": "pjunod/plurx/.github/workflows/ci.yml@refs/pull/1/merge",
+            "GITHUB_WORKFLOW_REF": "pjunod/plurx/.forgejo/workflows/ci.yml@refs/pull/1/merge",
             "GITHUB_RUN_ID": "123",
             "GITHUB_RUN_ATTEMPT": "1",
             "PLURX_PULL_REQUEST": "42",

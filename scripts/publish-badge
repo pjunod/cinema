@@ -153,6 +153,11 @@ try:
     }
     if "landing_commit" in receipt:
         sanitized["landing_commit"] = identity(receipt, "landing_commit", 40)
+    if "source_kind" in receipt:
+        run_id = receipt["run_id"]
+        if receipt["source_kind"] != "post-merge" or type(run_id) is not int or not 0 < run_id < 2**63:
+            raise ValueError("invalid post-merge provenance")
+        sanitized.update(source_kind="post-merge", run_id=run_id)
     if "measured_at_utc" in receipt:
         value = receipt["measured_at_utc"]
         if not isinstance(value, str) or len(value) > 64:

@@ -79,6 +79,7 @@ function harness({ native = true, send = request => Promise.resolve(answer(reque
     setTimeout: setTimer, clearTimeout: clearTimer, performance: { now: () => now }, Date,
     ENDED_SLACK_SEC: 5, PERSISTENT_STALL_MS: 8000, SERVER: {}, PlaybackPolicy: { isPauseGraceExpiry: () => false },
     raisePlaybackSurface() {}, playbackSurfaceGeneration: () => null,
+    clearEffectiveProcessing(player) { player.effectiveProcessing = null; },
     hasPendingPlaybackOpen: () => false, playbackControlCapabilities: () => capabilities,
     playbackControlSelection: () => ({ quality: { mode: "auto" }, audio_track: 0,
       subtitle: { mode: "off", track: null }, audio_offset_ms: 0, codec: "auto", dynamic_range: "auto" }),
@@ -104,8 +105,6 @@ function harness({ native = true, send = request => Promise.resolve(answer(reque
   for (const name of ["PREPARED_RETIRE_MAX_MS", "PREPARED_RETIRE_IDLE_TIMEOUT_MS", "PREPARED_RETIRE_ADVANCING_FRAMES"])
     vm.runInContext(source("player/prepared-replacement.js", name), context);
   for (const [file, names] of [
-    ["detail/dynamic-range.js", ["clearEffectiveProcessing", "ENHANCEMENT_STAGES",
-      "enhancementStatusFromWire", "updateEnhancementStatus"]],
     ["player/stall-diagnosis.js", ["playbackOwnsAttachedMedia"]],
     ["player/session.js", ["playbackControlBufferedRange", "playbackControlObservationOverride", "playbackControlSnapshot"]],
     ["player/prepared-replacement.js", ["preparedState", "pendingPlaybackControlAcknowledgement",
@@ -671,6 +670,54 @@ test("first-frame commit freezes the incumbent capture before its actual physica
   assert.equal(h.p.controlReporter, null, "accepted commit closes the old reporter synchronously");
 });
 
+test("an incumbent FEL receipt cannot settle the prepared successor's enhancement chip", async () => {
+  const bootstrap = { protocol: control.PROTOCOL, generation: "77777777-7777-4777-8777-777777777777",
+    url: `/api/v1/hls/${nextSession}/control`, control_epoch: 1,
+    next_exchange_ms: 1000, lease_timeout_ms: 300000 };
+  let successorApplied = false;
+  const h = harness({ successorBootstrap: bootstrap, send: request => Promise.resolve(answer(request,
+    request.generation === ownerGeneration || successorApplied
+      ? { effective_processing: { fel_contributed: true } } : {})) });
+  for (const name of ["clearEffectiveProcessing", "nextEnhancementStatus", "setPlayerEnhancementStatus"])
+    vm.runInContext(source("detail/dynamic-range.js", name), h.context);
+  h.state.enhancementStatus = { stage: "preparing" };
+  h.state.enhancementIntent = h.p.controlIntentGeneration;
+  h.state.enhancement = { active: ["FEL"], requires_effective_processing: true };
+  await flush();
+  assert.equal(h.p.effectiveProcessing.fel_contributed, true);
+  assert.equal(h.p.enhancementStatus, null);
+  h.expose();
+  assert.equal(h.p.effectiveProcessing, null);
+  assert.equal(h.p.enhancementStatus.stage, "preparing");
+  h.prove(); h.retire();
+  await h.advance(250); await h.advance(0);
+  assert.equal(h.p.controlReporter.bootstrap.generation, bootstrap.generation);
+  assert.equal(h.p.enhancementStatus.stage, "preparing");
+  successorApplied = true;
+  await h.advance(1100);
+  assert.equal(h.p.effectiveProcessing.fel_contributed, true);
+  assert.equal(h.p.enhancementStatus, null);
+  h.p.controlReporter.stop();
+});
+
+for (const status of [403, 409]) test(`a control ${status} retires the old owner's enhancement chip`, async () => {
+  const generation = "77777777-7777-4777-8777-777777777777";
+  const failure = Object.assign(new Error("owner lost"), status === 409
+    ? { status, code: "owner_changed", generation, controlEpoch: 2 }
+    : { status });
+  const h = harness({ send: (request, count) => count === 2
+    ? Promise.reject(failure) : Promise.resolve(answer(request)) });
+  for (const name of ["clearEffectiveProcessing", "nextEnhancementStatus", "setPlayerEnhancementStatus"])
+    vm.runInContext(source("detail/dynamic-range.js", name), h.context);
+  await flush();
+  h.context.setPlayerEnhancementStatus(h.p, { stage: "preparing" });
+  await h.advance(1100);
+  assert.equal(h.p.enhancementStatus, null);
+  assert.equal(h.reporter.stopped, status === 403);
+  if (status === 409) assert.equal(h.reporter.bootstrap.generation, generation);
+  h.reporter.stop();
+});
+
 for (const proven of [false, true]) test(`old progress responses cannot publish predecessor processing or prepare actions after ${proven ? "first-frame proof and retirement" : "exposure"}`, async () => {
   const held = deferred(); const h = harness({ send: () => held.promise }); h.expose();
   if (proven) { h.prove(); h.retire(); }
@@ -942,23 +989,3 @@ for (const lost of [false, true]) for (const closing of [false, true])
     assert.equal(h.recovered.length, 0);
     assert.equal(h.reporter.stopped, true);
   });
-
-test("the accepted commit keeps the enhancement pending until its successor proves processing", async () => {
-  const bootstrap = { protocol: control.PROTOCOL, generation: "77777777-7777-4777-8777-777777777777",
-    url: `/api/v1/hls/${nextSession}/control`, control_epoch: 1,
-    next_exchange_ms: 1000, lease_timeout_ms: 300000 };
-  let processing = null;
-  const h = harness({ successorBootstrap: bootstrap, send: request =>
-    Promise.resolve(answer(request, { effective_processing: request.generation === bootstrap.generation
-      ? processing : null })) });
-  await flush();
-  h.p.enhancementStatus = { stage: "switching", actionId, sessionId: nextSession };
-  h.expose(); h.prove(); h.retire();
-  await h.advance(250); await h.advance(0);
-  assert.equal(h.p.controlReporter.bootstrap.generation, bootstrap.generation);
-  assert.equal(h.p.enhancementStatus.stage, "switching");
-  processing = { generation: bootstrap.generation, profile81_reconstructed: true };
-  await h.advance(1000);
-  assert.equal(h.p.effectiveProcessing, processing);
-  assert.equal(h.p.enhancementStatus, null);
-});

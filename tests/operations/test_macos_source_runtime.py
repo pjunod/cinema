@@ -156,6 +156,22 @@ class MacosSourceToolchainTests(unittest.TestCase):
         self.assertEqual(env["PATH"], f"{self.rustc.parent}:/opt/homebrew/bin:/usr/bin")
 
 
+class MacosSourceVariantTests(unittest.TestCase):
+    def test_the_installed_agent_environment_chooses_the_daemon_build(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            home = Path(scratch)
+            self.assertEqual(runtime.plurxd_features(home), [])
+            cluster = home / "Volumes/x/plurx"
+            cluster.mkdir(parents=True)
+            (cluster / "storage-mode.json").write_text('{"mode": "cluster"}')
+            agent = home / "Library/LaunchAgents/com.plurx.plurxd.plist"
+            agent.parent.mkdir(parents=True)
+            agent.write_bytes(plistlib.dumps({"Label": "com.plurx.plurxd",
+                                              "EnvironmentVariables": {"PLURX_DATA_DIR": str(cluster)}}))
+            with mock.patch.dict(os.environ, {"PLURXD_VARIANT": ""}):
+                self.assertEqual(runtime.plurxd_features(home), ["--features", "cluster"])
+
+
 class MacosSourceRuntimeTests(unittest.TestCase):
     def test_source_closure_attests_native_identity_and_complete_files(self):
         with tempfile.TemporaryDirectory() as work:
@@ -252,7 +268,7 @@ with open(os.environ["SOURCE_TEST_LOG"], "a") as stream: stream.write("build-com
 package = pathlib.Path(sys.argv[sys.argv.index("--output") + 1])
 (package / "control").mkdir(parents=True)
 control = package / "control/plurx-control"
-control.write_text('#!/bin/sh\\ncase "$*" in *--preflight*) echo "preflight $*" >> "$SOURCE_TEST_LOG"; [ ! -e "$HOME/Applications/Plurx Server.app" ]; exit $?;; esac\\necho "bootstrap $*" >> "$SOURCE_TEST_LOG"\\nif [ "${SOURCE_TEST_BOOTSTRAP_FAIL:-0}" = 1 ]; then [ "${SOURCE_TEST_PARTIAL:-0}" != 1 ] || mkdir -p "$HOME/Library/Application Support/plurx/runtime"; exit 1; fi\\nmkdir -p "$HOME/Library/Application Support/plurx"\\necho \\'{"browser_origin":"http://127.0.0.1:32400"}\\' > "$HOME/Library/Application Support/plurx/installation.json"\\n')
+control.write_text('#!/bin/sh\\ncase "$*" in status) printf \\'{"result":{"service_state":"%s"}}\\\\n\\' "${SOURCE_TEST_SERVICE_STATE:-stopped}"; exit 0;; *--preflight*) echo "preflight $*" >> "$SOURCE_TEST_LOG"; [ ! -e "$HOME/Applications/Plurx Server.app" ]; exit $?;; esac\\necho "bootstrap $*" >> "$SOURCE_TEST_LOG"\\nif [ "${SOURCE_TEST_BOOTSTRAP_FAIL:-0}" = 1 ]; then [ "${SOURCE_TEST_PARTIAL:-0}" != 1 ] || mkdir -p "$HOME/Library/Application Support/plurx/runtime"; exit 1; fi\\nmkdir -p "$HOME/Library/Application Support/plurx"\\necho \\'{"browser_origin":"http://127.0.0.1:32400"}\\' > "$HOME/Library/Application Support/plurx/installation.json"\\n')
 control.chmod(0o755)
 ''')
 
@@ -393,7 +409,50 @@ exit 113
         self.assertIn("build-complete", calls)
         self.assertRegex(calls, r"bootstrap bootstrap macos-source --package .* --no-start")
         self.assertNotIn("bootstrap start", calls)
+        self.assertIn("Plurx installed successfully.", result.stdout)
+        self.assertIn("The server is stopped.", result.stdout)
         self.assertIn("open " + str(self.root / "home/Applications/Plurx Server.app"), calls)
+
+    def test_managed_source_upgrade_requests_start_and_waits_for_readiness(self):
+        record = self.root / "home/Library/Application Support/plurx/installation.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"browser_origin":"http://127.0.0.1:32400"}')
+
+        result = self.install()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(self.calls(), r"bootstrap bootstrap macos-source --package .* --start")
+        self.assertNotIn("bootstrap start", self.calls())
+        self.assertIn("waiting for http://127.0.0.1:32400/readyz", result.stdout)
+        self.assertNotIn("The server is stopped.", result.stdout)
+
+    def test_managed_stopped_upgrade_reports_success_and_offers_start(self):
+        record = self.root / "home/Library/Application Support/plurx/installation.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"browser_origin":"http://127.0.0.1:32400"}')
+
+        result = self.install("--no-start")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Plurx installed successfully.", result.stdout)
+        self.assertIn("The server is stopped.", result.stdout)
+        self.assertIn("plurx-control start", result.stdout)
+        self.assertRegex(self.calls(), r"bootstrap bootstrap macos-source --package .* --no-start")
+        self.assertNotIn("bootstrap start", self.calls())
+        self.assertNotIn("waiting for http", result.stdout)
+
+    def test_managed_upgrade_reports_latest_service_state(self):
+        record = self.root / "home/Library/Application Support/plurx/installation.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"browser_origin":"http://127.0.0.1:32400"}')
+        self.env["SOURCE_TEST_SERVICE_STATE"] = "running"
+
+        self.mock_gui()
+        result = self.run_mode("binary")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Plurx installed successfully.", result.stdout)
+        self.assertNotIn("The server is stopped.", result.stdout)
 
     def test_gui_binary_install_preserves_existing_managed_running_policy(self):
         self.mock_gui()
@@ -420,6 +479,25 @@ exit 113
         self.assertIn("no files changed", result.stderr)
         self.assertEqual(daemon.read_text(), "unrelated-prefix-daemon")
         self.assertEqual(self.calls(), "")
+
+    def test_native_macos_uninstall_hands_off_to_the_installed_control_tool(self):
+        support = self.root / "home/Library/Application Support/plurx"
+        record = support / "installation.json"
+        record.parent.mkdir(parents=True)
+        record.write_text("{}")
+        control = support / "runtime/control/plurx-control"
+        control.parent.mkdir(parents=True)
+        control.write_text('#!/bin/sh\necho "plurx-control $*" >> "$SOURCE_TEST_LOG"\n')
+        control.chmod(0o755)
+        prefix = self.root / "other-prefix"
+        daemon = prefix / "bin/plurxd"
+        daemon.parent.mkdir(parents=True)
+        daemon.write_text("unrelated-prefix-daemon")
+        result = self.install("--uninstall", "--prefix", str(prefix))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls().strip(), "plurx-control uninstall --confirm-interruption")
+        self.assertIn("kept ~/Library/Application Support/plurx", result.stdout)
+        self.assertEqual(daemon.read_text(), "unrelated-prefix-daemon")
 
     def test_native_linux_uninstall_refuses_before_service_or_prefix_mutation(self):
         destination = self.root / "linux-root"

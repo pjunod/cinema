@@ -101,7 +101,7 @@ These are existing source anchors, not claims that the new report exists:
 | Existing surface | Reuse and limit |
 |---|---|
 | [HTTP system diagnostics](../../crates/plurxd/src/http/system.rs) | Client-log ingestion, admin system/log/playback-event views. Ordinary report callers must not gain the admin endpoints |
-| [Log rings](../../crates/plurxd/src/logbuf.rs) and [telemetry writer](../../crates/plurxd/src/telemetry.rs) | Bounded observation and loss accounting. In-memory rings disappear on restart; playback retention can be disabled |
+| [Log rings](../../crates/plurxd/src/logbuf.rs) and [telemetry writer](../../crates/plurxd-telemetry/src/telemetry.rs) | Bounded observation and loss accounting. In-memory rings disappear on restart; playback retention can be disabled |
 | [Cluster bundle](../../crates/plurxd/src/http/cluster_operations.rs) | ZIP/manifest/redaction precedent. Its aggregate status and local cluster-log tail are not a playback incident spanning every worker |
 | [Session log correlation](../../crates/plurxd/src/transcode/session_log.rs) | Non-secret session digest. Raw stream session identifiers are bearer capabilities and must not enter a report |
 | [Web early errors](../../crates/plurxd/src/web/core/errors.js) and [API helper](../../crates/plurxd/src/web/core/api.js) | Bootstrap failures and request outcomes; current authenticated best-effort delivery is not offline evidence |

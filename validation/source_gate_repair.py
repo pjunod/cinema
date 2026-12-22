@@ -11,6 +11,7 @@ import subprocess
 import sys
 import zipfile
 
+from validation import mirror_guard
 from validation import promotion_unit_retention as retention
 from validation import python_unit_receipts as receipts
 from validation import retained_lane_commands as native
@@ -660,8 +661,8 @@ def android_device_source_projection(prior, candidate):
 
     def projected(source, path):
         raw = retention.git_bytes(source, path)
-        if path == '.github/workflows/ci.yml':
-            receipts.require(raw is not None and retention.digest(raw) == WORKFLOW_SHA256
+        if path in {'.github/workflows/ci.yml', '.forgejo/workflows/ci.yml'}:
+            receipts.require(raw is not None and retention.digest(mirror_guard.historical_recipe(raw)) == WORKFLOW_SHA256
                              and raw.count(header) == 1 and raw.count(guard) == 2,
                              'Unknown continuation Android workflow projection')
             return raw.replace(header, b'').replace(guard, b'')
@@ -790,7 +791,8 @@ def repair_event(api, number, candidate, base, root, run_id, states):
                      and run['workflow_id'] == WORKFLOW and run['status'] in states
                      and run['trigger_event'] == 'workflow_dispatch' and run['commit_sha'] == candidate
                      and run['prettyref'] == branch and event['ref'] == 'refs/heads/' + branch
-                     and retention.digest(retention.git_bytes(candidate, '.github/workflows/' + WORKFLOW))
+                     and retention.digest(mirror_guard.historical_recipe(
+                         retention.git_bytes(candidate, '.github/workflows/' + WORKFLOW)))
                      == WORKFLOW_SHA256
                      and api.get('/branches/main')['commit']['id'] == base
                      and [row['commit']['id'] for row in api.pages('/branches') if row['name'] == branch] == [candidate]

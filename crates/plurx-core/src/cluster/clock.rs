@@ -2222,6 +2222,29 @@ impl ClusterClockGuard {
         self.enforced.load(Ordering::SeqCst)
     }
 
+    /// Enforced refusals since process start (decisions and continuous
+    /// create deadlines together), by cause label. Advisory refusals are
+    /// not here: they were admitted.
+    #[must_use]
+    pub fn refusals_by_cause(&self) -> Vec<(&'static str, u64)> {
+        ClockRefusal::ALL
+            .into_iter()
+            .map(|cause| {
+                let decisions: u64 = self
+                    .refusals
+                    .iter()
+                    .map(|row| row[cause.index()].load(Ordering::Relaxed))
+                    .sum();
+                let continuous: u64 = self
+                    .continuous_refusals
+                    .iter()
+                    .map(|row| row[cause.index()].load(Ordering::Relaxed))
+                    .sum();
+                (cause.label(), decisions.saturating_add(continuous))
+            })
+            .collect()
+    }
+
     /// Pure, uncounted inspection of the current evidence against the
     /// admission policy, regardless of enforcement. This mints nothing and is
     /// what diagnostics and observation barriers use; consumers use
@@ -2989,19 +3012,17 @@ impl ClusterClockGuard {
 
     /// Bind a complete measured round to the exact applied peer directory.
     /// A changed address/UUID/Raft mapping discards old samples, not their age.
-    #[cfg(feature = "hiqlite-store")]
     pub fn roster_for_peer_directory(
         &self,
-        roster: &super::membership::ClockPeerRoster,
+        roster: &super::membership_types::ClockPeerRoster,
     ) -> Result<ClockDecisionTicket, ClockRefusal> {
         let directory = Self::peer_directory(roster).inspect_err(|_| self.roster_failed())?;
         let peers: Vec<_> = directory.keys().cloned().collect();
         self.roster_with_directory(&peers, roster.membership.as_ref(), Some(directory))
     }
 
-    #[cfg(feature = "hiqlite-store")]
     fn peer_directory(
-        roster: &super::membership::ClockPeerRoster,
+        roster: &super::membership_types::ClockPeerRoster,
     ) -> Result<BTreeMap<String, (u64, String)>, ClockRefusal> {
         let membership = roster.membership.as_ref().ok_or(ClockRefusal::Unknown)?;
         if membership.members.len() > 64
@@ -3017,7 +3038,7 @@ impl ClusterClockGuard {
                 .http_base
                 .as_deref()
                 .filter(|value| value.len() <= 2048)
-                .and_then(super::membership::normalize_internal_http_base)
+                .and_then(super::membership_types::normalize_internal_http_base)
                 .ok_or(ClockRefusal::Unknown)?;
             if peer.node_id.len() != 36
                 || uuid::Uuid::parse_str(&peer.node_id)
@@ -3040,7 +3061,7 @@ impl ClusterClockGuard {
     pub(crate) fn revalidate_removal_directory(
         &self,
         captured: &ClockRemovalCapture<'_>,
-        roster: &super::membership::ClockPeerRoster,
+        roster: &super::membership_types::ClockPeerRoster,
         target_node: &str,
         target_raft: u64,
         local_node: &str,

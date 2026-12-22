@@ -175,9 +175,11 @@ const ENDED_SLACK_SEC=15;
 // full runtime as the position, which cleared the server's 95% watched
 // threshold from a few seconds in; the flag is sticky, so a single truncated
 // stream marked a film watched permanently and told Trakt so.
-async function handleEnded(fileId){
+async function handleEnded(fileId,video){
   const p=PLAYER, generation=(PLAYER&&PLAYER._seekToken)||0;
-  if(!playbackOwnsAttachedMedia(p)) return;
+  if(!playbackOwnsAttachedMedia(p)||p.fileId!==fileId
+    ||(video&&(video!==document.getElementById("video")||!video.ended))
+    ||p.mediaAttachment?.naturalEndMs!=null) return;
   const current=playbackContinuation(p);
   const actionGeneration=(PLAYER&&PLAYER.controlIntentGeneration)||0;
   const total=pbTotalSec(), pos=pbPosSec();
@@ -199,6 +201,14 @@ async function handleEnded(fileId){
     return;
   }
   if(!(total>0) || pos>=total-ENDED_SLACK_SEC){
+    // A late playlist error can clear WebKit's ended flag and reset its clock.
+    // Keep the completed session terminal while its last picture stays open.
+    if(p.sessionId&&p.mediaAttachment){
+      p.mediaAttachment.naturalEndMs=Math.max(0,Math.round(pos*1000)-(p.bookOffset||0));
+      p.wantsPlayback=false;
+      endWait(false);
+      clearStall();
+    }
     await reportProgress(fileId,true);
     if(!current()) return;
     return finishPlayback(false);

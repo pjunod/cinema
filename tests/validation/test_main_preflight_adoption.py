@@ -424,7 +424,7 @@ class MainPreflightAdoptionCase(unittest.TestCase):
         old, new = "6" * 40, "7" * 40
         files = {path: ("100644", "blob", "1" * 40) for path in
                  ("Dockerfile", "Dockerfile.media-runtime", "scripts/build-static-ffprobe",
-                  ".github/workflows/ci.yml", "unrelated.txt")}
+                  ".forgejo/workflows/ci.yml", "unrelated.txt")}
         with mock.patch.dict(adoption._TREE_CACHE, {old: files}, clear=True), \
              mock.patch.dict(adoption._DIGEST_CACHE, {}, clear=True):
             for name in media_only + both:
@@ -444,7 +444,7 @@ class MainPreflightAdoptionCase(unittest.TestCase):
             "operations:test_release_publication.ReleasePublicationContractCase."
             "test_normal_package_ci_reuses_media_base_and_legacy_publication_remains_supported", rows)
         old, new = "6" * 40, "7" * 40
-        paths = ("Dockerfile", ".github/workflows/ci.yml", ".github/workflows/publish-release.yml",
+        paths = ("Dockerfile", ".forgejo/workflows/ci.yml", ".forgejo/workflows/publish-release.yml",
                  "Dockerfile.media-runtime", "unrelated.txt")
         files = {path: ("100644", "blob", "1" * 40) for path in paths}
         with mock.patch.dict(adoption._TREE_CACHE, {old: files}, clear=True), \
@@ -456,22 +456,44 @@ class MainPreflightAdoptionCase(unittest.TestCase):
                     changed = adoption.input_digest(old, row) != adoption.input_digest(new, row)
                     self.assertEqual(path in paths[:3], changed)
 
+    def test_media_core_preflight_binds_each_transcode_product_child(self):
+        from validation import rust_modules
+
+        root = Path(__file__).resolve().parents[2]
+        rows = json.loads((root / "validation/main-preflight-inputs.json").read_text())["families"]
+        parent = Path("crates/plurxd-media-core/src/transcode.rs")
+        blocks = rust_modules._product_blocks((root / parent).read_text())
+        sources = {(parent.parent / child).as_posix() for _, children in blocks for child in children}
+        self.assertTrue(sources)
+        sources.add(parent.as_posix())
+        prefixes = ("validation:test_decoder_recovery_status.",
+                    "validation:test_producer_flow_authorization.",
+                    "operations:test_decoder_diagnostic_qualification.",
+                    "validation:test_playback_routing_inventory.PlaybackRoutingInventoryTest."
+                    "test_every_route_has_live_source_and_test_anchors")
+        for prefix in prefixes:
+            readers = [row for row in rows if row["id_prefix"].startswith(prefix)]
+            self.assertTrue(readers, prefix)
+            for row in readers:
+                with self.subTest(reader=row["id_prefix"]):
+                    self.assertEqual(adoption._matching_tree_paths(sources, row["inputs"]), sorted(sources))
+
     def test_document_and_child_glob_witness_binds_document_and_physical_child_bytes(self):
         row = adoption.witness("operations:test_child_binding.Case.test_bytes", [{
             "id_prefix": "operations:test_child_binding.",
             "inputs": ["docs/PLAYBACK.md", "docs/ci/PYTHON-UNIT-PR-RECEIPTS.md",
                        "docs/streaming/PLAYBACK-CAPS-V2-PLAN.md",
                        "crates/plurx-core/src/playback/**",
-                       "crates/plurxd/src/http/stream/**",
+                       "crates/plurxd-http/src/http/stream/**",
                        "tests/validation/test_main_unit_receipts.py"],
             "pathsets": ["crates/plurx-core/src/playback/**",
-                         "crates/plurxd/src/http/stream/**"],
+                         "crates/plurxd-http/src/http/stream/**"],
             "reason": "Synthetic row: named documents plus glob-selected child sources.",
         }])
         selected = ["docs/PLAYBACK.md", "docs/ci/PYTHON-UNIT-PR-RECEIPTS.md",
                     "docs/streaming/PLAYBACK-CAPS-V2-PLAN.md",
                     "crates/plurx-core/src/playback/tests/child.rs",
-                    "crates/plurxd/src/http/stream/tests/child.rs",
+                    "crates/plurxd-http/src/http/stream/tests/child.rs",
                     "tests/validation/test_main_unit_receipts.py"]
         old, new = "e" * 40, "f" * 40
         saved = dict(adoption._TREE_CACHE)
@@ -507,8 +529,8 @@ class MainPreflightAdoptionCase(unittest.TestCase):
         from validation.regression_field import executed_suites
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / ".github/workflows").mkdir(parents=True)
-            lane = root / ".github/workflows/main-fast-lane.yml"
+            (root / ".forgejo/workflows").mkdir(parents=True)
+            lane = root / ".forgejo/workflows/main-fast-lane.yml"
             (root / "Makefile").write_text("")
             lane.write_text("jobs:\n  preflight:\n    steps:\n"
                             "      # python3 -m validation.main_preflight_adoption node\n"
@@ -597,10 +619,11 @@ class MainPreflightAdoptionCase(unittest.TestCase):
                 adoption.validate_journal(changed, scope, prior, job, {})
 
     def test_recursive_input_globs_cover_root_and_nested_sources(self):
-        for path in ("crates/plurxd/src/transcode.rs", "crates/plurxd/src/transcode/manager/create.rs"):
-            self.assertTrue(adoption.matches_input(path, "crates/plurxd/src/**/*.rs"))
+        for path in ("crates/plurxd-media-core/src/transcode.rs",
+                     "crates/plurxd-media-core/src/transcode/manager/create.rs"):
+            self.assertTrue(adoption.matches_input(path, "crates/plurxd-media-core/src/**/*.rs"))
         self.assertTrue(adoption.matches_input("src/mod.rs", "src/**/**/*.rs"))
-        self.assertFalse(adoption.matches_input("crates/plurxd/src/script.py", "crates/plurxd/src/**/*.rs"))
+        self.assertFalse(adoption.matches_input("crates/plurxd-media-core/src/script.py", "crates/plurxd-media-core/src/**/*.rs"))
         self.assertTrue(adoption.matches_input("README.md", "*.md"))
         self.assertFalse(adoption.matches_input("clients/apple/README.md", "*.md"))
         self.assertFalse(adoption.matches_input(".github/workflows/nested/new.yml", ".github/workflows/*.yml"))

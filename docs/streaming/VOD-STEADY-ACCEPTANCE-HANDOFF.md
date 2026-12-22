@@ -39,7 +39,7 @@ scripts/playback-lab run --suite vod --case steady --browser chrome \
   --chrome "$chrome" --json target/playback-lab/acceptance/vod-steady.json
 
 When the case is stable, change the VOD browser acceptance command in
-.github/workflows/ci.yml from `--case suspend-resume` to
+.forgejo/workflows/ci.yml from `--case suspend-resume` to
 `--exclude-case seek-storm`. That restores steady plus suspend/resume while the
 separate seek-storm investigation remains explicit.
 

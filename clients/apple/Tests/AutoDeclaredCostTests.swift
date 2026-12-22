@@ -67,7 +67,7 @@ final class AutoDeclaredCostTests: XCTestCase {
         let catalog = ladder + [direct]
         func label(_ installed: QualityCandidate, height: Int, directPlayback: Bool = false) -> String {
             PlayerController.onlinePlaybackMethodLabel(selectedHeight: nil, subtitleBurned: false,
-                fallbackMode: "remux", isVOD: true, pgsOverlay: false,
+                fallbackMode: "remux", cachedTranscode: true, pgsOverlay: false,
                 activeCandidateId: installed.id, candidates: catalog,
                 sessionHeight: height, isDirectPlayback: directPlayback)
         }
@@ -83,7 +83,7 @@ final class AutoDeclaredCostTests: XCTestCase {
     func testAutoMethodLabelUsesInstalledHeightAndPreservesOverlay() {
         let encode = ladder[2]
         XCTAssertEqual(PlayerController.onlinePlaybackMethodLabel(selectedHeight: nil,
-            subtitleBurned: false, fallbackMode: "remux", isVOD: true, pgsOverlay: true,
+            subtitleBurned: false, fallbackMode: "remux", cachedTranscode: true, pgsOverlay: true,
             activeCandidateId: encode.id, candidates: ladder,
             sessionHeight: 540, isDirectPlayback: false), "Transcode · 540p · PGS overlay")
     }
@@ -96,12 +96,12 @@ final class AutoDeclaredCostTests: XCTestCase {
             grade: encode.grade, decoderCompatible: true, completeCache: false, sustainable: false)
         for (id, catalog) in [("unbound", ladder), (encode.id, [invalid])] {
             XCTAssertEqual(PlayerController.onlinePlaybackMethodLabel(selectedHeight: nil,
-                subtitleBurned: false, fallbackMode: "remux", isVOD: true, pgsOverlay: true,
+                subtitleBurned: false, fallbackMode: "remux", cachedTranscode: true, pgsOverlay: true,
                 activeCandidateId: id, candidates: catalog,
                 sessionHeight: 720, isDirectPlayback: false), "Remux · HLS · PGS overlay")
         }
         XCTAssertEqual(PlayerController.onlinePlaybackMethodLabel(selectedHeight: nil,
-            subtitleBurned: false, fallbackMode: "transcode", isVOD: true, pgsOverlay: true,
+            subtitleBurned: false, fallbackMode: "transcode", cachedTranscode: true, pgsOverlay: true,
             activeCandidateId: nil, candidates: nil,
             sessionHeight: 720, isDirectPlayback: false), "Transcode · cached · PGS overlay")
     }
@@ -110,7 +110,7 @@ final class AutoDeclaredCostTests: XCTestCase {
         let encode = ladder[2]
         func label(burned: Bool) -> String {
             PlayerController.onlinePlaybackMethodLabel(selectedHeight: 480,
-                subtitleBurned: burned, fallbackMode: "remux", isVOD: true, pgsOverlay: true,
+                subtitleBurned: burned, fallbackMode: "remux", cachedTranscode: true, pgsOverlay: true,
                 activeCandidateId: encode.id, candidates: ladder,
                 sessionHeight: 720, isDirectPlayback: false)
         }

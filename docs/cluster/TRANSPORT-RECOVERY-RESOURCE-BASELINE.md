@@ -185,7 +185,7 @@ of the drain, and none of the three options above addresses that on its own.
 
 ## 8. One gap worth closing regardless
 
-`.github/workflows/ci.yml` uploads
+`.forgejo/workflows/ci.yml` uploads
 `target/validation/cluster-transport-recovery.json` with the lane's log and
 receipt. A failing run aborts before writing that file, so the evidence is
 never in the artifact — every failure this document is built on had only the

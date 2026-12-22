@@ -363,16 +363,50 @@ pub fn set_launchd_login_registration(i: &InstallationV1, enabled: bool) -> Resu
     Ok(())
 }
 
+fn launchd_disabled_override(code: i32, output: &str, label: &str) -> Result<bool> {
+    let mut lines = output.lines().map(str::trim);
+    if code != 0 || lines.find(|line| !line.is_empty()) != Some("disabled services = {") {
+        return Err(Error::new(
+            ErrorCode::PolicyConflict,
+            "cannot establish launchd startup overrides",
+        ));
+    }
+    if output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        != Some("}")
+    {
+        return Err(Error::new(
+            ErrorCode::PolicyConflict,
+            "incomplete launchd startup overrides",
+        ));
+    }
+    let key = format!("\"{label}\"");
+    let policy = lines
+        .take_while(|line| *line != "}")
+        .filter_map(|line| line.split_once("=>"))
+        .find(|(name, _)| name.trim() == key);
+    match policy.map(|(_, value)| value.trim()) {
+        Some("disabled" | "true") => Ok(true),
+        Some("enabled" | "false") | None => Ok(false),
+        Some(_) => Err(Error::new(
+            ErrorCode::PolicyConflict,
+            "unknown launchd startup override for this service",
+        )),
+    }
+}
+
 fn observe_launchd(i: &InstallationV1) -> Result<Observation> {
     let target = format!("{}/{}", i.service.domain, i.service.name);
     let (code, text) = output(LAUNCHCTL, &s(&["print", &target]), Duration::from_secs(2))?;
-    let (_, disabled) = output(
+    let (disabled_code, disabled) = output(
         LAUNCHCTL,
         &s(&["print-disabled", &i.service.domain]),
         Duration::from_secs(2),
     )?;
-    let disabled_key = format!("\"{}\" => true", i.service.name);
-    let external_disabled = disabled.contains(&disabled_key);
+    let external_disabled = launchd_disabled_override(disabled_code, &disabled, &i.service.name)?;
     let canonical_bytes = canonical_launchd_bytes(i)?;
     let registered = launchd_login_registered(i)?;
     let startup = StartupStateV1::new(if external_disabled {
@@ -450,8 +484,14 @@ fn submit_start(
             "service is not positively stopped",
         ));
     }
+    ensure_start_allowed(&before.startup)?;
+    launch()?;
+    Ok(None)
+}
+
+pub(crate) fn ensure_start_allowed(startup: &StartupStateV1) -> Result<()> {
     if matches!(
-        before.startup.state,
+        startup.state,
         StartupState::Masked | StartupState::PolicyManaged | StartupState::Unknown
     ) {
         return Err(Error::new(
@@ -459,8 +499,7 @@ fn submit_start(
             "external service policy requires explicit enable/repair",
         ));
     }
-    launch()?;
-    Ok(None)
+    Ok(())
 }
 
 fn launch(i: &InstallationV1) -> Result<()> {
@@ -555,6 +594,29 @@ pub fn logs(i: &InstallationV1, lines: usize) -> Result<(Vec<String>, bool)> {
 mod start_tests {
     use super::*;
     use crate::protocol::SupervisorKind;
+
+    #[test]
+    fn macos_launchd_override_requires_an_authoritative_probe() {
+        let label = "com.plurx.plurxd";
+        for (value, disabled) in [
+            ("disabled", true),
+            ("true", true),
+            ("enabled", false),
+            ("false", false),
+        ] {
+            let map = format!("disabled services = {{\n\"{label}\" => {value}\n}}");
+            assert_eq!(
+                launchd_disabled_override(0, &map, label).expect("known override"),
+                disabled
+            );
+        }
+        let unrelated = "disabled services = {\n\"com.plurx.plurxd-other\" => disabled\n}";
+        assert!(!launchd_disabled_override(0, unrelated, label).expect("no matching override"));
+        assert!(launchd_disabled_override(113, unrelated, label).is_err());
+        assert!(launchd_disabled_override(0, "", label).is_err());
+        let unknown = format!("disabled services = {{\n\"{label}\" => unexpected\n}}");
+        assert!(launchd_disabled_override(0, &unknown, label).is_err());
+    }
 
     #[test]
     fn start_submission_leaves_process_confirmation_to_the_caller() {

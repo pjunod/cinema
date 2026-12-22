@@ -739,7 +739,7 @@ async fn a_cancelled_identity_stays_terminal_until_retried() {
             "{backend}"
         );
         let retried = store
-            .retry_background_job(&job_id, &uuid::Uuid::new_v4().to_string(), 1, now())
+            .retry_background_job(&job_id, &uuid::Uuid::new_v4().to_string(), 1, now(), None)
             .await
             .expect("retry")
             .expect("retried");

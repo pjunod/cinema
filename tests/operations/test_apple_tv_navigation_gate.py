@@ -17,8 +17,8 @@ def job(path, name):
 class AppleTVNavigationGateTests(unittest.TestCase):
     def test_native_navigation_failure_blocks_both_promotion_paths(self):
         for path, apple, gate in (
-            (".github/workflows/main-fast-lane.yml", "apple_compile", "promotion_gate"),
-            (".github/workflows/ci.yml", "apple", "pr_gate"),
+            (".forgejo/workflows/main-fast-lane.yml", "apple_compile", "promotion_gate"),
+            (".forgejo/workflows/ci.yml", "apple", "pr_gate"),
         ):
             with self.subTest(path=path):
                 workflow = (ROOT / path).read_text()
@@ -31,7 +31,7 @@ class AppleTVNavigationGateTests(unittest.TestCase):
                 # is retained. Builds share that proof; promotion still depends
                 # on this current job and its pinned toolchain checks.
                 expected_guard = "needs.scope.outputs.apple == 'true'"
-                if path == ".github/workflows/ci.yml":
+                if path == ".forgejo/workflows/ci.yml":
                     expected_guard += (" && needs.scope.outputs.retain_apple != 'true'"
                                        " && needs.preflight.outputs.apple_native_retained != 'true'")
                 else:
@@ -59,25 +59,32 @@ class AppleTVNavigationGateTests(unittest.TestCase):
 
     def test_failed_navigation_retains_results_and_screenshots(self):
         for path, apple in (
-            (".github/workflows/main-fast-lane.yml", "apple_compile"),
-            (".github/workflows/ci.yml", "apple"),
+            (".forgejo/workflows/main-fast-lane.yml", "apple_compile"),
+            (".forgejo/workflows/ci.yml", "apple"),
         ):
             with self.subTest(path=path):
                 step = job(path, apple).split("- name: Preserve TV navigation evidence including failures", 1)[1].split("- name:", 1)[0]
                 self.assertIn("if: always()", step)
                 self.assertIn("if-no-files-found: error", step)
-                self.assertIn("path: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}", step)
+                self.assertIn("${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/receipt.json", step)
 
-    def test_tv_navigation_evidence_keeps_the_server_retention(self):
-        """About 300 MB a run: held 90 days it reached 29 GB on the forge's
-        disk on 2026-11-25 and was still growing."""
+    def test_tv_diagnostics_expire_before_reusable_receipts(self):
         for path, apple in (
-            (".github/workflows/main-fast-lane.yml", "apple_compile"),
-            (".github/workflows/ci.yml", "apple"),
+            (".forgejo/workflows/main-fast-lane.yml", "apple_compile"),
+            (".forgejo/workflows/ci.yml", "apple"),
         ):
             with self.subTest(path=path):
                 step = job(path, apple).split("- name: Preserve TV navigation evidence including failures", 1)[1].split("- name:", 1)[0]
                 self.assertRegex(step, r"retention-days:\s*14\b")
+
+                diagnostics = job(path, apple).split("- name: Preserve short-lived TV diagnostics", 1)[1].split("- name:", 1)[0]
+                self.assertEqual(re.search(r"if: .*", step)[0], re.search(r"if: .*", diagnostics)[0])
+                self.assertIn("name: tv-diagnostics-", diagnostics)
+                self.assertRegex(diagnostics, r"retention-days:\s*3\b")
+                for item in ("screenshots", "navigation.xcresult"):
+                    self.assertIn("/" + item, diagnostics)
+                    self.assertNotIn("/" + item, step)
+                self.assertIn("/xcodebuild.log", step)
 
     def test_tv_evidence_from_before_the_retention_cut_stays_adoptable(self):
         """Native receipts accept an earlier producer only by digest; the 90-day
@@ -85,7 +92,26 @@ class AppleTVNavigationGateTests(unittest.TestCase):
         import hashlib
         from validation import native_receipts
 
-        block = native_receipts.native_block(mirror_guard.read_file(ROOT / ".github/workflows/main-fast-lane.yml"))
+        block = native_receipts.native_block(mirror_guard.read_file(ROOT / ".forgejo/workflows/main-fast-lane.yml"))
+        start = block.index("          # Reuse needs")
+        end = block.index("          retention-days: 3\n", start) + len("          retention-days: 3\n")
+        block = block[:start] + """          path: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          # About 300 MB per run. Held 90 days, they reached 29 GB on the forge's
+          # disk and kept growing; 14 is the server default every other evidence
+          # artifact uses. Native receipts adopt journeys from the last 14 days.
+          retention-days: 14
+""" + block[end:]
+        self.assertEqual(hashlib.sha256(block.encode()).hexdigest(), native_receipts.COMBINED_TV_JOB_SHA256)
+        # Undo the structural gate first: the producer that waited on preflight.
+        gate = (("needs: [scope, structure]", "needs: [scope, preflight]"),
+                ("# Requested lane only, once the structural gate passed.",
+                 "# Requested lane only: its preflight ran and passed."),
+                ("needs.structure.result == 'success'", "needs.preflight.result == 'success'"))
+        for now, earlier in gate:
+            self.assertEqual(block.count(now), 1)
+            block = block.replace(now, earlier)
+        self.assertEqual(hashlib.sha256(block.encode()).hexdigest(), native_receipts.PREFLIGHT_GATED_JOB_SHA256)
         start = block.index("          # About 300 MB per run.")
         comment = block[start:block.index("          retention-days: 14\n", start)]
         before = block.replace(comment + "          retention-days: 14\n", "          retention-days: 90\n")
@@ -93,10 +119,10 @@ class AppleTVNavigationGateTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(before.encode()).hexdigest(), native_receipts.RETENTION90_JOB_SHA256)
 
     def test_apple_jobs_keep_derived_data_local_and_preserve_build_contracts(self):
-        for path, apple, command, budget, serialized in (
-            (".github/workflows/main-fast-lane.yml", "apple_compile", "apple-build", 120, False),
-            (".github/workflows/effort-ci.yml", "apple_compile", "apple-build", 45, False),
-            (".github/workflows/ci.yml", "apple", "apple-test", 120, True),
+        for path, apple, command, budget in (
+            (".forgejo/workflows/main-fast-lane.yml", "apple_compile", "apple-build", 120),
+            (".forgejo/workflows/effort-ci.yml", "apple_compile", "apple-build", 45),
+            (".forgejo/workflows/ci.yml", "apple", "apple-test", 120),
         ):
             with self.subTest(path=path):
                 apple_job = job(path, apple)
@@ -108,10 +134,8 @@ class AppleTVNavigationGateTests(unittest.TestCase):
                 self.assertIn('grep -Fxq "Xcode 27.2"', apple_job)
                 self.assertIn('grep -Fxq "Build version 27B52"', apple_job)
                 self.assertRegex(apple_job, rf"(?m)^    timeout-minutes: {budget}$")
-                self.assertEqual("concurrency:" in apple_job, serialized)
-                if serialized:
-                    self.assertIn("group: plurx-apple-silicon-heavy", apple_job)
-                    self.assertIn("cancel-in-progress: false", apple_job)
+                # Forgejo has no job-level concurrency group, so none claims one.
+                self.assertNotIn("concurrency:", apple_job)
         build = (ROOT / "Makefile").read_text().split("apple-build:", 1)[1].split(".PHONY:", 1)[0]
         for platform in ("iOS", "tvOS"):
             # A generic simulator destination builds x86_64 too, for Intel Macs
@@ -123,12 +147,12 @@ class AppleTVNavigationGateTests(unittest.TestCase):
             self.assertNotIn(override, build)
 
     def test_fast_apple_jobs_run_independently_with_isolated_native_owners(self):
-        fast = job(".github/workflows/main-fast-lane.yml", "apple_compile")
+        fast = job(".forgejo/workflows/main-fast-lane.yml", "apple_compile")
         self.assertNotIn("concurrency:", fast)
         self.assertIn("runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.2]", fast)
-        workflow = (ROOT / ".github/workflows/main-fast-lane.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
         self.assertIn("group: main-fast-lane-${{ github.event.pull_request.number }}", workflow)
-        self.assertIn("path: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}", fast)
+        self.assertIn("${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/receipt.json", fast)
         runner = (ROOT / "scripts/apple-tv-navigation-test").read_text()
         self.assertIn('device = run("xcrun", "simctl", "create",', runner)
         self.assertIn('"-destination", f"id={device}"', runner)
@@ -136,23 +160,17 @@ class AppleTVNavigationGateTests(unittest.TestCase):
         self.assertIn('"-parallel-testing-enabled", "NO"', runner)
         for operation in ("shutdown", "delete"):
             self.assertIn('["xcrun", "simctl", "' + operation + '", device]', runner)
-        # Full units still use shared named destinations; Lima packaging keeps
-        # its existing host-contention boundary. Neither loses its lock.
-        full = job(".github/workflows/ci.yml", "apple")
-        package = job(".github/workflows/ci.yml", "package_smoke")
-        self.assertIn("group: plurx-apple-silicon-heavy", full)
-        self.assertIn("group: ${{ format(matrix.concurrency_group, github.run_id) }}", package)
-        groups = re.findall(r"(?m)^          - arch: (\w+)\n            concurrency_group: (.+)$", package)
-        self.assertEqual(
-            {arch: template.format(42) for arch, template in groups},
-            {"amd64": "plurx-package-42-amd64", "arm64": "plurx-apple-silicon-heavy"},
-        )
-        for section in (full, package):
-            self.assertIn("cancel-in-progress: false", section)
+        # Full units still use shared named destinations and Lima packaging
+        # shares the laptop with them. The job-level group that was meant to
+        # keep them apart never ordered anything on Forgejo (the full Apple
+        # job and the arm64 package row started in the same second in every
+        # run examined), so the full workflow no longer names it.
+        for name in ("apple", "package_smoke", "android_device"):
+            self.assertNotIn("concurrency:", job(".forgejo/workflows/ci.yml", name))
 
     def test_full_apple_budget_covers_units_and_required_native_journeys(self):
-        full = job(".github/workflows/ci.yml", "apple")
-        fast = job(".github/workflows/main-fast-lane.yml", "apple_compile")
+        full = job(".forgejo/workflows/ci.yml", "apple")
+        fast = job(".forgejo/workflows/main-fast-lane.yml", "apple_compile")
         def budget(section):
             return int(re.search(r"(?m)^    timeout-minutes: ([0-9]+)$", section).group(1))
         self.assertGreaterEqual(budget(full), budget(fast))

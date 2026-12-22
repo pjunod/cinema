@@ -150,14 +150,20 @@ class PlaybackIntent(
         displayAwareAuto: Boolean,
         selection: ClientSelection,
         presentationTarget: PresentationTarget?,
+        freshRoute: Boolean = false,
     ): CreateSessionReq {
         if (serverProtocol != "route-v1" || planProtocol != "route-v1") return body
+        // A candidate names one catalogue. A new route can replace that
+        // catalogue even if its advertised heights have not changed.
+        val reset = freshRoute && desiredQuality == PlaybackQuality.Auto &&
+            (selection.quality == QualitySelection.Auto || selection.quality is QualitySelection.AutoCandidate)
+        val current = if (reset) selection.copy(quality = QualitySelection.Auto) else selection
         return body.copy(
             caps = if (displayAwareAuto) caps.copy(
                 display = caps.display.copy(presentation_target = presentationTarget),
             ) else caps,
-            intent = mediaIntent(selection),
-            height = if (displayAwareAuto && desiredQuality == PlaybackQuality.Auto)
+            intent = mediaIntent(current),
+            height = if (reset) body.height else if (displayAwareAuto && desiredQuality == PlaybackQuality.Auto)
                 automaticCandidateId?.let {
                     automaticCandidateHeight?.takeIf { height ->
                         height in PlaybackControl.MIN_HEIGHT..PlaybackControl.MAX_HEIGHT
@@ -333,9 +339,10 @@ class PlaybackIntent(
     @Synchronized
     fun generation(): Long = nextSequence
 
-    /** Stream changes inherit an optimistic seek until that target presents. */
+    /** Stream changes inherit a pending seek or initial destination until output presents. */
     @Synchronized
-    fun positionForPlaybackIntent(observedMs: Long): Long = pendingSeek?.targetMs ?: observedMs
+    fun positionForPlaybackIntent(observedMs: Long, openingDestinationMs: Long? = null): Long =
+        pendingSeek?.targetMs ?: openingDestinationMs ?: observedMs
 
     /** An in-place track change cannot acknowledge a seek it inherited. */
     @Synchronized

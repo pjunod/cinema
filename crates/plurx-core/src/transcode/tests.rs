@@ -132,6 +132,7 @@ fn the_dolby_tonemapx_builder_is_the_shipped_string() {
 
 pub(super) fn file(hdr: Option<&str>) -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -153,6 +154,7 @@ pub(super) fn file(hdr: Option<&str>) -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(60_000_000),
         audio_streams: vec![],
         subtitle_streams: vec![],
@@ -1710,6 +1712,7 @@ fn typed_audio_argv_preserves_legacy_six_and_propagates_explicit_surround() {
         copy_pipe_args_with_dolby_vision(&media, 0.0, Some(1), true, Pacing::unpaced(), video)
     );
     let explicit = AudioDelivery {
+        source_index: None,
         action: AudioAction::Encode {
             codec: "eac3".into(),
             channels: 6,
@@ -1788,6 +1791,8 @@ fn a_stereo_fold_and_the_offset_share_one_audio_filter_chain() {
     stereo.audio_sink_claims = [(
         "aac".to_owned(),
         crate::playback::audio::AudioSink {
+            limits: None,
+            evidence: None,
             codec: "aac".into(),
             max_channels: 2,
             passthrough: false,
@@ -2570,8 +2575,8 @@ fn a_copy_session_begins_at_the_keyframe_before_the_requested_start() {
     let requested = 12.3;
 
     // What the probe says.
-    let probe = std::process::Command::new(ffprobe())
-        .args(keyframe_probe_args(&src.to_string_lossy(), requested))
+    let probe = std::process::Command::new(ffmpeg())
+        .args(copy_origin_probe_args(&src.to_string_lossy(), requested))
         .output()
         .expect("probe the source");
     assert!(
@@ -2579,8 +2584,9 @@ fn a_copy_session_begins_at_the_keyframe_before_the_requested_start() {
         "probe failed: {}",
         String::from_utf8_lossy(&probe.stderr)
     );
-    let origin = parse_keyframe_origin(&String::from_utf8_lossy(&probe.stdout))
+    let (origin, keyframe) = parse_copy_origin(&String::from_utf8_lossy(&probe.stdout), requested)
         .expect("the probe found a keyframe");
+    assert!(keyframe, "the copy's first packet must be a keyframe");
     assert!(
         origin < requested - 1.0,
         "a 5 s-GOP fixture must put the keyframe well before a 12.3 s start, got {origin}"
@@ -2684,6 +2690,85 @@ fn stored_hevc_scan_verdict_matches_the_probed_refinement() {
     let ignored = unscanned.clone().with_stored_hevc_scan(&other_stream);
     assert_eq!(ignored.scan_type(), crate::domain::ScanType::Unknown);
     assert_eq!(ignored.facts_digest(), unscanned.facts_digest());
+}
+
+#[test]
+fn muxed_truehd_copy_relaxes_only_the_mp4_output() {
+    use crate::playback::audio::{AudioAction, AudioDelivery};
+
+    let mut media = file(None);
+    media.audio_streams = vec![crate::domain::AudioStream {
+        codec: "truehd".into(),
+        channels: Some(8),
+        ..Default::default()
+    }];
+    let video = CopyVideoOptions::new(false, false);
+    let delivery = |codec: &str| AudioDelivery {
+        source_index: None,
+        action: AudioAction::Copy {
+            codec: codec.into(),
+            channels: 8,
+        },
+        downmix: None,
+        reason: String::new(),
+    };
+    for (audio, expected) in [
+        (Some(delivery("truehd")), true),
+        (Some(delivery("dts")), false),
+        (None, false),
+    ] {
+        let pipe = copy_pipe_args_with_audio_delivery(
+            &media,
+            0.0,
+            None,
+            audio.is_none(),
+            Pacing::unpaced(),
+            video,
+            audio.as_ref(),
+        );
+        let hls = hls_copy_args_with_audio_delivery(
+            &media,
+            0.0,
+            None,
+            audio.is_none(),
+            Pacing::unpaced(),
+            video,
+            0,
+            "init.mp4",
+            "output",
+            audio.as_ref(),
+        );
+        assert_eq!(
+            pipe.windows(2)
+                .any(|pair| pair == ["-strict", "experimental"]),
+            expected
+        );
+        assert_eq!(
+            hls.windows(2)
+                .any(|pair| pair == ["-hls_segment_options", "strict=experimental"]),
+            expected
+        );
+        if expected {
+            let input = pipe
+                .iter()
+                .position(|arg| arg == "-i")
+                .expect("input argument");
+            let strict = pipe
+                .iter()
+                .position(|arg| arg == "-strict")
+                .expect("TrueHD strictness argument");
+            let output = pipe
+                .iter()
+                .position(|arg| arg == "-f")
+                .expect("output format argument");
+            assert!(input < strict && strict < output);
+        }
+    }
+    assert!(
+        !copy_video_only_pipe_args(&media, 0.0, Pacing::unpaced(), video)
+            .iter()
+            .any(|arg| arg == "experimental")
+    );
 }
 
 #[test]

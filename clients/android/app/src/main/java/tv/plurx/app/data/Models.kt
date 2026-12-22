@@ -13,6 +13,8 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class Server(
+    /** Additive capability-document features the server reads; absent on an older one. */
+    val capability_features: List<String> = emptyList(),
     val decoder_compaction_contract: String? = null,
     val setup_required: Boolean = false,
     val name: String? = null,
@@ -766,8 +768,28 @@ data class Decision(
      * field that answers "is this Dolby Vision".
      */
     val delivered_dolby_vision_profile: Int? = null,
+    /**
+     * Whether the HDR10+ per-picture metadata survives this delivery, beside
+     * [delivered_dynamic_range] the way [delivered_dolby_vision_profile] sits
+     * beside `"dolby_vision"`: `"hdr10"` is the grade, this says whether it is
+     * HDR10 or HDR10+. `"copied"` (the file's HDR10+ passes through unchanged),
+     * `"carried"` (a re-encode kept the file's per-picture metadata),
+     * `"generated"` (the server built HDR10+ from a Dolby Vision source) or
+     * `"not_carried"` (an HDR10+ title delivered without it: static HDR10, or
+     * an SDR tone map).
+     *
+     * **Absent means "no answer"**: an older server, a re-encode whose carriage
+     * this node cannot know, or no HDR10+ involved at all; the badge then reads
+     * exactly as it did before the field. A value this client does not know is
+     * treated as absent, so read it through
+     * [tv.plurx.app.data.Hdr10PlusDelivery]. Never a control input: playback
+     * still branches on [delivered_dynamic_range].
+     */
+    val delivered_hdr10plus: String? = null,
     /** Enhancement carried by this direct delivery; session responses replace it. */
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
+    /** Direct play only: the file is sent unchanged (docs/API.md §9.7); read with [SentStream.fromJson]. */
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
 )
 
 /** `POST /files/{id}/picture`: [picture] is null for a file without video. */
@@ -922,6 +944,19 @@ data class DisplayTargetTexts(val reportedPeak: String?, val mappedFor: String?,
             val obj = value as? kotlinx.serialization.json.JsonObject ?: return null
             return DisplayTargetTexts(jsonText(obj, "reported_peak_text"), jsonText(obj, "mapped_for_text"),
                 jsonText(obj, "title_peak_text"))
+        }
+    }
+}
+
+/**
+ * The `text` of each `hdr10plus` sub-row: what the delivered stream carries and
+ * what the display does with it. The server wrote them; the client only shows them.
+ */
+data class Hdr10PlusTexts(val delivered: String?, val forDisplay: String?) {
+    companion object {
+        fun fromJson(value: kotlinx.serialization.json.JsonElement?): Hdr10PlusTexts? {
+            val obj = value as? kotlinx.serialization.json.JsonObject ?: return null
+            return Hdr10PlusTexts(jsonTextAt(obj["delivered"], "text"), jsonTextAt(obj["for_display"], "text"))
         }
     }
 }
@@ -1102,7 +1137,11 @@ data class HlsStart(
      * so a malformed or newer shape can never fail the whole create response.
      */
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
+    /** Raw `hdr10plus` Playback info row, read through [Hdr10PlusTexts.fromJson]. */
+    val hdr10plus: kotlinx.serialization.json.JsonElement? = null,
     val effective_processing: kotlinx.serialization.json.JsonElement? = null,
+    /** Raw `delivered_audio` report, read through [DeliveredAudio.fromJson]. */
+    val delivered_audio: kotlinx.serialization.json.JsonElement? = null,
     val session_id: String,
     val playlist_url: String,
     /**
@@ -1153,6 +1192,14 @@ data class HlsStart(
      */
     val delivered_dolby_vision_profile: Int? = null,
     /**
+     * This session's answer for [Decision.delivered_hdr10plus], overriding the
+     * decision's the moment the session attaches. Read together with
+     * [delivered_dynamic_range], like [delivered_dolby_vision_profile]: a
+     * session that reports a range clears the decision's value when it omits
+     * this one.
+     */
+    val delivered_hdr10plus: String? = null,
+    /**
      * Where this session's playback-control exchange lives, and the exact
      * generation and owner epoch it addresses. Absent from an older server,
      * and absent from a session the server does not consider controllable —
@@ -1177,6 +1224,8 @@ data class PlaybackSessionStatus(
     /** Explicit CPU tone-map input; `default` is policy, not source truth. */
     val tone_map_peak_nits: Long? = null,
     val tone_map_peak_source: String? = null,
+    /** HDR input delivered as SDR on any server pipeline. Absent from older servers. */
+    val tone_mapped: Boolean? = null,
     val speed: Double? = null,
     val recent_speed: Double? = null,
     val out_time_ms: Long? = null,
@@ -1220,6 +1269,8 @@ data class PlaybackSessionStatus(
     val production_ahead_seconds: Long? = null,
     val production_target_seconds: Long? = null,
     val producer_state: String? = null,
+    /** VOD arm: the session holds an admitted place in the title store (docs/API.md §9.5). */
+    val admitted: Boolean? = null,
     val ahead_seconds: Long? = null,
     val ahead_bytes: Long? = null,
     val hold_reason: String? = null,
@@ -1237,6 +1288,17 @@ data class PlaybackSessionStatus(
     val suspend_count: Long? = null,
     val last_request: String? = null,
     val idle_seconds: Long? = null,
+    /** What the server reports sending for this session (docs/API.md §9.7); read with [SentStream.fromJson]. */
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
+)
+
+/**
+ * `GET /stream/{id}/status`: a progressive remux's own registry entry. Only its
+ * description is read; it is keyed to the `stream=` id the player opened with.
+ */
+@Serializable
+data class ProgressiveStreamStatus(
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
 )
 
 /**
@@ -1252,6 +1314,8 @@ enum class ReopenReason {
     @kotlinx.serialization.SerialName("decode") Decode,
     @kotlinx.serialization.SerialName("hold") Hold,
     @kotlinx.serialization.SerialName("authority") Authority,
+    /** The audio output route changed and its canonical claim no longer matches the session's. Not a failure. */
+    @kotlinx.serialization.SerialName("route") Route,
 }
 
 /**

@@ -32,7 +32,7 @@ import zlib
 from validation import mirror_guard
 from validation.apple_simulator_runtime import runtime_identifier
 from validation.main_preflight_adoption import (
-    UNADOPTABLE, api_context, bind_event, commit_available, git, input_digest,
+    UNADOPTABLE, read_workflow, api_context, bind_event, commit_available, git, input_digest,
     matches_input, reason, terminal_status,
 )
 from validation.native_tv_transcript import case_events, summary_matches_timeouts
@@ -49,9 +49,14 @@ RUNTIME = runtime_identifier('tvOS', XCODE.split()[1])
 # commands conditional only on affected scope; failure-preserving artifacts.
 CASE_LEGACY_JOB_SHA256 = '2543b6deb3f55e0743422125cff95f0fb3d7ecee18c4d9e07cd322b7d4e831d8'
 LEGACY_JOB_SHA256 = 'c6b5c40ac94f5505d0afd1f9d724a9fec8ca4f5a077fff01a6e738933bd8a415'
+# Same journeys before screenshots and result bundles were uploaded separately.
+COMBINED_TV_JOB_SHA256 = 'b16e8c1fc8fb536b2543aba6853bc37bc6b906be683492d7a72ddcaa9b784839'
 # The same producer before its TV evidence went from 90 to 14 days' retention
 # (plurx#1932): the job is unchanged, only how long its artifact is kept.
 RETENTION90_JOB_SHA256 = '7edf7a8e71d8096ce3f51b11afcab6184b6d91b51148d1668f055b12b2ade5bf'
+# The same producer before it waited on the structural gate instead of
+# preflight: only its `needs`, condition and that condition's comment differ.
+PREFLIGHT_GATED_JOB_SHA256 = 'f5b2b114ccc2a74deee85edc19907ce76a0fc8209eb335e07a14c8084b9a38a9'
 MAX_ARCHIVE = 512 * 1024 * 1024
 MAX_EXPANDED = 2 * 1024 * 1024 * 1024
 MAX_MEMBERS = 50000
@@ -119,9 +124,44 @@ BUILD_SPECS = {
     # changes.
     # AI subtitles extends the Node inventory. The Raft stream ledger
     # changes the transport and WAL recipes. Native recipes stay unchanged.
-    # Reviewed: adds only the pending-enhancement chip test to web-unit-check.
-    # PR #2145 adds the three slow-apply diagnostics tests to cluster-wal-check.
-    'Makefile': 'f1e4647e887e5aa7dc69c4a6035eab8d7588700d1ae0366e3c5ba7b89f2b024a',
+    # The HDR10+ row and pending-enhancement chip add Node tests.
+    # PR #2145 adds slow-apply diagnostics to cluster-wal-check.
+    # PR #2179 runs the Google TV feature gate in android and android-release.
+    # PR #2195 adds only the cluster features test to web-unit-check.
+    # PR #2203 adds the Activity cluster-path Node test to web-unit-check.
+    # PR #2259 adds two Node tests to web-unit-check and the separate
+    # activity-browser-check target; no native recipe changes.
+    # The Library channel stage fix adds library-channel-stage-browser-check;
+    # no native recipe changes.
+    # PR #2318 adds two Marquee Node tests to web-unit-check and the Marquee
+    # browser journey to the browser recipe; no native recipe changes.
+    # The standalone storage and Store query changes add Rust checks.
+    # The Store query-efficiency change adds the vendored writer page-cache
+    # contract to cluster-wal-check; no native recipe changes.
+    # plurx#1988 renames that helper to scripts/shared-image and rewords the
+    # docker-up comment; no native recipe changes.
+    # PR #2328 adds the Activity gap-fix Node test to web-unit-check; no
+    # native recipe changes.
+    # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
+    # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
+    # library (`-p plurxd --lib`); no native recipe changes.
+    # The plurxd-cluster crate (split C1) points the serving_fence exact runs of
+    # cluster-wal-check at `-p plurxd-cluster --lib`; no native recipe changes.
+    # HTTP extraction changes only the package for 64 cluster-wal-check tests.
+    # Only build stamp comments changed in the Makefile.
+    # The SQLite promotion adds `--features cluster` to the daemon unit recipes,
+    # which build replicated fixtures; no native recipe changes.
+    # Playback info adds its page-model Node test to web-unit-check and the
+    # separate playback-info-browser-check target, whose fixture lives in a
+    # private mktemp directory; no native recipe changes.
+    # Playback info also runs android-test's Kotlin compiler out of process
+    # (one GRADLE_OPTS line; the gradlew line is unchanged); no native recipe
+    # changes.
+    # The HDR10+ delivered attribute adds its Node test to web-unit-check; no
+    # native recipe changes.
+    # The standalone default build chooses the daemon variant in the docker
+    # and docker-up recipes; no native recipe changes.
+    'Makefile': '536ef5b0f3cd934c451f856c2b896d8c2896f61137eb0c596c2b20e215cc2632',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -130,8 +170,13 @@ BUILD_SPECS = {
     # spec closure through APPLE_PROJECT_SHAPE; actual Git blobs still bind
     # fingerprints and case compatibility. Resource, script, or flag changes
     # require a newly reviewed boundary, not counter normalization.
-    # release: v0.10.1 changes only MARKETING_VERSION "0.10.0" -> "0.10.1".
-    'clients/apple/project.yml': '3b81cdfa486950170fa60f8b9a49950f7eff30703f565ff9680845628d4c2bdf',
+    # release: v0.11.0 changes only MARKETING_VERSION "0.10.1" -> "0.11.0".
+    # PR #2646 adds UITests/TVNavigationServer.swift, PhonePlayerTapTests.swift
+    # and the UITests/Fixtures/navigation.mp4 resource to plurx-iOSUITests;
+    # all are in-tree under clients/apple/UITests, which plurx-tvOSUITests
+    # already builds whole. No script, flag, package or outside path changes.
+    # release: v0.12.0 changes only MARKETING_VERSION "0.11.0" -> "0.12.0".
+    'clients/apple/project.yml': '9521525ec8edf052ef4574363c6cf37d3f87c8ab418f4016d062b15cf0c90671',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -159,10 +204,12 @@ def native_block(workflow):
 
 
 def producer(commit, current):
-    old = native_block(mirror_guard.strip(git('show', commit + ':' + WORKFLOW)))
-    now = native_block(mirror_guard.strip(git('show', current + ':' + WORKFLOW)))
+    old = native_block(mirror_guard.strip(read_workflow(commit, WORKFLOW, git)))
+    now = native_block(mirror_guard.strip(read_workflow(current, WORKFLOW, git)))
     require(hashlib.sha256(old.encode()).hexdigest() in (LEGACY_JOB_SHA256, CASE_LEGACY_JOB_SHA256,
-                                                         RETENTION90_JOB_SHA256) or old == now,
+                                                         RETENTION90_JOB_SHA256, PREFLIGHT_GATED_JOB_SHA256,
+                                                         COMBINED_TV_JOB_SHA256)
+            or old == now,
             'Unknown native workflow producer')
     # The adapter's own adoption records are deliberately never accepted as
     # native origin evidence; producer output must still be an original pass.
@@ -171,7 +218,7 @@ def producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "eaebf06c8ea93767ceca6b0a7012f5be49d4fed0b3077fe477f40df5f9a67a83"
+APPLE_PROJECT_SHAPE = "4aad98ce3bc74453103eee782edb9a58723e51b6510d68d3aa4e62ed8b2e43bc"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 
@@ -379,7 +426,11 @@ def origin(api, artifact, scope, current, current_run, *, tv_cases=False):
             'Expired/current/future origin')
     run = api.get(f'/actions/runs/{rid}')
     require(run['id'] == rid and run['repository']['id'] == scope['repository'], 'Foreign origin run')
+    require(run.get('event') == 'pull_request', 'Origin run is not a pull request')
+    require(isinstance(run.get('event_payload'), str), 'Origin run lacks a PR event payload')
     event = bounded_json(run['event_payload'].encode())
+    require(isinstance(event, dict) and type(event.get('number')) is int,
+            'Origin PR event lacks an integer pull request number')
     old_scope = {'repository': scope['repository'], 'pr': positive(event['number'])}
     bind_event(run, old_scope)
     commit = run['commit_sha']
@@ -499,37 +550,54 @@ HISTORICAL_FIXTURE_INVALIDATIONS = {
     'TVMeridianNavigationTests/testPanelOwnsNativeFocusAndBackPreservesLibraryRoute',
 }
 FIXTURE_TRANSITIONS = {
-    'clients/apple/UITests/TVNavigationTestCase.swift': (
-        '5d25989409706e2e7b82c3c563f44313b2a020deddbad98f3d2def80fd3106d8',
-        '87ebaaf6158e6114cdb939ba66c00fa05303a336c4f86e71afd50a2174a3f21e',
-        HISTORICAL_FIXTURE_INVALIDATIONS),
-    'clients/apple/UITests/TVLiveNavigationTests.swift': (
-        '464293ad77eaabb18cd3e53eddfb0e99a44b8e8da20b07bfe1a83e209f373873',
-        'ee78be532ccdd614ec4acd108b4191345b817f065d332de6ffa68cd768956846',
-        HISTORICAL_FIXTURE_INVALIDATIONS),
-    'clients/apple/UITests/TVSharedPlaybackNavigationTests.swift': (
-        '9a8e7ec7e19c1a3a83a10fdaa743f25584a981bebf6fe0121be1e2b4105dbc4f',
-        '9530e646d9b979b1b9455aca7b324be1993c402ac23e775ee9384394d0cc113e',
-        {'TVSharedPlaybackNavigationTests/testSharedPlaybackRevealQualityReportAndBackRetainSession'}),
+    'clients/apple/UITests/TVNavigationTestCase.swift': {
+        ('5d25989409706e2e7b82c3c563f44313b2a020deddbad98f3d2def80fd3106d8',
+         '87ebaaf6158e6114cdb939ba66c00fa05303a336c4f86e71afd50a2174a3f21e'):
+            HISTORICAL_FIXTURE_INVALIDATIONS,
+    },
+    'clients/apple/UITests/TVLiveNavigationTests.swift': {
+        ('464293ad77eaabb18cd3e53eddfb0e99a44b8e8da20b07bfe1a83e209f373873',
+         'ee78be532ccdd614ec4acd108b4191345b817f065d332de6ffa68cd768956846'):
+            HISTORICAL_FIXTURE_INVALIDATIONS,
+        ('94f6780e4f74ca7d54d055e4941667310f97d4399448613522fea91eb99de064',
+         '262c0ce08352fa66582aeaa926f6cb47e8dae7311e904004677ca1c7e76e1371'):
+            {'TVLiveNavigationTests/testGuide77ChannelsKeepsNativeFocusVisibleAndResponsive'},
+    },
+    'clients/apple/UITests/TVSharedPlaybackNavigationTests.swift': {
+        ('9a8e7ec7e19c1a3a83a10fdaa743f25584a981bebf6fe0121be1e2b4105dbc4f',
+         '9530e646d9b979b1b9455aca7b324be1993c402ac23e775ee9384394d0cc113e'):
+            {'TVSharedPlaybackNavigationTests/testSharedPlaybackRevealQualityReportAndBackRetainSession'},
+    },
     # The compact Settings XCTest waits for the iPad push to finish.
     # The tvOS UI test target does not compile this file.
-    'clients/apple/Tests/MeridianTests.swift': (
-        'bd404698b37be6c09e00f9cb661ebc2f0079b43b30aed363632b4a1cfb47c3cf',
-        '318345cf4c6b8a5399c7a92bf4e03e8b27fdffe44e18951fc09439ca194cba41',
-        set()),
-    'clients/apple/UITests/TVPlaybackNavigationTests.swift': (
-        '0e90a830af9e5705b7e2f1ea615ea0e9ff96686e43f03e57059cb842da68cde7',
-        '92651eb74d6cf48769e29b92d048747dbbc6e5eb80c3d3f655be071609a369d1',
-        {'TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease'}),
+    'clients/apple/Tests/MeridianTests.swift': {
+        ('bd404698b37be6c09e00f9cb661ebc2f0079b43b30aed363632b4a1cfb47c3cf',
+         '318345cf4c6b8a5399c7a92bf4e03e8b27fdffe44e18951fc09439ca194cba41'):
+            set(),
+    },
+    'clients/apple/UITests/TVPlaybackNavigationTests.swift': {
+        ('0e90a830af9e5705b7e2f1ea615ea0e9ff96686e43f03e57059cb842da68cde7',
+         '92651eb74d6cf48769e29b92d048747dbbc6e5eb80c3d3f655be071609a369d1'):
+            {'TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease'},
+    },
 }
 # Reviewed schema-2 runner; changes require another explicit producer review.
 # The current producer selects the standard simulator for the active SDK.
 CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b0cd21d096278f2dbd9'
 # The same suite, selection, and simulator; reconcile named XCTest timeout
 # records alongside ordinary events using the pinned transcript parser.
-CASE_RUNNER_SHA256 = '5777c7b1cb71ac51b2eb3db9b6f634135aa6568b180531c5f34b92c6af7005fc'
+# Reviewed required-journey addition: Playback info topics, paging and Back
+# keep native focus. Selection, parsing and simulator are unchanged; the
+# Makefile pin already separates receipts from before this runner.
+CASE_RUNNER_SHA256 = 'b679c8b7d78055ffa6fcb88bb3aeb2680f7f2e32730a0934607dc6ebf567136a'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
+# PR #2449 changes the tvOS journey target's help marker, without changing
+# its command. This exact forward transition is only for original TV cases.
+CASE_MAKEFILE_TRANSITION = (
+    '8a5eeb0253926025b1293eec3b110dc57180a1a94579800afc8969f2daed73e4',
+    'c8b7851f5f11a164e6d50dd7e34c2a9cc6ccfe349c7de23c65f88f18a4196c07',
+)
 
 
 def case_input_compatibility(commit, current):
@@ -551,13 +619,14 @@ def case_input_compatibility(commit, current):
     invalidated = set()
     runner_path = 'scripts/apple-tv-navigation-test'
     legacy_runner = BUILD_SPECS[runner_path]
-    allowed = {path: {(before, after)}
-               for path, (before, after, _) in FIXTURE_TRANSITIONS.items()}
+    allowed = dict(FIXTURE_TRANSITIONS)
     allowed[runner_path] = {
         (legacy_runner, CASE_PRE_TIMEOUT_RUNNER_SHA256),
         (legacy_runner, CASE_RUNNER_SHA256),
         (CASE_PRE_TIMEOUT_RUNNER_SHA256, CASE_RUNNER_SHA256),
     }
+    allowed['Makefile'] = {CASE_MAKEFILE_TRANSITION}
+    reviewed_makefile_change = False
     for path in old.keys() - {CASE_TRANSCRIPT}:
         if old[path] == now[path]:
             continue
@@ -567,19 +636,26 @@ def case_input_compatibility(commit, current):
             ['git', 'show', source + ':' + path], timeout=10)).hexdigest()
             for source in (commit, current))
         require(pair in allowed[path], 'Unreviewed native input transition: ' + path)
+        if path == 'Makefile':
+            reviewed_makefile_change = True
         if path in FIXTURE_TRANSITIONS:
-            invalidated.update(FIXTURE_TRANSITIONS[path][2])
+            invalidated.update(FIXTURE_TRANSITIONS[path][pair])
     for source, tree in zip((commit, current), (old, now)):
-        require((CASE_TRANSCRIPT in tree) == case_build_specs(source),
-                'Native transcript parser and runner do not match')
+        uses_transcript = case_build_specs(
+            source, allow_previous_makefile=source == commit and reviewed_makefile_change)
+        require((CASE_TRANSCRIPT in tree) == uses_transcript, 'Native transcript parser and runner do not match')
     return invalidated
 
 
-def case_build_specs(commit):
+def case_build_specs(commit, *, allow_previous_makefile=False):
     """Verify the native producer and report whether it uses the pinned parser."""
     uses_transcript = False
     for path in FAMILY_SPECS['tv_navigation']:
         data = subprocess.check_output(['git', 'show', commit + ':' + path], timeout=10)
+        if path == 'Makefile' and allow_previous_makefile:
+            require(hashlib.sha256(data).hexdigest() == CASE_MAKEFILE_TRANSITION[0],
+                    'Unreviewed previous native Makefile')
+            continue
         if path == 'scripts/apple-tv-navigation-test':
             digest = hashlib.sha256(data).hexdigest()
             if digest == CASE_RUNNER_SHA256:

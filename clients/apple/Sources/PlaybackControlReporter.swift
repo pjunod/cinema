@@ -431,6 +431,12 @@ struct ControlRequest: Codable, Equatable {
     }
 }
 
+/// Owner-verified binding for an automatic same-quality processing upgrade.
+struct ProcessedCandidateTransition: Codable, Equatable {
+    let predecessorCandidateId: String
+    let successorCandidate: QualityCandidate
+}
+
 struct ControlAction: Codable, Equatable {
     var type: String
     /// Present on `hold` and `retry_resource`, and diagnostic rather than
@@ -477,6 +483,7 @@ struct ControlAction: Codable, Equatable {
     /// leniently by `PlaybackEnhancement`, so a malformed or newer value shows
     /// nothing and never makes the action a protocol violation.
     var enhancement: PlaybackEnhancement? = nil
+    var processedTransition: ProcessedCandidateTransition? = nil
 }
 
 /// What a session delivers, in the server's own vocabulary.
@@ -504,7 +511,7 @@ struct EffectiveSelection: Codable, Equatable {
     static let dynamicRanges = ["dolby_vision", "hdr10", "hlg", "sdr"]
 
     /// The mirror of `EffectiveSelection::is_valid` in
-    /// `crates/plurxd/src/playback_control.rs`. Height starts at zero because
+    /// `crates/plurxd-playback/src/playback_control.rs`. Height starts at zero because
     /// zero is what a source delivery reports.
     var isValid: Bool {
         let offset = PlaybackControl.maximumAudioOffsetMs
@@ -609,6 +616,7 @@ struct PreparedReplacementAction: Equatable {
     let control: ControlBootstrap?
     /// The successor's own enhancement answer; nil when the server sent none.
     let enhancement: PlaybackEnhancement?
+    let processedTransition: ProcessedCandidateTransition?
 
     /// `/api/v1/hls/{sessionId}/index.m3u8` or `.../master.m3u8`, and nothing
     /// else — the exact rule `is_node_relative_playlist` applies, including
@@ -655,6 +663,7 @@ struct PreparedReplacementAction: Equatable {
         self.effectiveSelection = effectiveSelection
         self.control = action.control
         self.enhancement = action.enhancement
+        self.processedTransition = action.processedTransition
     }
 }
 

@@ -4,6 +4,7 @@ use crate::domain::MediaFile;
 
 fn hevc_dv() -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -25,6 +26,7 @@ fn hevc_dv() -> MediaFile {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(60_000_000),
         audio_streams: vec![],
         subtitle_streams: vec![],
@@ -32,6 +34,45 @@ fn hevc_dv() -> MediaFile {
         audio_offset_ms: 0,
         probed: true,
         dolby_vision: crate::domain::DolbyVisionFacts::default(),
+    }
+}
+
+#[test]
+fn shared_index_fingerprint_argv_preserves_previous_recipes() {
+    let mut avc = hevc_dv();
+    avc.video_codec = Some("h264".into());
+    avc.hdr = None;
+    avc.hdr_format = None;
+    let hevc = hevc_dv();
+    let ordinary = CopyVideoOptions::new(false, false);
+    let retained = CopyVideoOptions::new(true, true).with_parameter_set_retention(true);
+    let refit = ordinary
+        .with_dolby_vision_conversion(true)
+        .with_dolby_vision_refit(Some([1; 32]));
+    let generated = ordinary.with_hdr10plus_generated(Some([2; 32]));
+    assert!(refit.dolby_vision_refit().is_some());
+    assert!(generated.hdr10plus_generated().is_some());
+    let landing_revision = format!(
+        "--plurx-copy-landing-clock={}",
+        crate::segplan::COPY_LANDING_CLOCK_REVISION
+    );
+    for (source, options, had_landing_revision) in [
+        (&avc, ordinary, true),
+        (&hevc, ordinary, true),
+        (&hevc, retained, true),
+        (&hevc, refit, false),
+        (&hevc, generated, false),
+    ] {
+        let mut original = copy_video_args(source, options);
+        if had_landing_revision {
+            original.push(landing_revision.clone());
+        }
+        let shared = indexed_copy_video_args(source, options);
+        assert_eq!(shared, original);
+        assert_eq!(
+            crate::segplan::argv_fingerprint(&shared),
+            crate::segplan::argv_fingerprint(&original),
+        );
     }
 }
 
@@ -118,24 +159,10 @@ fn the_index_pipe_carries_the_production_pipes_video_arguments() {
                 contains_run(&production, &video),
                 "production pipe lost the video arguments: {production:?}"
             );
-            // Header tracing is observational and must precede the
-            // exact production filters. Compare after removing only
-            // that explicitly asserted prefix, not the filter itself.
-            let mut observed = index.clone();
-            let filter = observed
-                .iter()
-                .position(|arg| arg == "-bsf:v")
-                .expect("HEVC analysis filter")
-                + 1;
-            if observed[filter] == "trace_headers" {
-                // Preserved DV may need no production bitstream filter.
-                observed.drain(filter - 1..=filter);
-            } else {
-                observed[filter] = observed[filter]
-                    .strip_prefix("trace_headers,")
-                    .expect("observe original headers before destructive filtering")
-                    .to_owned();
-            }
+            // The index carries the production filters and nothing else:
+            // the configuration proof reads the source tap, not a trace.
+            assert!(!index.iter().any(|arg| arg.contains("trace_headers")));
+            let observed = index.clone();
             assert!(
                 contains_run(&observed, &video),
                 "index pipe changed production video arguments: {index:?}"
@@ -671,10 +698,10 @@ fn contains_run(haystack: &[String], needle: &[String]) -> bool {
     (0..=haystack.len() - needle.len()).any(|i| &haystack[i..i + needle.len()] == needle)
 }
 
-/// The one-identity argv as it stood before the shared builder existed,
-/// frozen. `pipeline_digest_for_transform` hashes the live builder's
-/// output into every cluster cache key, so a drift here would re-key
-/// every index on the fleet.
+/// The one-identity argv, frozen. `pipeline_digest_for_transform` hashes
+/// the live builder's output into every cluster cache key, so a drift here
+/// would re-key every index on the fleet. It moved once on purpose: the
+/// HEVC proof's revision 2 dropped `trace_headers` from it.
 fn frozen_copy_index_pipe_args_with_input(
     source: &MediaFile,
     input: &str,
@@ -707,12 +734,6 @@ fn frozen_copy_index_pipe_args_with_input(
     );
     if matches!(source.video_codec.as_deref(), Some("hevc" | "h265")) {
         args[2] = "info".to_owned();
-        if let Some(index) = args.iter().position(|arg| arg == "-bsf:v") {
-            args[index + 1] = format!("trace_headers,{}", args[index + 1]);
-        } else {
-            let at = args.len() - 1;
-            args.splice(at..at, ["-bsf:v".to_owned(), "trace_headers".to_owned()]);
-        }
     }
     args
 }
@@ -778,31 +799,20 @@ fn a_shared_index_pass_is_one_input_then_each_identitys_own_block() {
             // The lead is today's whole argv, byte for byte.
             assert_eq!(shared[..lead.len()], lead[..]);
             // Each sibling is its own one-identity block after `-i`, with
-            // its own pipe and no header trace.
+            // its own pipe.
             let mut at = lead.len();
             for (n, video) in pair.iter().enumerate().skip(1) {
                 let alone = frozen_copy_index_pipe_args_with_input(&file, "/dev/fd/3", *video);
                 let input = alone.iter().position(|arg| arg == "-i").expect("-i") + 2;
                 let mut block: Vec<String> = alone[input..].to_vec();
                 *block.last_mut().expect("url") = format!("pipe:{}", 3 + n);
-                if let Some(bsf) = block.iter().position(|arg| arg == "-bsf:v") {
-                    if block[bsf + 1] == "trace_headers" {
-                        block.drain(bsf..bsf + 2);
-                    } else if let Some(rest) = block[bsf + 1].strip_prefix("trace_headers,") {
-                        block[bsf + 1] = rest.to_owned();
-                    }
-                }
                 assert_eq!(shared[at..at + block.len()], block[..], "{video:?}");
                 at += block.len();
             }
             assert_eq!(at, shared.len());
-            assert_eq!(
-                shared
-                    .iter()
-                    .filter(|arg| arg.contains("trace_headers"))
-                    .count(),
-                usize::from(matches!(file.video_codec.as_deref(), Some("hevc"))),
-                "one trace, on the lead"
+            assert!(
+                !shared.iter().any(|arg| arg.contains("trace_headers")),
+                "the proof reads the source tap, never a trace"
             );
             assert_eq!(shared.iter().filter(|arg| *arg == "-i").count(), 1);
         }
@@ -813,9 +823,11 @@ fn a_shared_index_pass_is_one_input_then_each_identitys_own_block() {
 /// the mp4 muxer's correctable `Non-monotonic DTS` at a reordered head into
 /// a fatal exit, which left 262 fleet titles unindexable while rolling copy
 /// (no `-xerror`) played them. What the header proof must refuse is refused
-/// by the trace parser, which this test also runs on the real stderr.
+/// by `hevc_configuration::Scan` reading the pass's own source tap, which
+/// this test runs with the real argv; nothing in it reads the proof from
+/// stderr.
 #[test]
-fn the_hevc_index_pass_survives_a_correctable_dts_head_and_still_proves_the_trace() {
+fn the_hevc_index_pass_survives_a_correctable_dts_head_and_still_proves_the_tap() {
     use std::process::{Command, Stdio};
 
     let dir = tempfile::tempdir().expect("fixture dir");
@@ -865,12 +877,17 @@ fn the_hevc_index_pass_survives_a_correctable_dts_head_and_still_proves_the_trac
     source.hdr_format = None;
     source.video_profile = Some("Main".into());
     source.bit_depth = Some(8);
-    let argv = copy_index_pipe_args_with_input(
+    let tap = dir.path().join("tap.mp4");
+    let mut argv = copy_index_pipe_args_with_input(
         &source,
         head.to_str().expect("UTF-8 corrected-head fixture path"),
         CopyVideoOptions::new(false, false),
     );
     assert!(!argv.iter().any(|arg| arg == "-xerror"), "{argv:?}");
+    let index_argv = argv.clone();
+    argv.extend(hevc_source_tap_args(
+        tap.to_str().expect("UTF-8 tap fixture path"),
+    ));
 
     let run = |argv: &[String]| {
         Command::new("ffmpeg")
@@ -885,27 +902,54 @@ fn the_hevc_index_pass_survives_a_correctable_dts_head_and_still_proves_the_trac
         "index pass must survive the corrected head: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let mut trace = crate::hevc_configuration::Trace::default();
-    trace.feed(&out.stderr);
+    let mut faults = crate::hevc_configuration::SourceFaults::default();
+    faults.feed(&out.stderr);
     assert_eq!(
-        trace.source_fault(),
+        faults.fault(),
         None,
         "a correctable DTS head is not a damaged source: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let mut reader = crate::fmp4::FragmentReader::new();
+    reader.push(&std::fs::read(&tap).expect("tap written"));
+    let mut scan = crate::hevc_configuration::Scan::for_copy(false);
+    let mut track = 0;
+    while let Some(unit) = reader.next_unit().expect("tap parses") {
+        match unit {
+            crate::fmp4::Unit::Init(init) => {
+                track = init.video().expect("tap video").id;
+                scan.configuration_record(
+                    crate::fmp4::hevc_configuration_record(&init)
+                        .expect("one hvcC")
+                        .expect("hvcC"),
+                );
+            }
+            crate::fmp4::Unit::Fragment(fragment) => {
+                for (_, bytes) in fragment.samples_with_bytes(track) {
+                    scan.packet(bytes.expect("sample inside mdat"));
+                }
+            }
+            crate::fmp4::Unit::Trailer => {}
+        }
+    }
+    let proof = scan.finish("source".into(), 0);
+    assert_eq!(proof.refusal, None);
+    assert_eq!(proof.slices, 75, "every picture of the 3 s, 25 fps source");
     assert!(
-        trace.finish("source".into(), 0).permits("source"),
-        "a clean trace must still be proven"
+        proof.permits("source"),
+        "a clean source must still be proven"
     );
 
-    // Control: the old argv aborts on this very file.
-    let mut strict = argv.clone();
+    // Control: the old argv aborts on this very file. Only the index
+    // outputs: rerunning the tap onto the file the first run wrote would
+    // stop at FFmpeg's overwrite prompt, which FFmpeg 8 answers with exit 0.
+    let mut strict = index_argv;
     strict.insert(3, "-xerror".into());
     assert!(!run(&strict).status.success(), "fixture must trip -xerror");
 }
 
 #[test]
-fn index_pipe_allows_timestamp_repair_and_keeps_the_hevc_header_proof() {
+fn index_pipe_allows_timestamp_repair_and_keeps_the_damaged_read_scan() {
     for codec in ["hevc", "h265"] {
         let mut file = hevc_dv();
         file.video_codec = Some(codec.to_owned());
@@ -916,11 +960,13 @@ fn index_pipe_allows_timestamp_repair_and_keeps_the_hevc_header_proof() {
                 "the muxer must be able to correct a reordered DTS head: {args:?}"
             );
             assert!(
-                args.windows(2).any(|pair| {
-                    pair[0] == "-bsf:v"
-                        && pair[1].split(',').any(|filter| filter == "trace_headers")
-                }),
-                "timestamp repair must not remove the HEVC proof: {args:?}"
+                !args.iter().any(|arg| arg.contains("trace_headers")),
+                "the HEVC proof reads the source tap: {args:?}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "-loglevel" && pair[1] == "info"),
+                "the damaged-read scan keeps its log level: {args:?}"
             );
         }
     }
@@ -963,25 +1009,17 @@ fn playback_measurement_shares_one_input_and_preserves_both_output_recipes() {
                 }
                 assert_eq!(&measured[..playback.len()], playback.as_slice());
                 let measurement = &measured[playback.len()..];
-                assert_eq!(
-                    measurement,
-                    copy_index_output_args(&file, video, "pipe:4", true)
-                );
+                assert_eq!(measurement, copy_index_output_args(&file, video, "pipe:4"));
                 assert_eq!(
                     measured.iter().filter(|arg| arg.as_str() == "-i").count(),
                     1
                 );
                 assert!(!measurement.contains(&"-i".to_owned()));
                 assert!(measurement.contains(&"-an".to_owned()));
-                assert!(!playback.iter().any(|arg| arg.contains("trace_headers")));
-                assert_eq!(
-                    measured
-                        .iter()
-                        .filter(|arg| arg.contains("trace_headers"))
-                        .count(),
-                    usize::from(codec == "hevc")
-                );
-                let index = copy_index_output_args(&file, video, "pipe:1", false);
+                // The live copy inspects its HEVC from a source tap, never
+                // from the log its other outputs' muxers also write.
+                assert!(!measured.iter().any(|arg| arg.contains("trace_headers")));
+                let index = copy_index_output_args(&file, video, "pipe:1");
                 assert_eq!(
                     &index[index.len() - 9..index.len() - 1],
                     &playback[playback.len() - 9..playback.len() - 1]
@@ -1310,6 +1348,7 @@ fn measured_audio_offset_keeps_encode_filters_and_omits_packet_filter_without_co
         .any(|pair| pair == ["-af", "atrim=start=0.250,asetpts=PTS-STARTPTS"]));
     assert!(!encoded.contains(&"-bsf:a".into()));
     let silent = crate::playback::audio::AudioDelivery {
+        source_index: None,
         action: crate::playback::audio::AudioAction::None,
         downmix: None,
         reason: "fixture".into(),
@@ -1348,6 +1387,7 @@ fn measured_offset_uses_resolved_audio_delivery_instead_of_legacy_encode_hint() 
     });
     let video = CopyVideoOptions::new(false, false);
     let copied = AudioDelivery {
+        source_index: None,
         action: AudioAction::Copy {
             codec: "aac".into(),
             channels: 2,
@@ -1369,6 +1409,7 @@ fn measured_offset_uses_resolved_audio_delivery_instead_of_legacy_encode_hint() 
     assert!(copied_args.contains(&"-bsf:a".into()));
     assert!(!copied_args.contains(&"-af".into()));
     let encoded = AudioDelivery {
+        source_index: None,
         action: AudioAction::Encode {
             codec: "aac".into(),
             channels: 2,
@@ -1485,4 +1526,308 @@ fn head_census_limits_every_output_without_changing_unbounded_measurement() {
         }
     }
     assert_eq!(recovered, full);
+}
+
+/// A rolling copy rebases its timestamps once per process, so the source
+/// clock its first fragment proves maps every later sample of the same
+/// process back to the source picture FFmpeg copied, after a seek and with
+/// audio muxed beside it. The picture clock records every picture here, so
+/// each mapped time is checked against FFmpeg's own record.
+#[test]
+fn a_rolling_copys_first_fragment_clock_maps_every_later_sample() {
+    // An open-GOP seek opens on leading pictures; timing needs no clean opening.
+    for kind in ["closed-gop", "open-gop"] {
+        rolling_copy_clock_maps_every_later_sample(kind);
+    }
+}
+
+fn rolling_copy_clock_maps_every_later_sample(kind: &str) {
+    use crate::fmp4::{FragmentReader, Unit};
+
+    let (stream, observed) = crate::testfixtures::rolling_copy_with_picture_clock(kind, 3.0);
+    let mut reader = FragmentReader::new();
+    reader.push(&stream);
+    let mut init = None;
+    let mut fragments = Vec::new();
+    while let Some(unit) = reader.next_unit().expect("copy parses") {
+        match unit {
+            Unit::Init(parsed) => init = Some(parsed),
+            Unit::Fragment(fragment) => fragments.push(fragment),
+            Unit::Trailer => {}
+        }
+    }
+    let init = init.expect("init");
+    let video = init.video().expect("video").clone();
+    assert!(fragments.len() >= 3, "{} fragments", fragments.len());
+    let first_count = fragments[0]
+        .track(video.id)
+        .expect("first video")
+        .sample_count();
+    let clock = crate::fmp4::video_splice::observe_copy_picture_timing(
+        &fragments[0],
+        &init,
+        &observed[..first_count],
+    )
+    .expect("the first fragment binds");
+
+    let mut index = 0;
+    let mut next_decode = None;
+    for fragment in &fragments {
+        let track = fragment.track(video.id).expect("video fragment");
+        if let Some(next) = next_decode {
+            assert_eq!(track.base_decode_time, next, "fragments follow one another");
+        }
+        let mut dts = track.base_decode_time;
+        for (sample, _) in fragment.samples_with_bytes(video.id) {
+            let media_pts = u64::try_from(i128::from(dts) + i128::from(sample.cto))
+                .expect("a presented sample");
+            assert_eq!(
+                clock.source_pts(media_pts, index == 0),
+                Some(observed[index].pts),
+                "{kind} sample {index}"
+            );
+            dts += u64::from(sample.duration);
+            index += 1;
+        }
+        next_decode = Some(dts);
+    }
+    assert_eq!(index, observed.len(), "every picture was checked");
+}
+
+/// No index block traces its headers on any platform: the proof reads the
+/// source tap, so FFmpeg's log carries no evidence.
+#[test]
+fn no_index_argv_traces_its_headers() {
+    for file in index_fixture_files() {
+        for pair in every_copy_option().windows(2) {
+            let args = copy_index_shared_args_with_input(&file, "/dev/fd/3", pair);
+            assert!(
+                !args.iter().any(|arg| arg.contains("trace_headers")),
+                "{args:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_source_tap_copies_the_source_video_with_no_deleting_filter() {
+    let tap = hevc_source_tap_args("pipe:5");
+    let filters: Vec<_> = tap
+        .windows(2)
+        .filter(|pair| pair[0].starts_with("-bsf"))
+        .map(|pair| pair[1].as_str())
+        .collect();
+    assert_eq!(filters, ["hevc_mp4toannexb"], "{tap:?}");
+    assert!(contains_run(&tap, &["-c:v".into(), "copy".into()]));
+    assert!(contains_run(&tap, &["-tag:v".into(), "hev1".into()]));
+    assert!(contains_run(&tap, &["-map".into(), "0:v:0".into()]));
+    assert!(tap.ends_with(&["-f".to_owned(), "mp4".to_owned(), "pipe:5".to_owned()]));
+    assert!(
+        !tap.contains(&"-i".to_owned()),
+        "an output, never a second read"
+    );
+}
+
+/// The live copy's range recipe: the clock recipe unchanged, then for HEVC
+/// alone a source tap of one packet per fragment on its own descriptor.
+#[test]
+fn a_live_copy_range_taps_its_hevc_source_on_its_own_descriptor() {
+    for codec in ["hevc", "h264"] {
+        let mut file = hevc_dv();
+        file.video_codec = Some(codec.into());
+        for video in every_copy_option() {
+            let args = |tap| {
+                copy_pipe_args_with_index_packet_clock_and_source_tap(
+                    &file,
+                    12.5,
+                    None,
+                    true,
+                    Pacing::unpaced(),
+                    video,
+                    None,
+                    "pipe:6",
+                    "pipe:7",
+                    tap,
+                )
+            };
+            let clocked = copy_pipe_args_with_index_and_packet_clock(
+                &file,
+                12.5,
+                None,
+                true,
+                Pacing::unpaced(),
+                video,
+                None,
+                "pipe:6",
+                "pipe:7",
+            )
+            .expect("clock recipe");
+            let tapped = args("pipe:8").expect("tap recipe");
+            assert_eq!(&tapped[..clocked.len()], clocked.as_slice());
+            let tap = &tapped[clocked.len()..];
+            if codec == "hevc" {
+                assert_eq!(tap, hevc_range_source_tap_args("pipe:8"));
+                assert!(tap.windows(2).any(|pair| pair[0] == "-movflags"
+                    && pair[1].split('+').any(|flag| flag == "frag_every_frame")));
+            } else {
+                assert!(tap.is_empty(), "{tap:?}");
+            }
+            assert!(!tapped.iter().any(|arg| arg.contains("trace_headers")));
+            for refused in ["pipe:6", "pipe:7", "pipe:2", "tap.mp4"] {
+                assert!(args(refused).is_err(), "{refused}");
+            }
+        }
+    }
+}
+
+/// Avatar (2026-12) refused as `hevc_configuration_unsupported` on its live
+/// copy: the range child transcoded TrueHD, whose encoder's header dump
+/// shares stderr with the `trace_headers` dump the copy then parsed. The
+/// copy now reads its configuration from the source tap. This runs the real
+/// range argv of an HEVC + TrueHD source with the audio transcoded, from
+/// the start and after a seek, and checks that the tap's packets are the
+/// canonical output's and the clock's one for one, all under one digest,
+/// with nothing taken from the log but the damaged-read scan.
+#[test]
+fn a_live_copy_transcoding_truehd_inspects_its_hevc_from_the_tap() {
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().expect("fixture dir");
+    let source = dir.path().join("hevc-truehd.mkv");
+    let made = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x72:rate=24:duration=6",
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=6",
+        ])
+        .args(["-map", "0:v", "-map", "1:a", "-c:v", "libx265"])
+        .args([
+            "-x265-params",
+            "keyint=24:bframes=2:repeat-headers=1:log-level=error",
+        ])
+        .args([
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "truehd",
+            "-strict",
+            "experimental",
+        ])
+        .args(["-ac", "2"])
+        .arg(&source)
+        .output()
+        .expect("ffmpeg must be installed to run this test");
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+
+    let mut file = hevc_dv();
+    file.path = source.clone();
+    file.hdr = None;
+    file.hdr_format = None;
+    file.video_profile = Some("Main".into());
+    file.bit_depth = Some(8);
+    let video = CopyVideoOptions::new(false, false);
+    let mut digests = std::collections::BTreeSet::new();
+    for start in [0.0, 2.3] {
+        let argv = copy_pipe_args_with_index_packet_clock_and_source_tap(
+            &file,
+            start,
+            Some(0),
+            true,
+            Pacing::unpaced(),
+            video,
+            None,
+            "pipe:6",
+            "pipe:7",
+            "pipe:8",
+        )
+        .expect("range recipe");
+        assert!(
+            !argv.iter().any(|arg| arg.contains("trace_headers")),
+            "{argv:?}"
+        );
+        let out = |name: &str| dir.path().join(format!("{start}-{name}"));
+        let argv: Vec<String> = argv
+            .into_iter()
+            .map(|arg| match arg.as_str() {
+                "pipe:6" => out("canonical.mp4").to_string_lossy().into_owned(),
+                "pipe:7" => out("clock.txt").to_string_lossy().into_owned(),
+                "pipe:8" => out("tap.mp4").to_string_lossy().into_owned(),
+                _ => arg,
+            })
+            .collect();
+        let run = Command::new("ffmpeg")
+            .args(&argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .output()
+            .expect("ffmpeg");
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let mut faults = crate::hevc_configuration::SourceFaults::default();
+        faults.feed(&run.stderr);
+        assert_eq!(
+            faults.fault(),
+            None,
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+
+        let mut tap =
+            crate::hevc_configuration::RangeTap::for_copy(video.promotes_parameter_sets());
+        let mut inspected = Vec::new();
+        for chunk in std::fs::read(out("tap.mp4"))
+            .expect("tap")
+            .chunks(32 * 1024)
+        {
+            tap.feed(chunk, 1 << 24, |packet| inspected.push(packet))
+                .expect("tap reads");
+        }
+        assert_eq!(tap.refusal(), None);
+        let range = tap.finish_range().expect("range inspection");
+        let mut reader = crate::fmp4::FragmentReader::new();
+        reader.push(&std::fs::read(out("canonical.mp4")).expect("canonical"));
+        let mut canonical = 0;
+        let mut track = 0;
+        while let Some(unit) = reader.next_unit().expect("canonical parses") {
+            match unit {
+                crate::fmp4::Unit::Init(init) => track = init.video().expect("video").id,
+                crate::fmp4::Unit::Fragment(fragment) => {
+                    canonical += fragment.track(track).map_or(0, |run| run.sample_count())
+                }
+                crate::fmp4::Unit::Trailer => {}
+            }
+        }
+        let clock = std::fs::read_to_string(out("clock.txt")).expect("clock");
+        let clock = clock.lines().filter(|line| !line.starts_with('#')).count();
+        assert!(canonical > 24, "start {start}: {canonical}");
+        assert_eq!(inspected.len(), canonical, "start {start}");
+        assert_eq!(clock, canonical, "start {start}");
+        assert_eq!(range.packets, canonical as u64);
+        assert!(inspected
+            .iter()
+            .enumerate()
+            .all(|(at, packet)| packet.sequence == at as u64
+                && packet.configuration_sha256 == range.configuration_sha256));
+        digests.insert(range.configuration_sha256);
+    }
+    assert_eq!(
+        digests.len(),
+        1,
+        "a seeked range has the head's configuration"
+    );
 }

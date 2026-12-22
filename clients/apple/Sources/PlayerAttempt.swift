@@ -159,6 +159,10 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case stallRecovery = "stall_recovery"
     /// `handleItemFailure`: the failure ladder after its control ask.
     case itemFailureLadder = "item_failure_ladder"
+    case startupSurfaceFrame = "startup_surface_frame"
+    case displaySwitchObservation = "display_switch_observation"
+    case displaySwitchRetry = "display_switch_retry"
+    case displaySwitchFallback = "display_switch_fallback"
     case blackFrameDecoderAcknowledgement = "black_frame_decoder_acknowledgement"
     case itemDecoderAcknowledgement = "item_decoder_acknowledgement"
     case stallCandidateAcknowledgement = "stall_candidate_acknowledgement"
@@ -230,6 +234,11 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case translatedCaptionDecision = "translated_caption_decision"
     /// A refresh failure may be shown only to the requesting viewer action.
     case translatedCaptionFailure = "translated_caption_failure"
+    /// A direct decision spans the old item. Creation advances open itself,
+    /// so only the viewer action is shared with the refusal path.
+    case directAudioDecision = "direct_audio_decision"
+    case directAudioRefusal = "direct_audio_refusal"
+    case directAudioCreate = "direct_audio_create"
 
     /// The epochs this fence depends on — exactly the fields its old
     /// conjunction compared.
@@ -241,6 +250,10 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .blackFrameDecodeFailure: return [.lifecycle, .viewerAction]
         case .stallRecovery: return [.open, .viewerAction]
         case .itemFailureLadder: return [.open, .viewerAction]
+        case .startupSurfaceFrame: return [.open, .viewerAction]
+        case .displaySwitchObservation: return [.open, .viewerAction]
+        case .displaySwitchRetry: return [.open, .viewerAction]
+        case .displaySwitchFallback: return [.open, .viewerAction]
         case .blackFrameDecoderAcknowledgement: return [.lifecycle, .viewerAction]
         case .itemDecoderAcknowledgement: return [.open, .viewerAction]
         case .stallCandidateAcknowledgement: return [.open, .viewerAction]
@@ -274,6 +287,9 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .progressiveAssetAfterSubtitleRemoval: return [.viewerAction]
         case .translatedCaptionDecision: return [.viewerAction]
         case .translatedCaptionFailure: return [.viewerAction]
+        case .directAudioDecision: return [.open, .viewerAction]
+        case .directAudioRefusal: return [.viewerAction]
+        case .directAudioCreate: return [.viewerAction]
         }
     }
 

@@ -33,6 +33,7 @@ pub struct PublicationIo {
     file_close: FileCloseState,
     entered: bool,
     acquired_ready: bool,
+    staged: bool,
     publication_started: bool,
     acquired: Option<FileObservation>,
     published: bool,
@@ -205,6 +206,7 @@ impl PublicationIo {
             file_close: FileCloseState::NotAttempted,
             entered: false,
             acquired_ready: false,
+            staged: false,
             publication_started: false,
             acquired: None,
             published: false,
@@ -298,6 +300,41 @@ impl PublicationIo {
         Ok(())
     }
 
+    /// Write an ordinary publication's owned temporary before its caller
+    /// takes the manifest lock. Held-directory operations publish as one step.
+    pub fn stage_ordinary(&mut self) -> io::Result<()> {
+        if self.path.is_none() || !self.acquired_ready || self.publication_started || self.staged {
+            return Err(io::Error::other(
+                "ordinary publication cannot stage in this state",
+            ));
+        }
+        let written = self.write_payload();
+        let observed = self.observe();
+        written?;
+        observed?;
+        self.staged = true;
+        Ok(())
+    }
+
+    /// Discard the exact ordinary temporary if the publication permit is lost.
+    pub fn discard_ordinary_stage(&mut self) -> io::Result<()> {
+        if self.path.is_none() || !self.staged || self.publication_started || self.file.is_none() {
+            return Err(io::Error::other(
+                "ordinary publication has no discardable stage",
+            ));
+        }
+        self.verify_temporary_alias()?;
+        let directory = self.directory.as_ref().expect("held directory");
+        // SAFETY: the verified single-component name and held directory stay
+        // live through the call; the trusted namespace excludes other writers.
+        let result =
+            unsafe { libc::unlinkat(directory.as_raw_fd(), self.temporary_name.as_ptr(), 0) };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.close_acquired_file()
+    }
+
     /// Publish after successful acquisition. Failure retains descriptor facts.
     pub fn publish_acquired(&mut self) -> io::Result<()> {
         if !self.acquired_ready || self.publication_started || self.file.is_none() {
@@ -315,10 +352,10 @@ impl PublicationIo {
         // Close the exact acquired descriptor once. A failed/ambiguous close
         // cannot be retried because the numeric fd may already have been reused.
         // Keep payload and directory custody on every nonzero/unknown result.
-        self.close_published_file()
+        self.close_acquired_file()
     }
 
-    fn close_published_file(&mut self) -> io::Result<()> {
+    fn close_acquired_file(&mut self) -> io::Result<()> {
         if self.file_close != FileCloseState::NotAttempted {
             return Err(io::Error::other(
                 "publication file close was already attempted",
@@ -326,7 +363,7 @@ impl PublicationIo {
         }
         let Some(file) = self.file.take() else {
             self.file_close = FileCloseState::Unknown;
-            return Err(io::Error::other("published file descriptor is unavailable"));
+            return Err(io::Error::other("acquired file descriptor is unavailable"));
         };
         let fd = file.into_raw_fd();
         // SAFETY: this worker owns the original File, has converted it to a raw
@@ -415,7 +452,7 @@ impl PublicationIo {
         Ok(())
     }
 
-    fn write_and_publish(&mut self) -> io::Result<()> {
+    fn write_payload(&mut self) -> io::Result<()> {
         let file = self.file.as_mut().expect("acquired file");
         write_bounded(file, &self.payload, self.logical_end)?;
         if file.metadata()?.len() != self.logical_end {
@@ -423,6 +460,10 @@ impl PublicationIo {
                 "publication length differs from owned payload",
             ));
         }
+        Ok(())
+    }
+
+    fn verify_temporary_alias(&self) -> io::Result<()> {
         let directory = self.directory.as_ref().expect("held directory");
         // A name is not its object. Refuse a changed temporary alias before
         // native rename; the trusted-daemon boundary still excludes an external
@@ -448,6 +489,15 @@ impl PublicationIo {
         if !same {
             return Err(io::Error::other("publication temporary alias changed"));
         }
+        Ok(())
+    }
+
+    fn write_and_publish(&mut self) -> io::Result<()> {
+        if !self.staged {
+            self.write_payload()?;
+        }
+        self.verify_temporary_alias()?;
+        let directory = self.directory.as_ref().expect("held directory");
         if let Some(expected) = self.replacement {
             verify_prior_playlist(directory, &self.destination_name, expected)?;
             // The fixed trusted-software profile excludes another mutator of

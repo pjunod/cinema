@@ -11,9 +11,11 @@ a document to this folder.
 | [JOB-SERVICE.md](JOB-SERVICE.md) | How playback dependencies and library jobs share a durable scheduler in standalone and Raft deployments. | open |
 | [CURATOR-LOGIN-STATUS.md](CURATOR-LOGIN-STATUS.md) | Optional explicit household login into independent Curator accounts; authority, setup, migration, review and qualification. | open |
 | [PROJECT-BACKLOG.md](PROJECT-BACKLOG.md) | Cross-project to-do: designed but unbuilt work, remaining acceptance, reconciliations and deferred decisions. | live |
+| [HDR10PLUS-SOURCE-HANDLING.md](HDR10PLUS-SOURCE-HANDLING.md) | What each delivery route does to HDR10+ source metadata today, the scan detection fix, and what remains. | in progress |
 | [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) | What plurx promises Curator at the scan seam, and what it gets back. | built |
 | [PIPELINE-CONTRACT-REMOVED-PATHS.md](PIPELINE-CONTRACT-REMOVED-PATHS.md) | The scan request's removed-paths and probe-only detail: states, retained codes, retry rules, unreadable roots, mixed clusters. | built |
 | [PIPELINE-CONTRACT-OFFLOAD.md](PIPELINE-CONTRACT-OFFLOAD.md) | Offload and Get it back: `offloaded_paths`, kept titles, placement by ids, the reacquire webhook and its states. | built |
+| [PIPELINE-CONTRACT-BINGE.md](PIPELINE-CONTRACT-BINGE.md) | Binge plans: cinema's watch signals (`started`, `unwatched`, anonymous `holder`, `user_id`), plan events, the `binge_status` read and the screens; Curator owns the plan. | proposed |
 | [PIPELINE-CONTRACT-RUNNER-CURATOR.md](PIPELINE-CONTRACT-RUNNER-CURATOR.md) | Pipeline contract v2 §2–§3, verbatim: Runner's terminal fact and Curator's reducer, which plurx does not implement. | open |
 | [CUSTOM-TAGS-PLAN.md](CUSTOM-TAGS-PLAN.md) | Custom household/private tags on titles, tag filter and search, suggestions review queue, grantable `manage_tags`, and configurable tag-driven Home rows; data model, API, permissions and build order. | open |
 | [CUSTOM-TAGS-CLIENTS.md](CUSTOM-TAGS-CLIENTS.md) | What the Apple and Android clients draw for custom tags: Home order and custom rows from `/home/rows`, and the detail-screen Tags checklist. | open |
@@ -28,7 +30,8 @@ a document to this folder.
 | [SHARED-LIBRARIES-IMPLEMENTATION.md](SHARED-LIBRARIES-IMPLEMENTATION.md) | Revised S0–S8 build contract, authority, deployment, playback integration and acceptance evidence. | open |
 | [SHARED-LIBRARIES-STATUS.md](SHARED-LIBRARIES-STATUS.md) | Shared-libraries integration, live promotion evidence, failed-only qualification and remaining acceptance. | open |
 | [SHARED-LIBRARIES-OPERATIONS.md](SHARED-LIBRARIES-OPERATIONS.md) | How to configure the implemented private listener, pair viewers, diagnose retirement and distinguish remaining Docker/cluster/device qualification. | open |
-| [SHARING-HOST-SETUP.md](SHARING-HOST-SETUP.md) | Automatic native private setup, explicit Docker host-component installation, process-bound host observations and qualification of the repaired import path. | open |
+| [SHARING-HOST-SETUP.md](SHARING-HOST-SETUP.md) | Automatic native private setup, process-bound host observations and qualification of the repaired import path; Docker moved to its own node. | open |
+| [SHARING-OWN-NODE.md](SHARING-OWN-NODE.md) | Proposed: Docker Cinema runs its own userspace Tailscale node from the saved API key, replacing the root host worker; tradeoffs, key scopes, migration. | open |
 | [SHARED-LIBRARIES-INGRESS-CUSTODY.md](SHARED-LIBRARIES-INGRESS-CUSTODY.md) | Why cluster forwarding needs durable ingress obligations and exact outer-writer closure acknowledgements, with schema and retry boundaries. | open |
 | [SHARED-LIBRARIES-HANDOFF.md](SHARED-LIBRARIES-HANDOFF.md) | Dated integration and agent snapshot, all remaining S2–S8 implementation/qualification work, compiler commands and promotion requirements. | open |
 | [SHARED-LIBRARIES-RE-REVIEW.md](SHARED-LIBRARIES-RE-REVIEW.md) | Opus re-review of the revised contract; SL-18–24 and links to their corrections. | open |

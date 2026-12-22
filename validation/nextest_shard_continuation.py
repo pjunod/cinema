@@ -32,9 +32,9 @@ NEXTEST_SHA256 = '1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7d
 IMAGE_DIGEST = '6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d'
 FFMPEG_VERSION = '8.1.3-Jellyfin'
 TEST_INPUTS = {
-    'crates/plurxd/src/http/applied_route_inventory.rs',
-    'crates/plurxd/src/http/stream/tests.rs',
-    'crates/plurxd/src/transcode/tests/chunk_05.rs',
+    'crates/plurxd-http/src/http/applied_route_inventory.rs',
+    'crates/plurxd-http/src/http/stream/tests.rs',
+    'crates/plurxd-media-core/src/transcode/tests/chunk_05.rs',
 }
 # Reviewed clock/quality inputs still require exact hashes and affected-body witnesses.
 RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
@@ -49,46 +49,47 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
  'crates/plurx-core/src/store/fragment_index_cluster.rs',
  'crates/plurx-core/src/store/telemetry.rs',
  'crates/plurx-core/tests/store_contract.rs',
- 'crates/plurxd/src/copy_analysis/quarantine_tests.rs',
- 'crates/plurxd/src/copy_index_v3/tests.rs',
- 'crates/plurxd/src/fragindex.rs',
- 'crates/plurxd/src/fragindex/refit_acceptance_tests.rs',
- 'crates/plurxd/src/fragment_index_cluster.rs',
- 'crates/plurxd/src/http/browse.rs',
- 'crates/plurxd/src/prodsched.rs',
- 'crates/plurxd/src/renditiondir.rs',
- 'crates/plurxd/src/subtitle_source.rs',
- 'crates/plurxd/src/titlestore.rs',
- 'crates/plurxd/src/vod/generation.rs',
- 'crates/plurxd/src/vod/serve/construct.rs',
- 'crates/plurxd/src/vod/session.rs',
- 'crates/plurxd/src/vod/tests/chunk_01.rs',
- 'crates/plurxd/src/vod/tests/chunk_03.rs',
- 'crates/plurxd/src/vodgen.rs',
+ 'crates/plurxd-media-core/src/copy_analysis/quarantine_tests.rs',
+ 'crates/plurxd-media-core/src/copy_index_v3/tests.rs',
+ 'crates/plurxd-media-core/src/fragindex.rs',
+ 'crates/plurxd-media-core/src/fragindex/refit_acceptance_tests.rs',
+ 'crates/plurxd-media-core/src/fragment_index_cluster.rs',
+ 'crates/plurxd-media-core/src/source_fence.rs',
+ 'crates/plurxd-http/src/http/browse.rs',
+ 'crates/plurxd-base/src/prodsched.rs',
+ 'crates/plurxd-media-core/src/renditiondir.rs',
+ 'crates/plurxd-media-core/src/subtitle_source.rs',
+ 'crates/plurxd-base/src/titlestore.rs',
+ 'crates/plurxd-media-core/src/vod/generation.rs',
+ 'crates/plurxd-media-core/src/vod/serve/construct.rs',
+ 'crates/plurxd-media-core/src/vod/session.rs',
+ 'crates/plurxd-media-core/src/vod/tests/chunk_01.rs',
+ 'crates/plurxd-media-core/src/vod/tests/chunk_03.rs',
+ 'crates/plurxd-media-core/src/vodgen.rs',
  'crates/plurx-core/src/store/background_jobs.rs',
  'crates/plurx-core/src/store/dv_title_jobs.rs',
  'crates/plurx-core/tests/store_contract/dv_title_jobs.rs',
- 'crates/plurxd/src/copyseg.rs',
- 'crates/plurxd/src/dv_runtime.rs',
- 'crates/plurxd/src/dv_segment.rs',
- 'crates/plurxd/src/http/hls/preparation.rs',
- 'crates/plurxd/src/http/hls/processed_upgrade.rs',
- 'crates/plurxd/src/source_probe/fel_qualification.rs',
- 'crates/plurxd/src/source_probe/title_work.rs',
- 'crates/plurxd/src/source_probe/title_work_tests.rs',
- 'crates/plurxd/src/transcode.rs',
- 'crates/plurxd/src/transcode/manager/construct.rs',
- 'crates/plurxd/src/transcode/manager/create.rs',
- 'crates/plurxd/src/transcode/manager/native_fel.rs',
- 'crates/plurxd/src/transcode/manager/processed_reuse_tests.rs',
- 'crates/plurxd/src/transcode/manager/publication.rs',
- 'crates/plurxd/src/transcode/manager/retained_recovery_tests.rs',
- 'crates/plurxd/src/transcode/manager/start.rs',
- 'crates/plurxd/src/transcode/pretranscode/source.rs',
- 'crates/plurxd/src/transcode/producer/prepublication_executor.rs',
- 'crates/plurxd/src/transcode/rolling/retention.rs',
- 'crates/plurxd/src/transcode/rolling/session.rs',
- 'crates/plurxd/src/transcode/tests/chunk_03.rs',
+ 'crates/plurxd-media-core/src/copyseg.rs',
+ 'crates/plurxd-media-core/src/dv_runtime.rs',
+ 'crates/plurxd-media-core/src/dv_segment.rs',
+ 'crates/plurxd-http/src/http/hls/preparation.rs',
+ 'crates/plurxd-http/src/http/hls/processed_upgrade.rs',
+ 'crates/plurxd-media-core/src/source_probe/fel_qualification.rs',
+ 'crates/plurxd-media-core/src/source_probe/title_work.rs',
+ 'crates/plurxd-media-core/src/source_probe/title_work_tests.rs',
+ 'crates/plurxd-media-core/src/transcode.rs',
+ 'crates/plurxd-media-core/src/transcode/manager/construct.rs',
+ 'crates/plurxd-media-core/src/transcode/manager/create.rs',
+ 'crates/plurxd-media-core/src/transcode/manager/native_fel.rs',
+ 'crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs',
+ 'crates/plurxd-media-core/src/transcode/manager/publication.rs',
+ 'crates/plurxd-media-core/src/transcode/manager/retained_recovery_tests.rs',
+ 'crates/plurxd-media-core/src/transcode/manager/start.rs',
+ 'crates/plurxd-media-core/src/transcode/pretranscode/source.rs',
+ 'crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs',
+ 'crates/plurxd-media-core/src/transcode/rolling/retention.rs',
+ 'crates/plurxd-media-core/src/transcode/rolling/session.rs',
+ 'crates/plurxd-media-core/src/transcode/tests/chunk_03.rs',
  'crates/plurxd/src/web/player/decode-tiers.js',
  'crates/plurxd/src/web/reader.js',
  'docs/performance/README.md',
@@ -126,12 +127,160 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # Adaptive fixtures retain the bound static FFprobe and checkout-backed
 # scratch directory from the previous recipe. JUnit outcomes and positive
 # coverage still use the reviewed current-main continuation contract.
+# rust-units.yml and rust_units.py re-reviewed for shards of about 700 tests:
+# the shard cap, the gate's bound on the shard matrix and the selector's
+# request budget change; every compile and test command, filter, image and
+# resource bound is unchanged.
+# rust-units.yml and rust_units.py re-reviewed for per-test checkpoints
+# (docs/ci/RUST-UNIT-FANOUT.md §5a): nextest also writes its event stream, the
+# partition is sliced instead of hashed, and the verdict reads the log of a
+# shard that left no receipt. Isolation, test threads, stack, filters, image
+# and resource bounds are unchanged; a complete log still yields exactly its
+# report frames.
+# rust-units.yml, rust_units.py and rust-unit-inputs.toml re-reviewed for the AWS
+# fan-out (docs/ci/RUST-UNIT-FANOUT.md): with RUST_UNITS_FANOUT=aws a plan of two or more
+# shards runs as one shard job that sends its tests to spot VMs (validation/fanout/ci.py) and
+# prints one report frame per batch from the executors' checked results; validation/fanout/**
+# joins every crate's key. Without the variable every command, filter, image and bound is
+# unchanged, and a fan-out log still yields exactly its report frames.
+# The effort's archive and merge-base jobs select cluster support explicitly.
+# rust-units.yml re-reviewed: the merge-base check of failures now gives its tests a temp
+# directory on the checkout's filesystem, as the shards do (rust_units.py above), instead of
+# the container overlay that resource custody refuses; its nextest command, filters, image
+# and bounds are unchanged.
+# rust-units.yml re-reviewed for the archive VM route (docs/ci/RUST-UNIT-ARCHIVE-VM.md): with
+# the repository variable RUST_UNITS_ARCHIVE=aws the archive job builds on a scaler-launched VM
+# in a 56 GiB / 16 CPU container with 16 Cargo jobs, checking those bounds first. Without the
+# variable its runner, container and checked bounds are the compile pool's, unchanged. A new
+# second step fails the job on a runner that is not its route's. On both routes the archive
+# command, its filter and the image are unchanged; the build step also prints its time and
+# peak memory. No select, shard, verdict or merge-base step changes.
+# rust-units.yml re-reviewed for #2509: request two days for the shard archive
+# so Forgejo retains it for one full day. Test execution and verdict are unchanged.
+# main-fast-lane.yml re-reviewed for #2298: the preflight's `make history-check` step
+# and its comments leave the job (paperwork, scripts/land and main's landing check run the
+# audit now); every compile and test command, image and resource bound is unchanged.
+# rust_units.py and rust-units.yml re-reviewed for the merge-base check of failures (#2414,
+# #2417): its filter names a renamed binary by either id, keeps only failures whose binary the
+# merge-base builds (from a `cargo nextest list` of the merge-base) and runs no nextest when none
+# is left; classify labels the rest new at head. No select, shard, verdict, report or archive
+# step, command, image or bound changes. Re-reviewed again for #2417's hardening: a failing
+# filter command or an empty or unreadable merge-base listing now fails the step.
+# rust-units.yml and rust-unit-inputs.toml re-reviewed for #2418 (plurxd crate split, S1b):
+# rust-units.yml only adds the plurxd-base and plurxd-version receipt publish steps, the same
+# shape as every other crate's; rust-unit-inputs.toml adds the new crates' source to the census
+# and media_io_guard reads and keys store_result's guard to plurxd-base with crates/*/src/**.
+# No select, shard, verdict, report or archive step, command, image or bound changes.
+# rust-units.yml and rust-unit-inputs.toml re-reviewed for the plurxd-cluster crate (split C1):
+# rust-units.yml only adds the plurxd-cluster receipt publish step, the same shape as
+# plurxd-base's; rust-unit-inputs.toml adds crates/plurxd-cluster/src/** to the census and
+# media_io_guard reads. No select, shard, verdict, report or archive step, command, image or
+# bound changes.
+# Playback extraction adds one matching receipt publisher and the playback
+# source root to the existing census and media I/O guard inputs.
+# Telemetry adds a receipt publisher and source roots for the same two guards.
+# rust_units.py updates only the playback cache path in a disk floor comment.
+# HTTP failures resolve the exact test against the discovered base suite,
+# including the prior daemon library or binary, before classification.
+# The S4 and HTTP splits add media-core, app and HTTP receipts.
+# The HTTP census follows the new crate and keeps its sibling source reads.
+# Guard inputs cover the moved code and both activation-answer checks.
+# The upload uses its own crate key and path. Existing build and test steps,
+# historical binary IDs, source pairs and original run bindings stay fixed.
+# rust_units.py re-reviewed for package-scoped development checks: only a
+# workspace-scope dispatch can supply merge evidence. The lane's archive,
+# shard, verdict and merge-base commands and the continuation schema are unchanged.
+# The archive compiler uses a 16 MiB stack. Shards and merge-base tests retain
+# their existing 8 MiB test stack.
+# #2509 extends archive retention to two days to cover Forgejo rounding.
+# The archive command, selected tests, runner bounds and verdict are unchanged.
+# main-fast-lane.yml re-reviewed for the structural gate: a `structure` job
+# (scripts/ci-structure-check) replaces preflight as what the compile and test jobs wait
+# on, and the promotion gate requires it too; preflight still gates promotion. Every
+# compile and test command, filter, image and bound is unchanged.
+# rust_units.py re-reviewed for the shared evidence ledger: its evidence frames, JUnit reading,
+# nextest event stream and nextest runner move unchanged into validation/evidence.py, which
+# joins this harness and the manifest's; the frame prefixes, error class and every select,
+# shard, verdict, merge-base and archive command, filter, image and bound are unchanged.
+# rust_units.py and rust-units.yml re-reviewed for the symlinked test temp root: a shard and
+# the merge-base check now name their checkout-backed temp directory through a same-disk
+# symlink alias (rust_units.py test-tmp), so Linux runs see a symlinked TMPDIR as macOS does
+# and fixtures that skip the canonical temp root fail here instead of on a developer's Mac.
+# The nextest commands, filters, image, bounds and continuation schema are unchanged.
+# rust-units.yml re-reviewed for unit shards in one-job CI Fleet Firecracker VMs: only the shard
+# job's runs-on (ci-fleet-plurx-shards-v1), its container options (7168m, no swap, 3 CPUs,
+# cpuset 0-2) and the matching first-step cgroup bounds check change, plus comments. The image,
+# every select, shard, verdict, merge-base and archive command, filter and partition are unchanged.
+# rust-units.yml re-reviewed for measured shard VM sizing: only the shard job's container options
+# (4096m, no swap, 2 CPUs, cpuset 0-1), the matching cgroup bounds check and comments change.
+# Test threads (2), the image and every command, filter and partition are unchanged.
+# TV diagnostics upload separately. Rust compile and test steps are unchanged.
+# main-fast-lane.yml re-reviewed for scope-selected worker_control_proof: scope now decides
+# whether the proof's inputs changed (validation/worker_control_scope.py), so the job's own
+# input-selection step and its steps' `affected` conditions go, and the promotion gate takes
+# scope's `worker_control` to require success when selected and skipped otherwise. No Rust
+# compile or test command, filter, image or resource bound changes.
+# rust_units.py and rust-units.yml re-reviewed for the archive statement
+# (docs/ci/RUST-UNIT-BURST.md section 1): `plan` takes the archive it listed and
+# writes its size and SHA-256 into plan.json, and a shard (and the fan-out job)
+# refuses an archive the plan does not state before it runs anything. A shard
+# receipt names the digest it checked as `archive`, and the verdict's census
+# refuses a receipt whose digest is not the one its own plan states. The
+# workflow only passes `--archive` to the plan step (compile.yml's development
+# check does the same for `devcheck-plan`). No select, build, shard,
+# verdict or report command, image or bound changes, and the plan's other
+# fields are as before (`archive` is accepted beside `executor` below, and in
+# a shard receipt beside its other fields).
+# rust-units.yml re-reviewed for short-lived archives (validation/rust_unit_archives.py): the
+# archive job's new first-of-upload step sweeps rust-units archives older than two hours whose
+# run has finished, and the verdict's new last-but-one step drops its own run's archive when
+# every shard job succeeded and the verdict found no failure. Both are continue-on-error and
+# use the job token; no select, build, shard, verdict, report or merge-base command, filter,
+# image or bound changes, and the archive itself, its name and retention-days are unchanged.
+# rust_units.py re-reviewed for lane-featured development checks: `devcheck-features`
+# derives, from the workspace manifests, the features the lane's `plurxd/cluster` build
+# turns on for each crate a targeted compile.yml check names, and `local` passes
+# LANE_FEATURES. Workspace member dependencies must not be optional. No select, plan,
+# shard, verdict, merge-base or archive command, filter, image or bound changes.
+# rust_units.py re-reviewed for targeted dev checks naming direct member dependencies:
+# devcheck_features also gives each named crate's direct member dependencies the lane's
+# features (plurx-core/hiqlite-store for crates with no cluster feature). It feeds only
+# compile.yml's targeted units check; every lane select, shard, verdict, merge-base and
+# archive command, filter, image, bound and the continuation schema are unchanged.
+# main-fast-lane.yml re-reviewed for the Rust gate's Cargo jobs: rust_compile sizes Cargo with
+# `ci-cargo-jobs --profile check` and a new always() step prints the build's memory use. It is
+# the Clippy gate; no unit select, build, shard, verdict or report command, filter, image or
+# bound changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': 'e6c97245e41fa7d080283ebd393e1a2f439559fd326cfe9c7a48707f021f0986',
- '.github/workflows/rust-units.yml': '82fd109fd1d782e42afbda7464b142e4fc27cbb34218aff24e3cb05ca5cc195f',
+ '.github/workflows/main-fast-lane.yml': '8d153bbc8c8121eebacb1ca64bc254e69c04ea058619f873aa4fa4cfa01a4d4e',
+ # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
+ # matrix expansion. The job condition still skips that plan and every
+ # nonempty plan supplies the original shard list and runner steps.
+ '.github/workflows/rust-units.yml': '15d7c7e0bec51b0a2bd46416814f5fc613c46cad8140704bc1e9a35c4f80cc16',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
- 'validation/rust-unit-inputs.toml': 'c446565bde747fe56b51d00395d30ff150d467002c6fef457fa014ba54d7825d',
- 'validation/rust_units.py': '7d2eba726a0c6d90b19c47500a65b70f715c5f64836dcca676693349d5de8fb6'}
+ 'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
+ 'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
+ 'validation/rust_units.py': 'f335495c825af9b50978baec0267d7f48915513eac48002e76ec3d4c61c9ca30'}
+
+# The relocated manifest names the same two harness workflows at their new
+# paths. Different manifest bytes still require fresh evidence across the move.
+RUST_INPUTS = 'validation/rust-unit-inputs.toml'
+# #2194 added validation/fanout/** to the relocated manifest (reviewed with the AWS
+# fan-out above); the pin follows those bytes.
+# #2379 re-reviewed both pins: rust_units.py gains the development-check receipts
+# (compile.yml, exact-input and workspace-key adoption) and the manifest's harness
+# names compile.yml, the validation import closure and the cargo-cache helpers. The
+# select, shard, verdict and merge-base recipes and every lane receipt are unchanged.
+# The plurxd-cluster crate (split C1) adds its source to the census and media_io_guard reads.
+# Declare the applied-view SQL walks and uncapped output directory.
+# S4 moves the seam census and serial VOD tests to plurxd-media-core and
+# extends SQL, media I/O and process guard reads to their new source roots.
+# The display-target test now reads the media runtime and the VOD refusal
+# census reads daemon callers. Both are dynamic inputs only.
+# The shared evidence ledger (validation/evidence.py) joins the manifest's harness.
+# #2701 (b497bd8e92) widens the daemon-wide census and inventory reads to
+# crates/plurxd*/src/** and declares their new walk sites: dynamic inputs only.
+RELOCATED_RUST_INPUTS_SHA256 = 'c5ef56a8c7fa2324cbd2fc422d2cc545f7a5d3ea2ea33dec2a9ab23aed72538c'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
@@ -140,7 +289,7 @@ MANUAL_SCOPE_ENV = '        env:\n          GITHUB_TOKEN: ${{ github.token }}\n 
 
 def projected_main_workflow(raw):
     r.require(isinstance(raw, bytes), 'Missing main-lane workflow source')
-    raw = mirror_guard.strip(raw)
+    raw = mirror_guard.historical_recipe(raw)
     projected = raw.replace(MANUAL_SCOPE_ENV.encode(), MAIN_SCOPE_ENV.encode()) if raw.count(MANUAL_SCOPE_ENV.encode()) == 1 else raw
     plumbing = b"          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n          PLURX_PAPERWORK_CONTINUATION: preliminary\n"
     if b'PLURX_PAPERWORK_CONTINUATION' in projected:
@@ -164,7 +313,7 @@ def source_selection(candidate, base, repository='.'):
     trees, keys, witness = [], [], {}
     for label, revision in (('head', candidate), ('base', base)):
         tree = units.Tree(revision, repository)
-        path = '.github/workflows/main-fast-lane.yml'
+        path = mirror_guard.git_workflow_path(tree.commit, '.forgejo/workflows/main-fast-lane.yml', repository)
         actual = tree.text(path).encode()
         projected = projected_main_workflow(actual)
         mode, _ = tree.entries[path]
@@ -270,11 +419,11 @@ def artifact(api, metadata, member):
 COMPILE_ONLY_NONE_PATHS = {
     'crates/plurx-core/src/segplan/copy_cursor.rs',
     'crates/plurx-core/src/segplan/ranges.rs',
-    'crates/plurxd/src/prodsched.rs',
-    'crates/plurxd/src/renditiondir.rs',
-    'crates/plurxd/src/titlestore.rs',
-    'crates/plurxd/src/vod/tests/chunk_01.rs',
-    'crates/plurxd/src/vod/serve/construct.rs',
+    'crates/plurxd-base/src/prodsched.rs',
+    'crates/plurxd-media-core/src/renditiondir.rs',
+    'crates/plurxd-base/src/titlestore.rs',
+    'crates/plurxd-media-core/src/vod/tests/chunk_01.rs',
+    'crates/plurxd-media-core/src/vod/serve/construct.rs',
 }
 
 
@@ -289,7 +438,7 @@ def compile_only_none(path, witness, before, after):
               'Compile-only witness changes more than one literal None initializer')
 
 
-IGNORED_COMPILE_PATH = 'crates/plurxd/src/fragindex/refit_acceptance_tests.rs'
+IGNORED_COMPILE_PATH = 'crates/plurxd-media-core/src/fragindex/refit_acceptance_tests.rs'
 IGNORED_COMPILE_ID = 'plurxd::bin/plurxd fragindex::refit_acceptance_tests::real_fitted_index_and_seek_publish_stored_curves'
 # Actual metadata-only list of authenticated original archive12386, pinned
 # nextest0.9.151/image/Rust1.97.1 on qualified Linux5.15, zero test bodies.
@@ -350,19 +499,19 @@ REVIEWED_TEST_ADDITIONS = {'crates/plurx-core/tests/store_contract/dv_title_jobs
                                                              '5bcf53c4f3bd8a98b21c6940a102b7c80e8ace99524c07f8d47780ea3bc79bcc',
                                                              ['plurx-core::store_contract '
                                                               'dv_title_jobs::fel_head_rebuild_reopens_exact_settled_title_without_remeasurement']),
- 'crates/plurxd/src/transcode/manager/processed_reuse_tests.rs': ('a06ff694f6045a785ab7cd1d69c2ab24d8573cfd7f99d00b1957244ffe03448a',
+ 'crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs': ('a06ff694f6045a785ab7cd1d69c2ab24d8573cfd7f99d00b1957244ffe03448a',
                                                                   '3aad281fcdf6ce36710e84d886b1ec0670c8ba38e3c72d902177737b2453c409',
                                                                   ['plurxd::bin/plurxd '
                                                                    'transcode::manager_create::processed_reuse_tests::native_fel_window_requires_reaped_success_and_keeps_verified_evidence',
                                                                    'plurxd::bin/plurxd '
                                                                    'transcode::manager_create::processed_reuse_tests::prepared_fel_batch_is_bound_to_first_snapshot_and_attempt']),
- 'crates/plurxd/src/transcode/manager/retained_recovery_tests.rs': ('ce2e4b93fb318ecb6d8365e84ffbed47b41305c9a98f544fa81aac71fafbd42e',
+ 'crates/plurxd-media-core/src/transcode/manager/retained_recovery_tests.rs': ('ce2e4b93fb318ecb6d8365e84ffbed47b41305c9a98f544fa81aac71fafbd42e',
                                                                     'c6e06af4c6cc17ef167feda2ad17b9a4106eb618de8eb309935405cb4983610a',
                                                                     ['plurxd::bin/plurxd '
                                                                      'transcode::manager_create::retained_recovery_tests::ready_native_fel_admission_is_limited_to_the_original_auto_copy',
                                                                      'plurxd::bin/plurxd '
                                                                      'transcode::manager_create::retained_recovery_tests::clustered_initial_vod_start_primes_a_cold_native_fel_head']),
- 'crates/plurxd/src/transcode/tests/chunk_03.rs': ('6327189e8151f4a38d4ae10174d641a0f8fb834a0f89dc332a9b712850f0783a',
+ 'crates/plurxd-media-core/src/transcode/tests/chunk_03.rs': ('6327189e8151f4a38d4ae10174d641a0f8fb834a0f89dc332a9b712850f0783a',
                                                    'ba4ed0fee02bed2ea5f7534d311648074ef2b9ef11c553b1e18595960c6b4fa7',
                                                    ['plurxd::bin/plurxd '
                                                     'transcode::tests::pending_fel_head_only_defers_the_first_playable_snapshot'])}
@@ -370,23 +519,23 @@ REVIEWED_TEST_ADDITIONS = {'crates/plurx-core/tests/store_contract/dv_title_jobs
 
 # Independent source-domain review: no original selected body reaches these
 # new native-FEL branches. Exact bytes close the scope; new cases remain due.
-REVIEWED_NATIVE_FEL_EMPTY = {'crates/plurxd/src/copyseg.rs': ('a0b804b7bdc425920e9eb1dbd7513436a66c4b9782c7bc56004d9e72149efd32',
+REVIEWED_NATIVE_FEL_EMPTY = {'crates/plurxd-media-core/src/copyseg.rs': ('a0b804b7bdc425920e9eb1dbd7513436a66c4b9782c7bc56004d9e72149efd32',
                                   '63c528924ef200b9d8a713f5c3b87181cc960c6c8d6dfa988a6ead7dac91ef16'),
- 'crates/plurxd/src/dv_runtime.rs': ('fe044d8501cc2b914efc38e4fd5258ed6388540c9faba0a1cb77f796900320cc',
+ 'crates/plurxd-media-core/src/dv_runtime.rs': ('fe044d8501cc2b914efc38e4fd5258ed6388540c9faba0a1cb77f796900320cc',
                                      'efcb84a9e6c24e6272f89675d652b5c547119d0478d50c72a5332e67db8a31b0'),
  'crates/plurxd/src/http/hls/preparation.rs': ('bd13aa74afef1b5bafdd0e8f59b9deb7eb19477d7dc8f486295c89af26da30ac',
                                                'b9c1a1ca020674a99bf57ce87f789a7dfea6126d5a274a49fd923bbb582dc0f2'),
  'crates/plurxd/src/http/hls/processed_upgrade.rs': ('f38da86d8fa5e3016dccf8328925f769062c5f6f83761cb7715f81d4eee57507',
                                                      'e70eb713b507365a5084d3490ec6e2b6c41517b84c4c4f9428600a80eb08f553'),
- 'crates/plurxd/src/transcode/manager/publication.rs': ('06129e18d5c55e0a2876a0cb2cd9bfcab8e3ebc4725052fb28f7ae50d51d6509',
+ 'crates/plurxd-media-core/src/transcode/manager/publication.rs': ('06129e18d5c55e0a2876a0cb2cd9bfcab8e3ebc4725052fb28f7ae50d51d6509',
                                                         '2f70ab1e324eedda8ffcfa68a94d2c356d13827a7541084169bafbd5e5deeba0'),
- 'crates/plurxd/src/transcode/manager/start.rs': ('0ca9229fe85db24ce05c0cfede2919b1f0613fa97b668c2eaa85c2be4820afa8',
+ 'crates/plurxd-media-core/src/transcode/manager/start.rs': ('0ca9229fe85db24ce05c0cfede2919b1f0613fa97b668c2eaa85c2be4820afa8',
                                                   '9d5c2895b9fdaf1879afd7d8d4bbbc0275b55a781f4f78bb882717b9751d6c05'),
- 'crates/plurxd/src/transcode/producer/prepublication_executor.rs': ('d9908acc06e2d99dda60c7beb9f1f68ddf268b7551612a52b94148eb820c5c35',
+ 'crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs': ('d9908acc06e2d99dda60c7beb9f1f68ddf268b7551612a52b94148eb820c5c35',
                                                                      '12608d59f6bb8a88c5052e87e292c342f7fbf4ea3f582db7003306357e5a2937'),
- 'crates/plurxd/src/transcode/rolling/retention.rs': ('3319d4ce21002613774a3d0344dabc3908ca5e914a84fe94f798fd1792627ba1',
+ 'crates/plurxd-media-core/src/transcode/rolling/retention.rs': ('3319d4ce21002613774a3d0344dabc3908ca5e914a84fe94f798fd1792627ba1',
                                                       'e07aaae8857271dfd69d44483670c454849b3b49b45b442d8d8883bc48ca206e'),
- 'crates/plurxd/src/transcode/rolling/session.rs': ('3ebaef95422f3499106a2de248a90f85e87d7b75b4764b369ec27d479b82ad00',
+ 'crates/plurxd-media-core/src/transcode/rolling/session.rs': ('3ebaef95422f3499106a2de248a90f85e87d7b75b4764b369ec27d479b82ad00',
                                                     '62b2d2a085afb011a66a03eda00956fbb821370f4669e8af759aa09e56f09580')}
 NATIVE_FEL_CURRENT_ADDITIONS = ['plurx-core::store_contract '
  'dv_title_jobs::fel_head_rebuild_reopens_exact_settled_title_without_remeasurement',
@@ -418,7 +567,7 @@ def compile_only_native_fel(path, witness, before, after, universe):
               'Unreviewed native FEL empty historical source domain')
 
 
-DEFAULT_NONE_TARGET_PATH = 'crates/plurxd/src/source_probe/title_work_tests.rs'
+DEFAULT_NONE_TARGET_PATH = 'crates/plurxd-media-core/src/source_probe/title_work_tests.rs'
 DEFAULT_NONE_TARGET_PAIR = ('31941684250ecddad9e46c29d7f4394723a45c896692870b6d0d5fd985ca18ee',
                             'f4953d7e3de3aa4ab6adcf9d16c36e0f3283500afecec5b36e5e17acd1bf4409')
 
@@ -441,7 +590,7 @@ def compile_only_test_additions(path, witness, before, after, universe):
               'Unreviewed new-only test source or historical body overlap')
 
 
-RETIRED_FEL_PATH = 'crates/plurxd/src/source_probe/fel_qualification.rs'
+RETIRED_FEL_PATH = 'crates/plurxd-media-core/src/source_probe/fel_qualification.rs'
 RETIRED_FEL_ID = 'plurxd::bin/plurxd source_probe::fel_qualification::tests::a_foreign_backend_recipe_request_stays_pending_without_measurement'
 FEL_SUCCESSOR_ID = 'plurxd::bin/plurxd source_probe::fel_qualification::tests::foreign_pending_recipe_does_not_block_current_background_qualification'
 RETIRED_FEL_SOURCE = ('d4446cbf718abf6da23cb7d00df89483124e8a51736f0b789afb5e18dc205f28',
@@ -472,8 +621,9 @@ def reviewed_changes(record, candidate, universe):
               'Every nextest source change needs a reviewed witness')
     invalidated = set()
     for path, witness in changes.items():
-        r.require((path in TEST_INPUTS or path in RUNTIME_INPUTS or path in retention.PROTOCOL_PATHS)
-                  and (not path.startswith('.github/') or path in {'.github/workflows/ci.yml', '.github/workflows/main-fast-lane.yml'}),
+        policy_path = mirror_guard.workflow_path(path, forgejo_layout=False)
+        r.require((path in TEST_INPUTS or path in RUNTIME_INPUTS or policy_path in retention.PROTOCOL_PATHS)
+                  and (not path.startswith(('.github/', '.forgejo/')) or policy_path in {'.github/workflows/ci.yml', '.github/workflows/main-fast-lane.yml'}),
                   'Changed protected or unreviewed nextest input')
         r.require(isinstance(witness, dict)
                   and set(witness) in ({'before', 'after', 'affected', 'reason'},
@@ -485,11 +635,11 @@ def reviewed_changes(record, candidate, universe):
         r.require(witness['before'] == (retention.digest(before) if before is not None else None)
                   and witness['after'] == (retention.digest(after) if after is not None else None),
                   'Nextest applicability bytes differ')
-        if path == '.github/workflows/ci.yml':
+        if policy_path == '.github/workflows/ci.yml':
             from validation.workspace_rust_continuation import source_gate_workflow_compatible
             r.require(before is not None and after is not None and source_gate_workflow_compatible(before, after),
                       'Changed protected workflow outside the exact source-gate projection')
-        if path == '.github/workflows/main-fast-lane.yml':
+        if policy_path == '.github/workflows/main-fast-lane.yml':
             r.require(projected_main_workflow(before) == projected_main_workflow(after),
                       'Unreviewed automatic source-gate routing workflow')
         affected = witness['affected']
@@ -530,6 +680,8 @@ def authenticate(api, record, binding, candidate, repository, *, current_run=Non
         old, new = retention.git_bytes(prior, path), retention.git_bytes(candidate, path)
         if path == '.github/workflows/main-fast-lane.yml':
             old, new = projected_main_workflow(old), projected_main_workflow(new)
+        if path == RUST_INPUTS and mirror_guard.has_forgejo_layout(prior):
+            digest = RELOCATED_RUST_INPUTS_SHA256
         r.require(old is not None and retention.digest(old) == digest and old == new,
                   'Unreviewed nextest compiler/workflow/runtime recipe')
     run = api.get(f'/actions/runs/{run_id}')
@@ -570,8 +722,14 @@ def authenticate_observed(api, record, repository, prior, run_id, selected, *, c
     r.require(plan_meta['name'] == f'rust-units-plan-{run_id}' and plan_meta['run_id'] == run_id,
               'Original nextest plan identity differs')
     plan = artifact(api, plan_meta, 'plan.json')
-    r.require(set(plan) == {'schema', 'run', 'head', 'base', 'shards', 'crates',
-                            'filters', 'serial_filters'}, 'Unknown original nextest plan fields')
+    plan_fields = {'schema', 'run', 'head', 'base', 'shards', 'crates',
+                   'filters', 'serial_filters'}
+    r.require(set(plan) - {'executor', 'archive'} == plan_fields,
+              'Unknown original nextest plan fields')
+    # This continuation authenticates the runner's local execution. A fan-out
+    # controller's log does not authenticate the separate executor runtime.
+    r.require(plan.get('executor', 'shards') == 'shards',
+              'Original nextest continuation requires the local shard executor')
     r.require(plan['run'] == run_id and plan['head'] == prior and set(plan['crates']) == selected
               and all(not row['adopted'] and not row.get('only') and not row.get('exact')
                       for row in plan['crates'].values()), 'Incomplete original selected-crate census')
@@ -624,7 +782,7 @@ def authenticate_observed(api, record, repository, prior, run_id, selected, *, c
         name = f'rust-units-shard-{run_id}-{index}'
         r.require(meta['run_id'] == run_id and meta['name'] == name, 'Foreign shard JSON artifact')
         shard = artifact(api, meta, 'receipt.json')
-        r.require(set(shard) == {'schema', 'producer', 'run', 'index', 'shards', 'head', 'job', 'results'},
+        r.require(set(shard) == {'schema', 'producer', 'run', 'index', 'shards', 'head', 'archive', 'job', 'results'},
                   'Unknown original nextest shard fields')
         job = auth.job(run_id, units.JOB_SHARD.format(index=index), {'success', 'failure'}, 'shard')
         r.require(shard['producer'] == 'validation.rust_units' and shard['job'] == units.JOB_SHARD.format(index=index)

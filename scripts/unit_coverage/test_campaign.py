@@ -34,6 +34,35 @@ class CollectorGuards(unittest.TestCase):
         return campaign.verify_source(self.root, self.archive, self.sha, self.commit,
                                       allow_generated_fixtures=allow_generated_fixtures)
 
+    def test_pinned_llvm_cov_subcommand_on_cache_hit_and_install(self):
+        collector = object.__new__(campaign.Campaign)
+        collector.env = {'CARGO_HOME': str(self.directory)}
+        collector.cache = self.directory
+        tools = self.directory / 'bin'
+        tools.mkdir()
+        (tools / 'rustup').touch()
+        tool = tools / 'cargo-llvm-cov'
+        version = 'cargo-llvm-cov ' + campaign.LLVM_COV
+        command = [str(tool), 'llvm-cov', '--version']
+        for cached in (False, True):
+            with self.subTest(cached=cached):
+                if cached:
+                    tool.touch()
+                with patch.object(collector, 'run') as run, \
+                     patch.object(collector, 'capture', side_effect=[
+                         'rustc ' + campaign.RUST + ' (pin)', 'cargo ' + campaign.RUST + ' (pin)',
+                         version, RuntimeError('reached sysroot')]) as capture, \
+                     patch.object(subprocess, 'run', return_value=argparse.Namespace(stdout=version)) as probe:
+                    with self.assertRaisesRegex(RuntimeError, 'reached sysroot'):
+                        collector.bootstrap()
+                    if cached:
+                        self.assertEqual(probe.call_args.args[0], command)
+                    else:
+                        probe.assert_not_called()
+                    self.assertEqual([call.args[0] for call in run.call_args_list],
+                                     ['install-toolchain'] + ([] if cached else ['install-llvm-cov']))
+                    capture.assert_any_call('llvm-cov-version', command)
+
     def test_exact_archive_and_commit(self):
         self.assertEqual(self.verify()['files_verified'], 1)
 
@@ -183,6 +212,114 @@ class CollectorGuards(unittest.TestCase):
         self.assertFalse((collector.output / 'cov.json').exists())
         self.assertFalse((collector.output / 'receipt.json').exists())
 
+    @staticmethod
+    def qualification_metadata(plurxd_default=(), core_required=None,
+                               plurxd_siblings=('sharing_daemon_restart', 'zz_later_sibling')):
+        def test(name, required=None):
+            target = {'name': name, 'kind': ['test']}
+            if required is not None:
+                target['required-features'] = required
+            return target
+        core = [{'name': 'plurx_core', 'kind': ['lib']}] + [
+            test(name, core_required if name == 'hiqlite_tls_provider' else None)
+            for name in ('store_contract', 'schema_lineage_upgrade', 'hiqlite_encoded_bootstrap',
+                         'hiqlite_tls_provider', 'rustls_single_provider')]
+        plurxd = [{'name': 'plurxd', 'kind': ['bin']}] + [
+            test(name, ['cluster-integration-tests'])
+            for name in ('cluster_activation', 'cluster_activity', 'live_tv_two_node', 'adaptive_two_node')
+        ] + [test(name, ['cluster'] if name == 'sharing_daemon_restart' else None)
+             for name in plurxd_siblings]
+        return {'packages': [
+            {'name': 'plurx-core', 'targets': core, 'features': {
+                'default': ['tls'], 'tls': [], 'extra': [], 'hiqlite-store': []}},
+            {'name': 'plurxd', 'targets': plurxd, 'features': {
+                'default': list(plurxd_default), 'all-cluster': ['cluster-integration-tests'],
+                'cluster': ['plurx-core/hiqlite-store'],
+                'cluster-integration-tests': ['cluster']}}]}
+
+    def test_narrowed_build_omits_only_tests_the_default_features_cannot_build(self):
+        narrow = campaign.Campaign.narrow_targets
+        full = campaign.Campaign.qualification_targets()
+        core = ['-p', 'plurx-core', '-p', 'plurxd', '--lib',
+                '--test', 'hiqlite_encoded_bootstrap', '--test', 'hiqlite_tls_provider',
+                '--test', 'rustls_single_provider']
+        targets, omitted, substitutes = narrow(self.qualification_metadata())
+        # plurxd is bin-only, so with live_tv_two_node omitted it would leave the
+        # build entirely: its first default-buildable test by name stands in.
+        self.assertEqual(targets, core + ['--test', 'sharing_daemon_restart'])
+        self.assertEqual(omitted, [{'package': 'plurxd', 'target': 'live_tv_two_node',
+                                    'required_features': ['cluster-integration-tests']}])
+        self.assertEqual(substitutes, [{'package': 'plurxd', 'target': 'sharing_daemon_restart',
+                                        'substitute_for': ['live_tv_two_node']}])
+        # A stand-in is never a target that needs features the defaults lack.
+        self.assertNotIn('adaptive_two_node', targets)
+        with self.assertRaisesRegex(ValueError, 'no default-buildable test to stand in'):
+            narrow(self.qualification_metadata(plurxd_siblings=()))
+        # A default that enables the required feature, even transitively, keeps
+        # the target, so nothing is omitted or substituted.
+        for default in (['cluster-integration-tests'], ['all-cluster']):
+            with self.subTest(default=default):
+                self.assertEqual(narrow(self.qualification_metadata(plurxd_default=default)), (full, [], []))
+        # No substitution while the package keeps another root (here a library).
+        with_lib = self.qualification_metadata()
+        with_lib['packages'][1]['targets'].append({'name': 'plurxd', 'kind': ['lib']})
+        self.assertEqual(narrow(with_lib), (core, omitted, []))
+        # A required feature the default enables is satisfied; one it does not
+        # is omitted. plurx-core keeps its library root, so it gets no stand-in.
+        self.assertEqual(narrow(self.qualification_metadata(
+            plurxd_default=['all-cluster'], core_required=['tls']))[1:], ([], []))
+        self.assertEqual(narrow(self.qualification_metadata(
+            core_required=['hiqlite-store'])), (targets, omitted, substitutes))
+        self.assertEqual(narrow(self.qualification_metadata(
+            plurxd_default=['all-cluster'], core_required=['extra']))[1:],
+            ([{'package': 'plurx-core', 'target': 'hiqlite_tls_provider', 'required_features': ['extra']}], []))
+        # A selection target that is missing or ambiguous is refused, never guessed.
+        missing = self.qualification_metadata()
+        missing['packages'][0]['targets'] = [t for t in missing['packages'][0]['targets']
+                                             if t['name'] != 'rustls_single_provider']
+        with self.assertRaisesRegex(ValueError, 'rustls_single_provider'):
+            narrow(missing)
+        twice = self.qualification_metadata()
+        twice['packages'][1]['targets'].append({'name': 'rustls_single_provider', 'kind': ['test']})
+        with self.assertRaisesRegex(ValueError, 'rustls_single_provider'):
+            narrow(twice)
+
+    def test_qualification_audits_against_a_narrowed_default_build_before_augmenting(self):
+        collector = object.__new__(campaign.Campaign)
+        collector.output = self.directory / 'narrowed'
+        collector.output.mkdir()
+        collector.args = argparse.Namespace(qualification=True)
+        commands = []
+        def run(name, command, stdout=None, **_kwargs):
+            commands.append((name, command))
+            if name == 'narrowed-default-metadata':
+                Path(stdout).write_text(json.dumps(self.qualification_metadata()))
+                return 0
+            raise RuntimeError('stop after the build order is known')
+        with patch.object(collector, 'run', side_effect=run), \
+             patch.object(collector, 'build', side_effect=lambda *a, **k: commands.append(('augmented', None)) or ({}, {})), \
+             patch.object(campaign, 'prepare_selection') as prepare:
+            with self.assertRaisesRegex(RuntimeError, 'build order'):
+                collector.augmented()
+            prepare.assert_not_called()
+        self.assertEqual(commands[0][0], 'narrowed-default-metadata')
+        self.assertEqual(commands[0][1][-2:], ['--features', 'plurxd/cluster'])
+        name, command = commands[1]
+        self.assertEqual(name, 'narrowed-default-build')
+        self.assertEqual(command[command.index('--features') + 1], 'plurxd/cluster')
+        built = command[command.index('--locked') + 1:command.index('--no-run')]
+        self.assertEqual(built, campaign.Campaign.narrow_targets(self.qualification_metadata())[0])
+        self.assertNotIn('live_tv_two_node', built)
+        self.assertIn('sharing_daemon_restart', built)
+        recorded = json.loads((collector.output / 'narrow' / 'targets.json').read_text())
+        self.assertEqual(recorded['built'], built)
+        self.assertEqual(recorded['omitted_for_required_features'], [
+            {'package': 'plurxd', 'target': 'live_tv_two_node', 'required_features': ['cluster-integration-tests']}])
+        self.assertEqual(recorded['substitutes'], [{'package': 'plurxd', 'target': 'sharing_daemon_restart',
+                                                    'substitute_for': ['live_tv_two_node']}])
+        # The narrowed build's objects never become coverage inputs.
+        self.assertNotIn('exact_coverage.py', ' '.join(map(str, command)))
+
     def test_runtime_escrow_failure_cannot_export_or_publish(self):
         collector = object.__new__(campaign.Campaign)
         collector.root = self.root
@@ -252,6 +389,62 @@ class CollectorGuards(unittest.TestCase):
         self.assertEqual(campaign.EXCLUDED, 'plurx-cluster-check')
         self.assertIn(('plurx-core', 'store_contract', 'test', 1), campaign.AUGMENTED)
 
+
+
+class ObjectSelectionGuards(unittest.TestCase):
+    """The augmented qualification build selects plurx-core and plurxd with
+    --lib, which since split S0 also builds plurxd's never-executed lib
+    harness; selection must omit exactly that object."""
+
+    def test_omitted_test_lib_is_not_a_coverage_object(self):
+        import exact_coverage
+        with tempfile.TemporaryDirectory(prefix='unit-coverage-select-') as name:
+            root = Path(name)
+            objects = {}
+            for stem in ('core-lib', 'daemon-lib', 'daemon-it', 'daemon-bin'):
+                path = root / 'target' / (stem + '-0123456789abcdef')
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b'\x7fELF' + stem.encode())
+                path.chmod(0o755)
+                objects[stem] = str(path)
+            packages = [{'id': 'core 1', 'name': 'plurx-core', 'manifest_path': str(root / 'core/Cargo.toml')},
+                        {'id': 'daemon 1', 'name': 'plurxd', 'manifest_path': str(root / 'daemon/Cargo.toml')}]
+            metadata = root / 'metadata.json'
+            metadata.write_text(json.dumps({'workspace_members': ['core 1', 'daemon 1'], 'packages': packages,
+                                            'workspace_root': str(root), 'target_directory': str(root / 'target')}))
+
+            def artifact(package, target, kind, test, stem):
+                return json.dumps({'reason': 'compiler-artifact', 'package_id': package, 'fresh': False,
+                                   'target': {'name': target, 'kind': kind}, 'profile': {'test': test},
+                                   'executable': objects[stem], 'filenames': []})
+            messages = root / 'artifacts.jsonl'
+            messages.write_text('\n'.join([
+                artifact('core 1', 'plurx_core', ['lib'], True, 'core-lib'),
+                artifact('daemon 1', 'plurxd', ['lib'], True, 'daemon-lib'),
+                artifact('daemon 1', 'live_tv_two_node', ['test'], True, 'daemon-it'),
+                artifact('daemon 1', 'plurxd', ['bin'], False, 'daemon-bin'),
+                json.dumps({'reason': 'build-finished', 'success': True})]) + '\n')
+            args = argparse.Namespace(source_sha256=None, metadata=metadata, messages=messages,
+                                      exclude=['plurx-cluster-check'], package=['plurx-core', 'plurxd'],
+                                      omit_test_lib=['plurxd'], hash_objects=True, snapshot_normal_bins=False,
+                                      output=root / 'objects', cargo_home=root / 'cargo',
+                                      rustup_home=root / 'rustup')
+            with patch('sys.stdout', io.StringIO()):
+                exact_coverage.select(args)
+            receipt = json.loads((root / 'objects/objects.json').read_text())
+            selected = {(item['package'], item['target'], tuple(item['kind']), item['test_profile'])
+                        for item in receipt['targets']}
+            self.assertEqual(selected, {('plurx-core', 'plurx_core', ('lib',), True),
+                                        ('plurxd', 'live_tv_two_node', ('test',), True),
+                                        ('plurxd', 'plurxd', ('bin',), False)})
+            self.assertNotIn(objects['daemon-lib'], {item['path'] for item in receipt['objects']})
+
+    def test_qualification_build_keeps_one_feature_unified_invocation(self):
+        source = (Path(__file__).resolve().parent / 'campaign.py').read_text()
+        self.assertIn("cargo_targets = self.qualification_targets()", source)
+        self.assertEqual(campaign.Campaign.qualification_targets()[:5],
+                         ['-p', 'plurx-core', '-p', 'plurxd', '--lib'])
+        self.assertIn("'--omit-test-lib', 'plurxd'", source)
 
 
 class RuntimeEscrowGuards(unittest.TestCase):

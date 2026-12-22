@@ -666,9 +666,28 @@ func autoControlQualitySelection(desired: QualityCandidate?, installedId: String
 
 /// Reject a superseded named Auto recipe before it allocates another player.
 /// An unnamed bootstrap and manual/compound transitions keep their own rules.
-func autoPreparedCandidateMatches(selection: QualitySelection, effective: EffectiveSelection) -> Bool {
+func autoPreparedCandidateMatches(selection: QualitySelection, effective: EffectiveSelection,
+                                  processedTransition: ProcessedCandidateTransition? = nil,
+                                  installedCandidateId: String? = nil) -> Bool {
     guard case .autoCandidate(_, let expected) = selection else { return true }
-    return effective.qualityAuto && effective.candidateId == expected
+    guard effective.qualityAuto else { return false }
+    guard let transition = processedTransition else { return effective.candidateId == expected }
+    let successor = transition.successorCandidate
+    return transition.predecessorCandidateId == expected && installedCandidateId == expected
+        && successor.id != expected && successor.id == effective.candidateId
+        && successor.hasValidIdentity && successor.decoderCompatible && successor.processedHdr10 == true
+        && effective.isServerSelected && effective.dynamicRange == "dolby_vision"
+        && (effective.height == successor.height || effective.height == successor.targetHeight)
+}
+
+/// Keep a newer Auto request. After this exact transition is proved, the
+/// predecessor's formerly selected recipe must no longer drive the next ask.
+func committedProcessedAutoSelection(_ transition: ProcessedCandidateTransition,
+                                     catalog: [QualityCandidate], desired: QualityCandidate?)
+    -> (catalog: [QualityCandidate], desired: QualityCandidate?) {
+    let successor = transition.successorCandidate
+    return (catalog.filter { $0.id != successor.id } + [successor],
+            desired?.id == transition.predecessorCandidateId ? nil : desired)
 }
 
 /// The pressure half of an Auto evaluation, decided from evidence alone so a
@@ -1188,6 +1207,31 @@ enum PlaybackFirstOutputEvidence {
         case .audioProgress: return "audio-progress"
         case .videoFrameReady: return "video-frame-ready"
         }
+    }
+}
+
+/// Whether this attachment has presented anything yet: the one fact the
+/// Starting phase is decided from (design §2.1). Unlike the TTFF metric,
+/// which a failure resets and a pending seek defers, it only ever becomes
+/// true, and only a new attachment starts it over.
+struct PlaybackFirstOutputFact: Equatable {
+    private(set) var presented = false
+    private var advancedMs = 0
+    private var lastPlayingPositionMs: Int?
+
+    /// `localFrameExpected`: a video source drawn on this device, where only
+    /// a ready frame counts. Otherwise (audio only, or a picture on AirPlay)
+    /// the film clock advancing while playing is the evidence.
+    mutating func observe(positionMs: Int, playing: Bool, frameReady: Bool, localFrameExpected: Bool) {
+        guard !presented else { return }
+        if frameReady && localFrameExpected { presented = true; return }
+        guard !localFrameExpected, playing else { lastPlayingPositionMs = nil; return }
+        // A jump (a seek) is not progress; only small forward steps add up.
+        if let last = lastPlayingPositionMs, positionMs > last, positionMs - last <= 2_000 {
+            advancedMs += positionMs - last
+            if advancedMs >= 250 { presented = true }
+        }
+        lastPlayingPositionMs = positionMs
     }
 }
 
@@ -1734,6 +1778,15 @@ enum PlayerOpenIntent: Equatable {
     /// viewer action it inherits the resume attempt's absolute deadline.
     case resumeRepair
     case stallReopen(StallReopenTicket)
+    /// The audio route's canonical claim no longer matches the installed
+    /// session's (`AudioRouteReopenState`). Not a failure: it spends no stall
+    /// budget and a refusal leaves the incumbent playing.
+    case routeReopen(RouteReopenTicket)
+
+    var isRouteReopen: Bool {
+        if case .routeReopen = self { return true }
+        return false
+    }
 }
 
 /// The bound half of a same-session stall reopen: the exact predecessor the
@@ -2625,6 +2678,14 @@ struct PlaybackRecoveryMonitor: Equatable {
 struct SubtitleRenditionOption: Equatable {
     var languageTag: String?
     var displayName: String
+    var authoredTitles: [String] = []
+
+    // AVFoundation can localize displayName and omit the identifying suffix.
+    // An ambiguous authored name cannot prove a saved track's identity.
+    var renditionName: String? {
+        if authoredTitles.isEmpty { return displayName }
+        return authoredTitles.count == 1 ? authoredTitles.first : nil
+    }
 }
 
 /// What one subtitle selection costs: media selection inside the current item,

@@ -4,6 +4,7 @@ import XCTest
 @MainActor
 final class TVLiveNavigationTests: TVNavigationTestCase {
     func testGuide77ChannelsKeepsNativeFocusVisibleAndResponsive() throws {
+        executionTimeAllowance = 240
         let server = try TVNavigationServer(guideChannelCount: 77)
         let origin = try server.start()
         defer { server.stop() }

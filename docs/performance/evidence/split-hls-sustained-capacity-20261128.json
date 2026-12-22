@@ -1,0 +1,364 @@
+{
+  "environment": "Isolated macOS lab with pinned media tools and package-only compiler optimization",
+  "client": "Desktop Chrome MSE",
+  "requested_seconds_per_viewer": 60,
+  "playback_result": "All viewers measured 0.999x to 1.001x with zero stalls and hitches",
+  "cases": [
+    {
+      "workload": "copy",
+      "source_count": 2,
+      "layout": "muxed",
+      "viewers": 2,
+      "passed_viewers": 2,
+      "observed_clock_rate": {
+        "min": 1,
+        "max": 1
+      },
+      "first_frame_ms": {
+        "min": 607,
+        "max": 609
+      },
+      "hls_requests": 46,
+      "hls_response_bytes": 248432470,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"copy\"}": 2
+      },
+      "sampled_process_cpu_seconds_lower_bound": 7.41,
+      "scratch_peak_above_baseline_kib": 300988
+    },
+    {
+      "workload": "copy",
+      "source_count": 2,
+      "layout": "muxed",
+      "viewers": 4,
+      "passed_viewers": 4,
+      "observed_clock_rate": {
+        "min": 1,
+        "max": 1
+      },
+      "first_frame_ms": {
+        "min": 607,
+        "max": 623
+      },
+      "hls_requests": 92,
+      "hls_response_bytes": 496864940,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"copy\"}": 2
+      },
+      "sampled_process_cpu_seconds_lower_bound": 9.64,
+      "scratch_peak_above_baseline_kib": 302460
+    },
+    {
+      "workload": "copy",
+      "source_count": 2,
+      "layout": "split",
+      "viewers": 2,
+      "passed_viewers": 2,
+      "observed_clock_rate": {
+        "min": 0.999,
+        "max": 1
+      },
+      "first_frame_ms": {
+        "min": 1314,
+        "max": 1414
+      },
+      "hls_requests": 94,
+      "hls_response_bytes": 249370706,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"copy\"}": 2,
+        "plurx_vod_producer_generations_total{kind=\"encoded\"}": 2
+      },
+      "sampled_process_cpu_seconds_lower_bound": 13.87,
+      "scratch_peak_above_baseline_kib": 302324
+    },
+    {
+      "workload": "copy",
+      "source_count": 2,
+      "layout": "split",
+      "viewers": 4,
+      "passed_viewers": 4,
+      "observed_clock_rate": {
+        "min": 1,
+        "max": 1
+      },
+      "first_frame_ms": {
+        "min": 1529,
+        "max": 1677
+      },
+      "hls_requests": 188,
+      "hls_response_bytes": 498741412,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"copy\"}": 2,
+        "plurx_vod_producer_generations_total{kind=\"encoded\"}": 2
+      },
+      "sampled_process_cpu_seconds_lower_bound": 17.67,
+      "scratch_peak_above_baseline_kib": 304756
+    },
+    {
+      "workload": "copy",
+      "source_count": 1,
+      "layout": "muxed",
+      "viewers": 2,
+      "passed_viewers": 2,
+      "observed_clock_rate": {
+        "min": 1,
+        "max": 1
+      },
+      "first_frame_ms": {
+        "min": 568,
+        "max": 571
+      },
+      "hls_requests": 46,
+      "hls_response_bytes": 248444050,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"copy\"}": 2
+      },
+      "sampled_process_cpu_seconds_lower_bound": 5.53,
+      "scratch_peak_above_baseline_kib": 300992
+    },
+    {
+      "workload": "copy",
+      "source_count": 1,
+      "layout": "muxed",
+      "viewers": 4,
+      "passed_viewers": 4,
+      "observed_clock_rate": {
+        "min": 1,
+        "max": 1.001
+      },
+      "first_frame_ms": {
+        "min": 780,
+        "max": 811
+      },
+      "hls_requests": 92,
+      "hls_response_bytes": 496888100,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"copy\"}": 2
+      },
+      "sampled_process_cpu_seconds_lower_bound": 8.69,
+      "scratch_peak_above_baseline_kib": 301440
+    },
+    {
+      "workload": "copy",
+      "source_count": 1,
+      "layout": "split",
+      "viewers": 2,
+      "passed_viewers": 2,
+      "observed_clock_rate": {
+        "min": 1,
+        "max": 1
+      },
+      "first_frame_ms": {
+        "min": 1479,
+        "max": 1484
+      },
+      "hls_requests": 94,
+      "hls_response_bytes": 249413988,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"copy\"}": 1,
+        "plurx_vod_producer_generations_total{kind=\"encoded\"}": 2
+      },
+      "sampled_process_cpu_seconds_lower_bound": 11.75,
+      "scratch_peak_above_baseline_kib": 155596
+    },
+    {
+      "workload": "copy",
+      "source_count": 1,
+      "layout": "split",
+      "viewers": 4,
+      "passed_viewers": 4,
+      "observed_clock_rate": {
+        "min": 1,
+        "max": 1
+      },
+      "first_frame_ms": {
+        "min": 2396,
+        "max": 2548
+      },
+      "hls_requests": 188,
+      "hls_response_bytes": 498827976,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"copy\"}": 1,
+        "plurx_vod_producer_generations_total{kind=\"encoded\"}": 2
+      },
+      "sampled_process_cpu_seconds_lower_bound": 19.25,
+      "scratch_peak_above_baseline_kib": 158028
+    },
+    {
+      "workload": "encoded",
+      "source_count": 2,
+      "layout": "muxed",
+      "viewers": 2,
+      "passed_viewers": 2,
+      "observed_clock_rate": {
+        "min": 1,
+        "max": 1
+      },
+      "first_frame_ms": {
+        "min": 942,
+        "max": 1174
+      },
+      "hls_requests": 126,
+      "hls_response_bytes": 125739632,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"encoded\"}": 2
+      },
+      "sampled_process_cpu_seconds_lower_bound": 99.74,
+      "scratch_peak_above_baseline_kib": 142352
+    },
+    {
+      "workload": "encoded",
+      "source_count": 2,
+      "layout": "muxed",
+      "viewers": 4,
+      "passed_viewers": 4,
+      "observed_clock_rate": {
+        "min": 1,
+        "max": 1
+      },
+      "first_frame_ms": {
+        "min": 1368,
+        "max": 1381
+      },
+      "hls_requests": 252,
+      "hls_response_bytes": 251479264,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"encoded\"}": 2
+      },
+      "sampled_process_cpu_seconds_lower_bound": 95.61,
+      "scratch_peak_above_baseline_kib": 143372
+    },
+    {
+      "workload": "encoded",
+      "source_count": 2,
+      "layout": "split",
+      "viewers": 2,
+      "passed_viewers": 2,
+      "observed_clock_rate": {
+        "min": 1,
+        "max": 1
+      },
+      "first_frame_ms": {
+        "min": 1613,
+        "max": 1622
+      },
+      "hls_requests": 254,
+      "hls_response_bytes": 125734120,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"encoded\"}": 2
+      },
+      "sampled_process_cpu_seconds_lower_bound": 86.5,
+      "scratch_peak_above_baseline_kib": 144192
+    },
+    {
+      "workload": "encoded",
+      "source_count": 2,
+      "layout": "split",
+      "viewers": 4,
+      "passed_viewers": 4,
+      "observed_clock_rate": {
+        "min": 1,
+        "max": 1
+      },
+      "first_frame_ms": {
+        "min": 1445,
+        "max": 1453
+      },
+      "hls_requests": 508,
+      "hls_response_bytes": 251468240,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"encoded\"}": 2
+      },
+      "sampled_process_cpu_seconds_lower_bound": 105.44,
+      "scratch_peak_above_baseline_kib": 147452
+    },
+    {
+      "workload": "encoded",
+      "source_count": 1,
+      "layout": "muxed",
+      "viewers": 2,
+      "passed_viewers": 2,
+      "observed_clock_rate": {
+        "min": 1,
+        "max": 1
+      },
+      "first_frame_ms": {
+        "min": 895,
+        "max": 902
+      },
+      "hls_requests": 126,
+      "hls_response_bytes": 124798596,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"encoded\"}": 1
+      },
+      "sampled_process_cpu_seconds_lower_bound": 77.04,
+      "scratch_peak_above_baseline_kib": 68924
+    },
+    {
+      "workload": "encoded",
+      "source_count": 1,
+      "layout": "muxed",
+      "viewers": 4,
+      "passed_viewers": 4,
+      "observed_clock_rate": {
+        "min": 1,
+        "max": 1
+      },
+      "first_frame_ms": {
+        "min": 1017,
+        "max": 1032
+      },
+      "hls_requests": 252,
+      "hls_response_bytes": 249597192,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"encoded\"}": 1
+      },
+      "sampled_process_cpu_seconds_lower_bound": 80.61,
+      "scratch_peak_above_baseline_kib": 70072
+    },
+    {
+      "workload": "encoded",
+      "source_count": 1,
+      "layout": "split",
+      "viewers": 2,
+      "passed_viewers": 2,
+      "observed_clock_rate": {
+        "min": 0.999,
+        "max": 0.999
+      },
+      "first_frame_ms": {
+        "min": 1324,
+        "max": 1335
+      },
+      "hls_requests": 250,
+      "hls_response_bytes": 124586440,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"encoded\"}": 1
+      },
+      "sampled_process_cpu_seconds_lower_bound": 83.09,
+      "scratch_peak_above_baseline_kib": 70832
+    },
+    {
+      "workload": "encoded",
+      "source_count": 1,
+      "layout": "split",
+      "viewers": 4,
+      "passed_viewers": 4,
+      "observed_clock_rate": {
+        "min": 1,
+        "max": 1
+      },
+      "first_frame_ms": {
+        "min": 1393,
+        "max": 1411
+      },
+      "hls_requests": 508,
+      "hls_response_bytes": 249585328,
+      "producer_generations": {
+        "plurx_vod_producer_generations_total{kind=\"encoded\"}": 1
+      },
+      "sampled_process_cpu_seconds_lower_bound": 86.42,
+      "scratch_peak_above_baseline_kib": 74156
+    }
+  ]
+}

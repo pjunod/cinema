@@ -1,7 +1,6 @@
 "use strict";
-// The player's one pending-enhancement chip (control `enhancement_status`,
-// docs/features/ENHANCEMENT-VISIBILITY-PLAN.md) follows the current
-// generation through the prepared handoff and shows a decline reason.
+// The player's enhancement chip reflects the current generation's pending
+// stage or terminal decline.
 const assert=require("node:assert/strict");
 const fs=require("node:fs");
 const vm=require("node:vm");
@@ -38,53 +37,54 @@ test("a qualifying upgrade shows one chip whose timeline names the job",()=>{
   assert.match(html,/<li class="stg todo">.*Active/);
 });
 
-test("a trial says it is not a job, and a decline shows its reason without a spinner",()=>{
+test("a trial names the processing slot and a decline offers its reason",()=>{
   const c=ctx();
   const trial=c.playerEnhancementChip({enhancementStatus:c.enhancementStatusFromWire(
     {generation:GEN,stage:"preparing",blocking:{type:"slot_trial"}},GEN)});
   assert.match(trial,/Enhancement · preparing/);
   assert.match(trial,/not a job/);
   assert.doesNotMatch(trial,/View job/);
-  const declined=c.enhancementStatusFromWire({generation:GEN,stage:"declined",reason:"no GPU"},GEN);
-  const result=c.playerEnhancementChip({enhancementStatus:declined});
-  assert.match(result,/Enhancement · declined/);
-  assert.match(result,/no GPU/);
-  assert.doesNotMatch(result,/enh-ring/);
+  const declined=c.enhancementStatusFromWire({generation:GEN,stage:"declined",reason:"no GPU <available>"},GEN);
+  const refusal=c.playerEnhancementChip({enhancementStatus:declined});
+  assert.match(refusal,/Enhancement · declined/);
+  assert.match(refusal,/no GPU &lt;available>/);
+  assert.doesNotMatch(refusal,/enh-ring|class="stages"/);
   assert.equal(c.playerEnhancementChip({}),"");
 });
 
-test("a staged upgrade remains visible across the handoff until the successor reports processing",()=>{
+test("a FEL stage survives omitted receipts until current FEL is applied or declined",()=>{
   const c=ctx();
-  const p={enhancementStatus:{stage:"switching",actionId:"upgrade",sessionId:"successor"}};
-  c.clearEffectiveProcessing(p,"upgrade");
-  const status=c.updateEnhancementStatus(p.enhancementStatus,null,null,GEN,null);
-  assert.match(c.playerEnhancementChip({enhancementStatus:status}),/Enhancement · switching/);
-  assert.equal(c.updateEnhancementStatus(status,null,null,GEN,true),null);
+  const pending=c.enhancementStatusFromWire({generation:GEN,stage:"preparing"},GEN);
+  const wrong=c.enhancementStatusFromWire({generation:"stale",stage:"declined"},GEN);
+  assert.equal(c.nextEnhancementStatus(pending,wrong,null,true),pending);
+  assert.equal(c.nextEnhancementStatus(pending,null,null,true,true),pending);
+  assert.equal(c.nextEnhancementStatus(pending,null,{fel_contributed:false},true),pending);
+
+  const decline=c.enhancementStatusFromWire({generation:GEN,stage:"declined",reason:"no GPU"},GEN);
+  assert.equal(c.nextEnhancementStatus(pending,decline,null,true),decline);
+  assert.equal(c.nextEnhancementStatus(decline,null,null,true),decline);
+  assert.equal(c.nextEnhancementStatus(pending,null,{fel_contributed:true},true),null);
+  assert.equal(c.nextEnhancementStatus(pending,null,{fel_contributed:false},false),null);
+});
+
+test("an omitted accepted stage can retire an expired wait before preparation",()=>{
+  const c=ctx();
+  for(const stage of ["first_frame","qualifying"]){
+    const status=c.enhancementStatusFromWire({generation:GEN,stage},GEN);
+    assert.equal(c.nextEnhancementStatus(status,null,null,true),status);
+    assert.equal(c.nextEnhancementStatus(status,null,null,true,true),null);
+  }
+});
+
+test("clearing a predecessor's report keeps the chip during an owned enhancement switch",()=>{
+  const c=ctx();
+  const status=c.enhancementStatusFromWire({generation:GEN,stage:"preparing"},GEN);
+  const p={enhancementStatus:status,effectiveProcessing:{fel_contributed:true},processingSkip:{reason:"old"}};
+  c.clearEffectiveProcessing(p,true);
+  assert.equal(p.effectiveProcessing,null);
+  assert.equal(p.processingSkip,null);
+  assert.equal(p.enhancementStatus,status);
+  assert.match(c.playerEnhancementChip(p),/Enhancement · preparing/);
   c.clearEffectiveProcessing(p);
-  assert.equal(p.enhancementStatus,null,"a new attach or seek clears the old attempt");
-});
-
-test("an absent stage keeps a known attempt and an explicit skip supplies a persistent decline",()=>{
-  const c=ctx();
-  const pending={stage:"preparing",reason:null};
-  assert.equal(c.updateEnhancementStatus(pending,null,null,GEN,null),pending);
-  const skip={reason:"The available GPU could not sustain this rendition."};
-  const declined=c.updateEnhancementStatus(pending,null,skip,GEN,null);
-  assert.equal(declined.stage,"declined");
-  assert.equal(c.updateEnhancementStatus(declined,null,null,GEN,null),declined);
-  assert.match(c.playerEnhancementChip({enhancementStatus:declined}),/could not sustain/);
-});
-
-test("only the enhancement's own failed handoff makes its pill show a decline",()=>{
-  const c=ctx();
-  c.renderPlayerInfo=()=>{};
-  c.notifyPlaybackControl=()=>{};
-  vm.runInContext(fs.readFileSync("crates/plurxd/src/web/player/prepared-replacement.js","utf8"),c);
-  const p={enhancementStatus:{stage:"switching",actionId:"upgrade"}};
-  c.PLAYER=p;
-  c.queuePlaybackControlAcknowledgement(p,"older","failed");
-  assert.equal(p.enhancementStatus.stage,"switching");
-  c.queuePlaybackControlAcknowledgement(p,"upgrade","failed");
-  assert.match(c.playerEnhancementChip(p),/Enhancement · declined/);
-  assert.match(c.playerEnhancementChip(p),/could not take over/);
+  assert.equal(c.playerEnhancementChip(p),"");
 });

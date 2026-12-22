@@ -38,6 +38,27 @@ impl Segmenter {
         starts: Vec<u64>,
         limits: FiniteSegmenterLimits,
     ) -> Result<Self, Fmp4Error> {
+        Self::following_finite(init, policy, start_index, starts, limits, true)
+    }
+
+    pub(crate) fn following_copy_bounded(
+        init: Init,
+        policy: CutPolicy,
+        start_index: u64,
+        starts: Vec<u64>,
+        limits: FiniteSegmenterLimits,
+    ) -> Result<Self, Fmp4Error> {
+        Self::following_finite(init, policy, start_index, starts, limits, false)
+    }
+
+    fn following_finite(
+        init: Init,
+        policy: CutPolicy,
+        start_index: u64,
+        starts: Vec<u64>,
+        limits: FiniteSegmenterLimits,
+        encoded: bool,
+    ) -> Result<Self, Fmp4Error> {
         limits.validate()?;
         if init
             .video()
@@ -51,7 +72,11 @@ impl Segmenter {
                 "finite segmenter requires ordinary AVC".into(),
             ));
         }
-        let mut segmenter = Self::following_encoded(init, policy, start_index, starts)?;
+        let mut segmenter = if encoded {
+            Self::following_encoded(init, policy, start_index, starts)?
+        } else {
+            Self::following(init, policy, start_index, starts)?
+        };
         segmenter.reserve_pending_fragments(limits.retained_fragments)?;
         segmenter.finite_limits = Some(limits);
         Ok(segmenter)
@@ -254,6 +279,47 @@ mod tests {
             }],
         });
         incoming
+    }
+
+    #[test]
+    fn final_copy_keeps_short_audio_only_when_no_tail_is_planned() {
+        let policy = CutPolicy::new(1, 1, 64 * 1024, 2, 24_000);
+        let publish = |bounded: bool, policy: CutPolicy, extra: u32, entries: u64| {
+            let mut segmenter = if bounded {
+                Segmenter::following_copy_bounded(muxed_init(), policy, 0, vec![0], limits())
+            } else {
+                Segmenter::following(muxed_init(), policy, 0, vec![0])
+            }
+            .expect("indexed AVC");
+            let mut av = boundary_fragment();
+            for track in &mut av.tracks {
+                track.base_decode_time = 0;
+            }
+            for (sample, duration) in av.tracks[1].runs[0]
+                .samples
+                .iter_mut()
+                .zip([16_000, 16_000, 16_000, extra])
+            {
+                sample.duration = duration;
+            }
+            assert!(segmenter.push(av).expect("buffer").is_none());
+            segmenter.finish_copy_video(entries, 1).expect("publish")
+        };
+        for (policy, extra, entries, count) in [
+            (policy, 1_024, 1, 1),
+            (policy, 2_400, 1, 1),
+            (policy, 2_401, 1, 2),
+            (policy, 1_024, 2, 2),
+            (policy.with_strict_max_seconds(2, 24_000), 1_024, 1, 2),
+            (CutPolicy::new(1, 1, 64 * 1024, 1, 24_000), 1_024, 1, 2),
+        ] {
+            let output = publish(false, policy, extra, entries);
+            assert_eq!(output, publish(true, policy, extra, entries));
+            assert_eq!(output.len(), count);
+            if count == 1 {
+                assert!((output[0].seconds - (1.0 + f64::from(extra) / 48_000.0)).abs() < 1e-9);
+            }
+        }
     }
 
     #[test]

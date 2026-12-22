@@ -439,6 +439,29 @@ final class AuthSessionSafetyTests: XCTestCase {
         }
     }
 
+    func testPartialAcceptanceCredentialsDoNotSendSavedBearerToTheLab() async throws {
+        for environment in [
+            ["PLURX_LAB_INSTANCE_ID": "lab-instance"],
+            ["PLURX_LAB_BEARER": "lab-bearer"],
+            ["PLURX_LAB_INSTANCE_ID": "lab-instance", "PLURX_LAB_BEARER": ""],
+        ] {
+            AuthSessionHTTP.configure(["/api/v1/server": .http(200, #"{"instance_id":"lab-instance"}"#),
+                "/api/v1/me": .http(200, #"{"id":7,"username":"lab-viewer"}"#)])
+            try await withModel { model, settings, vault, _, _ in
+                model.testAcceptanceLaunch = PlaybackAcceptanceLaunch(requestedOrigin: "https://temporary.invalid",
+                    itemId: 1, fileId: 2, startMs: 0, durationMs: 1_000, title: "Disposable", height: nil, probesEnabled: false)
+                model.testAcceptanceEnvironment = environment
+                await model.retrySavedSession()
+                XCTAssertEqual(model.phase, .reconnectFailed)
+                XCTAssertTrue(AuthSessionHTTP.requests.isEmpty)
+                XCTAssertEqual(settings.origin, "https://saved.invalid")
+                XCTAssertEqual(settings.instanceId, "saved-instance")
+                XCTAssertEqual(vault.value, "saved-bearer")
+                XCTAssertNil(Session.shared.credentials.token)
+            }
+        }
+    }
+
     func testOldLogoutCannotClearANewerConnectBusyState() async throws {
         let entered = expectation(description: "logout pending")
         let gate = LogoutGate()

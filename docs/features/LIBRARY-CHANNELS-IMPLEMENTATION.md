@@ -108,7 +108,7 @@ integration base; line numbers and migration counters will move.
 | [http/mod.rs](../../crates/plurxd/src/http/mod.rs) | Tuner sessions and finite-file sessions have separate routes. Extend finite-file playback for library channels. |
 | [hls.rs](../../crates/plurxd/src/http/hls.rs) | `POST /api/v1/files/{id}/hls/sessions` takes `CreateSession`, including `playback_id`, `request_id`, `start` in seconds, capabilities, and `presentation: "vod"`. Other presentations are refused. |
 | [watch.rs](../../crates/plurxd/src/http/watch.rs) | `/items/{id}/progress` updates watch state, touches direct-play activity, feeds Trakt, and emits watched notifications. A source offset near the end is not evidence that a channel viewer watched the whole title. |
-| [playstart.rs](../../crates/plurxd/src/playstart.rs) | `note_playback_started` can announce actual playback to Trakt separately from progress. Suppressing progress alone is insufficient. |
+| [playstart.rs](../../crates/plurxd-telemetry/src/playstart.rs) | `note_playback_started` can announce actual playback to Trakt separately from progress. Suppressing progress alone is insufficient. |
 | [web/live-tv.js](../../crates/plurxd/src/web/live-tv.js) and [web/index.html](../../crates/plurxd/src/web/index.html) | Reuse their guide/display conventions; isolate new channel logic in a module instead of continuing to enlarge the main HTML script. |
 | [LiveTvView.swift](../../clients/apple/Sources/LiveTvView.swift) and [LiveTvScreen.kt](../../clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt) | These are the current native browse surfaces; the concurrent redesign may extract components before this effort integrates. |
 | [PlayerView.swift](../../clients/apple/Sources/PlayerView.swift) and [PlayerScreen.kt](../../clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt) | Finite-media players already own lifecycle, next-episode behavior, track selection, and progress. Channel mode must explicitly arbitrate these behaviors. |
@@ -607,6 +607,14 @@ caller tune sequence. The dedicated channel-session route supplies it after
 validation; ordinary VOD creation supplies no channel context. Check it
 against the authenticated user, effective channel, file ID, fingerprint, and
 current occurrence. The server recomputes the current source start offset.
+That offset is the server's answer, not the client's intent: the route clears
+any `start` the client sent, the create claim fingerprints that body plus the
+occurrence identity and tune sequence, and the recomputed offset is applied to
+the request after that fingerprint.
+A retry of the same `request_id` (the web create-retry ladder re-posts a
+"still building" 503 under it) therefore joins the start already under way
+instead of being refused as a different intent, and §8.3 catch-up covers the
+seconds between the first post and the attach.
 
 For following mode, use the existing **finite VOD HLS session path on all
 clients**. This gives one durable playback identity and control path on

@@ -70,8 +70,20 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Source leases check the lease shape and the contract readiness: two more.
     // M7 startup verifies committed attempt, supersession, and outcome schema shapes.
     // Offline subtitle receipt and rolling AI policy upgrades each check committed shape.
+    // Generated HDR10+ (E-3EDECE2CA6) checks its table shape and marker: two more.
     // Enhancement admin priority settles its additive table in the committed catalogue.
-    ("hiqlite.rs", 100),
+    // Exclusive adaptive trial domains verify the committed sidecar catalogue.
+    // DVR capture custody verifies its grant triggers and journal shape.
+    // Access tokens (personal access tokens, key end dates) check shape and marker: two more.
+    // Apply-path indexes check their shape and marker: two more.
+    // The terminal history sweep checks its shape and marker: two more.
+    // Command family dispatch checks its committed shape and marker: two more.
+    // DVR airing pagination checks the committed ordered index.
+    // Subtitle scheduling indexes check both committed index statements.
+    // The waiter consumer index checks its committed statement.
+    // Authored HDR10+ (E-A5CB6B03B7) checks its shape and marker: two more.
+    // The DV active-area table checks its committed shape: one more.
+    ("hiqlite.rs", 119),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -101,7 +113,11 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     ("hiqlite_live_tv_resource.rs", 1),
     // #1546: the probe-only scan's removal sweep reads the files under one folder.
     // Offload: two identity lookups and one authoritative leaf-count read.
-    ("hiqlite_media.rs", 76),
+    // HDR10+ (E-3EDECE2CA6): the first-frame walk's and the generation walk's
+    // cursors, and the scan a session pins: three more.
+    // DV packet sample (E-5738724726): that walk's cursor page, one more.
+    // Authored HDR10+ (E-A5CB6B03B7): the check's candidate page: one more.
+    ("hiqlite_media.rs", 81),
     // Handoff status, the redemption verdict, handoff-audience authentication
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.
@@ -579,11 +595,22 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("bridge_private_lineage_inner", STARTUP),
     ("custody_retention_schema_version", STARTUP),
     ("fragment_publication_installed", STARTUP),
+    ("hdr10plus_generated_shape", STARTUP),
+    ("hdr10plus_authored_shape", STARTUP),
     ("dispatch_turns_installed", STARTUP),
     ("committed_schema_version_unchecked", STARTUP),
     ("custody_migration_settled", STARTUP),
+    ("access_tokens_schema_version", STARTUP),
+    ("analysis_history_sweep_schema_version", STARTUP),
+    ("background_job_dispatch_installed", STARTUP),
+    ("apply_indexes_schema_version", STARTUP),
+    ("later_run_index_count", STARTUP),
+    ("has_dvr_recording_airing_index", STARTUP),
+    ("subtitle_translation_index_count", STARTUP),
+    ("has_waiter_consumer_index", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
+    ("dv_active_area_schema", STARTUP),
     ("dv_m7_attempt_schema", STARTUP),
     ("dv_m7_outcome_schema", STARTUP),
     ("dv_m7_supersession_schema", STARTUP),
@@ -615,6 +642,8 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("storage_domain_pending_schema_version", STARTUP),
     ("install_adaptive_attempt_schema", STARTUP),
     ("install_adaptive_source_scope", STARTUP),
+    ("install_adaptive_trial_domain", STARTUP),
+    ("install_dvr_capture_custody", STARTUP),
     ("install_encoded_output_publications", STARTUP),
     ("install_resource_settings_schema", STARTUP),
     (

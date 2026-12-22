@@ -1,7 +1,7 @@
 """The media-pool wire changes only with a protocol bump and a rollout note.
 
 Placement between nodes requires an exact `PROTOCOL_VERSION`
-(`crates/plurxd/src/media_pool.rs`), and most of its envelopes are
+(`crates/plurxd-media-core/src/media_pool.rs`), and most of its envelopes are
 `#[serde(deny_unknown_fields)]`. Two consequences follow, and neither is
 visible in review of a single diff:
 
@@ -60,12 +60,14 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+DAEMON_SOURCE = "crates/plurxd/src/"
+MEDIA_CORE_SOURCE = "crates/plurxd-media-core/src/"
 WIRE_FILES = (
-    "crates/plurxd/src/media_pool.rs",
-    "crates/plurxd/src/media_sessions.rs",
-    "crates/plurxd/src/transcode/session_request.rs",
+    "crates/plurxd-media-core/src/media_pool.rs",
+    "crates/plurxd-media-core/src/media_sessions.rs",
+    "crates/plurxd-media-core/src/transcode/session_request.rs",
 )
-PROTOCOL_FILE = "crates/plurxd/src/media_pool.rs"
+PROTOCOL_FILE = WIRE_FILES[0]
 OPERATIONS = ROOT / "docs" / "OPERATIONS.md"
 ROLLING_HEADING = "## Rolling upgrades"
 
@@ -513,12 +515,27 @@ def resolve(tree: Tree, path: str, written: str) -> list[str]:
     return own or found
 
 
+def _before_media_core(path: str) -> str:
+    return path.replace(MEDIA_CORE_SOURCE, DAEMON_SOURCE, 1) if path.startswith(MEDIA_CORE_SOURCE) else path
+
+
+def _wire_root(tree: Tree, path: str) -> str:
+    if tree.read(path) is not None:
+        return path
+    return _before_media_core(path)
+
+
+def _protocol_at(tree: Tree) -> int | None:
+    return protocol_version(tree.read(_wire_root(tree, PROTOCOL_FILE)) or "")
+
+
 def collect_wire(tree: Tree, roots: tuple[str, ...] = WIRE_FILES) -> dict[str, dict[str, Envelope]]:
     """The root envelopes of `roots`, and every in-repo type their fields name,
     followed to a fixpoint, keyed by defining file then type name."""
     wire: dict[str, dict[str, Envelope]] = {}
     queue: list[tuple[str, Envelope]] = []
-    for path in roots:
+    for root in roots:
+        path = _wire_root(tree, root)
         source = tree.read(path)
         if source is None:
             continue
@@ -579,7 +596,7 @@ def wire_findings(
     needs_bump: list[str] = []
     for path, head_envelopes in head.items():
         for key, now in head_envelopes.items():
-            before = base.get(path, {}).get(key)
+            before = base.get(path, base.get(_before_media_core(path), {})).get(key)
             if before is None:
                 continue
             if before.shape != now.shape:
@@ -970,6 +987,37 @@ class EnumAndFollowingTests(unittest.TestCase):
 class TreeTests(unittest.TestCase):
     """The rules on the real envelopes, against the merge base."""
 
+    def test_relocated_wire_still_checks_the_old_envelope(self):
+        original = """pub const PROTOCOL_VERSION: i64 = 23;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    count: u32,
+}
+"""
+        # Pin both ends independently. Using _before_media_core to construct
+        # the fixture lets a broken mapping agree with its own test data.
+        roots = ("media_pool.rs", "media_sessions.rs", "transcode/session_request.rs")
+        old = {f"crates/plurxd/src/{name}": original for name in roots}
+        moved = {f"crates/plurxd-media-core/src/{name}": original for name in roots}
+        legacy = DictTree(old)
+        base = collect_wire(legacy)
+        self.assertEqual(set(base), set(old))
+        current = DictTree(moved)
+        head = collect_wire(current)
+        self.assertEqual(set(head), set(moved))
+        self.assertEqual(wire_findings(base, head, _protocol_at(legacy), _protocol_at(current), ""), [])
+        for path in moved:
+            with self.subTest(path=path):
+                changed = DictTree({**moved, path: original.replace("count: u32,", "count: u64,")})
+                findings = wire_findings(
+                    base, collect_wire(changed),
+                    _protocol_at(legacy), _protocol_at(changed), "",
+                )
+                self.assertEqual(len(findings), 1)
+                self.assertIn("base 23, head 23", findings[0])
+                self.assertIn(f"{path}::Request (strict)", findings[0])
+
     def test_the_real_envelopes_parse(self):
         source = (ROOT / PROTOCOL_FILE).read_text(encoding="utf-8")
         envelopes = parse_envelopes(source)
@@ -985,7 +1033,7 @@ class TreeTests(unittest.TestCase):
         pool = (ROOT / PROTOCOL_FILE).read_text(encoding="utf-8")
         sessions = (ROOT / WIRE_FILES[1]).read_text(encoding="utf-8")
         version = protocol_version(pool)
-        anchor = "pub(crate) struct MediaNodeSnapshot {\n"
+        anchor = "pub struct MediaNodeSnapshot {\n"
         self.assertIn(anchor, pool)
 
         def check(pool_head: str, sessions_head: str, head_version=version, notes=""):
@@ -1001,7 +1049,7 @@ class TreeTests(unittest.TestCase):
         self.assertTrue(any("MediaNodeSnapshot.scratch" in f for f in check(bare, sessions)))
         defaulted = pool.replace(anchor, anchor + "    #[serde(default)]\n    pub scratch: bool,\n", 1)
         self.assertEqual(check(defaulted, sessions), [])
-        response = "pub(crate) struct RemoteStartResponse {\n"
+        response = "pub struct RemoteStartResponse {\n"
         strict = sessions.replace(response, response + "    pub scratch: bool,\n", 1)
         self.assertTrue(any("RemoteStartResponse (strict)" in f for f in check(pool, strict)))
         note = f"## Rolling upgrades\n- 2026-11-07: protocol {version + 1} adds scratch.\n"
@@ -1054,10 +1102,10 @@ class TreeTests(unittest.TestCase):
         findings = wire_findings(
             collect_wire(base_tree),
             collect_wire(head_tree),
-            protocol_version(base_tree.read(PROTOCOL_FILE) or ""),
-            protocol_version(head_tree.read(PROTOCOL_FILE) or ""),
+            _protocol_at(base_tree),
+            _protocol_at(head_tree),
             rollout_notes(OPERATIONS.read_text(encoding="utf-8")),
-            target_protocol=protocol_version(GitTree(target_ref()).read(PROTOCOL_FILE) or ""),
+            target_protocol=_protocol_at(GitTree(target_ref())),
         )
         self.assertEqual(findings, [], "\n".join(findings))
 

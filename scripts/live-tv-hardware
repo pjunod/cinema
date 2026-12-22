@@ -90,7 +90,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HARNESS = runpy.run_path(str(ROOT / "scripts/ui-baseline"), run_name="live_tv_hardware_harness")
 
 DEVICE_PORT = 80             # discover.json, lineup.json, status.json
-TUNER_PORT = 5004            # the stream, per pinned_url in crates/plurxd/src/live_tv.rs
+TUNER_PORT = 5004            # the stream, per pinned_url in crates/plurxd-media-core/src/live_tv.rs
 LISTED_SEGMENTS = 24         # MAX_LISTED_SEGMENTS
 START_EXCHANGE_ATTEMPT = 20  # http/live_tv.rs
 PUBLIC_START_DEADLINE = 35   # http/live_tv.rs; do not substitute the owner timeout
@@ -108,7 +108,7 @@ class Unexercisable(Exception):
 def validate_device_ipv4(text: str) -> str:
     """The runtime's rule, applied here so the operator hears it immediately.
 
-    `validate_device_ipv4` in crates/plurxd/src/live_tv.rs accepts a private or
+    `validate_device_ipv4` in crates/plurxd-media-core/src/live_tv.rs accepts a private or
     link-local IPv4 and rejects loopback. Finding that out from a readiness
     failure three minutes in, after a server boot, is a worse way to learn it.
     """
@@ -670,7 +670,7 @@ def preflight(mine, args):
     elif args.self_host and not args.server_bin and shutil.which("cargo") is None \
             and not HARNESS["default_server_bin"]().exists():
         problems.append("no %s and no cargo to build one\n"
-                        "      cargo build -p plurxd | --server-bin /path/to/plurxd"
+                        "      cargo build -p plurxd --features cluster | --server-bin /path/to/plurxd"
                         % HARNESS["default_server_bin"]())
     if problems:
         raise SystemExit("preflight failed, nothing was run:\n  - " + "\n  - ".join(problems))

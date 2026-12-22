@@ -14,6 +14,7 @@ failures.
 
 | File | Answers | |
 |---|---|---|
+| [STANDALONE-SQLITE-PORT.md](STANDALONE-SQLITE-PORT.md) | How standalone becomes native SQLite with no Raft through a Local facade backend, and the slice and file-ownership plan. | built |
 | [CLUSTER-TIMING-BOUNDED-FIXES.md](CLUSTER-TIMING-BOUNDED-FIXES.md) | How delayed activation consumes one lease and optional reconciliation cannot starve renewal. | built |
 | [VOTER-TIMING-OBSERVATION-BUILD.md](VOTER-TIMING-OBSERVATION-BUILD.md) | Passive voter timing instrumentation, bounded collection and limits. | open |
 | [C4-PREVOTE-BUILD.md](C4-PREVOTE-BUILD.md) | C4 remedy from measured voter stalls: OpenRaft pre-vote, so a stalled voter cannot depose a healthy leader; negotiated per Raft stream. | open |
@@ -60,6 +61,7 @@ failures.
 | [CLUSTER-PERFORMANCE-PLAN.md](CLUSTER-PERFORMANCE-PLAN.md) | Turning replicated correctness into useful capacity. | open |
 | [CLUSTER-MEDIA-POOL-PLAN.md](CLUSTER-MEDIA-POOL-PLAN.md) | Making every node improve playback rather than just hold state. | built |
 | [CLUSTER-PANEL-FOLLOWUPS.md](CLUSTER-PANEL-FOLLOWUPS.md) | Live status, a real module seam, one credential surface. | open |
+| [CLUSTER-FEATURE-VISIBILITY.md](CLUSTER-FEATURE-VISIBILITY.md) | Which cluster features exist, whether each works on each node, and why not. | in progress |
 | [CLUSTER_TRANSPORT_RECOVERY_IMPLEMENTATION.md](CLUSTER_TRANSPORT_RECOVERY_IMPLEMENTATION.md) | Fixing buffered writes and bounding recovery end to end. | open |
 | [CLUSTER_TRANSPORT_RECOVERY_STATUS.md](CLUSTER_TRANSPORT_RECOVERY_STATUS.md) | Live implementation status of that effort. | open |
 | [CLUSTER-TRANSPORT-RECOVERY-POST-MERGE-HANDOFF.md](CLUSTER-TRANSPORT-RECOVERY-POST-MERGE-HANDOFF.md) | Finishing qualification and rollout after the merge. | open |
@@ -83,5 +85,6 @@ failures.
 | [LEADER-SHUTDOWN-HANDOFF-BUILD.md](LEADER-SHUTDOWN-HANDOFF-BUILD.md) | How a stopping leader moves leadership to a caught-up voter before its drain (audit C2): the one bounded handoff, Hiqlite patches for disabling its own elections and gating proposals, a real transfer (proposal hold, matched successor) inside `handoff_leadership`, the call site in the signal path, and before/after numbers. | built |
 | [DEAD-RAFT-CORE-EXIT-BUILD.md](DEAD-RAFT-CORE-EXIT-BUILD.md) | Why a node whose database Raft core died on a full disk served fenced for hours, and the fix (audit C7): exit non-zero on the core's own fatal state, never start a build that cannot fit, and leave no snapshot temporaries. | built |
 | [PLAYBACK-QUORUM-GAPS-RCA.md](PLAYBACK-QUORUM-GAPS-RCA.md) | Why playback died on brief quorum gaps (serving-fence lapses, fail-fast 503s, a leader-bound cache read, a dead producer polled for 55 s, an uncapped build on a voter), and the milestone plan that fixes each cause. | open |
+| [SERVING-LEASE-BUILD-PROFILE.md](SERVING-LEASE-BUILD-PROFILE.md) | Why lab daemons lost serving authority every few seconds with no partition (`-O0` storage-engine applies delaying the quorum-watermark sample), why authority is judged on release builds, and the deferred confirm-before-apply slice. | decided |
 | [DVR-ACTIVITY-ZERO-GENERATION-STATUS.md](DVR-ACTIVITY-ZERO-GENERATION-STATUS.md) | Why remote Activity rejected a healthy recorder's initial serving epoch, and the repair's review and promotion state. | open |
 | [IDLE-QUORUM-POLLERS-BUILD.md](IDLE-QUORUM-POLLERS-BUILD.md) | Build plan for audit item A4: background loops read settings from the applied view and check a local hint before asking the leader whether there is work, so an idle tick costs no settings or idle-inventory quorum read. | built |

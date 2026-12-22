@@ -154,7 +154,7 @@ class CinemaPublisherCase(unittest.TestCase):
 
     def test_registry_missing_tag_requires_exact_reference_and_refuses_auth_failures(self):
         workflow = (Path(__file__).resolve().parents[2] /
-                    '.github/workflows/cinema-main-publish.yml').read_text()
+                    '.forgejo/workflows/cinema-main-publish.yml').read_text()
         block = workflow.split('          immutable=', 1)[1].split('\n      - name:', 1)[0]
         block = 'immutable=' + block.replace('\n          ', '\n')
         reference = 'registry.invalid/noirr/plurxd:sha-' + 'a' * 12

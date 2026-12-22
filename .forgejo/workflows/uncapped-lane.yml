@@ -1,0 +1,119 @@
+name: Uncapped node lane
+
+# The default install runs plurxd with no cgroup memory limit. Every other
+# lane caps memory, which hid a rule that published uncapped memory as Unknown
+# and refused direct play and adaptive creates on default installs
+# (E-A9CF3DE326). This job runs on an ephemeral Firecracker VM whose CI Fleet
+# placement policy sets `uncapped_container`: the job container gets no
+# --memory, --cpus or --pids-limit, so its cgroup is an all-`max` private
+# namespace root, the shape of a default Docker install. The VM's own size
+# bounds it, as physical RAM bounds a default install, and CI Fleet places it
+# only on non-voter hosts.
+#
+# It is dispatched on main, as CI Fleet trusts this repository's own branches,
+# and tests the branch head named by its inputs: a pull request's head before
+# it merges. Once it has run green on its runner it joins the Main promotion
+# gate in main-fast-lane.yml.
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: The branch to test, refs/heads/<name>.
+        required: true
+        type: string
+      commit:
+        description: The full commit that branch must point at.
+        required: true
+        type: string
+
+run-name: "Uncapped node lane ${{ inputs.commit }}"
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_MIN_STACK: "8388608"
+  # Nothing caps the container, so size the build for the VM: one 12 GiB
+  # compiler job fits its 22 GiB, two do not.
+  CARGO_BUILD_JOBS: "1"
+
+jobs:
+  uncapped:
+    name: uncapped
+    if: ${{ github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main' }}
+    runs-on: [ci-fleet-plurx-uncapped-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    # A cold one-job build on an ephemeral VM is unmeasured; time the first run.
+    timeout-minutes: 150
+    steps:
+      - name: Check the request
+        env:
+          SOURCE: ${{ inputs.source }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -eu
+          newline="$(printf '\n_')"; newline="${newline%_}"
+          case "$SOURCE$COMMIT" in *"$newline"*) exit 1 ;; esac
+          printf '%s' "$SOURCE" | grep -Eqx 'refs/heads/[A-Za-z0-9._/-]{1,200}'
+          printf '%s' "$COMMIT" | grep -Eqx '[0-9a-f]{40}'
+      # Fail, never skip: a lane placed on a capped slot proves nothing.
+      - name: Require an uncapped private cgroup namespace root
+        shell: sh
+        run: |
+          set -eu
+          path="$(sed -n 's/^0:://p' /proc/self/cgroup)"
+          if [ "$path" != / ]; then
+            echo "::error::cgroup path is $path, not a private namespace root" >&2
+            exit 1
+          fi
+          for name in memory.max memory.high; do
+            value="$(cat "/sys/fs/cgroup/$name")"
+            if [ "$value" != max ]; then
+              echo "::error::$name is $value: this slot is capped" >&2
+              exit 1
+            fi
+          done
+          grep MemTotal /proc/meminfo
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.source }}
+          persist-credentials: false
+      - name: Check the source
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$COMMIT"
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-native-deps
+      - uses: ./.github/actions/ffmpeg
+        with:
+          major: "8"
+          binary: /usr/lib/jellyfin-ffmpeg/ffmpeg
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: uncapped
+      - name: Run the uncapped node test
+        env:
+          PLURX_UNCAPPED_LANE: "1"
+        run: |
+          set -euo pipefail
+          # The branch's build scripts run with none of the job's tokens.
+          PLURX_FFMPEG="$(command -v ffmpeg)" \
+            env -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u ACTIONS_RUNTIME_TOKEN \
+            cargo test --locked -p plurxd --features cluster-integration-tests \
+            --test uncapped_node -- --nocapture
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        continue-on-error: true
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"

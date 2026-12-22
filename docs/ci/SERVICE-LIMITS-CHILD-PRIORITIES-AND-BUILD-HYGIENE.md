@@ -1178,7 +1178,7 @@ workflow branch is pushed.
 Acceptance: the `check` job's step summary reads `expected major: 8`
 `resolved: ffmpeg version 8…jellyfin`, with the Jellyfin executable and
 package; `make unit` green inside the CI image and in the retained Ubuntu
-24.04 fast lane; `grep -n "ffmpeg-6" .github/workflows/ci.yml` returns
+24.04 fast lane; `grep -n "ffmpeg-6" .forgejo/workflows/ci.yml` returns
 nothing, while VALIDATION.md names the retained lane.
 
 **Original image publication sequence (completed 2026-09-30).** Wait until the Mac is free of

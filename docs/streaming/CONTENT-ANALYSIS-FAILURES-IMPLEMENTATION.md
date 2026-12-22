@@ -59,7 +59,7 @@ still be reconciled at implementation time.
 | Index argv | [Core transcode](../../crates/plurx-core/src/transcode/mod.rs): `copy_index_pipe_args_with_input`, currently `-map 0:v:0? -an -sn` |
 | Pipe and completion | [fragindex.rs](../../crates/plurxd/src/fragindex.rs): `IndexPass`, `build_with_args`, `index_stream_with_progress` |
 | Selected-stream facts | [decode_facts.rs](../../crates/plurx-core/src/process/fixed_probe.rs): existing stream ordinal resolution; FFmpeg counts attached pictures in `v:0` |
-| Held-source access | [fragment_index_cluster.rs](../../crates/plurxd/src/fragment_index_cluster.rs): attestation and file handles; [ffmpeg.rs](../../crates/plurxd/src/ffmpeg.rs): held-source probing and bounded child output |
+| Held-source access | [fragment_index_cluster.rs](../../crates/plurxd/src/fragment_index_cluster.rs) for attestation, [source_fence.rs](../../crates/plurxd/src/source_fence.rs) for held descriptors and drift checks, and [ffmpeg.rs](../../crates/plurxd/src/ffmpeg.rs): held-source probing and bounded child output |
 | Scheduling and result policy | [state.rs](../../crates/plurxd/src/state.rs): `index_file_budget`, `fragment_index_requested_video_options`, local and cluster index workers |
 | Shared contracts | [segplan.rs](../../crates/plurx-core/src/segplan.rs): `IndexRefusal`, `FragmentIndexOutcome`; [queue Store API](../../crates/plurx-core/src/store/fragment_index_cluster.rs): job/request identity and retry constants |
 | Local refusal store | [store/fragindex.rs](../../crates/plurx-core/src/store/fragindex.rs): `record_outcome`, `outcome`, `next_attempt_at_ms` |
@@ -683,10 +683,9 @@ address findings, then mark ready to start the fast lane; merging does not deplo
 Where the supplied AGENTS rules additionally require effort/promotion
 evidence, satisfy those applicable gates too. Do not use CI as the compiler.
 
-Run these on the exact candidate in the pinned compiler environment. These
-are implementation commands, **not checks claimed run while writing this
-document**. `content_analysis_` tests are to be added by the packages above;
-zero matched tests is a failure of the validation command, not a pass.
+Run these checks on the exact candidate using the pinned compiler.
+Treat zero matched tests as a failed check. These commands document
+the intended validation procedure.
 
 ```bash
 rustup run 1.97.1 rustc --version
@@ -695,9 +694,9 @@ rustup run 1.97.1 cargo check -p plurxd --all-targets --locked
 rustup run 1.97.1 cargo clippy -p plurxd --all-targets --locked -- -D warnings
 rustup run 1.97.1 cargo test -p plurx-core --locked content_analysis_
 rustup run 1.97.1 cargo test -p plurx-core --locked --features hiqlite-contract-tests content_analysis_
-rustup run 1.97.1 cargo test -p plurxd --bin plurxd --locked content_analysis_
-rustup run 1.97.1 cargo test -p plurxd --bin plurxd --locked fragindex::tests
-rustup run 1.97.1 cargo test -p plurxd --bin plurxd --locked a_seek_into_the_audio_tail
+rustup run 1.97.1 cargo test --locked -p plurxd-media-core -p plurxd-http --lib content_analysis_
+rustup run 1.97.1 cargo test --locked -p plurxd-media-core --lib fragindex::tests
+rustup run 1.97.1 cargo test --locked -p plurxd-media-core --lib a_seek_into_the_audio_tail
 node --test tests/web/content-analysis-failures.test.js
 python3 tests/operations/test_docs_index.py
 ```

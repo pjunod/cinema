@@ -69,7 +69,10 @@ fn ledger(cpu: Metric<u64>, memory: Metric<u64>) -> ResourceLedger {
 }
 
 #[test]
-fn uncapped_fixed_probe_charges_one_metadata_owner_until_its_release() {
+/// The fixed probe's metadata is an ordinary charge against a known memory
+/// ceiling (a node with no cgroup limit publishes its physical RAM): no
+/// special case, and a retained owner does not block the next pair.
+fn fixed_probe_metadata_is_an_ordinary_charge_against_known_memory() {
     let reserve_probe = |ledger: &ResourceLedger| {
         let roles = [
             FamilyRoleDemand {
@@ -101,13 +104,10 @@ fn uncapped_fixed_probe_charges_one_metadata_owner_until_its_release() {
             ]),
         )
     };
-    let uncapped = ledger(
-        Metric::Known(100),
-        Metric::Unknown(UnknownReason::Unbounded),
-    );
+    let known = ledger(Metric::Known(100), Metric::Known(100));
     assert!(matches!(
         reserve_single(
-            &uncapped,
+            &known,
             FamilyRole::Companion,
             demand(1, 1, 8),
             Some(MemoryClaim::PlanningMetadata),
@@ -115,39 +115,32 @@ fn uncapped_fixed_probe_charges_one_metadata_owner_until_its_release() {
         Err(AdmissionRefusal::InvalidBundle)
     ));
     assert_eq!(
-        uncapped
+        known
             .assess(demand(1, 1, 8))
             .expect("ordinary assessment")
             .refusal,
-        Some(AdmissionRefusal::InsufficientEvidence)
+        None
     );
-    let mut held = reserve_probe(&uncapped).expect("first uncapped planning pair");
+    let mut held = reserve_probe(&known).expect("first planning pair");
     let metadata = held.pop().expect("metadata charge");
-    assert_eq!(
-        uncapped
+    let used = |ledger: &ResourceLedger| {
+        ledger
             .snapshot()
-            .expect("charged pair")
+            .expect("ledger snapshot")
             .used
-            .peak_memory_bytes,
-        20
-    );
+            .peak_memory_bytes
+    };
+    assert_eq!(used(&known), 20);
     drop(held);
-    assert_eq!(
-        uncapped
-            .snapshot()
-            .expect("retained metadata")
-            .used
-            .peak_memory_bytes,
-        12
-    );
-    assert!(matches!(
-        reserve_probe(&uncapped),
-        Err(AdmissionRefusal::InsufficientEvidence)
-    ));
+    assert_eq!(used(&known), 12);
+    let second = reserve_probe(&known).expect("next pair beside retained metadata");
+    assert_eq!(used(&known), 32);
+    drop(second);
     drop(metadata);
-    drop(reserve_probe(&uncapped).expect("new pair after complete release"));
-    assert_eq!(uncapped.snapshot().expect("released").held, 0);
+    assert_eq!(known.snapshot().expect("released").held, 0);
 
+    // Memory that cannot be read still refuses; a ceiling below the pair is
+    // a hard limit.
     let missing = ledger(
         Metric::Known(100),
         Metric::Unknown(UnknownReason::Inaccessible),
@@ -542,6 +535,138 @@ fn reserve_contained(
     )
 }
 
+#[test]
+fn a_closed_contained_producer_readmits_its_successor_with_canonical_claims() {
+    let claim = MemoryClaim::UnknownProducerPeak;
+    let bound = contained(8, 4);
+    let wanted = demand(1, 4, 8);
+    let fresh = ledger(Metric::Known(100), Metric::Known(100));
+    let (fresh_reservation, _) = reserve_contained(&fresh, wanted, bound)
+        .expect("fresh contained admission fits")
+        .pop()
+        .unwrap();
+
+    let ledger = ledger(Metric::Known(100), Metric::Known(100));
+    let (mut predecessor, cleanup) = reserve_contained(&ledger, wanted, bound)
+        .expect("original contained admission fits")
+        .pop()
+        .unwrap();
+    predecessor.mark_spawn_possible().unwrap();
+    drop(predecessor);
+    cleanup.mark_reaping().unwrap();
+    let old_binding = cleanup.binding;
+    let family = ledger.new_family().unwrap();
+    let mut state = ledger.inner.lock().unwrap();
+    let old = &state.entries[&old_binding.reservation];
+    assert_eq!(old.contained, Some(bound));
+    let canonical = (
+        MemoryClaim::KnownBounded {
+            active_producer: true,
+        },
+        TaskClaim::KnownBounded { tasks: 4 },
+    );
+    assert_eq!((old.memory_claim, old.task_claim), canonical);
+    state.cap.cpu_ns_per_second = Metric::Known(3);
+    assert!(matches!(
+        successor::rebind_locked(
+            &ledger,
+            &mut state,
+            old_binding,
+            (Some((family, FamilyRole::Video)), wanted),
+            claim,
+            Some(bound),
+        ),
+        Err(AdmissionRefusal::HardLimit(ResourceDimension::Cpu))
+    ));
+    assert_eq!(state.entries.len(), 1);
+    assert_eq!(state.entries[&old_binding.reservation].binding, old_binding);
+    assert_eq!(state.used, vector(4, 8));
+    state.cap.cpu_ns_per_second = Metric::Known(100);
+    let (successor, _) = successor::rebind_locked(
+        &ledger,
+        &mut state,
+        old_binding,
+        (Some((family, FamilyRole::Video)), wanted),
+        claim,
+        Some(bound),
+    )
+    .expect("the original canonical claim permits fresh contained successor admission");
+    assert_eq!(state.entries.len(), 1);
+    let rebound_id = successor.custody_binding().reservation;
+    let rebound = &state.entries[&rebound_id];
+    assert_eq!(rebound.contained, Some(bound));
+    assert_eq!((rebound.memory_claim, rebound.task_claim), canonical);
+    assert!(state.rebound_claim_matches(rebound, wanted, claim, Some(bound), Some(bound)));
+    // Changing the leaf memory can leave the normalized pair equal, but
+    // it cannot reuse the grant for a different enforced native domain.
+    for changed in [None, Some(contained(7, 4)), Some(contained(8, 3))] {
+        assert!(!state.rebound_claim_matches(rebound, wanted, claim, Some(bound), changed));
+    }
+    // Consumption of the paid grant is not a fresh admission.
+    state.cap.cpu_ns_per_second = Metric::Known(3);
+    let rebound = &state.entries[&rebound_id];
+    assert!(state.rebound_claim_matches(rebound, wanted, claim, Some(bound), Some(bound)));
+
+    // Losing known capacity at the same epoch would change a fresh
+    // normalization, but the paid grant keeps its admitted pair: refusing it
+    // would fail the seek after the predecessor closed, for no safety gain.
+    state.cap.memory_bytes = Metric::Unknown(UnknownReason::InsufficientEvidence);
+    let rebound = &state.entries[&rebound_id];
+    assert!(state.rebound_claim_matches(rebound, wanted, claim, Some(bound), Some(bound)));
+    assert_eq!((rebound.memory_claim, rebound.task_claim), canonical);
+    assert_eq!(state.entries.len(), 1);
+    assert_eq!(state.used, vector(4, 8));
+    drop(state);
+    drop((successor, fresh_reservation));
+}
+
+#[test]
+fn a_serialized_native_successor_keeps_the_original_launch_proposal() {
+    let claim = MemoryClaim::UnknownProducerPeak;
+    let bound = contained(8, 4);
+    let wanted = demand(1, 4, 8);
+    let ledger = ledger(
+        Metric::Known(100),
+        Metric::Unknown(UnknownReason::InsufficientEvidence),
+    );
+    let (mut predecessor, cleanup) = reserve_contained(&ledger, wanted, bound)
+        .expect("serialized predecessor")
+        .pop()
+        .unwrap();
+    predecessor.mark_spawn_possible().unwrap();
+    drop(predecessor);
+    cleanup.mark_reaping().unwrap();
+    let family = ledger.new_family().unwrap();
+    let mut state = ledger.inner.lock().unwrap();
+    let (successor, _) = successor::rebind_locked(
+        &ledger,
+        &mut state,
+        cleanup.binding,
+        (Some((family, FamilyRole::Video)), wanted),
+        claim,
+        Some(bound),
+    )
+    .expect("serialized successor");
+    let rebound = &state.entries[&successor.custody_binding().reservation];
+    assert_eq!(rebound.contained, None);
+    assert_eq!(rebound.memory_claim, claim);
+    assert_eq!(rebound.task_claim, TaskClaim::UnknownProducerPeak);
+    assert!(state.rebound_claim_matches(rebound, wanted, claim, Some(bound), Some(bound)));
+    for changed in [None, Some(contained(7, 4)), Some(contained(8, 3))] {
+        assert!(!state.rebound_claim_matches(rebound, wanted, claim, Some(bound), changed));
+    }
+    // The first known memory sample at the same epoch would make a fresh
+    // admission bounded, but the serialized grant stays consumable with the
+    // pair it was admitted with.
+    state.cap.memory_bytes = Metric::Known(100);
+    let rebound = &state.entries[&successor.custody_binding().reservation];
+    assert!(state.rebound_claim_matches(rebound, wanted, claim, Some(bound), Some(bound)));
+    assert_eq!(state.entries.len(), 1);
+    assert_eq!(state.used, vector(4, 8));
+    drop(state);
+    drop(successor);
+}
+
 fn trial_demand(epoch: u64, cpu: u64, memory: u64) -> WorkloadDemand {
     WorkloadDemand {
         trial: true,
@@ -565,6 +690,64 @@ fn contained_producers_coexist_within_known_task_headroom() {
     assert_eq!(snapshot.managed_memory_peak_bytes, Metric::Known(16));
     drop(second.pop());
     drop(first.pop());
+    assert_eq!(ledger.snapshot().unwrap().held, 0);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn contained_fixed_planning_accounts_its_roots_once_beside_a_producer() {
+    let ledger = ledger(Metric::Known(100), Metric::Known(100));
+    let incumbent =
+        reserve_contained(&ledger, demand(1, 1, 8), contained(4, 40)).expect("incumbent leaf");
+    let identity = ledger.new_family().expect("planning family");
+    let roles = [
+        FamilyRoleDemand {
+            role: FamilyRole::Video,
+            demand: WorkloadDemand {
+                resources: Metric::Known(ResourceVector {
+                    processes: 56,
+                    ..vector(1, 20)
+                }),
+                ..demand(1, 1, 20)
+            },
+            retained: None,
+        },
+        FamilyRoleDemand {
+            role: FamilyRole::Companion,
+            demand: WorkloadDemand {
+                resources: Metric::Known(ResourceVector {
+                    peak_memory_bytes: 4,
+                    ..ResourceVector::default()
+                }),
+                ..demand(1, 0, 4)
+            },
+            retained: None,
+        },
+    ];
+    let family = [FamilyDemand {
+        identity,
+        roles: &roles,
+    }];
+    let claims = [
+        MemoryClaim::UnknownProducerPeak,
+        MemoryClaim::PlanningMetadata,
+    ];
+    assert!(matches!(
+        ledger.reserve_families_claiming_contained(&family, Some(&claims), false, None),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    ));
+    let planning = ContainedProducerBound::for_fixed_planning(limits(16, 56), limits(1000, 1000));
+    let owners = ledger
+        .reserve_families_claiming_contained(&family, Some(&claims), false, Some(planning))
+        .expect("the complete bounded planning group fits beside the incumbent");
+    assert_eq!(owners.len(), 2);
+    let snapshot = ledger.snapshot().expect("original charges");
+    assert_eq!(snapshot.held, 3);
+    assert_eq!(snapshot.active_bounded_producers, 2);
+    assert_eq!(snapshot.unknown_task_peak_producers, 0);
+    assert_eq!(snapshot.managed_kernel_task_peak, Metric::Known(96));
+    drop(owners);
+    drop(incumbent);
     assert_eq!(ledger.snapshot().unwrap().held, 0);
 }
 
@@ -779,4 +962,419 @@ fn contained_siblings_must_fit_their_delegated_parent_together() {
     ));
     drop(first.pop());
     assert_eq!(ledger.snapshot().unwrap().held, 0);
+}
+
+#[test]
+fn unknown_measured_dimensions_name_their_reason() {
+    assert_eq!(
+        capacity(Metric::Known(1), Metric::Known(1)).describe_unknown(),
+        "none"
+    );
+    let mut unread = capacity(
+        Metric::Known(1),
+        Metric::Unknown(UnknownReason::Inaccessible),
+    );
+    unread.handles = Metric::Unknown(UnknownReason::Unbounded);
+    unread.hardware_slots = Metric::Unknown(UnknownReason::InsufficientEvidence);
+    assert_eq!(
+        unread.unknown_measured(),
+        [
+            (ResourceDimension::Memory, UnknownReason::Inaccessible),
+            (ResourceDimension::Handles, UnknownReason::Unbounded),
+        ]
+    );
+    assert_eq!(
+        unread.describe_unknown(),
+        "Memory=Inaccessible, Handles=Unbounded"
+    );
+}
+
+/// Only the exact fixed planning shape (one non-trial family: a Video
+/// producer with a process root and a Companion holding heap metadata
+/// alone) skips the residency rule; every other P/M bundle is refused.
+#[test]
+fn only_the_exact_planning_pair_skips_the_residency_rule() {
+    let metadata = |resources: ResourceVector| WorkloadDemand {
+        resources: Metric::Known(resources),
+        limit_epoch: 1,
+        trial: false,
+    };
+    let heap = ResourceVector {
+        peak_memory_bytes: 12,
+        ..ResourceVector::default()
+    };
+    let claims = [
+        MemoryClaim::UnknownProducerPeak,
+        MemoryClaim::PlanningMetadata,
+    ];
+    let reserve = |producer: WorkloadDemand, companion: WorkloadDemand, split: bool| {
+        let ledger = ledger(Metric::Known(100), Metric::Known(100));
+        let video = FamilyRoleDemand {
+            role: FamilyRole::Video,
+            demand: producer,
+            retained: None,
+        };
+        let held = FamilyRoleDemand {
+            role: FamilyRole::Companion,
+            demand: companion,
+            retained: None,
+        };
+        let result = if split {
+            let (first, second) = ([video], [held]);
+            ledger.reserve_families_claiming(
+                &[
+                    FamilyDemand {
+                        identity: ledger.new_family().expect("producer family"),
+                        roles: &first,
+                    },
+                    FamilyDemand {
+                        identity: ledger.new_family().expect("metadata family"),
+                        roles: &second,
+                    },
+                ],
+                Some(&claims),
+            )
+        } else {
+            let roles = [video, held];
+            ledger.reserve_families_claiming(
+                &[FamilyDemand {
+                    identity: ledger.new_family().expect("planning family"),
+                    roles: &roles,
+                }],
+                Some(&claims),
+            )
+        };
+        result.map(|held| held.len())
+    };
+    assert_eq!(reserve(demand(1, 1, 8), metadata(heap), false), Ok(2));
+    let refused = Err(AdmissionRefusal::InvalidBundle);
+    assert_eq!(
+        reserve(demand(1, 1, 8), metadata(heap), true),
+        refused,
+        "different families"
+    );
+    let trial = WorkloadDemand {
+        trial: true,
+        ..demand(1, 1, 8)
+    };
+    assert_eq!(
+        reserve(trial, metadata(heap), false),
+        refused,
+        "trial producer"
+    );
+    let processless = WorkloadDemand {
+        resources: Metric::Known(ResourceVector {
+            processes: 0,
+            ..vector(1, 8)
+        }),
+        ..demand(1, 1, 8)
+    };
+    assert_eq!(
+        reserve(processless, metadata(heap), false),
+        refused,
+        "producer without a process root"
+    );
+    for (name, extra) in [
+        (
+            "cpu",
+            ResourceVector {
+                cpu_ns_per_second: 1,
+                ..heap
+            },
+        ),
+        ("handles", ResourceVector { handles: 1, ..heap }),
+        (
+            "scratch",
+            ResourceVector {
+                scratch_bytes: 1,
+                ..heap
+            },
+        ),
+        (
+            "no heap",
+            ResourceVector {
+                peak_memory_bytes: 0,
+                ..heap
+            },
+        ),
+    ] {
+        assert_eq!(
+            reserve(demand(1, 1, 8), metadata(extra), false),
+            refused,
+            "metadata with {name}"
+        );
+    }
+}
+
+/// A joined rolling copy keeps memory, handles and scratch but no process,
+/// CPU or unknown peak: the restart path's extinct-copy projection.
+fn extinct_copy(memory: u64) -> ResourceVector {
+    ResourceVector {
+        scratch_bytes: 3,
+        ..vector(1, memory)
+    }
+}
+
+#[test]
+fn a_demoted_extinct_copy_no_longer_serializes_but_a_live_unknown_peak_still_does() {
+    let ledger = ledger(
+        Metric::Known(100),
+        Metric::Unknown(UnknownReason::InsufficientEvidence),
+    );
+    let unknown = MemoryClaim::UnknownProducerPeak;
+    let copy_demand = WorkloadDemand {
+        resources: Metric::Known(extinct_copy(8)),
+        ..demand(1, 1, 8)
+    };
+    let mut copy = reserve_single(&ledger, FamilyRole::Video, copy_demand, Some(unknown))
+        .expect("serialized cold copy");
+    let binding = copy[0].0.custody_binding();
+    // A real unknown-peak producer serializes the next process.
+    assert!(matches!(
+        reserve_single(&ledger, FamilyRole::Video, demand(1, 1, 8), Some(unknown)),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    ));
+    {
+        let state = ledger.inner.lock().unwrap();
+        assert!(matches!(
+            state.memory_claims_fit(&[(unknown, TaskClaim::UnknownProducerPeak)]),
+            Err(AdmissionRefusal::InsufficientEvidence)
+        ));
+        assert!(matches!(
+            state.task_claims_fit(&[(unknown, TaskClaim::UnknownProducerPeak)]),
+            Err(AdmissionRefusal::InsufficientEvidence)
+        ));
+    }
+
+    let charge = ResourceVector {
+        cpu_ns_per_second: 0,
+        processes: 0,
+        ..extinct_copy(8)
+    };
+    {
+        let mut state = ledger.inner.lock().unwrap();
+        assert!(state.demote_extinct_copy(binding));
+        // Idempotent: a re-entered join changes nothing.
+        assert!(state.demote_extinct_copy(binding));
+        assert_eq!(state.used, charge);
+        let entry = &state.entries[&binding.reservation];
+        assert_eq!(entry.resources, charge);
+        assert_eq!(
+            entry.memory_claim,
+            MemoryClaim::KnownBounded {
+                active_producer: false
+            }
+        );
+        assert_eq!(entry.task_claim, TaskClaim::NoProducer);
+        assert!(state
+            .memory_claims_fit(&[(unknown, TaskClaim::UnknownProducerPeak)])
+            .is_ok());
+        assert!(state
+            .task_claims_fit(&[(unknown, TaskClaim::UnknownProducerPeak)])
+            .is_ok());
+        // Two live unknown peaks beside it still serialize.
+        assert!(matches!(
+            state.memory_claims_fit(&[
+                (unknown, TaskClaim::UnknownProducerPeak),
+                (unknown, TaskClaim::UnknownProducerPeak),
+            ]),
+            Err(AdmissionRefusal::InsufficientEvidence)
+        ));
+        assert!(matches!(
+            state.task_claims_fit(&[
+                (unknown, TaskClaim::UnknownProducerPeak),
+                (unknown, TaskClaim::UnknownProducerPeak),
+            ]),
+            Err(AdmissionRefusal::InsufficientEvidence)
+        ));
+    }
+    let snapshot = ledger.snapshot().expect("snapshot");
+    assert_eq!(snapshot.unknown_peak_producers, 0);
+    let mut next = reserve_single(&ledger, FamilyRole::Video, demand(1, 1, 8), Some(unknown))
+        .expect("the next copy is admitted beside an extinct copy");
+    assert_eq!(
+        ledger.snapshot().unwrap().used,
+        charge.checked_add(vector(1, 8)).unwrap()
+    );
+    // ...and that live producer serializes a third one again.
+    assert!(matches!(
+        reserve_single(&ledger, FamilyRole::Audio, demand(1, 1, 8), None),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    ));
+    drop(next.pop());
+    // The live reservation refunds whatever the entry now holds.
+    drop(copy.pop());
+    assert_eq!(ledger.snapshot().unwrap().used, ResourceVector::default());
+}
+
+#[test]
+fn only_a_sole_uncontained_unknown_peak_copy_is_demoted() {
+    let unknown = MemoryClaim::UnknownProducerPeak;
+    let fresh = || {
+        ledger(
+            Metric::Known(100),
+            Metric::Unknown(UnknownReason::InsufficientEvidence),
+        )
+    };
+    let refused = |ledger: &ResourceLedger, binding: ReservationBinding, before: ResourceVector| {
+        let mut state = ledger.inner.lock().unwrap();
+        assert!(!state.demote_extinct_copy(binding));
+        assert_eq!(state.used, before);
+        let entry = &state.entries[&binding.reservation];
+        assert_eq!(entry.resources, before);
+        assert_eq!(entry.memory_claim, unknown);
+    };
+
+    // A trial member keeps full R.
+    let trial = fresh();
+    let held =
+        reserve_single(&trial, FamilyRole::Video, demand(1, 1, 8), Some(unknown)).expect("copy");
+    let binding = held[0].0.custody_binding();
+    trial.inner.lock().unwrap().trial = Some(BTreeSet::from([binding.reservation]));
+    refused(&trial, binding, vector(1, 8));
+    trial.inner.lock().unwrap().trial = None;
+
+    // A fenced or invalid ledger keeps full R.
+    for fence in [true, false] {
+        let fenced = fresh();
+        let held = reserve_single(&fenced, FamilyRole::Video, demand(1, 1, 8), Some(unknown))
+            .expect("copy");
+        let binding = held[0].0.custody_binding();
+        {
+            let mut state = fenced.inner.lock().unwrap();
+            if fence {
+                state.native_overage_fenced = true;
+            } else {
+                state.invalid = true;
+            }
+        }
+        refused(&fenced, binding, vector(1, 8));
+    }
+
+    // The Video role of a real two-role family (the fixed planning pair, the
+    // one admitted shape with a second role) keeps full R.
+    let shared = ledger(Metric::Known(100), Metric::Known(100));
+    let metadata = WorkloadDemand {
+        resources: Metric::Known(ResourceVector {
+            peak_memory_bytes: 4,
+            ..ResourceVector::default()
+        }),
+        limit_epoch: 1,
+        trial: false,
+    };
+    let roles = [
+        FamilyRoleDemand {
+            role: FamilyRole::Video,
+            demand: demand(1, 1, 8),
+            retained: None,
+        },
+        FamilyRoleDemand {
+            role: FamilyRole::Companion,
+            demand: metadata,
+            retained: None,
+        },
+    ];
+    let family = [FamilyDemand {
+        identity: shared.new_family().expect("family identity"),
+        roles: &roles,
+    }];
+    let held = shared
+        .reserve_families_claiming(&family, Some(&[unknown, MemoryClaim::PlanningMetadata]))
+        .expect("two-role family");
+    let video = held
+        .iter()
+        .map(|(reservation, _)| reservation.custody_binding())
+        .find(|binding| {
+            shared.inner.lock().unwrap().entries[&binding.reservation]
+                .family_role
+                .is_some_and(|(_, role)| role == FamilyRole::Video)
+        })
+        .expect("the family's Video role");
+    {
+        let mut state = shared.inner.lock().unwrap();
+        let before = state.used;
+        assert!(!state.demote_extinct_copy(video));
+        assert_eq!(state.used, before);
+        assert_eq!(state.entries[&video.reservation].memory_claim, unknown);
+    }
+
+    // A sole role that is not Video keeps full R.
+    let audio = fresh();
+    let held =
+        reserve_single(&audio, FamilyRole::Audio, demand(1, 1, 8), Some(unknown)).expect("audio");
+    refused(&audio, held[0].0.custody_binding(), vector(1, 8));
+
+    // A binding that names the reservation under another epoch or ledger
+    // is not this entry's binding.
+    let mismatched = fresh();
+    let held = reserve_single(
+        &mismatched,
+        FamilyRole::Video,
+        demand(1, 1, 8),
+        Some(unknown),
+    )
+    .expect("copy");
+    let binding = held[0].0.custody_binding();
+    for other in [
+        ReservationBinding {
+            allocation_epoch: binding.allocation_epoch + 1,
+            ..binding
+        },
+        ReservationBinding {
+            ledger: binding.ledger + 1,
+            ..binding
+        },
+    ] {
+        refused(&mismatched, other, vector(1, 8));
+    }
+
+    // A contained producer (a real contained admission: its enforced leaf
+    // bound and the known claim pair it earns) keeps full R.
+    let contained_ledger = ledger(Metric::Known(100), Metric::Known(100));
+    let held = reserve_contained(&contained_ledger, demand(1, 4, 8), contained(8, 4))
+        .expect("contained copy");
+    let binding = held[0].0.custody_binding();
+    assert!(
+        contained_ledger.inner.lock().unwrap().entries[&binding.reservation]
+            .contained
+            .is_some()
+    );
+    {
+        let mut state = contained_ledger.inner.lock().unwrap();
+        let before = state.used;
+        let claim = state.entries[&binding.reservation].memory_claim;
+        assert!(!state.demote_extinct_copy(binding));
+        assert_eq!(state.used, before);
+        assert_eq!(state.entries[&binding.reservation].memory_claim, claim);
+    }
+
+    // A known bounded producer is not an unknown-peak copy.
+    let known = ledger(Metric::Known(100), Metric::Known(100));
+    let held = reserve_single(&known, FamilyRole::Video, demand(1, 1, 8), None).expect("producer");
+    let binding = held[0].0.custody_binding();
+    {
+        let mut state = known.inner.lock().unwrap();
+        assert!(!state.demote_extinct_copy(binding));
+        assert_eq!(state.used, vector(1, 8));
+    }
+
+    // Two processes is not the one-root rolling-copy shape.
+    let roots = fresh();
+    let two = WorkloadDemand {
+        resources: Metric::Known(ResourceVector {
+            processes: 2,
+            ..vector(1, 8)
+        }),
+        ..demand(1, 1, 8)
+    };
+    let held = reserve_single(&roots, FamilyRole::Video, two, Some(unknown)).expect("two roots");
+    let binding = held[0].0.custody_binding();
+    refused(
+        &roots,
+        binding,
+        ResourceVector {
+            processes: 2,
+            ..vector(1, 8)
+        },
+    );
 }

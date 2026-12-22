@@ -5,12 +5,15 @@
 // differ constantly — a DV disc remux tone-mapped to an SDR H.264 transcode
 // still showed a full-colour "DV P7".
 //
-// Asked live for the badge's capability note; negotiation keeps its existing
-// boot-time answer. CSS dynamic-range describes capability, not whether HDR
-// mode is active or the actual HDMI/display output. A missing query means the
-// browser did not report HDR capability, not an observed SDR rendering path.
+// Use the browser's video presentation capability and retain the general
+// display query for browsers that expose only that answer. The badge and the
+// player share these signals. Neither query observes presented pixels.
 function displayIsHdr(){
-  try{ return !!(window.matchMedia && window.matchMedia("(dynamic-range: high)").matches); }
+  try{
+    return !!(window.matchMedia && (
+      window.matchMedia("(video-dynamic-range: high)").matches ||
+      window.matchMedia("(dynamic-range: high)").matches));
+  }
   catch(e){ return false; }
 }
 // The coarse grade of a source, in the server's own vocabulary, so source and
@@ -42,8 +45,21 @@ function sourceDolbyVisionProfile(f){
   const m=/profile\s*(\d+)/i.exec((f&&f.hdr_format)||"");
   return m?Number(m[1]):null;
 }
-const RANGE_SHORT={dolby_vision:'DV',hdr10:'HDR10',hlg:'HLG',sdr:'SDR'};
-const RANGE_LONG={dolby_vision:'Dolby Vision',hdr10:'HDR10',hlg:'HLG',sdr:'SDR'};
+const RANGE_SHORT={dolby_vision:'DV',hdr10plus:'HDR10+',hdr10:'HDR10',hlg:'HLG',sdr:'SDR'};
+const RANGE_LONG={dolby_vision:'Dolby Vision',hdr10plus:'HDR10+',hdr10:'HDR10',hlg:'HLG',sdr:'SDR'};
+// HDR10+ is an attribute of an "hdr10" delivery, not a grade of its own: the
+// server's `delivered_hdr10plus` sits beside `delivered_dynamic_range` as the
+// Dolby Vision profile does beside "dolby_vision", and says whether the
+// dynamic metadata rides on the HDR10 picture. Anything else is no answer.
+function hdr10PlusAttribute(value){
+  return ['copied','carried','generated','not_carried'].includes(value)?value:null;
+}
+// The grade a label names: "hdr10plus" for an HDR10 delivery that carries it.
+// The grade itself stays "hdr10" everywhere a decision branches on it.
+function hdr10PlusLabelRange(range,attribute){
+  const known=hdr10PlusAttribute(attribute);
+  return range==='hdr10'&&known&&known!=='not_carried'?'hdr10plus':range;
+}
 // The server's reason string already says *why* ("Dolby Vision metadata
 // removed for this device; compatible HDR base kept") — better than anything
 // this file could invent. Only borrow one that is actually about the picture.
@@ -57,14 +73,22 @@ function dynamicRangeReason(){
 // Arrows describe the delivered grade/profile; CSS never supplies a rendered
 // grade. Ordinary browsers expose no observation of the actual display output.
 // Missing delivery keeps the source-only chip rather than inventing a stream.
-function dynamicRangeBadge(f, delivered, displayHdr, deliveredDvProfile){
+function dynamicRangeBadge(f, delivered, displayHdr, deliveredDvProfile, deliveredHdr10Plus){
   f=f||{};
   const chip=hdrChip(f); if(!chip) return null;
-  const source=sourceDynamicRange(f);
+  let source=sourceDynamicRange(f);
   const lit={cls:chip.cls, text:chip.text, base:chip.text, arrow:null, full:chip.full,
     aria:chip.full||chip.text, panel:RANGE_LONG[source]||chip.text,
     off:false, source, rendered:null};
   if(!delivered) return lit;
+  // With an answer about HDR10+, compare HDR10+ to HDR10+: a copied title is
+  // unchanged, and one whose re-encode dropped the metadata is not. Without
+  // one, both sides stay the coarse grade they always were.
+  const hdr10plus=hdr10PlusAttribute(deliveredHdr10Plus);
+  if(hdr10plus){
+    if(f.hdr_format==='HDR10+'&&source==='hdr10') source='hdr10plus';
+    delivered=hdr10PlusLabelRange(delivered,hdr10plus);
+  }
   const capability=displayHdr?"browser reports HDR capability":"browser has not reported HDR capability";
   const output="display output unverified";
   const grade=RANGE_LONG[delivered]||String(delivered).toUpperCase();
@@ -87,7 +111,8 @@ function dynamicRangeBadge(f, delivered, displayHdr, deliveredDvProfile){
   // A server delivery change can explain a conversion; a CSS answer cannot.
   const note=dynamicRangeReason()||(delivered==='sdr'
     ?`tone-mapped from ${RANGE_LONG[source]||'the source grade'}`
-    :source==='dolby_vision'?"Dolby Vision removed for this browser":null);
+    :source==='dolby_vision'?"Dolby Vision removed for this browser"
+    :source==='hdr10plus'?"HDR10+ dynamic metadata not carried":null);
   const arrow=RANGE_SHORT[delivered]||String(delivered).toUpperCase();
   return {...lit,text:`${chip.text} → ${arrow}`,arrow,
     full:`${chip.full||chip.text} — ${evidence}${note?` (${note})`:""}`,
@@ -125,13 +150,15 @@ function effectiveProcessingDetail(report){
   const metadata=report.applied_operations.map(op=>names[op]).filter(Boolean).join(', ');
   return `${report.sdr_processed?`Dolby Vision–processed SDR (BT.709 gamma 2.4, ${report.applied_operations.includes('CreativeTrimApplication')?'creative trims applied':report.creative_trims_partial===true?'creative trims on some shots':'L1 only'})`:'Dolby Vision–enhanced HDR10'} · FEL used: ${report.fel_contributed?'yes':'no'}${metadata?` · Applied: ${metadata}`:''}`;
 }
-function clearEffectiveProcessing(p,preparedActionId=null){
+function clearEffectiveProcessing(p,keepEnhancementStatus=false){
   if(!p) return;
-  const keepStatus=preparedActionId!=null&&p.enhancementStatus?.actionId===preparedActionId;
-  const changed=!!p.effectiveProcessing||!!p.processingSkip||(!keepStatus&&!!p.enhancementStatus);
+  const changed=!!p.effectiveProcessing||!!p.processingSkip||(!keepEnhancementStatus&&!!p.enhancementStatus);
   p.effectiveProcessing=null;
   p.processingSkip=null;
-  if(!keepStatus) p.enhancementStatus=null;
+  if(!keepEnhancementStatus){
+    p.enhancementStatus=null;
+    p.enhancementStatusIntent=null;
+  }
   if(changed&&typeof PLAYER!=='undefined'&&p===PLAYER&&typeof renderPlayerInfo==='function') renderPlayerInfo();
 }
 // The Dolby Vision enhancement the server says this session's picture carries
@@ -174,24 +201,65 @@ function enhancementStatusFromWire(raw,generation){
   const blocking=raw.blocking&&["job","slot_trial","awaiting_first_frame"].includes(raw.blocking.type)?raw.blocking:null;
   return {stage:raw.stage,reason:raw.reason||null,reason_code:raw.reason_code||null,blocking};
 }
-function updateEnhancementStatus(previous,wire,skip,generation,processing){
-  if(processing) return null;
-  if(skip) return {stage:"declined",reason:skip.reason};
-  const status=enhancementStatusFromWire(wire,generation);
-  if(status?.stage==="declined") return status;
-  // The prepared handoff owns its stage until it settles or the attached
-  // successor reports processing. The old session may still report its trial.
-  if(previous?.stage==="switching") return previous;
-  // Staging can complete between the owner's action and status reads. An
-  // omitted status says nothing about the result of a known upgrade.
+function nextEnhancementStatus(previous,status,processing,expectsFel,acceptedReply=false){
+  if(processing&&(!expectsFel||processing.fel_contributed===true)) return null;
+  // A successful reply can retire a wait that never reached preparation.
+  // Preparing can span publication and the later presentation receipt.
+  if(acceptedReply&&!status&&(previous?.stage==="first_frame"||previous?.stage==="qualifying")) return null;
+  // A server preparation update can arrive after this browser refused the
+  // same handoff. A newly accepted offer sets its own status directly.
+  if(previous?.stage==="declined"&&previous.client_decline&&status?.stage!=="declined") return previous;
   return status||previous||null;
 }
-const ENHANCEMENT_STAGE_WORDS={first_frame:"starting",qualifying:"qualifying",preparing:"preparing",
-  switching:"switching",declined:"declined"};
+function preparedEnhancementPending(enhancement){
+  return !!enhancement&&(enhancement.requires_effective_processing||enhancement.active.includes("FEL"));
+}
+function setPlayerEnhancementStatus(p,status){
+  p.enhancementStatus=status;
+  p.enhancementStatusIntent=status?(p.controlIntentGeneration||0):null;
+  if(typeof PLAYER!=="undefined"&&p===PLAYER&&typeof renderPlayerInfo==="function") renderPlayerInfo();
+}
+const PREPARED_ENHANCEMENT_FAILURES={
+  attach_failed:"The browser could not attach the enhanced stream.",
+  playlist_parse_error:"The browser could not read the enhanced stream’s playlist.",
+  manifest_error:"The browser could not load the enhanced stream’s playlist.",
+  network_error:"The browser could not load part of the enhanced stream.",
+  decode_error:"The browser could not decode the enhanced stream.",
+  media_error:"The browser could not process the enhanced media.",
+  unsupported_source:"The browser could not play the enhanced stream’s format.",
+  stream_error:"The browser reported a playback error in the enhanced stream.",
+  incumbent_pressure:"The original stream was running low on buffered video during the switch.",
+  route_changed:"The prepared stream’s tracks or playback route changed during the switch.",
+  successor_lag:"The enhanced picture could not catch up to the original picture.",
+  intent_changed:"Playback changed before the enhanced picture could switch in.",
+  alignment_buffer:"The enhanced stream did not have enough video buffered at the switch position.",
+  alignment_seek:"The enhanced stream could not seek to the switch position in time.",
+  alignment_drift:"The enhanced picture did not line up with the original picture in time.",
+  alignment_hold:"The enhanced stream could not stay ready at the switch position.",
+  resume_failed:"The browser could not resume the enhanced stream during the switch.",
+  playback_rate_failed:"The browser could not play the enhanced stream at your current playback speed.",
+  proof_unavailable:"The browser could not verify a decoded frame from the enhanced stream.",
+  frame_misaligned:"The browser could not verify that the original and enhanced frames lined up.",
+  quality_proof_expired:"The playback quality check expired before the switch.",
+  frame_timeout:"The browser could not verify an aligned enhanced frame before the switch deadline.",
+  first_frame_timeout:"The enhanced stream did not display a frame after the switch.",
+};
+function declinePreparedEnhancement(p,state,code,driftMs){
+  if(!state.enhancementStatus||state.enhancementIntent!==(p.controlIntentGeneration||0)) return;
+  let reason=Object.hasOwn(PREPARED_ENHANCEMENT_FAILURES,code)
+    ?PREPARED_ENHANCEMENT_FAILURES[code]:"The browser could not verify the enhanced stream during the switch.";
+  if(code==="alignment_drift"&&Number.isSafeInteger(driftMs)&&driftMs!==0){
+    const direction=driftMs<0?"behind":"ahead of";
+    reason=`At the switch, the enhanced picture was ${Math.abs(driftMs)} ms ${direction} the original picture.`;
+  }
+  setPlayerEnhancementStatus(p,{stage:"declined",reason_code:code||null,client_decline:true,
+    reason:`${reason} Playback continued on the original picture.`});
+}
+const ENHANCEMENT_STAGE_WORDS={first_frame:"starting",qualifying:"qualifying",preparing:"preparing"};
 // One step per stage of the timeline, in the order the server moves through
 // them; the active step follows from `effective_processing`.
 function enhancementStagesHtml(status){
-  const order=["first_frame","qualifying","preparing","switching","active"];
+  const order=["first_frame","qualifying","preparing","active"];
   const at=order.indexOf(status.stage);
   const job=status.blocking?.type==="job"?status.blocking:null;
   const steps=[
@@ -199,22 +267,23 @@ function enhancementStagesHtml(status){
     ["qualifying","Qualifying",job?"Waiting for the title scan":"Checks the title’s measurement",
       job?.job_id?`<a class="r" href="#/enhancement-work/${encodeURIComponent(job.job_id)}">View job</a>`:""],
     ["preparing","Preparing",status.blocking?.type==="slot_trial"?"A short trial in a processing slot, not a job":"A short trial in a processing slot",""],
-    ["switching","Switching","Waiting for the enhanced stream to take over",""],
-    ["active","Active","The enhanced picture is playing",""]];
+    ["active","Active","Switches at a segment boundary",""]];
   return `<ol class="stages">${steps.map(([id,label,detail,link],i)=>
     `<li class="stg ${i<at?"done":i===at?"current":"todo"}"><span class="m" aria-hidden="true"></span><span>${esc(label)}<span class="d">${esc(detail)}</span></span>${link}</li>`).join("")}</ol>`;
 }
-// The pending or declined upgrade. Once active, the playback badges carry
-// the result for the current stream.
+// Pending and declined upgrades share a chip. An active picture has its
+// own processing badges.
 let ENHANCEMENT_STAGES_OPEN=false;
 function playerEnhancementChip(p){
   const status=p&&p.enhancementStatus;
+  if(status?.stage==="declined"){
+    const reason=status.reason||"The current picture will continue without this enhancement.";
+    return `<details class="enh-stages"${ENHANCEMENT_STAGES_OPEN?" open":""} ontoggle="ENHANCEMENT_STAGES_OPEN=this.open"><summary class="vbadge enh" aria-label="Enhancement declined; show reason">Enhancement · declined</summary><div class="enh-pop"><p class="enh-reason">${esc(reason)}</p></div></details>`;
+  }
   const word=status&&ENHANCEMENT_STAGE_WORDS[status.stage];
   if(!word) return "";
-  const declined=status.stage==="declined";
-  const detail=declined?`<p class="enh-reason">${esc(status.reason||"The ordinary stream is still playing.")}</p>`
-    :enhancementStagesHtml(status)+(status.reason?`<p class="enh-reason">${esc(status.reason)}</p>`:"");
-  return `<details class="enh-stages"${ENHANCEMENT_STAGES_OPEN?" open":""} ontoggle="ENHANCEMENT_STAGES_OPEN=this.open"><summary class="vbadge enh${declined?"":" pending"}" aria-label="Enhancement ${esc(word)}; show details">${declined?"":'<span class="enh-ring" aria-hidden="true"></span>'}Enhancement · ${esc(word)}</summary><div class="enh-pop">${detail}</div></details>`;
+  return `<details class="enh-stages"${ENHANCEMENT_STAGES_OPEN?" open":""} ontoggle="ENHANCEMENT_STAGES_OPEN=this.open"><summary class="vbadge enh pending" aria-label="Enhancement ${esc(word)}; show its stages"><span class="enh-ring" aria-hidden="true"></span>Enhancement · ${esc(word)}</summary><div class="enh-pop">${
+    enhancementStagesHtml(status)}${status.reason?`<p class="enh-reason">${esc(status.reason)}</p>`:""}</div></details>`;
 }
 function enhancementWithProcessingSkip(enhancement,raw,generation){
   const skip=processingSkipFromWire(raw,generation);
@@ -324,6 +393,16 @@ function playerDvRows(p){
       dvSubRows('display_target',[target.reported_peak_text,target.mapped_for_text,target.title_peak_text])):null
   };
 }
+// The Playback info `HDR10+ metadata` row, written by the server for a title
+// the scan found HDR10+ (docs/API.md): what the delivered stream carries, and
+// what the display does with it. Same refusal rule as the Dolby Vision rows.
+function playerHdr10PlusRow(p){
+  const rows=p?.hdr10plus;
+  if(!rows||typeof rows!=='object') return null;
+  const delivered=dvRowText(rows.delivered?.text);
+  const note=dvSubRows('hdr10plus_metadata',[rows.delivered?.text,rows.for_display?.text]);
+  return delivered&&note?{value:delivered,note}:null;
+}
 function enhancementPills(enhancement){
   if(!enhancement||!enhancement.active.length) return '';
   return enhancement.active.map(badge=>{
@@ -335,7 +414,8 @@ function enhancementPills(enhancement){
 function playerRangeBadge(f){
   const stream=typeof statsStreamFormat==="function"?statsStreamFormat(PLAYER):null;
   const delivered=stream?.dynamic_range||PLAYER.deliveredRange;
-  const badge=dynamicRangeBadge(f, delivered, displayIsHdr(), PLAYER.deliveredDvProfile);
+  const badge=dynamicRangeBadge(f, delivered, displayIsHdr(), PLAYER.deliveredDvProfile,
+    PLAYER.deliveredHdr10Plus);
   const generation=PLAYER.controlReporter?.bootstrap?.generation;
   const report=effectiveHdrProcessing(PLAYER.effectiveProcessing,generation,delivered);
   if(!report||report.profile81_reconstructed===true) return badge;
@@ -380,11 +460,17 @@ function playbackAudioChip(a){
 }
 // Session telemetry proves ordinary HDR-to-SDR mapping; a current execution
 // report also proves Dolby display-target mapping, including HDR-to-HDR.
+// `tone_mapped` is the session's own word on every pipeline (VA-API, QSV and
+// libplacebo expose no peak); a server too old to send it is read from the
+// peak it does send.
 function playerToneMapping(p){
   if(!p) return false;
   const h=p.health;
-  if(p.sessionId&&h?.id===p.sessionId&&Number.isFinite(h.tone_map_peak_nits)
-    &&h.tone_map_peak_nits>0&&['cll','mdcv','default'].includes(h.tone_map_peak_source)) return true;
+  if(p.sessionId&&h?.id===p.sessionId){
+    if(typeof h.tone_mapped==='boolean'){ if(h.tone_mapped) return true; }
+    else if(Number.isFinite(h.tone_map_peak_nits)&&h.tone_map_peak_nits>0
+      &&['cll','mdcv','default'].includes(h.tone_map_peak_source)) return true;
+  }
   const report=playerEffectiveProcessing(p);
   // A Dolby Vision carrier is never display targeted: every report names the
   // reconstruction's own TargetMapping, and the display maps the picture.

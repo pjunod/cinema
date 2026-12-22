@@ -179,6 +179,8 @@ pub(crate) fn prepare(query: &JellyfinCatalogQuery) -> Result<(String, String), 
     Ok((sql, args))
 }
 
+// In required, CROSS JOIN keeps the bounded page outermost so both ancestor
+// branches seek rowids instead of scanning catalogue items to probe the page.
 pub(crate) const CATALOG_PAGE_SQL: &str = r#"
 WITH RECURSIVE
 scope AS (
@@ -240,8 +242,8 @@ scope AS (
 ), page_sources AS (
  SELECT f.* FROM files f JOIN page p ON p.id=f.item_id ORDER BY f.item_id,f.id LIMIT 5001
 ), required(kind,id) AS (
- SELECT 'item',id FROM page UNION SELECT 'item',a.id FROM page p JOIN items a ON a.id=p.parent_id AND a.library_id=p.library_id AND a.kind IN ('movie','show','season','episode')
- UNION SELECT 'item',g.id FROM page p JOIN items a ON p.parent_id=a.id AND a.library_id=p.library_id AND a.kind IN ('movie','show','season','episode') JOIN items g ON g.id=a.parent_id AND g.library_id=p.library_id AND g.kind IN ('movie','show','season','episode')
+ SELECT 'item',id FROM page UNION SELECT 'item',a.id FROM page p CROSS JOIN items a ON a.id=p.parent_id AND a.library_id=p.library_id AND a.kind IN ('movie','show','season','episode')
+ UNION SELECT 'item',g.id FROM page p CROSS JOIN items a ON p.parent_id=a.id AND a.library_id=p.library_id AND a.kind IN ('movie','show','season','episode') CROSS JOIN items g ON g.id=a.parent_id AND g.library_id=p.library_id AND g.kind IN ('movie','show','season','episode')
  UNION SELECT 'library',library_id FROM page UNION SELECT 'file',id FROM page_sources
 ), missing AS (
  SELECT r.kind,r.id FROM required r WHERE NOT EXISTS(SELECT 1 FROM jellyfin_entity_ids map
@@ -306,3 +308,67 @@ WITH input AS (SELECT $1 AS wire,$2 AS backdrop), candidate AS (
 SELECT json_object('wire_id',wire_id,'filename',filename,'generation',generation) AS result_json
 FROM candidate WHERE filename IS NOT NULL AND generation IS NOT NULL
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::{prepare, JellyfinCatalogMode, JellyfinCatalogQuery, JellyfinCatalogSort};
+    use crate::store::sqlite::SqliteStore;
+    use rusqlite::Connection;
+
+    #[test]
+    fn catalogue_page_seeks_required_ancestors_by_rowid() {
+        let conn = Connection::open_in_memory().expect("sqlite catalogue");
+        SqliteStore::migrate(&conn).expect("full standalone catalogue schema");
+        // Model a populated item index without seeding an entire library.
+        conn.execute_batch(
+            "ANALYZE;
+             INSERT INTO sqlite_stat1(tbl,idx,stat)
+             VALUES ('items','sharing_catalogue_children_order','10000 500 25 1 1');
+             ANALYZE sqlite_schema;",
+        )
+        .expect("catalogue planner statistics");
+        let (sql, args) = prepare(&JellyfinCatalogQuery {
+            mode: JellyfinCatalogMode::NextUp,
+            today: None,
+            user_wire: "1".repeat(32),
+            token_hash: "2".repeat(64),
+            parent_wire: None,
+            item_wire: None,
+            recursive: true,
+            start: 0,
+            limit: 500,
+            kinds: vec![],
+            search: None,
+            sorts: vec![JellyfinCatalogSort::SortName],
+            descending: false,
+        })
+        .expect("catalogue query");
+        let mut plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("plan complete catalogue query");
+        let details = plan
+            .query_map([args], |row| row.get::<_, String>(3))
+            .expect("query plan rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("query plan details");
+        let ancestor_seeks = |alias| {
+            let rowid_seek = format!("SEARCH {alias} USING INTEGER PRIMARY KEY");
+            details
+                .iter()
+                .filter(|detail| detail.starts_with(&rowid_seek) && !detail.contains("LEFT-JOIN"))
+                .count()
+        };
+        assert_eq!(ancestor_seeks("a"), 2, "{details:#?}");
+        assert_eq!(ancestor_seeks("g"), 1, "{details:#?}");
+        assert!(
+            details.iter().all(|detail| {
+                let mut words = detail.split_whitespace();
+                !matches!(
+                    (words.next(), words.next()),
+                    (Some("SCAN"), Some("a" | "g"))
+                )
+            }),
+            "{details:#?}"
+        );
+    }
+}

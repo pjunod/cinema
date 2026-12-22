@@ -232,11 +232,15 @@ impl State {
             return Err(AdmissionRefusal::InvalidBundle);
         }
         // Installation must itself preserve the unknown-cohort invariant.
-        // A direct-I/O producer can have zero OS roots and still counts here.
+        // A processless known role (a direct read) has no native peak and
+        // does not count; its bytes are still charged in `used`.
         if self
             .entries
             .values()
-            .filter(|entry| entry.memory_claim.is_active_producer())
+            .filter(|entry| {
+                entry.memory_claim.is_active_producer()
+                    && !super::processless_known(entry.memory_claim, entry.task_claim)
+            })
             .count()
             > 1
         {

@@ -5,6 +5,7 @@ all-path impact manifest supplements method/local-fixture fingerprints for
 changed imported implementation. Unknown applicability stops before bodies.
 """
 from validation import main_unit_receipts as main
+from validation import mirror_guard
 from validation import promotion_unit_retention as retention
 from validation import python_unit_receipts as r
 from validation import nextest_shard_continuation as nextest
@@ -173,7 +174,8 @@ def prepare(api, record, binding, candidate, repository, *, inventories=None):
     r.require(set(record['changes']) == changed, 'Every changed Python input needs reviewed classification')
     invalidated = set()
     for path, witness in record['changes'].items():
-        r.require(path in nextest.TEST_INPUTS or path in nextest.RUNTIME_INPUTS or path in retention.PROTOCOL_PATHS,
+        policy_path = mirror_guard.workflow_path(path, forgejo_layout=False)
+        r.require(path in nextest.TEST_INPUTS or path in nextest.RUNTIME_INPUTS or policy_path in retention.PROTOCOL_PATHS,
                   'Unreviewed Python implementation input')
         r.require(set(witness) == {'before', 'after', 'affected', 'reason'}
                   and isinstance(witness['reason'], str) and witness['reason'].strip(),
@@ -182,10 +184,10 @@ def prepare(api, record, binding, candidate, repository, *, inventories=None):
         r.require(witness['before'] == (retention.digest(before) if before is not None else None)
                   and witness['after'] == (retention.digest(after) if after is not None else None),
                   'Python source impact hashes differ')
-        if path.startswith('.github/'):
+        if path.startswith(('.github/', '.forgejo/')):
             r.require(before is not None and after is not None
-                      and ((path == '.github/workflows/ci.yml' and source_gate_workflow_compatible(before, after))
-                           or (path == '.github/workflows/main-fast-lane.yml'
+                      and ((policy_path == '.github/workflows/ci.yml' and source_gate_workflow_compatible(before, after))
+                           or (policy_path == '.github/workflows/main-fast-lane.yml'
                                and nextest.projected_main_workflow(before) == nextest.projected_main_workflow(after))),
                       'Protected Python CI workflow changed')
         affected = witness['affected']

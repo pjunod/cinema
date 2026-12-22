@@ -4,7 +4,7 @@ use super::*;
 
 #[tokio::test]
 async fn actual_preparation_stale_epoch_refusal_precedes_all_new_reservations() {
-    let root = tempfile::tempdir().expect("fixture");
+    let root = crate::test_tempdir().expect("fixture");
     let runtime = runtime(root.path());
     runtime
         .update_capacity(2, Metric::Known(vector(100)))
@@ -30,7 +30,7 @@ async fn actual_preparation_stale_epoch_refusal_precedes_all_new_reservations() 
 
 #[tokio::test]
 async fn actual_capacity_refusal_leaves_no_new_reservation_or_prepare_owner() {
-    let root = tempfile::tempdir().expect("fixture");
+    let root = crate::test_tempdir().expect("fixture");
     let runtime = runtime(root.path());
     runtime
         .update_capacity(2, Metric::Known(vector(1)))
@@ -72,7 +72,7 @@ async fn actual_capacity_refusal_leaves_no_new_reservation_or_prepare_owner() {
 
 #[tokio::test]
 async fn actual_preparation_draining_refusal_has_explicit_pre_reservation_provenance() {
-    let root = tempfile::tempdir().expect("fixture");
+    let root = crate::test_tempdir().expect("fixture");
     let runtime = runtime(root.path());
     runtime.begin_drain().unwrap();
     let error = FiniteVodError::from(
