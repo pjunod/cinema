@@ -291,15 +291,14 @@ Policy, each rule with its reason:
   per attach — the receiver that accepted E-AC-3 is now a TV speaker that
   does not, and the server can re-plan.
 - `untunneledRetryAvailable` with `InitFailed` / `WriteFailed` →
-  `UntunneledRetry` (added 2026-12-20): the track failed while its selection
+  `UntunneledRetry`: the track failed while its selection
   was running tunnelled (requested, and Media3's own rule met: one sound and
   one picture renderer that both support it) and no tunnelled playhead has
   moved in this playback for that kind of sound (decoded, or passthrough). A
   request alone is not blamed. The selector's tunnelling is turned off
-  and the same media reopens at the same position, before any transcode. On a
-  Ugoos AM9 Pro the tunnelled output cannot open or clock sound the app
-  decodes, plays it untunnelled, and tunnels passthrough; a transcode would
-  replace sound the device can play. The retry turns tunnelling off, so the
+  and the same media reopens at the same position, before any transcode. The
+  AM9 Pro plays decoded sound only untunnelled; a transcode would replace
+  sound it can play. The retry turns tunnelling off, so the
   failure that follows it takes the rest of this ladder. `TunnelingRecovery`
   (`player/TunnelingRecovery.kt`) holds the rules:
   - The other form of the fault is a tunnelled track that opened and whose
@@ -317,8 +316,8 @@ Policy, each rule with its reason:
     attempt begun since (`openStillFailing`), is handed to this same ladder
     as `ERROR_CODE_AUDIO_TRACK_INIT_FAILED`, tunnelled or not. A playback
     Media3 does fail ends that wait first (`playbackFailed`).
-  - `forwardingSinkListener` forwards all twelve sink notices; a Kotlin
-    `by` delegation drops Java default methods.
+  - `forwardingSinkListener` forwards every sink notice; `by` delegation
+    drops Java default methods.
   - A refusal lasts for the playback and is proved only when the untunnelled
     reopen itself moves the playhead. Any other playback attempt in between
     (`beginPlaybackAttempt`: a stall reopen, a lower rung, a seek, a
