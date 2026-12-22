@@ -83,7 +83,7 @@
         "table": "proposal \u00a74.1 queue protocol trait",
         "scope": "item",
         "item": "trait BackgroundJobStore",
-        "item_sha256": "3f1f3cb5a7891c7a82764705fc543ac0fc4ccb1d886f390f9a26f3a577f7f37b"
+        "item_sha256": "c1ec1f4e9ea845fe3eacf1a0238b541af808a5ecc05621c48b3879fdceadb41d"
       },
       {
         "anchor": "pub struct JobToken {",
@@ -99,7 +99,7 @@
         "table": "proposal \u00a74.1 shared queue adapter",
         "scope": "item",
         "item": "impl<T: QueueSql> BackgroundJobStore for T",
-        "item_sha256": "72a9908b8ae95315869b03a7fe05c849296acd227573cdf807d5af729c3fd0c7"
+        "item_sha256": "6cef390d38d906d88b1673c08c0678b797ed0bf56da5bde4cad0f5f7359324bd"
       },
       {
         "anchor": "            || self.now_ms.saturating_sub(self.dispatched_at_ms) >= CLAIM_RESOLUTION_WINDOW_MS",
@@ -1803,7 +1803,7 @@
         "table": "Family dispatch: enqueue uses the lifecycle envelope",
         "scope": "item",
         "item": "const ENQUEUE_SQL",
-        "item_sha256": "3c8a0478788f4f431334963e9f92eba397f0eafa42325b51cdda2fac913a5edc"
+        "item_sha256": "97c1a750a57bd4ca47e0b6ac027942a592b80dad980326cf6f63411be4a9befd"
       },
       {
         "anchor": "CREATE TRIGGER job_dispatch_background_job_enqueue_command\n",
