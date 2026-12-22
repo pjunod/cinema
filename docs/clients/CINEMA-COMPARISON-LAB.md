@@ -84,8 +84,8 @@ a device result.
 
 | Asked for | On `main` | Still missing |
 | --- | --- | --- |
-| One status sentence, and a correction | The Linux setup guide gives a correction for each failed check. | No client turns its playback readings into a finding such as “Frames keep dropping during playback.” The agreed Playback Info design does not include one. |
-| Sustained drops | Dropped and total frames on web and Android. Separate decoder and output drops on Linux. The web recorder keeps a window around each increase. | Apple shows no count in Playback Info, although its diagnostic report already records the one in AVPlayer's access log. The totals are cumulative and no client judges whether drops are sustained. |
+| One status sentence, and a correction | The Linux setup guide gives a correction for each failed check. | No client turns its playback readings into a finding such as “Frames keep dropping during playback.” The agreed Playback Info design does not mention one, so it needs a small addition to that design. |
+| Sustained drops | Dropped and total frames on web and Android. Separate decoder and output drops on Linux. The web recorder keeps a window around each increase. | Apple shows no count in Playback Info, although its diagnostic report already records the one in AVPlayer's access log. Apple and Android already detect sustained drops to steer automatic quality, but never tell the viewer. |
 | Queues | Device buffer, server-ready media and transfer rate are separate readings. | — |
 | Renderer and signal | Linux reports the renderer, decoder and output target. | The other clients do not report a renderer. No client measures the transmitted signal. |
 | Metadata actually used | Dolby Vision metadata lists what is in the file, what Cinema applied and what is left for the display. | What the display does with the remainder is not observable from a client. |
