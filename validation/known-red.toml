@@ -32,11 +32,11 @@ requires = "Linux disposable CGNAT namespace; PLURX_SHARING_FIXTURE_IP"
 command = "PLURX_SHARING_FIXTURE_IP=100.127.89.2 cargo test --locked -p plurxd-http --lib http::shared_receiver_fixture::sharing_receiver_real_pinned_source_encoded_and_native_lanes_through_b -- --ignored --exact --nocapture"
 
 [[fixtures]]
-test = "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_caption_busy_preserves_same_native_session"
+test = "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_caption_reuses_session_admission"
 owner = "sharing"
-reason = "Pinned B and Source voters must exercise real Native-caption 429 and 422 responses and recover the same session; this operator fixture requires an isolated Linux CGNAT namespace."
+reason = "Pinned B and Source voters verify a caption-only 422 and a first uncached native caption served by the existing session at zero new software capacity; this fixture requires an isolated Linux CGNAT namespace."
 requires = "Linux disposable CGNAT namespace with 100.127.89.2 assigned; PLURX_SHARING_FIXTURE_IP"
-command = "PLURX_SHARING_FIXTURE_IP=100.127.89.2 cargo test --locked -p plurxd-http --lib http::shared_receiver_fixture::sharing_receiver_real_pinned_caption_busy_preserves_same_native_session -- --ignored --exact --nocapture"
+command = "PLURX_SHARING_FIXTURE_IP=100.127.89.2 cargo test --locked -p plurxd-http --lib http::shared_receiver_fixture::sharing_receiver_real_pinned_caption_reuses_session_admission -- --ignored --exact --nocapture"
 
 [[fixtures]]
 test = "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_and_logs_one_stage"

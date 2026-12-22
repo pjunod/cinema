@@ -519,7 +519,7 @@ async fn sharing_receiver_real_pinned_source_encoded_and_native_lanes_through_b(
 
 #[tokio::test]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
-async fn sharing_receiver_real_pinned_caption_busy_preserves_same_native_session() {
+async fn sharing_receiver_real_pinned_caption_reuses_session_admission() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
         .expect("explicit disposable CGNAT namespace")
         .parse()
@@ -538,7 +538,7 @@ async fn sharing_receiver_real_pinned_caption_busy_preserves_same_native_session
         )),
     )
     .await
-    .expect("bounded real native caption busy and recovery fixture");
+    .expect("bounded real native caption admission fixture");
 }
 
 /// The current-rendition control selection a client derives from its own
@@ -589,7 +589,7 @@ async fn actual_pinned_playback(
     h2: bool,
     mode: SourceFixtureMode,
     endpoint_failure: Option<bool>,
-    exercise_caption_busy: bool,
+    check_caption_admission: bool,
     fixture_body_budget: tokio::sync::OwnedSemaphorePermit,
 ) {
     use axum::http::StatusCode;
@@ -975,7 +975,7 @@ async fn actual_pinned_playback(
         4
     );
     let prefix = format!("/api/v1/hls/{session}/");
-    if exercise_caption_busy {
+    if check_caption_admission {
         use plurx_core::store::keys::SW_POOL_THREADS;
         use std::sync::atomic::Ordering;
         // A permanent caption-only refusal must leave the movie live too.
@@ -1022,8 +1022,8 @@ async fn actual_pinned_playback(
             "video remains live after caption track refusal"
         );
         assert!(bytes.windows(4).any(|part| part == b"ftyp"));
-        // Ordinary policy now refuses the first actual caption window's CPU
-        // admission; no status/control request has warmed that window.
+        // Exhaust new software admission before the first caption request.
+        // The uncached window borrows the already-admitted session's slot.
         let previous = fixture
             .source
             .state
@@ -1042,7 +1042,7 @@ async fn actual_pinned_playback(
             .await
             .expect("temporarily disable Source software admission");
         let caption_path = format!("{prefix}subs/0/seg00000.vtt");
-        let (busy, headers, bytes) = b_request(
+        let (status, _, bytes) = b_request(
             b_address,
             h2,
             "GET",
@@ -1051,27 +1051,16 @@ async fn actual_pinned_playback(
             Vec::new(),
         )
         .await;
-        assert_eq!(
-            busy,
-            StatusCode::TOO_MANY_REQUESTS,
-            "actual Source caption admission must remain retryable through B: {}",
-            String::from_utf8_lossy(&bytes)
-        );
-        assert_eq!(
-            source_resource_status.load(Ordering::Relaxed),
-            429,
-            "the actual pinned Source resource route refused admission"
-        );
-        assert_eq!(headers["retry-after"], "1");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).expect("local typed retry")["code"],
-            "sharing_resource_busy"
-        );
+        assert_eq!(status, StatusCode::OK, "caption uses the admitted session");
+        assert_eq!(source_resource_status.load(Ordering::Relaxed), 200);
+        assert!(std::str::from_utf8(&bytes)
+            .expect("actual native VTT")
+            .contains("Actual HTTP Source caption"));
         assert_eq!(source_starts.load(Ordering::Relaxed), 1);
         assert_eq!(
             source_ends.load(Ordering::Relaxed),
             0,
-            "one busy caption window must not retire the movie"
+            "serving a caption window must not retire the movie"
         );
         assert_eq!(fixture.source.active_source_sessions().await, 1);
         let (video, _, bytes) = b_request(
@@ -1086,7 +1075,7 @@ async fn actual_pinned_playback(
         assert_eq!(
             video,
             StatusCode::OK,
-            "video remains live while caption admission is busy"
+            "video remains live at zero new software capacity"
         );
         assert!(bytes.windows(4).any(|part| part == b"ftyp"));
         fixture
@@ -1108,7 +1097,7 @@ async fn actual_pinned_playback(
         assert_eq!(
             ready,
             StatusCode::OK,
-            "same caption window resumes on the same published session"
+            "same caption window remains available on the same published session"
         );
         assert_eq!(source_resource_status.load(Ordering::Relaxed), 200);
         assert!(std::str::from_utf8(&bytes)
@@ -1117,7 +1106,7 @@ async fn actual_pinned_playback(
         assert_eq!(
             source_starts.load(Ordering::Relaxed),
             1,
-            "caption recovery must not Start another movie"
+            "caption requests must not Start another movie"
         );
         assert_eq!(
             source_ends.load(Ordering::Relaxed),
@@ -2726,7 +2715,7 @@ async fn actual_pinned_direct(
         b_raw_request(b_address, h2, "GET", &body_url, &[], Vec::new()).await
     });
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !gate.entered.load(Ordering::SeqCst) {
+        while !gate.entered() {
             tokio::task::yield_now().await;
         }
     })

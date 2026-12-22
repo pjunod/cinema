@@ -1,5 +1,8 @@
 //! Closed shared playback control refusal and retry-hint wire.
 
+/// The peer envelope around the Source’s four-second owned control exchange.
+pub const SOURCE_CONTROL_PEER_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SharedControlRefusalCode {

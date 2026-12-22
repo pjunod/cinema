@@ -228,7 +228,7 @@ async fn peer_guard(
             Duration::from_secs(30)
         }
         Some("/sharing/v1/items/{item}/files/{file}/sessions/{request}/control") => {
-            Duration::from_secs(5)
+            crate::sharing::control_wire::SOURCE_CONTROL_PEER_BUDGET
         }
         _ => Duration::from_secs(3),
     };

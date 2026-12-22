@@ -2152,7 +2152,7 @@ impl PeerConnection {
                 session,
                 "control",
                 body,
-                Duration::from_millis(3_500),
+                crate::sharing::control_wire::SOURCE_CONTROL_PEER_BUDGET,
             )
             .await?;
         SourceControlReceipt::parse(&bytes, session, known, control)

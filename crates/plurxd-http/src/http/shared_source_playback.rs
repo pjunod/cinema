@@ -4447,10 +4447,12 @@ async fn build_real_source_start_fixture_with_custody(
             .copy_observation_dir = Some(directory.path().join("copy-ranges").join("observations"));
     }
     let manager = manager.with_dv_strippable(strips);
-    // An encoded recipe runs through the node runtime the daemon's manager
-    // holds, with the regenerable layout the daemon configures.
+    // An encoded successor can follow an initially copied rendition. Carry
+    // the fixture's custody into the manager before either rendition starts.
     #[cfg(target_os = "linux")]
-    let manager = match state.resource_runtime.as_ref().filter(|_| encoded) {
+    let has_resource_runtime = state.resource_runtime.is_some();
+    #[cfg(target_os = "linux")]
+    let manager = match state.resource_runtime.as_ref() {
         Some(runtime) => manager.with_cache_layout(
             directory.path().join("cache"),
             directory.path().join("runtime"),
@@ -4464,16 +4466,19 @@ async fn build_real_source_start_fixture_with_custody(
         ),
         None => manager,
     };
-    let manager =
-        if matches!(mode, SourceFixtureMode::NativeHdr10Copy) || dolby_vision_copy || range_copy {
-            manager.with_cache(
-                directory.path().join("cache"),
-                "fixture".into(),
-                state.node_id.clone(),
-            )
-        } else {
-            manager
-        };
+    let needs_copy_cache =
+        matches!(mode, SourceFixtureMode::NativeHdr10Copy) || dolby_vision_copy || range_copy;
+    #[cfg(target_os = "linux")]
+    let needs_copy_cache = needs_copy_cache && !has_resource_runtime;
+    let manager = if needs_copy_cache {
+        manager.with_cache(
+            directory.path().join("cache"),
+            "fixture".into(),
+            state.node_id.clone(),
+        )
+    } else {
+        manager
+    };
     let manager = Arc::new(
         manager
             .with_source_identity(
@@ -4498,7 +4503,7 @@ async fn build_real_source_start_fixture_with_custody(
     // regenerable namespace, with this manager as an owner; finite encoded
     // output reserves its operator quota from it.
     #[cfg(target_os = "linux")]
-    if encoded && state.resource_runtime.is_some() {
+    if has_resource_runtime {
         let budget = crate::playback_cache::authority_budget_fixture(
             Arc::clone(&state.store),
             ["cache", "runtime", "subs", "renditions", "workers"]
