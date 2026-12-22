@@ -184,6 +184,13 @@ const _: () = assert!(
     ),
     "subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA does not name its migration"
 );
+const _: () = assert!(
+    migration_is(
+        super::subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA,
+        super::subtitle_translation_schema::UNCONFIRMED_MIGRATION
+    ),
+    "subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA does not name its migration"
+);
 
 /// First SQLite schemas containing the continuous-quality tables: the
 /// cancellation receipts and preparation owners, then the parent-fenced
@@ -226,8 +233,9 @@ const DVR_AIRING_INDEX_VERSION: i64 = 161;
 /// The private native v161 carried the identity table before published main
 /// took v161 for the DVR airing page index.
 pub(crate) const PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION: i64 = DVR_AIRING_INDEX_VERSION;
-/// The ordinal that added the native identity table: every later schema
-/// carries it.
+/// The published migration that added native storage identity. Every later
+/// schema carries it, so a database at or past it without a manifest has lost
+/// its native adoption intent.
 pub(crate) const NATIVE_AUTHORITY_VERSION: i64 = 162;
 const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
 const SUBTITLE_LIVE_OPERATIONS_INDEX_VERSION: i64 = 163;
@@ -1578,22 +1586,26 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v166: each Dolby Vision title's Level 5 active-area outcome, written
     // with its levels record.
     super::dv_active_area::SCHEMA,
-    // v167: watch signals for Curator are decided in the watch write itself,
+    // v167: a resumed AI subtitle asset binds this boot's local attestation
+    // as unconfirmed until the background re-proof of its digest, and each
+    // core it publishes meanwhile names that node and boot.
+    super::subtitle_translation_schema::UNCONFIRMED_MIGRATION,
+    // v168: watch signals for Curator are decided in the watch write itself,
     // sequenced per user and show, and claimed head-of-line.
     super::watch_signal::SQLITE_MIGRATION,
-    // v168: binge plans (phase 2): the replicated plan-show mirror, members,
+    // v169: binge plans (phase 2): the replicated plan-show mirror, members,
     // invitations, skips and holder refs, and the outbox's plan and consent.
     super::binge::SQLITE_MIGRATION,
-    // v169: watch-signal object set version 2: binge-plan consent from
+    // v170: watch-signal object set version 2: binge-plan consent from
     // active membership, the anonymous `holder`, and the user-delete leave.
     super::watch_signal::SQLITE_V2_MIGRATION,
-    // v170: binge object set version 2: which plan joins were queued, so a
+    // v171: binge object set version 2: which plan joins were queued, so a
     // user delete leaves only plans Curator may have seen.
     super::binge::SQLITE_V2_MIGRATION,
-    // v171: binge object set version 3: the plans people started, kept until
+    // v172: binge object set version 3: the plans people started, kept until
     // Curator names them as requester, and the user-delete detach.
     super::binge::SQLITE_V3_MIGRATION,
-    // v172: watch-signal object set version 3: a `holder` only for a regular
+    // v173: watch-signal object set version 3: a `holder` only for a regular
     // episode, never a special Curator refuses.
     super::watch_signal::SQLITE_V3_MIGRATION,
 ];
@@ -2285,6 +2297,9 @@ impl SqliteStore {
             if version == super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA {
                 super::subtitle_translation_schema::verify_provisional_predecessor(&tx)?;
             }
+            if version == super::subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA {
+                super::subtitle_translation_schema::verify_unconfirmed_predecessor(&tx)?;
+            }
             if version == 148 && !Self::contracted_source_lease_schema_matches(&tx, false)? {
                 return Err(StoreError::Migration(
                     "incompatible source lease AI authority predecessor".into(),
@@ -2334,7 +2349,7 @@ impl SqliteStore {
             if version == HISTORY_SWEEP_V2_VERSION {
                 // The first step after v157 refuses a missing provisional
                 // proof catalogue before any later step can commit.
-                super::subtitle_translation_schema::verify_sqlite(&tx)?;
+                super::subtitle_translation_schema::verify_sqlite_at(&tx, version)?;
             }
             if version == HISTORY_SWEEP_V2_VERSION
                 && super::analysis_history_sweep::sqlite_version(&tx)? != Some(1)
@@ -2351,7 +2366,7 @@ impl SqliteStore {
                 ));
             }
             let native_already_installed = if version == NATIVE_AUTHORITY_VERSION {
-                super::subtitle_translation_schema::verify_sqlite(&tx)?;
+                super::subtitle_translation_schema::verify_sqlite_at(&tx, version)?;
                 // Published v158 and v159 precede the identity table; a
                 // private native predecessor must have replayed both.
                 super::analysis_history_sweep::verify_sqlite(&tx)?;

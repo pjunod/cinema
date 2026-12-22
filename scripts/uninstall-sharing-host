@@ -84,6 +84,14 @@ def guard_rules(listing):
     return rules
 
 
+def unquoted(value):
+    """A .env value and the quote around it; the installer single-quoted its own."""
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        return value[1:-1], value[0]
+    return value, ""
+
+
 def without_overlay(environment):
     """The .env text with the generated overlay dropped from COMPOSE_FILE.
 
@@ -93,14 +101,15 @@ def without_overlay(environment):
     separator = ":"
     for line in environment.splitlines():
         if line.startswith("COMPOSE_PATH_SEPARATOR="):
-            separator = line.split("=", 1)[1].strip() or ":"
+            separator = unquoted(line.split("=", 1)[1])[0] or ":"
     for line in environment.splitlines():
         if line.startswith("COMPOSE_FILE="):
-            files = line.split("=", 1)[1].split(separator)
+            value, quote = unquoted(line.split("=", 1)[1])
+            files = value.split(separator)
             kept = [name for name in files if Path(name).name != OVERLAY]
             if kept != files:
                 changed = True
-                line = "COMPOSE_FILE=" + separator.join(kept)
+                line = "COMPOSE_FILE=" + quote + separator.join(kept) + quote
         lines.append(line)
     if not changed:
         return None
@@ -240,6 +249,15 @@ def remove_one(key, registration, tailscale, iptables, docker, actions):
     return deploy, leftover
 
 
+def recreate_advice(deploy):
+    """How to recreate Cinema: through its checkout's checked targets if it has them."""
+    checkout = Path(deploy).parent
+    if not (checkout / "Makefile").is_file():
+        return "Recreate Cinema without the old sharing bridge, the way you normally update it from " + shlex.quote(str(deploy)) + "."
+    return ("Recreate Cinema without the old sharing bridge: cd " + shlex.quote(str(checkout)) + " && make docker-image-up\n"
+            "If this host builds Cinema from source, use make docker-up instead.")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.parse_args(argv)
@@ -247,6 +265,8 @@ def main(argv=None):
         raise Refused("The sharing host component only ever existed on Linux Docker hosts.")
     if not REGISTRATIONS.is_dir():
         print("No Cinema sharing host component is installed here. Nothing to remove.")
+        print("If Settings still reports an old host helper, its installation stopped partway: remove " + OVERLAY
+              + " from COMPOSE_FILE in Cinema's deploy/.env, then recreate Cinema with make docker-image-up.")
         return 0
     if os.geteuid() != 0:
         os.execv("/usr/bin/sudo", ["sudo", "--", "/usr/bin/python3", str(Path(__file__).resolve())])
@@ -273,7 +293,7 @@ def main(argv=None):
         print("- " + action)
     print("Installation backups are kept in " + str(STATE) + ".")
     for deploy in sorted(deployments):
-        print("Recreate Cinema without the old sharing bridge: cd " + shlex.quote(str(deploy)) + " && docker compose up -d")
+        print(recreate_advice(deploy))
     for leftover in leftovers:
         print("After that, delete the old bridge config " + shlex.quote(str(leftover)) + ".")
     return 0

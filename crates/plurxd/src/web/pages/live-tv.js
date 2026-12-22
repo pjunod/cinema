@@ -1250,32 +1250,37 @@ function liveTvApplyOutcome(outcome,ctx={}){
   }
 }
 // Back and Escape close from any depth; arrows and Tab move through the
-// panel's controls and stay inside it (PLAYER-INPUT-CONTRACT.md §7).
+// panel's controls and stay inside it, and Up, Down and the page keys read a
+// page longer than the panel (PLAYER-INPUT-CONTRACT.md §7).
 function wireLiveTvStatsKeys(panel){
-  panel.addEventListener("keydown",event=>{
-    if(event.key==="Escape"||event.key==="BrowserBack"||event.key==="GoBack"){
-      event.preventDefault(); event.stopPropagation(); playbackInfoClose(PI_LIVE); return;
-    }
-    // A sheet keeps Tab inside; Tab walks out of the docked panel.
-    if(event.key==="Tab"){ piCycleTab(panel,event); event.stopPropagation(); return; }
-    const step=event.key==="ArrowDown"||event.key==="ArrowRight"?1:event.key==="ArrowUp"||event.key==="ArrowLeft"?-1:0;
-    if(step){
-      const items=piFocusables(panel);
-      if(items.length){
-        const at=items.indexOf(document.activeElement);
-        event.preventDefault();
-        items[at<0?(step>0?0:items.length-1):(at+step+items.length)%items.length].focus();
-      }
-    }
-    event.stopPropagation();
-  });
+  panel.addEventListener("keydown",event=>liveTvStatsKey(panel,event));
+}
+function liveTvStatsKey(panel,event){
+  if(event.ctrlKey||event.metaKey||event.altKey){ event.stopPropagation(); return; }
+  if(event.key==="Escape"||event.key==="BrowserBack"||event.key==="GoBack"){
+    event.preventDefault(); event.stopPropagation(); playbackInfoClose(PI_LIVE); return;
+  }
+  // A sheet keeps Tab inside; Tab walks out of the docked panel.
+  if(event.key==="Tab"){ piCycleTab(panel,event); event.stopPropagation(); return; }
+  const direction={ArrowLeft:"left",ArrowRight:"right",ArrowUp:"up",ArrowDown:"down"}[event.key];
+  if(direction?piMoveFocus(panel,direction):piPageKey(panel,event.key)) event.preventDefault();
+  event.stopPropagation();
 }
 function liveTvKeydown(event){
   // Keys inside the panel are its own. A sheet covers the controls and keeps
   // them; beside a docked panel the hotkeys and arrows work, and Escape
   // closes the panel before it leaves the picture.
   const stats=document.getElementById("live-tv-stats");
-  if(stats&&(stats.getAttribute("aria-modal")==="true"||stats.contains(/** @type {Node} */(event.target)))) return;
+  if(stats&&stats.contains(/** @type {Node} */(event.target))) return;
+  // A sheet is modal, so its keys are its own wherever focus is (contract §7),
+  // unless another dialog is open: that one is on top and keeps the keyboard.
+  if(stats&&stats.getAttribute("aria-modal")==="true"){
+    const typing=event.target&&/^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName);
+    const covered=Array.from(document.querySelectorAll('dialog[open],[role="dialog"]'))
+      .some(node=>node!==stats&&node.checkVisibility({visibilityProperty:true}));
+    if(PI_LIVE.open&&!event.defaultPrevented&&!covered&&(!typing||event.key==="Escape")) liveTvStatsKey(stats,event);
+    return;
+  }
   if(stats&&event.key==="Escape"&&PI_LIVE.open){ event.preventDefault(); playbackInfoClose(PI_LIVE); return; }
   const state=liveTvInputState();
   if(state===null) return;
