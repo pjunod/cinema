@@ -262,8 +262,9 @@ evidence, the crate's full test listing digest, and the passed and failed
 test ids (`<binary-id> <test name>`). The name is content-addressed, so
 `select` finds every earlier result for exactly these inputs with one
 `GET /actions/artifacts?name=…` per due crate, whatever branch, PR or session
-produced it. If a first parent differs only in dynamic reads, the selector
-can also query the parent key for non-reader passes. Both lookups use the
+produced it. While earlier first parents differ only in dynamic reads, the
+selector also queries their keys for non-reader passes from lane runs
+([rules](RUST-UNIT-KEYS.md)). Both lookups use the
 same authentication checks. Updating the selector itself changes a harness
 input, so the first run after rollout cannot reuse earlier selector results.
 

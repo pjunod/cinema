@@ -10,8 +10,8 @@ Four steps, one module (docs/ci/RUST-UNIT-FANOUT.md is the operating guide):
 * ``adopt`` looks up authenticated receipts for each due crate's head key.
   A test that already passed under that exact key — in any earlier run, on any
   branch — is not run again. A crate whose whole test listing passed is
-  dropped. When only declared run-time reads changed from the first parent,
-  authenticated parent passes outside the reader set are also eligible.
+  dropped. While only declared run-time reads differ from an earlier commit
+  of the branch, its authenticated passes outside the reader set count too.
   Anything that cannot be authenticated runs again.
 * ``plan`` / ``shard`` build one cargo-nextest archive of the due crates and
   run it in ``slice:i/N`` partitions on idle runners. A shard checkpoints each
@@ -81,6 +81,8 @@ MAX_SHARDS = 20
 MAX_FILTER_BYTES = 96 * 1024
 MAX_RECEIPT_BYTES = 8 * 1024 * 1024
 MAX_CANDIDATES = 6
+# First parents whose passes `adopt` may credit; each costs about a second of key hashing.
+MAX_ANCESTORS = 8
 # CI API requests one selection may spend on history. Authenticating a
 # candidate run reads its verdict log and every shard log, so the cost of a
 # run grows with the shard count: this covers a listing and MAX_CANDIDATES
@@ -1053,14 +1055,15 @@ def history(forge, authenticator, crate, key):
                            key=lambda a: a["run_id"], reverse=True)[:MAX_CANDIDATES]
     except (NotAdopted, ValueError, TypeError) as error:
         print(f"{crate}: receipt lookup unavailable ({type(error).__name__}); its tests run")
-        return {"passed": set(), "failed": set(), "listings": [], "runs": []}
-    passed, failed, listings, runs = set(), set(), [], []
+        return {"passed": set(), "failed": set(), "listings": [], "runs": [], "complete": False}
+    passed, failed, listings, runs, complete = set(), set(), [], [], True
     for artifact in artifacts:
         try:
             outcome = authenticator.authenticate(artifact, crate, key)
         except (NotAdopted, UnitsError, KeyError, TypeError, ValueError, zipfile.BadZipFile) as error:
             print(f"{crate}: receipt from run {artifact.get('run_id')} not adopted — "
                   f"{type(error).__name__}: {error}; its tests run")
+            complete = False
             continue
         passed |= outcome["passed"]
         failed |= outcome["failed"]
@@ -1074,22 +1077,59 @@ def history(forge, authenticator, crate, key):
               f"at {outcome['commit'][:12]}{note}")
     # A pass recorded anywhere under this key outranks a failure elsewhere:
     # every test only has to pass once on these exact inputs.
-    return {"passed": passed, "failed": failed - passed, "listings": listings, "runs": runs}
+    # ``complete`` is false when a receipt could not be read: a failure under
+    # this key may then be unknown.
+    return {"passed": passed, "failed": failed - passed, "listings": listings, "runs": runs,
+            "complete": complete}
 
 
-def previous_passes(forge, authenticator, crate, current_keys, previous_keys):
-    """Credit only non-readers when a parent differs solely in run-time reads."""
+class Ancestors:
+    """Keys of a head's nearest first parents, read only as far as a crate needs."""
+
+    def __init__(self, tree, config):
+        self.tree, self.config, self.keys, self.commits = tree, config, [], None
+
+    def __iter__(self):
+        if self.commits is None:
+            self.commits = self.tree._git("rev-list", "--first-parent", f"--max-count={MAX_ANCESTORS + 1}",
+                                          self.tree.commit).decode().split()[1:]
+        for index, commit in enumerate(self.commits):
+            if index == len(self.keys):
+                try:
+                    self.keys.append(Keys(Tree(commit, self.tree.repository), self.config))
+                except (UnitsError, KeyError, tomllib.TOMLDecodeError):
+                    print(f"No usable unit keys at {commit[:12]}; earlier passes stop there")
+                    del self.commits[index:]
+                    return
+            yield self.keys[index]
+
+
+def previous_passes(forge, authenticator, crate, current_keys, ancestors):
+    """(passes, runs) of non-readers from commits that differ solely in run-time reads.
+
+    A run publishes only what it ran itself, so the passes a commit reused are
+    still found under the older key that produced them. The walk ends at the
+    first commit whose static inputs differ.
+    """
     readers = set(current_keys.dynamic_tests(crate))
-    if not readers or crate not in previous_keys.units:
-        return set()
-    previous = previous_keys.key(crate)
-    if (previous == current_keys.key(crate)
-            or current_keys.key(crate, dynamic=False) != previous_keys.key(crate, dynamic=False)):
-        return set()
-    # The old full key authenticates the original evidence. Never credit a
-    # previous listing or a test that could have observed the modified files.
-    found = history(forge, authenticator, crate, previous)
-    return {case for case in found["passed"] if case.split(" ", 1)[1] not in readers}
+    passed, runs = set(), []
+    if not readers:
+        return passed, runs
+    static = current_keys.key(crate, dynamic=False)
+    seen = {current_keys.key(crate)}
+    for keys in ancestors:
+        if crate not in keys.units or keys.key(crate, dynamic=False) != static:
+            break
+        key = keys.key(crate)
+        if key in seen:
+            continue
+        seen.add(key)
+        # The old full key authenticates the original evidence. Never credit a
+        # previous listing or a test that could have observed the modified files.
+        found = history(forge, authenticator, crate, key)
+        passed |= {case for case in found["passed"] if case.split(" ", 1)[1] not in readers}
+        runs += found["runs"]
+    return passed, runs
 
 
 def fully_passed(listing_options, passed):
@@ -1598,29 +1638,27 @@ def command_adopt(args):
     workspace_key = doc.get("workspace") or current.workspace_key()
     authenticator = (Authenticator(forge, int(os.environ.get("GITHUB_RUN_ID", "0")), config,
                                    workspace_key=workspace_key) if forge else None)
-    previous = None
-    if forge and any(entry["due"] and entry.get("only") is None and current.dynamic_tests(crate)
-                     for crate, entry in doc["crates"].items()):
-        try:
-            previous = Keys(Tree(tree.commit + "^1"), config)
-        except (UnitsError, KeyError, tomllib.TOMLDecodeError):
-            print("No usable first parent for dynamic reads; keeping the ordinary selection")
+    ancestors = Ancestors(tree, config)
     for crate, entry in sorted(doc["crates"].items()):
         if not entry["due"]:
             continue
         found = (history(forge, authenticator, crate, entry["key"]) if forge
-                 else {"passed": set(), "failed": set(), "listings": [], "runs": []})
+                 else {"passed": set(), "failed": set(), "listings": [], "runs": [], "complete": False})
+        # Without every current receipt, a failure at these exact inputs may be
+        # unknown, and an earlier commit's pass could hide it.
+        if (found["complete"] and entry.get("only") is None and current.key(crate) == entry["key"]
+                and not fully_passed(found["listings"], found["passed"])):
+            reusable, runs = previous_passes(forge, authenticator, crate, current, ancestors)
+            additional = reusable - found["failed"] - found["passed"]
+            if additional:
+                print(f"{crate}: reused {len(additional)} non-reader passes from earlier commits")
+                found["passed"].update(additional)
+                found["runs"] += runs
         if fully_passed(found["listings"], found["passed"]):
             pending["adopted"][crate] = {"key": entry["key"], "runs": found["runs"],
                                          "passed": len(found["passed"])}
-            print(f"{crate}: every test already passed under key {entry['key'][:16]}; not run")
+            print(f"{crate}: every test already passed with matching inputs (key {entry['key'][:16]}); not run")
             continue
-        if previous and entry.get("only") is None and current.key(crate) == entry["key"]:
-            reusable = previous_passes(forge, authenticator, crate, current, previous)
-            additional = reusable - found["failed"] - found["passed"]
-            if additional:
-                print(f"{crate}: reused {len(additional)} non-reader passes from the parent key")
-                found["passed"].update(additional)
         pending["crates"][crate] = {"key": entry["key"], "passed": sorted(found["passed"]),
                                     "only": entry.get("only")}
     write_json(args.output, pending)

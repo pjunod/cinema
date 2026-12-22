@@ -253,21 +253,22 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # bound changes.
 # rust_units.py and rust-unit-inputs.toml re-reviewed for reuse across manifest edits
 # (#2546): an unrelated crate's key omits a feature forward its owner's unconditional
-# dev-dependency already turns on, and `adopt` may credit authenticated first-parent
-# passes of tests that read none of the changed run-time inputs. Such passes appear only
-# as a plan's `adopted` cases, which authenticate_observed refuses, so a continuation
-# never inherits one. The inputs file changes only its comment. No archive, shard, verdict
+# dev-dependency already turns on, and `adopt` may credit authenticated passes from up to
+# eight first parents to tests that read none of the changed run-time inputs. Such passes
+# appear only as a plan's `adopted` cases, or drop their crate from the plan, and
+# authenticate_observed refuses both, so a continuation never inherits one. The inputs
+# file changes only its comment; rust-units.yml only one summary line. No archive, shard, verdict
 # or merge-base command, filter, image, bound or outcome schema changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '8d153bbc8c8121eebacb1ca64bc254e69c04ea058619f873aa4fa4cfa01a4d4e',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '15d7c7e0bec51b0a2bd46416814f5fc613c46cad8140704bc1e9a35c4f80cc16',
+ '.github/workflows/rust-units.yml': 'a75f8f09b99f00060caef43971b187330dd1dcf879479f8d3acc80fb5417e402',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': 'caf76ed56254dd3296f0d9a4ce1d227cacade751c6256d921ebec6a57c10ced1'}
+ 'validation/rust_units.py': 'c3f08cc9a7bd38a5750a7b75a9b714f702a250c1809fec739b7a4f027df2144d'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
@@ -287,7 +288,7 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # The shared evidence ledger (validation/evidence.py) joins the manifest's harness.
 # #2701 (b497bd8e92) widens the daemon-wide census and inventory reads to
 # crates/plurxd*/src/** and declares their new walk sites: dynamic inputs only.
-RELOCATED_RUST_INPUTS_SHA256 = '57dde44ad681d700ce4a11b947f38378fb807773c5fac2ceb6cd4ae9d4ba84f2'
+RELOCATED_RUST_INPUTS_SHA256 = '6818710a1022f2ecf9dbb6d7dc81e29c99f3c3af642485443fd24293e621f56b'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

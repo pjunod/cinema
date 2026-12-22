@@ -468,7 +468,7 @@ reason = "reads member manifests"
         forge = self.forge(**forge_options)
         auth = ru.Authenticator(forge, current_run=99, config=self.config,
                                 repository=str(self.repo.root), workspace_key=current.workspace_key())
-        return ru.previous_passes(forge, auth, "app", current, previous)
+        return ru.previous_passes(forge, auth, "app", current, [previous])[0]
 
     def test_previous_passes_keep_only_non_readers_across_a_manifest_read_change(self):
         self.passes = ["app aa::first", "app::integration aa::second"]
@@ -499,7 +499,8 @@ reason = "reads member manifests"
 
         def with_current_failure(forge, auth, crate, key):
             if crate == "app" and key == current.key("app"):
-                return {"passed": set(), "failed": {"app aa::third"}, "listings": [stable], "runs": [42]}
+                return {"passed": set(), "failed": {"app aa::third"}, "listings": [stable], "runs": [42],
+                        "complete": True}
             return history(forge, auth, crate, key)
 
         args = SimpleNamespace(selection="selection.json", output="pending.json")
@@ -515,6 +516,62 @@ reason = "reads member manifests"
         self.assertEqual(planned["listing"], stable)
         self.assertEqual(planned["adopted"], ["app aa::first"])
         self.assertEqual(planned["remaining"], ["app aa::second", "app aa::third"])
+
+    def adopt_after_reader_only_run(self, *, complete=True, static_between=False):
+        """Parent P ran everything; H changed only a read and ran the reader; H2 changes docs."""
+        base = self.commit
+        self.manifest_revisions()
+        if static_between:
+            source = self.repo.root / "crates/core/src/lib.rs"
+            original = source.read_text()
+            self.repo.write("crates/core/src/lib.rs", "pub fn changed() {}\n")
+            self.repo.commit("static change")
+            self.repo.write("crates/core/src/lib.rs", original)
+        self.repo.write("manual/guide.md", "docs only\n")
+        head = self.repo.commit("docs only")
+        key = ru.Keys(ru.Tree(head, self.repo.root), self.config).key("app")
+        self.passes = ["app aa::first", "app aa::second", "app aa::third"]
+        stable = {"count": 3, "sha256": ru.digest_lines(sorted(self.passes))}
+        forge = self.forge(receipt_listing=stable)
+        history = ru.history
+
+        def reader_run(forge, auth, crate, wanted):
+            if crate == "app" and wanted == key:
+                return {"passed": {"app aa::second"}, "failed": set(), "listings": [stable], "runs": [42],
+                        "complete": complete}
+            return history(forge, auth, crate, wanted)
+
+        with chdir(self.repo.root), mock.patch.dict(os.environ, {"GITHUB_TOKEN": "fixture"}, clear=True), \
+                mock.patch.object(ru, "forge_from_environment", return_value=forge), \
+                mock.patch.object(ru, "history", side_effect=reader_run), mock.patch.object(ru, "emit"):
+            ru.write_json("selection.json", ru.selection(head, base, repository=self.repo.root))
+            ru.command_adopt(SimpleNamespace(selection="selection.json", output="pending.json"))
+            return ru.read_json("pending.json")
+
+    def test_a_docs_commit_after_a_reader_only_run_drops_the_crate(self):
+        pending = self.adopt_after_reader_only_run()
+        self.assertNotIn("app", pending["crates"])
+        self.assertEqual(pending["adopted"]["app"]["passed"], 3)
+        self.assertEqual(sorted(pending["adopted"]["app"]["runs"]), [41, 42])
+
+    def test_earlier_passes_are_withheld_when_a_current_receipt_is_unreadable(self):
+        pending = self.adopt_after_reader_only_run(complete=False)
+        self.assertEqual(pending["crates"]["app"]["passed"], ["app aa::second"])
+
+    def test_the_ancestor_walk_stops_at_a_static_change(self):
+        pending = self.adopt_after_reader_only_run(static_between=True)
+        self.assertEqual(pending["crates"]["app"]["passed"], ["app aa::second"])
+
+    def test_history_is_incomplete_when_the_lookup_or_a_receipt_is_unusable(self):
+        config = ru.Config.load(CONFIG)
+        for options, broken, expected in (({}, False, True), ({"publisher_log": "no upload"}, False, False),
+                                          ({}, True, False)):
+            with self.subTest(options=options, broken=broken):
+                forge = self.forge(**options)
+                auth = ru.Authenticator(forge, current_run=99, config=config, repository=str(self.repo.root))
+                if broken:
+                    forge.get = mock.Mock(side_effect=ru.NotAdopted("HTTP 502"))
+                self.assertIs(ru.history(forge, auth, "app", self.key)["complete"], expected)
 
     def test_receipts_from_the_main_lane_reusable_stage_are_adopted(self):
         for event in ("workflow_call", "pull_request"):

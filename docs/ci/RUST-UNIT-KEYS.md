@@ -46,12 +46,20 @@ in place) is:
    site appears, moves function, or disappears without the declaration
    changing; the archive job fails when a named test does not exist.
 
-For a follow-up commit on an open PR, the merge-base can predate an
-already-tested parent. If a crate's non-dynamic inputs match that first
-parent, the selector also checks the parent's authenticated receipts. It
-can reuse individual passes outside the declared readers. It never transfers
-the old listing, a reader, or a case with a current-key failure. The current
-archive still supplies the inventory, so a missing or new case remains due.
+For a follow-up commit on an open PR, the merge-base can predate commits that
+were already tested. The selector walks back through at most eight first
+parents while a crate's non-dynamic inputs still match, and also reads the
+authenticated receipts of those commits. It can reuse individual passes
+outside the declared readers. A run publishes only what it ran, so a pass
+reused twice is still found under the key that produced it. The selector never
+transfers an old listing, a reader, or a case with a current-key failure, and
+it reuses nothing this way when a current-key receipt cannot be read or
+authenticated. A crate is dropped when its passes cover a listing
+authenticated under the current key. Otherwise the current archive supplies
+the inventory, so a missing or new case remains due.
+
+These earlier passes come from lane runs only. A development check counts only
+for a head with the same workspace key, which every run-time read changes.
 
 Consequences worth knowing: a change under `crates/plurxd/src` also makes
 plurx-core's three census tests due (they read plurxd's sources), and any
