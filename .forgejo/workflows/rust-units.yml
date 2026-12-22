@@ -236,7 +236,7 @@ jobs:
           if-no-files-found: error
           overwrite: true
           # Forgejo rounds down the remaining time. Request two days to retain one.
-          # validation/rust_unit_archives.py drops it far sooner (two hours at most).
+          # validation/rust_unit_archives.py normally drops it far sooner (after two hours).
           retention-days: 2
           compression-level: 0
       - name: Keep the plan for the verdict

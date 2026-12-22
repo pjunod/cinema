@@ -68,7 +68,7 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(sorted(forge.deleted), [2, 3])
 
     def test_stops_paging_past_scan_back(self):
-        old = [artifact(1000 + i, f"other-{i}", 13 + i) for i in range(3 * ra.PAGE)]
+        old = [artifact(1000 + i, f"other-{i}", 25 + i) for i in range(3 * ra.PAGE)]
         forge = FakeForge([artifact(1, "rust-units-archive-5", 3)] + old)
         self.assertEqual(ra.sweep(forge, NOW), [1])
         self.assertEqual(forge.pages, [1])
@@ -79,6 +79,23 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(ra.sweep(forge, NOW), [1])
         self.assertEqual(forge.pages, [1, 2, 3])
 
+
+    def test_stops_listing_in_time_to_drop_what_it_found(self):
+        clock = iter(range(0, 10_000, 20))  # every look at the clock costs 20 s
+        archives = [artifact(i, f"rust-units-archive-{i}", 3 + i / 1000) for i in range(1, 9 * ra.PAGE)]
+        forge = FakeForge(archives)
+        dropped = ra.sweep(forge, NOW, deadline=90, clock=lambda: next(clock))
+        self.assertEqual(forge.pages, [1, 2])  # 20 s and 40 s are under 60 s
+        self.assertEqual(dropped, [1])  # 80 s is under 90 s, 100 s is not
+
+    def test_a_listing_error_still_drops_earlier_finds(self):
+        class Breaking(FakeForge):
+            def get(self, path, query=None):
+                if (query or {}).get("page") == 2:
+                    raise ru.NotAdopted("TimeoutError")
+                return super().get(path, query)
+        archives = [artifact(i, f"rust-units-archive-{i}", 3) for i in range(1, ra.PAGE + 1)]
+        self.assertEqual(len(ra.sweep(Breaking(archives), NOW)), ra.PAGE)
 
     def test_keeps_the_archive_of_a_run_still_in_progress(self):
         forge = FakeForge([

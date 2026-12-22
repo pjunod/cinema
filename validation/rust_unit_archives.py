@@ -24,6 +24,7 @@ import datetime
 import json
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -32,10 +33,13 @@ from validation import rust_units as ru
 ARCHIVE = re.compile(r"rust-units-archive-[0-9]+")
 # Long enough to rerun a failed shard; the user-set ceiling is "a couple of hours".
 MAX_AGE = datetime.timedelta(hours=2)
-# Every verdict sweeps, so an archive is seen many times before it is this old.
-# One whose run took longer to settle waits for its retention (a day) instead:
-# reading all 50 hours it could span took 65 or so slow listing pages per run.
-SCAN_BACK = datetime.timedelta(hours=12)
+# Every verdict sweeps, so on a working day an archive is seen several times before
+# it is this old. One whose run settles later, or that no sweep reached in time,
+# waits for its retention (about a day) instead.
+SCAN_BACK = datetime.timedelta(hours=24)
+# Seconds one sweep may take. The lane's result waits for the verdict job, and a
+# busy forge has needed 6 s a page. What one sweep does not reach, a later one may.
+DEADLINE = 90
 # A run in one of these states is over; any other (waiting, blocked, running) is not.
 FINISHED = {"success", "failure", "cancelled", "skipped"}
 # After a run stops, the lane relabels and reruns its failed shards within
@@ -101,12 +105,21 @@ def _run_settled(forge, run_id, now):
     return now - stopped > RERUN_GRACE
 
 
-def sweep(forge, now, max_age=MAX_AGE, scan_back=SCAN_BACK):
-    """Drop unexpired archives older than max_age whose run has settled. Returns the dropped ids."""
+def sweep(forge, now, max_age=MAX_AGE, scan_back=SCAN_BACK, deadline=DEADLINE, clock=time.monotonic):
+    """Drop unexpired archives older than max_age whose run has settled. Returns the dropped ids.
+
+    Listing gets two thirds of the deadline, so what it found is still dropped.
+    """
+    started = clock()
     candidates = []
     page = 1
-    while True:
-        artifacts = _artifacts(forge.get("/actions/artifacts", {"limit": PAGE, "page": page}))
+    while clock() - started < deadline * 2 / 3:
+        try:
+            artifacts = _artifacts(forge.get("/actions/artifacts", {"limit": PAGE, "page": page}))
+        except ru.NotAdopted:
+            if not candidates:
+                raise
+            break  # drop what the earlier pages showed
         if not artifacts:
             break
         for artifact in artifacts:
@@ -120,6 +133,8 @@ def sweep(forge, now, max_age=MAX_AGE, scan_back=SCAN_BACK):
     # Listed first and deleted after, so deleting never shifts the pages being read.
     dropped = []
     for artifact in candidates:
+        if clock() - started >= deadline:
+            break
         run_id = int(artifact["name"].rsplit("-", 1)[1])
         if _run_settled(forge, run_id, now) and forge.delete_artifact(artifact["id"]) in (200, 204):
             dropped.append(artifact["id"])
