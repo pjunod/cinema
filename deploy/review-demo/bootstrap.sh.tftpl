@@ -1,0 +1,44 @@
+#!/bin/bash
+# First boot of the review demo. Setup finishes on loopback before the public
+# proxy is configured, so nobody else can claim the first (admin) account.
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+umask 077
+
+install -d -m 0700 /root/cinema-demo
+echo "${seed_b64}" | base64 -d > /root/cinema-demo/seed.py
+
+# Written before the package installs, because installing starts the service.
+install -d -m 0755 /etc/systemd/system/plurxd.service.d
+cat > /etc/systemd/system/plurxd.service.d/review-demo.conf <<'UNIT'
+[Service]
+Environment=PLURX_BIND=127.0.0.1:32400
+Environment=PLURX_JELLYFIN_PORT=0
+Environment=PLURX_TRUSTED_PROXIES=127.0.0.1/32
+Environment="PLURX_SERVER_NAME=Cinema Demo"
+UNIT
+chmod 0644 /etc/systemd/system/plurxd.service.d/review-demo.conf
+
+apt-get -o DPkg::Lock::Timeout=300 update
+apt-get -o DPkg::Lock::Timeout=300 install -y caddy curl python3
+systemctl stop caddy
+
+deb=/var/tmp/plurxd.deb
+curl -fsSL --retry 5 -o "$deb" \
+  "https://github.com/pjunod/cinema/releases/download/v${version}/plurxd_${version}-1_amd64.deb"
+echo "${sha256}  $deb" | sha256sum -c -
+chmod 0644 "$deb"
+apt-get -o DPkg::Lock::Timeout=300 install -y "$deb"
+rm -f "$deb"
+
+python3 /root/cinema-demo/seed.py
+
+cat > /etc/caddy/Caddyfile <<'CADDY'
+${hostname} {
+	reverse_proxy 127.0.0.1:32400
+}
+CADDY
+chmod 0644 /etc/caddy/Caddyfile
+systemctl enable caddy
+systemctl restart caddy
+echo "cinema review demo ready"

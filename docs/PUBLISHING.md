@@ -325,6 +325,9 @@ listing copy and privacy disclosures matter too (§3).
 
 ### What a demo server has to be
 
+[`deploy/review-demo`](../deploy/review-demo/README.md) builds one that meets this
+table, with Terraform: `apply` stands it up and `destroy` removes it.
+
 | Requirement | Why |
 |---|---|
 | Reachable from the public internet, over **HTTPS with a real certificate** | A reviewer on a corporate network can't reach `10.42.1.10`, and a self-signed cert reads as "broken app" |
@@ -668,7 +671,7 @@ explicitly enabled, or the app simply won't appear on TV devices.
 Ordered by what blocks a submission soonest.
 
 - [ ] **Demo server** stood up: HTTPS, CC-licensed library, `review` account
-      (§1)
+      (§1; the stack is in `deploy/review-demo`)
 - [ ] `PLURX_DEVELOPMENT_TEAM` supplied by private release configuration,
       bundle ID registered, app record created
       (§2.1)
