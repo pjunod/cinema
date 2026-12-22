@@ -1,7 +1,9 @@
 # Why a warm Cargo target rebuilt every plurx crate, and what stops it
 
-Status: implemented 2026-12-22 (effort E-1166F10317). Measurements after
-landing go in the table at the end.
+**Status:** open · Added 2026-12-22 · Owner: `scripts/ci-source-times`,
+`.github/actions/cargo-cache/`, `crates/plurxd-version/build.rs`
+
+Open until the measurements at the end are filled in from real lane runs.
 
 ## What was wrong
 
