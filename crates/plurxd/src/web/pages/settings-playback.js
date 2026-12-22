@@ -137,7 +137,7 @@ async function saveScrubPreviews(btn){
   if(btn) btn.disabled=true;
   try{
     const saved=await api("/settings",{method:"PUT",body:{
-      scrub_previews:document.getElementById("scrubprev").checked}});
+      scrub_previews:(/** @type {HTMLInputElement} */ (document.getElementById("scrubprev"))).checked}});
     cacheSettings(saved);
     toast("Seek bar preview setting saved"); if(btn) setCardSaved(btn);
     const card=document.getElementById("scrubprevcard");
