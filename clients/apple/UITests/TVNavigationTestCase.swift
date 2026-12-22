@@ -65,7 +65,10 @@ class TVNavigationTestCase: XCTestCase {
 
     func connectManually(origin: String, in app: XCUIApplication) {
         let manual = app.buttons["Add server manually"]
-        reachForSetup(manual, in: app, limit: 8)
+        // The picker lists every server advertised on the runner's network
+        // above this button, one Down each. The fixture does not own that list.
+        let discovered = app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", ", Cinema server")).count
+        reachForSetup(manual, in: app, limit: 8 + discovered)
         assertFocus(manual, in: app, context: "Manual fixture server setup")
         remote.press(.select)
         let address = app.textFields.firstMatch
