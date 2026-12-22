@@ -8355,13 +8355,15 @@ impl JobManager {
         };
         let lost = lease.loss_token();
         let now = clock_ms();
-        let room = match self
-            .store
-            .subtitle_backfill_queued(
-                crate::background_jobs::analysis_reconcile::live_engines_snapshot().as_deref(),
-            )
-            .await
-        {
+        // This pass stamps its rows with this node's engine. Once that engine
+        // is no longer current the live inventory leaves it out, so its own
+        // rows would look stranded and escape the cap: count every row then.
+        let live = if crate::ffmpeg::fragment_index_engine_is_current().await {
+            crate::background_jobs::analysis_reconcile::live_engines_snapshot()
+        } else {
+            None
+        };
+        let room = match self.store.subtitle_backfill_queued(live.as_deref()).await {
             Ok(queued) => BACKFILL_QUEUE_DEPTH.saturating_sub(queued),
             Err(error) => {
                 tracing::warn!(%error, "counting queued subtitle-source backfill");

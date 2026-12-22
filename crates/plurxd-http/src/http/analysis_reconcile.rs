@@ -566,6 +566,56 @@ mod background_pass_tests {
         assert_eq!(again.retired_subtitles, 0);
     }
 
+    /// A successor that already ended serves nobody, so it does not release
+    /// the viewer's stranded request.
+    #[tokio::test]
+    async fn a_viewers_stranded_subtitle_source_waits_when_its_successor_has_ended() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let (live, old) = ("a".repeat(64), "b".repeat(64));
+        let local = state.node_id.clone();
+        let file_id = fixture_file(&state, "sub-ended").await;
+        let mut rows = Vec::new();
+        for engine in [&live, &old] {
+            let stamp = plurx_core::store::SubtitleSourceStamp {
+                file_id,
+                source_size: 100,
+                source_mtime: 1,
+                pipeline_version: plurx_core::store::subtitle_source_pipeline_version(engine),
+            };
+            let row = state
+                .store
+                .enqueue_or_promote_subtitle_source(&stamp, "foreground", 10)
+                .await
+                .expect("enqueue")
+                .expect("request");
+            if engine == &live {
+                assert!(state
+                    .store
+                    .cancel_analysis_request_admin(&row.request_id, 11)
+                    .await
+                    .expect("cancel")
+                    .is_some());
+            }
+            rows.push(row);
+        }
+        let engines = inventory(&[(local.as_str(), live.as_str())], Some(&[local.as_str()]));
+        let mut cursor = String::new();
+        let report =
+            reconcile_retired_against(state.reconcile_context(), &engines, &mut cursor, 400, false)
+                .await
+                .expect("pass");
+        assert_eq!(report.retired_subtitles, 0);
+        for (row, expected) in rows.iter().zip(["cancelled", "queued"]) {
+            let after = state
+                .store
+                .analysis_request(&row.request_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(after.state, expected);
+        }
+    }
+
     /// No inventory, no retirement: an empty map is unknown, not "every
     /// engine retired".
     #[tokio::test]

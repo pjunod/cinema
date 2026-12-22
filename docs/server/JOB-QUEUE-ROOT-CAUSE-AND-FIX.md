@@ -540,9 +540,10 @@ not tests claimed to exist or pass.
    Work that no live worker can claim is different: an engine change strands
    queued requests that name the old engine, and leaving them holds the queue
    shut. Once every member has reported its engine, the background reconciler
-   moves a viewer's request to a live engine before retiring the old row. It retires subtitle backfill rows
-   without a successor, because that demand is derived from coverage and the
-   next backfill pass finds the file again.
+   moves a viewer's request to a live engine before retiring the old row. It
+   retires subtitle backfill rows without a successor, because that demand is
+   derived from coverage: while backfill is on, a later pass finds the file
+   again once the retired row has settled (two minutes).
 5. **No toggle for crash recovery correctness.** This is automatic internal
    infrastructure. Maintenance pause is a meaningful operator control, not a
    Developer feature gate for an unfinished fix.
