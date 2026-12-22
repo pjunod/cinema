@@ -65,7 +65,8 @@ class TVNavigationTestCase: XCTestCase {
 
     func connectManually(origin: String, in app: XCUIApplication) {
         let manual = app.buttons["Add server manually"]
-        reachForSetup(manual, in: app, limit: 8)
+        // Every server advertised on the runner's network adds a row above this.
+        reachForSetup(manual, in: app, limit: 40)
         assertFocus(manual, in: app, context: "Manual fixture server setup")
         remote.press(.select)
         let address = app.textFields.firstMatch
