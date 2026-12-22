@@ -297,6 +297,7 @@ async fn prepare_with_pressure(
     admission: &FragmentAdmission,
 ) -> io::Result<()> {
     let lost = fence.loss_token();
+    let started = std::time::Instant::now();
     if transcode.fragment_must_yield(admission)
         || !fence
             .source_may_continue()
@@ -312,7 +313,7 @@ async fn prepare_with_pressure(
         let mut tick = tokio::time::interval(Duration::from_millis(300));
         loop {
             tick.tick().await;
-            if transcode.fragment_must_yield(admission)
+            if transcode.soundtrack_must_yield(admission, started)
                 || !fence.source_may_continue().await.unwrap_or(false)
             {
                 return;
