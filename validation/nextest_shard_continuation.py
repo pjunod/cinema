@@ -237,6 +237,9 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # every shard job succeeded and the verdict found no failure. Both are continue-on-error and
 # use the job token; no select, build, shard, verdict, report or merge-base command, filter,
 # image or bound changes, and the archive itself, its name and retention-days are unchanged.
+# rust-units.yml re-reviewed for the sweep's place: the same command moved from the archive job
+# to the end of the verdict job, still continue-on-error, now bounded to five minutes. No select,
+# build, shard, verdict, report or merge-base command, filter, image or bound changes.
 # rust_units.py re-reviewed for lane-featured development checks: `devcheck-features`
 # derives, from the workspace manifests, the features the lane's `plurxd/cluster` build
 # turns on for each crate a targeted compile.yml check names, and `local` passes

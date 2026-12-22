@@ -10,7 +10,7 @@ Two commands bound that:
 
 - `drop --run-id N` runs in the verdict once every planned test ran and none
   failed. No shard will be rerun, so the run's archive goes at once.
-- `sweep` runs in every archive job and drops any archive older than
+- `sweep` runs in every verdict and drops any archive older than
   MAX_AGE whose run has finished and stayed finished for RERUN_GRACE. That
   covers runs that failed or were cancelled. A run still in progress (shards
   queued for hours, or a failed shard being rerun) keeps its archive.
@@ -32,8 +32,10 @@ from validation import rust_units as ru
 ARCHIVE = re.compile(r"rust-units-archive-[0-9]+")
 # Long enough to rerun a failed shard; the user-set ceiling is "a couple of hours".
 MAX_AGE = datetime.timedelta(hours=2)
-# The upload asks for two days of retention, so nothing older can exist.
-SCAN_BACK = datetime.timedelta(hours=50)
+# Every verdict sweeps, so an archive is seen many times before it is this old.
+# One whose run took longer to settle waits for its retention (a day) instead:
+# reading all 50 hours it could span took 65 or so slow listing pages per run.
+SCAN_BACK = datetime.timedelta(hours=12)
 # A run in one of these states is over; any other (waiting, blocked, running) is not.
 FINISHED = {"success", "failure", "cancelled", "skipped"}
 # After a run stops, the lane relabels and reruns its failed shards within
@@ -111,7 +113,7 @@ def sweep(forge, now, max_age=MAX_AGE, scan_back=SCAN_BACK):
             if (ARCHIVE.fullmatch(artifact["name"]) and not artifact.get("expired")
                     and now - _created(artifact) > max_age):
                 candidates.append(artifact)
-        # The list is newest first: once a page reaches past the retention, stop.
+        # The list is newest first: once a page reaches past scan_back, stop.
         if now - _created(artifacts[-1]) > scan_back:
             break
         page += 1

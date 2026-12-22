@@ -224,14 +224,6 @@ jobs:
             > target/rust-units/listing.json
           python3 -m validation.rust_units plan --listing target/rust-units/listing.json \
             --archive target/rust-units/archive.tar.zst $FANOUT
-      # Only this run's shards read its archive. A passing verdict drops it at
-      # once; this drops the rest once they are two hours old and their run has
-      # finished (never while shards are queued or a failed one is rerun).
-      - name: Drop Rust unit archives older than two hours
-        continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 -m validation.rust_unit_archives sweep
       - name: Hand the archive to the shards
         if: steps.plan.outputs.shards != '[]'
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -655,6 +647,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -m validation.rust_unit_archives drop --run-id "$GITHUB_RUN_ID"
+      # Failed and cancelled runs leave their archives behind. Any later verdict
+      # drops them once they are two hours old and their run has settled (never
+      # while shards are queued or a failed one is rerun). It runs here because
+      # listing artifacts is slow on a busy forge: in the archive job it kept the
+      # build's VM, and every shard, waiting for minutes.
+      - name: Drop Rust unit archives older than two hours
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m validation.rust_unit_archives sweep
       - name: Fail when a shard's partition is missing
         if: always() && steps.verdict.outputs.complete != 'true'
         run: exit 1

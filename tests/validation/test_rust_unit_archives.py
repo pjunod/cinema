@@ -58,7 +58,7 @@ class SweepTests(unittest.TestCase):
         forge = FakeForge([
             artifact(1, "rust-units-archive-100", 1.5),
             artifact(2, "rust-units-archive-99", 2.5),
-            artifact(3, "rust-units-archive-98", 20),
+            artifact(3, "rust-units-archive-98", 11),
             artifact(4, "rust-units-plan-98", 20),
             artifact(5, "rust-units-shard-98-1", 20),
             artifact(6, "rust-units-archive-97", 30, expired=True),
@@ -67,8 +67,8 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(sorted(ra.sweep(forge, NOW)), [2, 3])
         self.assertEqual(sorted(forge.deleted), [2, 3])
 
-    def test_stops_paging_past_the_retention(self):
-        old = [artifact(1000 + i, f"other-{i}", 60 + i) for i in range(3 * ra.PAGE)]
+    def test_stops_paging_past_scan_back(self):
+        old = [artifact(1000 + i, f"other-{i}", 13 + i) for i in range(3 * ra.PAGE)]
         forge = FakeForge([artifact(1, "rust-units-archive-5", 3)] + old)
         self.assertEqual(ra.sweep(forge, NOW), [1])
         self.assertEqual(forge.pages, [1])
@@ -148,10 +148,15 @@ class WorkflowContractTests(unittest.TestCase):
     def setUp(self):
         self.workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
 
-    def test_archive_job_sweeps_before_uploading(self):
-        sweep = self.workflow.index("python3 -m validation.rust_unit_archives sweep")
-        upload = self.workflow.index("name: rust-units-archive-${{ github.run_id }}")
-        self.assertLess(sweep, upload)
+    def test_only_the_verdict_sweeps(self):
+        # Never in the archive job: its VM and every shard would wait for the listing.
+        command = "python3 -m validation.rust_unit_archives sweep"
+        self.assertEqual(self.workflow.count(command), 1)
+        verdict = self.workflow[self.workflow.index("\n  verdict:\n"):self.workflow.index("\n  rust_units_baseline:\n")]
+        block = verdict[verdict.index("- name: Drop Rust unit archives older than two hours"):]
+        block = block[:block.index("- name: Fail when")]
+        for clause in ("if: always()", "continue-on-error: true", "timeout-minutes: 5", command):
+            self.assertIn(clause, block)
 
     def test_verdict_drops_only_a_complete_passing_run(self):
         block = self.workflow[self.workflow.index("- name: Drop this run's archive"):]
