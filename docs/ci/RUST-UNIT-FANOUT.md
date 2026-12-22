@@ -197,20 +197,11 @@ The stage is six jobs (names are part of receipt authentication):
    in two shards or one outside the plan is an integrity failure), publishes
    one receipt per crate, and lists failures.
 5. **`Rust units: merge-base check of failures`** runs only when something
-   failed. It runs exactly the failing tests at the head again, from the
-   archive the shards ran, then checks the merge-base out in place (head's
-   tools kept aside) and runs them there, both in the same job with the same
-   CPUs and threads. It classifies each: **fails at the merge-base too →
-   pre-existing on main**; **passes here at both commits →
-   environment-sensitive**; anything else (fails again at the head, is absent
-   or skipped at the merge-base, or the head could not be rerun) → **new**.
-   A shard has 2 CPUs and this job 4, so a pass at the merge-base alone
-   compares machines, not commits: from 2026-12-08 to 12-15 it blamed 45
-   shared Source Start 503s on pull requests, and 2-CPU shard VMs still
-   produce them. The head rerun is not a retry. An environment-sensitive
-   failure fails this job and the verdict, its rerun writes no receipt, and
-   the test still needs a pass on a shard. This classification is diagnostic
-   only.
+   failed. One job, so one CPU budget (shards have 2 CPUs, it has 4), runs
+   exactly those tests at the head, from the shards' archive, then at the
+   merge-base. **Fails at the merge-base → pre-existing on main**; **passes
+   at both → environment-sensitive**: still red, and it still needs a pass
+   on a shard; anything else → **new**. Diagnostic.
 6. **`Rust unit verdict`** is the stage's single result. Every due case needs
    an authenticated same-key historical PASS or a PASS from the current run.
    A baseline failure cannot substitute for that positive evidence. Missing,
@@ -241,8 +232,8 @@ adjustments follow from that, both in files that are key inputs:
   spawn them; a test keeps the filter equal to that set.
 
 A test that only passed because a process-local lock serialized it against
-another would also surface here; the merge-base check reports it as new or
-pre-existing like any other failure.
+another would also surface here; the merge-base check classifies it like any
+other failure.
 
 ## 2. Run the same selection locally — one command
 

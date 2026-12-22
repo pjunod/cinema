@@ -225,7 +225,7 @@ jobs:
             > target/rust-units/listing.json
           python3 -m validation.rust_units plan --listing target/rust-units/listing.json \
             --archive target/rust-units/archive.tar.zst $FANOUT
-      # Only this run's shards read its archive. A passing verdict drops it at
+      # Only this run's shards and merge-base check read its archive. A passing verdict drops it at
       # once; this drops the rest once they are two hours old and their run has
       # finished (never while shards are queued or a failed one is rerun).
       - name: Drop Rust unit archives older than two hours
@@ -780,12 +780,12 @@ jobs:
             --failures "$RUST_UNITS_TOOLS/failures.json" --plan target/rust-units/head/plan.json \
             --archive target/rust-units/head/archive.tar.zst --log "$RUST_UNITS_TOOLS/head-nextest.log"
       # In place, so the persistent target directory rebuilds only what the
-      # change touched.
+      # change touched. Forced: a test that just ran may have left a file.
       - name: Check out the merge-base
         run: |
           rm -rf target/rust-units/head
           base="$(python3 -c 'import json, os; print(json.load(open(os.environ["RUST_UNITS_TOOLS"] + "/failures.json"))["base"])')"
-          git checkout --quiet --detach "$base"
+          git checkout --quiet --force --detach "$base"
       # The tools run from their own directory: `python3 -m` puts the working
       # directory first on the path, and the merge-base's validation package
       # need not contain this module.

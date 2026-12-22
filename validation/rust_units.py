@@ -700,6 +700,12 @@ def baseline_outcomes(log):
     return outcomes
 
 
+def logged_seconds(log):
+    """How long each test took, from the same nextest status lines."""
+    line = re.compile(r"(?m)^(?:\d{4}-\d\d-\d\dT[0-9:.]+Z )? *[A-Z]+ \[ *([0-9.]+)s\] (?:\( *\d+/\d+\) )?(\S+ \S+)$")
+    return {test: seconds for seconds, test in line.findall(log)}
+
+
 merge_outcomes = evidence.merge_outcomes
 verify_exit = evidence.verify_exit
 evidence_digest = evidence.digest
@@ -1714,8 +1720,10 @@ def command_classify(args):
     A shard and this check are different machines with different CPU budgets,
     so a pass at the merge-base alone does not blame the change. With the
     head rerun beside it, the two commits are compared on one machine: a test
-    that passes here at both is environment-sensitive. That is a finding, not
-    a pass: this command still fails on it and the shard's failure stands.
+    that passes here at both is environment-sensitive: this machine does not
+    reproduce the failure. The change may still have made the test slower or
+    racier, so it is neither cleared nor passed: this command still fails on
+    it and the shard's failure stands.
     """
     failures = read_json(args.failures)
     head_failures = failures["failures"]
@@ -1748,9 +1756,10 @@ def command_classify(args):
             require(head_key not in base_outcomes,
                     f"merge-base log reports {head_key} under both its old and new binary id")
             base_outcomes[head_key] = status
-    head_outcomes = {}
+    head_outcomes, head_seconds = {}, {}
     if args.head_log and Path(args.head_log).exists():
-        head_outcomes = baseline_outcomes(Path(args.head_log).read_text(encoding="utf-8", errors="replace"))
+        head_text = Path(args.head_log).read_text(encoding="utf-8", errors="replace")
+        head_outcomes, head_seconds = baseline_outcomes(head_text), logged_seconds(head_text)
     pre_existing, environment, new = {}, {}, {}
     for crate, tests in sorted(head_failures.items()):
         for test in tests:
@@ -1763,10 +1772,11 @@ def command_classify(args):
         lines += [f"- pre-existing on main (`{crate}`, diagnostic only): `{t}`" for t in tests]
     for crate, tests in sorted(environment.items()):
         lines += [f"- ENVIRONMENT-SENSITIVE failure (`{crate}`, failed on its shard, passes on this machine at both "
-                  f"the head and the merge-base): `{t}`" for t in tests]
+                  f"the head and the merge-base; {head_seconds.get(t, '?')} s at the head): `{t}`" for t in tests]
     if environment:
-        lines.append("- An environment-sensitive failure is timing, load or chance on the shard, not evidence against "
-                     "this change, and not a pass: the test still needs one on a shard.")
+        lines.append("- An environment-sensitive failure was not reproduced here at either commit. The shard's load or "
+                     "size may explain it, or the change may have made the test slower or racier. It is not a pass: "
+                     "the test still needs one on a shard.")
     for crate, tests in sorted(new.items()):
         for test in tests:
             if base_outcomes.get(test) == "PASS":

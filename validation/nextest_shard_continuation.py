@@ -256,18 +256,19 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # the head from the run's own archive (new `head-rerun` command, plain nextest output, no
 # frames or receipt) and `classify` names a test that passes there at both commits
 # environment-sensitive instead of new. The job still fails on it and the gate still refuses
-# any failure. No select, build, plan, shard, verdict or gate command, filter, image or bound
+# any failure. The merge-base is checked out after that rerun, so the job's setup actions are
+# the head's. No select, build, plan, shard, verdict or gate command, filter, image or bound
 # changes, and the merge-base command itself is as before.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '8d153bbc8c8121eebacb1ca64bc254e69c04ea058619f873aa4fa4cfa01a4d4e',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '937537767c6f38db2792189cb5aab06cd623c8db0e2772b0a27564de3dc56712',
+ '.github/workflows/rust-units.yml': '0a45d8f76245e0e9ee00d00c453a56e947674640bc6fdc771f2cc55437bee25b',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': '78c8818867d2e09d7e9c32d495e0d3b9ff235b1296a45dbd3e5ae39c707bb0c6'}
+ 'validation/rust_units.py': '2276a136cccd5f56abf88041bebcbe1cc6b0fbfbc81b7e35aad11505567090cd'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.

@@ -1466,12 +1466,13 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(result, {"pre_existing": {}, "environment_sensitive": {"app": ["app t::starved"]}, "new": {}})
         text = "\n".join(lines)
         self.assertIn("- ENVIRONMENT-SENSITIVE failure (`app`, failed on its shard, passes on this machine at both the "
-                      "head and the merge-base): `app t::starved`", text)
+                      "head and the merge-base; 43.000 s at the head): `app t::starved`", text)
         self.assertIn("not a pass", text)
+        self.assertIn("the change may have made the test slower or racier", text)
         # ci-fleet reads this phrase as "the change broke it".
         self.assertNotIn("NEW failure (", text)
 
-    def test_only_a_pass_at_both_commits_excuses_the_change(self):
+    def test_only_a_pass_at_both_commits_is_not_called_new(self):
         ran = "        {} [   0.010s] app t::x\n"
         for base, head, kind, note in (
                 ("PASS", "FAIL", "new", "passes at the merge-base; the head fails again on this machine"),
@@ -1559,8 +1560,11 @@ class VerdictTests(unittest.TestCase):
 
     def test_a_stopped_head_rerun_keeps_only_the_outcomes_it_reached(self):
         status, log, out, _ran, _err = self.head_rerun(
-            "echo '        PASS [   0.010s] (1/2) app t::a'\nexec sleep 30\n", seconds=1)
+            # nextest stops its tests on SIGTERM; a SIGKILL would orphan them.
+            "echo '        PASS [   0.010s] (1/2) app t::a'\ntrap 'echo stopped its tests; exit 1' TERM\n"
+            "while :; do sleep 0.1; done\n", seconds=1)
         self.assertEqual(status, 1)
+        self.assertIn("stopped its tests", log)
         self.assertIn("head rerun stopped after 1s", out)
         self.assertEqual(ru.baseline_outcomes(log), {"app t::a": "PASS"})
 
@@ -1573,7 +1577,7 @@ class VerdictTests(unittest.TestCase):
             "- name: Check out the merge-base", "- name: Run the failing tests at the merge-base and classify them")]
         self.assertEqual(order, sorted(order))
         # The tree is the head's until the rerun is over.
-        self.assertGreater(baseline.index("git checkout --quiet --detach"), order[3])
+        self.assertGreater(baseline.index("git checkout --quiet --force --detach"), order[3])
         fetch, rerun = baseline[order[2]:order[3]], baseline[order[3]:order[4]]
         self.assertIn("continue-on-error: true", fetch)
         self.assertIn("continue-on-error: true", rerun)
