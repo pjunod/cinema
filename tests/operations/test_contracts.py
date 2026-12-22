@@ -5911,16 +5911,28 @@ assert.equal(context.ACT_TIMER, null);
 
         workflow = runner_fleet_module.parse_workflow(".forgejo/workflows/example.yml", "jobs:\n" + "".join((
             job("default", ""),
-            job("fits", '          disk-gb: "30"\n'),
-            job("grown", '          disk-gb: "45"\n'),
+            job("fits", "          disk-gb: '28' # measured\n"),
+            # The guest's 4 GiB root image leaves 29 GB free of a 40 GiB budget.
+            job("edge", '          disk-gb: "30"\n'),
+            job("grown", '          disk-gb: "45" # browser\n'),
             job("expression", "          disk-gb: ${{ inputs.disk }}\n"),
+            job("commented", '          disk-gb: "45"\n').replace("cargo-cache\n", "cargo-cache # c\n"),
+            job("quoted", '          disk-gb: "45"\n').replace("./.github/actions/cargo-cache", '"./.github/actions/cargo-cache"'),
+            job("inline", "").replace("with:\n          lane: x\n", 'with: {lane: x, disk-gb: "45"}\n'),
+            job("inline_step", "").replace("- uses: ./.github/actions/cargo-cache\n        with:\n          lane: x\n",
+                                           "- {uses: ./.github/actions/cargo-cache, with: {lane: x}}\n"),
         )))
         found = runner_fleet_module.class_ceiling_breaches([workflow], {"label_classes": [row]})
-        self.assertEqual(len(found), 2, found)
-        for part in ("job `grown`", "demands 45 GB free", "needs a 55 GiB disk", "maximum is 40 GiB"):
-            self.assertIn(part, found[0])
-        self.assertIn("job `expression`", found[1])
-        self.assertIn("is not a whole number", found[1])
+        by_job = {re.search(r"job `(\w+)`", entry)[1]: entry for entry in found}
+        self.assertEqual(len(found), len(by_job), found)
+        self.assertEqual(set(by_job), {"edge", "grown", "expression", "commented", "quoted", "inline", "inline_step"})
+        for part in ("demands 45 GB free", "needs a 57 GiB disk", "maximum is 40 GiB"):
+            self.assertIn(part, by_job["grown"])
+        for name in ("commented", "quoted"):
+            self.assertIn("demands 45 GB free", by_job[name])
+        self.assertIn("is not a whole number", by_job["expression"])
+        self.assertIn("is not one plain `disk-gb:` line", by_job["inline"])
+        self.assertIn("is not one plain `uses:` line", by_job["inline_step"])
 
     def test_an_ephemeral_selector_cannot_be_reused_by_a_quoted_job(self):
         profile = next(profile for profile in runner_fleet()["ephemeral_jobs"]

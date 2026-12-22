@@ -278,7 +278,7 @@ jobs:
           # official images and PR-bound promotion qualifications use the
           # bounded official partitions. A continuation, which executes just
           # its missing outcomes, stays whole.
-          # Promotion partitions keep the stock-Docker label pair in `check`.
+          # `check` runs every partition in a heavy label class VM.
           if [ "$MEASURE_COVERAGE" != true ] && { [ "$mode" = official-image ] ||
                { [ "$mode" = promotion ] && [ -z "$WORKSPACE_RUST_EVIDENCE" ]; }; }; then
             echo 'rust_matrix={"partition":["core","store","daemon-0","daemon-1","daemon-2"]}' >> "$GITHUB_OUTPUT"

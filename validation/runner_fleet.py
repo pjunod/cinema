@@ -221,28 +221,42 @@ def declared_guest(job: WorkflowJob, overhead_mib: int) -> tuple[int, int]:
 
 # The Cargo cache action refuses to start without this much free workspace disk
 # (`disk-gb`, scripts/ci-require-disk), 25 GB unless the step says otherwise.
-CARGO_CACHE_ACTION = "uses: ./.github/actions/cargo-cache\n"
+CARGO_CACHE_STEP = re.compile(
+    r"""^\s*(?:- )?uses:\s*(["']?)\./\.github/actions/cargo-cache\1\s*(?:#.*)?$""")
+CARGO_CACHE_MENTION = re.compile(r"actions/cargo-cache(?![\w-])")
+CARGO_CACHE_DISK = re.compile(r"""^\s*disk-gb:\s*(?:"([^"]*)"|'([^']*)'|([^\s#"'][^#]*?))\s*(?:#.*)?$""")
 CARGO_CACHE_DEFAULT_GB = 25
-# What a class guest's scratch disk holds before the job's free-space check: the
-# unpacked job image (plurx-ci is about 7 GB), the checkout and the filesystem's
-# own reserve. A 34 GiB guest could not give the 25 GB check room (ci-fleet
-# catalog, cluster_daemon and rust_units_archive, run 9390); 40 GiB can.
-GUEST_DISK_RESERVE_GIB = 10
+# What a class guest's disk budget holds before the job's free-space check: the
+# 4 GiB VM root image, then on the scratch disk the unpacked job image (plurx-ci
+# is about 7 GB), the checkout and the filesystem's own reserve. A 40 GiB guest
+# measured 29 GB free at that check (run 9367); a 34 GiB one could not give the
+# 25 GB default room (run 9390).
+GUEST_DISK_RESERVE_GIB = 12
 
 
 def required_free_disk_gb(job: WorkflowJob) -> int | None | str:
     """The free workspace disk a job's Cargo cache steps demand, in GB: None when it
-    uses no Cargo cache, or a reason string when a `disk-gb` cannot be read."""
-    if CARGO_CACHE_ACTION not in job.block:
+    uses no Cargo cache, or a reason string when a step or `disk-gb` is written in
+    a form this reader cannot parse."""
+    lines = [line for line in job.block.splitlines() if not line.lstrip().startswith("#")]
+    mentions = [line for line in lines if CARGO_CACHE_MENTION.search(line)]
+    if not mentions:
         return None
-    values = re.findall(r"(?m)^ +disk-gb: (.+)$", job.block)
-    needed = CARGO_CACHE_DEFAULT_GB if len(values) < job.block.count(CARGO_CACHE_ACTION) else 0
-    for value in values:
-        match = re.fullmatch(r"([\"']?)([1-9][0-9]{0,3})\1", value.strip())
+    for line in mentions:
+        if not CARGO_CACHE_STEP.match(line):
+            return f"its Cargo cache step {line.strip()!r} is not one plain `uses:` line"
+    needed, sized = 0, 0
+    for line in lines:
+        if "disk-gb" not in line:
+            continue
+        match = CARGO_CACHE_DISK.match(line)
         if not match:
-            return f"its Cargo cache disk-gb {value.strip()!r} is not a whole number"
-        needed = max(needed, int(match[2]))
-    return needed
+            return f"its Cargo cache disk-gb {line.strip()!r} is not one plain `disk-gb:` line"
+        value = next(group for group in match.groups() if group is not None)
+        if not re.fullmatch(r"[1-9][0-9]{0,3}", value):
+            return f"its Cargo cache disk-gb {value!r} is not a whole number"
+        needed, sized = max(needed, int(value)), sized + 1
+    return needed if sized >= len(mentions) else max(needed, CARGO_CACHE_DEFAULT_GB)
 
 
 def class_ceiling_breaches(workflows: list[Workflow], roster: dict) -> list[str]:
@@ -284,7 +298,7 @@ def class_ceiling_breaches(workflows: list[Workflow], roster: dict) -> list[str]
                 elif disk is not None and disk + GUEST_DISK_RESERVE_GIB > row["max_disk_gib"]:
                     found.append(
                         f"{where} runs on label class `{label}` and its Cargo cache demands {disk} GB free; with "
-                        f"the guest's {GUEST_DISK_RESERVE_GIB} GiB for the image and checkout that needs a "
+                        f"the guest's {GUEST_DISK_RESERVE_GIB} GiB for the VM and job images and the checkout that needs a "
                         f"{disk + GUEST_DISK_RESERVE_GIB} GiB disk, and the class maximum is {row['max_disk_gib']} "
                         f"GiB. ci-fleet would start every attempt and the job would refuse to run. Lower its "
                         f"disk-gb, move the job to a larger class, or raise this class's max_profile in the "
