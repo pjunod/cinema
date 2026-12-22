@@ -3,16 +3,15 @@
 
 Safe to run again: finished downloads, passwords and accounts are kept.
 """
+import hashlib
 import json
 import os
 import secrets
-import shutil
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
-import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -22,43 +21,43 @@ STATE = Path(os.environ.get("CINEMA_DEMO_STATE", "/root/cinema-demo"))
 MEDIA = Path(os.environ.get("CINEMA_DEMO_MEDIA", "/srv/cinema-demo/Open Films"))
 WAIT_SECONDS = int(os.environ.get("CINEMA_DEMO_WAIT", "900"))
 LIBRARY = "Open Films"
-BLENDER = "https://download.blender.org/"
+ARCHIVE = "https://archive.org/download/"
 
-# title, year, source, plot. All are Blender Foundation films under CC BY.
+# title, year, source, SHA-256, plot. All are Blender Foundation films under CC BY.
+# Blender's own download site refuses AWS addresses, so these are the copies
+# published on the Internet Archive.
 FILMS = [
-    ("Big Buck Bunny", "2008", "demo/movies/BBB/bbb_sunflower_1080p_30fps_normal.mp4.zip",
+    ("Big Buck Bunny", "2008", "BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4",
+     "46f62396c755e1ed0ab856a1521378d54196e125ef1a1643a199af087a15046b",
      "A gentle giant rabbit takes his revenge on three woodland bullies."),
-    ("Elephants Dream", "2006", "ED/elephantsdream-1024-h264-st-aac.mov",
+    ("Elephants Dream", "2006", "ElephantsDream/ed_hd.mp4",
+     "9766c83b135ef10df2d7f5b232058e93cef9199556b2cc44ca234b75e39b1e30",
      "Two characters explore a strange and seemingly infinite machine."),
-    ("Sintel", "2010", "durian/movies/Sintel.2010.720p.mkv.zip",
+    ("Sintel", "2010", "Sintel/sintel-2048-stereo.mp4",
+     "24820089e5882c604eec07d6a2382ab28d28a951909aea29b0ab63fb63d80299",
      "A lonely young woman searches the world for the dragon she befriended."),
-    ("Tears of Steel", "2012", "demo/movies/ToS/tears_of_steel_720p.mov",
+    ("Tears of Steel", "2012", "Tears-of-Steel/tears_of_steel_720p.mov",
+     "efa9062d9cdb7a338e40ad530dfdf234806743f29ae6a1a136b97ece4e588e8f",
      "Warriors and scientists gather in Amsterdam to save the world from robots."),
 ]
 LICENCE = "(c) Blender Foundation. Licensed under Creative Commons Attribution."
 
 
 def fetch_film(film):
-    title, year, source, plot = film
-    suffix = Path(source.removesuffix(".zip")).suffix
-    target = MEDIA / f"{title}{suffix}"
+    title, year, source, sha256, plot = film
+    target = MEDIA / f"{title}{Path(source).suffix}"
     if not target.exists():
         part = MEDIA.parent / f"{title}.download"
-        with urllib.request.urlopen(BLENDER + source, timeout=60) as reply, part.open("wb") as out:
-            shutil.copyfileobj(reply, out, 1 << 20)
-        ready = part
-        if source.endswith(".zip"):
-            ready = MEDIA.parent / f"{title}.film"
-            with zipfile.ZipFile(part) as archive:
-                # Read by our own name; never extract to a path the archive picks.
-                member = max(archive.infolist(), key=lambda entry: entry.file_size)
-                with archive.open(member) as source_file, ready.open("wb") as out:
-                    shutil.copyfileobj(source_file, out, 1 << 20)
+        # The archive can be slow, so an interrupted transfer resumes.
+        subprocess.run(["curl", "-fsSL", "--retry", "10", "--retry-all-errors", "-C", "-",
+                        "-o", str(part), ARCHIVE + source], check=True)
+        with part.open("rb") as film_file:
+            found = hashlib.file_digest(film_file, "sha256").hexdigest()
+        if found != sha256:
             part.unlink()
-        subprocess.run(["ffprobe", "-v", "error", "-show_format", str(ready)],
-                       check=True, stdout=subprocess.DEVNULL)
-        ready.chmod(0o644)
-        ready.rename(target)
+            sys.exit(f"{title}: the download does not match its checksum")
+        part.chmod(0o644)
+        part.rename(target)
     nfo = target.with_suffix(".nfo")
     nfo.write_text(f"<movie><title>{escape(title)}</title><premiered>{year}-01-01</premiered>"
                    f"<plot>{escape(plot)} {LICENCE}</plot></movie>\n")
