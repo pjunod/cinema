@@ -209,10 +209,14 @@ pub fn lifecycle(i: &InstallationV1, operation: Operation) -> Result<ControlResu
     require_owner(i)?;
     let store = TransactionStore::locked(i)?;
     if operation == Operation::Start {
-        if store.active()?.is_some_and(|j| !j.terminal()) {
+        if let Some(j) = store.active()?.filter(|j| !j.terminal()) {
             return Err(Error::new(
                 ErrorCode::RecoveryRequired,
-                "unresolved transaction holds startup; run explicit recovery",
+                transaction::recovery_message(
+                    i,
+                    &j,
+                    "unresolved transaction holds startup; run explicit recovery".into(),
+                ),
             ));
         }
         let after = supervisor::start(i)?;
@@ -806,8 +810,10 @@ pub fn recover(i: &InstallationV1, id: &str) -> Result<()> {
             restart_unchanged(i, &store, &mut j)
         }
         Phase::Restoring if transaction::restores_unchanged(i, &j) => {
+            // No files are replaced under the recorded policy, so a config
+            // edited to repair the failed start does not hold it; the start
+            // itself still refuses a masked or externally managed service.
             transaction::verify_unchanged(i, &store, &j)?;
-            transaction::revalidate_policy(i, &j)?;
             restart_unchanged(i, &store, &mut j)
         }
         Phase::Restoring if i.method == InstallMethod::MacosNative && j.operation == Operation::Upgrade => {
@@ -832,6 +838,13 @@ pub fn recover(i: &InstallationV1, id: &str) -> Result<()> {
     }
 }
 
+/// The operator stopped the service and turned its startup off after `j`
+/// began. Finishing `j` must not start it again.
+fn disabled_since(j: &JournalV1, now: &supervisor::Observation) -> bool {
+    now.stopped()
+        && j.initial_startup.state == StartupState::Enabled
+        && now.startup.state == StartupState::Disabled
+}
 /// Finish a restoration that changed no files: start the daemon if it was
 /// meant to run and is not already up, then commit once it is ready.
 fn restart_unchanged(
@@ -840,12 +853,15 @@ fn restart_unchanged(
     j: &mut JournalV1,
 ) -> Result<()> {
     let result = (|| {
-        if j.initial_running && j.operation != Operation::Stop {
+        if j.initial_running
+            && j.operation != Operation::Stop
+            && !disabled_since(j, &supervisor::observe(i)?)
+        {
             authorize_start(store, j)?;
             supervisor::request_start(i)?;
             wait_ready(i, j, None)?;
         }
-        j.transition(Phase::Committed)?;
+        j.transition(transaction::unchanged_outcome(j))?;
         j.start_permit_expires = None;
         j.detail = None;
         store.save(j)
@@ -909,6 +925,38 @@ fn restore_promoted_native(
 #[cfg(test)]
 mod readiness_tests {
     use super::*;
+
+    #[test]
+    fn recovery_leaves_a_service_disabled_after_the_restart_stopped() {
+        let mut j: JournalV1 = serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "transaction_id": uuid::Uuid::new_v4().to_string(),
+            "installation_id": uuid::Uuid::new_v4().to_string(),
+            "operation": "restart", "old_version": "0.7.0", "target_version": null,
+            "phase": "restoring", "initial_running": true,
+            "initial_startup": {"state": "enabled", "detail": null},
+            "policy_revision": "fixture", "config_digest": "fixture",
+            "rollback": "binary_compatible"
+        }))
+        .expect("journal fixture");
+        let now = |startup| supervisor::Observation {
+            state: ServiceState::Stopped,
+            startup: StartupStateV1::new(startup),
+            process: None,
+            supervisor: SupervisorIdentityV1 {
+                kind: SupervisorKind::Systemd,
+                name: "fixture".into(),
+                invocation_id: String::new(),
+            },
+            policy_revision: "fixture".into(),
+        };
+        assert!(disabled_since(&j, &now(StartupState::Disabled)));
+        assert!(!disabled_since(&j, &now(StartupState::Enabled)));
+        j.initial_startup = StartupStateV1::new(StartupState::Disabled);
+        assert!(
+            !disabled_since(&j, &now(StartupState::Disabled)),
+            "a server started by hand was already disabled"
+        );
+    }
 
     #[test]
     fn matched_candidate_waits_for_readiness_and_mismatches_are_diagnosed() {
