@@ -2953,6 +2953,24 @@ fn a_relayed_preparation_needs_the_declared_vocabulary() {
     );
 }
 
+/// `later` is the same offer as `earlier`. Only the advisory time left is
+/// rendered again each time it is sent, so it must be present in both and may
+/// only shrink.
+#[track_caller]
+fn assert_same_offer(later: &ControlAction, earlier: &ControlAction) {
+    let expires = |action: &ControlAction| match action {
+        ControlAction::Prepare { expires_in_ms, .. } => {
+            expires_in_ms.expect("a sent offer carries its time left")
+        }
+        other => panic!("expected a prepare, got {other:?}"),
+    };
+    assert_eq!(
+        later.without_advisory_deadline(),
+        earlier.without_advisory_deadline()
+    );
+    assert!(expires(later) <= expires(earlier));
+}
+
 fn prepare_action() -> ControlAction {
     let session = uuid::Uuid::new_v4().to_string();
     ControlAction::Prepare {
@@ -4032,7 +4050,7 @@ fn preparation_acknowledgements_are_fenced_recorded_and_replayed() {
             ControlAcceptance::new(None, Some(&successor)).acknowledging(metadata.clone()),
         )
         .expect("metadata progress");
-    assert_eq!(progress.2, first.2);
+    assert_same_offer(&progress.2, &first.2);
     assert_eq!(state.preparation_directive(), None);
     assert_eq!(
         state
@@ -4060,7 +4078,7 @@ fn preparation_acknowledgements_are_fenced_recorded_and_replayed() {
             ControlAcceptance::new(None, Some(&successor)).acknowledging(buffered.clone()),
         )
         .expect("buffer progress");
-    assert_eq!(buffered_response.2, first.2);
+    assert_same_offer(&buffered_response.2, &first.2);
     assert_eq!(
         state
             .prepared_action
@@ -4088,7 +4106,7 @@ fn preparation_acknowledgements_are_fenced_recorded_and_replayed() {
             ControlAcceptance::new(None, Some(&successor)).acknowledging(stale),
         )
         .expect("stale acknowledgement is harmless");
-    assert_eq!(ignored.2, first.2);
+    assert_same_offer(&ignored.2, &first.2);
     assert_eq!(state.preparation_directive(), None);
 
     let committed = ActionAcknowledgement {
@@ -4700,7 +4718,7 @@ fn a_changed_payload_cannot_consume_the_next_sequence() {
         .expect("the rejected payload did not consume sequence two");
     assert_eq!(recovered.0, ControlDisposition::Accepted);
     assert_eq!(recovered.1, 2);
-    assert_eq!(recovered.2, accepted.2);
+    assert_same_offer(&recovered.2, &accepted.2);
 }
 
 #[test]
@@ -5536,17 +5554,7 @@ async fn a_staged_successor_round_trips_through_the_actor_mailbox() {
         .await
         .expect("rolling actor replays the preparation");
     assert_eq!(replay.disposition, ControlDisposition::Replay);
-    // The replay is the same action; only its advisory time-left is
-    // re-rendered for the moment it is sent (AC-5), so it can be no larger.
-    assert_eq!(
-        replay.action.without_advisory_deadline(),
-        accepted.action.without_advisory_deadline()
-    );
-    let expires = |action: &ControlAction| match action {
-        ControlAction::Prepare { expires_in_ms, .. } => *expires_in_ms,
-        _ => None,
-    };
-    assert!(expires(&replay.action) <= expires(&accepted.action));
+    assert_same_offer(&replay.action, &accepted.action);
 
     assert_eq!(
         handle

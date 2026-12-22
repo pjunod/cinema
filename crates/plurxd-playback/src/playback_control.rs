@@ -5168,7 +5168,7 @@ impl ControlState {
             (
                 ControlDisposition::Replay,
                 self.last_sequence,
-                self.render_prepare_deadline(&self.prior_action, crate::media_sessions::unix_ms()),
+                self.render_prepare_deadline(&self.prior_action, unix_ms()),
                 client_platform,
                 self.prior_action_suppressed,
             )
