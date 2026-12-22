@@ -45,6 +45,10 @@ class MpvError(Exception):
     pass
 
 
+class MpvClosed(MpvError):
+    """mpv's IPC connection has ended: mpv has exited or is exiting."""
+
+
 class MpvTooOld(MpvError):
     """The renderer is a release without the properties Cinema relies on."""
 
@@ -284,7 +288,7 @@ class Mpv:
 
     def command(self, *args, timeout=5.0):
         if self.closed or self._sock is None:
-            raise MpvError("mpv is not running")
+            raise MpvClosed("mpv is not running")
         with self._send_lock:
             self._next_id += 1
             request_id = self._next_id
@@ -292,13 +296,13 @@ class Mpv:
             try:
                 self._sock.sendall(payload.encode("utf-8"))
             except OSError as error:
-                raise MpvError(f"mpv IPC write failed: {error}") from None
+                raise MpvClosed(f"mpv IPC write failed: {error}") from None
         deadline = time.monotonic() + timeout
         with self._reply_ready:
             while request_id not in self._replies:
                 remaining = deadline - time.monotonic()
                 if self.closed:
-                    raise MpvError("mpv closed")
+                    raise MpvClosed("mpv closed")
                 if remaining <= 0:
                     raise MpvError(f"mpv did not answer {args[0]}")
                 self._reply_ready.wait(remaining)
@@ -331,6 +335,16 @@ class Mpv:
         except MpvError:
             pass
 
+    def exit_status(self, timeout=5.0):
+        """The status of an mpv that is on its way out, or None if it stays."""
+        if self.proc is None:
+            return None
+        try:
+            # The lease helper restores the desktop between mpv's exit and its own.
+            return self.proc.wait(timeout=timeout + (15 if self.tv_route is not None else 0))
+        except subprocess.TimeoutExpired:
+            return None
+
     def quit(self, timeout=5.0):
         if self.proc is None:
             return
@@ -342,9 +356,7 @@ class Mpv:
                 self.command("quit", timeout=2.0)
             except MpvError:
                 pass
-        try:
-            self.proc.wait(timeout=timeout + (15 if self.tv_route is not None else 0))
-        except subprocess.TimeoutExpired:
+        if self.exit_status(timeout) is None:
             self.kill()
         self._close_socket()
 

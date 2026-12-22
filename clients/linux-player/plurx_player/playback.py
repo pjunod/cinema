@@ -18,7 +18,7 @@ from threading import Thread
 from .caps import MUXED_AUDIO_ENTRIES, control_capabilities
 from .audio_route import NO_ROUTE
 from .api import ApiError, error_text
-from .mpv import CLOSED, MpvError, audio_driver_for
+from .mpv import CLOSED, MpvClosed, MpvError, audio_driver_for
 from .speaker_atmos import SpeakerAtmos
 from .badges import NATIVE_MAPPER, video_facts
 from .cinema import context as cinema_context, display_title, quality_choices
@@ -589,6 +589,8 @@ class Playback:
 
     def load(self, url, start_local_s):
         if not self.speaker_atmos.detach():
+            if self.mpv.closed:
+                raise MpvClosed("mpv closed")
             raise MpvError("Could not restore the original audio route")
         self.speaker_atmos.reset()
         self.reset_renderer_facts()

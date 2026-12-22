@@ -22,6 +22,9 @@ from plurx_player.audio_route import Route
 from plurx_player import playback as playback_module
 from plurx_player.trust import TrustStore, zenity_confirm
 
+REPO = os.path.join(os.path.dirname(__file__), "..", "..", "..")
+SURFACE_CONTRACT = os.path.join(REPO, "tests", "playback", "playback-surface-contract.json")
+
 
 def bearer(request):
     return request["headers"].get("Authorization")
@@ -561,9 +564,9 @@ class CreateNotYet(LauncherCase):
         self.assertEqual(spent.reason, "ladder_spent")
         self.assertEqual(playback_module.CreateLadder(0.0).remaining_ms(75.0), 0)
 
+    @unittest.skipUnless(os.path.exists(SURFACE_CONTRACT), "needs the plurx source tree")
     def test_the_ladder_matches_the_contract_and_the_other_clients(self):
-        root = os.path.join(os.path.dirname(__file__), "..", "..", "..")
-        with open(os.path.join(root, "tests", "playback", "playback-surface-contract.json"), encoding="utf-8") as f:
+        with open(SURFACE_CONTRACT, encoding="utf-8") as f:
             contract = json.load(f)
         rows = []
 
@@ -580,7 +583,7 @@ class CreateNotYet(LauncherCase):
         walk(contract)
         self.assertEqual(len(rows), 1)
         self.assertEqual(playback_module.CREATE_NOT_YET_CODES, frozenset(rows[0]["codes"]))
-        with open(os.path.join(root, "crates", "plurxd", "src", "web", "playback-policy.js"), encoding="utf-8") as f:
+        with open(os.path.join(REPO, "crates", "plurxd", "src", "web", "playback-policy.js"), encoding="utf-8") as f:
             web = f.read()
         # Only inside the frozen CREATE_RETRY object.
         block = re.search(r"CREATE_RETRY = Object\.freeze\(\{(.*?)\n  \}\);", web, re.S)
@@ -1088,6 +1091,47 @@ class TelevisionRoute(LauncherCase):
         self.assertEqual(self.run_launcher(tv_restore=lambda env, log: None, tv_probe=self.probe,
                                            tv_controls=self.controls_window), 0)
         self.assertIn(["quit"], self.mpv.commands())
+
+    def test_a_control_window_closed_while_playback_starts_is_a_stop_and_not_an_error(self):
+        self.choose_tv()
+        self.controls_window = lambda ipc, connector, env: (
+            self.controls.append(connector) or subprocess.Popen([sys.executable, "-c", "pass"]))
+        watch = launcher_module._watch_controls
+
+        def watch_until_mpv_has_quit(controls, mpv, *rest):
+            result = watch(controls, mpv, *rest)
+            deadline = time.monotonic() + 10
+            while not mpv.closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(mpv.closed)
+            return result
+        with mock.patch.object(launcher_module, "_watch_controls", watch_until_mpv_has_quit):
+            self.assertEqual(self.run_launcher(tv_restore=lambda env, log: None, tv_probe=self.probe,
+                                               tv_controls=self.controls_window), 0)
+        self.assertEqual(self.errors, [])
+
+    def end_mpv_as_playback_starts(self, how):
+        """mpv ends on the desktop before the first command of playback."""
+        start = playback_module.Playback.start
+
+        def ended(playback):
+            getattr(self.mpv, how)()
+            deadline = time.monotonic() + 10
+            while not playback.mpv.closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(playback.mpv.closed)
+            return start(playback)
+        return mock.patch.object(playback_module.Playback, "start", ended)
+
+    def test_closing_the_player_while_playback_starts_is_a_stop_and_not_an_error(self):
+        with self.end_mpv_as_playback_starts("close"):
+            self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(self.errors, [])
+
+    def test_a_crash_while_playback_starts_is_still_reported(self):
+        with self.end_mpv_as_playback_starts("crash"):
+            self.assertEqual(self.run_launcher(), launcher_module.EXIT_PLAYBACK)
+        self.assertEqual(len(self.errors), 1)
 
     def test_an_unavailable_television_says_why_and_plays_on_the_desktop(self):
         self.choose_tv()
