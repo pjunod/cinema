@@ -57,6 +57,6 @@ terminal light --accent on --panel2
 terminal light --btn-ink on --accent
 
 # noirr — the brand theme; matinee (light) and the crimson button ink are
-# kit-exact values from brand/tokens.css, so changing one is a brand decision
+# kit-exact values from docs/brand/tokens.css, so changing one is a brand decision
 # and the kit file changes in the same commit. Not ours to fix unilaterally.
 noirr dark --btn-ink on --accent

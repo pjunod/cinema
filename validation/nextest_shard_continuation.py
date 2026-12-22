@@ -260,11 +260,16 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # the head's. No select, build, plan, shard, verdict or gate command, filter, image or bound
 # changes, and the merge-base command itself is as before.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': '8d153bbc8c8121eebacb1ca64bc254e69c04ea058619f873aa4fa4cfa01a4d4e',
+ # main-fast-lane.yml and rust-units.yml re-reviewed for the light class: their container
+ # jobs that ran on `general` (preflight, paperwork, scope, structure, web_compile, the
+ # promotion gate; rust-units select, verdict and gate) run on ci-fleet-plurx-light-v1, whose
+ # VM has no swap, so --memory-swap goes and --memory/--cpus shrink. Every compile and test
+ # command, filter, image, needs edge and shard step is unchanged.
+ '.github/workflows/main-fast-lane.yml': '50074e4bce297d6b5f9dee8b03d8dc6c7d2f3050e3af606beaee48352f0eefdc',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '0a45d8f76245e0e9ee00d00c453a56e947674640bc6fdc771f2cc55437bee25b',
+ '.github/workflows/rust-units.yml': '405e0348a16c905673c1aa93b82f032b981af57b0ef3cebe4c8c21b5f9a07a0d',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
@@ -288,7 +293,10 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # The shared evidence ledger (validation/evidence.py) joins the manifest's harness.
 # #2701 (b497bd8e92) widens the daemon-wide census and inventory reads to
 # crates/plurxd*/src/** and declares their new walk sites: dynamic inputs only.
-RELOCATED_RUST_INPUTS_SHA256 = 'c5ef56a8c7fa2324cbd2fc422d2cc545f7a5d3ea2ea33dec2a9ab23aed72538c'
+# The root layout cleanup renames exempt globs only (docker/, formal/,
+# tests/workspaces/; brand/, swarm/ and the root example config are gone):
+# no unit input or harness file changes.
+RELOCATED_RUST_INPUTS_SHA256 = 'd8032edf7f1f8973026b1ec23b828f7be775dc341a5424ca5d6bac016a9c8a47'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

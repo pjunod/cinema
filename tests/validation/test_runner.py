@@ -478,7 +478,7 @@ class CatalogCase(unittest.TestCase):
         self.assertTrue(test_count_guard["cluster_auth"])
 
         for store_shard_path in (
-            "Dockerfile.store-shard",
+            "docker/Dockerfile.store-shard",
             "validation/store_shard.py",
             "tests/validation/test_store_shard.py",
         ):
@@ -643,7 +643,6 @@ class CatalogCase(unittest.TestCase):
                 "AGENTS.md",
                 "scripts/paperwork",
                 "scripts/ci-failures",
-                "swarm/builder.txt",
                 "docs/ci/PAPERWORK.md",
                 "tests/operations/doc-size-allowlist.txt",
             ),
@@ -816,6 +815,20 @@ class CatalogCase(unittest.TestCase):
         self.assertTrue(is_docs_only((".github/PULL_REQUEST_TEMPLATE.md",)))
         self.assertFalse(is_docs_only(("clients/apple/Sources/Notes.md",)))
         self.assertFalse(is_docs_only(("crates/plurx-core/README.md",)))
+
+    def test_ci_scope_treats_brand_build_inputs_as_shipped_source(self):
+        # docs/brand holds prose beside inputs the clients ship; only the prose
+        # may take the documentation lane.
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        for path, lane in (("docs/brand/tokens.css", "web_layout"),
+                           ("docs/brand/export/icon-512.png", "release_build")):
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file())
+                scope = scope_for_paths(catalog, (path,))
+                self.assertFalse(scope["docs_only"])
+                self.assertTrue(scope["rust"])
+                self.assertTrue(scope[lane])
+        self.assertTrue(is_docs_only(("docs/brand/BRAND.md",)))
 
     def test_ci_scope_does_not_treat_selector_changes_as_documentation(self):
         catalog = load_catalog(ROOT / "validation/points.toml")

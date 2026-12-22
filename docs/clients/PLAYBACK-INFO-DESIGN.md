@@ -7,15 +7,15 @@ the UI design reference (§3.1) · **Merges:** Fable's proposal (`78179bc`) and 
 (`ba92eb2`) · **Agreed in:** effort rooms `R-837FFB16` (13 of 13 decision
 points) and `R-89D7CE84` (revision 4) · **Held to:** `docs/clients/UI-DESIGN-REFERENCE.md`
 and the Marquee design contract, both of 2026-12-06 · **Written:** 2026-12-12
+· **Amended by:** [finding](PLAYBACK-INFO-FINDING-AMENDMENT.md)
 · **Scope:** the design; the build order and file ownership are in the
 implementation plan
 
-Two independent reviews of the playback info screens were written on
-2026-12-12, one by Fable (Claude) and one by Astra (Codex). This document is
-the single design the two agents settled on. Read §1 for the design in one
-page, §2 for what each page holds, §3 for how it looks and moves on each of
-the six surfaces, §3.1 for how it meets the UI design reference, and §6 for
-the repairs it depends on. The renderings are in
+Fable (Claude) and Astra (Codex) each reviewed the playback info screens on
+2026-12-12. This is the single design they settled on. Read §1 for the design
+in one page, §2 for what each page holds, §3 for how it looks and moves on the
+six surfaces, §3.1 for how it meets the UI design reference, and §6 for the
+repairs it depends on. The renderings are in
 [renderings/](playback-info-design/renderings/); the generator is [build.py](playback-info-design/build.py). Sample
 values in the renderings are invented.
 
@@ -192,7 +192,7 @@ field has none, has a group its page lacks, or names an unknown session kind.
 
 | Surface | Container | Moving between pages | Closing |
 |---|---|---|---|
-| Web | Panel docked on the right, 456 px, when at least 900 px of player remains; otherwise the phone sheet | Tab row: Overview, Picture, Audio, Health, Live, Diagnostics. Overview rows also open their topic. A tab appears only once its page has a reading | `i`, Escape, close button. Focus returns to Info |
+| Web | Panel docked on the right, 456 px, when at least 900 px of player remains; otherwise the phone sheet | Tab row: Overview, Picture, Audio, Health, Live, Diagnostics. Overview rows also open their topic. A tab appears only once its page has a reading. Up, Down and the page keys read a page longer than the panel | `i`, Escape, close button. Focus returns to Info |
 | iPad | Docked inspector, 440 pt, in regular width when at least 480 pt of picture remains beside it (920 pt of width); otherwise the phone's bottom sheet, which is what portrait gets on every iPad narrower than 920 pt | Same tab row | Close button, Escape on a keyboard |
 | iPhone and Android phone, portrait | Bottom sheet with a grabber below the picture | Overview row opens a topic; the on-screen chevron returns to Overview | Swipe down, close button. System Back closes the sheet from any depth |
 | Phones, short landscape | Side sheet, 364 pt | Same as portrait | Same as portrait |

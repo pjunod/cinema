@@ -34,12 +34,12 @@ struct Adopted {
 
 pub struct Runtime {
     sources: RwLock<VecDeque<Arc<runtime::VerifiedSource>>>,
-    paused: std::sync::Mutex<VecDeque<runtime::PausedVerification>>,
     promotions: std::sync::Mutex<promotion::Promotions>,
-    /// Promoted provisional assets an earlier boot attested that this boot
-    /// joined with its own complete digest: the held revision and identity,
-    /// and the asset's revision key. Kept per file, so a re-held source of
-    /// the same object still vouches for them.
+    /// Digest-holding assets this boot joined: a promoted provisional asset
+    /// an earlier boot attested, joined with this boot's complete digest or
+    /// as an unconfirmed binding, or a full-digest asset joined unconfirmed.
+    /// Each records the held revision and identity and the asset's key, and
+    /// is kept per file, so a re-held source of the same object still vouches.
     adopted: std::sync::Mutex<VecDeque<Adopted>>,
     reads: Arc<read_attestation::ReadAttestations>,
     pub wake: Notify,
@@ -60,7 +60,6 @@ impl Runtime {
     pub(crate) fn new() -> Self {
         Self {
             sources: RwLock::new(VecDeque::new()),
-            paused: std::sync::Mutex::new(VecDeque::new()),
             promotions: std::sync::Mutex::new(promotion::Promotions::default()),
             adopted: std::sync::Mutex::new(VecDeque::new()),
             reads: read_attestation::ReadAttestations::new(),
@@ -73,54 +72,14 @@ impl Runtime {
             cue_leases: cue_lease::CueLeases::default(),
         }
     }
-    fn paused(&self) -> std::sync::MutexGuard<'_, VecDeque<runtime::PausedVerification>> {
-        self.paused
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-    /// Keeps an interrupted source verification so the next attempt for the
-    /// same revision resumes its held prefix instead of rehashing from zero.
-    pub(crate) fn park_verification(&self, paused: runtime::PausedVerification) {
-        let mut entries = self.paused();
-        if let Some(index) = entries
-            .iter()
-            .position(|entry| entry.revision().file_id == paused.revision().file_id)
-        {
-            // Concurrent attempts for one file each park their own prefix; a
-            // shorter one never displaces the longer verified prefix.
-            if entries[index].revision() == paused.revision()
-                && entries[index].hashed_bytes() >= paused.hashed_bytes()
-            {
-                return;
-            }
-            entries.remove(index);
-        }
-        entries.push_back(paused);
-        while entries.len() > 8 {
-            entries.pop_front();
-        }
-    }
-    /// Takes the parked verification for exactly this revision. A parked
-    /// prefix for another revision of the file is stale and is dropped.
-    pub(crate) fn resume_verification(
-        &self,
-        revision: &plurx_core::store::subtitle_translation::SourceRevision,
-    ) -> Option<runtime::PausedVerification> {
-        let mut entries = self.paused();
-        let index = entries
-            .iter()
-            .position(|entry| entry.revision().file_id == revision.file_id)?;
-        let entry = entries.remove(index)?;
-        (entry.revision() == revision).then_some(entry)
-    }
     fn adopted(&self) -> std::sync::MutexGuard<'_, VecDeque<Adopted>> {
         self.adopted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    /// Record that `source` joined the promoted provisional asset keyed by
-    /// `key`: the store accepted its complete digest as that asset's
-    /// promoted digest.
+    /// Record that `source` joined the digest-holding asset keyed by `key`:
+    /// the store accepted this boot's binding to it, with the complete digest
+    /// this boot hashed or as an unconfirmed binding awaiting its re-proof.
     pub(crate) fn adopt(&self, source: &runtime::VerifiedSource, key: &str) {
         let mut adopted = self.adopted();
         adopted.retain(|known| known.key != key);
@@ -133,9 +92,14 @@ impl Runtime {
             adopted.pop_front();
         }
     }
+    /// Forget the asset keyed by `key`: its re-proof found another digest,
+    /// so this boot's held object no longer vouches for it.
+    pub(crate) fn unadopt(&self, key: &str) {
+        self.adopted().retain(|known| known.key != key);
+    }
     /// Whether the held `source` proves an asset keyed by `key` under
     /// `proof`: on its own, or as the same held object that joined that
-    /// promoted provisional asset.
+    /// digest-holding asset.
     pub(crate) fn vouches(
         &self,
         source: &runtime::VerifiedSource,
@@ -143,12 +107,11 @@ impl Runtime {
         key: &str,
     ) -> bool {
         source.vouches(proof, key)
-            || (proof == SourceProofKind::Local
-                && self.adopted().iter().any(|known| {
-                    known.key == key
-                        && known.revision == *source.revision()
-                        && known.identity == source.identity()
-                }))
+            || self.adopted().iter().any(|known| {
+                known.key == key
+                    && known.revision == *source.revision()
+                    && known.identity == source.identity()
+            })
     }
     /// How many read attestations this process has started or cached.
     #[cfg(any(test, feature = "test-support"))]
