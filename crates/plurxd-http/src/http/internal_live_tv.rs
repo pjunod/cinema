@@ -195,12 +195,25 @@ pub(crate) async fn resource(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StatusCode> {
-    if !state.cluster.authority().state().ready {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    // Before the hold, so only an authenticated peer can wait in it.
     authorize(&state, &headers, &body, RESOURCE_PATH).await?;
     let request = serde_json::from_slice::<LiveTvResourceRequest>(&body)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+    resource_authorized(&state, &headers, request).await
+}
+
+/// The owner's own loss of authority is waited out here: the ingress that
+/// relayed this request may hold quorum throughout, so its hold says nothing
+/// about this node. The ingress allows the exchange longer than one grace.
+async fn resource_authorized(
+    state: &AppState,
+    headers: &HeaderMap,
+    request: LiveTvResourceRequest,
+) -> Result<Response, StatusCode> {
+    state.live_tv.authority().hold_for_outage_resolution().await;
+    if !state.cluster.authority().state().ready {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let content_type = match &request {
         LiveTvResourceRequest::Segment { .. }
         | LiveTvResourceRequest::Fragment { .. }
@@ -222,7 +235,7 @@ pub(crate) async fn resource(
         .await;
     let response = match response {
         Ok(response) => response,
-        Err(error) => return Ok(signed_wire_error(&state, &headers, RESOURCE_PATH, error)),
+        Err(error) => return Ok(signed_wire_error(state, headers, RESOURCE_PATH, error)),
     };
     if let Some(content_type) = content_type {
         let status = response.status();
@@ -233,8 +246,8 @@ pub(crate) async fn resource(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         signed_bytes_response(
-            &state,
-            &headers,
+            state,
+            headers,
             RESOURCE_PATH,
             status,
             content_type,
@@ -462,5 +475,52 @@ async fn authorize_voter(
         Ok(auth.node_id)
     } else {
         Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// An ingress that holds quorum relays to an owner that has lost it: the
+    /// owner waits out its own loss, and refuses when it outlasts the grace.
+    #[tokio::test]
+    async fn a_relayed_live_tv_read_waits_for_the_owners_own_recovery() {
+        let (_app, state) = crate::http::tests::test_app_with_state();
+        let capability = state.live_tv.publish_session_for_test(b"transport-stream");
+        tokio::spawn(
+            state
+                .live_tv
+                .authority()
+                .serving_fence_loop(state.cluster.test_fence().subscribe()),
+        );
+        tokio::time::pause();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let read = || {
+            let state = state.clone();
+            let request = LiveTvResourceRequest::Segment {
+                capability: capability.clone(),
+                sequence: 1,
+            };
+            tokio::spawn(
+                async move { resource_authorized(&state, &HeaderMap::new(), request).await },
+            )
+        };
+
+        state.cluster.test_fence().validation_set_ready(false).await;
+        let held = read();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!held.is_finished(), "the owner waits while it is fenced");
+        state.cluster.test_fence().validation_set_ready(true).await;
+        let response = held.await.expect("relayed read").expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        tokio::time::sleep(crate::serving_fence::SERVING_FENCE_SESSION_GRACE).await;
+        state.cluster.test_fence().validation_set_ready(false).await;
+        assert_eq!(
+            read().await.expect("relayed read").err(),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
     }
 }

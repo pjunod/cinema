@@ -312,6 +312,57 @@ async fn live_tv_running_work_ends_when_the_fence_closes_during_a_loss() {
     assert!(!authority.running(admitted));
 }
 
+/// A held request waits for what is left of the outage's grace, not a grace of
+/// its own, and one that arrives after the outage expired is refused at once
+/// for as long as authority stays lost.
+#[tokio::test(start_paused = true)]
+async fn a_live_tv_hold_ends_with_the_outage_and_not_a_grace_after_arrival() {
+    let grace = crate::serving_fence::SERVING_FENCE_SESSION_GRACE;
+    let second = Duration::from_secs(1);
+    let (fence, authority, _task) = live_tv_authority_under_test();
+    authority.hold_for_outage_resolution().await;
+    let admitted = authority.admit().expect("authority at start");
+    tokio::time::sleep(Duration::from_millis(1)).await;
+
+    fence.validation_set_ready(false).await;
+    tokio::time::sleep(grace - second).await;
+    let arrived = tokio::time::Instant::now();
+    authority.hold_for_outage_resolution().await;
+    assert!(
+        arrived.elapsed() <= second + Duration::from_millis(5),
+        "held {:?}, past the outage's own expiry",
+        arrived.elapsed()
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(!authority.running(admitted), "the grace has run out");
+
+    for _ in 0..2 {
+        let arrived = tokio::time::Instant::now();
+        authority.hold_for_outage_resolution().await;
+        assert_eq!(
+            arrived.elapsed(),
+            Duration::ZERO,
+            "an expired outage has nothing left to wait for"
+        );
+        tokio::time::sleep(grace + second).await;
+    }
+
+    // Authority back, then a new loss: that one has a grace of its own.
+    fence.validation_set_ready(true).await;
+    tokio::time::sleep(grace + second).await;
+    fence.validation_set_ready(false).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let hold = authority.hold_for_outage_resolution();
+    tokio::pin!(hold);
+    assert!(
+        tokio::time::timeout(second, hold.as_mut()).await.is_err(),
+        "a new outage holds again"
+    );
+    fence.validation_set_ready(true).await;
+    hold.await;
+    assert!(authority.is_ready(), "released by the recovery");
+}
+
 /// The running session's own fence, through a loss inside the grace and
 /// one that outlasts it: kept and answered retryably first, ended after.
 #[tokio::test]
@@ -409,91 +460,7 @@ fn test_encode_delivery(height: u16) -> LiveDeliveryPlan {
 }
 
 fn test_session(directory: PathBuf, generation: i64) -> Arc<LiveTvSession> {
-    let now = tokio::time::Instant::now();
-    Arc::new(LiveTvSession {
-        capability: format!(
-            "ltv1.{}.{}",
-            base64url_encode(b"node-a"),
-            uuid::Uuid::new_v4()
-        ),
-        activation_token: uuid::Uuid::new_v4().to_string(),
-        request: LiveTvStartRequest {
-            expected_owner_node_id: "node-a".into(),
-            source_node_id: "node-a".into(),
-            user_id: 1,
-            user_name: "viewer".into(),
-            // `.simple()`, because that is the only spelling on the wire:
-            // 32 lower-case hex, whether a client minted it or the ingress
-            // did. A fixture carrying a hyphenated UUID is a fixture that
-            // cannot reproduce a real start, and that is how the owner's
-            // version-4 rule survived being wrong.
-            request_id: uuid::Uuid::new_v4().simple().to_string(),
-            channel_id: "7.1".into(),
-            config_generation: generation,
-            source_serving_generation: 0,
-            playback: None,
-            split_ingress: true,
-            client: None,
-        },
-        channel: LiveTvChannel {
-            id: "7.1".into(),
-            guide_number: "7.1".into(),
-            guide_name: "Test".into(),
-            favorite: false,
-            drm: false,
-            support: LiveTvChannelSupport::Ready,
-            hd: None,
-            video_codec: None,
-            audio_codec: None,
-            source_format: None,
-        },
-        device_id: "fixture-device".into(),
-        output: StdMutex::new(LiveTvOutput {
-            container: "hls".into(),
-            video: "h264".into(),
-            audio: "aac".into(),
-            height: 720,
-        }),
-        delivery: StdMutex::new(None),
-        device_ipv4: None,
-        owner_serving_generation: 0,
-        started: now,
-        directory,
-        cancel: CancellationToken::new(),
-        changed: tokio::sync::Notify::new(),
-        startup_waiters: AtomicUsize::new(0),
-        worker: StdMutex::new(None),
-        split_projection: tokio::sync::Mutex::new(split::Projection::default()),
-        resource_admission: Arc::new(tokio::sync::Semaphore::new(LOCAL_RESOURCE_CONCURRENCY)),
-        process: tokio::sync::Mutex::new(None),
-        decoder_unavailable: Arc::new(AtomicBool::new(false)),
-        source_format_changed: Arc::new(AtomicBool::new(false)),
-        encoder_diagnostic: Arc::new(StdMutex::new(None)),
-        source_format: Arc::new(StdMutex::new(None)),
-        source_format_expires_at: Arc::new(AtomicI64::new(0)),
-        tuner_bytes: Arc::new(AtomicU64::new(0)),
-        codec_qualification_counted: AtomicBool::new(false),
-        state: StdMutex::new(LiveTvSessionState {
-            phase: LiveTvSessionPhase::Active,
-            startup: None,
-            activated: true,
-            provisional_at: Some(now),
-            last_touch: now,
-            last_progress: now,
-            newest_listed: None,
-            media_sequence: 0,
-            publication: None,
-            output_progress: LiveTvOutputProgress::default(),
-            encoder: "software".into(),
-            error: None,
-            terminal_error: None,
-            cleanup: None,
-        }),
-        signal_cache: tokio::sync::Mutex::new(None),
-        transport: StdMutex::new(None),
-        seat_reserved: AtomicBool::new(false),
-        consumer: StdMutex::new(None),
-    })
+    fixture::session("node-a", directory, generation)
 }
 
 /// Put a session in the registry under a public identity, and give it the

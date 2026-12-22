@@ -428,3 +428,125 @@ async fn readiness_reports_missing_device_and_invalid_configuration_without_chan
         json!(true)
     );
 }
+
+/// The outage measured on a voter: 3.2 s without quorum, inside the grace.
+const BRIEF_LOSS: Duration = Duration::from_millis(3_245);
+const LIVE_SEGMENT: &[u8] = b"transport-stream";
+
+/// The real router over an owner with one playing session and Live TV's own
+/// fence loop, on a paused clock.
+async fn playing_owner() -> (axum::Router, AppState, String) {
+    let (app, state) = crate::http::tests::test_app_with_state();
+    let capability = state.live_tv.publish_session_for_test(LIVE_SEGMENT);
+    tokio::spawn(
+        state
+            .live_tv
+            .authority()
+            .serving_fence_loop(state.cluster.test_fence().subscribe()),
+    );
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    (app, state, capability)
+}
+
+fn spawn_request(
+    app: &axum::Router,
+    method: &str,
+    capability: &str,
+    resource: &str,
+) -> tokio::task::JoinHandle<(StatusCode, axum::body::Bytes)> {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(format!("/api/v1/live-tv/sessions/{capability}/{resource}"))
+        .body(Body::empty())
+        .expect("live request");
+    let app = app.clone();
+    tokio::spawn(async move {
+        let response = app.oneshot(request).await.expect("live response");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("live body");
+        (status, body)
+    })
+}
+
+/// What a web player asks for while it plays, and what each answers.
+const PLAYING_REQUESTS: [(&str, &str, StatusCode); 5] = [
+    ("GET", "master.m3u8", StatusCode::OK),
+    ("GET", "index.m3u8", StatusCode::OK),
+    ("GET", "segment-000001.ts", StatusCode::OK),
+    ("GET", "status", StatusCode::OK),
+    ("PUT", "keepalive", StatusCode::NO_CONTENT),
+];
+
+/// A loss shorter than the session grace ended web playback: the server kept
+/// the session and still answered its reads 503.
+#[tokio::test]
+async fn live_tv_requests_wait_out_a_loss_shorter_than_the_grace() {
+    let (app, state, capability) = playing_owner().await;
+    state.cluster.test_fence().validation_set_ready(false).await;
+    let held = PLAYING_REQUESTS.map(|(method, resource, expected)| {
+        (
+            resource,
+            expected,
+            spawn_request(&app, method, &capability, resource),
+        )
+    });
+    tokio::time::sleep(BRIEF_LOSS).await;
+    for (resource, _, request) in &held {
+        assert!(
+            !request.is_finished(),
+            "{resource} is neither served nor refused while authority is lost"
+        );
+    }
+    state.cluster.test_fence().validation_set_ready(true).await;
+    for (resource, expected, request) in held {
+        let (status, body) = request.await.expect("held request");
+        assert_eq!(status, expected, "{resource}: {body:?}");
+        if resource == "segment-000001.ts" {
+            assert_eq!(&body[..], LIVE_SEGMENT);
+        }
+    }
+}
+
+/// The hold is bounded by the grace: a longer loss still refuses, serves
+/// nothing, and refuses later requests without another wait.
+#[tokio::test]
+async fn live_tv_requests_fail_when_a_loss_outlasts_the_grace() {
+    let grace = crate::serving_fence::SERVING_FENCE_SESSION_GRACE;
+    let (app, state, capability) = playing_owner().await;
+    state.cluster.test_fence().validation_set_ready(false).await;
+    let lost_at = tokio::time::Instant::now();
+    let held = PLAYING_REQUESTS.map(|(method, resource, _)| {
+        (resource, spawn_request(&app, method, &capability, resource))
+    });
+    for (resource, request) in held {
+        let (status, _) = request.await.expect("held request");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{resource}");
+    }
+    let waited = lost_at.elapsed();
+    assert!(
+        waited >= grace && waited < grace + Duration::from_millis(50),
+        "refused after {waited:?}, not at the {grace:?} grace"
+    );
+
+    let arrived = tokio::time::Instant::now();
+    let (status, _) = spawn_request(&app, "GET", &capability, "index.m3u8")
+        .await
+        .expect("late request");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        arrived.elapsed(),
+        Duration::ZERO,
+        "nothing left to wait for"
+    );
+
+    // The session ended with the grace, so authority back does not revive it.
+    state.cluster.test_fence().validation_set_ready(true).await;
+    let (status, _) = spawn_request(&app, "GET", &capability, "index.m3u8")
+        .await
+        .expect("request after recovery");
+    assert_eq!(status, StatusCode::GONE);
+}

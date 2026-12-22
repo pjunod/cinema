@@ -1487,10 +1487,19 @@ async fn owner_activate_within(
     Err(api_error_from(peer_error(last_transport), Decided::Ingress))
 }
 
+/// Every public request on an existing live session: its playlists, media
+/// objects, status and keepalive.
+///
+/// A request that meets a loss of serving authority waits for Live TV's own
+/// resolution of it before anything runs, because the session is kept that
+/// long and a player reads one refusal as the end of the stream. The keepalive
+/// waits with the reads: all it does is the idle touch each of them also makes,
+/// and refusing it ends a web session exactly as refusing a segment would.
 async fn owner_resource(
     state: &AppState,
     request: LiveTvResourceRequest,
 ) -> Result<Response<Body>, ApiError> {
+    state.live_tv.authority().hold_for_outage_resolution().await;
     if !state.cluster.authority().state().ready {
         return Err(ApiError::typed(
             StatusCode::SERVICE_UNAVAILABLE,

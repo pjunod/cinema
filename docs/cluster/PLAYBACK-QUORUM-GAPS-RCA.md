@@ -404,9 +404,10 @@ against the generation that came back. That is the invariant
 `control.rs:1571-1580` relies on, and it still holds.
 
 **Scope.** This covers responses owned by `TranscodeManager` (rolling and
-VOD HLS). Live TV (`live_tv.rs:3536`) and progressive remux
-(`stream.rs:3820`) own their own grace and keep today's behaviour; they are
-a follow-up once this lands.
+VOD HLS). Live TV owns its own grace and has its own hold:
+[LIVE-TV-QUORUM-HOLD.md](LIVE-TV-QUORUM-HOLD.md). Progressive remux
+(`stream.rs:3820`) also owns its own grace and keeps today's behaviour; it is
+a follow-up.
 
 ### 4.3 C3 — no Store call under `operations`, on any path
 
