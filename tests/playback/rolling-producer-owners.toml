@@ -3195,6 +3195,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Each moves the job's lease, single-flight guard and running mark into the
 # task, which releases them when the run settles. No process or source owner.
 # chunk_01.rs 7 -> 11 (#2393 terminal producer verdict): the lease loop and request-hammer tasks of the verdict tests, aborted at test end. Test-only.
+# Unconfirmed AI subtitle resume (#2709): the foreground source verifier and its paused-verification task are gone (production -1); +1 test-only deadline in the background re-proof test. No new task, timer task or process: subtitle_translation/runtime.rs 3 -> 2.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
@@ -3452,7 +3453,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/subtitle_transcription.rs" = 4
 "crates/plurxd-media-core/src/subtitle_translation/promotion.rs" = 1
 "crates/plurxd-media-core/src/subtitle_translation/read_attestation.rs" = 3
-"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 3
+"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 2
 "crates/plurxd-media-core/src/subtitles.rs" = 11
 "crates/plurxd-media-core/src/subtitles/tests.rs" = 12
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 4
@@ -5240,6 +5241,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # removes the driver obligation; the test bounds it with its own deadline. It
 # decides nothing and owns no task, timer task or process.
 # chunk_01.rs 8 -> 18 (#2393 terminal producer verdict): deadlines and polling sleeps in the verdict tests. Test-only; no production timer.
+# Unconfirmed AI subtitle resume (#2709): the foreground source verifier and its paused-verification task are gone (production -1); +1 test-only deadline in the background re-proof test. No new task, timer task or process: subtitle_translation/runtime.rs 14 -> 13, subtitle_translation/runtime_tests.rs 6 -> 7.
 # hls/preparation.rs 13 -> 14 (Safari prepared FEL decoder identity): one tokio::time::timeout
 # bounds the preparation gate's accepted-capabilities read by the existing PREPARATION_STORE_BUDGET
 # before staging. A timeout stages as before; it owns no task, timer task, retry or process.
@@ -5550,9 +5552,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/subtitle_translation/promotion.rs" = 2
 "crates/plurxd-media-core/src/subtitle_translation/read_attestation.rs" = 6
 # The cancellation regression waits for the decoder fixture to signal startup.
-"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 14
+"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 13
 # Two waits use the same deadline for the owned phase and clock reads. A test bounds slot reuse.
-"crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 6
+"crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 7
 "crates/plurxd-media-core/src/subtitles.rs" = 9
 # The shared-flight test waits, bounded, for the detached flight to publish its sidecar.
 "crates/plurxd-media-core/src/subtitles/tests.rs" = 12
