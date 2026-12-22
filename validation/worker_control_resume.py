@@ -34,8 +34,8 @@ PROOF_JOB = "production worker controller proof"
 WORKFLOW = "main-fast-lane.yml"
 
 INVOCATION_PATHS = ("scripts/check-worker-control", ".github/workflows/main-fast-lane.yml",
-                    "verification/worker-control/toolchain.json")
-REVIEWED_POLICY = "verification/worker-control/reviewed-invocations.json"
+                    "formal/worker-control/toolchain.json")
+REVIEWED_POLICY = "formal/worker-control/reviewed-invocations.json"
 MAX_INVOCATION_BYTES = 128 * 1024
 COMMIT = re.compile(r"[0-9a-f]{40}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")

@@ -20,7 +20,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_MANIFEST = ROOT / "verification/durable-jobs/toolchain.json"
+DEFAULT_MANIFEST = ROOT / "formal/durable-jobs/toolchain.json"
 DEFAULT_CACHE = ROOT / "target/formal-toolchain"
 JDK_MAX_BYTES = 512 * 1024 * 1024
 TLC_MAX_BYTES = 16 * 1024 * 1024

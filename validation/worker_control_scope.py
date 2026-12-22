@@ -24,7 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 WORKFLOW = '.forgejo/workflows/main-fast-lane.yml'
 # Every file under these directories is a proof input.
-INPUT_DIRECTORIES = ('crates/plurx-worker-control/', 'verification/worker-control/')
+INPUT_DIRECTORIES = ('crates/plurx-worker-control/', 'formal/worker-control/')
 # These exact files are proof inputs: the production call sites the proof
 # corresponds to, the manifests and toolchain that build it, its runner and
 # resume code, and the workflow that runs it.
