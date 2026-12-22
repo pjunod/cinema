@@ -5666,7 +5666,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/tests/retained_durable.rs" = 3
 "crates/plurxd-media-core/src/vod/tests/source_lifetime.rs" = 8
 "crates/plurxd-media-core/src/vodencode.rs" = 16
-"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 14
+"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 15
 "crates/plurxd-media-core/src/vodencode_tests.rs" = 13
 "crates/plurxd-media-core/src/vodserve.rs" = 1
 # Main 7dfcde82b merge: main's copy-memory pool and fixtures (2 -> 21); the effort's trial lane is in playback_trial.rs.

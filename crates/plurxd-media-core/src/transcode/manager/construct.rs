@@ -1786,9 +1786,12 @@ impl TranscodeManager {
     /// The standalone subtitle pass probes and decodes with one configured
     /// codec thread. The same heavy lane and idle policy still cover its
     /// wider source, parser, and native costs.
+    /// Soundtrack preparation waits for the next heavy turn. A single try at
+    /// the slot keeps losing to a producer that re-takes it after each yield.
     #[cfg(unix)]
     pub(crate) async fn admit_split_truehd(&self) -> Option<FragmentAdmission> {
-        self.admit_source_work(1).await
+        let heavy = self.queued_maintenance_turn().await?;
+        self.admit_source_work_with_heavy(1, heavy).await
     }
 
     pub async fn admit_subtitle_source(&self) -> Option<FragmentAdmission> {

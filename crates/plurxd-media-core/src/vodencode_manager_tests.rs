@@ -1994,14 +1994,26 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
     .is_none());
     assert!(polled.load(std::sync::atomic::Ordering::SeqCst));
     let forbidden = |_| async { panic!("verified prepared evidence must not start another packet census") };
-    work_one(
-        Arc::clone(&store),
-        Arc::new(UnclusteredJobAuthority),
-        &manager,
-        "packet-node",
-    )
-    .await
-    .expect("packet preparation fixture");
+    // Another producer holds the heavy slot and tries to re-take it as soon
+    // as it lets go. The preparation queued behind it gets the turn.
+    let holder = manager.admit_fragment(1).await.expect("idle heavy slot");
+    let (worked, ()) = tokio::join!(
+        work_one(
+            Arc::clone(&store),
+            Arc::new(UnclusteredJobAuthority),
+            &manager,
+            "packet-node",
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            drop(holder);
+            assert!(
+                manager.admit_fragment(1).await.is_none(),
+                "the slot belongs to the waiting preparation"
+            );
+        }
+    );
+    worked.expect("packet preparation fixture");
     let found = foreground(
         &manager,
         store.as_ref(),

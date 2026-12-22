@@ -164,26 +164,27 @@ pub async fn work_one(
     transcode: &TranscodeManager,
     node: &str,
 ) -> Result<(), StoreError> {
-    if !transcode.fragment_worker_may_start() {
+    if transcode.background_yield_reason().is_some() {
         return Ok(());
     }
-    let now = crate::clock::clock_ms();
-    let candidates = store
-        .job_candidates(CandidateQuery {
+    let candidates = || {
+        store.job_candidates(CandidateQuery {
             node_id: node.into(),
             kinds: vec![KIND, JobKind::AudioPacketPrepare],
             after: None,
-            now_ms: now,
+            now_ms: crate::clock::clock_ms(),
             limit: 16,
             admissible_only: true,
         })
-        .await?;
-    if candidates.jobs.is_empty() {
+    };
+    if candidates().await?.jobs.is_empty() {
         return Ok(());
     }
     let Some(admission) = transcode.admit_split_truehd().await else {
         return Ok(());
     };
+    // The turn can take hours to come; claim what is waiting now.
+    let candidates = candidates().await?;
     static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let boot = BOOT.get_or_init(|| uuid::Uuid::new_v4().to_string());
     for candidate in candidates.jobs {
