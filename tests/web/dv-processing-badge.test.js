@@ -104,10 +104,16 @@ test('accepted current controls adopt late processing and omission clears the sa
 });
 
 // ---- Dolby Vision enhancement pills (StartResponse.enhancement) ----------
-const nativeEnhancement={active:['DYN'],details:[
-  {badge:'FEL',active:false,text:'FEL: delivered for the display to decode'},
+// A badge is the server's own work. Converting Profile 7 to 8.1 is what puts
+// the dynamic metadata in front of this display; the file's own Dolby Vision
+// handed over unchanged (native) has rows and no pill.
+const convertedEnhancement={active:['DYN'],details:[
+  {badge:'FEL',active:false,text:'FEL: not used for this play — the enhancement layer is dropped and this plays as Profile 8.1'},
+  {badge:'RPU',active:false,text:'RPU: converted to Profile 8.1 — without the enhancement layer its reshaping is a pass-through; its dynamic metadata is DYN'},
+  {badge:'DYN',active:true,text:'DYN: Dolby Vision dynamic metadata carried to the display in the converted Profile 8.1 stream'}]};
+const nativeEnhancement={active:[],details:[
   {badge:'RPU',active:false,text:'RPU: carried to the display, which applies it'},
-  {badge:'DYN',active:true,text:'DYN: L1/L2/L8 dynamic metadata carried to the display'}]};
+  {badge:'DYN',active:false,text:'DYN: carried to the display, which applies it'}]};
 const processedEnhancement={active:['FEL','RPU','DYN'],requires_effective_processing:true,details:[
   {badge:'FEL',active:true,text:'FEL: full enhancement layer reconstructed into the picture'},
   {badge:'RPU',active:true,text:'RPU: polynomial reshaping applied by the server'},
@@ -127,11 +133,17 @@ test('enhancement pills follow the dynamic-range chip, one per active badge, lab
   assert.deepEqual(pills(context),['FEL','RPU','DYN']);
   const html=context.playerFactBadges();
   assert.ok(html.indexOf('HDR10-E')<html.indexOf('vbadge enh'),'pills come after the range chip');
+  const converted=enhancementSetup(convertedEnhancement);
+  converted.PLAYER.effectiveProcessing=null;
+  assert.deepEqual(pills(converted),['DYN'],'inactive enhancements get no pill and need no report');
+  assert.doesNotMatch(converted.playerFactBadges(),/enhancement layer is dropped|pass-through/,
+    'no reason text in the compact row');
   const native=enhancementSetup(nativeEnhancement);
   native.PLAYER.effectiveProcessing=null;
-  assert.deepEqual(pills(native),['DYN'],'inactive enhancements get no pill and need no report');
-  assert.doesNotMatch(native.playerFactBadges(),/delivered for the display|which applies it/,
-    'no reason text in the compact row');
+  assert.deepEqual(pills(native),[],'Dolby Vision handed to the display unchanged is not the server\'s work: no pill');
+  const row=native.playerEnhancementRow(native.PLAYER);
+  assert.equal(row.value,'None active');
+  assert.deepEqual(row.note.split('\n'),nativeEnhancement.details.map(d=>d.text),'its rows still say what the display gets');
 });
 test('processed-HDR10 pills need a current, generation-matching effective_processing report',()=>{
   for(const change of [p=>{p.effectiveProcessing=null;},
@@ -159,7 +171,7 @@ test('an empty active list or an absent field renders nothing extra',()=>{
   assert.equal(enhancementSetup({active:['FEL']}).PLAYER.enhancement,null,'malformed wire is refused');
 });
 test('the Enhancement info row lists each details[].text on its own neutral line',()=>{
-  const context=enhancementSetup(nativeEnhancement);
+  const context=enhancementSetup(convertedEnhancement);
   const statsSource=fs.readFileSync(path.join(root,'player/stats.js'),'utf8');
   context.esc=value=>String(value??'');
   vm.runInContext(statsSource.slice(0,statsSource.indexOf('\n}\n',statsSource.indexOf('\nfunction playbackInfoWire('))+3),context);
@@ -171,7 +183,7 @@ test('the Enhancement info row lists each details[].text on its own neutral line
   assert.ok(rendered,'the shared contract row reaches the web panel');
   assert.equal(rendered.label,'Enhancement');
   assert.equal(rendered.value,'DYN');
-  assert.deepEqual(rendered.note.split('\n'),nativeEnhancement.details.map(d=>d.text));
+  assert.deepEqual(rendered.note.split('\n'),convertedEnhancement.details.map(d=>d.text));
   assert.equal(rendered.role,'','neutral, never warn/bad');
   assert.match(statsSource,/enhancement_note:enhancement\?enhancement\.note:null/,'telemetry carries the lines');
   const css=fs.readFileSync(path.join(root,'app.css'),'utf8');
@@ -214,7 +226,7 @@ test('a prepared successor adopts the enhancement on its action, null when absen
   const source_=fs.readFileSync(path.join(root,'player/prepared-replacement.js'),'utf8');
   assert.match(source_,/enhancement:typeof playbackEnhancementFromWire==="function"\?playbackEnhancementFromWire\(action\.enhancement\):null,/);
   const context=enhancementSetup(processedEnhancement);
-  const adopted=context.playbackEnhancementFromWire(nativeEnhancement);
+  const adopted=context.playbackEnhancementFromWire(convertedEnhancement);
   assert.deepEqual([...adopted.active],['DYN']);
   assert.equal(context.playbackEnhancementFromWire(undefined),null,'absent on the successor is null');
   context.PLAYER.enhancement=adopted;

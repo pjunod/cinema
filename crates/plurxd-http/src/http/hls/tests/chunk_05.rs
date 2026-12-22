@@ -4411,7 +4411,8 @@ fn the_enhancement_follows_the_selected_plan_before_any_report() {
         None,
     )
     .expect("a Dolby Vision source");
-    assert_eq!(kept.active, [EnhancementBadge::Dyn]);
+    // The source's own Dolby Vision, copied unchanged: rows, no badges.
+    assert!(kept.active.is_empty() && kept.details.len() >= 2, "{kept:?}");
 }
 
 #[test]
