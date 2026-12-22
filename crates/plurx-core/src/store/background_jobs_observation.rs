@@ -969,7 +969,10 @@ GROUP BY job.kind ORDER BY job.kind LIMIT 128
 /// What the newest succeeded library scans in the window recorded; see
 /// [`ScanTotals`]. Requests that shared one scan each hold a copy of its
 /// result, so equal results for the same input count once; a targeted request
-/// for another path, or scanned again later, holds its own.
+/// for another path, or scanned again later, holds its own. Changes add up
+/// across scans, but unchanged files are a state: scanning a library twice
+/// does not double them, so each path counts its newest result, and a full
+/// scan's stands for every path in its library.
 pub(super) const SCAN_TOTALS_SQL: &str = r#"
 WITH finished AS (
   SELECT attempt.job_id FROM background_job_attempts attempt JOIN background_jobs job ON job.id = attempt.job_id
@@ -978,18 +981,27 @@ WITH finished AS (
     AND attempt.outcome = 'succeeded' AND job.kind = 'library_scan'
   ORDER BY attempt.finished_at_ms DESC, attempt.job_id DESC LIMIT json_extract($1, '$.scan_jobs')
 ), reports AS (
-  SELECT DISTINCT request.job_id AS job_id, json_extract(request.input_json, '$.kind') AS kind,
-    json_extract(request.input_json, '$.path') AS path,
-    json_extract(request.result_json, '$.scan.report') AS report
+  SELECT request.job_id AS job_id, request.library_id AS library_id,
+    json_extract(request.input_json, '$.kind') AS kind,
+    rtrim(json_extract(request.input_json, '$.path'), '/') AS path,
+    json_extract(request.result_json, '$.scan.report') AS report,
+    MAX(request.completed_at_ms) AS completed_at_ms
   FROM finished JOIN background_library_requests request ON request.job_id = finished.job_id
   WHERE json_extract(request.result_json, '$.outcome') = 'completed'
+  GROUP BY 1, 2, 3, 4, 5
+), ranked AS (
+  SELECT job_id, kind, report,
+    ROW_NUMBER() OVER (PARTITION BY library_id, kind, path ORDER BY completed_at_ms DESC, job_id DESC, report) AS age,
+    MAX(kind = 'full') OVER (PARTITION BY library_id) AS has_full
+  FROM reports
 )
 SELECT json_object('jobs', COUNT(DISTINCT job_id),
     'added', COALESCE(SUM(json_extract(report, '$.added')), 0),
     'updated', COALESCE(SUM(json_extract(report, '$.updated')), 0),
-    'unchanged', COALESCE(SUM(json_extract(report, '$.unchanged')), 0),
+    'unchanged', COALESCE(SUM(CASE WHEN age = 1 AND (kind = 'full' OR NOT has_full)
+      THEN json_extract(report, '$.unchanged') END), 0),
     'removed', COALESCE(SUM(json_extract(report, '$.removed_files')), 0)) AS result_json
-FROM reports
+FROM ranked
 "#;
 
 /// The indexes the later-run lookups seek on: SQLite migration v157, and on

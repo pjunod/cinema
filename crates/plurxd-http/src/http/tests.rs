@@ -21499,7 +21499,7 @@ async fn a_direct_play_is_one_viewer_however_many_ranges_it_takes() {
 
     // The header pill counts viewers, so a direct play is one of them.
     let (_, pill) = call(&app, get("/api/v1/activity", Some(&admin))).await;
-    let watching = pill["activities"]
+    let watching = pill
         .as_array()
         .expect("activities")
         .iter()

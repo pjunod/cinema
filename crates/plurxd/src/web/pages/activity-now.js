@@ -26,6 +26,12 @@ function activityStripHtml(d){
     ${clustered?cell("Nodes",`<span class="act-dot ${missing.length?"warn":"good"}"></span>${ids.length-missing.length} of ${ids.length}`,missing.length?`${missing.map(n=>activityNodeName(n.node_id)||"directory").join(", ")} did not answer`:`all answered${d.leader_node_id?` · leader ${activityNodeName(d.leader_node_id)}`:""}`):""}
   </div>`;
 }
+// Only administrators can read the queue here, so for a member, as after a
+// failed read, "nothing found" is not "Idle".
+function activityPaintPill(){
+  const s=ACTIVITY_DATA;if(!s.detail)return;
+  paintActivity(activityPillSummary(),!!(ACTIVITY_DVR.error||s.detailError||!s.overview||s.overviewError));
+}
 // The header pill while Activity is open: the same rows the global poll paints
 // from /activity, built from this page's richer read so the two never disagree.
 function activityPillSummary(){
@@ -44,7 +50,7 @@ function activityPillSummary(){
     const phase=scan.status.phase;
     acts.push({kind:"scan",label:phase==="queued"?"Library work queued":phase==="enriching"?"Fetching metadata":"Scanning library",detail:scan.library});
   }
-  const w=activityWatchers(d).length;
+  const w=activityWatchers(d,true).length;
   if(w)acts.push({kind:"stream",count:w,label:`${w} active stream${w===1?"":"s"}`});
   const j=o&&Array.isArray(o.groups)?o.groups.reduce((n,g)=>n+(Number(g.running)||0),0):0;
   if(j)acts.push({kind:"background_jobs",count:j,label:`${j} background job${j===1?"":"s"} running`});
@@ -58,7 +64,7 @@ function activityPillSummary(){
 // ---- viewers -----------------------------------------------------------------
 // One row per viewer. Shared-library and Dolby Vision processing are facts on
 // the viewer's row, not sections of their own.
-function activityWatchers(d){
+function activityWatchers(d,everyNode=false){
   const sessions=Object.fromEntries((d.sessions||[]).map(se=>[se.id,se]));
   const sourceRows=Array.isArray(d.source_processed)?d.source_processed:[];
   const out=(d.deliveries||[]).map(de=>{
@@ -72,7 +78,7 @@ function activityWatchers(d){
     out.push({key:`watch:rcv:${row.stop_id}`,de:{title:row.title,user:row.viewer,node_id:row.receiver_node_id,receiver_processed:row,method:"hls-copy"},session:null});
   for(const [i,row] of (d.live_tv||[]).entries())
     out.push({key:`watch:live:${row.owner_node_id||""}:${row.session_id||row.id||i}`,live:row});
-  return out.filter(x=>activityInScope(x.live?x.live.owner_node_id:(x.de.worker_node_id||x.de.node_id)));
+  return out.filter(x=>everyNode||activityInScope(x.live?x.live.owner_node_id:(x.de.worker_node_id||x.de.node_id)));
 }
 function activityWatchRow(x,d){
   const admin=activityAdmin(),names=activityNames();

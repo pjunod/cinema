@@ -6075,14 +6075,21 @@ pub async fn activity(
 
 /// The header pill's count of durable background jobs running anywhere in
 /// the cluster: one grouped count over the shared queue, the same read the
-/// Background jobs page makes. `None` when nothing runs or the queue cannot
-/// be read; the pill is a hint and must not fail the indicator.
+/// Background jobs page makes. `None` when nothing runs. A queue that cannot
+/// be read must not fail the indicator, but it is not an idle one either, so
+/// it says the picture is incomplete.
 async fn background_jobs_activity(state: &AppState) -> Option<Activity> {
     let counts = match state.store.job_counts(crate::state::clock_ms()).await {
         Ok(counts) => counts,
         Err(error) => {
             tracing::debug!(%error, "background job counts unavailable for the activity pill");
-            return None;
+            return Some(Activity {
+                kind: "cluster_degraded",
+                label: "Activity incomplete".to_owned(),
+                detail: Some("Background jobs could not be counted".to_owned()),
+                percent: None,
+                count: None,
+            });
         }
     };
     running_jobs_activity(&counts)

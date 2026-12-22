@@ -2,7 +2,7 @@
 // ---- global activity indicator --------------------------------------------
 // Always-visible pill: what the server is doing right now, as counts ("4
 // watching · 5 jobs running"), or "Idle". Each row's own line is the tooltip.
-let ACT_TIMER=null, ACT_POLLING=false;
+let ACT_TIMER=null, ACT_POLLING=false, ACT_SHOWN=null;
 // The recording chip beside the pill counts captures and says more about them,
 // so the pill counts them only where that chip is dark. Scans, metadata passes
 // and pre-transcodes are jobs already counted; alone they lend their label.
@@ -28,14 +28,18 @@ function paintActivity(acts,unknown=false){
   if(!el) return;
   // the cursor is the status light: blinking = working, solid = idle (noirr)
   document.documentElement.classList.toggle("working", acts.length>0);
-  const chip=document.getElementById("dvr-global"),recordingsShown=!!chip&&chip.className.split(" ").includes("on");
+  const chip=(document.getElementById("dvr-global")?.className||"").split(" "),recordingsShown=chip.includes("on");
+  unknown=unknown||chip.includes("unavailable");
   const {text,more}=activityPillText(acts,recordingsShown),idle=!text&&!acts.length&&!recordingsShown&&!unknown;
+  ACT_SHOWN=acts; // rows that could be painted
   if(!text&&!idle){ el.className="activity"; el.innerHTML=""; el.title=""; return; }
   el.innerHTML=`<span class="${idle?"idledot":"spin"}"></span><span class="activitytext">${idle?"Idle":esc(text)}${more?`<span class="activitymore">${esc(more)}</span>`:""}</span>`;
   el.title=acts.map(a=>[a.label,a.detail,a.percent!=null?`${a.percent}%`:""].filter(Boolean).join(" · ")).join("\n");
   // A class, not an inline style: the phone and television bars hide the pill.
   el.className="activity on";
 }
+// After a read that did not answer the last counts stand, but "Idle" does not.
+function activityUnread(){ if(ACT_SHOWN)paintActivity(ACT_SHOWN,true); }
 async function pollActivity(){
   // The Activity page has a richer poll of its own. Do not make both pollers
   // pay separate auth and leader-read costs for the same screen, and never
@@ -50,7 +54,7 @@ async function pollActivity(){
     const acts=await api("/activity");
     if(generation!==PAGE_RENDER_GENERATION||route!==location.hash||location.hash==="#/activity") return;
     paintActivity(acts);
-  }catch(e){}
+  }catch(e){ if(generation===PAGE_RENDER_GENERATION&&location.hash!=="#/activity")activityUnread(); }
   finally{ ACT_POLLING=false; }
 }
 

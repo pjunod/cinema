@@ -3244,7 +3244,6 @@
   [data-layout=theater] .th-top .spacer{display:none}
   [data-layout=theater] .th-top .search{flex:1 1 auto; min-width:0; max-width:none; order:2}
   [data-layout=theater] .th-ctl{gap:8px; flex:0 0 auto; order:3}
-  [data-layout=theater] .th-top .activity{display:none}
   [data-layout=theater] .th-hero{min-height:56vh; padding-bottom:26px}
   [data-layout=theater] .th-hero .th-fg{max-width:100%}
   [data-layout=theater] .th-detail{min-height:auto; padding-bottom:30px}
@@ -3478,8 +3477,15 @@
    and the Appearance button's label keep them), then the search box narrows,
    and below that the links take their own row. Only the narrowest classic
    windows fold search to the button phones use. */
+/* Phones keep the recording chip and the Activity tab. */
+@media(max-width:640px){#activity.on{display:none}}
+@media(min-width:641px) and (max-width:899px){
+  [data-layout=theater] .th-top .activity{order:2}
+  [data-layout=catalog] .px-foot .activity{order:1;flex-basis:auto;margin-left:auto}
+  [data-layout=catalog] .px-ctl{margin-left:0}
+}
 @media(min-width:641px) and (max-width:1859px){
-  :is(header.top,.th-top) .activitymore{display:none}
+  :is(header.top,.th-top) .activitymore{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
   :is(header.top,.th-top) .activity{flex-shrink:0;max-width:260px}
 }
 @media(min-width:641px) and (max-width:1679px){
@@ -3487,7 +3493,7 @@
   :is(header.top,.th-top) .lookbtn{min-height:32px}
 }
 @media(min-width:641px) and (max-width:1439px){
-  .md-top .activitymore{display:none}
+  .md-top .activitymore{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
   .md-top .activity{flex-shrink:0;max-width:260px}
 }
 /* Meridian's rail has its own Search at these widths. */
@@ -3511,7 +3517,7 @@
   header.top:not(.search-open)>.search,header.top .pname{display:none}
 }
 /* Not Theater's television bar, which hides the status and the controls. */
-@media(min-width:900px) and (max-width:1279px),(min-width:1280px) and (max-width:1359px) and (hover:hover){
+@media(min-width:900px) and (max-width:1279px) and (pointer),(min-width:1280px) and (max-width:1359px) and (hover:hover){
   [data-layout=theater]{--th-top:100px;--th-lead:110px}
   [data-layout=theater] .th-top{flex-wrap:wrap;align-content:center;row-gap:4px}
   [data-layout=theater] .th-top .th-nav{order:9;flex-basis:100%}

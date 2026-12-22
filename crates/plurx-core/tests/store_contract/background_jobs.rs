@@ -2282,15 +2282,17 @@ async fn background_library_intents_preserve_hints_and_do_not_settle_late_arriva
         assert!(matches!(&pending[0].input, LibraryWorkInput::Targeted { ids: Some(ids), .. } if ids.tmdb == Some(456)), "{backend}");
         assert!(store.job_overview(now + 1).await.expect("running overview").attempts.iter().all(|row| row.scan.is_none()),
             "{backend}: nothing is summed before the job succeeds");
-        // The late request was scanned again, for one more file.
+        // The late request was scanned again and found one more file. What the
+        // first pass added is unchanged now, not a second set of files.
         let mut second = CompleteLibraryWork { request_id: "scan-request-two".into(), ..completion };
+        second.now_ms = now + 2;
         second.result = LibraryWorkResult::Completed { scan: plurx_core::scan::TargetedScan {
-            report: scan_report(1, 0, 0, 2), items: vec![] } };
+            report: scan_report(1, 0, 2116, 2), items: vec![] } };
         assert!(store.complete_library_work(second).await.expect("second completion"), "{backend}");
         assert_eq!(store.background_job(&job_id).await.expect("job").expect("job").state, JobState::Succeeded, "{backend}");
-        let summary = summarize_activity(&store.job_overview(now + 2).await.expect("overview"));
+        let summary = summarize_activity(&store.job_overview(now + 3).await.expect("overview"));
         assert_eq!(summary.finished.iter().find(|row| row.kind == "library_scan").and_then(|row| row.scan),
-            Some(ScanTotals { jobs: 1, added: 4, updated: 1, unchanged: 2114, removed: 2 }), "{backend}");
+            Some(ScanTotals { jobs: 1, added: 4, updated: 1, unchanged: 2116, removed: 2 }), "{backend}");
         let results = store.library_work_requests(LibraryWorkQuery { job_id: Some(job_id), limit: 256, ..Default::default() })
             .await.expect("durable results");
         assert_eq!(results.len(), 3, "{backend}");

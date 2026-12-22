@@ -193,9 +193,10 @@ test("Activity suppresses duplicate and overlapping cluster polls", async () => 
   const api = (url) => new Promise((resolve) => requests.push({ url, resolve }));
   const harness = new Function(
     "document", "location", "api", "esc",
-    `let TOKEN="token",ME={is_admin:false},ACT_POLLING=false,PAGE_RENDER_GENERATION=1;
+    `let TOKEN="token",ME={is_admin:false},ACT_POLLING=false,ACT_SHOWN=null,PAGE_RENDER_GENERATION=1;
      ${shippedSource("activityPillText")}
      ${shippedSource("paintActivity")}
+     ${shippedSource("activityUnread")}
      ${globalPoll};
      return {pollActivity,busy:()=>ACT_POLLING,navigate:(hash)=>{location.hash=hash;PAGE_RENDER_GENERATION++;}};`,
   )(document, location, api, (value) => String(value));
@@ -253,7 +254,8 @@ test("Activity detail response keeps the shared header indicator current", () =>
     getElementById: (id) => id === "activity" ? activity : null,
     documentElement: { classList: { toggle: (_, value) => working.push(value) } },
   };
-  const paintActivity = new Function("document", "esc", `${shippedSource("activityPillText")}\n${shippedSource("paintActivity")}\nreturn paintActivity;`)(
+  const paintActivity = new Function("document", "esc", `let ACT_SHOWN=null;
+${shippedSource("activityPillText")}\n${shippedSource("paintActivity")}\nreturn paintActivity;`)(
     document, (value) => String(value),
   );
   const detail = {
@@ -283,7 +285,8 @@ test("Activity detail response keeps the shared header indicator current", () =>
   detail.scans[0].status.phase = "enriching";
   paintActivity(pill());
   assert.match(activity.title, /Fetching metadata/);
-  assert.match(shippedSource("activityLoadDetail"), /paintActivity\(activityPillSummary\(\),!!ACTIVITY_DVR\.error\)/);
+  for (const loader of ["activityLoadDetail", "activityLoadOverview"])
+    assert.equal(shippedSource(loader).match(/activityPaintPill\(\)/g).length, 2, `${loader} repaints on an answer and on a failure`);
 
   paintActivity([]);
   assert.equal(working.at(-1), false);
@@ -295,8 +298,8 @@ test("Activity detail response keeps the shared header indicator current", () =>
 
 test("The header pill leaves recordings to the chip beside it and never calls them Idle", () => {
   const nodes = { activity: { className: "activity" }, "dvr-global": { className: "dvr-global on" } };
-  const paintActivity = new Function("document", "esc",
-    `${shippedSource("activityPillText")}\n${shippedSource("paintActivity")}\nreturn paintActivity;`)(
+  const { paintActivity, activityUnread } = new Function("document", "esc",
+    `let ACT_SHOWN=null;\n${shippedSource("activityPillText")}\n${shippedSource("paintActivity")}\n${shippedSource("activityUnread")}\nreturn {paintActivity,activityUnread};`)(
     { getElementById: (id) => nodes[id], documentElement: { classList: { toggle() {} } } }, String);
   const text = (rows) => { paintActivity(rows); return nodes.activity.innerHTML.replace(/<[^>]*>/g, ""); };
   const capture = { kind: "record", label: "Recording News" };
@@ -308,6 +311,30 @@ test("The header pill leaves recordings to the chip beside it and never calls th
   assert.equal(text(rows), "4 watching · 1 recording · 1 job running");
   assert.equal(text([{ kind: "produce", label: "Pre-transcoding Willow" }]), "Pre-transcoding Willow");
   assert.equal(text([]), "Idle");
+  activityUnread();
+  assert.equal(nodes.activity.className, "activity", "a read that failed takes Idle back");
+  text([{ kind: "stream", count: 2 }]);
+  activityUnread();
+  assert.match(nodes.activity.innerHTML, /2 watching/, "the last counts stand");
+  text([]);
+  nodes["dvr-global"].className = "dvr-global unavailable";
+  assert.equal(text([]), "", "an unread recorder is not Idle");
+});
+
+test("Activity calls the header Idle only when it could read the queue and the recorder", () => {
+  const unknown = (data, dvr = {}) => {
+    let seen = "unpainted";
+    new Function("ACTIVITY_DATA", "ACTIVITY_DVR", "activityPillSummary", "paintActivity",
+      `${shippedSource("activityPaintPill")}\nactivityPaintPill();`)(data, dvr, () => [], (_, value) => { seen = value; });
+    return seen;
+  };
+  const detail = {}, overview = { groups: [] };
+  assert.equal(unknown({ detail, overview }), false);
+  assert.equal(unknown({ detail }), true, "a member, or an overview still on its way");
+  assert.equal(unknown({ detail, overview, overviewError: "503" }), true);
+  assert.equal(unknown({ detail, overview, detailError: "503" }), true);
+  assert.equal(unknown({ detail, overview }, { error: "no recorder" }), true);
+  assert.equal(unknown({ overview }), "unpainted");
 });
 
 test("Activity names missing cluster nodes in the header pill", () => {
@@ -343,7 +370,7 @@ function activityDetailHarness(api, location, document) {
      let ACTIVITY_SNAPSHOT=null,ACTIVITY_DETAIL_BUSY=0,ACTIVITY_EPOCH=0;
      const ACTIVITY_DVR={rows:[],loaded:false,error:null};
      function dvrSetOverview(){} function loadDvrRecent(){}
-     function activityPillSummary(){return [];} function paintActivity(){state.pills++;}
+     function activityPaintPill(){state.pills++;}
      function activityRepaint(){state.repaints++;}
      function activityCurrent(generation){return generation===state.generation&&location.hash==="#/activity";}
      ${shippedSource("activityLoadDetail")};
@@ -396,6 +423,7 @@ test("Activity keeps its last successful body on poll failures and never paints 
   await failed;
   assert.deepEqual(h.data.detail, { marker: "good" }, "a failed read keeps the last observation");
   assert.equal(h.data.detailError, "cluster timeout");
+  assert.equal(h.state.pills, 2, "the header hears about the failed read too");
   assert.match(shippedSource("activityPageHtml"), /Refresh failed: \$\{esc\(ACTIVITY_DATA\.detailError\)\} · showing/);
 
   h.data.detailError = null;
