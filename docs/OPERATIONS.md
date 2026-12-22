@@ -3364,6 +3364,7 @@ sessions before upgrading the last node.
 
 Record strict envelope changes here and bump `PROTOCOL_VERSION`.
 
+- 2026-12-22 · protocol 29 records a muxed encode's output in its durable recipe.
 - 2026-12-17 · protocol 28 keeps sub-threshold audio in the last muxed copy segment.
 - 2026-12-16 · protocol 27 ranks measured JOC ahead of a channel bed for placement and replay.
 - 2026-12-16 · protocol 26 verifies programme substitution apart from the paired AAC selection.

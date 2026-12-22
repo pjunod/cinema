@@ -6103,6 +6103,10 @@ async fn prepared_encoded_audio_retries_the_sealed_paired_choice_on_a_small_pool
             serde_json::json!(f.request.audio_delivery)
         );
         assert_eq!(response["delivered_audio"]["action"]["kind"], "encode");
+        let facts = f.manager.vod.hls_facts(&f.session_id).await.expect("facts");
+        let recipe: crate::media_sessions::RemoteStartRequest =
+            serde_json::from_str(&route.recipe_json).expect("sealed recipe");
+        assert_eq!(recipe.encoded_output, facts.encoded_output());
         let pair = (route.recipe_json, route.response_json);
         if let Some(previous) = sealed.replace(pair.clone()) {
             assert_eq!(previous, pair);
@@ -6292,12 +6296,14 @@ async fn a_restored_muxed_encode_never_serves_segments_on_another_grid() {
             VodFrameGrid::new(grid.0, grid.1);
         manager
     };
+    // A durable recipe's request is named after its incarnation.
+    let incarnation_id = uuid::Uuid::new_v4().to_string();
     let request = SessionRequest {
         presentation: Presentation::Vod,
         automatic: false,
         previous_session_id: None,
         reopen_reason: None,
-        request_id: Some("restart".into()),
+        request_id: Some(incarnation_id.clone()),
         start_seconds: 0.0,
         kind: SessionKind::Transcode { height: 240 },
         ..reopen_request(file_id, "restart", "unused", "unused")
@@ -6320,7 +6326,7 @@ async fn a_restored_muxed_encode_never_serves_segments_on_another_grid() {
         presentation_target: None,
         decoder_caps: None,
         protocol_version: crate::media_pool::PROTOCOL_VERSION,
-        incarnation_id: uuid::Uuid::new_v4().to_string(),
+        incarnation_id,
         principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 1 },
         source_size: metadata.len() as i64,
         source_mtime: mtime,
@@ -6328,7 +6334,8 @@ async fn a_restored_muxed_encode_never_serves_segments_on_another_grid() {
         library_channel: None,
         request,
     };
-    assert!(recipe.is_valid() && recipe.encoded_output.is_some());
+    assert!(recipe.is_valid());
+    assert!(recipe.encoded_output.is_some());
     let unrecorded = crate::media_sessions::RemoteStartRequest {
         encoded_output: None,
         ..recipe.clone()
@@ -6363,6 +6370,15 @@ async fn a_restored_muxed_encode_never_serves_segments_on_another_grid() {
         panic!("restored on another grid: segment 2 lands at {seconds:.1} s in the held init");
     }
     assert_eq!(restored, VodRestore::OutputChanged);
+    #[cfg(target_os = "macos")]
+    {
+        upgraded.set_macos_video_processing_enabled(true);
+        assert_eq!(
+            restore(&upgraded, &recipe).await,
+            VodRestore::Unavailable,
+            "nothing is proven before the processing probe has reported"
+        );
+    }
     drop(upgraded);
 
     let unchanged = server(measured);

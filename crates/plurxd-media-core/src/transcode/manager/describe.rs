@@ -460,6 +460,19 @@ impl TranscodeManager {
         self.macos_video_probe.snapshot()
     }
 
+    /// Whether `file` may be planned on another graph once this process has
+    /// finished its startup probe of the video-processing graphs. Until then
+    /// a plan that differs from an earlier process's proves nothing.
+    pub(super) fn video_processing_undecided(&self, file: &plurx_core::domain::MediaFile) -> bool {
+        #[cfg(target_os = "linux")]
+        if !file.dolby_vision.is_empty() && self.macos_video_probe.linux_snapshot().is_pending() {
+            return true;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = file;
+        self.macos_video_processing_enabled() && self.macos_video_report().is_pending()
+    }
+
     pub fn macos_video_diagnostics(&self) -> serde_json::Value {
         let mut report = self.macos_video_report().diagnostics();
         report["enabled"] = serde_json::json!(self.macos_video_processing_enabled());

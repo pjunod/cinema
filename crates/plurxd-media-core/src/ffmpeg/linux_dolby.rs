@@ -207,6 +207,11 @@ impl LinuxDolbyReport {
         self.context.clone()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_pending(&self) -> bool {
+        self.context.is_none() && self.reason == "probe_pending"
+    }
+
     pub(crate) fn diagnostics(&self) -> Value {
         // Descriptors, loader paths, kernel strings and physical identifiers
         // never cross this operator wire surface.

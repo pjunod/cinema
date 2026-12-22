@@ -7443,13 +7443,17 @@ impl TranscodeManager {
                     &encoding.served_output_digest(&file),
                     speculative,
                 ) {
+                    // A missing record stays missing; a difference may only
+                    // be a processing graph this process has yet to probe.
+                    output_changed =
+                        recorded.is_none() || !self.video_processing_undecided(&file);
                     tracing::warn!(
                         target: "plurxd::transcode",
                         session = %session_log_id(session_id),
                         recorded = recorded.is_some(),
+                        retryable = !output_changed,
                         "vod session not restored: this server encodes other output than the session served"
                     );
-                    output_changed = true;
                     return false;
                 }
             }

@@ -257,11 +257,17 @@ async fn staged_processed_replacement_never_inherits_preparation_or_cleanup_auth
                         attachment_owner: Arc::new(std::sync::Mutex::new(None)),
                     },
                 )
-                .await,
+                .await
+                == VodRestore::Restored,
             "real common attachment installs replacement"
         );
-        let replacement = f.manager.vod.hls_facts(&session).await
-            == VodRestore::Restored.expect("replacement").response_owner;
+        let replacement = f
+            .manager
+            .vod
+            .hls_facts(&session)
+            .await
+            .expect("replacement")
+            .response_owner;
         let replacement_state = f.manager.vod.test_prepared_reader_state(&session).await;
         assert!(
             f.manager

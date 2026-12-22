@@ -2594,11 +2594,13 @@ and stops waiting.
 
 A restarted server answers the same `media_owner_lost` for a single-playlist
 (muxed) encoded VOD session when it would now encode different output: the
-frame grid, encoder arguments, FFmpeg build or audio changed. The session's
+frame grid, encoder arguments, FFmpeg binary or audio changed. The session's
 `init.mp4` and segment names are fixed, so its new segments would not match the
-init the client already holds. A session created before servers recorded what
-they encode is refused the same way, once. An unchanged restart still continues
-the session.
+init the client already holds. A session with no record of what it encoded
+(started by, or through, a server from before the record existed) is refused the
+same way. An unchanged restart still continues the session. While a restarted
+server is still probing its video processing, a difference answers the retryable
+`vod_resurrection_unavailable` instead.
 
 A rolling session whose producer fails for good while its owner is alive and
 serving (before its first publication, or later for want of capacity) is not

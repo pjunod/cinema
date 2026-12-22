@@ -160,6 +160,13 @@ impl MacosVideoReport {
         }
     }
 
+    pub(crate) fn is_pending(&self) -> bool {
+        [&self.sdr_scale, &self.hdr10_metal]
+            .into_iter()
+            .chain(self.graphs.values())
+            .any(|graph| graph.availability == MacosProcessingAvailability::Pending)
+    }
+
     /// Capture one report for one new plan; readiness never modifies `enabled`.
     pub(crate) fn context(&self, enabled: bool) -> Option<MacosProcessingContext> {
         self.context_for_fonts(enabled, None)
