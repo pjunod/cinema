@@ -395,12 +395,14 @@ class LauncherCase(unittest.TestCase):
 
     def run_launcher(self, url=None, confirm=None, extra=(), timing=None, error=None,
                      session_environment="", routes=None, **deps_extra):
+        self.chain = getattr(self, "chain", "tv")
         self.routes = routes or getattr(self, "routes", None) or FakeRoutes()
         deps = Deps(confirm=confirm or self.refuse, error=error or self.errors.append, clock=self.clock,
                     sleep=self.clock.sleep, timing=timing or Timing(), config_dir=self.config,
                     runtime_dir=self.runtime, install_signals=False,
                     session_environment=lambda: session_environment,
-                    audio_routes=lambda: self.routes, **deps_extra)
+                    audio_routes=lambda: self.routes, output_chain=lambda displays: self.chain if displays else None,
+                    **deps_extra)
         return main([url or self.server.url(), "--mpv", self.wrapper, *extra], deps)
 
     def close_at(self, when):

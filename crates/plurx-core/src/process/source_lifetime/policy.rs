@@ -517,6 +517,20 @@ fn check_fragment(value: &str, cwd: &Path, context: InputContext<'_>) -> Result<
         }
         return Ok(());
     }
+    // Before any path check: stating a named pipe would connect to it and
+    // take the instance its child is meant to open. Any argument that names
+    // one anywhere is judged by the manifest alone, never as a path. A URL is
+    // never statted, and its `//host/pipe/…` part is no pipe.
+    if !value.contains("://") && value.split(':').any(super::named_pipe_path) {
+        let pipe = value
+            .get(..5)
+            .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
+            .map_or(value, |_| &value[5..]);
+        if !manifest.pipe_outputs().iter().any(|name| name == pipe) {
+            return Err("unregistered_named_pipe");
+        }
+        return Ok(());
+    }
     if value.contains("://") {
         let parsed = url(value)?;
         if loopback(&parsed) {
@@ -911,8 +925,13 @@ fn verify_state(
         } else {
             cwd.join(arg)
         };
-        let input =
-            source_next || script_next || (probe && !arg.starts_with('-') && input_path.exists());
+        // `exists` would open a named pipe; `check_fragment` judges one.
+        let input = source_next
+            || script_next
+            || (probe
+                && !arg.starts_with('-')
+                && !super::named_pipe_path(arg)
+                && input_path.exists());
         if input {
             if !path_operand {
                 return Err(Refusal::configured("argument_profile_input_role"));
@@ -1190,6 +1209,91 @@ mod tests {
                 fixture.verify(&fixture.command("ffmpeg", &args), SourceAccess::NoSource),
                 Ok(())
             );
+        }
+    }
+
+    /// A named-pipe output is judged by the manifest alone: listed, it is the
+    /// child's own output; unlisted, or named inside another argument, it is
+    /// refused by the pipe rule rather than by a path check, which on Windows
+    /// would open the pipe and take its instance.
+    #[test]
+    fn a_named_pipe_output_is_the_childs_only_when_its_manifest_lists_it() {
+        let mut fixture = Fixture::new();
+        let media = fixture.data.join("clip.mp4");
+        std::fs::write(&media, b"source").expect("media");
+        fixture.asset(&media);
+        let file = File::open(&media).expect("source");
+        let pipe = r"\\.\pipe\plurx-output-1-0123456789abcdef";
+        let verify = |output: &str, listed: Vec<String>| {
+            let command = fixture.command(
+                "ffmpeg",
+                &["-y", "-fd", "6", "-i", "fd:", "-f", "mp4", output],
+            );
+            let manifest = DescriptorManifest::new(
+                vec![InheritedFd::duplicate(&file, 6).expect("source descriptor")],
+                StdioFacts::CAPTURED,
+                None,
+            )
+            .expect("manifest")
+            .with_pipe_outputs(listed)
+            .expect("pipe outputs");
+            manifest.bind(&command).expect("binding");
+            verify_state(
+                &fixture.state,
+                &command,
+                SourceAccess::NoSource,
+                Some(&manifest),
+                "policy fixture",
+                &[],
+            )
+            .map_err(|refusal| (refusal.check, refusal.enforce))
+        };
+        let accepted = Err(("asset_input_confinement_unqualified", false));
+        assert_eq!(verify(pipe, vec![pipe.to_owned()]), accepted);
+        assert_eq!(
+            verify(&format!("file:{pipe}"), vec![pipe.to_owned()]),
+            accepted
+        );
+        assert_eq!(
+            verify(&format!("FILE:{pipe}"), vec![pipe.to_owned()]),
+            accepted
+        );
+        let refused = Err(("unregistered_named_pipe", true));
+        assert_eq!(verify(pipe, vec![]), refused);
+        assert_eq!(verify(&format!("x:{pipe}"), vec![pipe.to_owned()]), refused);
+        assert_eq!(verify("//./PIPE/other", vec![pipe.to_owned()]), refused);
+        // A URL whose host-and-path reads like a pipe is still a URL.
+        assert_ne!(
+            verify("https://cdn.example/pipe/live.m3u8", vec![]),
+            refused
+        );
+        assert!(
+            DescriptorManifest::new(Vec::new(), StdioFacts::CAPTURED, None)
+                .expect("manifest")
+                .with_pipe_outputs(vec![fixture.data.display().to_string()])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn named_pipe_paths_are_recognised_by_name_alone() {
+        for pipe in [
+            r"\\.\pipe\a",
+            r"\\?\pipe\a",
+            r"\\host\PIPE\a\b",
+            "//./pipe/a",
+        ] {
+            assert!(super::super::named_pipe_path(pipe), "{pipe}");
+        }
+        for other in [
+            r"\\.\pipe\",
+            r"\\.\pipes\a",
+            r"C:\pipe\a",
+            "/pipe/a",
+            "pipe:4",
+            r"\\server\share\a",
+        ] {
+            assert!(!super::super::named_pipe_path(other), "{other}");
         }
     }
 

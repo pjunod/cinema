@@ -15,8 +15,7 @@
 //! and reference mask follow served_refit_eval.py and m7_pair_compare.py.
 
 use dolby_vision::rpu::{
-    dovi_rpu::DoviRpu, extension_metadata::blocks::ExtMetadataBlock,
-    rpu_data_mapping::DoviMappingMethod, vdr_dm_data::VdrDmData,
+    dovi_rpu::DoviRpu, rpu_data_mapping::DoviMappingMethod, vdr_dm_data::VdrDmData,
 };
 
 use self::composer::{Composed, SourceComposition};
@@ -364,21 +363,11 @@ fn active_offsets(raw: &[u8]) -> Result<[u16; 4], ScoreError> {
         return Err(ScoreError::ActiveArea);
     }
     let dm = rpu.vdr_dm_data.as_ref().ok_or(ScoreError::ActiveArea)?;
-    let mut blocks = dm.level_blocks_iter(5);
-    let area = match blocks.next() {
-        None => [0; 4],
-        Some(ExtMetadataBlock::Level5(area)) => [
-            area.active_area_left_offset,
-            area.active_area_top_offset,
-            area.active_area_right_offset,
-            area.active_area_bottom_offset,
-        ],
-        Some(_) => return Err(ScoreError::ActiveArea),
-    };
-    if blocks.next().is_some() {
-        return Err(ScoreError::ActiveArea);
-    }
-    Ok(area)
+    // Scoring compares whole rasters, so a title without Level 5 is scored
+    // on the full raster; the caption hint reads the same block as unknown.
+    crate::scan::dv_active_area::level5_offsets(dm)
+        .map(|area| area.unwrap_or([0; 4]))
+        .map_err(|_| ScoreError::ActiveArea)
 }
 
 fn profile81_rpu(raw: &[u8], color: DmCoefficients) -> Option<DoviRpu> {

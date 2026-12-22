@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import support
@@ -20,6 +21,7 @@ from plurx_player import launcher as launcher_module
 from plurx_player import mpv as mpv_module
 from plurx_player.audio_route import Route
 from plurx_player import playback as playback_module
+from plurx_player.title_choices import TitleChoices, title_key
 from plurx_player.trust import TrustStore, zenity_confirm
 
 REPO = os.path.join(os.path.dirname(__file__), "..", "..", "..")
@@ -1062,6 +1064,18 @@ class TelevisionRoute(LauncherCase):
         self.assertEqual(self.caps()["display"], {"hdr": True, "dolby_vision": True, "dolby_vision_mode": "lldv"})
         self.assertEqual([c[1] for c in self.controls], ["HDMI-A-1"])
         self.assertEqual(self.picture()["active"], "tv")
+
+    def test_title_choices_are_remembered_on_the_television(self):
+        # mpv names no display when it renders on a DRM lease.
+        self.choose_tv()
+        self.server.redeem_body["user"] = {"id": 42}
+        self.routes = support.FakeRoutes(Route(sink="hdmi"))
+        self.mpv.props(display_names=None)
+        self.clock.at(4, lambda: self.mpv.emit({"event": "client-message", "args": ["cinema-title", "zoom:+"]}))
+        self.assertEqual(self.play(), 0)
+        key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 0,
+                        ["HDMI-A-1"], "hdmi", "tv")
+        self.assertEqual(TitleChoices(Path(self.config), key).values, {"zoom": 0.1})
 
     def test_a_refused_lease_falls_back_to_the_desktop_before_caps_go_out(self):
         self.choose_tv()

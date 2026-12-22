@@ -1835,7 +1835,7 @@ async fn plan_preparation_with_candidate(
         return Ok((candidate, None));
     };
 
-    use plurx_core::playback::{DeviceProfile, Force, PlaybackMethod};
+    use plurx_core::playback::{DeviceProfile, Force};
     use plurx_core::transcode::OutputGrade;
 
     let quality_force = match selection.quality {
@@ -1947,7 +1947,7 @@ async fn plan_preparation_with_candidate(
     profile.retain_applicable_learned_limits(unix_ms());
     let node = super::super::stream::render_caps(state).await;
     let decision = plurx_core::playback::decide_forced(source, &profile, force, &node);
-    let copy = decision.method != PlaybackMethod::Transcode;
+    let copy = profile.admits_video_copy(source, &decision);
     let requested_height = match selection.quality {
         crate::playback_control::QualitySelection::Auto { height, .. } => height,
         crate::playback_control::QualitySelection::Original => source.height,

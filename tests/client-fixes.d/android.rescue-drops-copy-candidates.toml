@@ -1,0 +1,8 @@
+# The compatibility rescue asked for a transcode while still naming the direct-play decision's remux candidate; the server refused the create with 409 and the rescue never played.
+[[fixes]]
+id = "android.rescue-drops-copy-candidates"
+commits = ["78c44b03a772dd4efc5f1e0410b24b83958ea361", "a6750bd0310f113b93533fd4d5980af138860908"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackPolicy.kt"
+source_anchor = "internal fun executableQuality("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/CompatibilityTranscodeCandidatesTest.kt"
+test_anchor = "fun aRescueCreateNeverNamesACopyRouteCandidate()"

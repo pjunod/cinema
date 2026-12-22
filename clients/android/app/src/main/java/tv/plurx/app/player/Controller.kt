@@ -403,6 +403,14 @@ class Controller internal constructor(
 
     /** One final H.264 compatibility transcode; failure after that is terminal. */
     private var compatibilityTranscodeUsed = false
+    /**
+     * The media epoch whose missing picture reached the rescue ladder, and the
+     * failure raised for it. The epoch, not the player: a reopen keeps the
+     * player and changes the media. It is spent only once [handlePlayerError]
+     * is past its early exits, so a rescue it declined is asked for again.
+     */
+    private var unreadablePictureEpoch: Long? = null
+    private var unreadablePictureFailure: PlaybackException? = null
 
     /** One route refresh per attached item, separate from the transcode budget. */
     private var sinkRetryUsed = false
@@ -1163,7 +1171,9 @@ class Controller internal constructor(
      * player exists — so asking it per snapshot would be both illegal here and
      * wasteful.
      */
-    private var autoCatalog = plan.qualityCandidates
+    /** Every catalogue this playback adopts passes [autoCandidatesFor]. */
+    private var autoCatalog: List<tv.plurx.app.data.QualityCandidate> = plan.qualityCandidates
+        set(value) { field = autoCandidatesFor(value, forceCompatibilityTranscode) }
     private var continuousAutoRequest = 0L
     private var continuousAutoEpoch = 0L
     private var autoMeasuredOutputs = emptyList<tv.plurx.app.data.MeasuredCandidateOutput>()
@@ -1468,6 +1478,13 @@ class Controller internal constructor(
         val position = realPosition()
         compatibilityTranscodeUsed = true
         forceCompatibilityTranscode = true
+        // The standing Auto candidate names the bytes the device just refused.
+        // Re-reading the catalogue drops the copy routes, and the withdrawn
+        // candidate leaves the choice of an encoded route to the server.
+        autoCatalog = autoCandidatesFor(autoCatalog, compatibilityTranscode = true)
+        autoDesiredCandidate = null
+        autoBoundaryReplan.clear()
+        playbackIntent.requestAutomaticCandidate(null, null)
         subtitleDelivery = routeSubtitle(trackFor(selectedSubtitle), subtitleDelivery).delivery
         restartAt(position, "fallback")
         raiseRecoveryStep(refusal, "Switching to a compatible stream.")
@@ -1481,6 +1498,7 @@ class Controller internal constructor(
 
         private suspend fun handlePlayerError(error: PlaybackException) {
             val failureAttachment = player
+            val failureEpoch = mediaMutationEpoch
             val failureAttempt = stallGuard.observeStall()
             if (!playbackControlBootstrapFence.isActive()) return
             // The departing item's failure does not own a newer requested
@@ -1510,6 +1528,10 @@ class Controller internal constructor(
                 )
                 surfaceOwner.logOnly(mediaMutationEpoch, "paused error parked (${error.errorCodeName})")
                 return
+            }
+            if (error === unreadablePictureFailure) {
+                unreadablePictureFailure = null
+                unreadablePictureEpoch = failureEpoch
             }
             // Only a transport failure can be answered by another node, and
             // for 2004 only some of them: `nodeFailoverEligible` reads the
@@ -1707,6 +1729,28 @@ class Controller internal constructor(
         }
 
         override fun onTracksChanged(tracks: Tracks) {
+            val epoch = mediaMutationEpoch
+            if (unreadablePictureEpoch != epoch && pictureUnreadable(
+                    deliveryMode = deliveryMode,
+                    planHasPicture = plan.videoCodec != null && !plan.isAudioOnly,
+                    trackGroups = tracks.groups.size,
+                    playableVideoGroups = tracks.groups.count {
+                        it.type == C.TRACK_TYPE_VIDEO && it.isSupported(true)
+                    },
+                )
+            ) {
+                val failure = PlaybackException(
+                    "the source file has no video track this player can show",
+                    null,
+                    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+                )
+                unreadablePictureFailure = failure
+                scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { handlePlayerError(failure) }
+                // The handler can decline (a newer recipe owns the media, or a
+                // paused session is parked). Then this is an ordinary track
+                // change, and the next one asks again.
+                if (unreadablePictureEpoch == epoch) return
+            }
             confirmSplitAudio(tracks)
             applyTextSelection()
             applyAudioSelection()
@@ -4545,7 +4589,11 @@ class Controller internal constructor(
      * made a choice it has not made.
      */
     private fun playbackControlSelection(): ClientSelection =
-        pendingPreparedControlHandoff?.standingSelection ?: intentSelection()
+        executable(pendingPreparedControlHandoff?.standingSelection ?: intentSelection())
+
+    /** No selection leaves this controller naming a route the playback gave up. */
+    private fun executable(selection: ClientSelection): ClientSelection =
+        selection.copy(quality = executableQuality(selection.quality, autoCatalog, forceCompatibilityTranscode))
 
     /**
      * The selection a new session is created with. A presented prepared
@@ -4554,10 +4602,10 @@ class Controller internal constructor(
      * predecessor reporter, which the new session's create ends anyway.
      */
     private fun sessionCreateSelection(delivery: SubtitleDelivery): ClientSelection {
-        val handoff = pendingPreparedControlHandoff ?: return intentSelection(delivery)
-        if (!handoff.framePresented) return handoff.standingSelection
+        val handoff = pendingPreparedControlHandoff ?: return executable(intentSelection(delivery))
+        if (!handoff.framePresented) return executable(handoff.standingSelection)
         if (handoff.adoptInto(playbackIntent)) autoActiveCandidateId = handoff.action.effectiveSelection?.candidateId
-        return intentSelection(delivery)
+        return executable(intentSelection(delivery))
     }
 
     private fun intentSelection(delivery: SubtitleDelivery = subtitleDelivery): ClientSelection {

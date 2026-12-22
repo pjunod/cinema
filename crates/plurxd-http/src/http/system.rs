@@ -30,6 +30,9 @@ use crate::state::{AppState, IntegrationMetrics, ScanStatus, StoreMetricsCache, 
 
 #[derive(Serialize)]
 pub struct ServerInfo {
+    /// Additive capability-document features this server reads
+    /// ([`plurx_core::playback::CAPABILITY_FEATURES`]).
+    pub capability_features: &'static [&'static str],
     pub decoder_compaction_contract: &'static str,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_aware_auto_protocol: Option<String>,
@@ -93,6 +96,7 @@ pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInf
         .await?
         .is_some_and(|value| value.trim() == "1");
     Ok(Json(ServerInfo {
+        capability_features: plurx_core::playback::CAPABILITY_FEATURES,
         decoder_compaction_contract: plurx_core::playback::DECODER_COMPACTION_CONTRACT,
         display_aware_auto_protocol: Some("route-v1".to_owned()),
         name,
@@ -2657,8 +2661,6 @@ pub struct SettingsDto {
     pub decoder_health_qualified_artifacts: bool,
     /// Explicit operator override, applied to new copy starts.
     pub hevc_unverified_copy: bool,
-    /// Advisory engine observation, never used to authorize a settings save.
-    pub hevc_header_trace_available: Option<bool>,
     /// What this node measured about itself, and the identity it therefore
     /// plans into. Read-only.
     pub decoder_health_qualification: DecoderHealthQualification,
@@ -3173,7 +3175,6 @@ async fn settings_dto(
             setting(keys::HEVC_UNVERIFIED_COPY).as_deref(),
             false,
         ),
-        hevc_header_trace_available: crate::ffmpeg::hevc_header_trace_available().await,
         decoder_health_qualification: DecoderHealthQualification::of(
             &state.transcode.published_artifact_qualification(),
             decoder_health_requested,
@@ -4776,7 +4777,7 @@ pub async fn update_settings(
     }
     if let Some(on) = req.hevc_unverified_copy {
         // The saved preference is authoritative. No readiness condition is
-        // consulted here, including on a node without trace_headers.
+        // consulted here.
         state
             .store
             .put_setting(keys::HEVC_UNVERIFIED_COPY, if on { "1" } else { "0" })
@@ -5722,7 +5723,7 @@ pub(super) async fn local_node_work(state: &AppState) -> super::internal_activit
 }
 
 /// GET /api/v1/system/io — how Cinema is using the library disks, in the
-/// shape Curator and Runner publish too: `devices` (each NFS export a node
+/// shape Curator publishes too: `devices` (each NFS export a node
 /// reads, its mount paths and how it is answering) and `claims` (the
 /// background reads holding one).
 ///
@@ -7681,7 +7682,7 @@ pub(crate) async fn metrics(
         super::prometheus_http_request_metrics(),
         crate::panics::prometheus_panics(),
         crate::state::fragment_index_validation_prometheus() + &super::browse::detail_projection_prometheus(),
-        crate::subtitle_source::prometheus() + &crate::background_jobs::prometheus() + &crate::background_jobs::analysis_reconcile::prometheus() + &crate::state::analysis_completed_prometheus(&state.node_id) + &state.clock.prometheus() + &crate::source_custody::launch_prometheus(),
+        crate::subtitle_source::prometheus() + &crate::subtitle_translation::ttfc::prometheus() + &crate::background_jobs::prometheus() + &crate::background_jobs::analysis_reconcile::prometheus() + &crate::state::analysis_completed_prometheus(&state.node_id) + &state.clock.prometheus() + &crate::source_custody::launch_prometheus(),
     );
     let process_metrics =
         process_metrics + &super::shared_source_playback::source_start_refusals_prometheus();

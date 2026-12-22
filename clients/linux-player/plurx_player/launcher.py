@@ -21,6 +21,7 @@ from typing import Callable, Optional
 from . import DEVICE_NAME, VERSION
 from .api import ApiError, Http, error_text
 from .audio_route import RouteMonitor
+from .output_chain import output_chain
 from .caps import device_caps
 from .handoff import HandoffUrlError, normalize_origin, parse_handoff_url
 from .mpv import Mpv, MpvClosed, MpvError, audio_driver_for, loader_environment, pipewire_output, resolve_renderer
@@ -100,6 +101,8 @@ class Deps:
     tv_probe: Callable = tv_route.probe
     tv_controls: Callable = lambda ipc, connector, env: subprocess.Popen(
         [*tv_route.CONTROLS, "--ipc", ipc, "--connector", connector], stdin=subprocess.DEVNULL, env=env)
+    # What is connected behind mpv's display names (output_chain.output_chain).
+    output_chain: Callable[[object], Optional[str]] = output_chain
 
 
 class Terminated(BaseException):
@@ -304,6 +307,7 @@ def _redeem_and_play(args, deps, handoff, http, gate):
             playback = Playback(http, mpv, redeemed, caps_for(routes.current), deps.clock, deps.sleep,
                                 deps.timing, log, preferences, picture=picture,
                                 pipewire_output=pipewire, audio_driver=audio_driver,
+                                output_chain=deps.output_chain,
                                 routes=routes, caps_for=caps_for)
             code = playback.run()
             audio_driver = playback.audio_driver

@@ -919,10 +919,14 @@ impl TranscodeManager {
         font_digest: Option<&str>,
         plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> Result<ResolvedTranscode, String> {
+        // A node with no bound FFprobe (none configured, or discovery failed
+        // at startup) plans from its stored probe, normalized geometry
+        // included. The candidate catalog plans every rendition from stored
+        // facts on every node (`quality_facts_from_probe`, then
+        // `resolve_movie_plan_with_facts`), so this is the plan it advertised;
+        // `validate_prepared_candidate_recipe` refuses the start with
+        // `candidate_recipe_changed` if the two ever differ.
         let Some(probe) = self.decode_probe_identity.as_ref() else {
-            if options.normalized_geometry {
-                return Err("candidate_geometry_unavailable: no bound FFprobe identity".to_owned());
-            }
             return self
                 .resolve_movie_plan_with_processing_exclusion(
                     file,
@@ -1055,9 +1059,9 @@ impl TranscodeManager {
                     %error,
                     "bound decoder planning fell back to stored probe facts"
                 );
-                if options.normalized_geometry {
-                    return Err(format!("candidate_geometry_unavailable: {error}"));
-                }
+                // Normalized geometry too: the catalog advertised this
+                // rendition from the same stored facts, and the start's recipe
+                // check still guards the match.
                 self.resolve_movie_plan(file, options, encoder).await
             }
         }
