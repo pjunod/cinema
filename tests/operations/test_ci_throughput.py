@@ -110,7 +110,7 @@ class RustGateTests(unittest.TestCase):
                 names = list(steps(path, "rust_compile"))
                 self.assertNotIn("Install Rust gate prerequisites", names)
                 check = run_text(steps(path, "rust_compile")["Require the gate image built from this tree"])
-                self.assertIn("sha256sum Dockerfile.rust-gate", check)
+                self.assertIn("sha256sum docker/Dockerfile.rust-gate", check)
                 self.assertIn("/etc/plurx/rust-gate-input", check)
 
     def test_pin_rewrites_every_lane_and_check_refuses_a_split(self):

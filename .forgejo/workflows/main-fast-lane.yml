@@ -54,10 +54,10 @@ jobs:
       (github.event.action != 'labeled' && github.event.action != 'label_updated') ||
       (github.event.pull_request.draft == false &&
        contains(github.event.pull_request.labels.*.name, 'lane')) )
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 4g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -113,10 +113,10 @@ jobs:
     if: >-
       github.server_url != 'https://github.com' && (
       github.event.pull_request.draft == false )
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -241,7 +241,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$PLURX_WORKER_CACHE_TOKEN"
-          cache_version="$(sha256sum verification/worker-control/toolchain.json | cut -d' ' -f1)"
+          cache_version="$(sha256sum formal/worker-control/toolchain.json | cut -d' ' -f1)"
           cache_base="$PLURX_WORKER_CACHE_BASE/$cache_version"
           mkdir -p target/worker-control-tools/archives
           curl -q --fail --silent --show-error --proto '=http,https' \
@@ -288,10 +288,10 @@ jobs:
     name: structural gate
     needs: scope
     if: github.server_url != 'https://github.com'
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -320,10 +320,10 @@ jobs:
     # on the merge with the base branch, in about fifteen seconds
     # (docs/ci/PAPERWORK.md), and scripts/land runs it again on the exact
     # landing commit.
-    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 7g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -404,7 +404,7 @@ jobs:
           # No redirects: credentials stay on this Forgejo instance. Bootstrap
           # still verifies the original artifact pins before installing either.
           test -n "$PLURX_FORMAL_CACHE_TOKEN"
-          cache_version="$(sha256sum verification/durable-jobs/toolchain.json | cut -d' ' -f1)"
+          cache_version="$(sha256sum formal/durable-jobs/toolchain.json | cut -d' ' -f1)"
           cache_base="$PLURX_FORMAL_CACHE_BASE/$cache_version"
           mkdir -p target/formal-toolchain-seed
           curl -q --fail --silent --show-error --proto '=http,https' --retry 2 --connect-timeout 15 --max-time 240 --max-filesize 536870912 --user "noirr:$PLURX_FORMAL_CACHE_TOKEN" "$cache_base/temurin-21.0.12+8-linux-x64.tar.gz" -o target/formal-toolchain-seed/temurin-21.0.12+8-linux-x64.tar.gz
@@ -539,10 +539,10 @@ jobs:
       - name: Require the gate image built from this tree
         run: |
           set -eu
-          want="$(sha256sum Dockerfile.rust-gate | cut -d' ' -f1)"
+          want="$(sha256sum docker/Dockerfile.rust-gate | cut -d' ' -f1)"
           have="$(cat /etc/plurx/rust-gate-input 2>/dev/null || echo none)"
           if [ "$have" != "$want" ]; then
-            echo "::error::The pinned rust-gate image was built from Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
+            echo "::error::The pinned rust-gate image was built from docker/Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
             exit 1
           fi
           rustc --version | grep -F 'rustc 1.97.1 '
@@ -606,10 +606,10 @@ jobs:
       !cancelled() && needs.scope.result == 'success' &&
       needs.structure.result == 'success' &&
       (needs.scope.outputs.web_layout == 'true') )
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 4g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -835,10 +835,10 @@ jobs:
       - web_compile
       - apple_compile
       - android_compile
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 2g --cpus 2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}

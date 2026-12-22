@@ -1,6 +1,6 @@
 name: rust gate image
 
-# Builds Dockerfile.rust-gate, publishes it to the fleet registry, and then
+# Builds docker/Dockerfile.rust-gate, publishes it to the fleet registry, and then
 # runs the fast Rust gate inside the image it just published, on the same
 # runner pool and limits as the lane. Dispatch only: `scripts/rust-gate-image
 # publish` dispatches it on a branch, waits, and prints the digest to pin.
@@ -34,7 +34,7 @@ jobs:
           REGISTRY_TOKEN: ${{ secrets.LOCAL_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
-          input="$(sha256sum Dockerfile.rust-gate | cut -d' ' -f1)"
+          input="$(sha256sum docker/Dockerfile.rust-gate | cut -d' ' -f1)"
           # One tag per publication: a pinned digest must never lose the
           # only tag that keeps it from registry cleanup when a later
           # publication (another host's build is not byte-identical) lands.
@@ -45,7 +45,7 @@ jobs:
           mkdir -p "$DOCKER_CONFIG"
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           # No build context: the Dockerfile copies nothing from the tree.
-          docker build --pull --build-arg "PLURX_RUST_GATE_INPUT=$input" -t "$tag" - < Dockerfile.rust-gate
+          docker build --pull --build-arg "PLURX_RUST_GATE_INPUT=$input" -t "$tag" - < docker/Dockerfile.rust-gate
           docker run --rm "$tag" sh -ec '
             rustc --version | grep -F "rustc 1.97.1 "
             cargo clippy --version
@@ -116,10 +116,10 @@ jobs:
       - name: Require the gate image built from this tree
         run: |
           set -eu
-          want="$(sha256sum Dockerfile.rust-gate | cut -d' ' -f1)"
+          want="$(sha256sum docker/Dockerfile.rust-gate | cut -d' ' -f1)"
           have="$(cat /etc/plurx/rust-gate-input 2>/dev/null || echo none)"
           if [ "$have" != "$want" ]; then
-            echo "::error::The pinned rust-gate image was built from Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
+            echo "::error::The pinned rust-gate image was built from docker/Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
             exit 1
           fi
           rustc --version | grep -F 'rustc 1.97.1 '
