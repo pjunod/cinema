@@ -147,7 +147,8 @@ fence and a `LiveTvLease`.
 The successor (`buildSuccessorPlayer` `:3991`) is `buildPipeline` with
 volume 0 and no surface, and it is never tunneled (`requestsTunneling`): a
 tunneled successor took the hardware A/V sync from the incumbent on the Google
-TV Streamer (2026-11-12).
+TV Streamer (2026-11-12). The finite player's request is withdrawn at runtime
+for a kind of sound whose tunnelled track cannot start (§3.3).
 
 ### 2.4 Startup and polling
 
@@ -266,7 +267,8 @@ internal fun audioSinkAction(
     routeChangedSinceSnapshot: Boolean,// caps snapshot route id != current route id
     sinkRetryUsed: Boolean,
     transcodeRescueAlreadyUsed: Boolean,
-): AudioSinkRecovery  // ReSnapshotAndRetry | TranscodeRescue | FailDisconnected | Fail
+    untunneledRetryAvailable: Boolean, // TunnelingRecovery.blamesSinkFailure
+): AudioSinkRecovery  // ReSnapshotAndRetry | UntunneledRetry | TranscodeRescue | FailDisconnected | Fail
 ```
 
 Policy, each rule with its reason:
@@ -288,6 +290,51 @@ Policy, each rule with its reason:
   new `/decision` with the new caps, re-attach at the current position. One
   per attach — the receiver that accepted E-AC-3 is now a TV speaker that
   does not, and the server can re-plan.
+- `untunneledRetryAvailable` with `InitFailed` / `WriteFailed` →
+  `UntunneledRetry`: the track failed while its selection
+  was running tunnelled (requested, and Media3's own rule met: one sound and
+  one picture renderer that both support it) and no tunnelled playhead has
+  moved in this playback for that kind of sound (decoded, or passthrough). A
+  request alone is not blamed. The selector's tunnelling is turned off
+  and the same media reopens at the same position, before any transcode. The
+  AM9 Pro plays decoded sound only untunnelled; a transcode would replace
+  sound it can play. The retry turns tunnelling off, so the
+  failure that follows it takes the rest of this ladder. `TunnelingRecovery`
+  (`player/TunnelingRecovery.kt`) holds the rules:
+  - The other form of the fault is a tunnelled track that opened and whose
+    playhead never moved 1 s past that point, with 2 s of media in hand. It
+    is answered in `onStall`, and in `sampleTargetPresentationDeadline` for
+    an open that carries a destination (a seek, a track or quality change),
+    which the stall tracker does not watch; there the wait restarts without
+    spending the deadline's one recovery. Positions are read past a rolling
+    HLS window's offset. Media3's `onAudioPositionAdvancing` is not the
+    evidence; it also fires for a playhead that never moves.
+  - A failed open does not always become a failed playback. Media3 reports
+    it (`onAudioSinkError`), retries for about 0.1 s and then throws; on the
+    AM9 Pro that retry often never came and the player buffered for good. An
+    open still failing 500 ms after the report, with no track opened and no
+    attempt begun since (`openStillFailing`), is handed to this same ladder
+    as `ERROR_CODE_AUDIO_TRACK_INIT_FAILED`, tunnelled or not. A playback
+    Media3 does fail ends that wait first (`playbackFailed`).
+  - `forwardingSinkListener` forwards every sink notice; `by` delegation
+    drops Java default methods.
+  - A refusal lasts for the playback and is proved only when the untunnelled
+    reopen itself moves the playhead. Any other playback attempt in between
+    (`beginPlaybackAttempt`: a stall reopen, a lower rung, a seek, a
+    transcode) ends the wait for proof. One proved failure of either form is
+    a suspicion; the kind is remembered the second time it is cured, with no
+    tunnelled start of that kind in between (`TunnelingMemory`, per system
+    build and per audio route). A wrong memory is silent, so a device that
+    really cannot tunnel pays one more freeze instead.
+  - A remembered kind is withheld when the tracks are selected (predicted from
+    the selected format and the output's passthrough support) and again when
+    the track opens (from the track). A tunnelled open already under way
+    when it was withheld, and failing afterwards, is opened again once.
+    Tunnelling returns only for a kind other than the one withheld, so one
+    retry per sound track is the bound, not one per playback; a re-plan
+    builds a new controller, which learns a not-yet-remembered refusal again.
+  - No device name is read. TrueHD passthrough hangs the AM9 Pro's audio
+    service; no retry here cures that.
 - Otherwise `InitFailed` / `OffloadInitFailed` with `!transcodeRescueAlreadyUsed`
   → `TranscodeRescue`: the existing `compatibilityTranscodeUsed` budget, the
   existing path. `WriteFailed` after playback was established with the route
@@ -295,8 +342,9 @@ Policy, each rule with its reason:
   encode).
 - Budget: `sinkRetryUsed` is per attach and reset in `attachRecipe`; the
   transcode rescue is the same one-shot flag the ladder already uses, so the
-  total spend for an audio failure is at most one re-snapshot plus one
-  rescue plus Fail.
+  total spend for an audio failure is at most one re-snapshot, one
+  untunnelled retry per kind of sound (and one reopen of an open that was
+  overtaken), one rescue, then Fail.
 - The rescue lasts for the rest of the playback, and it narrows Auto with it:
   the `original` and `remux` rows of the quality catalogue deliver the bytes
   the device just refused, so `autoCandidatesFor` drops them from every

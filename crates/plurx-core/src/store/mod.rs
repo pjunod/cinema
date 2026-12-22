@@ -19,6 +19,7 @@ pub mod adaptive_resource_attempts;
 pub mod analysis_coordination;
 mod analysis_source_scope;
 mod copy_index_v3;
+pub mod fragment_index_fresh;
 pub mod hdr10plus_authored;
 pub mod hdr10plus_generated;
 pub mod playback_device_caps;
@@ -1489,24 +1490,25 @@ pub use fragment_index_cluster::{
     cluster_fragment_index_pipeline_digest, cluster_fragment_index_v3_key,
     decode_cluster_fragment_index_blob, decode_cluster_fragment_index_blob_v3,
     decode_cluster_fragment_index_blob_with_provenance, encode_cluster_fragment_index_blob,
-    encode_cluster_fragment_index_blob_v3, stored_switch, AnalysisAttempt, AnalysisClaimMode,
-    AnalysisFileLabel, AnalysisHistoryCursor, AnalysisHistoryFilter, AnalysisHistoryPage,
-    AnalysisHistoryQuery, AnalysisHistoryRow, AnalysisIndexRepairCandidate,
-    AnalysisIndexRepairResult, AnalysisRequest, AnalysisStatusSummary,
-    ClusterFragmentIndexArtifact, ClusterFragmentIndexJob, ClusterFragmentIndexLocation,
-    ClusterFragmentIndexStore, ClusterIndexAvailabilityProbe, DecodedFragmentIndex,
-    FragmentIndexBlobExpectations, FragmentIndexEngineProvenance, FragmentIndexOutputIdentity,
-    FragmentIndexProvenance, FragmentIndexSourceObservation, LiveAnalysisEngines,
-    NewAnalysisRequest, NewClusterFragmentIndexJob, StrandedRemedy, SubtitleBackfillCandidate,
-    SubtitleBackfillDiagnostics, SubtitleSourcePublication, SubtitleSourceStamp,
-    CONTENT_ANALYSIS_REPAIR_HEADROOM, CONTENT_ANALYSIS_REPAIR_MAX_CANDIDATES,
+    encode_cluster_fragment_index_blob_v3, stored_switch, subtitle_source_pipeline_version,
+    AnalysisAttempt, AnalysisClaimMode, AnalysisFileLabel, AnalysisHistoryCursor,
+    AnalysisHistoryFilter, AnalysisHistoryPage, AnalysisHistoryQuery, AnalysisHistoryRow,
+    AnalysisIndexRepairCandidate, AnalysisIndexRepairResult, AnalysisRequest,
+    AnalysisStatusSummary, ClusterFragmentIndexArtifact, ClusterFragmentIndexJob,
+    ClusterFragmentIndexLocation, ClusterFragmentIndexStore, ClusterIndexAvailabilityProbe,
+    DecodedFragmentIndex, FragmentIndexBlobExpectations, FragmentIndexEngineProvenance,
+    FragmentIndexOutputIdentity, FragmentIndexProvenance, FragmentIndexSourceObservation,
+    LiveAnalysisEngines, NewAnalysisRequest, NewClusterFragmentIndexJob, StrandedRemedy,
+    SubtitleBackfillCandidate, SubtitleBackfillDiagnostics, SubtitleSourcePublication,
+    SubtitleSourceStamp, CONTENT_ANALYSIS_REPAIR_HEADROOM, CONTENT_ANALYSIS_REPAIR_MAX_CANDIDATES,
     CONTENT_ANALYSIS_REPAIR_REVISION, DEFAULT_ANALYSIS_BACKOFF_BASE_SECS,
     DEFAULT_ANALYSIS_BACKOFF_MAX_SECS, DEFAULT_ANALYSIS_LEASE_SECS, DEFAULT_ANALYSIS_MAX_ATTEMPTS,
     DEFAULT_SUBTITLE_WINDOW_SECS, FRAGMENT_INDEX_CONTRACT, FRAGMENT_PRUNE_CANDIDATES,
     FRAGMENT_PRUNE_TERMINAL_JOBS, MAX_ACTIVE_ANALYSIS_REQUESTS, MAX_ANALYSIS_BACKOFF_BASE_SECS,
     MAX_ANALYSIS_BACKOFF_MAX_SECS, MAX_ANALYSIS_CLAIM_EXCLUDED_IDENTITIES, MAX_ANALYSIS_LEASE_SECS,
     MAX_ANALYSIS_MAX_ATTEMPTS, MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES, MAX_FILE_REQUEST_LOOKUP,
-    MAX_SUBTITLE_WINDOW_SECS, MIN_SUBTITLE_WINDOW_SECS, SUBTITLE_SOURCE_REPAIR_LIMIT,
+    MAX_STRANDED_SUBTITLE_RETIREMENTS, MAX_SUBTITLE_WINDOW_SECS, MIN_SUBTITLE_WINDOW_SECS,
+    SUBTITLE_SOURCE_MANIFEST_VERSION, SUBTITLE_SOURCE_REPAIR_LIMIT,
     SUBTITLE_SOURCE_REPAIR_WINDOW_MS,
 };
 pub use publication::{PublicationFence, PublicationStore};
@@ -4249,6 +4251,19 @@ pub trait MediaStore: Send + Sync + 'static {
         file_id: i64,
         version: &str,
     ) -> Result<Option<hdr10plus_generated::Hdr10PlusGeneration>, StoreError>;
+    /// Up to `limit` files a scan added or changed that fragment-index
+    /// discovery has not examined since, oldest publication first.
+    async fn fragment_index_fresh(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<fragment_index_fresh::FreshIndexFile>, StoreError>;
+    /// Discovery has examined `fresh`: it no longer goes ahead of the
+    /// backlog, unless the file was published again since it was read.
+    /// Answers whether the row was settled.
+    async fn settle_fragment_index_fresh(
+        &self,
+        fresh: fragment_index_fresh::FreshIndexFile,
+    ) -> Result<bool, StoreError>;
     /// Write one file's Dolby Vision columns, and the display label derived
     /// from them.
     ///
