@@ -251,6 +251,14 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # `ci-cargo-jobs --profile check` and a new always() step prints the build's memory use. It is
 # the Clippy gate; no unit select, build, shard, verdict or report command, filter, image or
 # bound changes.
+# rust_units.py and rust-unit-inputs.toml re-reviewed for reuse across manifest edits
+# (#2546): an unrelated crate's key omits a feature forward its owner's unconditional
+# dev-dependency already turns on, and `adopt` may credit authenticated passes from up to
+# eight first parents to tests that read none of the changed run-time inputs. Such passes
+# appear only as a plan's `adopted` cases, or drop their crate from the plan, and
+# authenticate_observed refuses both, so a continuation never inherits one. The inputs
+# file changes only its comment; rust-units.yml only one summary line. No archive, shard, verdict
+# or merge-base command, filter, image, bound or outcome schema changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  # main-fast-lane.yml and rust-units.yml re-reviewed for the light class: their container
  # jobs that ran on `general` (preflight, paperwork, scope, structure, web_compile, the
@@ -263,11 +271,11 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '44c410deeb7be0f0d59acf2c8e45192f836b34fcdb2a8f249845105cc4bbac2f',
+ '.github/workflows/rust-units.yml': 'c37d8813b64cf8599aa1ea47d9bab8f2ab727c51331c548e062379588caa0c4c',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': 'f335495c825af9b50978baec0267d7f48915513eac48002e76ec3d4c61c9ca30'}
+ 'validation/rust_units.py': '21db17ec90eb5de50afb48cdfcc349420228b0041b0b85f28273ff226f476826'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
@@ -292,7 +300,7 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # no unit input or harness file changes.
 # scripts/ci-source-times joins the manifest's harness: the Cargo cache action runs it
 # before the tests are built (docs/ci/CARGO-SOURCE-TIMES.md). No unit input changes.
-RELOCATED_RUST_INPUTS_SHA256 = '55c04c2836c805aa4b1fa087a760ecc9b40f04bd10f1ca7ae0076b768465aba5'
+RELOCATED_RUST_INPUTS_SHA256 = '977c7880c76a264b5f2a0dbbc970447504496e72a2515f2d34cd9b0243f0068a'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
