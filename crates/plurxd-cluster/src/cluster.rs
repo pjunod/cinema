@@ -2245,6 +2245,17 @@ impl Directory {
         Ok(Vec::new())
     }
 
+    /// Whether another node is a learner in the applied Raft membership
+    /// ([`RosterSnapshot::is_learner`]). A standalone node has none.
+    pub async fn is_learner(&self, node_id: &str) -> Result<bool, ClusterError> {
+        #[cfg(feature = "cluster")]
+        if let Some(inner) = &self.inner {
+            let snapshot = inner.snapshot().await.map_err(ClusterError)?;
+            return Ok(snapshot.is_learner(node_id));
+        }
+        Ok(false)
+    }
+
     /// The other committed voters with the voter facts of the same snapshot.
     /// A standalone node counts itself as the one voter it would be, as an
     /// unreplicated roster snapshot did, and is no committed voter.
@@ -2491,6 +2502,20 @@ mod tests {
             ["node-2", "node-5", "node-6"],
             "artwork includes a noncommitted endpoint, without stale or missing endpoints"
         );
+    }
+
+    /// A learner is a Raft member that is not a voter; the stored role of a
+    /// row Raft does not list does not make it one.
+    #[test]
+    fn a_learner_is_a_member_raft_lists_without_a_vote() {
+        let snapshot = roster(1);
+        assert!(snapshot.is_learner("node-5"));
+        assert!(!snapshot.is_learner("node-2"), "voter");
+        assert!(!snapshot.is_learner("node-4"), "a stale voter is a voter");
+        assert!(!snapshot.is_learner("node-6"), "not in the membership");
+        assert!(!snapshot.is_learner("node-1"), "no row for this node");
+        assert!(!snapshot.is_learner("unknown"));
+        assert!(!RosterSnapshot::standalone().is_learner("node-5"));
     }
 
     /// `Voters` carries the voter facts of the same snapshot.

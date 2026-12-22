@@ -256,6 +256,19 @@ impl RosterSnapshot {
             .collect())
     }
 
+    /// Whether `node_id` is another node the applied Raft membership lists
+    /// as a member but not a voter: a learner. A voter, a node Raft does not
+    /// list, a removed node and this node itself are not.
+    #[must_use]
+    pub fn is_learner(&self, node_id: &str) -> bool {
+        self.clustered
+            && self.rows.iter().any(|row| {
+                row.node_id == node_id
+                    && self.members.contains(&row.raft_id)
+                    && !self.voters.contains(&row.raft_id)
+            })
+    }
+
     /// Whether this node is a committed voter
     /// (`local_node_is_committed_voter`); an unclustered process has no
     /// membership to be one of.

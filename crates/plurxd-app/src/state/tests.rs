@@ -5886,7 +5886,7 @@ impl ClusterJobAuthority for ArtifactLearnerAuthority {
     }
 
     async fn may_execute_job(&self, kind: plurx_core::store::background_jobs::JobKind) -> bool {
-        kind.permits_artifact_execution()
+        kind.permits_learner_execution()
     }
 }
 

@@ -278,6 +278,11 @@ pub trait TranslationOwners: Sync {
         Option<crate::subtitle_models::OwnerAvailability>,
         plurxd_cluster::cluster::ClusterError,
     >;
+
+    /// Whether the applied Raft membership lists `target` as a learner. A
+    /// learner never keeps AI subtitle work (owner, 2026-12-19), whatever
+    /// its own binary claims, so the manager treats it as an absent owner.
+    async fn learner(&self, target: &str) -> Result<bool, plurxd_cluster::cluster::ClusterError>;
 }
 
 pub struct Manager<'a> {

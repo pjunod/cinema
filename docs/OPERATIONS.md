@@ -1529,6 +1529,26 @@ needs two voters to commit and still tolerates one voter failure. Eligibility
 for singleton work is re-derived from committed Raft membership on every
 decision, not from the role the process booted with.
 
+A learner runs no AI subtitle work (owner, 2026-12-19). It claims none, takes
+no operation over, cancels its own queued speech and text model operations
+(only the node they name could run them) and queues no automatic verification.
+Its subtitle worker loop still runs, to retire provisional sources an earlier
+boot attested. A voter's next reconciliation (a viewer start or heartbeat it
+handles, or its 60-second library sweep for a finish) moves an operation
+targeted at a learner to itself. A learner on an older binary may still take an
+operation over during a rolling restart (every voter observation over 30 s
+old); the next voter retarget fences off what it started.
+
+Caveats. A learner upgraded before the voters refuses the work while the old
+voters still see it accepting, so operations already on it wait for the voters
+to upgrade; A voter takes an operation
+only when it may execute it (so not in maintenance), has the model verified and
+can read the source. When no voter qualifies the operation waits on the
+learner: the viewer's AI subtitles do not progress and Activity shows the
+preparation blocked on a node that is not taking work. Verify the model on a
+voter in Settings → AI subtitles. A text translation queued for a learner
+before this rule is not moved: cancel it in Activity and retry from a voter.
+
 #### Eligibility and readiness
 
 The learner route matrix is fail-closed. A route not listed here returns `503
@@ -4600,7 +4620,9 @@ nodes; adding workers does not multiply that allowance. The
 `durable_cluster_work` readiness item (`GET /api/v1/developer/readiness`)
 reports this node's artifact and catalogue authority separately. Learners
 retain immutable-result execution only; they cannot become scan/provider
-coordinators through the artifact claim path.
+coordinators through the artifact claim path, and run no AI subtitle work
+(owner, 2026-12-19; see "Admitting and using a learner"). Plain embedded-track
+subtitle extraction stays learner-eligible.
 
 Whole-source subtitle preparation uses that same queue. Different selected
 tracks join the existing all-track pass, with immutable representations fetched

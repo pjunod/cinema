@@ -725,6 +725,17 @@ async fn schedule_automatic_verification(
     spec: &CatalogModel,
     identity: &str,
 ) -> Result<bool, StoreError> {
+    // A node that may not run the verification queues none: a learner never
+    // runs AI subtitle work (owner, 2026-12-19), and its boot-scoped row
+    // would otherwise sit queued forever. Maintenance retries next refresh.
+    if !state
+        .local
+        .authority
+        .may_execute_job(plurx_core::store::background_jobs::JobKind::SubtitleModelOperation)
+        .await
+    {
+        return Ok(false);
+    }
     if state
         .local
         .models
@@ -944,6 +955,20 @@ async fn automatic_page(
     Ok(())
 }
 
+/// Whether this node's role, not a passing state, refuses AI subtitle work:
+/// it may run other immutable work but not AI subtitle work, which is a
+/// ready learner (owner, 2026-12-19). Maintenance and lost membership refuse
+/// every kind, so they answer false and keep their queued rows.
+pub(crate) async fn refuses_ai_subtitles_by_role(
+    authority: &dyn plurx_core::cluster::coordination::ClusterJobAuthority,
+) -> bool {
+    use plurx_core::store::background_jobs::JobKind;
+    !authority
+        .may_execute_job(JobKind::SubtitleModelOperation)
+        .await
+        && authority.may_execute_job(JobKind::FragmentIndexBuild).await
+}
+
 pub async fn worker_pass(
     state: &ModelWorker<'_>,
     shutdown: &tokio_util::sync::CancellationToken,
@@ -972,7 +997,30 @@ pub async fn worker_pass(
             continue;
         }
         let kind = payload.kind();
-        if !authority.may_execute_job(kind).await || shutdown.is_cancelled() {
+        if shutdown.is_cancelled() {
+            continue;
+        }
+        if !authority.may_execute_job(kind).await {
+            // A model operation names the node whose model it installs or
+            // tests, so only that node could ever run it. On a learner,
+            // which runs no AI subtitle work (owner, 2026-12-19), settle
+            // its own rows instead of leaving them queued forever.
+            if payload.target_node_id() == Some(state.local.node_id)
+                && refuses_ai_subtitles_by_role(authority.as_ref()).await
+            {
+                tracing::info!(
+                    job_id = %candidate.id,
+                    "learner cancelled its own AI subtitle model operation: learners run no AI subtitle work"
+                );
+                state
+                    .local
+                    .store
+                    .cancel_job(plurx_core::store::background_jobs::CancelJob {
+                        job_id: candidate.id.clone(),
+                        now_ms: crate::clock::clock_ms(),
+                    })
+                    .await?;
+            }
             continue;
         }
         let spec = match &payload {
@@ -2091,6 +2139,114 @@ mod tests {
         assert!(state.transcode.fragment_worker_idle(&admission));
         state.shutdown.cancel();
     }
+
+    /// The execution authority a committed, ready learner has.
+    struct LearnerAuthority;
+    #[plurx_core::cluster::coordination::cluster_job_async_trait]
+    impl plurx_core::cluster::coordination::ClusterJobAuthority for LearnerAuthority {
+        async fn may_run_cluster_jobs(&self) -> bool {
+            false
+        }
+        async fn may_execute_job(&self, kind: plurx_core::store::background_jobs::JobKind) -> bool {
+            kind.permits_learner_execution()
+        }
+    }
+
+    async fn model_jobs_for(
+        store: &dyn plurx_core::store::Store,
+        node: &str,
+    ) -> Vec<BackgroundJob> {
+        store
+            .job_candidates(plurx_core::store::background_jobs::CandidateQuery {
+                node_id: node.to_owned(),
+                kinds: vec![plurx_core::store::background_jobs::JobKind::SubtitleModelOperation],
+                after: None,
+                now_ms: crate::clock::clock_ms(),
+                limit: 32,
+                admissible_only: false,
+            })
+            .await
+            .expect("model candidates")
+            .jobs
+    }
+
+    /// Owner, 2026-12-19: a learner runs no AI subtitle work, so its model
+    /// refresh queues no automatic verification it could never claim.
+    #[tokio::test]
+    async fn a_learner_queues_no_automatic_model_verification() {
+        let root = crate::test_tempdir().expect("private root");
+        let state = state(root.path()).with_authority(std::sync::Arc::new(LearnerAuthority));
+        let spec = &catalog().models[0];
+        assert!(
+            !schedule_automatic_verification(&state.model_worker(), spec, "identity-one")
+                .await
+                .expect("learner refresh")
+        );
+        assert!(state
+            .subtitle_models
+            .automatic_verifications
+            .read()
+            .await
+            .is_empty());
+        assert!(model_jobs_for(state.store.as_ref(), &state.node_id)
+            .await
+            .is_empty());
+        state.shutdown.cancel();
+    }
+
+    /// A model operation names the node it installs on, so a learner
+    /// cancels its own rather than leaving it queued forever; another
+    /// node's operation is not its to settle.
+    #[tokio::test]
+    async fn a_learner_cancels_its_own_model_operation_and_leaves_others() {
+        let root = crate::test_tempdir().expect("private root");
+        let state = state(root.path()).with_authority(std::sync::Arc::new(LearnerAuthority));
+        let spec = &catalog().models[0];
+        let job_id = |outcome| match outcome {
+            EnqueueOutcome::Accepted { job_id, .. } => job_id,
+            outcome => panic!("enqueue: {outcome:?}"),
+        };
+        let own = job_id(
+            enqueue_model_operation(
+                state.store.as_ref(),
+                spec,
+                &state.node_id,
+                ModelAction::Install,
+                None,
+            )
+            .await
+            .expect("own install"),
+        );
+        let other = job_id(
+            enqueue_model_operation(
+                state.store.as_ref(),
+                spec,
+                "voter-node",
+                ModelAction::Install,
+                None,
+            )
+            .await
+            .expect("voter install"),
+        );
+        worker_pass(&state.model_worker(), &state.shutdown)
+            .await
+            .expect("learner worker pass");
+        let job_state = |id: String| {
+            let store = std::sync::Arc::clone(&state.store);
+            async move {
+                store
+                    .background_job(&id)
+                    .await
+                    .expect("read job")
+                    .expect("job exists")
+                    .state
+            }
+        };
+        assert_eq!(job_state(own).await, JobState::Cancelled);
+        assert_eq!(job_state(other).await, JobState::Queued);
+        state.shutdown.cancel();
+    }
+
     #[tokio::test]
     async fn automatic_verification_retries_after_queue_capacity_returns_and_tracks_only_catalog_models(
     ) {

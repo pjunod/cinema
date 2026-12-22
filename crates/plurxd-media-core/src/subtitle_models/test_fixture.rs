@@ -77,6 +77,13 @@ impl SubtitleWorkerFixture {
         }
     }
 
+    /// The same fixture under another execution authority, such as a
+    /// learner's.
+    pub(crate) fn with_authority(mut self, authority: Arc<dyn ClusterJobAuthority>) -> Self {
+        self.authority = authority;
+        self
+    }
+
     pub(crate) fn execution_authority(&self) -> Arc<dyn ClusterJobAuthority> {
         Arc::clone(&self.authority)
     }

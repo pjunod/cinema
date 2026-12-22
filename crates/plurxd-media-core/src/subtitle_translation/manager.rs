@@ -298,6 +298,17 @@ async fn reconcile_producer(
     operation_id: &str,
     user_id: i64,
 ) -> Result<(), StoreError> {
+    // Only a node that may run the preparation takes the work; a learner
+    // never does (owner, 2026-12-19). Viewer demand reaches this path
+    // without the library sweep's execution check.
+    if !state
+        .worker
+        .authority
+        .may_execute_job(JobKind::SubtitleTranslationPrepare)
+        .await
+    {
+        return Ok(());
+    }
     let Some(op) = read(
         state.worker.store.as_ref(),
         TranslationQuery::Operation {
@@ -329,11 +340,20 @@ async fn reconcile_producer(
         return Ok(());
     };
     if target != state.worker.node_id {
-        let Ok(outcome) = state.owners.owner(target).await else {
+        // A learner never keeps AI subtitle work (owner, 2026-12-19), even
+        // one whose older binary still claims it, so its fresh observation
+        // does not count: the fenced retarget below moves the work to this
+        // voter. A failed roster read defers, like a failed peer read.
+        let Ok(learner) = state.owners.learner(target).await else {
             return Ok(());
         };
-        if !incumbent_unavailable(outcome, crate::clock::clock_ms()) {
-            return Ok(());
+        if !learner {
+            let Ok(outcome) = state.owners.owner(target).await else {
+                return Ok(());
+            };
+            if !incumbent_unavailable(outcome, crate::clock::clock_ms()) {
+                return Ok(());
+            }
         }
     } else if op["preparation_state"] == "queued"
         || op["preparation_state"] == "running"
