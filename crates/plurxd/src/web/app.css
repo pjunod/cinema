@@ -1873,7 +1873,7 @@
   [data-theme=terminal][data-mode=dark] .logo{text-shadow:0 0 8px color-mix(in srgb,var(--accent) 40%,transparent)}
   [data-theme=terminal][data-mode=dark] button:not(.ghost):hover{box-shadow:0 0 10px color-mix(in srgb,var(--accent) 45%,transparent) !important}
 
-  /* ================= noirr — the brand theme (brand/BRAND.md, tokens.css) ==
+  /* ================= noirr — the brand theme (docs/brand/BRAND.md, tokens.css) ==
      midnight (dark) + matinee (light). The wordmark is `noirr_`: mono 700 ink
      letters, accent cursor. The cursor is the status light — it blinks while
      the server works (html.working, set by pollActivity) and holds solid when
@@ -3278,7 +3278,7 @@
    The same test surfaceClass() uses for "tv": no pointing device at all, or a
    coarse hoverless pointer on a very wide screen (a remote driving a cursor).
 
-   Per plan §2.5 and brand/NOIRR_PLAYER.md: one quiet nav row, the focused
+   Per plan §2.5 and docs/brand/NOIRR_PLAYER.md: one quiet nav row, the focused
    title owns the upper half, no admin surfaces on the television, and focus
    is ALWAYS scale + ring + depth together — never colour alone, so Silver
    (whose accent is near-white at night) keeps a visible focus. */

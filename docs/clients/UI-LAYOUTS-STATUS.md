@@ -246,7 +246,7 @@ accent and green sit at almost identical luminance — it is not introduced
 by darkening. If accent and status-green must stay tellable apart, that is a
 hue decision, not a luminance one, and nobody should invent it silently.
 
-**Nothing in §7 was applied.** matinee is kit-exact (`brand/tokens.css`) and
+**Nothing in §7 was applied.** matinee is kit-exact (`docs/brand/tokens.css`) and
 terminal-light is faithful Solarized; both are brand calls. Instead all 36
 current failures are enumerated in `scripts/contrast-allow.txt`, which
 `make web-check` reads. **An allowlist entry that starts passing is itself a

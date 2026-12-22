@@ -633,6 +633,16 @@ scrub → menu → info precedence), and the chrome does not hide beside it. The
 reason for the split: a sheet hides the transport, so nothing else can take
 the input, while a docked panel leaves the transport usable and must not
 steal its keys. The Live TV panel follows the same rule.
+
+On the web a page can be longer than its panel, so inside the panel
+`menu_focus` also reads it. Left and Right step through every control, the
+tabs included. Up and Down treat the tab row as one stop: Down moves from it
+into the page, takes the next control once it is at most a line away, and
+scrolls while there is page left before it; Up is the reverse. Page Up, Page
+Down, Home and End scroll the page and leave focus where it is. They are not
+contract inputs: like Home and End on the timeline, the web adapter answers
+them itself. The panel scrolls its own page because its header sits beside the
+scroller, where the browser's default would scroll the page behind the player.
 On televisions each group is one focus stop, every row stays reachable to
 VoiceOver and TalkBack, and pages never scroll (design §3). Phone rows stack; wider displays keep
 source and player measurements beside each other.
