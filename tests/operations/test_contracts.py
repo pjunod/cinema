@@ -5432,7 +5432,10 @@ assert.equal(context.ACT_TIMER, null);
             return f"    runs-on: [{', '.join(('self-hosted', *labels))}]"
 
         general = local("Linux", "X64", "lab", "general")
-        high_cpu = local("Linux", "X64", "lab", "general", "high-cpu")
+        # Container jobs that ran on `general` run in a one-job CI Fleet VM of
+        # the light label class (FIRECRACKER_LABEL_CLASSES.md in noirr/ci-fleet);
+        # host-mode jobs stay on `general` until the host class exists.
+        light = "    runs-on: [ci-fleet-plurx-light-v1]"
         ffmpeg6 = local("Linux", "X64", "lab", "general", "ffmpeg-6")
         high_cpu_ffmpeg6 = local(
             "Linux", "X64", "lab", "general", "high-cpu", "ffmpeg-6"
@@ -5464,13 +5467,8 @@ assert.equal(context.ACT_TIMER, null);
                 if runs_on is None:
                     self.assertIn("\n    uses:", block, f"{path}:{name} has no runner")
                     continue
-                expected = general
-                if path in {
-                    ".forgejo/workflows/ci.yml",
-                    ".forgejo/workflows/effort-ci.yml",
-                } and name == "preflight":
-                    expected = high_cpu
-                elif (
+                expected = light if "\n    container:" in block else general
+                if (
                     path == ".forgejo/workflows/ci.yml" and name == "apple"
                 ) or (
                     path == ".forgejo/workflows/effort-ci.yml"
@@ -5682,6 +5680,15 @@ assert.equal(context.ACT_TIMER, null);
             self.assertNotIn(label, labels_in_use)
             labels_in_use.add(label)
             ephemeral[key] = profile
+        # A label class's label is carried by no rostered runner either: ci-fleet
+        # starts a one-job VM for any job of this repository's own branches that
+        # asks for exactly that label, bounded by the class's hosts, lease limit
+        # and ceiling (test_no_job_outgrows_its_label_class checks the ceiling).
+        class_declarations = set()
+        for row in runner_fleet_module.label_classes(runner_fleet()):
+            self.assertNotIn(row["label"], labels_in_use)
+            labels_in_use.add(row["label"])
+            class_declarations.add(f"[{row['label']}]")
         # A scaler pool's labels are carried by no rostered runner: ci-fleet's AWS overflow
         # scaler launches a VM for each job that asks. Only the job the pool names may ask, and
         # that job must keep a rostered route for when the scaler is not to be used.
@@ -5703,6 +5710,7 @@ assert.equal(context.ACT_TIMER, null);
 
         selections = 0
         seen_ephemeral = set()
+        seen_classes = set()
         for path in workflow_paths:
             workflow = read(path)
             ephemeral_declarations = []
@@ -5794,6 +5802,9 @@ assert.equal(context.ACT_TIMER, null);
                 if declaration in ephemeral_declarations:
                     ephemeral_declarations.remove(declaration)
                     continue
+                if declaration in class_declarations:
+                    seen_classes.add(declaration)
+                    continue
                 self.assertTrue(
                     declaration.startswith("[self-hosted, ")
                     or declaration == "${{ fromJSON(matrix.runs_on) }}"
@@ -5805,6 +5816,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertGreater(selections, 20)
         self.assertEqual(seen_ephemeral, set(ephemeral))
         self.assertEqual(seen_scaler, set(scaler))
+        # A served class that no workflow asks for is a stale roster row.
+        self.assertEqual(seen_classes, class_declarations)
 
     def test_a_scaler_pool_label_serves_only_the_job_its_pool_names(self):
         pool = runner_fleet_module.scaler_pools(runner_fleet())[0]
@@ -5962,6 +5975,8 @@ assert.equal(context.ACT_TIMER, null);
         # A CI Fleet job's VM is fresh, but its Cargo cache disk is not.
         ephemeral = {(profile["workflow"], profile["job"]): f"    runs-on: [{profile['label']}]"
                      for profile in runner_fleet().get("ephemeral_jobs", [])}
+        classes = {f"    runs-on: [{row['label']}]"
+                   for row in runner_fleet_module.label_classes(runner_fleet())}
         for path in all_workflow_paths():
             relative = path.relative_to(ROOT).as_posix()
             for name, block in workflow_job_blocks(relative).items():
@@ -5970,7 +5985,8 @@ assert.equal(context.ACT_TIMER, null);
                 runs_on = re.search(r"(?m)^    runs-on: .+$", block)
                 self.assertIsNotNone(runs_on, f"{relative}:{name} has no runner")
                 self.assertTrue(self_hosted_label_sets(runs_on.group(0) + "\n")
-                                or ephemeral.get((relative, name)) == runs_on.group(0))
+                                or ephemeral.get((relative, name)) == runs_on.group(0)
+                                or runs_on.group(0) in classes)
                 self.assertIn(
                     "Restore persistent runner workspace ownership",
                     block,
@@ -6006,8 +6022,15 @@ assert.equal(context.ACT_TIMER, null);
             image,
             "^" + re.escape(FLEET_REGISTRY_EXPR) + r"/noirr/plurx-ci@sha256:[0-9a-f]{64}$",
         )
-        # The shards run in CI Fleet VMs sized to them; every general job
-        # keeps the general-job cap in the same image.
+        # The shards run in CI Fleet VMs sized to them. A job still on a
+        # persistent `general` runner keeps the general-job cap in the same
+        # image; a job of the light label class runs in a one-job VM sized
+        # from its own container, so it declares one of the class's tiers
+        # (FIRECRACKER_LABEL_CLASSES.md in noirr/ci-fleet; tiers from measured
+        # peaks): 3 vCPUs and 7 GiB for the preflights and the jobs that
+        # compile or fuzz, 3 and 4 GiB for paperwork, landing, the Python
+        # receipts and the web syntax gate, 2 and 2 GiB for the rest. Never
+        # swap: the VM has none, and ci-fleet's catalog refuses it.
         self.assertEqual(
             "--memory 4096m --memory-swap 4096m --cpus 2 --cpuset-cpus 0-1 --pids-limit 4096",
             expected.group(2),
@@ -6015,6 +6038,13 @@ assert.equal(context.ACT_TIMER, null);
         general_container = expected.group(0).replace(
             expected.group(2), "--memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096"
         )
+        light = ("ci-fleet-plurx-light-v1",)
+        light_containers = {
+            expected.group(0).replace(expected.group(2), options)
+            for options in ("--memory 7g --cpus 3 --pids-limit 4096",
+                            "--memory 4g --cpus 3 --pids-limit 4096",
+                            "--memory 2g --cpus 2 --pids-limit 4096")
+        }
         # The only general-lane jobs outside the image, each with the reason
         # it is outside. A job leaves this table by entering the image;
         # nothing is added to it without a reason of the same kind.
@@ -6068,12 +6098,12 @@ assert.equal(context.ACT_TIMER, null);
             for name, block in workflow_job_blocks(relative).items():
                 where = f"{relative}:{name}"
                 selected = label_sets(where, block)
-                expected_labels = (
-                    (*general, "high-cpu")
-                    if (relative, name) in bounded_preflights else general
-                )
-                if not any(set(labels) == set(expected_labels) for labels in selected):
-                    continue
+                if light in selected:
+                    expected_labels = light
+                else:
+                    expected_labels = general
+                    if not any(set(labels) == set(general) for labels in selected):
+                        continue
                 header = block.split("    steps:\n", 1)[0]
                 with self.subTest(job=where):
                     # A matrix or reordered selector would hide the job from
@@ -6083,7 +6113,11 @@ assert.equal(context.ACT_TIMER, null);
                         seen.add((relative, name))
                         self.assertNotIn(image, header, "this job entered the image; drop its row")
                         continue
-                    self.assertIn(general_container, header)
+                    if expected_labels == light:
+                        self.assertTrue([c for c in light_containers if c in header],
+                                        "a light-class job declares none of the class's tiers")
+                    else:
+                        self.assertIn(general_container, header)
                     self.assertEqual(1, len(re.findall(r"(?m)^    container:", block)))
                     # The image is the environment: nothing a job needs is
                     # downloaded into it per run.
@@ -6194,7 +6228,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("        shell: bash\n", publish)
         probe = image_jobs["probe"]
         self.assertIn("      image: ${{ needs.publish.outputs.image }}\n", probe)
-        self.assertIn("      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096\n", probe)
+        self.assertIn("      options: --memory 7g --cpus 3 --pids-limit 4096\n", probe)  # the preflights' light-class tier
         self.assertIn("    defaults:\n      run:\n        shell: bash\n", probe)
         self.assertIn("          fetch-depth: 0\n", probe)
         self.assertIn("python3 scripts/provision-hiqlite-upstream", probe)
