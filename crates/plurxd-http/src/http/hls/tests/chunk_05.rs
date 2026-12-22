@@ -3727,6 +3727,16 @@ async fn a_changed_encode_answers_a_terminal_reopen_instead_of_a_retry() {
         .await
         .expect("file read")
         .expect("servable file");
+    // An encode is planned from the source's real streams.
+    let path = file.path.to_str().expect("a utf-8 fixture path");
+    let probe = plurx_core::scan::probe::probe(&file.path)
+        .await
+        .expect("source probe");
+    state
+        .store
+        .upsert_file(file.item_id, path, file.size, file.mtime, &probe)
+        .await
+        .expect("probed source");
     let id = uuid::Uuid::new_v4().to_string();
     let incarnation = uuid::Uuid::new_v4().to_string();
     let mut request = CreateSession {
@@ -3737,6 +3747,7 @@ async fn a_changed_encode_answers_a_terminal_reopen_instead_of_a_retry() {
     }
     .into_request(file_id, 240);
     request.kind = crate::transcode::SessionKind::Transcode { height: 240 };
+    request.presentation = crate::transcode::Presentation::Vod;
     let principal =
         plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: user.id };
     let recipe = RemoteStartRequest {
@@ -3790,7 +3801,7 @@ async fn a_changed_encode_answers_a_terminal_reopen_instead_of_a_retry() {
     .await
     .expect_err("another encode never continues the held init");
     let response = error.into_response();
-    assert_eq!(response.status(), StatusCode::GONE);
+    let status = response.status();
     let body = response
         .into_body()
         .collect()
@@ -3798,6 +3809,7 @@ async fn a_changed_encode_answers_a_terminal_reopen_instead_of_a_retry() {
         .expect("error body")
         .to_bytes();
     let body = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::GONE, "{body}");
     assert!(body.contains("media_owner_lost"), "{body}");
     assert_eq!(state.transcode.vod_for_test().active_sessions().await, 0);
 }
