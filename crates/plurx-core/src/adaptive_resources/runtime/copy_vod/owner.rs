@@ -374,6 +374,20 @@ impl CopyOutput {
             .map_err(FiniteVodError::from)?;
         Ok(CopyProductionResult::from_terminal(summary))
     }
+    /// Observe the original root's real exit status without reaping it, so
+    /// the owner's join and closure checks are unchanged. `None` when it has
+    /// not exited by `deadline` or its owner has begun closing it.
+    pub async fn wait_producer_exit(&self, deadline: Instant) -> Option<std::process::ExitStatus> {
+        loop {
+            match self.runtime.peek_copy_root_exit(&self.preparation, 0).await {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Ok(None) | Err(_) => return None,
+            }
+        }
+    }
     /// A scratch object can exist before the bounded copy sink commits the
     /// playlist that names it. Only a journal-known playlist revision makes
     /// that object eligible for a selected rolling response.

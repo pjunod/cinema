@@ -422,6 +422,13 @@ async fn selected_copy_named_arm_starts_same_root_replays_release_and_fully_join
         "{progress:?}"
     );
     assert!(!progress.waiting_for_room, "{progress:?}");
+    // The exit the actor completes a copy by is the root's own, and reading
+    // it takes nothing from the original join below.
+    let exit = output
+        .wait_producer_exit(deadline())
+        .await
+        .expect("the original root exits once its parser is terminal");
+    assert!(!parser.completed || exit.success(), "{exit:?}");
     // Failure-only watchdog around the SAME borrowed native wait. Elapsed
     // fails the fixture; it cannot establish a join, closure, or refund.
     let producer = tokio::time::timeout_at(deadline().into(), owner.stop_producer(false))

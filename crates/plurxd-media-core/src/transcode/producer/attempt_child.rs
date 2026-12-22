@@ -904,7 +904,7 @@ impl AttemptChild {
         }
     }
 
-    fn observe_status(
+    pub(super) fn observe_status(
         control: &crate::playback_control::RollingControlHandle,
         producer_attempt: u64,
         status: &std::process::ExitStatus,

@@ -2,6 +2,8 @@
 //! payload into the already admitted ScratchAssetsV3 member and waits for the
 //! same journal-observed native cell before exposing the playlist revision.
 use super::*;
+use crate::adaptive_resources::runtime::operations::bootstrap::RollingSegmentSlot;
+use crate::adaptive_resources::runtime::operations::OperationError;
 use crate::copy_segmenter::{CopyPublicationSink, Limits, PublishError};
 use crate::fmp4::{self, Init, Published};
 use crate::resource_custody::codec_v2::scratch::OutputKey;
@@ -245,7 +247,7 @@ impl CopySink {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 let publication = self.publication_gate.lock().await;
-                let ready = self
+                let slot = self
                     .runtime
                     .copy_segment_slot_ready(
                         &self.preparation,
@@ -255,12 +257,34 @@ impl CopySink {
                     )
                     .await
                     .map_err(io::Error::other)?;
-                self.note_waiting_for_room(!ready);
-                if ready {
+                // Only a full window is a deliberate hold. A slot that is
+                // busy with its own I/O keeps the producer's stall clock.
+                self.note_waiting_for_room(slot == RollingSegmentSlot::WindowFull);
+                if slot == RollingSegmentSlot::Ready {
                     return self.publish_locked(output, bytes).await;
                 }
                 drop(publication);
-                notified.await;
+                if slot == RollingSegmentSlot::WindowFull {
+                    notified.await;
+                    continue;
+                }
+                let deadline = std::time::Instant::now() + self.operation_timeout;
+                let settled = tokio::select! {
+                    biased;
+                    settled = self.runtime.settle_copy_segment_slot(
+                        &self.preparation,
+                        0,
+                        self.member,
+                        deadline,
+                    ) => settled,
+                    () = &mut notified => Ok(true),
+                };
+                match settled {
+                    // Look again; the producer's own stall clock is running.
+                    Ok(true) | Err(OperationError::Deadline) => {}
+                    Ok(false) => notified.await,
+                    Err(error) => return Err(io::Error::other(error)),
+                }
             }
         }
         let _publication = self.publication_gate.lock().await;

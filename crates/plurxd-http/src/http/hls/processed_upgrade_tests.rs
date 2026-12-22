@@ -736,3 +736,30 @@ fn a_recovery_deadline_names_the_read_it_was_waiting_on() {
         assert_eq!(stage.deadline(), named);
     }
 }
+
+#[test]
+fn every_client_that_waits_for_a_runway_starts_rendering_it_early() {
+    use super::renders_private_runway_early;
+    use crate::playback_control::ClientPlatform;
+    use crate::transcode::Presentation;
+
+    for platform in [ClientPlatform::Android, ClientPlatform::Apple] {
+        assert!(renders_private_runway_early(
+            Some(platform),
+            Presentation::Vod,
+            true
+        ));
+        assert!(!renders_private_runway_early(
+            Some(platform),
+            Presentation::Vod,
+            false
+        ));
+    }
+    for platform in [None, Some(ClientPlatform::Web), Some(ClientPlatform::Linux)] {
+        assert!(!renders_private_runway_early(
+            platform,
+            Presentation::Vod,
+            true
+        ));
+    }
+}

@@ -941,6 +941,18 @@ pub(super) fn fel_offer_head_start_ms(
     }
 }
 
+/// Whether this viewer's successor is staged as soon as its trial ends. Its
+/// offer still waits for the runway; only the rendering starts early.
+pub(super) fn renders_private_runway_early(
+    platform: Option<crate::playback_control::ClientPlatform>,
+    presentation: crate::transcode::Presentation,
+    primes: bool,
+) -> bool {
+    primes
+        && presentation == crate::transcode::Presentation::Vod
+        && fel_offer_head_start_ms(platform).is_some()
+}
+
 pub(super) fn fel_minimum_runway(floor_ms: i64) -> std::ops::Range<i64> {
     floor_ms..floor_ms.saturating_add(FEL_SWITCH_RUNWAY_MS)
 }
@@ -1144,6 +1156,13 @@ where
     let android_vod = platform == Some(crate::playback_control::ClientPlatform::Android)
         && intent.request.presentation == crate::transcode::Presentation::Vod
         && state.hls_route_hooks.get().primes_prepared_successor();
+    // Every client whose offer waits for a private runway also needs the time
+    // to render it before the viewer has passed it.
+    let runway_vod = renders_private_runway_early(
+        platform,
+        intent.request.presentation,
+        state.hls_route_hooks.get().primes_prepared_successor(),
+    );
     let Ok(Some(source)) = state.store.get_file(intent.request.file_id).await else {
         return "not_applicable";
     };
@@ -1192,7 +1211,7 @@ where
         && intent.request.hlsjs_hdr10_split_capable();
     #[cfg(not(target_os = "linux"))]
     let web_hdr10 = false;
-    let known_fel = (android_vod || web_hdr10)
+    let known_fel = (runway_vod || web_hdr10)
         && super::create::session_title_scan(state, Some(&source))
             .await
             .is_some_and(|title| {
@@ -1253,9 +1272,9 @@ where
     let trial_budget_ms =
         i64::try_from(crate::transcode::PROCESSED_UPGRADE_TRIAL_BUDGET.as_millis())
             .unwrap_or(i64::MAX);
-    // The Android client starts its decoder overlap on the offer. Start
-    // rendering a future entry early, while it is still ineligible to offer.
-    let prime_lead = if android_vod && known_fel {
+    // These clients start their overlap on the offer. Start rendering a
+    // future entry early, while it is still ineligible to offer.
+    let prime_lead = if runway_vod && known_fel {
         SUCCESSOR_MAX_HEAD_START_MS
     } else {
         0
@@ -1479,13 +1498,13 @@ where
     // Its bounded hand-back path cannot wait for the larger private prime.
     // The first accepted control exchange can arrive during the trial.
     // Staging binds the actual platform to the owner; the earlier read is
-    // only used to schedule an earlier private start when Android is known.
+    // only used to schedule an earlier private start for a client that waits.
     let may_wait_for_private_runway =
         incumbent_claim.is_none() && root.encoding.processed_fel() == Some(true);
-    let early_android_window = prepared_window
+    let early_window = prepared_window
         .as_ref()
-        .filter(|_| android_vod && may_wait_for_private_runway);
-    let (film_time_ms, waited) = if let Some(window) = early_android_window {
+        .filter(|_| runway_vod && may_wait_for_private_runway);
+    let (film_time_ms, waited) = if let Some(window) = early_window {
         (window.start, false)
     } else {
         // A parked incumbent keeps only its published runway. When that no

@@ -869,6 +869,72 @@ async fn a_publishing_core_copy_outlives_startup_and_a_full_window() {
     observer.await.expect("observer ends with its producer");
 }
 
+/// A core copy that reached its end was failed five seconds later, because
+/// the actor completes a copy only on a real process exit as well.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_finished_core_copy_completes_only_with_its_real_exit() {
+    use crate::playback_control::{
+        CopyProducerExitClassification, InitialProducerPolicy, ProducerDecisionReason,
+        RollingControlHandle, RollingProducerCompletionDisposition, RollingProducerExecutorPoll,
+    };
+    use std::os::unix::process::ExitStatusExt as _;
+
+    for exited in [true, false] {
+        let (control, mut registration) =
+            RollingControlHandle::spawn_prepublication_producer_for_test("core-copy-completion");
+        registration.register().await.expect("register executor");
+        control
+            .bind_response_publication_contract(
+                "frozen-presentation".into(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("bind frozen presentation");
+        let attempt = control
+            .begin_initial_producer_attempt(InitialProducerPolicy::copy(
+                "frozen-presentation".into(),
+                CORE_COPY_PROGRESS_STALL,
+                None,
+            ))
+            .await
+            .expect("install copy policy");
+        settle_core_copy_result(
+            &control,
+            attempt,
+            CopyProducerExitClassification::Completed,
+            exited.then(|| std::process::ExitStatus::from_raw(0)),
+        )
+        .await
+        .expect("the parser's verdict is accepted");
+        let poll = tokio::time::timeout(Duration::from_secs(10), registration.next_decision())
+            .await
+            .expect("a finished copy is settled");
+        match poll {
+            RollingProducerExecutorPoll::ClassifyExit(probe) if exited => {
+                let evidence = completion_playlist_evidence(
+                    probe.probe_sequence,
+                    probe.producer_attempt,
+                    Some(b"#EXTM3U\n#EXTINF:6.000,\nseg00000.m4s\n#EXT-X-ENDLIST\n"),
+                );
+                assert_eq!(
+                    control
+                        .classify_producer_exit_before(evidence, probe.deadline)
+                        .await
+                        .expect("completion evidence is current"),
+                    RollingProducerCompletionDisposition::CompleteUnverifiedDuration
+                );
+            }
+            RollingProducerExecutorPoll::Decision(decision) if !exited => assert_eq!(
+                decision.as_ref().reason(),
+                ProducerDecisionReason::ExitClassificationDeadline,
+                "completion is never inferred from the parser alone"
+            ),
+            _ => panic!("unexpected settlement when exited={exited}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn channel_playback_repair_validates_distinct_init_before_publication() {
     let dir = crate::test_tempdir().expect("copy init directory");

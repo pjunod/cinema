@@ -700,6 +700,28 @@ pub(super) async fn observe_core_copy_progress(
     }
 }
 
+/// Hand the actor both halves of a finished core copy: the original root's
+/// real exit and the parser's verdict. It completes a copy only on both, and
+/// an ordinary child's supervisor is what reports the first one elsewhere.
+#[cfg(target_os = "linux")]
+pub(super) async fn settle_core_copy_result(
+    control: &crate::playback_control::RollingControlHandle,
+    producer_attempt: u64,
+    classification: crate::playback_control::CopyProducerExitClassification,
+    exit: Option<std::process::ExitStatus>,
+) -> Result<(), crate::playback_control::ProducerAttemptRejection> {
+    if let Some(status) = exit {
+        AttemptChild::observe_status(control, producer_attempt, &status);
+    }
+    control
+        .classify_copy_producer_exit_before(
+            producer_attempt,
+            classification,
+            Instant::now() + COPY_READER_INGRESS_TIMEOUT,
+        )
+        .await
+}
+
 /// Register the selected copy actor observer after core has registered the
 /// original parser/root jobs. This task only classifies their result; core
 /// retains every native JoinHandle and the typed close operation.
@@ -758,14 +780,19 @@ pub(super) async fn spawn_core_copy_result_owner(
                 return;
             }
         };
-        if let Err(error) = session
-            .control
-            .classify_copy_producer_exit_before(
-                producer_attempt,
-                classification,
-                Instant::now() + COPY_READER_INGRESS_TIMEOUT,
-            )
-            .await
+        // A failed parser kills its root, so that exit would only hide the
+        // parser's own verdict.
+        let exit = if classification
+            == crate::playback_control::CopyProducerExitClassification::Completed
+        {
+            output
+                .wait_producer_exit(Instant::now() + COPY_READER_INGRESS_TIMEOUT)
+                .await
+        } else {
+            None
+        };
+        if let Err(error) =
+            settle_core_copy_result(&session.control, producer_attempt, classification, exit).await
         {
             tracing::warn!(target: "plurxd::transcode", session = %session_log_id(&sid),
                 producer_attempt, ?error,
@@ -1057,11 +1084,10 @@ async fn classify_successful_transcode_exit(
     {
         tokio::time::timeout_at(
             tokio::time::Instant::from_std(probe.deadline),
-            plurx_core::transcode::manifest::read_bounded_playlist(&session.dir, "index.m3u8"),
+            session.produced_playlist(probe.deadline),
         )
         .await
         .ok()
-        .and_then(Result::ok)
         .flatten()
         .filter(|_| {
             session.control.current_producer_attempt() == probe.producer_attempt
