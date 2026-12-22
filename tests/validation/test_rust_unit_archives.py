@@ -86,7 +86,8 @@ class SweepTests(unittest.TestCase):
         forge = FakeForge(archives)
         dropped = ra.sweep(forge, NOW, deadline=90, clock=lambda: next(clock))
         self.assertEqual(forge.pages, [1, 2])  # 20 s and 40 s are under 60 s
-        self.assertEqual(dropped, [1])  # 80 s is under 90 s, 100 s is not
+        # 80 s is under 90 s, 100 s is not: one drop, the oldest listed.
+        self.assertEqual(dropped, [2 * ra.PAGE])
 
     def test_a_listing_error_still_drops_earlier_finds(self):
         class Breaking(FakeForge):

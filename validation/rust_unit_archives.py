@@ -132,7 +132,8 @@ def sweep(forge, now, max_age=MAX_AGE, scan_back=SCAN_BACK, deadline=DEADLINE, c
         page += 1
     # Listed first and deleted after, so deleting never shifts the pages being read.
     dropped = []
-    for artifact in candidates:
+    # Oldest first: they leave the scanned window soonest.
+    for artifact in reversed(candidates):
         if clock() - started >= deadline:
             break
         run_id = int(artifact["name"].rsplit("-", 1)[1])
