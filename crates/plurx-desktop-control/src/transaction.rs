@@ -176,13 +176,51 @@ pub fn ensure_resolved(i: &InstallationV1, active: Option<&JournalV1>) -> Result
 pub fn native_recoverable(i: &InstallationV1, j: &JournalV1) -> bool {
     match j.phase {
         Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop => true,
-        Phase::Restoring => {
-            j.operation == Operation::Upgrade
-                && i.last_transaction_id.as_deref() == Some(&j.transaction_id)
-        }
+        Phase::Restoring => promoted_by(i, j) || restores_unchanged(i, j),
         Phase::Installing => j.rollback == Rollback::BinaryCompatible,
         _ => false,
     }
+}
+fn promoted_by(i: &InstallationV1, j: &JournalV1) -> bool {
+    j.operation == Operation::Upgrade && i.last_transaction_id.as_deref() == Some(&j.transaction_id)
+}
+/// A journal at `Restoring` that only starts the same files again: a restart,
+/// or recovery of an operation that stopped the daemon and went no further.
+/// Its closure was never touched, so nothing but the start is unfinished.
+pub(crate) fn restores_unchanged(i: &InstallationV1, j: &JournalV1) -> bool {
+    i.method == InstallMethod::MacosNative
+        && j.phase == Phase::Restoring
+        && !promoted_by(i, j)
+        && i.current_version == j.old_version
+}
+/// The installation retained when `j` began is still the one installed. `i`
+/// was validated when it loaded; the retained copy is only compared with it.
+pub(crate) fn verify_unchanged(
+    i: &InstallationV1,
+    store: &TransactionStore,
+    j: &JournalV1,
+) -> Result<()> {
+    if i.current_version != j.old_version {
+        return Err(Error::new(
+            ErrorCode::RecoveryRequired,
+            "old binary identity changed; explicit repair required",
+        ));
+    }
+    let retained: InstallationV1 = store
+        .dir(&j.transaction_id)?
+        .json("installation-before.json")?;
+    if retained.installation_id != i.installation_id
+        || retained.current_commit != i.current_commit
+        || retained.current_version != j.old_version
+        || retained.owner_uid != i.owner_uid
+        || retained.service_uid != i.service_uid
+    {
+        return Err(Error::new(
+            ErrorCode::RecoveryRequired,
+            "retained installation identity changed; explicit repair required",
+        ));
+    }
+    Ok(())
 }
 fn recovery_message(i: &InstallationV1, j: &JournalV1, mut message: String) -> String {
     if matches!(i.method, InstallMethod::LinuxDeb | InstallMethod::LinuxRpm)
@@ -413,6 +451,39 @@ pub fn revalidate_policy(i: &InstallationV1, j: &JournalV1) -> Result<supervisor
     }
     Ok(o)
 }
+/// The daemon's receipt for this committed stop. A process that exited
+/// without one never proved that it drained and closed its store.
+pub(crate) fn shutdown_receipt(i: &InstallationV1, j: &JournalV1) -> Result<ShutdownReceiptV1> {
+    i.receipt_dir()?
+        .json(&format!("{}.json", j.transaction_id))
+        .map_err(|e: Error| {
+            if e.os_error != Some(libc::ENOENT) {
+                return e;
+            }
+            let alive = j.process.as_ref().is_some_and(|p| {
+                process::still_same(&process::KernelProcess {
+                    pid: p.pid,
+                    uid: p.uid,
+                    generation: p.start_generation.clone(),
+                })
+                .unwrap_or(true)
+            });
+            if alive {
+                Error::new(
+                    ErrorCode::Busy,
+                    "the daemon is still shutting down; wait for it to exit and retry",
+                )
+            } else {
+                Error::new(
+                    ErrorCode::UnsafeShutdown,
+                    format!(
+                        "no clean-shutdown receipt exists for transaction {}; the daemon log shows how it exited",
+                        j.transaction_id
+                    ),
+                )
+            }
+        })
+}
 pub fn clean_receipt_matches(j: &JournalV1, r: &ShutdownReceiptV1) -> bool {
     r.schema_version == 1
         && r.operation_id == j.transaction_id
@@ -491,9 +562,7 @@ pub fn stop_clean(i: &InstallationV1, store: &TransactionStore, j: &mut JournalV
         return Err(error);
     }
     process::wait_gone(daemon.peer(), Duration::from_secs(60))?;
-    let receipt: ShutdownReceiptV1 = i
-        .receipt_dir()?
-        .json(&format!("{}.json", j.transaction_id))?;
+    let receipt = shutdown_receipt(i, j)?;
     if let Some(survivors) = receipt
         .children_reaped
         .as_ref()
