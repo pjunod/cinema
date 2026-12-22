@@ -815,8 +815,9 @@ final class LiveTvTests: XCTestCase {
         XCTAssertTrue(settings.contains("LiveTvAdminModel()"))
     }
 
-    /// Nothing on Apple is still in development, so Settings has no Developer
-    /// category, screen or navigation row. What used to sit there lives in its
+    /// The finished Developer cards are gone. A Developer heading holds only
+    /// what is still being built (on-device captions, advisory, no switch); it
+    /// is not an Apple TV category. What used to sit there lives in its
     /// proper section with the same saved keys: Shared libraries in Sharing,
     /// the Cinema remote switch and Screen invitations in Remotes & devices,
     /// and the Dolby Vision F+ switches in Playback with their detail collapsed.
@@ -825,7 +826,11 @@ final class LiveTvTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("LiveTvDeveloperView.swift").standardizedFileURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("DolbyVisionRefitDeveloperCard.swift").standardizedFileURL.path))
         let settings = try Self.appleSource("SettingsView.swift")
-        XCTAssertFalse(settings.contains("Section(\"Developer\")"))
+        let developer = try XCTUnwrap(settings.components(separatedBy: "Section(\"Developer\")").last)
+            .components(separatedBy: ".settingsCategory(.about")[0]
+        XCTAssertEqual(developer.components(separatedBy: "NavigationLink(").count, 2)
+        XCTAssertTrue(developer.contains("DeviceCaptionSettingsView()"))
+        XCTAssertFalse(developer.contains("Toggle("))
         XCTAssertFalse(settings.contains("case developer"))
         XCTAssertFalse(settings.contains("LiveTvDeveloperView"))
         XCTAssertFalse(settings.contains("Leaves Developer"))

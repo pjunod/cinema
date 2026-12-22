@@ -204,8 +204,15 @@ final class PlayerController: ObservableObject {
         captionOutputObservation = progressiveCaptions.$selected.removeDuplicates().dropFirst().sink { [weak self] selected in
             guard let self else { return }
             if !selected { self.manualStoredAIChoice = nil }
-            self.player.allowsExternalPlayback = !selected && !self.pgsOverlayIsActive
+            self.player.allowsExternalPlayback = !selected && !self.deviceCaptions.selected && !self.pgsOverlayIsActive
         }
+        deviceCaptions.$selected.removeDuplicates().dropFirst().sink { [weak self] selected in
+            guard let self else { return }
+            self.player.allowsExternalPlayback = !selected && !self.progressiveCaptions.selected && !self.pgsOverlayIsActive
+        }.store(in: &deviceCaptionObservations)
+        deviceCaptions.objectWillChange.sink { [weak self] in
+            self?.objectWillChange.send()
+        }.store(in: &deviceCaptionObservations)
         progressiveCaptionObservation = progressiveCaptions.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
         }
@@ -575,6 +582,9 @@ final class PlayerController: ObservableObject {
         }
     }
     let progressiveCaptions = ProgressiveCaptionSession()
+    /// Captions recognized on this device; see `DeviceCaptionSession`.
+    let deviceCaptions = DeviceCaptionSession()
+    private var deviceCaptionObservations: Set<AnyCancellable> = []
     let subtitleTextTranslation = SubtitleTextTranslation()
     private var textTranslationObservation: AnyCancellable?
     private var progressiveCaptionObservation: AnyCancellable?
@@ -584,9 +594,12 @@ final class PlayerController: ObservableObject {
     // New ordinary sessions have fresh catalogs. Carry the handoff identity
     // until a different subtitle choice takes ownership.
     private var handedOffSubtitleID: String?
-    var progressiveCaptionOutputSelected: Bool { progressiveCaptions.selected || progressiveCaptionTask != nil }
+    var progressiveCaptionOutputSelected: Bool {
+        progressiveCaptions.selected || deviceCaptions.selected || progressiveCaptionTask != nil
+    }
     var captionIntent: CaptionIntent {
         if progressiveCaptions.selected { return .progressive(progressiveCaptions.assetId) }
+        if deviceCaptions.selected { return .progressive(nil) }
         return selectedSubtitle.map(CaptionIntent.source) ?? .off
     }
     @Published private(set) var selectedSubtitle: Int? {
@@ -2942,6 +2955,7 @@ final class PlayerController: ObservableObject {
         // Every viewer, relative and marker discontinuity revokes the old
         // caption traversal. Ordinary item/quality attachments keep it alive.
         progressiveCaptions.mediaChanged(seek: true, positionMs: target)
+        deviceCaptions.mediaChanged(seek: true, positionMs: target)
         playbackRecoveryMonitor.reset()
         deliveryStarvation.reset()
         interactiveSeekTask?.cancel()
@@ -3117,6 +3131,7 @@ final class PlayerController: ObservableObject {
         // Only an admitted subtitle choice can displace generated captions.
         retireProgressiveCaptionSelection()
         progressiveCaptions.deselect()
+        deviceCaptions.deselect()
         player.allowsExternalPlayback = !pgsOverlayIsActive
         // The refused notice is not cleared here: a retirement reason is a
         // property of the class, and `degraded` retires on its own five-second
@@ -3971,6 +3986,7 @@ final class PlayerController: ObservableObject {
         handedOffSubtitleID = nil
         progressiveCaptionTask?.cancel(); progressiveCaptionTask = nil
         progressiveCaptions.retire()
+        deviceCaptions.retire()
         subtitleTextTranslation.retire()
         let position = positionForPlaybackStop()
         recordDiagnosticPlayback("terminal", action: "stop")
@@ -5059,6 +5075,7 @@ final class PlayerController: ObservableObject {
         baseMs = nextBaseMs
         baseMsExact = nextBaseExact
         progressiveCaptions.mediaChanged()
+        deviceCaptions.mediaChanged()
         if seekAfterAttach == nil {
             ttffMeasurement.rebasePosition(at: realPositionMs())
         }
@@ -5231,6 +5248,63 @@ final class PlayerController: ObservableObject {
                 guard let self else { return (0, 0, 1, true) }
                 return (self.realPositionMs(), self.baseMs, Double(self.preferredRate), !self.wantsPlayback)
             }, current: { [weak self] in self?.isCurrentLifecycle(lifecycle) == true })
+        configureDeviceCaptions()
+    }
+
+    /// The soundtrack on-device captions would transcribe. Only this account's
+    /// own files: a shared library's audio is not offered.
+    private func configureDeviceCaptions() {
+        guard started, let model, fileId > 0, decision != nil, fileContext?.reference == nil,
+              let track = audioTracks.first(where: { $0.index == selectedAudio })
+                  ?? audioTracks.first(where: \.default) ?? audioTracks.first
+        else {
+            deviceCaptions.retire()
+            return
+        }
+        let lifecycle = lifecycleGeneration
+        deviceCaptions.configure(DeviceCaptionSession.Source(
+            fileId: fileId, audioIndex: track.index,
+            language: DeviceCaptionLanguage.normalized(track.language),
+            durationMs: { [weak self] in self?.knownDurationMs ?? 0 },
+            sample: { [weak self] in
+                guard let self else { return .init(position: 0, base: 0, rate: 1, audioOffsetMs: 0) }
+                return .init(position: self.realPositionMs(), base: self.baseMs, rate: Double(self.preferredRate),
+                             audioOffsetMs: self.decision?.audioOffsetMs ?? 0)
+            },
+            current: { [weak self] in self?.isCurrentLifecycle(lifecycle) == true },
+            backend: .live(api: model.requireAPI())))
+    }
+
+    /// Device captions are offered only when no stored or server-generated
+    /// track serves this viewer; those are always preferred.
+    var offersDeviceCaptions: Bool {
+        if deviceCaptions.selected { return true }
+        guard deviceCaptions.source != nil, !progressiveCaptions.selected,
+              progressiveCaptions.aiOptions?.existingIndex == nil else { return false }
+        let usable = subtitles.filter {
+            !Self.subtitleBurnWouldDiscardHDR($0.index, tracks: subtitles, deliveredRange: deliveredRange)
+        }
+        return !DeviceCaptionLanguage.storedTrackFits(usable, spoken: deviceCaptions.language,
+                                                      preferred: model?.subLang)
+    }
+
+    func selectDeviceCaptions(language: String? = nil) {
+        if deviceCaptions.selected && language == nil { selectSubtitle(nil); return }
+        if case .unavailable(let reason) = deviceCaptions.support {
+            let server = progressiveCaptions.aiOptions?.canStart == true
+                ? " AI subtitles from the server are still available." : ""
+            showPlaybackNotice(reason + server)
+            return
+        }
+        guard language != nil || deviceCaptions.language != nil else {
+            deviceCaptions.choosingLanguage.toggle()
+            return
+        }
+        deviceCaptions.choosingLanguage = false
+        prepareProgressiveCaptionSelection(replacingAI: true) { [deviceCaptions] in
+            deviceCaptions.start(language: language)
+            return deviceCaptions.selected
+        }
     }
 
     private func retireProgressiveCaptionSelection() {
@@ -5267,6 +5341,7 @@ final class PlayerController: ObservableObject {
         }
         retireProgressiveCaptionSelection()
         if replacingAI { progressiveCaptions.deselect() }
+        deviceCaptions.deselect()
         let actionEpoch = beginViewerAction(), lifecycle = lifecycleGeneration
         let captionAttempt = snapshotAttempt()
         let route = Self.subtitleSelectionRoute(for: nil, tracks: subtitles,
@@ -5371,6 +5446,7 @@ final class PlayerController: ObservableObject {
             return
         }
         retireProgressiveCaptionSelection()
+        deviceCaptions.deselect()
         let actionEpoch = beginViewerAction(), lifecycle = lifecycleGeneration
         let captionAttempt = snapshotAttempt()
         let route = Self.subtitleSelectionRoute(for: nil, tracks: subtitles,
@@ -5531,7 +5607,7 @@ final class PlayerController: ObservableObject {
         pgsOverlayImageCache.removeAll(keepingCapacity: false)
         pgsOverlayImageBytes.removeAll(keepingCapacity: false)
         pgsOverlayImageLRU.removeAll(keepingCapacity: false)
-        player.allowsExternalPlayback = !progressiveCaptions.selected
+        player.allowsExternalPlayback = !progressiveCaptions.selected && !deviceCaptions.selected
     }
 
     /// Why a window refresh was asked for. Only `.force` skips the policy.
@@ -7783,6 +7859,7 @@ final class PlayerController: ObservableObject {
                 self.playbackControlPlayerChanged()
                 self.pgsOverlayPeriodicTick(currentMs: self.currentMs)
                 self.progressiveCaptions.mediaChanged()
+                self.deviceCaptions.mediaChanged()
                 // The last rate the viewer was genuinely playing at, so a
                 // pause at 1.5× is restored as 1.5× and not as the 0 the
                 // transport reports while paused (P2-5).
@@ -11995,6 +12072,7 @@ extension PlayerController: PreparedSuccessorHost {
         // The prepare action can carry the requested resume point.
         baseMsExact = false
         progressiveCaptions.mediaChanged()
+        deviceCaptions.mediaChanged()
         isVOD = stagedFilmLocalVOD
         usesDirectTimeline = stagedFilmLocalVOD
         activeMediaPath = clusterRelativeMediaPath(action.playlistUrl)
@@ -12055,6 +12133,7 @@ extension PlayerController: PreparedSuccessorHost {
                 baseMs = incumbentState.baseMs
                 baseMsExact = incumbentState.baseExact
                 progressiveCaptions.mediaChanged()
+                deviceCaptions.mediaChanged()
                 activeMediaPath = incumbentState.path
                 activeMediaAuthenticated = incumbentState.authenticated
                 sessionHeight = incumbentState.height
