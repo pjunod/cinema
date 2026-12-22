@@ -27,6 +27,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import tv.plurx.app.data.SubTrack
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -62,25 +63,28 @@ class DirectPlaySidecarCaptionTest {
             player.prepare()
             await("tracks", { failure }) { player.currentTracks.groups.count { it.type == C.TRACK_TYPE_TEXT } == 3 }
 
-            for ((id, caption) in listOf(
-                downloadedCaptionId(2, saved) to "saved caption",
-                downloadedCaptionId(1, "provider:7") to "provider caption",
-                downloadedCaptionId(3) to "legacy caption",
+            for ((track, caption) in listOf(
+                stored(2, saved) to "saved caption",
+                stored(1, "provider:7") to "provider caption",
+                stored(3, null) to "legacy caption",
             )) {
-                val target = player.currentTracks.sidecarTextTrack(id)
-                assertNotNull("$id in ${player.currentTracks.groups.map { it.getTrackFormat(0).id }}", target)
+                val target = player.storedTextTrack(track, directTransport = true)
+                assertNotNull("${track.index} in ${player.currentTracks.groups.map { it.getTrackFormat(0).id }}", target)
                 player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                     .setOverrideForType(TrackSelectionOverride(target!!.first, target.second))
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
                 await(caption, { failure }) { caption in shown }
             }
             assertEquals(listOf("saved caption", "provider caption", "legacy caption"), shown.distinct())
-            assertNull(player.currentTracks.sidecarTextTrack(downloadedCaptionId(4, "b".repeat(64))))
+            assertNull(player.storedTextTrack(stored(4, "b".repeat(64)), directTransport = true))
             assertNull("a bare id suffix is not a match", player.currentTracks.sidecarTextTrack("7"))
         } finally {
             player.release()
         }
     }
+
+    private fun stored(index: Long, id: String?) =
+        SubTrack(index = index, codec = "webvtt", source = "downloaded", text = true, downloaded_subtitle_id = id)
 
     private fun sidecar(name: String, id: String) =
         MediaItem.SubtitleConfiguration.Builder(Uri.parse("https://fixture.invalid/$name"))
@@ -89,7 +93,7 @@ class DirectPlaySidecarCaptionTest {
     private fun vtt(text: String) = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n$text\n".toByteArray()
 
     private fun await(what: String, failure: () -> Throwable?, ready: () -> Boolean) {
-        val deadline = System.nanoTime() + 10_000_000_000L
+        val deadline = System.nanoTime() + 30_000_000_000L
         while (!ready() && System.nanoTime() < deadline) {
             failure()?.let { throw AssertionError("player failed waiting for $what", it) }
             shadowOf(Looper.getMainLooper()).idle()

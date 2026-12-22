@@ -4011,13 +4011,8 @@ class Controller internal constructor(
             .build()
     }
 
-    private fun storedTextTarget(track: SubTrack): Pair<TrackGroup, Int>? {
-        val id = track.downloaded_subtitle_id
-        if (directTransport) return player.currentTracks.sidecarTextTrack(downloadedCaptionId(track.index, id))
-        if (id == null) return null
-        val playlist = (player.currentManifest as? HlsManifest)?.multivariantPlaylist ?: return null
-        return player.currentTracks.exactTextTrack(playlist.storedSubtitleFormatId(id) ?: return null)
-    }
+    private fun storedTextTarget(track: SubTrack): Pair<TrackGroup, Int>? =
+        player.storedTextTrack(track, directTransport)
 
     /** Pin the resolved soundtrack using the track identity the attached transport exposes. */
     private fun applyAudioSelection() {

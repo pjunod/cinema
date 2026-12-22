@@ -6,10 +6,12 @@ import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.Tracks
+import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
+import tv.plurx.app.data.SubTrack
 
 internal fun HlsMultivariantPlaylist.storedSubtitleFormatId(trackId: String): String? =
     subtitles.singleOrNull { it.url?.getQueryParameter("track_id") == trackId }?.format?.id
@@ -27,6 +29,15 @@ internal fun Tracks.sidecarTextTrack(configuredId: String): Pair<TrackGroup, Int
         val source = id.substringBefore(':', missingDelimiterValue = "")
         source.isNotEmpty() && source.all(Char::isDigit) && id.substringAfter(':') == configuredId
     }
+
+/** The attached rendition of a saved subtitle, by the identity its transport publishes. */
+internal fun Player.storedTextTrack(track: SubTrack, directTransport: Boolean): Pair<TrackGroup, Int>? {
+    val id = track.downloaded_subtitle_id
+    if (directTransport) return currentTracks.sidecarTextTrack(downloadedCaptionId(track.index, id))
+    if (id == null) return null
+    val playlist = (currentManifest as? HlsManifest)?.multivariantPlaylist ?: return null
+    return currentTracks.exactTextTrack(playlist.storedSubtitleFormatId(id) ?: return null)
+}
 
 private fun Tracks.singleTextTrack(matches: (String) -> Boolean): Pair<TrackGroup, Int>? =
     groups.asSequence().filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { group ->
