@@ -71,6 +71,16 @@ class ScrubPreviewsTest {
         assertNotNull(previews.sheet(28))
     }
 
+    @Test fun scrubbingBeforeTheFirstPictureAsksForNothing() = runTest {
+        val source = Source(manifest()) { ImageBitmap(1, 1) }
+        val previews = ScrubPreviews(source, backgroundScope) { clock }
+        previews.consider(0); runCurrent()
+        assertEquals(0, source.manifests)
+        previews.refresh(); runCurrent()
+        previews.consider(0); runCurrent()
+        assertEquals(listOf(0), source.sheets)
+    }
+
     @Test fun aFailedSheetIsLeftAloneForAWhile() = runTest {
         val source = Source(manifest()) { throw IOException("gone") }
         val previews = opened(source)

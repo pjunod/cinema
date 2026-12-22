@@ -240,6 +240,16 @@ pub fn generation(file: &MediaFile) -> String {
     digest.update(file.size.to_be_bytes());
     digest.update(file.mtime.to_be_bytes());
     digest.update(file.duration_ms.unwrap_or(0).to_be_bytes());
+    // A later probe may learn that the same bytes are Dolby Vision. What this
+    // node's tools can do is left out: every node must name a set alike.
+    for dolby in [true, false] {
+        let tools = StillTools {
+            zscale: true,
+            dolby,
+        };
+        digest.update(tile_filter(file, tools).unwrap_or_default());
+        digest.update([0]);
+    }
     hex::encode(&digest.finalize()[..8])
 }
 
@@ -481,7 +491,14 @@ async fn remove(entry: &Path) -> io::Result<()> {
 
 async fn remove_entry(entry: &Path) -> io::Result<bool> {
     let removed = match tokio::fs::symlink_metadata(entry).await {
-        Ok(metadata) if metadata.is_dir() => tokio::fs::remove_dir_all(entry).await,
+        Ok(metadata) if metadata.is_dir() => {
+            // First, so an interrupted removal never leaves a manifest that
+            // counts sheets which are gone.
+            match tokio::fs::remove_file(entry.join(MANIFEST)).await {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => tokio::fs::remove_dir_all(entry).await,
+            }
+        }
         Ok(_) => tokio::fs::remove_file(entry).await,
         Err(error) => Err(error),
     };

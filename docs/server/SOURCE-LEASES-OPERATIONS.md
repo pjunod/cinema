@@ -47,7 +47,7 @@ no physical-stop proof barrier.
 
 **Idle readers.** The scrub preview sweep ([SCRUB-PREVIEWS.md](SCRUB-PREVIEWS.md))
 reads under a class of its own, shown as `idle_read`. It takes no slot and is
-in no limit above, so no reader ever waits for it. It is refused, and a running
+in no limit or byte quota above, so no reader ever waits for it. It is refused, and a running
 one stops within about 2 s, while anything else reads the root, while playback
 wants the source, or while work queued in the last 10 minutes is waiting. Only
 one exists per root.

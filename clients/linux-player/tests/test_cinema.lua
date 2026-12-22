@@ -66,7 +66,10 @@ local function down(x,y) move(x,y); assert(bindings['cinema-click'],'click targe
 local function up(x,y) move(x,y); assert(bindings['cinema-click'],'release capture')( {event='up'} ) end
 local function click(x,y) down(x,y);up(x,y) end
 local function reset() commands={}; events['file-loaded']() end
-local function last() return commands[#commands] end
+-- Letting go of a scrub tells the launcher to stop fetching for it; that word
+-- is counted only where it is the subject.
+local function let_go(c) return c[2]=='cinema-scrub' and c[3]=='none' end
+local function last() for i=#commands,1,-1 do if not let_go(commands[i]) then return commands[i] end end end
 local function eq(a,b) assert(a==b,tostring(a)..' ~= '..tostring(b)) end
 -- What a scrub sent besides asking for its picture, which is no part of a seek.
 local function acted() local n=0; for _,c in ipairs(commands) do if not (c[2]=='cinema-scrub' or c[1]:find('^overlay%-')) then n=n+1 end end; return n end
@@ -80,9 +83,10 @@ reset(); local x=90+1100*72/7200; down(x,634);up(x,634)
 eq(last()[1],'seek'); assert(math.abs(last()[2]-12)<0.001);eq(last()[3],'absolute+exact')
 -- A scrub asks for its sheet once, draws its tile from the sheet's file, and
 -- takes the picture down with the preview. It is never part of the seek.
-local function sent(name) local n,found=0; for _,c in ipairs(commands) do if c[1]==name then n=n+1;found=c end end; return n,found end
+local function sent(name) local n,found=0; for _,c in ipairs(commands) do if c[1]==name and not let_go(c) then n=n+1;found=c end end; return n,found end
 local SCRUB='user-data/cinema-scrub'
 reset();down(640,634);local n,ask=sent('script-message');eq(n,1);eq(ask[2],'cinema-scrub');eq(ask[3],'-1');press('escape');up(640,634)
+n=0; for _,c in ipairs(commands) do if let_go(c) then n=n+1 end end; eq(n,1)
 P[SCRUB]={interval_ms=10000,tile_width=320,tile_height=180,columns=5,rows=5,tile_count=720,ready_tiles=720,sheets={}}
 reset();down(640,634);move(641,634);n,ask=sent('script-message');eq(n,1);eq(ask[3],'14');eq((sent('overlay-add')),0)
 P[SCRUB].sheets['14']='/run/sheet.bgra';for _,f in ipairs(watchers[SCRUB]) do f() end;drain()

@@ -2426,6 +2426,10 @@ mod source_tests {
             .await
             .expect("finite transfer")
             .expect("token");
+        // An idle reader is on its way out and shares nobody's allowance.
+        store.0.lock().expect("connection").execute(
+            "INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,started_at_ms,renewed_at_ms,expires_at_ms) \
+             VALUES('idle','lease','idle-read:worker:0',1,'worker','{}','[\"source_io\"]','paused',1000,1000,30000)", []).expect("idle reader");
         let capped = claim_background_service(&store, background.clone(), 1005)
             .await
             .expect("resume revalidates old receipt")
@@ -3817,7 +3821,7 @@ async fn claim_background_service_inner<T: QueueSql>(
           + (SELECT COUNT(*) FROM source_leases peer WHERE peer.owner_kind='playback' AND peer.phase='transfer_service' AND json_extract(peer.owner_json,'$.policy')='companion' AND peer.expires_at_ms>json_extract($1,'$.now_ms')
             AND EXISTS(SELECT 1 FROM source_lease_effective_resources a,custody,json_each(custody.resource_keys_json) b
               WHERE a.lease_id=peer.lease_id AND (a.resource_key=b.value OR a.resource_key='source_io' OR b.value='source_io'))))
-          FROM source_leases peer WHERE peer.owner_kind!='playback' AND peer.expires_at_ms>json_extract($1,'$.now_ms')
+          FROM source_leases peer WHERE peer.owner_kind!='playback' AND NOT (peer.owner_kind='lease' AND peer.phase='paused') AND peer.expires_at_ms>json_extract($1,'$.now_ms')
           AND EXISTS(SELECT 1 FROM source_lease_effective_resources a,custody,json_each(custody.resource_keys_json) b
             WHERE a.lease_id=peer.lease_id AND (a.resource_key=b.value OR a.resource_key='source_io' OR b.value='source_io'))) AS readers,
         COALESCE((SELECT SUM(grant_row.allocated_bytes) FROM background_source_service_grants grant_row

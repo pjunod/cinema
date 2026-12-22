@@ -4000,6 +4000,7 @@ final class PlayerController: ObservableObject {
         requestedSeekGeneration = nil
         resetSurface()
         surfaceLifecycleObservation.removeAll()
+        scrubPreviews.close()
         let wasStarted = started
         manualQualityRetention.clear()
         qualityChangeRetained = false

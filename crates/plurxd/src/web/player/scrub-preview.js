@@ -55,7 +55,8 @@ function scrubFetch(state,suffix){
     server that somebody is watching it. */
 async function scrubPreviewOpen(p){
   const state=scrubStateFor(p);
-  if(!state||state.asking) return;
+  // Not before the first picture: asking never competes with the start.
+  if(!state||state.asking||!p.started) return;
   state.player=p;
   const have=state.manifest;
   if(have&&have.ready_tiles>=have.tile_count) return;
@@ -77,8 +78,9 @@ async function scrubPreviewOpen(p){
 }
 async function scrubLoad(state,index){
   state.loading=index;
+  const generation=state.manifest.generation;
   try{
-    const response=await scrubFetch(state,`scrub-previews/${state.manifest.generation}/${index}`);
+    const response=await scrubFetch(state,`scrub-previews/${generation}/${index}`);
     const kind=response.headers.get("content-type");
     if(response.status!==200||kind!=="image/jpeg") throw new Error("no sheet");
     const blob=await response.blob();
@@ -87,13 +89,14 @@ async function scrubLoad(state,index){
     // Decoded before it is shown, so changing sheets does not flash.
     const image=new Image(); image.src=url;
     try{ await image.decode(); }catch(error){ URL.revokeObjectURL(url); throw error; }
-    if(SCRUB!==state){ URL.revokeObjectURL(url); return; }
-    state.sheets.set(index,url);
+    // The film closed, or the file was replaced, while this was on its way.
+    if(SCRUB!==state||state.manifest.generation!==generation) URL.revokeObjectURL(url);
+    else state.sheets.set(index,url);
     while(state.sheets.size>SCRUB_SHEETS_KEPT){
       const [oldest,stale]=state.sheets.entries().next().value;
       state.sheets.delete(oldest); URL.revokeObjectURL(stale);
     }
-  }catch{ state.failed.set(index,performance.now()); }
+  }catch{ if(state.manifest.generation===generation) state.failed.set(index,performance.now()); }
   finally{ state.loading=null; }
   if(SCRUB!==state) return;
   scrubPump(state);

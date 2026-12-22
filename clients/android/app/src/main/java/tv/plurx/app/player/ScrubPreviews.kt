@@ -151,10 +151,14 @@ internal class ScrubPreviews(
         }
     }
 
-    /** The viewer is considering this position; null when they stopped. */
+    /**
+     * The viewer is considering this position; null when they stopped. Before
+     * the first picture nothing has been asked, and scrubbing does not ask
+     * either: that would compete with the start.
+     */
     fun consider(positionMs: Long?) {
         if (positionMs == null) { wanted = null; return }
-        refresh()
+        if (askedAt != null) refresh()
         wanted = manifest?.cellAt(positionMs)?.sheet
         load()
     }

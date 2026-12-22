@@ -143,20 +143,23 @@ fn a_ppm_is_read_only_when_its_size_is_the_one_it_states() {
     assert_eq!(parse_ppm(b"P6\n9000 9000\n255\n"), None);
 }
 
-struct Host;
+/// Peers that hold whatever a test says they do.
+#[derive(Default)]
+struct Host(std::sync::Mutex<Vec<(String, HeldSet)>>);
 #[async_trait::async_trait]
 impl SweepHost for Host {
     async fn enabled(&self) -> bool {
         true
     }
-    async fn elsewhere(&self, _file_id: i64) -> Vec<(String, HeldSet)> {
-        Vec::new()
+    async fn elsewhere(&self, _file_id: i64, _generation: &str) -> Vec<(String, HeldSet)> {
+        self.0.lock().expect("peers").clone()
     }
 }
 
 struct Fixture {
     _base: tempfile::TempDir,
     sweep: Sweep,
+    host: Arc<Host>,
     file: MediaFile,
     source: PathBuf,
 }
@@ -243,6 +246,7 @@ async fn fixture_at(rate: u32, length: u32, codec: &[&str]) -> Option<Fixture> {
         plurx_core::transcode::Pipeline::Cpu,
     ));
     let previews = ScrubPreviews::new(&root.join("runtime"));
+    let host = Arc::new(Host::default());
     Some(Fixture {
         _base: base,
         sweep: Sweep::new(SweepDeps {
@@ -251,8 +255,9 @@ async fn fixture_at(rate: u32, length: u32, codec: &[&str]) -> Option<Fixture> {
             transcode,
             runtime_cache: root.join("runtime"),
             previews,
-            host: Arc::new(Host),
+            host: host.clone(),
         }),
+        host,
         file,
         source,
     })
@@ -447,4 +452,148 @@ async fn a_file_a_viewer_opened_is_made_even_after_the_walk_passed_it() {
     previews.want(fixture.file.id);
     fixture.sweep.turn(&shutdown).await;
     assert_eq!(previews.snapshot().sets_built, 1);
+}
+
+/// Turns until the first sheet is written, then holds the build there.
+async fn stopped_after_a_sheet(fixture: &mut Fixture) -> PathBuf {
+    let stop = CancellationToken::new();
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+    let sheet_written = async {
+        while previews
+            .snapshot()
+            .building
+            .is_none_or(|(_, ready, _)| ready == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.cancel();
+    };
+    tokio::join!(fixture.sweep.turn(&stop), sheet_written);
+    let build = fixture.sweep.build.as_ref().expect("kept for the next run");
+    assert!(build.stored.manifest.ready_tiles > 0);
+    build.dir.clone()
+}
+
+#[tokio::test]
+async fn a_viewer_who_arrives_during_a_run_gets_the_lane_at_once() {
+    let Some(mut fixture) = fixture(3000, CLOSED_GOPS).await else {
+        return;
+    };
+    let transcode = Arc::clone(&fixture.sweep.deps.transcode);
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+    let shutdown = CancellationToken::new();
+    let viewer = async {
+        while previews
+            .snapshot()
+            .building
+            .is_none_or(|(_, ready, _)| ready == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(transcode.admissions().background_is_active());
+        let waiting = transcode.admissions().wait_for_slot();
+        let since = Instant::now();
+        while transcode.admissions().background_is_active() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        (since.elapsed(), waiting)
+    };
+    let ((pause, _), (waited, _waiting)) = tokio::join!(fixture.sweep.turn(&shutdown), viewer);
+    // The local check, the kill, and at worst the grace for a hung child.
+    assert!(waited < Duration::from_secs(3), "{waited:?}");
+    assert_eq!(pause, BUSY);
+    let build = fixture.sweep.build.as_ref().expect("kept for later");
+    assert!(!build.stored.manifest.complete());
+    assert_eq!(build.failed, 0, "a killed frame is not the file's fault");
+}
+
+#[tokio::test]
+async fn the_lane_is_given_back_even_when_a_child_will_not_die() {
+    let Some(fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let transcode = &fixture.sweep.deps.transcode;
+    let admission = transcode.admit_scrub_previews().await.expect("idle");
+    let shutdown = CancellationToken::new();
+    // The store never answers: the viewer is noticed all the same.
+    let yielded = fixture
+        .sweep
+        .wait_to_yield(&admission, std::future::pending::<()>(), &shutdown);
+    let _viewer = transcode.admissions().wait_for_slot();
+    tokio::time::timeout(Duration::from_secs(2), yielded)
+        .await
+        .expect("noticed without the store");
+}
+
+#[tokio::test]
+async fn sheets_removed_between_runs_are_never_counted_again() {
+    let Some(mut fixture) = fixture(600, CLOSED_GOPS).await else {
+        return;
+    };
+    let dir = stopped_after_a_sheet(&mut fixture).await;
+    remove(&dir).await.expect("evict");
+    let shutdown = CancellationToken::new();
+    fixture.sweep.turn(&shutdown).await;
+    assert!(fixture.sweep.build.is_none(), "put aside");
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+    assert!(previews.held(&fixture.file).await.is_none());
+    // Made again from the start when it comes up next.
+    previews.want(fixture.file.id);
+    fixture.sweep.turn(&shutdown).await;
+    let held = previews.held(&fixture.file).await.expect("set").manifest;
+    assert!(held.complete());
+    let sheets = held.tile_count.div_ceil(TILES_PER_SHEET);
+    for index in 0..sheets {
+        let sheet = previews.sheet(&fixture.file, &held.generation, index).await;
+        assert!(sheet.expect("read").is_some(), "sheet {index} of {sheets}");
+    }
+}
+
+#[tokio::test]
+async fn a_build_is_left_to_the_peer_that_goes_first_when_both_started() {
+    let Some(mut fixture) = fixture(600, CLOSED_GOPS).await else {
+        return;
+    };
+    let dir = stopped_after_a_sheet(&mut fixture).await;
+    let generation = generation(&fixture.file);
+    let theirs = |node: &str| {
+        let manifest = manifest(&generation, 25, 60);
+        vec![(
+            node.to_owned(),
+            HeldSet {
+                idle_ms: 0,
+                manifest,
+            },
+        )]
+    };
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    *fixture.host.0.lock().expect("peers") = theirs("node-b");
+    fixture.sweep.turn(&stopped).await;
+    assert!(fixture.sweep.build.is_some(), "node-a goes before node-b");
+    *fixture.host.0.lock().expect("peers") = theirs("node-0");
+    fixture.sweep.turn(&stopped).await;
+    assert!(fixture.sweep.build.is_none());
+    assert!(!dir.exists(), "one copy in the cluster");
+}
+
+#[tokio::test]
+async fn a_child_that_cannot_start_is_not_a_fault_of_the_file() {
+    let mut missing = tokio::process::Command::new("/nonexistent/ffmpeg");
+    let stop = CancellationToken::new();
+    let child = run_child(&mut missing, "test", 64, &stop).await;
+    assert!(matches!(child, Child::Unstarted));
+}
+
+#[tokio::test]
+async fn bytes_later_known_to_be_dolby_vision_get_a_new_set() {
+    let Some(fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let mut promoted = fixture.file.clone();
+    promoted.hdr = Some("dolby_vision".into());
+    assert_ne!(generation(&fixture.file), generation(&promoted));
+    let mut layered = promoted.clone();
+    layered.dolby_vision.bl_compat_id = Some(1);
+    assert_ne!(generation(&promoted), generation(&layered));
 }

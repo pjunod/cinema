@@ -727,7 +727,11 @@ local function ask_for(sheet)
         asked_sheet=sheet; mp.commandv('script-message','cinema-scrub',tostring(sheet))
     end
 end
-local function hide_tile() remove_tile(); asked_sheet=nil end
+local function hide_tile()
+    remove_tile()
+    -- Nothing is worth fetching for a viewer who has let go.
+    if asked_sheet then asked_sheet=nil; mp.commandv('script-message','cinema-scrub','none') end
+end
 local function show_tile(target, x, bottom)
     local set=table_of(prop('user-data/cinema-scrub'))
     -- -1 is no sheet, only word that a viewer is scrubbing: the server may

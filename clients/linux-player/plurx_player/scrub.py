@@ -10,13 +10,13 @@ picture joins it when its sheet is here. One sheet is made at a time, for the
 place the viewer is at by then.
 """
 
+import contextlib
 import os
 import re
 import subprocess
 from concurrent.futures import Future
 from threading import Thread
 
-from .api import ApiError
 from .mpv import MpvError, loader_environment
 
 PROPERTY = "user-data/cinema-scrub"
@@ -54,6 +54,13 @@ def decode(binary, jpeg, raw):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=loader_environment())
 
 
+def discard(path):
+    """Remove a sheet nobody draws from any more. Never worth an error."""
+    if path:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+
+
 class ScrubPreviews:
     def __init__(self, http, mpv, file_id, clock, log):
         self.http, self.mpv, self.clock, self.log = http, mpv, clock, log
@@ -65,6 +72,8 @@ class ScrubPreviews:
         self.asked_at = None
         self.job = None  # (what, generation, index, Future)
         self.opened = False
+        # Two players of one file in a row share the directory, not the files.
+        self.prefix = f"scrub-{os.urandom(4).hex()}"
         self.scrubbing = False  # since the manifest was last asked for
 
     def open(self):
@@ -74,12 +83,14 @@ class ScrubPreviews:
             self._publish()
 
     def want(self, value):
-        """The controls need this sheet for the place the viewer is at; -1 is none."""
-        self.scrubbing = True
+        """The controls need this sheet for the place the viewer is at. -1 is a
+        place without one, and anything else says the viewer let go."""
         try:
             self.wanted = int(value)
         except (TypeError, ValueError):
+            self.wanted = None
             return
+        self.scrubbing = True
         if self.wanted in self.sheets:
             self.sheets[self.wanted] = self.sheets.pop(self.wanted)
 
@@ -96,6 +107,8 @@ class ScrubPreviews:
                 self._adopt(result.result())
             elif self.manifest and self.manifest["generation"] == generation:
                 self._keep(index, result.result())
+            else:
+                discard(result.result())
         now = self.clock()
         complete = self.manifest and self.manifest["ready_tiles"] >= self.manifest["tile_count"]
         if not complete and (self.asked_at is None or self.scrubbing and now - self.asked_at >= REFRESH_S):
@@ -106,11 +119,18 @@ class ScrubPreviews:
             self._start("sheet", generation, index, lambda: self._read_sheet(generation, index))
 
     def close(self):
-        """Take the picture down. The files go with the player's own directory."""
+        """Take the picture down and remove its files, also one still being made."""
         try:
             self.mpv.set(PROPERTY, {})
         except MpvError:
             pass  # mpv has gone, and the picture with it
+        self.opened = False
+        for raw in self.sheets.values():
+            discard(raw)
+        self.sheets = {}
+        if self.job is not None and self.job[0] == "sheet":
+            self.job[-1].add_done_callback(lambda made: discard(made.result()))
+        self.job = None
 
     def _due(self, index, now):
         if index is None or index in self.sheets:
@@ -127,7 +147,7 @@ class ScrubPreviews:
         def run():
             try:
                 result.set_result(work())
-            except (ApiError, OSError, subprocess.SubprocessError) as error:
+            except Exception as error:  # a reply cut short is one of many ways; all mean no picture
                 self.log(f"scrub preview {what}: {error}")
                 result.set_result(None)
 
@@ -142,21 +162,23 @@ class ScrubPreviews:
         if body is None:
             return None
         # The player's own runtime directory, removed when it closes.
-        raw = os.path.join(os.path.dirname(self.mpv.socket_path), f"scrub-{generation}-{index}.bgra")
+        raw = os.path.join(os.path.dirname(self.mpv.socket_path), f"{self.prefix}-{generation}-{index}.bgra")
         jpeg = raw + ".jpg"
         try:
             with open(jpeg, "wb") as handle:
                 handle.write(body)
             decode(self.mpv.binary, jpeg, raw)
             size = os.path.getsize(raw)
+        except Exception:
+            discard(raw)
+            raise
         finally:
-            if os.path.exists(jpeg):
-                os.unlink(jpeg)
+            discard(jpeg)
         # mpv reads tiles by position in this file, so its size must be the sheet's.
         wide = self.manifest["tile_width"] * self.manifest["columns"]
         high = self.manifest["tile_height"] * self.manifest["rows"]
         if size != wide * high * 4:
-            os.unlink(raw)
+            discard(raw)
             return None
         return raw
 
@@ -165,7 +187,7 @@ class ScrubPreviews:
             return
         if self.manifest and self.manifest["generation"] != manifest["generation"]:
             for raw in self.sheets.values():
-                os.unlink(raw)
+                discard(raw)
             self.sheets, self.failed = {}, {}
         self.manifest = manifest
         self._publish()
@@ -177,8 +199,7 @@ class ScrubPreviews:
         self.sheets[index] = raw
         dropped = self.sheets.pop(next(iter(self.sheets))) if len(self.sheets) > SHEETS_KEPT else None
         self._publish()
-        if dropped:
-            os.unlink(dropped)  # mpv copies a tile when it draws it
+        discard(dropped)  # mpv copies a tile when it draws it
 
     def _publish(self):
         value = dict(self.manifest or {})

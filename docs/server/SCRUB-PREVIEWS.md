@@ -24,9 +24,10 @@ picture's shape, including anamorphic sources.
   off a recording that is still being written.
 
 The *generation* in the manifest and in every sheet address is a digest of the
-file's id, size, modification time and the recipe. Replacing the file, or
-changing the recipe in a later version, gives a new generation; the old set is
-never served for the new file and is removed.
+file's size, modification time, length and colour format, and of the recipe.
+Replacing the file, learning later that it is Dolby Vision, or changing the
+recipe in a later version gives a new generation; the old set is never served
+for the new one and is removed.
 
 ## Making sets: the idle sweep
 
@@ -46,6 +47,11 @@ download wants capacity on the node, when anything else reads the same media
 root anywhere in the cluster, or when durable work was queued recently. Finished
 sheets stay and the set resumes after the last one, also after a restart.
 
+The lane is held only while pictures are made. Reaching the cluster store and
+opening the source come first and settling the lease comes after, so a viewer's
+start never waits behind a slow election or a sleeping disk. A frame that hangs
+in the storage after being told to stop gives the lane back after a second.
+
 The sweep reads through an **idle reader** source lease. That class takes no
 reader slot, so it can never be the reason another job or a viewer waits; it
 is refused while any other reader is on the root, and only one exists per root.
@@ -57,7 +63,8 @@ Opening a video only moves it up this list; nothing starts while it plays.
 
 A file that cannot be decoded is noted and tried again after 30 days, or at
 once when the file or the node's ffmpeg abilities change. Three frames in a row
-that time out are blamed on the storage, not the file, and leave no note.
+that time out are blamed on the storage, not the file, and leave no note. An
+ffmpeg that cannot be started is not blamed on the file either.
 
 ## Storage
 
@@ -116,7 +123,7 @@ small Intel or ARM server, where the CPU time will be several times higher.
 
 | Case | Behaviour |
 |---|---|
-| Cluster | Each node keeps its own sets; nothing is replicated. A node looks at its peers before making a set and leaves the file alone if one holds it. On a request, a node without a complete set asks the others (1.5 s for the manifest, 4 s for a sheet) and passes the answer through without storing it. If two nodes started the same set, the lower node id finishes it. A partial set untouched for an hour counts as abandoned |
+| Cluster | Each node keeps its own sets; nothing is replicated. A node looks at its peers before every run on a set and leaves the file alone if one holds it. On a request, a node without a complete set asks the others (1.5 s for the manifest, 4 s for a sheet) and passes the first good answer through without storing it. If two nodes started the same set, the lower node id finishes it. A partial set untouched for an hour counts as abandoned |
 | Shared libraries | The receiver asks the Source for the manifest and sheets over the sharing routes, under the Source's own switch. A Source too old to know them refuses, and the time is shown alone |
 | Offline downloads | The time alone. A downloaded title asks the server for nothing while it plays, and the download does not carry tiles |
 | Recordings | Like any other file, once finished |

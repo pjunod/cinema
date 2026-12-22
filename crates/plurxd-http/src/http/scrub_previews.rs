@@ -98,13 +98,11 @@ async fn best_manifest(state: &AppState, file: &MediaFile) -> Manifest {
         .await
         .map(|held| held.manifest);
     if !best.as_ref().is_some_and(Manifest::complete) {
-        for (_, held) in peer_sets(&state.cluster, &state.node_id, file.id).await {
-            // Only a set of the revision this node knows: a tile of another
-            // cut would show the wrong moment.
-            if held.manifest.generation == nothing.generation
-                && best
-                    .as_ref()
-                    .is_none_or(|best| held.manifest.ready_tiles > best.ready_tiles)
+        let generation = &nothing.generation;
+        for (_, held) in peer_sets(&state.cluster, &state.node_id, file.id, generation).await {
+            if best
+                .as_ref()
+                .is_none_or(|best| held.manifest.ready_tiles > best.ready_tiles)
             {
                 best = Some(held.manifest);
             }
@@ -135,12 +133,19 @@ pub(crate) async fn sheet_for_file(
     }
     let path = format!("{PEER_PREFIX}{}/{generation}/{index}", file.id);
     let wait = tokio::time::Instant::now() + PEER_SHEET_WAIT;
-    let answers = ask_peers(&state.cluster, &state.node_id, &path, wait, MAX_SHEET_BYTES).await;
-    let found = answers
-        .into_iter()
-        .find(|(_, body)| body.starts_with(b"\xff\xd8\xff"))
-        .ok_or(ABSENT)?;
-    Ok(sheet_response(found.1, None, file.id, generation, index))
+    let jpeg = |_, body: Vec<u8>| body.starts_with(b"\xff\xd8\xff").then_some(body);
+    let found = ask_peers(
+        (&state.cluster, &state.node_id),
+        &path,
+        wait,
+        MAX_SHEET_BYTES,
+        jpeg,
+        |_| true,
+    )
+    .await
+    .pop()
+    .ok_or(ABSENT)?;
+    Ok(sheet_response(found, None, file.id, generation, index))
 }
 
 async fn local_sheet(
@@ -172,14 +177,17 @@ fn sheet_response(
     response
 }
 
-/// Ask every reachable node at once and return what each that has it sent.
-async fn ask_peers(
-    cluster: &Cluster,
-    node_id: &str,
+/// Ask every reachable node at once and return what `read` makes of each
+/// answer, up to the first that is `enough`: a node that hangs is not waited
+/// for once another has what was asked for.
+async fn ask_peers<T>(
+    (cluster, node_id): (&Cluster, &str),
     path: &str,
     deadline: tokio::time::Instant,
     limit: usize,
-) -> Vec<(String, Vec<u8>)> {
+    read: impl Fn(String, Vec<u8>) -> Option<T>,
+    enough: impl Fn(&T) -> bool,
+) -> Vec<T> {
     let Ok(Ok(peers)) =
         tokio::time::timeout_at(deadline, cluster.directory().peers(Purpose::MediaWorkers)).await
     else {
@@ -210,22 +218,58 @@ async fn ask_peers(
             }
         })
         .collect();
-    crate::cluster::calls::race_holders(requests, deadline)
-        .filter_map(std::future::ready)
-        .collect()
-        .await
+    gather(
+        crate::cluster::calls::race_holders(requests, deadline),
+        read,
+        enough,
+    )
+    .await
 }
 
-/// The sets other nodes hold for a file, checked before anyone uses them.
-async fn peer_sets(cluster: &Cluster, node_id: &str, file_id: i64) -> Vec<(String, HeldSet)> {
+async fn gather<T>(
+    answers: impl futures_util::Stream<Item = Option<(String, Vec<u8>)>>,
+    read: impl Fn(String, Vec<u8>) -> Option<T>,
+    enough: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    let mut answers = std::pin::pin!(answers);
+    let mut found = Vec::new();
+    while let Some(answer) = answers.next().await {
+        let Some(value) = answer.and_then(|(peer, body)| read(peer, body)) else {
+            continue;
+        };
+        let last = enough(&value);
+        found.push(value);
+        if last {
+            break;
+        }
+    }
+    found
+}
+
+/// The sets other nodes hold for this revision of a file, up to a complete
+/// one. A tile of another cut would show the wrong moment.
+async fn peer_sets(
+    cluster: &Cluster,
+    node_id: &str,
+    file_id: i64,
+    generation: &str,
+) -> Vec<(String, HeldSet)> {
     let path = format!("{PEER_PREFIX}{file_id}");
     let deadline = tokio::time::Instant::now() + PEER_MANIFEST_WAIT;
-    ask_peers(cluster, node_id, &path, deadline, MAX_MANIFEST_BYTES)
-        .await
-        .into_iter()
-        .filter_map(|(peer, body)| Some((peer, serde_json::from_slice::<HeldSet>(&body).ok()?)))
-        .filter(|(_, held)| held.manifest.plausible())
-        .collect()
+    let read = |peer, body: Vec<u8>| {
+        let held: HeldSet = serde_json::from_slice(&body).ok()?;
+        (held.manifest.plausible() && held.manifest.generation == generation)
+            .then_some((peer, held))
+    };
+    ask_peers(
+        (cluster, node_id),
+        &path,
+        deadline,
+        MAX_MANIFEST_BYTES,
+        read,
+        |(_, held)| held.manifest.complete(),
+    )
+    .await
 }
 
 /// `PEER_PREFIX` followed by exactly a file, or a file, generation and sheet.
@@ -314,8 +358,8 @@ impl crate::scrub_previews::sweep::SweepHost for Host {
         enabled(&self.applied).await
     }
 
-    async fn elsewhere(&self, file_id: i64) -> Vec<(String, HeldSet)> {
-        peer_sets(&self.cluster, &self.node_id, file_id).await
+    async fn elsewhere(&self, file_id: i64, generation: &str) -> Vec<(String, HeldSet)> {
+        peer_sets(&self.cluster, &self.node_id, file_id, generation).await
     }
 }
 

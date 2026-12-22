@@ -129,3 +129,16 @@ fn a_learner_answers_exactly_the_two_peer_paths() {
         assert!(!peer_route_eligible(path), "{path}");
     }
 }
+
+#[tokio::test]
+async fn a_node_that_hangs_is_not_waited_for_once_another_answered() {
+    let answers = futures_util::stream::iter([
+        None,
+        Some(("a".to_owned(), b"no".to_vec())),
+        Some(("b".to_owned(), b"yes".to_vec())),
+    ])
+    .chain(futures_util::stream::pending());
+    let read = |peer, body: Vec<u8>| (body == b"yes").then_some(peer);
+    let found = tokio::time::timeout(Duration::from_secs(5), gather(answers, read, |_| true)).await;
+    assert_eq!(found.expect("did not wait"), ["b"]);
+}

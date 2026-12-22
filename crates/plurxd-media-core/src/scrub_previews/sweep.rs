@@ -47,6 +47,9 @@ const FULL_WALK: Duration = Duration::from_secs(6 * 60 * 60);
 const LEASE: Duration = Duration::from_secs(90);
 /// A frame that takes longer comes from storage that is not answering.
 const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+/// A stopped child is gone well within this. One that is not hangs in the
+/// storage and uses no processor, so the lane is given back without it.
+const KILL_GRACE: Duration = Duration::from_secs(1);
 const LOCAL_POLL: Duration = Duration::from_millis(100);
 const SOURCE_POLL: Duration = Duration::from_secs(2);
 /// Files looked at before a turn gives way to the clock.
@@ -72,8 +75,8 @@ const TILE_BYTES: u64 = 8 * 1024;
 pub trait SweepHost: Send + Sync {
     /// The operator's switch.
     async fn enabled(&self) -> bool;
-    /// The sets other reachable nodes hold for this file.
-    async fn elsewhere(&self, file_id: i64) -> Vec<(String, HeldSet)>;
+    /// The sets other reachable nodes hold for this revision of the file.
+    async fn elsewhere(&self, file_id: i64, generation: &str) -> Vec<(String, HeldSet)>;
 }
 
 #[derive(Clone)]
@@ -134,6 +137,8 @@ enum Ended {
     Paused,
     /// The node, the lane or the source belongs to someone else now.
     Busy,
+    /// The playback cache has no room for another sheet.
+    Full,
     /// The file changed, went away or stopped answering. Nothing is noted.
     Dropped(&'static str),
     /// The file cannot be decoded.
@@ -149,6 +154,14 @@ enum Pick {
 enum Look {
     Take(Box<Build>),
     Skip,
+}
+
+enum Room {
+    Made,
+    /// Every set held is in better use than this file's would be.
+    Full,
+    /// The cache could not be read, or a set is being read just now.
+    Unknown,
 }
 
 struct Sweep {
@@ -206,6 +219,14 @@ impl Sweep {
                 self.look_later(build.file.id, GAP);
             }
         }
+        // A peer may have picked the same file before either had a sheet.
+        if let Some(build) = self.build.take() {
+            if self.is_held_elsewhere(&build).await {
+                self.set_building(None);
+                return (GAP, false);
+            }
+            self.build = Some(build);
+        }
         if self.build.is_none() {
             match self.pick().await {
                 Ok(Pick::Build(build)) => self.build = Some(build),
@@ -242,6 +263,7 @@ impl Sweep {
                     tiles = build.stored.manifest.tile_count, bytes = build.stored.bytes,
                     "scrub preview set finished");
             }
+            Ended::Full => self.full |= !build.wanted,
             Ended::Dropped(reason) => {
                 tracing::debug!(target: "plurxd::scrub_previews", file_id, reason,
                     "scrub preview set put aside");
@@ -281,7 +303,13 @@ impl Sweep {
         for _ in 0..LOOKS_PER_TURN {
             let store = Arc::clone(&self.deps.store);
             let (file, wanted) = if let Some(id) = self.deps.previews.next_wanted() {
-                (store.get_file(id).await?, true)
+                match store.get_file(id).await {
+                    Ok(file) => (file, true),
+                    Err(error) => {
+                        self.deps.previews.want(id);
+                        return Err(error);
+                    }
+                }
             } else if let Some(at) = self
                 .later
                 .iter()
@@ -414,16 +442,7 @@ impl Sweep {
         {
             return Look::Skip;
         }
-        let peers = self.deps.host.elsewhere(file.id).await;
-        if left_to_a_peer(&peers, &generation, &self.deps.node_id, stored.is_some()) {
-            // A finished set there makes the sheets here a duplicate.
-            if stored.is_some() {
-                let _ = remove(&dir).await;
-            }
-            if self.elsewhere.len() >= HELD_ELSEWHERE_MAX {
-                self.elsewhere.clear();
-            }
-            self.elsewhere.insert(key, Instant::now());
+        if self.leave_to_a_peer(key, &dir, stored.is_some()).await {
             return Look::Skip;
         }
         let stored = stored.unwrap_or_else(|| Stored {
@@ -431,9 +450,13 @@ impl Sweep {
             bytes: 0,
             written_ms: crate::clock::clock_ms(),
         });
-        if !self.make_room(&file, &dir, &stored, wanted).await {
-            self.full |= !wanted;
-            return Look::Skip;
+        match self.make_room(&file, &dir, &stored, wanted).await {
+            Room::Made => {}
+            Room::Full => {
+                self.full |= !wanted;
+                return Look::Skip;
+            }
+            Room::Unknown => return Look::Skip,
         }
         let next_tile = stored.manifest.ready_tiles;
         Look::Take(Box::new(Build {
@@ -452,17 +475,41 @@ impl Sweep {
         }))
     }
 
+    /// Whether a peer has this set, or is making it and goes first. Sheets
+    /// here are then a duplicate and are removed.
+    async fn leave_to_a_peer(&mut self, key: (i64, String), dir: &Path, started: bool) -> bool {
+        let peers = self.deps.host.elsewhere(key.0, &key.1).await;
+        if !left_to_a_peer(&peers, &key.1, &self.deps.node_id, started) {
+            return false;
+        }
+        if started {
+            let _ = remove(dir).await;
+        }
+        if self.elsewhere.len() >= HELD_ELSEWHERE_MAX {
+            self.elsewhere.clear();
+        }
+        self.elsewhere.insert(key, Instant::now());
+        true
+    }
+
+    async fn is_held_elsewhere(&mut self, build: &Build) -> bool {
+        let manifest = &build.stored.manifest;
+        let key = (build.file.id, manifest.generation.clone());
+        self.leave_to_a_peer(key, &build.dir, manifest.ready_tiles > 0)
+            .await
+    }
+
     /// Fit one more set in the allotment, giving up the least recently used
     /// sets if this file has the better claim.
-    async fn make_room(&self, file: &MediaFile, dir: &Path, stored: &Stored, wanted: bool) -> bool {
+    async fn make_room(&self, file: &MediaFile, dir: &Path, stored: &Stored, wanted: bool) -> Room {
         let Some(budget) = crate::playback_cache::lookup(&self.deps.previews.root) else {
-            return true;
+            return Room::Made;
         };
         let Ok(ceiling) = budget.ceiling_bytes().await else {
-            return false;
+            return Room::Unknown;
         };
         let Ok(held) = entries(&self.deps.previews.root).await else {
-            return false;
+            return Room::Unknown;
         };
         let need = u64::from(stored.manifest.tile_count) * TILE_BYTES;
         let claim = if wanted {
@@ -472,20 +519,23 @@ impl Sweep {
                 + Duration::from_secs(u64::try_from(file.scanned_at).unwrap_or(0))
         };
         let Some(victims) = victims(held, dir, need, allotment(ceiling), claim) else {
-            return false;
+            return Room::Full;
         };
         for victim in victims {
             if remove(&victim).await.is_err() {
-                return false;
+                return Room::Unknown;
             }
         }
-        true
+        Room::Made
     }
 
     async fn run_build(&self, build: &mut Build, shutdown: &CancellationToken) -> Ended {
-        let Some(admission) = self.deps.transcode.admit_scrub_previews().await else {
+        // Asked first because it costs nothing, and given back at once: the
+        // store and the storage may be slow to answer, and a viewer's start
+        // must never wait for them behind this lane.
+        if self.deps.transcode.admit_scrub_previews().await.is_none() {
             return Ended::Busy;
-        };
+        }
         let store = Arc::clone(&self.deps.store);
         let Ok(coordinator) = StoreCoordinator::new(Arc::clone(&store), self.deps.node_id.clone())
         else {
@@ -513,8 +563,9 @@ impl Sweep {
                 Err(_) => Ended::Busy,
             };
         };
-        let ended = self.make_tiles(build, &owner, &admission, shutdown).await;
-        // Every child has been waited for, so nothing here reads the source.
+        let ended = self.make_tiles(build, &owner, shutdown).await;
+        // Every child has been waited for, so nothing here reads the source,
+        // and the lane is free again however long the store takes.
         crate::background_jobs::settle_read_lease(&store, &owner, Some(custody), true).await;
         ended
     }
@@ -523,37 +574,48 @@ impl Sweep {
         &self,
         build: &mut Build,
         owner: &BackgroundSourceOwner,
-        admission: &FragmentAdmission,
         shutdown: &CancellationToken,
     ) -> Ended {
-        let until = Instant::now() + RUN;
+        // Held for the whole run, so nothing evicts sheets the manifest is
+        // about to count.
+        let Ok(_pin) = crate::playback_cache::pin(&build.dir) else {
+            return Ended::Busy;
+        };
+        let ready = build.stored.manifest.ready_tiles;
+        let on_disk = read_manifest(&build.dir).await;
+        if ready > 0 && on_disk.is_none_or(|stored| stored.manifest.ready_tiles != ready) {
+            return Ended::Dropped("its finished sheets were removed");
+        }
         let Ok(fence) = crate::source_fence::open_source_playback_fence(&build.file, None).await
         else {
             return Ended::Dropped("the file cannot be opened here");
         };
+        let Some(admission) = self.deps.transcode.admit_scrub_previews().await else {
+            return Ended::Busy;
+        };
+        let until = Instant::now() + RUN;
         // Cancelled by the watch below; every child is stopped through it.
         let stop = shutdown.child_token();
-        let store = Arc::clone(&self.deps.store);
-        let watch = async {
-            let mut local = tokio::time::interval(LOCAL_POLL);
-            let mut asked = Instant::now();
+        let source_taken = async {
             loop {
-                local.tick().await;
-                if self.deps.transcode.fragment_must_yield(admission) {
-                    break;
-                }
-                if asked.elapsed() >= SOURCE_POLL {
-                    asked = Instant::now();
-                    if !store
-                        .background_source_may_continue(owner.clone(), crate::clock::clock_ms())
-                        .await
-                        .unwrap_or(false)
-                    {
-                        break;
-                    }
+                tokio::time::sleep(SOURCE_POLL).await;
+                if !self
+                    .deps
+                    .store
+                    .background_source_may_continue(owner.clone(), crate::clock::clock_ms())
+                    .await
+                    .unwrap_or(false)
+                {
+                    return;
                 }
             }
+        };
+        // Owns the lane, which is therefore free as soon as the work ends.
+        let watch = async {
+            self.wait_to_yield(&admission, source_taken, shutdown).await;
             stop.cancel();
+            tokio::time::sleep(KILL_GRACE).await;
+            drop(admission);
             std::future::pending::<()>().await;
         };
         let work = async {
@@ -580,6 +642,30 @@ impl Sweep {
             return Ended::Dropped("the file changed");
         }
         ended
+    }
+
+    /// Until someone else needs this node or the source, or it shuts down. The
+    /// store is asked beside the local check, never in front of it.
+    async fn wait_to_yield(
+        &self,
+        admission: &FragmentAdmission,
+        source_taken: impl std::future::Future<Output = ()>,
+        shutdown: &CancellationToken,
+    ) {
+        let viewer = async {
+            let mut local = tokio::time::interval(LOCAL_POLL);
+            loop {
+                local.tick().await;
+                if self.deps.transcode.fragment_must_yield(admission) {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = viewer => {}
+            () = source_taken => {}
+            () = shutdown.cancelled() => {}
+        }
     }
 
     /// Decode the next tile, and write its sheet when it is the last on it.
@@ -651,7 +737,7 @@ impl Sweep {
             );
             let most = (TILE_BOX.0 * TILE_BOX.1 * 3 + 64) as usize;
             match run_child(&mut command, "scrub preview frame", most, stop).await {
-                Child::Stopped => return Err(Ended::Busy),
+                Child::Stopped | Child::Unstarted => return Err(Ended::Busy),
                 Child::TimedOut => {
                     build.stalled += 1;
                     if build.stalled >= STALLS {
@@ -710,7 +796,7 @@ impl Sweep {
         let raw = build.dir.join(".sheet.rgb");
         let room = build.canvas.len() as u64 + MAX_SHEET_BYTES as u64;
         let Ok(reservation) = crate::playback_cache::reserve(&build.dir, room).await else {
-            return Err(Ended::Dropped("the playback cache has no room"));
+            return Err(Ended::Full);
         };
         tokio::fs::create_dir_all(&build.dir)
             .await
@@ -728,7 +814,7 @@ impl Sweep {
         let _ = tokio::fs::remove_file(&raw).await;
         let jpeg = match child {
             Child::Output(jpeg) if !jpeg.is_empty() && jpeg.len() < MAX_SHEET_BYTES => jpeg,
-            Child::Stopped => return Err(Ended::Busy),
+            Child::Stopped | Child::Unstarted => return Err(Ended::Busy),
             _ => return Err(Ended::Dropped("the sheet could not be encoded")),
         };
         let temporary = build.dir.join(".sheet.jpg");
@@ -855,6 +941,9 @@ enum Child {
     Failed(String),
     TimedOut,
     Stopped,
+    /// ffmpeg is missing or being replaced, or the node is out of processes.
+    /// That says nothing about the file.
+    Unstarted,
 }
 
 /// Run one child to its end. Stopping or timing out kills it and waits for
@@ -870,7 +959,10 @@ async fn run_child(
         crate::process_control::ChildWork::background(what),
     ) {
         Ok(child) => child,
-        Err(error) => return Child::Failed(error.to_string()),
+        Err(error) => {
+            tracing::debug!(target: "plurxd::scrub_previews", %error, what, "child not started");
+            return Child::Unstarted;
+        }
     };
     let kill = stop.child_token();
     let output = child.output_bytes_cancellable(most + 1, &kill);

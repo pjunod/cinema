@@ -1,7 +1,9 @@
 """The picture over the Linux player's seek bar: what is fetched, and when."""
 
+import http.client
 import os
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -114,6 +116,48 @@ class ScrubPreviewTests(unittest.TestCase):
         self.now += scrub.RETRY_S
         self.settle()
         self.assertEqual(len(self.http.sheets), 2)
+
+    def test_a_failing_sheet_is_not_asked_for_once_the_viewer_lets_go(self):
+        self.http.body = ApiError("gone")
+        self.scrub.open()
+        self.scrub.want("0")
+        self.settle()
+        self.scrub.want("none")
+        self.now += scrub.RETRY_S
+        self.settle()
+        self.assertEqual(len(self.http.sheets), 1)
+
+    def test_a_reply_cut_short_does_not_end_the_pictures(self):
+        self.http.body = http.client.IncompleteRead(b"")
+        self.scrub.open()
+        self.scrub.want("0")
+        self.settle()
+        self.http.body = b"\xff\xd8\xff"
+        self.scrub.want("1")
+        self.settle()
+        self.assertEqual(list(self.mpv.published[-1]["sheets"]), ["1"])
+
+    def test_closing_removes_every_file_even_one_still_being_made(self):
+        self.scrub.open()
+        self.scrub.want("0")
+        self.settle()
+        self.assertEqual(len(os.listdir(self.directory)), 1)
+        go, body = threading.Event(), self.http.body
+
+        def slow(path, limit):
+            go.wait(5)
+            return body
+        self.http.read_file = slow
+        self.scrub.want("1")
+        self.scrub.observe()
+        late = self.scrub.job[-1]
+        done = threading.Event()
+        self.scrub.close()
+        late.add_done_callback(lambda _: done.set())  # after the one that removes it
+        self.assertEqual(os.listdir(self.directory), [])
+        go.set()
+        self.assertTrue(done.wait(5))
+        self.assertEqual(os.listdir(self.directory), [])
 
     def test_a_sheet_of_another_size_is_refused(self):
         self.size -= 1

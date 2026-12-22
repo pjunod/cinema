@@ -9,7 +9,7 @@ const settle=async()=>{for(let i=0;i<12;i++) await new Promise(resolve=>setImmed
 function harness(manifest=MANIFEST){
   const element=(more={})=>({hidden:true,style:{},textContent:'',offsetWidth:240,clientWidth:1000,...more});
   const nodes={pseektip:element(),pseektipart:element(),pseektiptime:element(),pseek:element(),player:element({clientWidth:1200})};
-  const p={fileId:7,key:'seven'},requests=[],revoked=[],clock={ms:0};let urls=0;
+  const p={fileId:7,key:'seven',started:true},requests=[],revoked=[],clock={ms:0};let urls=0;
   const h={nodes,p,requests,revoked,clock,hold:null,sheetStatus:200};
   const c=vm.createContext({AbortController,Math,Number,Object,Map,Error,TOKEN:'t',PLAYER:p,
     performance:{now:()=>clock.ms},document:{getElementById:id=>nodes[id]},
@@ -21,7 +21,7 @@ function harness(manifest=MANIFEST){
     fetch:async url=>{requests.push(url);if(h.hold) await h.hold;
       if(url.endsWith('scrub-previews')) return {status:200,json:async()=>manifest};
       return {status:h.sheetStatus,headers:{get:()=>'image/jpeg'},blob:async()=>({size:9})};}});
-  vm.runInContext(source+'\nthis.api={scrubTile,scrubManifest,scrubPreviewOpen,scrubPreviewRender,scrubPreviewHover,scrubRelease};',c);
+  vm.runInContext(source+'\nthis.api={scrubTile,scrubManifest,scrubPreviewOpen,scrubPreviewRender,scrubPreviewHover,scrubRelease,api_replace:()=>{SCRUB.manifest={...SCRUB.manifest,generation:"ffeeddccbbaa0011"};}};',c);
   h.at=null;h.total=7200;
   h.draw=()=>c.api.scrubPreviewRender(c.PLAYER,h.at,h.total);
   h.show=s=>{h.at=s;h.draw();};
@@ -55,6 +55,25 @@ test('the time shows at once and its picture follows',async()=>{
   assert.equal(art.style.width,'240px');assert.equal(art.style.height,'135px');
   assert.equal(art.style.backgroundPosition,'-0px -270px');
   h.show(null);assert.equal(h.nodes.pseektip.hidden,true);
+});
+test('nothing is asked before the first picture',async()=>{
+  const h=harness();h.p.started=false;h.show(600);await settle();
+  assert.equal(h.nodes.pseektip.hidden,false,'the time is there all the same');
+  assert.deepEqual(h.requests,[]);
+  h.p.started=true;h.show(600);await settle();
+  assert.equal(h.requests.length,2);
+});
+test('a sheet that arrives after the file was replaced is not drawn',async()=>{
+  const first={...MANIFEST,ready_tiles:100},h=harness(first);
+  await h.scrubPreviewOpen(h.p);
+  let go;h.hold=new Promise(resolve=>{go=resolve;});
+  h.show(0);await settle();
+  // The refresh answers with a new generation while the old sheet is on its way.
+  Object.assign(first,{generation:'ffeeddccbbaa0011'});
+  h.api_replace();
+  go();h.hold=null;await settle();
+  assert.equal(h.revoked.length>=1,true,'the old sheet is let go');
+  assert.deepEqual(h.requests.slice(-1),['/files/7/scrub-previews/ffeeddccbbaa0011/0']);
 });
 test('a sweep along the bar loads one sheet at a time and then only the last place',async()=>{
   const h=harness();await h.scrubPreviewOpen(h.p);h.requests.length=0;
@@ -92,7 +111,7 @@ test('hover shows a place, a chosen place wins over it, and leaving hides it',()
 });
 test('the next video starts with nothing of the last one',async()=>{
   const h=harness();h.show(5);await settle();
-  const next={fileId:8,key:'eight'};h.c.PLAYER=next;h.show(5);
+  const next={fileId:8,started:true,key:'eight'};h.c.PLAYER=next;h.show(5);
   assert.equal(h.revoked.length,1);assert.equal(h.nodes.pseektipart.hidden,true);
   await settle();assert.equal(h.requests[2],'/files/8/scrub-previews');
   h.scrubRelease();assert.equal(h.revoked.length,2);
