@@ -89,10 +89,10 @@ printf 'APPL????' > "$app/Contents/PkgInfo"
 iconset="$staging/AppIcon.iconset"
 mkdir -p "$iconset"
 for size in 16 32 128 256 512; do
-    cp "$repo/brand/export/icon-$size.png" "$iconset/icon_${size}x${size}.png"
+    cp "$repo/docs/brand/export/icon-$size.png" "$iconset/icon_${size}x${size}.png"
     double=$((size * 2))
-    if [[ -f "$repo/brand/export/icon-$double.png" ]]; then
-        cp "$repo/brand/export/icon-$double.png" "$iconset/icon_${size}x${size}@2x.png"
+    if [[ -f "$repo/docs/brand/export/icon-$double.png" ]]; then
+        cp "$repo/docs/brand/export/icon-$double.png" "$iconset/icon_${size}x${size}@2x.png"
     fi
 done
 iconutil -c icns -o "$app/Contents/Resources/AppIcon.icns" "$iconset"

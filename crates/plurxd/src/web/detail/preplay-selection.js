@@ -423,6 +423,14 @@ function itemPageModel(id,d,libs){
   } else if(it.kind==='season'){
     const y=it.year||airYear(it.air_date); if(y) years={from:y,to:y};
   } else if(it.year){ years={from:it.year,to:it.year}; }
+  // A season also knows the days it aired: its first and last episodes' air
+  // dates. Null when no episode has one, and the page falls back to the year.
+  let aired=null;
+  if(it.kind==='season'){
+    const ds=children.filter(c=>c.kind==='episode')
+      .map(c=>/^\d{4}-\d{2}-\d{2}/.exec(c.air_date||"")).filter(Boolean).map(m=>m[0]).sort();
+    if(ds.length) aired={from:ds[0], to:ds[ds.length-1]};
+  }
   // What this page IS, so a body builder switches on a name instead of
   // re-deriving the same cascade of length checks. `folder` covers both the
   // empty folder and the mirrored one, distinguished by children.length.
@@ -454,7 +462,7 @@ function itemPageModel(id,d,libs){
   // exactly as a Number; rounding here made reader links target another item.
   return {kind:"item", id:String(id), item:it, files, ancestors, children,
     editions:d.editions||[], lib,
-    best, multi, runtime, resume, years, shape, reading:d.reading||null,
+    best, multi, runtime, resume, years, aired, shape, reading:d.reading||null,
     // The one file a Play button should reach for, and the label for the
     // children grid — both were computed identically in two bodies.
     playable, playStart,
@@ -780,7 +788,7 @@ function classicItemBody(p){
   const best=p.best, multi=p.multi, runtime=p.runtime;
   const chips=[];
   if(it.recorded_at){ chips.push(`<span>${esc(fmtDate(it.recorded_at))}</span>`); }
-  if(p.years){ const y=p.years; chips.push(`<span>${y.from}${y.to>y.from?'–'+y.to:''}</span>`); }
+  { const span=itemSpanText(p); if(span) chips.push(`<span>${esc(span)}</span>`); }
   if(runtime) chips.push(`<span>${fmtDur(runtime)}</span>`);
   if(it.kind) chips.push(`<span>${esc(itemKindLabel(it))}</span>`);
   // A container has no watch flag of its own, so say what it's made of:

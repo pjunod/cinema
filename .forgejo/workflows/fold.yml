@@ -12,7 +12,7 @@ name: fold fragment folders
 # from the new `main` and replaces the `fold/main` branch.
 #
 # It runs on a schedule, not on every push: nearly every landing touches
-# status.d/, and a fold per landing would mean a fold pull request per merge.
+# docs/status/, and a fold per landing would mean a fold pull request per merge.
 # The page lags its folder by at most six hours.
 #
 # It pushes, opens and merges with FOLD_BOT_TOKEN, the token of the
