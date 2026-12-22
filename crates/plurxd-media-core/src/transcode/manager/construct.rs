@@ -408,7 +408,10 @@ impl TranscodeManager {
         if crate::ffmpeg::has_hdr10_passthrough_vaapi(self.caps.vaapi_hdr_policy).await {
             self.hdr10_passthrough_vaapi
                 .store(true, std::sync::atomic::Ordering::Release);
-            tracing::info!("ffmpeg proved the VA-API Main10 encode after an earlier failure");
+            tracing::info!(
+                target: "plurxd::transcode",
+                "ffmpeg proved the VA-API Main10 encode after an earlier failure"
+            );
         }
     }
 
