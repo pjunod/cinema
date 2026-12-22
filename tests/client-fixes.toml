@@ -3795,7 +3795,7 @@ test_anchor = "a teardown outlives the source that handed it over"
 id = "android.prepared-replacement-identity"
 commits = ["fa01cf77"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt"
-source_anchor = "if (inbound.actionId == actionId) return PreparationOffer.Same"
+source_anchor = "if (inbound.actionId == actionId) {"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/PreparedReplacementTest.kt"
 test_anchor = "a replayed action id after the ladder settled is still the same preparation"
 
@@ -3811,7 +3811,7 @@ test_anchor = "a teardown across an in-flight exchange sends the snapshot it was
 id = "android.prepared-successor-failure-is-retryable"
 commits = ["96a1be44"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt"
-source_anchor = "fun offer(inbound: ControlAction): PreparationOffer {"
+source_anchor = "fun offer(inbound: ControlAction, sentAtMs: Long? = null): PreparationOffer {"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/PreparedReplacementTest.kt"
 test_anchor = "a successor that was never playable does not suppress a later explicit change"
 
