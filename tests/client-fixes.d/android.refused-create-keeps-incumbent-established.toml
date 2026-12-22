@@ -1,0 +1,8 @@
+# A refused create left the stream that was still playing marked as never started, so Auto stopped deciding.
+[[fixes]]
+id = "android.refused-create-keeps-incumbent-established"
+commits = ["ef9e7d3b3ea878fce61fb6db252638626ec93490"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "if (incumbentPresented && predecessorAttached()) establishedPlayback = true"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/RefusedCreateIncumbentTest.kt"
+test_anchor = "@Test fun aRefusedChangeLeavesThePlayingStreamEstablished() {"
