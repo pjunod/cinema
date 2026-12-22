@@ -4197,6 +4197,8 @@ async fn hevc_main10_probe_clip() -> std::io::Result<std::fs::File> {
     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
     let mut clip = plurx_core::fs_secure::anonymous_memory_file()?;
     clip.write_all(HEVC_MAIN10_PROBE_CLIP).await?;
+    // `write_all` returns before the write lands; `flush` reports its failure.
+    clip.flush().await?;
     clip.rewind().await?;
     Ok(clip.into_std().await)
 }

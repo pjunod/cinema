@@ -899,18 +899,18 @@ pub(super) struct CaptionProof {
     pub(super) services: Vec<&'static str>,
 }
 
-/// Prove every graph this node's encoders can run. `scratch` is the caller's
-/// directory for this probe; the caller removes it.
-pub(super) async fn probe_available_graphs(
-    system: Arc<SystemInfo>,
-    scratch: &Path,
-) -> Result<Vec<CaptionProof>, String> {
-    let interlaced = captioned_fixture(&system, scratch).await?;
-    let progressive = captioned_progressive_fixture(&system, scratch).await?;
-    let (cc1_truth, service1_truth) = fixture_truth();
-    let (progressive_cc1_truth, progressive_service1_truth) =
-        fixture_truth_at(PROGRESSIVE_FIXTURE_FRAME_SECONDS);
-    let mut proofs = Vec::new();
+/// One graph the probe proves: what a session's delivery plan can select.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CaptionGraph {
+    pub(super) encoder: Encoder,
+    pub(super) packaging: LivePackaging,
+    pub(super) deinterlace: Option<LiveDeinterlaceOutput>,
+    pub(super) output_height: u16,
+}
+
+/// Every graph this node's encoders can run.
+pub(super) fn available_graphs(system: &SystemInfo) -> Vec<CaptionGraph> {
+    let mut graphs = Vec::new();
     for encoder in [
         Encoder::Software,
         Encoder::Qsv,
@@ -922,85 +922,115 @@ pub(super) async fn probe_available_graphs(
             continue;
         }
         for packaging in [LivePackaging::Mpegts, LivePackaging::Fmp4] {
-            // The 720p broadcast path omits bwdif entirely. A proof from the
-            // 1080i fixture must never advertise captions for that graph.
-            for deinterlace in [
-                Some(LiveDeinterlaceOutput::Field),
-                Some(LiveDeinterlaceOutput::Frame),
-                None,
+            for (deinterlace, output_height) in [
+                (Some(LiveDeinterlaceOutput::Field), 720),
+                (Some(LiveDeinterlaceOutput::Field), 1080),
+                (Some(LiveDeinterlaceOutput::Frame), 720),
+                (Some(LiveDeinterlaceOutput::Frame), 1080),
+                (None, 720),
             ] {
-                let (fixture, source_height, output_heights): (&Path, u16, &[u16]) =
-                    if deinterlace.is_some() {
-                        (&interlaced, 1080, &[720, 1080])
-                    } else {
-                        (&progressive, 720, &[720])
-                    };
-                for &output_height in output_heights {
-                    let case = GraphCase {
-                        encoder: Some(encoder),
-                        packaging,
-                        deinterlace: deinterlace.unwrap_or_default(),
-                        max_height: output_height,
-                    };
-                    let system = Arc::clone(&system);
-                    let fixture = fixture.to_path_buf();
-                    let scratch = scratch.to_path_buf();
-                    let result = tokio::spawn(async move {
-                        run_live_graph(&system, &fixture, case, None, &scratch).await
-                    })
-                    .await;
-                    let run = match result {
-                        Ok(Ok(run)) => run,
-                        Ok(Err(cause)) => {
-                            tracing::warn!(
-                                ?encoder,
-                                ?packaging,
-                                ?deinterlace,
-                                output_height,
-                                %cause,
-                                "caption graph probe skipped"
-                            );
-                            continue;
-                        }
-                        Err(_) => {
-                            tracing::warn!(
-                                ?encoder,
-                                ?packaging,
-                                ?deinterlace,
-                                output_height,
-                                "caption graph probe failed"
-                            );
-                            continue;
-                        }
-                    };
-                    if run.deinterlace_output != deinterlace {
-                        tracing::warn!(?encoder, ?packaging, ?deinterlace, observed_deinterlace = ?run.deinterlace_output, output_height, "caption fixture selected an unexpected graph");
-                        continue;
-                    }
-                    let Some(track) = run.track else {
-                        tracing::warn!(?encoder, ?packaging, ?deinterlace, output_height, diagnostic = ?run.diagnostic, failure = ?run.failure, "caption graph did not publish decodable output");
-                        continue;
-                    };
-                    let (cc1_truth, service1_truth) = if deinterlace.is_some() {
-                        (&cc1_truth, &service1_truth)
-                    } else {
-                        (&progressive_cc1_truth, &progressive_service1_truth)
-                    };
-                    let cc1 = verdict(&track.cc1, cc1_truth);
-                    let service1 = verdict(&track.service1, service1_truth);
-                    tracing::info!(?encoder, ?packaging, ?deinterlace, output_height, frames_with_cc = track.frames_with_cc, exit = %run.status, argv = %run.argv.join(" "), cc1 = cc1.as_str(), service1 = service1.as_str(), "caption graph proof");
-                    if cc1 == CaptionVerdict::Preserved && service1 == CaptionVerdict::Preserved {
-                        proofs.push(CaptionProof {
-                            encoder: encoder.label().to_owned(),
-                            packaging,
-                            deinterlace,
-                            source_height,
-                            output_height,
-                            services: vec!["CC1", "SERVICE1"],
-                        });
-                    }
-                }
+                graphs.push(CaptionGraph {
+                    encoder,
+                    packaging,
+                    deinterlace,
+                    output_height,
+                });
             }
+        }
+    }
+    graphs
+}
+
+/// Prove `graphs` end to end. `scratch` is the caller's directory for this
+/// probe; the caller removes it.
+pub(super) async fn probe_graphs(
+    system: Arc<SystemInfo>,
+    scratch: &Path,
+    graphs: Vec<CaptionGraph>,
+) -> Result<Vec<CaptionProof>, String> {
+    let interlaced = captioned_fixture(&system, scratch).await?;
+    let progressive = captioned_progressive_fixture(&system, scratch).await?;
+    let (cc1_truth, service1_truth) = fixture_truth();
+    let (progressive_cc1_truth, progressive_service1_truth) =
+        fixture_truth_at(PROGRESSIVE_FIXTURE_FRAME_SECONDS);
+    let mut proofs = Vec::new();
+    for CaptionGraph {
+        encoder,
+        packaging,
+        deinterlace,
+        output_height,
+    } in graphs
+    {
+        // The 720p broadcast path omits bwdif entirely. A proof from the
+        // 1080i fixture must never advertise captions for that graph.
+        let (fixture, source_height): (&Path, u16) = if deinterlace.is_some() {
+            (&interlaced, 1080)
+        } else {
+            (&progressive, 720)
+        };
+        let case = GraphCase {
+            encoder: Some(encoder),
+            packaging,
+            deinterlace: deinterlace.unwrap_or_default(),
+            max_height: output_height,
+        };
+        let system = Arc::clone(&system);
+        let fixture = fixture.to_path_buf();
+        let scratch = scratch.to_path_buf();
+        let result =
+            tokio::spawn(
+                async move { run_live_graph(&system, &fixture, case, None, &scratch).await },
+            )
+            .await;
+        let run = match result {
+            Ok(Ok(run)) => run,
+            Ok(Err(cause)) => {
+                tracing::warn!(
+                    ?encoder,
+                    ?packaging,
+                    ?deinterlace,
+                    output_height,
+                    %cause,
+                    "caption graph probe skipped"
+                );
+                continue;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    ?encoder,
+                    ?packaging,
+                    ?deinterlace,
+                    output_height,
+                    "caption graph probe failed"
+                );
+                continue;
+            }
+        };
+        if run.deinterlace_output != deinterlace {
+            tracing::warn!(?encoder, ?packaging, ?deinterlace, observed_deinterlace = ?run.deinterlace_output, output_height, "caption fixture selected an unexpected graph");
+            continue;
+        }
+        let Some(track) = run.track else {
+            tracing::warn!(?encoder, ?packaging, ?deinterlace, output_height, diagnostic = ?run.diagnostic, failure = ?run.failure, "caption graph did not publish decodable output");
+            continue;
+        };
+        let (cc1_truth, service1_truth) = if deinterlace.is_some() {
+            (&cc1_truth, &service1_truth)
+        } else {
+            (&progressive_cc1_truth, &progressive_service1_truth)
+        };
+        let cc1 = verdict(&track.cc1, cc1_truth);
+        let service1 = verdict(&track.service1, service1_truth);
+        tracing::info!(?encoder, ?packaging, ?deinterlace, output_height, frames_with_cc = track.frames_with_cc, exit = %run.status, argv = %run.argv.join(" "), cc1 = cc1.as_str(), service1 = service1.as_str(), "caption graph proof");
+        if cc1 == CaptionVerdict::Preserved && service1 == CaptionVerdict::Preserved {
+            proofs.push(CaptionProof {
+                encoder: encoder.label().to_owned(),
+                packaging,
+                deinterlace,
+                source_height,
+                output_height,
+                services: vec!["CC1", "SERVICE1"],
+            });
         }
     }
     Ok(proofs)

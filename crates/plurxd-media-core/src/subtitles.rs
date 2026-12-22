@@ -2291,11 +2291,20 @@ async fn sparse_subtitle_input_optional(
     let input = match write_sparse_subset(subset.bytes, scratch).await {
         Ok(input) => input,
         Err(error) => {
-            tracing::warn!(
-                file_id = file.id,
-                %error,
-                "the subtitle cue subset could not be staged; demuxing the source"
-            );
+            // Once per file, as `note_sparse_refusal`: windows ask again.
+            if first_sparse_failure(file.id) {
+                tracing::warn!(
+                    file_id = file.id,
+                    %error,
+                    "the subtitle cue subset could not be staged; demuxing the source"
+                );
+            } else {
+                tracing::debug!(
+                    file_id = file.id,
+                    %error,
+                    "the subtitle cue subset could not be staged; demuxing the source"
+                );
+            }
             return None;
         }
     };

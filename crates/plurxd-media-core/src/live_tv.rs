@@ -4096,7 +4096,8 @@ impl LiveTvManager {
     pub fn start_caption_probe(self: &Arc<Self>) {
         let manager = Arc::clone(self);
         tokio::spawn(async move {
-            match manager.probe_caption_graphs().await {
+            let graphs = caption_probe::available_graphs(&manager.system);
+            match manager.probe_caption_graphs(graphs).await {
                 Ok(proofs) => {
                     tracing::info!(graphs = proofs.len(), "caption graph probe complete");
                     *manager
@@ -4111,7 +4112,10 @@ impl LiveTvManager {
 
     /// The probe writes only under this node's Live TV scratch root: the
     /// system temporary directory is read-only under the shipped unit.
-    async fn probe_caption_graphs(&self) -> Result<Vec<caption_probe::CaptionProof>, String> {
+    async fn probe_caption_graphs(
+        &self,
+        graphs: Vec<caption_probe::CaptionGraph>,
+    ) -> Result<Vec<caption_probe::CaptionProof>, String> {
         let (directory, _scratch_claim) = self.create_probe_scratch("caption-probe").await?;
         // Its own task, so an FFmpeg step that panics still leaves the
         // directory to be removed here.
@@ -4119,7 +4123,7 @@ impl LiveTvManager {
         let scratch = directory.clone();
         let probed =
             tokio::spawn(
-                async move { caption_probe::probe_available_graphs(system, &scratch).await },
+                async move { caption_probe::probe_graphs(system, &scratch, graphs).await },
             )
             .await;
         let _ = tokio::fs::remove_dir_all(&directory).await;
@@ -8766,6 +8770,8 @@ fn live_probe_rotation(video: &serde_json::Value) -> Option<i16> {
 struct SourceProbeWork {
     class: crate::process_control::ChildClass,
     budget: Duration,
+    /// Whether the retained prefix is charged to the playback cache.
+    cache_admission: bool,
 }
 
 impl SourceProbeWork {
@@ -8773,13 +8779,18 @@ impl SourceProbeWork {
     const VIEWER: Self = Self {
         class: crate::process_control::ChildClass::Realtime,
         budget: SOURCE_PROBE_TIME,
+        cache_admission: true,
     };
     /// Nobody is waiting: the boot caption self-test. Background class, and
     /// the readiness probe's budget, because a loaded boot can hold a nice-15
-    /// child well past a viewer's two seconds.
+    /// child well past a viewer's two seconds. No cache admission: the probe
+    /// runs once per process, at the moment the cache may have no ceiling or
+    /// inventory yet, and a refusal would cost a graph its captions until
+    /// restart. Its claimed scratch directory is removed when it ends.
     const SELF_TEST: Self = Self {
         class: crate::process_control::ChildClass::Background,
         budget: READINESS_PROBE_TIME,
+        cache_admission: false,
     };
 }
 
@@ -8802,14 +8813,19 @@ async fn probe_live_source(
         ));
     }
     let sample = directory.join("source-probe.ts");
-    let _cache_pin = crate::playback_cache::pin(&sample).map_err(|error| {
-        LiveTvError::StreamFailed(format!("pinning bounded source probe: {error}"))
-    })?;
-    let reservation = crate::playback_cache::reserve(&sample, prefix.len() as u64)
-        .await
-        .map_err(|error| {
-            LiveTvError::StreamFailed(format!("reserving bounded source probe: {error}"))
+    let (_cache_pin, reservation) = if work.cache_admission {
+        let pin = crate::playback_cache::pin(&sample).map_err(|error| {
+            LiveTvError::StreamFailed(format!("pinning bounded source probe: {error}"))
         })?;
+        let reservation = crate::playback_cache::reserve(&sample, prefix.len() as u64)
+            .await
+            .map_err(|error| {
+                LiveTvError::StreamFailed(format!("reserving bounded source probe: {error}"))
+            })?;
+        (pin, reservation)
+    } else {
+        (None, None)
+    };
     plurx_core::process::bounded::check_cancellation()
         .map_err(|error| LiveTvError::StreamFailed(format!("source probe cancelled: {error}")))?;
     tokio::fs::write(&sample, prefix).await.map_err(|error| {
