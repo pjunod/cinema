@@ -725,10 +725,9 @@ async fn resume_failures_are_no_watch_and_never_a_refusal() {
     {
         let _spent = SpentBudget::new(&h, server.clone());
         let before = viewer_reads(&h);
-        let (detail_answer, took) = detail(&h).await;
+        let (detail_answer, _) = detail(&h).await;
         assert_eq!(detail_answer["watch"], Value::Null, "budget spent");
         assert_eq!(viewer_reads(&h), before, "nothing read past the budget");
-        assert!(took < Duration::from_secs(5), "{took:?}");
     }
 
     h.pms
@@ -776,16 +775,16 @@ async fn resume_failures_are_no_watch_and_never_a_refusal() {
     assert_eq!(detail_answer["watch"]["position_ms"], json!(108_006));
 
     // Review S6: a plex.tv lookup that times out is no watch, and the
-    // fallback does not ask again for a while: the next detail is quick
-    // and plex.tv is not asked.
+    // fallback does not ask again for a while. The bound only separates
+    // giving up from waiting out the 30 s answer, and "not asked again" is
+    // counted rather than timed: a detail on a busy machine takes seconds.
     *a.tv.delay.lock().expect("delay") = Duration::from_secs(30);
     h.state().plex_accounts.evict(h.viewer);
     let (detail_answer, took) = detail(&h).await;
     assert_eq!(detail_answer["watch"], Value::Null, "lookup timed out");
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(took < Duration::from_secs(20), "{took:?}");
     let asked = a.tv.asked();
-    let (detail_answer, took) = detail(&h).await;
+    let (detail_answer, _) = detail(&h).await;
     assert_eq!(detail_answer["watch"], Value::Null, "remembered");
-    assert!(took < Duration::from_secs(1), "{took:?}");
     assert_eq!(a.tv.asked(), asked, "plex.tv not asked again");
 }

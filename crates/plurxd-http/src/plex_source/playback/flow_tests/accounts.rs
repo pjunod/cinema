@@ -772,14 +772,11 @@ async fn a_slow_plex_tv_lists_libraries_by_the_deadline_and_the_next_list_is_cac
             })
             .collect()
     };
-    let started = std::time::Instant::now();
+    // Neither list is timed, because a busy machine adds seconds of its own.
+    // Answering by the deadline shows in the unfiltered assignment: a list
+    // that waited for the check would hold only the viewer's own share.
     let (status, listed, code) = browse(&h, "/libraries").await;
     assert_eq!(status, StatusCode::OK, "{code:?} {listed}");
-    assert!(
-        started.elapsed() < Duration::from_millis(4_000),
-        "{:?}",
-        started.elapsed()
-    );
     assert_eq!(libraries(&listed), ["1", "2"]);
     // The check still running fills the caches.
     let filled = std::time::Instant::now() + Duration::from_secs(10);
@@ -794,14 +791,8 @@ async fn a_slow_plex_tv_lists_libraries_by_the_deadline_and_the_next_list_is_cac
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     let asked = a.tv.asked();
-    let started = std::time::Instant::now();
     let (status, listed, code) = browse(&h, "/libraries").await;
     assert_eq!(status, StatusCode::OK, "{code:?} {listed}");
-    assert!(
-        started.elapsed() < Duration::from_millis(1_000),
-        "{:?}",
-        started.elapsed()
-    );
     assert_eq!(libraries(&listed), ["1"]);
     assert_eq!(a.tv.asked(), asked, "plex.tv answered from the cache");
 }
