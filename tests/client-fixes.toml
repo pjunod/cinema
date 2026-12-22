@@ -2248,12 +2248,14 @@ test = "clients/apple/Tests/PlaybackControlReporterTests.swift"
 test_anchor = "testProcessedHdr10PreferenceRequiresQualifiedProductionAndCodec"
 
 # The native Developer screen retired in PR #1802. Verify its removal and the replacements.
+# A Developer heading returned for on-device captions (advisory, no switch), so the
+# anchor is the retired tvOS category, which stays absent.
 [[fixes]]
 id = "https.apple-developer-graduation-fixture"
 commits = []
 supplements = "https.apple-unit-current-contracts"
 source = "clients/apple/Tests/LiveTvTests.swift"
-source_anchor = 'XCTAssertFalse(settings.contains("Section(\"Developer\")"))'
+source_anchor = 'XCTAssertFalse(settings.contains("case developer"))'
 test = "clients/apple/Tests/LiveTvTests.swift"
 test_anchor = 'testDeveloperIsGoneAndItsCardsLiveInTheirOwnSections'
 
