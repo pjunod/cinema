@@ -7973,7 +7973,11 @@ final class PlayerController: ObservableObject {
                 case .status(.readyToPlay):
                     // A growing session that starts at zero attaches and plays
                     // without waiting for readiness, so its open asked for the
-                    // display mode too early and got nothing.
+                    // display mode too early and got nothing. While a newer
+                    // open prepares its successor, this item no longer decides
+                    // the mode.
+                    guard !self.isChangingStream || self.surface.attached == self.openGeneration
+                    else { break }
                     self.applyDisplayCriteria(for: item, generation: self.openGeneration)
                 case .newErrorLogEntry, .timeControl, .interruption, .routeLost, .status:
                     break

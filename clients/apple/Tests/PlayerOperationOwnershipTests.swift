@@ -727,8 +727,22 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         controller.selectAudio(2)
         try await waitUntil("stopped while matching") { currentAfterStop != nil }
         XCTAssertEqual(currentAfterStop, false, "A stopped open may not set the display mode")
-        await Task.yield()
+        try await Task.sleep(for: .milliseconds(100))
         XCTAssertNil(controller.player.currentItem, "A stopped open may not attach its item")
+    }
+
+    func testDisplayCriteriaLoadCannotOutlastItsBound() async {
+        var stuck: CheckedContinuation<Int?, Never>?
+        let began = ContinuousClock.now
+        let late: Int? = await PlaybackDisplayCriteria.answer(within: .milliseconds(50)) {
+            // Ignores cancellation, as a system load may.
+            await withCheckedContinuation { stuck = $0 }
+        }
+        XCTAssertNil(late)
+        XCTAssertLessThan(ContinuousClock.now - began, .seconds(2))
+        stuck?.resume(returning: 1)
+        let prompt = await PlaybackDisplayCriteria.answer(within: .seconds(5)) { 24 }
+        XCTAssertEqual(prompt, 24)
     }
 
     /// A growing session that starts at zero never waits for readiness, so its
@@ -747,6 +761,15 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         var preparation = PlayerController.ItemPreparation(
             ready: { _, _ in waits += 1 }, seek: { _, _ in true }
         )
+        weak var observed: PlayerController?
+        var matching = false
+        preparation.display = { _, _ in
+            // The incumbent becomes ready while its paused successor prepares.
+            guard let observed, let incumbent = observed.player.currentItem else { return }
+            matching = true
+            observed.installItemObserver(for: incumbent)
+            try? await Task.sleep(for: .milliseconds(100))
+        }
         preparation.applyDisplay = { item in
             asked.append(item)
             // `true` would log the asset's criteria, which blocks on the silent origin.
@@ -767,6 +790,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                 """.utf8))
             }, requestHlsStatus: { _, id in PlaybackSessionStatus(id: id) }
         )
+        observed = controller
         let model = AppModel(startServices: false)
         defer { withExtendedLifetime(model) { controller.stop() } }
         controller.start(model: model, itemId: 1, fileId: 1, startMs: 0,
@@ -787,6 +811,16 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         controller.installItemObserver(for: left)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertFalse(asked.contains { $0 === left })
+
+        let before = asked.filter { $0 === ready }.count
+        controller.setPlaybackRequested(false)
+        controller.selectAudio(1)
+        try await waitUntil("paused successor attached") {
+            controller.player.currentItem.map { $0 !== ready } ?? false
+        }
+        XCTAssertTrue(matching)
+        XCTAssertEqual(asked.filter { $0 === ready }.count, before,
+                       "The item being replaced may not take the display mode back")
     }
     #endif
 
@@ -2226,12 +2260,12 @@ private final class AccessLogTestClock: @unchecked Sendable {
     func set(_ next: Int) { lock.lock(); defer { lock.unlock() }; value = next }
 }
 
-/// Loopback HTTP origin that accepts every connection and never answers, so an
-/// AVPlayerItem pointed at it neither readies nor fails while a test runs.
 private final class ReadyDisplayItem: AVPlayerItem, @unchecked Sendable {
     override var status: AVPlayerItem.Status { .readyToPlay }
 }
 
+/// Loopback HTTP origin that accepts every connection and never answers, so an
+/// AVPlayerItem pointed at it neither readies nor fails while a test runs.
 private final class SilentLoopbackOrigin: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "cinema.player.silent-origin.fixture")

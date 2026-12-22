@@ -189,14 +189,15 @@ nonisolated static func activeDisplayManager() -> AVDisplayManager? {
   because an unloaded asset answers `nil`. A paused item whose range or
   cadence the current mode cannot present fails with -11868 before it is
   ready, so it never reached this assignment. `open()` therefore loads the
-  asset's own criteria, applies them and waits (three seconds at most) before
-  it attaches an item under a viewer pause. A playing open is not held:
+  asset's own criteria, applies them and waits before it attaches an item
+  under a viewer pause: three seconds at most for the load, six for the switch,
+  which took up to four on the television measured. A playing open is not held:
   AVPlayer waits for the display itself.
 - **Film readiness (2026-12-21).** A growing session that starts at zero
   attaches and plays without awaiting readiness, so the call in `open()` found
   an unready item and nothing asked again. The item observer now applies the
   criteria when its item becomes ready, as Live TV does, for the item on
-  screen only.
+  screen only, and not while a newer open is preparing its successor.
 - **Stale-attachment guard:** the `generation` is `openGeneration` captured
   when the attach began; `isSuperseded(_:)` (`:4736`) is the existing check. A late
   `open()` continuation cannot re-apply criteria over a newer title.

@@ -30,9 +30,14 @@ daily.
 **Design update, 2026-12-21:** `should_serve_high_tier_media_playlist` is
 gone. It answered `master.m3u8` with a bare media playlist for High-tier HDR
 without native text subtitles, on the belief that AVPlayer rejects a
-High-tier `CODECS`. No device receipt for that was found, and sessions with a
-text rendition had always declared the same `H150` string and played on Apple
-TV and iPhone. The bare playlist withheld `FRAME-RATE` and `VIDEO-RANGE`,
+High-tier `CODECS`. It came in on 2026-08-04 (`85ce3fe598`, then
+`5020ea43fd` for the init record) with an `H153` fixture;
+no device receipt names the tier as the cause, and a 5.1 AAC layout fallback
+was fixed the same morning. Sessions with a text rendition had always declared
+`H150` and played on Apple TV and iPhone. Checked since on an Apple TV: `H150`
+HDR10 and Dolby Vision at 24 Hz without text. `H153` is checked only with a
+relabelled clip in AVPlayer on a Mac, where it plays; it has no Apple TV or
+iPhone receipt yet. The bare playlist withheld `FRAME-RATE` and `VIDEO-RANGE`,
 which is the over-claim's opposite and just as dishonest: an Apple TV with
 Match Content on played 24 fps titles at 60 Hz. The one-variant rule and the
 rest of the paragraph above stand.
