@@ -632,9 +632,9 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // stored tracks, server finish demand and revision exclusions arrived in v147.
     // 130 with personal access tokens and API-key end dates (SQLite v152).
     // 131 with the Dolby Vision Level 5 active-area outcome (SQLite v166).
-    // 132 with linked Plex accounts (v167; sealed token), 134 with Plex
-    // imports (v168; sealed token envelope) and sessions (v169), and
-    // 135 with Plex server epochs (v170).
+    // 132 with linked Plex accounts (v168; sealed token), 134 with Plex
+    // imports (v169; sealed token envelope) and sessions (v170), and
+    // 135 with Plex server epochs (v171).
     assert_eq!(names.len(), 135, "review every imported durable table");
     assert!(names.contains(&"subtitle_translation_stored_tracks"));
     assert!(!names.contains(&"subtitle_translation_source_bindings"));

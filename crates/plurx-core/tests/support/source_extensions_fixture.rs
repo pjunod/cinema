@@ -1295,23 +1295,23 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
-/// Rewind the Plex source connector tables (v167 accounts, v168 imports, v169
-/// sessions, v170 server epochs, v171 the session player key, v172 the
-/// session predecessor and v173 its playing account, which go with their
-/// table). The fixture drops them only while empty, before rewinding the DV active-area
-/// table (v166) and earlier migrations.
-pub(super) fn rewind_empty_plex_to_v166(conn: &rusqlite::Connection) {
+/// Rewind the Plex source connector tables (v168 accounts, v169 imports, v170
+/// sessions, v171 server epochs, v172 the session player key, v173 the
+/// session predecessor and v174 its playing account, which go with their
+/// table). The fixture drops them only while empty, before rewinding the
+/// unconfirmed binding columns (v167) and earlier migrations.
+fn rewind_empty_plex_to_v167(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("Plex ordinal");
-    if !(167..=173).contains(&version) {
+    if !(168..=174).contains(&version) {
         return;
     }
     let tables = [
-        (170, "plex_server_epochs"),
-        (169, "sharing_plex_sessions"),
-        (168, "sharing_plex_imports"),
-        (167, "plex_accounts"),
+        (171, "plex_server_epochs"),
+        (170, "sharing_plex_sessions"),
+        (169, "sharing_plex_imports"),
+        (168, "plex_accounts"),
     ];
     within_fixture_savepoint(conn, || {
         for (introduced, table) in tables {
@@ -1325,7 +1325,7 @@ pub(super) fn rewind_empty_plex_to_v166(conn: &rusqlite::Connection) {
             conn.execute_batch(&format!("DROP TABLE {table};"))
                 .expect("drop Plex table");
         }
-        conn.pragma_update(None, "user_version", 166)
+        conn.pragma_update(None, "user_version", 167)
             .expect("Plex rewind ordinal");
     });
 }
@@ -1753,7 +1753,7 @@ pub(crate) const TRANSLATION_FIXTURE_SHAPE_SQL: &str = "SELECT name,sql FROM sql
 
 pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)> {
     assert!(
-        version <= 5,
+        version <= 6,
         "only published translation shapes are recognized"
     );
     let expected = rusqlite::Connection::open_in_memory().expect("translation shape witness");
@@ -1796,6 +1796,13 @@ pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)>
                 "../../src/store/subtitle_translation_provisional.sql"
             ))
             .expect("published translation provisional proof extension");
+    }
+    if version >= 6 {
+        expected
+            .execute_batch(include_str!(
+                "../../src/store/subtitle_translation_unconfirmed.sql"
+            ))
+            .expect("published translation unconfirmed binding extension");
     }
     translation_shape(&expected)
 }
@@ -1929,10 +1936,49 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Step v167 (unconfirmed AI subtitle source bindings) back to v166. Only a
+/// catalogue whose every binding and core is confirmed can rewind: neither an
+/// unconfirmed binding nor an unproved core has a v166 form.
+fn rewind_confirmed_bindings_to_v166(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("unconfirmed binding ordinal");
+    if version != 167 {
+        return;
+    }
+    let unconfirmed: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM subtitle_translation_source_bindings WHERE unconfirmed IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("unconfirmed binding rows");
+    assert_eq!(
+        unconfirmed, 0,
+        "unconfirmed source bindings cannot be discarded"
+    );
+    let unproved: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM subtitle_translation_segments WHERE unproved_boot IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("unproved core rows");
+    assert_eq!(unproved, 0, "unproved cores cannot be discarded");
+    conn.execute_batch(
+        "DROP INDEX subtitle_translation_segments_unproved;
+         ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_boot;
+         ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_node;
+         ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed;
+         PRAGMA user_version=166;",
+    )
+    .expect("rewind unconfirmed source binding schema");
+}
+
 /// Remove the v166 Dolby Vision active-area table and its file trigger from a
 /// historical Store fixture. An outcome cannot be rewound, so the fixture
 /// must hold none.
-pub(super) fn rewind_empty_dv_active_area_to_v165(conn: &rusqlite::Connection) {
+fn rewind_empty_dv_active_area_to_v165(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("active-area ordinal");
@@ -1981,9 +2027,16 @@ fn rewind_subtitle_indexes_to_v162(conn: &rusqlite::Connection) {
         .expect("rewind the subtitle scheduling indexes");
 }
 
-/// Remove the empty native identity extension from a historical Store fixture.
+/// Remove the empty native identity extension from a historical Store
+/// fixture, after the newer Plex tables, unconfirmed binding columns and
+/// subtitle indexes.
 pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) {
-    within_fixture_savepoint(conn, || rewind_subtitle_indexes_to_v162(conn));
+    within_fixture_savepoint(conn, || {
+        rewind_empty_plex_to_v167(conn);
+        rewind_confirmed_bindings_to_v166(conn);
+        rewind_empty_dv_active_area_to_v165(conn);
+        rewind_subtitle_indexes_to_v162(conn);
+    });
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("native identity ordinal");
@@ -2006,10 +2059,11 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind the Plex tables (v167–v173) before the DV active-area table
-    // (v166), then the waiter consumer index (v165) and subtitle scheduling
-    // indexes (v164, v163) with native identity (v162), followed by DVR
-    // paging (v161) and dispatch (v160), the Activity
+    // Rewind appended extensions in reverse order: the Plex tables
+    // (v174–v168), unconfirmed bindings (v167), the DV active-area table
+    // (v166), the waiter consumer index (v165), the subtitle scheduling
+    // indexes (v164, v163), native identity (v162), then DVR paging (v161)
+    // and dispatch (v160), the Activity
     // later-run indexes (v159), then terminal history sweep version 2 (v158),
     // then provisional subtitle source proofs (v157), then F+ retention by key
     // (v156), then the terminal history sweep (v155), then the apply-path
@@ -2020,8 +2074,6 @@ fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
     // The v152 ordinal with the per-job view exists only inside this
     // transaction, so a refused later step leaves the fixture unchanged.
     within_fixture_savepoint(conn, || {
-        rewind_empty_plex_to_v166(conn);
-        rewind_empty_dv_active_area_to_v165(conn);
         rewind_empty_native_identity_to_v161(conn);
         rewind_dispatch_to_v159(conn);
         rewind_later_run_indexes_to_v158(conn);

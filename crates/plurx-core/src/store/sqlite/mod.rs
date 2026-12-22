@@ -79,43 +79,43 @@ pub(crate) const OFFLINE_AUDIO_RECIPE_SCHEMA: i64 = 92;
 pub(crate) const OFFLINE_STORED_SUBTITLE_SCHEMA: i64 = 149;
 /// The Plex tables' own migrations: a source older than one has no such
 /// table, which the Hiqlite import skips.
-pub(crate) const PLEX_ACCOUNTS_TABLE_SCHEMA: i64 = 167;
+pub(crate) const PLEX_ACCOUNTS_TABLE_SCHEMA: i64 = 168;
 const _: () = assert!(migration_is(
     PLEX_ACCOUNTS_TABLE_SCHEMA,
     super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
 ));
-pub(crate) const SHARING_PLEX_IMPORTS_TABLE_SCHEMA: i64 = 168;
+pub(crate) const SHARING_PLEX_IMPORTS_TABLE_SCHEMA: i64 = 169;
 const _: () = assert!(migration_is(
     SHARING_PLEX_IMPORTS_TABLE_SCHEMA,
     super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
 ));
-pub(crate) const SHARING_PLEX_SESSIONS_TABLE_SCHEMA: i64 = 169;
+pub(crate) const SHARING_PLEX_SESSIONS_TABLE_SCHEMA: i64 = 170;
 const _: () = assert!(migration_is(
     SHARING_PLEX_SESSIONS_TABLE_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
 ));
-pub(crate) const PLEX_SERVER_EPOCHS_TABLE_SCHEMA: i64 = 170;
+pub(crate) const PLEX_SERVER_EPOCHS_TABLE_SCHEMA: i64 = 171;
 const _: () = assert!(migration_is(
     PLEX_SERVER_EPOCHS_TABLE_SCHEMA,
     super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
 ));
-/// The Plex session player key (v171); an older source has none, which the
+/// The Plex session player key (v172); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 171;
+pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 172;
 const _: () = assert!(migration_is(
     PLEX_PLAYER_KEY_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
 ));
-/// The Plex session predecessor (v172); an older source has none, which the
+/// The Plex session predecessor (v173); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 172;
+pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 173;
 const _: () = assert!(migration_is(
     PLEX_PREDECESSOR_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
 ));
-/// The Plex session's playing account uuid (v173); an older source has
+/// The Plex session's playing account uuid (v174); an older source has
 /// none, which the Hiqlite import projects as NULL.
-pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 173;
+pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 174;
 const _: () = assert!(migration_is(
     PLEX_ACCOUNT_UUID_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
@@ -186,6 +186,13 @@ const _: () = assert!(
     ),
     "subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA does not name its migration"
 );
+const _: () = assert!(
+    migration_is(
+        super::subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA,
+        super::subtitle_translation_schema::UNCONFIRMED_MIGRATION
+    ),
+    "subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA does not name its migration"
+);
 
 /// First SQLite schemas containing the continuous-quality tables: the
 /// cancellation receipts and preparation owners, then the parent-fenced
@@ -228,8 +235,9 @@ const DVR_AIRING_INDEX_VERSION: i64 = 161;
 /// The private native v161 carried the identity table before published main
 /// took v161 for the DVR airing page index.
 pub(crate) const PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION: i64 = DVR_AIRING_INDEX_VERSION;
-/// The ordinal that added the native identity table: every later schema
-/// carries it.
+/// The published migration that added native storage identity. Every later
+/// schema carries it, so a database at or past it without a manifest has lost
+/// its native adoption intent.
 pub(crate) const NATIVE_AUTHORITY_VERSION: i64 = 162;
 const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
 const SUBTITLE_LIVE_OPERATIONS_INDEX_VERSION: i64 = 163;
@@ -1580,19 +1588,23 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v166: each Dolby Vision title's Level 5 active-area outcome, written
     // with its levels record.
     super::dv_active_area::SCHEMA,
-    // v167: linked Plex accounts (Plex source connector).
+    // v167: a resumed AI subtitle asset binds this boot's local attestation
+    // as unconfirmed until the background re-proof of its digest, and each
+    // core it publishes meanwhile names that node and boot.
+    super::subtitle_translation_schema::UNCONFIRMED_MIGRATION,
+    // v168: linked Plex accounts (Plex source connector).
     super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
-    // v168: Plex imports beside their sharing_imports rows.
+    // v169: Plex imports beside their sharing_imports rows.
     super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
-    // v169: Plex playback sessions.
+    // v170: Plex playback sessions.
     super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
-    // v170: each Plex server's durable catalogue epoch.
+    // v171: each Plex server's durable catalogue epoch.
     super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
-    // v171: the viewer's player on each Plex session row.
+    // v172: the viewer's player on each Plex session row.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
-    // v172: the predecessor a make-before-break Plex successor names.
+    // v173: the predecessor a make-before-break Plex successor names.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
-    // v173: the Plex account a session plays as, under a user's own link.
+    // v174: the Plex account a session plays as, under a user's own link.
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
 ];
 
@@ -2283,6 +2295,9 @@ impl SqliteStore {
             if version == super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA {
                 super::subtitle_translation_schema::verify_provisional_predecessor(&tx)?;
             }
+            if version == super::subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA {
+                super::subtitle_translation_schema::verify_unconfirmed_predecessor(&tx)?;
+            }
             if version == 148 && !Self::contracted_source_lease_schema_matches(&tx, false)? {
                 return Err(StoreError::Migration(
                     "incompatible source lease AI authority predecessor".into(),
@@ -2332,7 +2347,7 @@ impl SqliteStore {
             if version == HISTORY_SWEEP_V2_VERSION {
                 // The first step after v157 refuses a missing provisional
                 // proof catalogue before any later step can commit.
-                super::subtitle_translation_schema::verify_sqlite(&tx)?;
+                super::subtitle_translation_schema::verify_sqlite_at(&tx, version)?;
             }
             if version == HISTORY_SWEEP_V2_VERSION
                 && super::analysis_history_sweep::sqlite_version(&tx)? != Some(1)
@@ -2349,7 +2364,7 @@ impl SqliteStore {
                 ));
             }
             let native_already_installed = if version == NATIVE_AUTHORITY_VERSION {
-                super::subtitle_translation_schema::verify_sqlite(&tx)?;
+                super::subtitle_translation_schema::verify_sqlite_at(&tx, version)?;
                 // Published v158 and v159 precede the identity table; a
                 // private native predecessor must have replayed both.
                 super::analysis_history_sweep::verify_sqlite(&tx)?;

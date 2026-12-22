@@ -1858,18 +1858,21 @@ mod tests {
             // v166 adds the empty DV active-area table; the shared rewind
             // drops it before v165.
             "CREATE TABLE dv_active_area",
-            // v167–v169: the Plex accounts and the Plex import/session
+            // v167 adds the unconfirmed binding and unproved core columns;
+            // the source-tail rewind drops them while nothing is unproved.
+            "ADD COLUMN unconfirmed",
+            // v168–v170: the Plex accounts and the Plex import/session
             // adjuncts. The shared rewind drops them while they are empty.
             "CREATE TABLE plex_accounts",
             "CREATE TABLE sharing_plex_imports",
             "CREATE TABLE sharing_plex_sessions",
-            // v170: Plex server epochs, also dropped while empty.
+            // v171: Plex server epochs, also dropped while empty.
             "CREATE TABLE plex_server_epochs",
-            // v171: the Plex session player key, dropped with its table.
+            // v172: the Plex session player key, dropped with its table.
             "ADD COLUMN player_key",
-            // v172: the Plex session predecessor, dropped with its table.
+            // v173: the Plex session predecessor, dropped with its table.
             "ADD COLUMN predecessor",
-            // v173: the Plex session's playing account, dropped with its table.
+            // v174: the Plex session's playing account, dropped with its table.
             "ADD COLUMN playing_account_uuid",
         ];
 
