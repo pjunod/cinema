@@ -704,7 +704,7 @@ impl TranscodeManager {
             .probe_vod_source_once(
                 file,
                 Arc::clone(&handle),
-                self.decode_probe_identity.identity(),
+                self.decode_probe_identity.settled().await,
             )
             .await?
             .ok_or("display targeting requires a bound held-source probe")?;
@@ -861,7 +861,7 @@ impl TranscodeManager {
             held_plan_handle,
             None,
             None,
-            self.decode_probe_identity.identity(),
+            self.decode_probe_identity.settled().await,
         )
         .await
     }
@@ -911,6 +911,31 @@ impl TranscodeManager {
         deadline: Instant,
         cancelled: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<ResolvedTranscode, String> {
+        use crate::decode_facts::DecodeFactError;
+
+        // Background work waits here holding the shared producer lane, so a
+        // cancelled or expired job must not sit out a slow FFprobe discovery.
+        // It ends as it would had the probe itself been cut short.
+        let stopped = async {
+            match cancelled {
+                Some(cancelled) => cancelled.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        let probe = tokio::select! {
+            biased;
+            probe = self.decode_probe_identity.settled() => Ok(probe),
+            () = stopped => Err(DecodeFactError::Cancelled),
+            () = tokio::time::sleep_until(deadline.into()) => Err(DecodeFactError::Deadline),
+        };
+        let probe = match probe {
+            Ok(probe) => probe,
+            Err(error) => {
+                return self
+                    .resolve_held_movie_plan_facts(file, options, encoder, Err(error))
+                    .await;
+            }
+        };
         self.resolve_held_movie_plan_with_fonts(
             file,
             options,
@@ -920,7 +945,7 @@ impl TranscodeManager {
             cancelled,
             None,
             None,
-            self.decode_probe_identity.identity(),
+            probe,
         )
         .await
     }

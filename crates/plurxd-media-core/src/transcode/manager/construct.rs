@@ -470,11 +470,7 @@ impl TranscodeManager {
         self,
         identity: Option<crate::decode_facts::DecodeProbeIdentity>,
     ) -> Self {
-        let binding = identity.map(|identity| {
-            let binding = crate::system_info::DecodeProbeBinding::discovering();
-            binding.complete(Ok(identity));
-            binding
-        });
+        let binding = identity.map(crate::system_info::DecodeProbeBinding::bound);
         self.with_decode_probe_binding(binding.unwrap_or_default())
     }
 

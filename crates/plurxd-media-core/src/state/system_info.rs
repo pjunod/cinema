@@ -4,10 +4,40 @@ use std::sync::{Arc, OnceLock};
 
 use crate::decode_facts::{DecodePlanFallbackReason, DecodeProbeIdentity};
 
-/// One discovery result shared by diagnostics and the planner. Once bound,
-/// the identity cannot change underneath a retained source or cache key.
+/// One discovery result shared by diagnostics and the planner.
+///
+/// Discovery can finish after the node starts serving. The identity is part of
+/// the rendition keys a session is issued and later recovered by, so work that
+/// plans or keys a rendition takes it from [`Self::settled`]: "still
+/// discovering" is never read as "missing", and the identity cannot change
+/// underneath a retained source or cache key. Diagnostics read
+/// [`Self::status`], which never waits.
 #[derive(Clone, Debug, Default)]
-pub struct DecodeProbeBinding(Option<Arc<OnceLock<DecodeProbeResult>>>);
+pub struct DecodeProbeBinding(Option<Arc<DecodeProbeDiscovery>>);
+
+#[derive(Debug, Default)]
+struct DecodeProbeDiscovery {
+    result: OnceLock<DecodeProbeResult>,
+    settled: tokio::sync::Notify,
+}
+
+/// The discovering side. Dropping it without a result, as a panicked or
+/// cancelled discovery does, settles the binding so that no waiter hangs.
+#[derive(Debug)]
+pub struct DecodeProbeDiscoverer(DecodeProbeBinding);
+
+impl DecodeProbeDiscoverer {
+    pub fn complete(self, result: Result<DecodeProbeIdentity, DecodePlanFallbackReason>) {
+        self.0.settle(result);
+    }
+}
+
+impl Drop for DecodeProbeDiscoverer {
+    fn drop(&mut self) {
+        // The first result wins, so this only reaches an abandoned discovery.
+        self.0.settle(Err(DecodePlanFallbackReason::Cancelled));
+    }
+}
 
 type DecodeProbeResult = Result<DecodeProbeIdentity, DecodePlanFallbackReason>;
 
@@ -19,27 +49,54 @@ pub struct DecodeProbeStatus {
 }
 
 impl DecodeProbeBinding {
-    pub fn discovering() -> Self {
-        Self(Some(Arc::new(OnceLock::new())))
+    pub fn discovering() -> (Self, DecodeProbeDiscoverer) {
+        let binding = Self(Some(Arc::default()));
+        (binding.clone(), DecodeProbeDiscoverer(binding))
     }
 
-    pub fn complete(&self, result: Result<DecodeProbeIdentity, DecodePlanFallbackReason>) {
-        if let Some(slot) = &self.0 {
-            let _ = slot.set(result);
+    pub fn bound(identity: DecodeProbeIdentity) -> Self {
+        let (binding, discoverer) = Self::discovering();
+        discoverer.complete(Ok(identity));
+        binding
+    }
+
+    fn settle(&self, result: DecodeProbeResult) {
+        if let Some(discovery) = &self.0 {
+            if discovery.result.set(result).is_ok() {
+                discovery.settled.notify_waiters();
+            }
         }
     }
 
+    /// The identity if it is bound now. `None` can also mean that discovery is
+    /// still running: planning and keying use [`Self::settled`].
     pub fn identity(&self) -> Option<&DecodeProbeIdentity> {
-        self.0.as_ref()?.get()?.as_ref().ok()
+        self.0.as_ref()?.result.get()?.as_ref().ok()
+    }
+
+    /// The identity once discovery has finished; `None` only if this node has
+    /// no identity for the rest of its life.
+    pub async fn settled(&self) -> Option<&DecodeProbeIdentity> {
+        let discovery = self.0.as_deref()?;
+        // `notify_waiters` reaches this future from its creation on, so a
+        // result set after the check below cannot be missed.
+        let settled = discovery.settled.notified();
+        if discovery.result.get().is_none() {
+            settled.await;
+        }
+        self.identity()
     }
 
     pub fn status(&self) -> DecodeProbeStatus {
-        let (state, reason, build_digest) = match self.0.as_deref().map(OnceLock::get) {
-            Some(Some(Ok(identity))) => ("bound", None, Some(identity.build_digest().to_owned())),
-            Some(Some(Err(reason))) => ("missing", Some(reason.label()), None),
-            Some(None) => ("missing", Some("discovering"), None),
-            None => ("missing", Some("not_configured"), None),
-        };
+        let (state, reason, build_digest) =
+            match self.0.as_deref().map(|discovery| discovery.result.get()) {
+                Some(Some(Ok(identity))) => {
+                    ("bound", None, Some(identity.build_digest().to_owned()))
+                }
+                Some(Some(Err(reason))) => ("missing", Some(reason.label()), None),
+                Some(None) => ("missing", Some("discovering"), None),
+                None => ("missing", Some("not_configured"), None),
+            };
         DecodeProbeStatus {
             state,
             reason,
@@ -175,12 +232,12 @@ mod tests {
 
     #[tokio::test]
     async fn decode_probe_binding_publishes_late_identity_and_failure_reason() {
-        let missing = DecodeProbeBinding::discovering();
-        missing.complete(Err(DecodePlanFallbackReason::Deadline));
-        assert!(missing.identity().is_none());
+        let (missing, discoverer) = DecodeProbeBinding::discovering();
+        discoverer.complete(Err(DecodePlanFallbackReason::Deadline));
+        assert!(missing.settled().await.is_none());
         assert_eq!(missing.status().reason, Some("deadline"));
 
-        let slot = DecodeProbeBinding::discovering();
+        let (slot, discoverer) = DecodeProbeBinding::discovering();
         let system = SystemInfo {
             decode_probe_identity: slot.clone(),
             ..SystemInfo::default()
@@ -201,7 +258,22 @@ mod tests {
             .await
             .expect("fixture identity");
         let digest = identity.build_digest().to_owned();
-        slot.complete(Ok(identity));
+        let waiting = tokio::spawn({
+            let binding = slot.clone();
+            async move {
+                binding
+                    .settled()
+                    .await
+                    .map(|identity| identity.build_digest().to_owned())
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "discovering is not missing");
+        discoverer.complete(Ok(identity));
+        assert_eq!(
+            waiting.await.expect("planning waiter").as_deref(),
+            Some(digest.as_str())
+        );
 
         let planner_binding = system
             .decode_probe_identity
@@ -211,5 +283,23 @@ mod tests {
         let ready = serde_json::to_value(&system).expect("serialize system information");
         assert_eq!(ready["decode_probe_identity"]["state"], "bound");
         assert_eq!(ready["ffprobe_build_digest"], digest);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_discovery_releases_its_waiters() {
+        assert!(DecodeProbeBinding::default().settled().await.is_none());
+
+        let (binding, discoverer) = DecodeProbeBinding::discovering();
+        let discovery = tokio::spawn(async move {
+            let _discoverer = discoverer;
+            tokio::task::yield_now().await;
+            panic!("discovery failed");
+        });
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(5), binding.settled())
+            .await
+            .expect("a panicked discovery settles its binding");
+        assert!(settled.is_none());
+        assert!(discovery.await.expect_err("panicked").is_panic());
+        assert_eq!(binding.status().reason, Some("cancelled"));
     }
 }

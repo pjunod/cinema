@@ -180,12 +180,15 @@ impl TranscodeManager {
             .handle
             .try_clone()
             .map_err(|error| error.to_string())?;
+        let decode_probe = tokio::time::timeout_at(deadline, self.decode_probe_identity.settled())
+            .await
+            .map_err(|_| PREVIEW_DEADLINE_ELAPSED.to_owned())?;
         let probe = self.probe_vod_source_with_budget(
             file,
             Arc::new(handle),
             deadline.saturating_duration_since(Instant::now()),
             true,
-            self.decode_probe_identity.identity(),
+            decode_probe,
         );
         let probe = wait_for_preview(deadline, Arc::clone(&permit), async move {
             let probe = probe

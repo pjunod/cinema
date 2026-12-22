@@ -40,17 +40,10 @@ async fn macos_startup_publishes_ffprobe_identity_after_discovery_finishes() {
     assert_eq!(binding.status().reason, Some("discovering"));
 
     finish.send(()).expect("discovery is still running");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while binding.identity().is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("late identity published");
-    assert_eq!(
-        binding.identity().expect("bound identity").build_digest(),
-        digest
-    );
+    let identity = tokio::time::timeout(Duration::from_secs(5), binding.settled())
+        .await
+        .expect("late identity published");
+    assert_eq!(identity.expect("bound identity").build_digest(), digest);
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

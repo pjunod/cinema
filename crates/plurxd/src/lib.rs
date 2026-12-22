@@ -1848,19 +1848,17 @@ async fn start_decode_probe_discovery(
         > + Send
         + 'static,
 ) -> DecodeProbeBinding {
-    let binding = DecodeProbeBinding::discovering();
-    let discover = {
-        let binding = binding.clone();
-        async move {
-            let result = discovery.await.map_err(|error| {
-                tracing::warn!(%error, "FFprobe identity is unavailable");
-                error.fallback_reason()
-            });
-            binding.complete(result);
-        }
+    let (binding, discoverer) = DecodeProbeBinding::discovering();
+    let discover = async move {
+        let result = discovery.await.map_err(|error| {
+            tracing::warn!(%error, "FFprobe identity is unavailable");
+            error.fallback_reason()
+        });
+        discoverer.complete(result);
     };
     // macOS must compile the packaged parser. Allow the same discovery to
     // finish after startup while the other platforms keep boot-time binding.
+    // Playback planning waits for it to settle; startup and health do not.
     if cfg!(target_os = "macos") {
         tokio::spawn(discover);
     } else {

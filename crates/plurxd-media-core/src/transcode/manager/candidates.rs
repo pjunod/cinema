@@ -1881,7 +1881,10 @@ impl TranscodeManager {
         {
             return Some(facts);
         }
-        let Some(probe) = self.decode_probe_identity.identity() else {
+        let Some(probe) = tokio::time::timeout_at(deadline, self.decode_probe_identity.settled())
+            .await
+            .ok()?
+        else {
             return Some(facts);
         };
         // Reopen against the already held object version and scanner identity;

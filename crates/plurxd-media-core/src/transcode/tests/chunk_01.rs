@@ -516,6 +516,45 @@ async fn normalized_vod_plan_without_bound_probe_matches_the_catalog_plan() {
         .await
         .expect("a probe fallback keeps the normalized rendition producible");
     assert_eq!(fallback, catalog);
+
+    // While discovery is still running the node does not yet know which plan it
+    // will key renditions by, so a start waits instead of planning unbound.
+    let (binding, discoverer) = crate::system_info::DecodeProbeBinding::discovering();
+    let manager = manager.with_decode_probe_binding(binding);
+    let held = Arc::new(std::fs::File::open(placeholder_source()).expect("open held source"));
+    // Background planning holds the shared producer lane while it waits, so a
+    // cancelled job leaves at once.
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let abandoned = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.resolve_held_movie_plan(
+            &file,
+            &options,
+            Encoder::Software,
+            BoundPlanCaller::Pretranscode
+                .decode_fact_source(Arc::clone(&held), Arc::new(tokio::sync::Semaphore::new(1))),
+            Instant::now() + Duration::from_secs(60),
+            Some(&cancelled),
+        ),
+    )
+    .await
+    .expect("a cancelled job does not wait for discovery");
+    assert_eq!(abandoned.expect("catalog plan"), catalog);
+
+    let start = manager.resolve_vod_movie_plan(&file, &options, Encoder::Software, held);
+    tokio::pin!(start);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut start)
+            .await
+            .is_err(),
+        "a start planned before FFprobe discovery settled"
+    );
+    discoverer.complete(Err(
+        crate::decode_facts::DecodePlanFallbackReason::ProbeFailed,
+    ));
+    let settled = start.await.expect("a settled failure plans from the catalog");
+    assert_eq!(settled, catalog);
 }
 
 #[cfg(unix)]

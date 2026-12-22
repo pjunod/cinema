@@ -4279,7 +4279,7 @@ impl TranscodeManager {
         .map_err(|error| {
             start_infrastructure_error(format!("reading the stored source probe: {error}"))
         })?;
-        let decode_probe = self.decode_probe_identity.identity();
+        let decode_probe = self.decode_probe_identity.settled().await;
         let needs_legacy_reporter = source_evidence.is_none() && decode_probe.is_none();
         let legacy_clock_reporter = if needs_legacy_reporter {
             Some(
@@ -5325,7 +5325,7 @@ impl TranscodeManager {
         let generation = uuid::Uuid::new_v4().to_string();
         let _held_probe = hold_split_held_probe(split_held_probe_key(
             file.id,
-            self.decode_probe_identity.identity(),
+            self.decode_probe_identity.settled().await,
         ));
         let mut requests = Vec::with_capacity(file.audio_streams.len());
         let copy_index = encoded.then(|| req.encoded_copy_index(file)).flatten();
