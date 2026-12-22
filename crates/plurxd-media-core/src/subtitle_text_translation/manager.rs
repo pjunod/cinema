@@ -109,6 +109,19 @@ async fn current_source(
     }
     Ok(())
 }
+/// Whether this server would translate a job as the server that queued it
+/// would have. The model digest and the adapter contract fix what a translation
+/// says. The engine digest covers the whole server executable, so it differs
+/// after every upgrade; it is provenance and does not decide.
+fn same_recipe(bundle: &str, model: &str, adapter: &str) -> Result<(), StoreError> {
+    if bundle != model {
+        return Err(failure("model_changed"));
+    }
+    if adapter != ADAPTER_CONTRACT {
+        return Err(failure("engine_changed"));
+    }
+    Ok(())
+}
 async fn execute(
     state: &TextWorker<'_>,
     job_id: &str,
@@ -253,21 +266,11 @@ async fn execute(
                     .await
                     .map_err(|why| failure(safe_reason(&why)))?,
             );
-            if bundle.bundle_digest != *model_sha256 {
-                return Err(failure("model_changed"));
-            }
+            same_recipe(&bundle.bundle_digest, model_sha256, adapter_contract)?;
             let bundle_identity = bundle.identity();
             let engine = super::engine_identity()
                 .await
                 .map_err(|why| failure(safe_reason(&why)))?;
-            // The model digest and the adapter contract fix what a translation
-            // says. The engine digest covers the whole server executable, so it
-            // differs after every upgrade; it is provenance, and a job queued by
-            // an older build goes on under this one, which its own self-test has
-            // just been found to accept.
-            if adapter_contract != ADAPTER_CONTRACT {
-                return Err(failure("engine_changed"));
-            }
             let mut translated = std::collections::BTreeMap::new();
             for saved in state
                 .local
@@ -492,39 +495,36 @@ pub async fn worker_pass(
     shutdown: &CancellationToken,
 ) -> Result<bool, StoreError> {
     let authority = std::sync::Arc::clone(&state.local.authority);
-    let candidates = state
-        .local
-        .store
-        .job_candidates(CandidateQuery {
+    let candidates = |kinds| {
+        state.local.store.job_candidates(CandidateQuery {
             node_id: state.local.node_id.to_owned(),
-            kinds: vec![
-                JobKind::SubtitleTextModelOperation,
-                JobKind::SubtitleTextTranslate,
-                JobKind::SubtitleTextTranslateArtifact,
-            ],
+            kinds,
             after: None,
             now_ms: crate::clock::clock_ms(),
             limit: 16,
             admissible_only: false,
         })
-        .await?;
-    let mut verified = None;
-    for candidate in candidates.jobs {
+    };
+    // Model work goes first and has its own listing: translations wait for the
+    // model to be verified, so a long queue of them must not hide that job.
+    let mut jobs = candidates(vec![JobKind::SubtitleTextModelOperation])
+        .await?
+        .jobs;
+    let translations = candidates(vec![
+        JobKind::SubtitleTextTranslate,
+        JobKind::SubtitleTextTranslateArtifact,
+    ])
+    .await?
+    .jobs;
+    // After a restart the model is verified again before it may be used. Until
+    // then translations wait; claiming one would only fail it.
+    if !translations.is_empty() && super::verified(state).await? {
+        jobs.extend(translations);
+    }
+    for candidate in jobs {
         let source = candidate.supported_payload()?;
         if shutdown.is_cancelled() || !authority.may_execute_job(source.kind()).await {
             continue;
-        }
-        // After a restart the model is verified again before it may be used.
-        // Until then a translation waits; claiming it would only fail it.
-        if source.kind() != JobKind::SubtitleTextModelOperation {
-            let ready = match verified {
-                Some(ready) => ready,
-                None => super::verified(state).await?,
-            };
-            verified = Some(ready);
-            if !ready {
-                continue;
-            }
         }
         let file_id = match &source {
             JobPayload::SubtitleTextTranslate { file_id, .. }
@@ -704,6 +704,21 @@ pub(crate) fn safe_reason(message: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_model_and_adapter_decide_whether_an_older_servers_job_goes_on() {
+        assert!(same_recipe("model", "model", ADAPTER_CONTRACT).is_ok());
+        let reason =
+            |result: Result<(), StoreError>| safe_reason(&result.expect_err("refused").to_string());
+        assert_eq!(
+            reason(same_recipe("model", "other", ADAPTER_CONTRACT)),
+            "model_changed"
+        );
+        assert_eq!(
+            reason(same_recipe("model", "model", "candle-marian-0.12-v1")),
+            "engine_changed"
+        );
+    }
 
     /// A background producer holds the node's one heavy turn. The single
     /// try a background text translation makes loses to it; a translation a

@@ -2227,6 +2227,12 @@ async fn a_text_translation_waits_for_the_model_to_be_verified_after_a_restart()
     // Once verified it is claimed. This fixture has no subtitle to read.
     assert!(pass("verified").await);
     assert_eq!(job_state().await, JobState::Failed);
+    let job = f.state.store.background_job(&id).await.expect("read job");
+    let reason = job.expect("job").last_error_code;
+    assert!(
+        reason.starts_with("subtitle_") || reason.starts_with("source_"),
+        "{reason}"
+    );
 }
 
 #[tokio::test]

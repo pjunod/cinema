@@ -208,14 +208,22 @@ tokio::task_local! {
 }
 
 /// Whether this process has verified the text model it would translate with.
+/// Reads file metadata and the receipt only, so a waiting job can ask on every
+/// pass; the bundle is hashed when a job runs.
 pub(crate) async fn verified(
     state: &TextWorker<'_>,
 ) -> Result<bool, plurx_core::error::StoreError> {
-    Ok(workers(state)
-        .await
-        .map_err(|_| plurx_core::error::StoreError::Task("model_unverified".into()))?
-        .iter()
-        .any(|worker| worker["status"] == "verified"))
+    #[cfg(any(test, feature = "test-support"))]
+    if let Ok(observations) = TEST_WORKER_OBSERVATIONS.try_with(Clone::clone) {
+        return Ok(observations.iter().any(|w| w["status"] == "verified"));
+    }
+    let (status, _) = crate::subtitle_models::self_install::text_status(
+        state.local.store.as_ref(),
+        state.local.models,
+        state.local.node_id,
+    )
+    .await?;
+    Ok(status == "verified")
 }
 
 pub async fn workers(state: &TextWorker<'_>) -> Result<Vec<Value>, ApiError> {
