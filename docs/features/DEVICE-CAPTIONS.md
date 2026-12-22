@@ -39,20 +39,29 @@ server AI subtitles remain available as before.
 
 A language model is a system download. It starts only when the viewer chooses
 device captions (or presses the Developer button), and the entry says so first.
+Changing soundtracks never starts one: captions stop and say why.
+
+What captions report (download progress and failure, server busy, thermal
+pause, stopping) appears on the player's notice banner. A window that keeps
+failing is retried after 1, 2 and 4 seconds, then captions turn off.
+
+No speech permission is declared or requested: the SDK ties the usage string to
+`SFSpeechRecognizer.requestAuthorization`, which this client does not use.
 
 ## Limits
 
 - Spoken language only. There is no translation; use server AI subtitles.
 - One language per soundtrack, from its language tag. With no tag the viewer
-  chooses; nothing is detected. Mixed-language films are a weak case.
+  chooses from the recognizer's supported languages; nothing is detected. Mixed-language films are a weak case.
 - Finite playback of this account's own library files. No Live TV, shared
   libraries or offline downloads.
 - Like other app-drawn captions, they are not carried into Picture in Picture
   or AirPlay video.
 - Each window is recognized on its own, so a word at a window edge can be lost
   or cut.
-- The server spends one CPU thread per window (foreground helper admission) and
-  about 32 KB/s of traffic while captions are on.
+- The server spends one CPU thread per window (foreground helper admission),
+  decodes one window at a time for each viewer and file, stops when the client
+  goes away, and sends about 32 KB/s while captions are on.
 
 ## Settings → Developer → On-device captions
 
@@ -73,5 +82,6 @@ Run on an iPhone, an iPad and an Apple TV before claiming anything:
 6. Battery and thermal state over a full film.
 7. Which compute unit runs the recognizer (Instruments). No "Neural Engine"
    claim before that.
-8. Whether any speech permission prompt appears.
+8. That the recognizer runs with no speech permission declared, and that the
+   lingering model retention avoids a reload for each window.
 9. Server cost of the audio window on the slowest node and over a remote link.
