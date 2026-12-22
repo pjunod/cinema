@@ -27,7 +27,8 @@ TARGET = "aarch64-apple-darwin"
 FAKE_CARGO = """#!/bin/sh
 set -eu
 printf '%s\\n' "$@" > "$RECORD/arguments"
-printf '%s\\n' "${SDKROOT:-}" > "$RECORD/sdkroot"
+printf '%s\\n' "$CC_aarch64_apple_darwin" "$CXX_aarch64_apple_darwin" \\
+    "$AR_aarch64_apple_darwin" "${SDKROOT:-}" >> "$RECORD/tools"
 "$CC_aarch64_apple_darwin" -O0 -c input.c -o "$RECORD/object.o"
 "$CXX_aarch64_apple_darwin" -c input.cc -o "$RECORD/object2.o"
 "$AR_aarch64_apple_darwin" cq "$RECORD/libnative.a" "$RECORD/object.o"
@@ -50,7 +51,7 @@ def selection(arguments: list[str]) -> tuple[set[str], set[str]]:
 
 
 class MacosCrossCheckTests(unittest.TestCase):
-    def run_script(self, *, target_installed: bool = True, status: int = 0):
+    def run_script(self, *, target_installed: bool = True, status: int = 0, runs: int = 1):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -62,10 +63,10 @@ class MacosCrossCheckTests(unittest.TestCase):
         (root / "cargo").write_text(FAKE_CARGO)
         for name in ("rustc", "cargo"):
             (root / name).chmod(0o755)
-        environment = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TMPDIR": str(root),
+        environment = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "CARGO_TARGET_DIR": str(root / "target"),
                        "RECORD": str(root), "CARGO": str(root / "cargo"), "CARGO_STATUS": str(status)}
-        result = subprocess.run([str(SCRIPT)], env=environment, capture_output=True, text=True, timeout=60)
-        self.assertEqual(list(root.glob("plurx-macos-cross.*")), [], "scratch directory left behind")
+        for _ in range(runs):
+            result = subprocess.run([str(SCRIPT)], env=environment, capture_output=True, text=True, timeout=60)
         return root, result
 
     def test_every_rust_pull_request_type_checks_the_macos_binaries(self):
@@ -109,7 +110,16 @@ class MacosCrossCheckTests(unittest.TestCase):
         for name in ("object.o", "object2.o", "libnative.a"):
             self.assertTrue((root / name).is_file(), name)
         if os.uname().sysname != "Darwin":
-            self.assertIn("plurx-macos-cross.", (root / "sdkroot").read_text())
+            self.assertIn("macos-cross-stub/sdk", (root / "tools").read_text())
+
+    def test_a_second_run_leaves_the_cargo_cache_warm(self):
+        # cc emits rerun-if-env-changed for each of these, so a value that
+        # differs between runs rebuilds every C-backed crate and its dependents.
+        root, result = self.run_script(runs=2)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tools = (root / "tools").read_text().splitlines()
+        self.assertEqual(len(tools), 8)
+        self.assertEqual(tools[:4], tools[4:])
 
     def test_a_compile_error_or_a_missing_target_fails(self):
         _, result = self.run_script(status=101)

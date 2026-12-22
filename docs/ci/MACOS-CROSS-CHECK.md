@@ -26,7 +26,9 @@ wants an Apple C compiler is the build scripts of vendored C libraries
 (SQLite, ring, LZ4, Oniguruma, wasmtime). A check never reads the objects they
 produce, so the script gives the `aarch64-apple-darwin` C compiler and
 archiver a stub that creates empty files. The host's own build scripts and
-proc macros keep the real compiler. No Apple SDK is needed or stored.
+proc macros keep the real compiler. No Apple SDK is needed or stored. The stub
+lives at a fixed path in the target directory, because Cargo reruns those build
+scripts whenever the compiler's path changes.
 
 The packages, `--bins` and `plurxd/cluster` are those of the `macos_build` job
 in `.github/workflows/github-release.yml`.
@@ -39,6 +41,8 @@ added to the release has to be added here.
 - Tests: `#[cfg(test)]` code is not checked for macOS.
 - The dev profile is used, to share host artifacts with Clippy, so code behind
   `cfg(not(debug_assertions))` is not checked.
+- `effort-ci.yml` and `ci.yml` do not run it, so an effort's task branches
+  learn of a macOS break at the effort's pull request into `main`.
 - `plurx-tray` is not included. The macOS release does not build it; the macOS
   tray is the Swift package under `clients/server-tray/macos`.
 
