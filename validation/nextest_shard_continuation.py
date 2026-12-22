@@ -190,7 +190,7 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # rust-units.yml re-reviewed for the Plex source connector: one more receipt publish
 # step, for the new plurx-plex crate, copied from its siblings; no select, archive,
 # shard, verdict or merge-base step changes. Its pin is re-taken over main's bytes
-# (through #2682's archive-digest steps) plus that step.
+# (through #2779's light-class runners) plus that step.
 # rust_units.py re-reviewed for package-scoped development checks: only a
 # workspace-scope dispatch can supply merge evidence. The lane's archive,
 # shard, verdict and merge-base commands and the continuation schema are unchanged.
@@ -256,11 +256,16 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # the Clippy gate; no unit select, build, shard, verdict or report command, filter, image or
 # bound changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': '8d153bbc8c8121eebacb1ca64bc254e69c04ea058619f873aa4fa4cfa01a4d4e',
+ # main-fast-lane.yml and rust-units.yml re-reviewed for the light class: their container
+ # jobs that ran on `general` (preflight, paperwork, scope, structure, web_compile, the
+ # promotion gate; rust-units select, verdict and gate) run on ci-fleet-plurx-light-v1, whose
+ # VM has no swap, so --memory-swap goes and --memory/--cpus shrink. Every compile and test
+ # command, filter, image, needs edge and shard step is unchanged.
+ '.github/workflows/main-fast-lane.yml': '50074e4bce297d6b5f9dee8b03d8dc6c7d2f3050e3af606beaee48352f0eefdc',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
- '.github/workflows/rust-units.yml': '6a7b317f7c0af498875a6fa262f125c3c2b6304c52298768390fd5ed51d0cdb0',
+ '.github/workflows/rust-units.yml': 'd53091252a6390392865a7e51065b3d1ef8b250035c99acdc61eb475892acc98',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',

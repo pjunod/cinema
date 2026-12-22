@@ -410,6 +410,7 @@ class PiSetupTests(unittest.TestCase):
                  patch.object(setup, 'run', side_effect=command), \
                  patch.object(setup, 'load_script', return_value=contract), \
                  patch.object(setup, 'finish_transaction'), \
+                 patch.object(setup.platform, 'node', return_value='pi-fixture.lan'), \
                  patch.object(setup, 'wait_ready') as ready, contextlib.redirect_stdout(io.StringIO()):
                 setup.install(args, None)
             ready.assert_called_once_with('http://127.0.0.1:32400', 18135.0)
