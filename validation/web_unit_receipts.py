@@ -23,7 +23,9 @@ from validation.python_unit_receipts import IntegrityError, atomic_json, bounded
 
 WORKFLOW = '.github/workflows/main-fast-lane.yml'
 JOB = 'fast web syntax gate'
-RUNS_ON = ['self-hosted', 'Linux', 'X64', 'lab', 'general']
+# The origin job's runs_on as Forgejo's jobs API reports it: web_compile runs on the
+# ci-fleet-plurx-light-v1 Firecracker class (a one-job VM), not the static `general` runners.
+RUNS_ON = ['ci-fleet-plurx-light-v1']
 COMMANDS = {
     'jsconfig-generated': ['node', 'tests/web/jsconfig-generated.test.js'],
     'player-typedef': ['node', 'tests/web/player-typedef.test.js'],
@@ -34,7 +36,9 @@ WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa872
 # Reviewed Main ff74993e3 requested-lane producer, waiting on the structural
 # gate instead of preflight; its steps are unchanged. The full shared-workflow
 # and original-execution checks still bind receipt reuse.
-CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b387942'
+# Then moved to the ci-fleet-plurx-light-v1 class: its container drops --memory-swap
+# and declares --memory 4g --cpus 3; runs-on and options only, steps unchanged.
+CURRENT_JOB_SHA256 = '7caf40b1e006a93814ef69f046ecbb2ad501b3016b8e47ca0f0fe43a2a28acc4'
 # The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
 # PR #2145 adds Rust tests to the separate cluster-wal-check recipe.
 # PR #2179 changes only the android and android-release recipes.
@@ -69,9 +73,11 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # web-unit-check.
 # The standalone default build chooses the daemon variant in the docker and
 # docker-up recipes; no web command changes.
+# The root layout cleanup moves the isolated Cargo workspaces from spikes/ to
+# tests/workspaces/ (manifest paths and comments only); no web command changes.
 # Season air dates add tests/web/season-air-dates.test.js to web-unit-check, and
 # the slow-apply stage tests join cluster-wal-check.
-MAKEFILE_SHA256 = 'f3b0dceb1c2ab1fd4b52a92eb9c84d7f4e8729c3743f0f602bbdce731978b6c3'
+MAKEFILE_SHA256 = 'b2a39b9c00dd22674df49cfb50864cdb0b5c85cb4b35ea3ce17e3c41cc096547'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
