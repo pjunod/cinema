@@ -36,7 +36,10 @@ WHERE old.request_id = json_extract((SELECT original FROM input), '$.request_id'
     AND size = json_extract((SELECT replacement FROM input), '$.source_size')
     AND mtime = json_extract((SELECT replacement FROM input), '$.source_mtime'))
   AND NOT EXISTS (SELECT 1 FROM background_job_waiters viewer
-    WHERE viewer.request_scope = 'playback-analysis' AND viewer.job_id = old.request_id
+    WHERE viewer.request_scope = 'playback-analysis'
+      -- Submission moves a request's viewers onto its build.
+      AND viewer.job_id IN (old.request_id, (SELECT waiter.job_id FROM background_job_waiters waiter
+        WHERE waiter.request_scope = 'analysis' AND waiter.request_id = old.request_id))
       AND viewer.state = 'pending' AND viewer.deadline_ms > (SELECT now_ms FROM input))
   AND NOT EXISTS (SELECT 1 FROM analysis_requests current
     WHERE current.request_id <> old.request_id AND current.file_id = old.file_id
@@ -72,7 +75,10 @@ WHERE old.request_id = json_extract((SELECT original FROM input), '$.request_id'
     AND size = json_extract((SELECT replacement FROM input), '$.source_size')
     AND mtime = json_extract((SELECT replacement FROM input), '$.source_mtime'))
   AND NOT EXISTS (SELECT 1 FROM background_job_waiters viewer
-    WHERE viewer.request_scope = 'playback-analysis' AND viewer.job_id = old.request_id
+    WHERE viewer.request_scope = 'playback-analysis'
+      -- Submission moves a request's viewers onto its build.
+      AND viewer.job_id IN (old.request_id, (SELECT waiter.job_id FROM background_job_waiters waiter
+        WHERE waiter.request_scope = 'analysis' AND waiter.request_id = old.request_id))
       AND viewer.state = 'pending' AND viewer.deadline_ms > (SELECT now_ms FROM input))
   AND EXISTS (SELECT 1 FROM analysis_requests current
     WHERE current.request_id <> old.request_id AND current.file_id = old.file_id
@@ -92,7 +98,7 @@ SET phase = 'canceled', phase_updated_at_ms = (SELECT now_ms FROM input),
     terminal_code = 'request_reconciled'
 WHERE request_id = json_extract((SELECT original FROM input), '$.request_id')
   AND claim_epoch = json_extract((SELECT original FROM input), '$.fence')
-  AND phase = 'staged'
+  AND COALESCE(terminal_code, '') = ''
   AND EXISTS (SELECT 1 FROM analysis_requests old
     WHERE old.request_id = analysis_attempts.request_id AND old.state = 'cancelled'
       AND old.last_error_code = 'request_reconciled'

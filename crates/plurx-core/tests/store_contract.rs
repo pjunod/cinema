@@ -27013,8 +27013,9 @@ async fn read_lease_job(
 
 /// An engine change also strands a request whose build is already queued: the
 /// build's digest covers the retired engine, so no worker takes it. The
-/// request moves to the live engine and the build goes with it, unless a
-/// worker owns the build or another request still waits on it.
+/// request moves to the live engine and the build goes with it, unless another
+/// request still waits on it. A build a worker owns and a viewer who is still
+/// waiting both hold the request where it is.
 #[tokio::test]
 async fn an_unclaimed_build_of_a_retired_engine_is_replaced() {
     for_each_backend(|store, backend| async move {
@@ -27023,8 +27024,9 @@ async fn an_unclaimed_build_of_a_retired_engine_is_replaced() {
             engines: [("build-node".to_owned(), live.clone())].into(),
             members: Some(["build-node".to_owned(), "build-peer".to_owned()].into()),
         };
-        // (name, targets sharing one build, forced, a worker owns the build)
-        for (name, targets, forced, owned) in [
+        // (name, targets sharing one build, forced, something holds the request)
+        for (name, targets, forced, held) in [
+            ("watched", &["build-node"][..], false, true),
             ("waiting", &["build-node"][..], false, false),
             ("forced", &["build-node"][..], true, false),
             ("shared", &["build-node", "build-peer"][..], false, false),
@@ -27099,7 +27101,32 @@ async fn an_unclaimed_build_of_a_retired_engine_is_replaced() {
                     "{backend}: {name}"
                 );
             }
-            if owned {
+            if name == "watched" {
+                // The viewer joins the submitted request, so it waits on the
+                // build and not on the request.
+                assert!(
+                    store
+                        .join_analysis_viewer(
+                            plurx_core::store::background_jobs::AnalysisViewerInterest {
+                                analysis_request_id: "watched-build-node".to_owned(),
+                                requested_generation: format!("watched-{}", &retired[..8]),
+                                pipeline_version: retired.clone(),
+                                video_identity: String::new(),
+                                target_node_id: "build-node".to_owned(),
+                                principal:
+                                    plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
+                                        user_id: 1,
+                                    },
+                                playback_id: "watched-playback".to_owned(),
+                                now_ms: 12,
+                            },
+                        )
+                        .await
+                        .unwrap_or_else(|error| panic!("{backend}: join viewer: {error}")),
+                    "{backend}"
+                );
+            }
+            if name == "running" {
                 store
                     .fixture_claim_cluster_fragment_index("build-node", &[], 11, 1_011)
                     .await
@@ -27124,7 +27151,7 @@ async fn an_unclaimed_build_of_a_retired_engine_is_replaced() {
                 .reconcile_analysis_request(&old, &successor, 20)
                 .await
                 .unwrap_or_else(|error| panic!("{backend}: reconcile {name}: {error}"));
-            assert_eq!(replaced, !owned, "{backend}: {name}");
+            assert_eq!(replaced, !held, "{backend}: {name}");
             assert!(
                 !store
                     .reconcile_analysis_request(&old, &successor, 21)
@@ -27142,7 +27169,7 @@ async fn an_unclaimed_build_of_a_retired_engine_is_replaced() {
                         .map(|row| (row.state, row.force_rebuild))
                 }
             };
-            let expected = if owned { "submitted" } else { "cancelled" };
+            let expected = if held { "submitted" } else { "cancelled" };
             assert_eq!(
                 state(format!("{name}-build-node")).await,
                 Some((expected.to_owned(), forced)),
@@ -27150,7 +27177,7 @@ async fn an_unclaimed_build_of_a_retired_engine_is_replaced() {
             );
             assert_eq!(
                 state(format!("{name}-successor")).await,
-                (!owned).then(|| ("queued".to_owned(), forced)),
+                (!held).then(|| ("queued".to_owned(), forced)),
                 "{backend}: {name}"
             );
             let build = store
@@ -27168,12 +27195,35 @@ async fn an_unclaimed_build_of_a_retired_engine_is_replaced() {
                     );
                 }
                 "running" => assert_eq!(build.as_deref(), Some("running"), "{backend}"),
+                "watched" => {
+                    assert_eq!(build.as_deref(), Some("queued"), "{backend}");
+                    let expired = 10_000_000;
+                    assert!(
+                        store
+                            .reconcile_analysis_request(&old, &successor, expired)
+                            .await
+                            .unwrap_or_else(|error| panic!("{backend}: expired viewer: {error}")),
+                        "{backend}: a viewer holds the request only until its deadline"
+                    );
+                }
                 _ => assert!(
                     !matches!(build.as_deref(), Some("queued" | "running")),
                     "{backend}: {name} build {build:?}"
                 ),
             }
             if name == "waiting" {
+                let attempts = store
+                    .analysis_attempts("waiting-build-node", 10)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: attempts: {error}"));
+                assert_eq!(
+                    attempts
+                        .iter()
+                        .map(|attempt| (attempt.phase.as_str(), attempt.terminal_code.as_str()))
+                        .collect::<Vec<_>>(),
+                    [("canceled", "request_reconciled")],
+                    "{backend}"
+                );
                 // Rolling the engine back can queue the file again.
                 let again = store
                     .enqueue_analysis_request(&request(

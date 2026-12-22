@@ -192,7 +192,16 @@ pub async fn candidate_in(
         return Ok(row);
     };
     // Its build is a worker's to run while some engine still yields it.
-    if submitted && engines.values().any(|live| live == &old.pipeline_version) {
+    // The write checks the build again; this keeps a preview from offering a
+    // row it would refuse.
+    if submitted
+        && (engines.values().any(|live| live == &old.pipeline_version)
+            || ctx
+                .store
+                .cluster_fragment_index_job(&old.result_cache_key, &old.target_node_id)
+                .await?
+                .is_none_or(|build| build.state != "queued"))
+    {
         row.reason = "worker_owned";
         return Ok(row);
     }
@@ -288,7 +297,7 @@ static RETIRED_SUBTITLE_SOURCES: std::sync::atomic::AtomicU64 =
 
 pub fn prometheus() -> String {
     format!(
-        "# HELP plurx_analysis_reconciled_total Pre-worker analysis requests the fragment-index worker replaced onto a live engine, by reason.\n\
+        "# HELP plurx_analysis_reconciled_total Queued or unclaimed fragment-index requests replaced onto a live engine, by reason.\n\
          # TYPE plurx_analysis_reconciled_total counter\n\
          plurx_analysis_reconciled_total{{reason=\"{RETIRED_ENGINE_REASON}\"}} {}\n\
          plurx_analysis_reconciled_total{{reason=\"{ABSENT_TARGET_REASON}\"}} {}\n\
@@ -336,8 +345,9 @@ pub struct ReconcileReport {
 /// attempt sweep never retires it, and it counts against the active cap.
 ///
 /// Which rows: exactly the ones [`LiveAnalysisEngines`] calls stranded, the
-/// rule the queue health's `incompatible` and the enqueue caps also use, so
-/// the pass and the metric agree. A row some live worker can still claim
+/// rule the queue health's `incompatible` and the enqueue caps also use. The
+/// health counts only pre-worker rows; the pass and the caps also cover a
+/// submitted row whose build is unclaimed. A row some live worker can still claim
 /// (its own target, or another idle member through the claim's cross-node
 /// arm) is left alone. Of the stranded rows: a target that reports, fresh, a
 /// different engine gets the row replaced onto that engine; a target absent

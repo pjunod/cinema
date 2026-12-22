@@ -2183,17 +2183,15 @@ impl LiveAnalysisEngines {
 /// `analysis_requests` row. `live` is the placeholder bound to the JSON array
 /// of [`LiveAnalysisEngines::digests`], or NULL when the inventory is
 /// unknown — then nothing is stranded, every row counts as before.
+/// The build check is last: it reads every pending waiter, and an enqueue runs
+/// this over the whole active queue, so only a row whose engine is gone pays.
 pub(crate) fn analysis_request_stranded_sql(live: &str) -> String {
     let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
     let subtitle = subtitle_source_pipeline_version("");
     format!(
         "({live} IS NOT NULL \
           AND ((state = 'queued' AND COALESCE(result_cache_key, '') = '') \
-            OR (state = 'submitted' AND component = 'fragment_index' AND request_id IN \
-              (SELECT waiter.request_id FROM background_job_waiters waiter \
-                JOIN background_jobs build ON build.id = waiter.job_id \
-                WHERE waiter.request_scope = 'analysis' AND waiter.state = 'pending' \
-                  AND build.state = 'queued'))) \
+            OR (state = 'submitted' AND component = 'fragment_index')) \
           AND ((component = 'fragment_index' \
               AND pipeline_version NOT GLOB '{coordinator}*' \
               AND (pipeline_version NOT IN (SELECT value FROM json_each({live})) \
@@ -2203,7 +2201,12 @@ pub(crate) fn analysis_request_stranded_sql(live: &str) -> String {
               AND request_id NOT IN \
                 (SELECT request_id FROM background_predictions WHERE state = 'pending') \
               AND pipeline_version NOT IN \
-                (SELECT '{subtitle}' || value FROM json_each({live})))))"
+                (SELECT '{subtitle}' || value FROM json_each({live})))) \
+          AND (state = 'queued' OR request_id IN \
+            (SELECT waiter.request_id FROM background_job_waiters waiter \
+              JOIN background_jobs build ON build.id = waiter.job_id \
+              WHERE waiter.request_scope = 'analysis' AND waiter.state = 'pending' \
+                AND build.state = 'queued')))"
     )
 }
 
