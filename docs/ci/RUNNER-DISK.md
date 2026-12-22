@@ -124,7 +124,7 @@ those registrations and their private rollback backups.
 #### Compile pool: `ci-nonvoter-compile-amd64`
 
 The three `rust_compile` gates and `cluster_daemon` request this pool. Their `container.options` and first-step cgroup check pin the same
-4-CPU / 20 GiB box on any carrier, including lab1, jump1, x1e, intelmac and
+4-CPU / 20 GiB box (16 GiB for the fast gate of `main-fast-lane.yml`) on any carrier, including lab1, jump1, x1e, intelmac and
 lab3 (the plurx learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
 paused; see its row in `validation/runner-fleet.toml`. Host-mode and package jobs, the receipt-pinned unit suite
 `check` (its job block digest is `validation/workspace_rust_continuation.py`

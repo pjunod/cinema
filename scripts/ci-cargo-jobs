@@ -27,9 +27,10 @@ to 4, and anything smaller one job. The default rule would give a 24 GiB contain
 and two were OOM-killed in 20 GiB on 2026-12-04 (effort E-8982542C21).
 
 ``--profile check`` is the fast and effort gates' `cargo clippy` / `cargo check`
-of the same split workspace: the archive profile's job counts, but only where the
-container's memory limit is at least ``DEDICATED_SHARE`` of the machine's memory,
-as in the leased VM that runs one job (20 GiB of 22). Some runners with the same
+of the same split workspace: the archive profile's job counts from 20 GiB, and two
+jobs from 16 GiB (``CHECK_PAIR_*``), but only where the container's memory limit is
+at least ``DEDICATED_SHARE`` of the machine's memory, as in the leased VM that runs
+one job (20 GiB of 22, 16 of 18). Some runners with the same
 label share their machine or a parent slice with other work; there the default
 rule still gives one job.
 
@@ -69,7 +70,16 @@ ARCHIVE_MAX_JOBS = 16
 ARCHIVE_SPLIT_MEMORY_GIB = 20
 ARCHIVE_SPLIT_MEMORY = ARCHIVE_SPLIT_MEMORY_GIB * 1024**3
 ARCHIVE_SPLIT_MAX_JOBS = 4
-# The leased VM's container has 20 of 22 GiB; a 20 GiB slice in a 24 GiB VM also holds its runner.
+# The fast gate's container (2026-12-21). A whole guest running the gate used 7.4 GiB
+# (p95) with one job, so two compilers, each no larger than the largest one, stay
+# under 14.8 GiB. That is a bound, not a measurement of two jobs. Six gates with four
+# jobs used 13.0 to 15.9 GiB of a 21.5 GiB guest, which leaves 16 GiB no room; three
+# jobs have no bound under 16 GiB and no measurement.
+CHECK_PAIR_MEMORY_GIB = 16
+CHECK_PAIR_MEMORY = CHECK_PAIR_MEMORY_GIB * 1024**3
+CHECK_PAIR_JOBS = 2
+# The leased VM's container has 20 of 22 GiB, or 16 of 18; a 20 GiB slice in a 24 GiB VM
+# also holds its runner.
 DEDICATED_SHARE = 0.9
 
 
@@ -131,6 +141,11 @@ def check_jobs(root: Path, meminfo: Path = Path("/proc/meminfo")) -> tuple[int, 
     if memory is None or machine is None or memory < DEDICATED_SHARE * machine:
         count, why = jobs(root)
         return count, "check profile, machine not dedicated to this container: " + why
+    if CHECK_PAIR_MEMORY <= memory < ARCHIVE_SPLIT_MEMORY:
+        cpus = cpu_limit(root)
+        count = min(cpus, CHECK_PAIR_JOBS)
+        return count, (f"check profile: {cpus} CPUs, {memory / 1024**3:.1f} GiB memory (at least "
+                       f"{CHECK_PAIR_MEMORY_GIB} GiB, so up to {CHECK_PAIR_JOBS}) -> {count} jobs")
     count, why = archive_jobs(root)
     return count, why.replace("archive profile", "check profile", 1)
 

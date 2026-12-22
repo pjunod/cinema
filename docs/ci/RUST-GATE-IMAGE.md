@@ -9,8 +9,9 @@ registry.
 
 ## What the job does now
 
-1. **Verifies its container limits** before any tool runs (20 GiB memory, no
-   swap, 4 CPUs on `0-3`, 4096 PIDs), exactly as before.
+1. **Verifies its container limits** before any tool runs: no swap, 4 CPUs on
+   `0-3`, 4096 PIDs, and 16 GiB memory for the fast gate and the image probe,
+   20 GiB for the effort and full CI lanes ([Memory](#memory)).
 2. **Runs in a pinned image**, `noirr/plurx-rust-gate@sha256:…` from the fleet
    registry. The image already holds the Ubuntu 24.04 build packages,
    FFmpeg 6, Node 22.23.4 and Rust 1.97.1 with rustfmt and clippy, so the job
@@ -23,7 +24,8 @@ registry.
    `CARGO_BUILD_JOBS`. Where the container has at least 90% of the machine's
    memory, as in a leased VM, that is up to 4 jobs in 20 GiB, the point
    measured for the unit archive build of the same split workspace
-   ([RUST-UNIT-ARCHIVE-VM.md](RUST-UNIT-ARCHIVE-VM.md)). On a runner that
+   ([RUST-UNIT-ARCHIVE-VM.md](RUST-UNIT-ARCHIVE-VM.md)), and up to 2 in the
+   fast gate's 16 GiB. On a runner that
    shares its machine or slice it stays at one job per 12 GiB, so one:
    concurrent Clippy drivers have exhausted a shared carrier's memory. A step
    after the build, failed or not, prints its jobs, peak memory (page cache
@@ -49,6 +51,30 @@ per-run apt and toolchain provisioning whether the cache is warm or cold.
 | before | lab1 guests (`-j1`) | 2.1–2.8 min | 9.2–10.7 min | 10.5–12.1 min | 22.4–25.0 min |
 | before | lab5 compile slot (`-j1`) | 2.2–2.6 min | 5.8–6.8 min | 6.6–7.9 min | 14.6–17.4 min |
 | after (historical; Forgejo registration 62, now retired) | lab1 guest `gha-lab1-plurx-heavy-02` (`-j4`, warm cache, first pull of the image) | 1.0 min | — | 6.7 min (+0.2 vendored) | 8.2 min |
+
+## Memory
+
+CI Fleet gives a VM job its container's memory plus 2 GiB, so the fast gate's
+16 GiB container asks a worker for 18 GiB. At 20 GiB it asked for 22, which a
+worker offering about 20 GiB cannot hold. "Used" below is the whole guest's
+MemTotal − MemAvailable, sampled every 0.5 s, so a shorter spike can be
+missed; "container" is the job's `memory.peak`, page cache included.
+
+| Cargo jobs | Gates | Guest used, peak | Container peak | Time |
+|---|---|---|---|---|
+| 1 | about 160 in 48 h to 2026-12-21 | 7.3 GiB p50, 7.4 p95 | not reported | about 21 min |
+| 4 (20 GiB container) | 6, 2026-12-21 and 22 | 13.0–15.9 GiB | 14.0–18.0 GiB | 11.5–12.9 min |
+
+- **Four jobs do not fit 16 GiB.** One of six guests used 15.9 GiB, page cache
+  not counted, and the container has no swap.
+- **Two jobs are bounded.** One job's guest peak covers the largest single
+  compiler plus the system, so two together stay under 2 × 7.4 = 14.8 GiB.
+  This rests on the p95 of one-job gates and assumes a compiler does not grow
+  when it runs beside another. Two jobs were not measured when this was written.
+- **Three jobs have neither** a bound under 16 GiB nor a measurement.
+
+`Report the build's memory use` prints the container peak and any OOM kill of
+every gate. An OOM kill there means that this size is wrong: go back to 20 GiB.
 
 ## Bumping the image (one command per step)
 

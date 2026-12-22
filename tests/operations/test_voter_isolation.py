@@ -243,6 +243,12 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     EFFECTIVE = {"memory.max": "21474836480", "memory.swap.max": "0",
                  "cpu.max": "400000 100000", "cpuset.cpus.effective": "0-3",
                  "pids.max": "4096"}
+    # The fast Rust gate and its image probe take a smaller container on the same pool, so that
+    # their VM fits more workers (docs/ci/RUST-GATE-IMAGE.md). Only the memory bound differs.
+    GATE_JOBS = frozenset({(".forgejo/workflows/main-fast-lane.yml", "rust_compile"),
+                           (".forgejo/workflows/rust-gate-image.yml", "probe")})
+    GATE_CAPS = {**CAPS, "--memory": "16g", "--memory-swap": "16g"}
+    GATE_EFFECTIVE = {**EFFECTIVE, "memory.max": "17179869184"}
     # The Rust unit archive job has two routes, and a repository variable picks one: the compile
     # pool with the bounds above, or a VM the AWS overflow scaler launches for that one job, with
     # its own. The job's runner label, its container, the bounds it checks and the runner pool it
@@ -343,6 +349,12 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                     for name in ("rust_units_archive", "rust_units_baseline"))
         return jobs
 
+    def caps_of(self, path, name):
+        return self.GATE_CAPS if (path, name) in self.GATE_JOBS else self.CAPS
+
+    def effective_of(self, path, name):
+        return self.GATE_EFFECTIVE if (path, name) in self.GATE_JOBS else self.EFFECTIVE
+
     def verifier(self, job, package=False):
         steps = job.split("    steps:\n", 1)[1]
         first = steps.split("\n      - ", 1)[0]
@@ -414,7 +426,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                         self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [self.COMPILE_ROUTE])
                     self.assertIn("    container:\n", header)
                     self.assert_bounded_container_options(
-                        header, daemon_identity_mounts=(path.name, name) == ("ci.yml", "cluster_daemon")
+                        header, daemon_identity_mounts=(path.name, name) == ("ci.yml", "cluster_daemon"),
+                        caps=self.caps_of(".forgejo/workflows/" + path.name, name)
                     )
                     self.verifier(block)
         self.assertEqual({name for _, name in found}, self.COMPILE_JOBS)
@@ -439,7 +452,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                         self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [expected_route])
                     if "    container:\n" in header:
                         self.assert_bounded_container_options(
-                            header, daemon_identity_mounts=(path, name) == (self.WORKFLOWS[0], "cluster_daemon")
+                            header, daemon_identity_mounts=(path, name) == (self.WORKFLOWS[0], "cluster_daemon"),
+                            caps=self.caps_of(path, name)
                         )
                     else:
                         self.assertIn(name, {"cluster_wal", "deep-validation", "mutation",
@@ -452,7 +466,17 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                                       f"        run: python3 scripts/ci-cargo-jobs{profile} >> \"$GITHUB_ENV\"\n", job)
                     elif name not in {"publish_main", "worker_control_proof"}:
                         self.assertIn('      CARGO_BUILD_JOBS: "1"\n', header)
-                scripts.append(self.verifier(job, name in {"package_smoke", "image", "platform"}))
+                script = self.verifier(job, name in {"package_smoke", "image", "platform"})
+                if (path, name) in self.GATE_JOBS:
+                    # The same check with the gate's own memory bound, and no other difference.
+                    self.assertEqual(script.count("memory.max=17179869184 "), 1)
+                    result, started = self.run_verifier(script, values=self.GATE_EFFECTIVE)
+                    self.assertEqual((result.returncode, started), (0, True), result.stderr)
+                    result, started = self.run_verifier(script)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(started)
+                    script = script.replace("memory.max=17179869184 ", "memory.max=21474836480 ")
+                scripts.append(script)
         self.assertEqual(len(scripts), 18)
         self.assertEqual(len(set(scripts)), 1, "all eighteen routes must execute the same actual cgroup checks")
 
@@ -468,7 +492,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         differing = [(a, b) for a, b in zip(home.splitlines(), job.splitlines(), strict=True) if a != b]
         self.assertEqual([a.split()[0] for a, _ in differing], ["runs-on:", "options:", "for", "want=none"])
         # Each route's checked values are its container's options, not a second set of numbers.
-        for caps, effective in ((self.CAPS, self.EFFECTIVE), (self.ARCHIVE_CAPS, self.ARCHIVE_EFFECTIVE)):
+        for caps, effective in ((self.CAPS, self.EFFECTIVE), (self.GATE_CAPS, self.GATE_EFFECTIVE),
+                                (self.ARCHIVE_CAPS, self.ARCHIVE_EFFECTIVE)):
             self.assertEqual(effective, {
                 "memory.max": str(int(caps["--memory"].removesuffix("g")) * 1024**3), "memory.swap.max": "0",
                 "cpu.max": caps["--cpus"] + "00000 100000", "cpuset.cpus.effective": caps["--cpuset-cpus"],
@@ -522,7 +547,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
             script = self.verifier(job, name in {"package_smoke", "image", "platform"})
             for relative in ("/", "/system.slice/plurx-heavy-runner.service"):
                 with self.subTest(workflow=path, job=name, cgroup=relative):
-                    result, started = self.run_verifier(script, relative=relative)
+                    result, started = self.run_verifier(script, values=self.effective_of(path, name), relative=relative)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertTrue(started)
 
@@ -533,36 +558,40 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
             script = self.verifier(job, name in {"package_smoke", "image", "platform"})
             for membership in ("1:net_cls:/\n0::/\n", "2:net_cls,net_prio:/x\n0::/\n1:name=systemd:/\n"):
                 with self.subTest(workflow=path, job=name, membership=membership):
-                    result, started = self.run_verifier(script, membership=membership)
+                    result, started = self.run_verifier(script, values=self.effective_of(path, name),
+                                                        membership=membership)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertTrue(started)
 
     def test_ignored_yaml_unlimited_swap_cpu_pid_and_missing_limits_stop_before_tools(self):
-        variants = [{**self.EFFECTIVE, name: value} for name, value in (
-            ("memory.max", "max"), ("memory.max", "17179869184"),
+        changes = [{name: value} for name, value in (
+            ("memory.max", "max"), ("memory.max", "19327352832"),
             ("memory.swap.max", "max"), ("memory.swap.max", "1"),
             ("cpu.max", "max 100000"), ("cpu.max", "800000 100000"),
             ("cpu.max", "400000 200000"), ("cpuset.cpus.effective", "0-7"),
             ("pids.max", "max"), ("pids.max", "8192"))]
         # Actual ignored-options shape: 16 GiB, extra swap and unlimited CPU.
-        variants.append({**self.EFFECTIVE, "memory.max": "17179869184",
-                         "memory.swap.max": "17179869184", "cpu.max": "max 100000"})
+        changes.append({"memory.max": "17179869184",
+                        "memory.swap.max": "17179869184", "cpu.max": "max 100000"})
         for path, name, job in self.guarded_jobs():
             script = self.verifier(job, name in {"package_smoke", "image", "platform"})
-            for values in variants:
+            effective = self.effective_of(path, name)
+            # The other size of the pool's two containers is refused as well.
+            other = (self.EFFECTIVE if effective is self.GATE_EFFECTIVE else self.GATE_EFFECTIVE)["memory.max"]
+            for values in [{**effective, **change} for change in (*changes, {"memory.max": other})]:
                 with self.subTest(workflow=path, job=name, effective=values):
                     result, started = self.run_verifier(script, values=values)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(started)
-            for missing in self.EFFECTIVE:
+            for missing in effective:
                 with self.subTest(workflow=path, job=name, missing=missing):
-                    result, started = self.run_verifier(script, missing=missing)
+                    result, started = self.run_verifier(script, values=effective, missing=missing)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(started)
             for membership in ("1:memory:/\n", "1:net_cls:/\n", "0::/\n0::/\n", "0:memory:/\n",
                                "0::relative\n", "0::/../escape\n", "0::/./escape\n"):
                 with self.subTest(workflow=path, job=name, membership=membership):
-                    result, started = self.run_verifier(script, membership=membership)
+                    result, started = self.run_verifier(script, values=effective, membership=membership)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(started)
 

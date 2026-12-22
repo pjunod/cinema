@@ -251,8 +251,11 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # `ci-cargo-jobs --profile check` and a new always() step prints the build's memory use. It is
 # the Clippy gate; no unit select, build, shard, verdict or report command, filter, image or
 # bound changes.
+# main-fast-lane.yml re-reviewed for the Rust gate's memory: rust_compile's container and its
+# bounds check go from 20 to 16 GiB. It is the Clippy gate; the unit stage's bounds, commands,
+# filters and images are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': '8d153bbc8c8121eebacb1ca64bc254e69c04ea058619f873aa4fa4cfa01a4d4e',
+ '.github/workflows/main-fast-lane.yml': 'f1d0f98e3c4b06bc23dfc3ba234c03015fab4d37c23971ff2f65f1f6837ea703',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
