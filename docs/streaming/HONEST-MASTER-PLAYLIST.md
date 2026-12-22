@@ -27,6 +27,16 @@ seems to require emitting more than one `#EXT-X-STREAM-INF`, changing
 from `0f02b7ea`; re-verify at build time by function name — this tree moves
 daily.
 
+**Design update, 2026-12-21:** `should_serve_high_tier_media_playlist` is
+gone. It answered `master.m3u8` with a bare media playlist for High-tier HDR
+without native text subtitles, on the belief that AVPlayer rejects a
+High-tier `CODECS`. No device receipt for that was found, and sessions with a
+text rendition had always declared the same `H150` string and played on Apple
+TV and iPhone. The bare playlist withheld `FRAME-RATE` and `VIDEO-RANGE`,
+which is the over-claim's opposite and just as dishonest: an Apple TV with
+Match Content on played 24 fps titles at 60 Hz. The one-variant rule and the
+rest of the paragraph above stand.
+
 **Correction to the review (three, all in your favour):**
 
 1. **The encoded-VOD path already advertises output geometry.**
