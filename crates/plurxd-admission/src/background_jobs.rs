@@ -2737,6 +2737,8 @@ impl PreparationLanes {
 pub struct PreparationPass {
     /// Ends a wait for the heavy lane. It never interrupts a claim.
     pub give_up: CancellationToken,
+    /// Whether the claim is waiting for the lane now.
+    pub waiting: Arc<std::sync::atomic::AtomicBool>,
     pub refusals: std::collections::BTreeMap<&'static str, u64>,
 }
 
@@ -2747,13 +2749,17 @@ impl PreparationPass {
 
     /// Wait for an output preparation's turn. Holds nothing while waiting.
     async fn turn<T>(&mut self, turn: impl std::future::Future<Output = Option<T>>) -> Option<T> {
+        use std::sync::atomic::Ordering::Release;
+        self.waiting.store(true, Release);
         let granted = tokio::select! {
             biased;
-            () = self.give_up.cancelled() => {
-                self.refuse("lane_wait_ended");
-                return None;
-            }
-            granted = turn => granted,
+            () = self.give_up.cancelled() => None,
+            granted = turn => Some(granted),
+        };
+        self.waiting.store(false, Release);
+        let Some(granted) = granted else {
+            self.refuse("lane_wait_ended");
+            return None;
         };
         if granted.is_none() {
             self.refuse("lane_turn_refused");
@@ -2887,16 +2893,16 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                     now_ms,
                     dispatched_at_ms: now_ms,
                 };
-                if !authority_rechecked {
-                    if !authority
-                        .may_execute_job(JobKind::EncodedOutputPrepare)
-                        .await
-                    {
-                        pass.refuse("not_authorized");
-                        return Ok(None);
-                    }
-                    authority_rechecked = true;
+                // Read again after every wait, which can outlast the authority
+                // this pass started with.
+                if !authority
+                    .may_execute_job(JobKind::EncodedOutputPrepare)
+                    .await
+                {
+                    pass.refuse("not_authorized");
+                    return Ok(None);
                 }
+                authority_rechecked = true;
                 let Some((job, deadline)) =
                     claim_with_resolution(store.as_ref(), &candidate, request).await?
                 else {
@@ -2950,13 +2956,13 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                     now_ms,
                     dispatched_at_ms: now_ms,
                 };
-                if !authority_rechecked {
-                    if !authority.may_execute_job(JobKind::CopyOutputPrepare).await {
-                        pass.refuse("not_authorized");
-                        return Ok(None);
-                    }
-                    authority_rechecked = true;
+                // Read again after every wait, which can outlast the authority
+                // this pass started with.
+                if !authority.may_execute_job(JobKind::CopyOutputPrepare).await {
+                    pass.refuse("not_authorized");
+                    return Ok(None);
                 }
+                authority_rechecked = true;
                 let Some((job, deadline)) =
                     claim_with_resolution(store.as_ref(), &candidate, request).await?
                 else {

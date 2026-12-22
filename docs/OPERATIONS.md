@@ -4943,7 +4943,7 @@ renditions, subtitle caches and live playback scratch: an absent row means
 50 GiB and zero refuses new cache writes. Per-title VOD admission still has
 its own eligibility threshold; it never grants additional physical capacity.
 
-**Turning a kind off.** Every node, on every pre-transcode loop tick, cancels
+**Turning a kind off.** Every node, once a minute, cancels
 up to 32 queued rows of each disabled kind without claiming them. Each is
 counted in `plurx_output_preparation_drained_total{kind}` and logged
 (`cancelled queued output preparation the output-preparation setting no longer admits`) with its job id. A row

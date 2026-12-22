@@ -434,6 +434,7 @@ struct BusyNode {
     jobs: Arc<crate::job_manager::JobManager>,
     transcode: Arc<crate::transcode::TranscodeManager>,
     row: String,
+    file: plurx_core::domain::MediaFile,
     _base: tempfile::TempDir,
 }
 
@@ -489,6 +490,7 @@ async fn busy_node() -> BusyNode {
         jobs,
         transcode,
         row,
+        file,
         _base: base,
     }
 }
@@ -573,4 +575,47 @@ async fn a_waiting_producer_pass_ends_on_stop_or_when_its_setting_changes() {
         drop(running);
         assert!(node.transcode.admit_fragment(1).await.is_some());
     }
+}
+
+/// The pass used to leave its last output's title published. With the next
+/// claim waiting for hours, Activity showed a finished title, and its Skip
+/// cancelled whichever viewer's row was claimed next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_pass_shows_no_finished_title_and_has_nothing_to_skip() {
+    let node = busy_node().await;
+    let running = node
+        .transcode
+        .admit_fragment(1)
+        .await
+        .expect("maintenance runs");
+    node.jobs
+        .publish_preparation(&node.file, None, "recent_demand", 0)
+        .await;
+    let pass = node.start_pass();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!pass.is_finished(), "the pass waits for the running job");
+    assert!(node.jobs.producing_now().await.is_none());
+    assert!(!node.jobs.skip_producing_title().await);
+    node.jobs.stop_producing();
+    pass.await.expect("pass");
+    drop(running);
+}
+
+/// A pass keeps the lanes it opened with. When the output switch was turned
+/// off during its previous title, its next claim must not take a disabled row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_does_not_claim_an_output_turned_off_since_it_opened() {
+    let node = busy_node().await;
+    node.store
+        .put_setting(
+            plurx_core::store::keys::VOD_OUTPUT_PREPARATION,
+            crate::vodserve::OutputPreparation::OFF,
+        )
+        .await
+        .expect("output preparation off");
+    tokio::time::timeout(Duration::from_secs(30), node.start_pass())
+        .await
+        .expect("the pass ends")
+        .expect("pass");
+    assert_eq!(node.claims().await, 0);
 }

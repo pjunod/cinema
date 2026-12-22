@@ -5547,9 +5547,6 @@ impl JobManager {
         use plurx_core::store::background_jobs::JobKind;
         let preparation = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
-            // Draining lists queued rows, a replicated read; once a minute is
-            // prompt enough for a switch an operator just turned off.
-            let mut last_drain: Option<std::time::Instant> = None;
             loop {
                 let kinds = [
                     JobKind::TranscodePrepare,
@@ -5559,19 +5556,9 @@ impl JobManager {
                 let before = crate::background_jobs::accepted_claims(&kinds);
                 // Each lane opens on its own setting: speculative work on the
                 // discovery schedule, viewer-demand output preparation on its
-                // Developer switch. The disabled output kinds are drained on
-                // every node whether or not anything here can execute them.
-                // An unreadable switch closes the output lane for this tick
-                // and skips the drain: an error is not the operator saying off.
-                let (lanes, output_read) = read_preparation_lanes(&self.applied).await;
-                if output_read
-                    && last_drain.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
-                {
-                    last_drain = Some(std::time::Instant::now());
-                    // The drain cancels queued rows, so it acts on the
-                    // Store's switch, not the view the lanes opened on.
-                    self.drain_output_preparation_from_store().await;
-                }
+                // Developer switch. An unreadable switch closes the output
+                // lane for this tick.
+                let (lanes, _) = read_preparation_lanes(&self.applied).await;
                 let lanes = self.executable_lanes(lanes).await;
                 if !lanes.is_empty() {
                     Arc::clone(&self)
@@ -5580,6 +5567,23 @@ impl JobManager {
                 }
                 let progressed = crate::background_jobs::accepted_claims(&kinds) != before;
                 tokio::time::sleep(pacing.delay(progressed)).await;
+            }
+        });
+        // Beside the passes, not between them: a pass can wait for the heavy
+        // lane as long as the job ahead of it runs.
+        let preparation_drain = box_background_work(|| async {
+            loop {
+                // The disabled output kinds are drained on every node whether
+                // or not anything here can execute them. An unreadable switch
+                // skips the drain: an error is not the operator saying off.
+                if read_preparation_lanes(&self.applied).await.1 {
+                    // It cancels queued rows, so it acts on the Store's
+                    // switch, not the view the lanes open on.
+                    self.drain_output_preparation_from_store().await;
+                }
+                // Draining lists queued rows, a replicated read; once a minute
+                // is prompt enough for a switch an operator just turned off.
+                tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });
         let fragments = box_background_work(|| async {
@@ -5693,7 +5697,13 @@ impl JobManager {
                 tokio::time::sleep(pacing.delay(progressed)).await;
             }
         });
-        tokio::join!(preparation, fragments, libraries, subtitles);
+        tokio::join!(
+            preparation,
+            preparation_drain,
+            fragments,
+            libraries,
+            subtitles
+        );
     }
 
     async fn collect_expired_source_leases(&self) {
@@ -12158,11 +12168,6 @@ impl JobManager {
         let Some((root, node)) = transcode.cache_location() else {
             return;
         };
-        if self.producing.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        let _running = ProducingGuard(Arc::clone(&self));
-        let mut lanes = lanes;
         const LOCAL_SWEEP_INTERVAL_MS: i64 = 15 * 60 * 1_000;
         let sweep_now = clock_ms();
         let previous = self
@@ -12170,7 +12175,8 @@ impl JobManager {
             .load(Ordering::Acquire);
         // The pre-transcode cache's own upkeep belongs to the speculative
         // lane: a node running only output preparation has no business
-        // sweeping that cache.
+        // sweeping that cache. It runs before the pass guard, so a pass
+        // waiting for the heavy lane does not hold it up.
         if lanes.speculative
             && sweep_now.saturating_sub(previous) >= LOCAL_SWEEP_INTERVAL_MS
             && self
@@ -12197,6 +12203,11 @@ impl JobManager {
                 "pretranscode cachekeep sweep finished"
             );
         }
+        if self.producing.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let _running = ProducingGuard(Arc::clone(&self));
+        let mut lanes = lanes;
         // One read: the speculative lane's ceiling and the output lanes'
         // retained budget are the same key under the same unset rule.
         let stored_budget = match self.store.get_setting(keys::CACHE_MAX_GB).await {
@@ -12213,7 +12224,7 @@ impl JobManager {
             return;
         }
 
-        let deadline = std::time::Instant::now() + PRODUCE_WINDOW;
+        let mut deadline = std::time::Instant::now() + PRODUCE_WINDOW;
         let mut produced = 0_u64;
         let mut skipped = 0_u64;
         let mut reasons = std::collections::BTreeMap::<&'static str, u64>::new();
@@ -12226,6 +12237,9 @@ impl JobManager {
             {
                 break;
             }
+            // The last title is over. Its label must go before a claim that
+            // can wait for hours: Activity's Skip acts on whatever is shown.
+            self.set_producing(None).await;
             // Activity's Skip for whatever this iteration claims.
             let title_skip = self.begin_producing_title();
             // Only foreground demand ends the pass here. Another background
@@ -12320,6 +12334,7 @@ impl JobManager {
             let allowed = offered.kinds();
             let mut pass = crate::background_jobs::PreparationPass::default();
             let give_up = pass.give_up.clone();
+            let waiting = Arc::clone(&pass.waiting);
             let claim = crate::background_jobs::claim_pretranscode(
                 Arc::clone(&self.store),
                 Arc::clone(&self.job_authority),
@@ -12332,9 +12347,13 @@ impl JobManager {
                 &excluded_job_ids,
                 &mut pass,
             );
+            let asked = std::time::Instant::now();
             let claim = self
-                .await_preparation_claim(claim, &give_up, deadline)
+                .await_preparation_claim(claim, &give_up, &waiting, offered.output)
                 .await;
+            // The window bounds production. A claim that waited behind another
+            // job keeps all of what was left when it asked.
+            deadline += asked.elapsed();
             for (reason, count) in pass.refusals {
                 *reasons.entry(reason).or_default() += count;
             }
@@ -12857,31 +12876,45 @@ impl JobManager {
     }
 
     /// Drive one claim, ending its wait for the heavy lane when an operator
-    /// stops the pass, its window closes, or the output switch no longer
-    /// admits what it waits for (the drain that cancels those rows runs
-    /// between passes).
+    /// stops the pass or the output switch no longer admits a kind it was
+    /// `offered`. The wait holds nothing, so it has no time limit.
     async fn await_preparation_claim<T>(
         &self,
         claim: impl Future<Output = T>,
         give_up: &tokio_util::sync::CancellationToken,
-        deadline: std::time::Instant,
+        waiting: &std::sync::atomic::AtomicBool,
+        offered: crate::vodserve::OutputPreparation,
     ) -> T {
-        let output = read_preparation_lanes(&self.applied).await.0.output;
+        // Before the first wait too: the switch may have changed while the
+        // pass was on its previous title.
+        if self.output_withdrawn(offered).await {
+            give_up.cancel();
+        }
         tokio::pin!(claim);
         loop {
             tokio::select! {
                 biased;
                 claimed = &mut claim => return claimed,
                 () = tokio::time::sleep(LANE_WAIT_POLL), if !give_up.is_cancelled() => {
-                    if self.stop_producing.load(Ordering::Relaxed)
-                        || std::time::Instant::now() >= deadline
-                        || read_preparation_lanes(&self.applied).await.0.output != output
+                    if waiting.load(Ordering::Acquire)
+                        && (self.stop_producing.load(Ordering::Relaxed)
+                            || self.output_withdrawn(offered).await)
                     {
                         give_up.cancel();
                     }
                 }
             }
         }
+    }
+
+    /// Whether the output switch no longer admits a kind in `offered`. A read
+    /// error is not the operator saying off.
+    async fn output_withdrawn(&self, offered: crate::vodserve::OutputPreparation) -> bool {
+        let (now, read) = read_preparation_lanes(&self.applied).await;
+        read && !offered
+            .job_kinds()
+            .iter()
+            .all(|kind| now.output.job_kinds().contains(kind))
     }
 
     /// Settle one copy/encoded output preparation by outcome class. Returns

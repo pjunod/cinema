@@ -4,7 +4,8 @@
 //! once and give up, while every maintenance job retook it the moment the
 //! last one let go, so with any maintenance queued the rows were never
 //! claimed.
-use std::{collections::BTreeMap, future::Future, sync::Arc, task::Poll};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{collections::BTreeMap, future::Future, sync::Arc, task::Poll, time::Duration};
 
 use plurx_core::store::background_jobs::{CancelJob, JobKind, JobState};
 use plurx_core::store::Store;
@@ -62,16 +63,19 @@ async fn claim(
     .expect("claim pass")
 }
 
-/// Poll until the claim waits in the lane's queue. Its store reads finish on
-/// other threads, so it needs more than one poll to get there.
-async fn wait_in_lane<T>(claim: &mut (impl Future<Output = T> + Unpin)) {
-    for _ in 0..20 {
-        tokio::select! {
-            biased;
-            _ = &mut *claim => panic!("the claim ended while the lane was held"),
-            () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+/// Poll the claim until it waits in the lane's queue.
+async fn wait_in_lane<T>(claim: &mut (impl Future<Output = T> + Unpin), waiting: &AtomicBool) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !waiting.load(Ordering::Acquire) {
+            tokio::select! {
+                biased;
+                _ = &mut *claim => panic!("the claim ended while the lane was held"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
         }
-    }
+    })
+    .await
+    .expect("the claim reaches the lane");
 }
 
 /// Regression: with maintenance queued, a copy or encoded preparation was
@@ -95,13 +99,13 @@ async fn queued_outputs_are_claimed_through_a_large_maintenance_backlog() {
             let mut running = Some(first);
             while backlog.get() > 0 {
                 if running.is_some() {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     backlog.set(backlog.get() - 1);
                 }
                 drop(running.take());
                 running = manager.admit_fragment(1).await;
                 if running.is_none() {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             }
         };
@@ -141,8 +145,9 @@ async fn a_waiting_output_neither_stops_the_running_job_nor_passes_a_manual_scan
     let row = d2_queue_copy_row(&store, &file, NODE, "polite").await;
     let running = manager.admit_fragment(1).await.expect("maintenance runs");
     let mut pass = PreparationPass::default();
+    let in_lane = Arc::clone(&pass.waiting);
     let mut waiting = Box::pin(claim(&store, &manager, OUTPUTS, i64::MAX, &mut pass));
-    wait_in_lane(&mut waiting).await;
+    wait_in_lane(&mut waiting, &in_lane).await;
     assert!(
         manager.fragment_worker_idle(&running),
         "the running job keeps the lane"
@@ -154,8 +159,11 @@ async fn a_waiting_output_neither_stops_the_running_job_nor_passes_a_manual_scan
     })
     .await;
     drop(running);
-    wait_in_lane(&mut waiting).await;
-    let scan = scan.await.expect("the manual scan takes the turn");
+    let scan = tokio::select! {
+        biased;
+        _ = &mut waiting => panic!("the output went before the manual scan"),
+        scan = scan => scan.expect("the manual scan takes the turn"),
+    };
     assert_eq!(d2_job_state(&store, &row).await, JobState::Queued);
     drop(scan);
     match waiting.await {
@@ -174,8 +182,9 @@ async fn a_row_cancelled_while_it_waits_is_not_claimed() {
     let row = d2_queue_copy_row(&store, &file, NODE, "cancelled").await;
     let running = manager.admit_fragment(1).await.expect("maintenance runs");
     let mut pass = PreparationPass::default();
+    let in_lane = Arc::clone(&pass.waiting);
     let mut waiting = Box::pin(claim(&store, &manager, OUTPUTS, i64::MAX, &mut pass));
-    wait_in_lane(&mut waiting).await;
+    wait_in_lane(&mut waiting, &in_lane).await;
     store
         .cancel_job(CancelJob {
             job_id: row.clone(),
@@ -208,8 +217,9 @@ async fn a_viewer_waiting_at_the_turn_leaves_the_row_queued() {
         };
         let running = manager.admit_fragment(1).await.expect("maintenance runs");
         let mut pass = PreparationPass::default();
+        let in_lane = Arc::clone(&pass.waiting);
         let mut waiting = Box::pin(claim(&store, &manager, OUTPUTS, i64::MAX, &mut pass));
-        wait_in_lane(&mut waiting).await;
+        wait_in_lane(&mut waiting, &in_lane).await;
         let viewer = manager.admissions.wait_for_slot();
         drop(running);
         assert!(waiting.await.is_none(), "a viewer comes first");
@@ -232,8 +242,9 @@ async fn giving_up_ends_the_wait_and_leaves_no_place_in_the_queue() {
     let running = manager.admit_fragment(1).await.expect("maintenance runs");
     let mut pass = PreparationPass::default();
     let give_up = pass.give_up.clone();
+    let in_lane = Arc::clone(&pass.waiting);
     let mut waiting = Box::pin(claim(&store, &manager, OUTPUTS, i64::MAX, &mut pass));
-    wait_in_lane(&mut waiting).await;
+    wait_in_lane(&mut waiting, &in_lane).await;
     give_up.cancel();
     assert!(waiting.await.is_none());
     assert_eq!(pass.refusals, BTreeMap::from([("lane_wait_ended", 1)]));
@@ -291,8 +302,9 @@ async fn a_refused_speculative_row_does_not_hide_a_viewers_row() {
     let row = d2_queue_copy_row(&store, &file, NODE, "behind").await;
     let running = manager.admit_fragment(1).await.expect("maintenance runs");
     let mut pass = PreparationPass::default();
+    let in_lane = Arc::clone(&pass.waiting);
     let mut waiting = Box::pin(claim(&store, &manager, LANES, i64::MAX, &mut pass));
-    wait_in_lane(&mut waiting).await;
+    wait_in_lane(&mut waiting, &in_lane).await;
     drop(running);
     match waiting.await {
         Some(PreparationClaim::Copy(job, active, _turn)) => {

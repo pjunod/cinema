@@ -7744,7 +7744,8 @@ impl TranscodeManager {
                         kind,
                         waited_ms,
                         elapsed_ms,
-                        "complete output preparation queued"
+                        queued = job.is_some(),
+                        "complete output preparation enqueue finished"
                     );
                     if let Some((job_id, created)) = job {
                         self.record_queued_output(&work.session_id, job_id, created)
