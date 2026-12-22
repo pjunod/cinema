@@ -423,6 +423,17 @@ class Controller internal constructor(
 
     /** Once a real frame rendered, a later fault is transport, not capability. */
     private var establishedPlayback = false
+
+    /**
+     * The attached item had presented when the attempt now pending began.
+     *
+     * An attempt clears [establishedPlayback] before its create is answered.
+     * If the create is refused, the item it was to replace plays on and owes
+     * no second first frame, so this is what [restoreRefusedIncumbent] goes
+     * by. It outlives an attempt begun over another, and ends when the player
+     * is given new media or an in-place seek, which owe a frame of their own.
+     */
+    private var incumbentPresented = false
     private var openingDestinationMs: Long? = null
 
     /** One reconnect of the exact HDR recipe; a repeated failure is visible. */
@@ -711,6 +722,7 @@ class Controller internal constructor(
         transport: PlaybackMediaTransport = recipe.recipe.desiredTransport,
     ) {
         recipeOwnership.attach(recipe, transport)
+        incumbentPresented = false
         if (transport == PlaybackMediaTransport.Direct || transport == PlaybackMediaTransport.ProgressiveRemux) {
             localAudioRevision = ++localAudioCounter
             sessionAudioClaim = decisionCaps.audio_sinks
@@ -2138,6 +2150,7 @@ class Controller internal constructor(
         observedAtMs: Long = monotonicNowMs(),
     ): PlaybackAttempt {
         autoUpgradeEvidence.reset()
+        incumbentPresented = incumbentPresented || establishedPlayback
         establishedPlayback = false
         openStallTracker.reset()
         return playbackTelemetry.begin(reason, observedAtMs, playbackIntent.pendingSeek?.sequence)
@@ -2241,6 +2254,7 @@ class Controller internal constructor(
         when (recipe.recipe.desiredTransport) {
             PlaybackMediaTransport.Direct -> {
                 progressiveCaptions.ownedMediaMutation { player.seekTo(t) }
+                incumbentPresented = false
                 playbackTelemetry.prepared(attempt)
                 markIntentExecuted(sequence)
             }
@@ -2264,6 +2278,7 @@ class Controller internal constructor(
             PlaybackMediaTransport.HlsCopy,
             PlaybackMediaTransport.HlsTranscode -> if (sessionIsVod) {
                 progressiveCaptions.ownedMediaMutation { player.seekTo(t) }
+                incumbentPresented = false
                 playbackTelemetry.prepared(attempt)
                 markIntentExecuted(sequence)
             } else {
@@ -3097,6 +3112,7 @@ class Controller internal constructor(
                             "PlurxPlayback",
                             "session create failed ${redactedFailureDetail("session_create", error)}",
                         )
+                        restoreRefusedIncumbent()
                         raiseSessionCreateFailure(
                             error,
                             "The server couldn't start this stream.",
@@ -3428,6 +3444,7 @@ class Controller internal constructor(
                             "PlurxPlayback",
                             "session reopen failed ${redactedFailureDetail("session_reopen", error)}",
                         )
+                        restoreRefusedIncumbent()
                         raiseSessionCreateFailure(
                             error,
                             playbackControl.terminalVerdict?.message
@@ -3681,8 +3698,10 @@ class Controller internal constructor(
                         progressiveStreamIdState = stream.takeIf { progressive }
                         activeMediaPath = relativeMediaPath(uri)
                         baseMs = origin
+                        // Before the attach: what presented was the player just replaced.
+                        val accepted = beginPlaybackAttempt("route")
                         attachRecipe(currentRecipe())
-                        playbackTelemetry.prepared(beginPlaybackAttempt("route"))
+                        playbackTelemetry.prepared(accepted)
                         applyEffectivePlayWhenReady()
                         armTrackSelections()
                     }
@@ -3851,6 +3870,7 @@ class Controller internal constructor(
         encoder = incumbentEncoder
         sessionIsVod = incumbentIsVod
         startStatusPolling(incumbentSession)
+        restoreRefusedIncumbent()
         return true
     }
 
@@ -5400,6 +5420,15 @@ class Controller internal constructor(
      */
     private fun predecessorAttached(): Boolean =
         player.currentMediaItem != null && player.playbackState != Player.STATE_IDLE
+
+    /**
+     * A refused create left the attached item in place: if it had presented,
+     * it is established again. Only the request that still owns playback may
+     * call this; a newer one has its own answer coming.
+     */
+    private fun restoreRefusedIncumbent() {
+        if (incumbentPresented && predecessorAttached()) establishedPlayback = true
+    }
 
     /** A generation change: the faults about the old one stop being about anything. */
     private fun attachSurfaceGeneration() {
