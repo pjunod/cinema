@@ -1295,10 +1295,14 @@ async fn remember_device(
     }
 }
 /// Whether an earlier release's host sharing component is still in place.
-fn legacy_host_component(state: &AppState) -> bool {
-    state.sharing.network.listener_profile == SharingListenerProfile::DockerBridge
-        || state.sharing.network.require_host_egress_guard
-        || state.sharing.host_directory().join("report.json").exists()
+/// Only its own traces count: the guard setting its installer wrote, or its
+/// worker's report. The bridge profile alone does not, because administrators
+/// also set it by hand and `scripts/uninstall-sharing-host` cannot remove that.
+fn legacy_host_component(
+    network: &plurx_core::config::SharingNetworkConfig,
+    host_directory: &Path,
+) -> bool {
+    network.require_host_egress_guard || host_directory.join("report.json").exists()
 }
 fn in_container(state: &AppState) -> bool {
     state.sharing.network.listener_profile == SharingListenerProfile::DockerBridge
@@ -1335,7 +1339,7 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
         node
     });
     state.sharing.observe_native_host(mode != HostMode::OwnNode);
-    let legacy = node.is_some() && legacy_host_component(&state);
+    let legacy = node.is_some() && legacy_host_component(&state.sharing.network, &directory);
     if legacy {
         tracing::warn!("an earlier release's sharing host component is still installed; run scripts/uninstall-sharing-host on the Docker host");
     }
@@ -1892,6 +1896,31 @@ esac
         assert!(merge_endpoint(selected, endpoint(2))
             .expect("synthetic sharing host fixture")
             .is_none());
+    }
+    #[test]
+    fn only_the_installed_host_component_is_reported_as_legacy() {
+        use plurx_core::config::{SharingEgressConfig, SharingNetworkConfig};
+        let directory = tempfile::tempdir().expect("synthetic sharing host fixture");
+        // A bridge config written by hand never installed anything on the host.
+        let mut network = SharingNetworkConfig {
+            listener_profile: SharingListenerProfile::DockerBridge,
+            bind: "0.0.0.0:32444"
+                .parse()
+                .expect("synthetic sharing host fixture"),
+            egress: SharingEgressConfig::LocalAddress {
+                address: "172.30.44.2".parse().expect("bridge address"),
+            },
+            require_host_egress_guard: false,
+        };
+        assert!(!legacy_host_component(&network, directory.path()));
+        // The installer's generated node config always set the guard.
+        network.require_host_egress_guard = true;
+        assert!(legacy_host_component(&network, directory.path()));
+        // Only the root worker wrote a report.
+        network.require_host_egress_guard = false;
+        std::fs::write(directory.path().join("report.json"), "{}")
+            .expect("synthetic sharing host fixture");
+        assert!(legacy_host_component(&network, directory.path()));
     }
     #[test]
     fn own_node_is_the_only_route_and_only_once_ready() {
