@@ -1,0 +1,8 @@
+# A film's raw preview sheets stayed on disk, and in memory, after it ended.
+[[fixes]]
+id = "linux-player.scrub-sheets-removed-at-close"
+commits = ["aee65707429fe5962ba5c8cf621159b718b918e3"]
+source = "clients/linux-player/plurx_player/scrub.py"
+source_anchor = "self.job[-1].add_done_callback(lambda made: discard(made.result()))"
+test = "clients/linux-player/tests/test_scrub.py"
+test_anchor = "def test_closing_removes_every_file_even_one_still_being_made(self):"
