@@ -6,8 +6,11 @@
 //! ([`plurx_core::fmp4::CopiedAudioClock`]). Like a missing fragment index,
 //! missing evidence refuses the rendition as `vod_index_pending` and queues
 //! the one source read that prepares it; the caller keeps its rolling first
-//! play. The refusal is made wherever a rendition is built, so a rendition
-//! resurrected from disk or built for a successor is held to it too, and a
+//! play. A Source start has no such first play and waits for the read
+//! instead, as it does for a cold index
+//! ([`VodServe::prepare_source_copied_audio`]). The refusal is made wherever
+//! a rendition is built, so a rendition resurrected from disk or built for a
+//! successor is held to it too, and a
 //! built rendition holds its evidence open for its whole life.
 //!
 //! The evidence is node-local, under the runtime cache, keyed by the source
@@ -51,8 +54,22 @@ pub(super) fn copied_audio_demand(recipe: &Recipe, indexed: bool) -> Option<Copi
     if !indexed || recipe.encoding.is_some() || recipe.audio_excluded {
         return None;
     }
-    let delivery = recipe.audio_delivery.as_ref();
-    if delivery.map_or(recipe.aac, |delivery| {
+    muxed_copy_demand(
+        &recipe.file,
+        recipe.aac,
+        recipe.audio_index,
+        recipe.audio_delivery.as_ref(),
+    )
+}
+
+/// The same for a muxed copy of `file` whose recipe is not built yet.
+fn muxed_copy_demand(
+    file: &MediaFile,
+    aac: bool,
+    audio_index: Option<i64>,
+    delivery: Option<&plurx_core::playback::audio::AudioDelivery>,
+) -> Option<CopiedAudioDemand> {
+    if delivery.map_or(aac, |delivery| {
         delivery.transcodes()
             || matches!(
                 delivery.action,
@@ -62,19 +79,18 @@ pub(super) fn copied_audio_demand(recipe: &Recipe, indexed: bool) -> Option<Copi
         return None;
     }
     let ordinal = delivery
-        .map_or(recipe.audio_index, |delivery| {
-            delivery.delivered_index(recipe.audio_index)
+        .map_or(audio_index, |delivery| {
+            delivery.delivered_index(audio_index)
         })
         .unwrap_or(0);
     // The copy maps `a:N?`: a stream the file does not have is no audio.
-    let stream = recipe
-        .file
+    let stream = file
         .audio_streams
         .iter()
         .find(|stream| stream.index == ordinal)?;
     let mut hash = Sha256::new();
     hash.update(b"plurx:copied-audio-evidence\0");
-    for value in [recipe.file.id, recipe.file.size, recipe.file.mtime, ordinal] {
+    for value in [file.id, file.size, file.mtime, ordinal] {
         hash.update(value.to_le_bytes());
     }
     hash.update(stream.codec.as_bytes());
@@ -188,11 +204,11 @@ impl Preparations {
     }
 
     /// Why `path` is not prepared now, if it failed recently or for good.
-    fn refusal(&self, path: &Path) -> Option<&str> {
+    fn refusal(&self, path: &Path) -> Option<(bool, &str)> {
         self.failed
             .get(path)
             .filter(|failed| failed.permanent || failed.at.elapsed() < RETRY_AFTER)
-            .map(|failed| failed.why.as_str())
+            .map(|failed| (failed.permanent, failed.why.as_str()))
     }
 }
 
@@ -243,14 +259,21 @@ struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let mut preparations = PREPARATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        preparations.running.remove(&self.path);
-        let failure = match self.result.take() {
-            Some(Ok(())) => return,
-            Some(Err(failure)) => failure,
-            None => PassFailure::Transient("the evidence pass panicked".to_owned()),
-        };
-        preparations.fail(self.path.clone(), failure);
+        {
+            let mut preparations = PREPARATIONS.lock().unwrap_or_else(|e| e.into_inner());
+            preparations.running.remove(&self.path);
+            let failure = match self.result.take() {
+                Some(Ok(())) => None,
+                Some(Err(failure)) => Some(failure),
+                None => Some(PassFailure::Transient(
+                    "the evidence pass panicked".to_owned(),
+                )),
+            };
+            if let Some(failure) = failure {
+                preparations.fail(self.path.clone(), failure);
+            }
+        }
+        PASS_ENDED.notify_waiters();
     }
 }
 
@@ -258,6 +281,31 @@ static PREPARATIONS: LazyLock<StdMutex<Preparations>> = LazyLock::new(StdMutex::
 /// One evidence pass reads a whole source; a second at once would compete
 /// with it for the same disks.
 static PASSES: Semaphore = Semaphore::const_new(1);
+/// Wakes the starts that wait for a pass, whichever stream it read.
+static PASS_ENDED: Notify = Notify::const_new();
+
+/// One stream's evidence now.
+enum Prepared {
+    Ready(Arc<CopiedAudioEvidence>),
+    /// Its pass is queued or reading the source.
+    Running,
+    /// Its last pass failed, and is not retried now.
+    Failed {
+        permanent: bool,
+        why: String,
+    },
+}
+
+/// Why a start that waits for its evidence cannot have it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EvidenceWait {
+    /// The pass outlasts the start. It goes on for the next one.
+    Deadline,
+    /// The source's audio cannot be verified, whoever asks.
+    Source(String),
+    /// The pass could not read the source this time.
+    Unavailable(String),
+}
 
 impl Shared {
     /// Admit `recipe` only once its copied audio, if any, can be verified.
@@ -270,10 +318,8 @@ impl Shared {
     }
 
     /// The prepared evidence a rendition of `recipe` verifies its copied
-    /// audio with, or `None` when it copies none: the file, or once it is
-    /// evicted, a live rendition's open evidence no generation disagreed
-    /// with. Missing evidence is the `vod_index_pending` refusal, and its
-    /// preparation is started.
+    /// audio with, or `None` when it copies none. Missing evidence is the
+    /// `vod_index_pending` refusal, and its preparation is started.
     pub(super) async fn copied_audio_evidence(
         &self,
         recipe: &Recipe,
@@ -282,22 +328,43 @@ impl Shared {
         let Some(demand) = copied_audio_demand(recipe, indexed) else {
             return Ok(None);
         };
-        let path = evidence_path(&self.runtime_cache, &demand);
+        let reason = match self.find_or_prepare(&recipe.file, &demand).await? {
+            Prepared::Ready(evidence) => return Ok(Some(evidence)),
+            Prepared::Running => "copied audio evidence preparation is running".to_owned(),
+            Prepared::Failed { why, .. } => {
+                format!("copied audio evidence preparation failed: {why}")
+            }
+        };
+        Err(crate::transcode::vod_refusal_error(
+            "vod_index_pending",
+            reason,
+        ))
+    }
+
+    /// `demand`'s evidence: the file, or once it is evicted, a live
+    /// rendition's open evidence no generation disagreed with. When there is
+    /// neither, the pass that prepares it is started.
+    async fn find_or_prepare(
+        &self,
+        file: &MediaFile,
+        demand: &CopiedAudioDemand,
+    ) -> Result<Prepared, String> {
+        let path = evidence_path(&self.runtime_cache, demand);
         let lasting = PREPARATIONS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .failed
             .get(&path)
             .filter(|failed| failed.permanent)
-            .map(|failed| format!("copied audio evidence preparation failed: {}", failed.why));
-        if let Some(reason) = lasting {
-            return Err(crate::transcode::vod_refusal_error(
-                "vod_index_pending",
-                reason,
-            ));
+            .map(|failed| failed.why.clone());
+        if let Some(why) = lasting {
+            return Ok(Prepared::Failed {
+                permanent: true,
+                why,
+            });
         }
-        if let Some(evidence) = open_evidence(&self.runtime_cache, &demand).await? {
-            return Ok(Some(evidence));
+        if let Some(evidence) = open_evidence(&self.runtime_cache, demand).await? {
+            return Ok(Prepared::Ready(evidence));
         }
         // Evicted: a live rendition's open evidence still serves, the same
         // whichever rendition holds it.
@@ -316,41 +383,105 @@ impl Shared {
             .min_by(|(a, _), (b, _)| a.cmp(b))
             .map(|(_, evidence)| Arc::clone(evidence));
         if let Some(evidence) = held {
-            return Ok(Some(evidence));
+            return Ok(Prepared::Ready(evidence));
         }
-        let reason = {
-            let mut preparations = PREPARATIONS.lock().unwrap_or_else(|e| e.into_inner());
-            match preparations.refusal(&path) {
-                Some(why) => format!("copied audio evidence preparation failed: {why}"),
-                None => {
-                    preparations.failed.remove(&path);
-                    if preparations.running.insert(path.clone()) {
-                        let runtime_cache = self.runtime_cache.clone();
-                        let file = recipe.file.clone();
-                        tokio::spawn(async move {
-                            let mut running = Running { path, result: None };
-                            let _pass = PASSES.acquire().await;
-                            let result =
-                                prepare_evidence(&runtime_cache, &file, &demand, STALL_AFTER).await;
-                            if let Err(error) = &result {
-                                tracing::warn!(
-                                    target: "plurxd::vodserve",
-                                    file_id = file.id,
-                                    %error,
-                                    "copied audio evidence was not prepared"
-                                );
-                            }
-                            running.result = Some(result);
-                        });
-                    }
-                    "copied audio evidence preparation is running".to_owned()
+        let mut preparations = PREPARATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((permanent, why)) = preparations.refusal(&path) {
+            let why = why.to_owned();
+            return Ok(Prepared::Failed { permanent, why });
+        }
+        preparations.failed.remove(&path);
+        if preparations.running.insert(path.clone()) {
+            let runtime_cache = self.runtime_cache.clone();
+            let file = file.clone();
+            let demand = demand.clone();
+            tokio::spawn(async move {
+                let mut running = Running { path, result: None };
+                let _pass = PASSES.acquire().await;
+                let result = prepare_evidence(&runtime_cache, &file, &demand, STALL_AFTER).await;
+                if let Err(error) = &result {
+                    tracing::warn!(
+                        target: "plurxd::vodserve",
+                        file_id = file.id,
+                        %error,
+                        "copied audio evidence was not prepared"
+                    );
                 }
+                running.result = Some(result);
+            });
+        }
+        Ok(Prepared::Running)
+    }
+
+    /// `demand`'s evidence, waiting for its pass until `deadline`.
+    async fn await_evidence(
+        &self,
+        file: &MediaFile,
+        demand: &CopiedAudioDemand,
+        deadline: Instant,
+    ) -> Result<(), EvidenceWait> {
+        loop {
+            // Registered before the look, so a pass that ends between the
+            // look and the wait still wakes it.
+            let mut ended = std::pin::pin!(PASS_ENDED.notified());
+            ended.as_mut().enable();
+            match self
+                .find_or_prepare(file, demand)
+                .await
+                .map_err(EvidenceWait::Unavailable)?
+            {
+                Prepared::Ready(_) => return Ok(()),
+                Prepared::Failed {
+                    permanent: true,
+                    why,
+                } => return Err(EvidenceWait::Source(why)),
+                Prepared::Failed { why, .. } => return Err(EvidenceWait::Unavailable(why)),
+                Prepared::Running => {}
             }
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), ended)
+                .await
+                .map_err(|_| EvidenceWait::Deadline)?;
+        }
+    }
+}
+
+impl VodServe {
+    /// Prepare the evidence a Source's muxed copy of `file` needs. A Source
+    /// start has no rolling first play to fall back to, so like its cold
+    /// index it waits here, before it holds any producer capacity.
+    pub(crate) async fn prepare_source_copied_audio(
+        &self,
+        request: &SessionRequest,
+        file: &MediaFile,
+        deadline: Instant,
+    ) -> Result<(), EvidenceWait> {
+        let SessionKind::Copy { aac, .. } = request.kind else {
+            return Ok(());
         };
-        Err(crate::transcode::vod_refusal_error(
-            "vod_index_pending",
-            reason,
-        ))
+        let Some(demand) = muxed_copy_demand(
+            file,
+            aac,
+            request.audio_index,
+            request.audio_delivery.as_ref(),
+        ) else {
+            return Ok(());
+        };
+        self.shared.await_evidence(file, &demand, deadline).await
+    }
+
+    /// The evidence every copy of `file`'s audio needs, as its earlier plays
+    /// left it: a fixture that stores a fragment index stores this too.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn prepare_copied_audio_fixture(&self, file: &MediaFile) {
+        for stream in &file.audio_streams {
+            let demand =
+                muxed_copy_demand(file, false, Some(stream.index), None).expect("a file stream");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            self.shared
+                .await_evidence(file, &demand, deadline)
+                .await
+                .expect("the fixture's copied audio evidence");
+        }
     }
 }
 

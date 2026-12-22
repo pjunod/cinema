@@ -218,11 +218,14 @@ async fn prepared_evidence_round_trips_and_unusable_evidence_is_prepared_again()
         .expect("prepared evidence");
     let reference = testfixtures::source_audio_evidence(&file.path, demand.source);
     assert_eq!(evidence.header(), reference.header());
-    assert_eq!(evidence.header().units, 14_400);
+    // 12 s of 40-sample units; how many the encoder flushes at the end
+    // differs by a few between ffmpeg versions.
+    let units = evidence.header().units;
+    assert!(units.abs_diff(14_400) <= 4, "{units} units");
     assert_eq!(evidence.width(), Some(40));
     let (mut ours, mut theirs) = (Vec::new(), Vec::new());
-    evidence.read(0, 14_400, &mut ours).expect("read");
-    reference.read(0, 14_400, &mut theirs).expect("read");
+    evidence.read(0, units, &mut ours).expect("read");
+    reference.read(0, units, &mut theirs).expect("read");
     assert_eq!(ours, theirs);
     drop(evidence);
 
@@ -334,7 +337,7 @@ fn a_second_disagreement_fails_the_source_revision() {
     assert!(preparations.failed[&path].permanent);
     assert!(preparations
         .refusal(&path)
-        .is_some_and(|why| why.contains("second")));
+        .is_some_and(|(_, why)| why.contains("second")));
 }
 
 /// Remembered failures and re-preparations forget the oldest when full.

@@ -2576,6 +2576,38 @@ impl TranscodeManager {
         Ok(())
     }
 
+    /// The second prerequisite of a copy: evidence for the audio it copies
+    /// beside its video. It is inert node-local evidence like the index, so
+    /// the same Source permission surrounds its read, and a pass this start
+    /// cannot wait out completes for the next one.
+    async fn prepare_source_copied_audio(
+        &self,
+        owner: &Arc<SourceViewerInner>,
+        prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
+        deadline: Instant,
+    ) -> Result<(), (SourceWorkerError, Option<String>)> {
+        use crate::vodserve::copied_audio::EvidenceWait;
+        owner
+            .gate
+            .current_preparation(&owner.assignment)
+            .await
+            .map_err(|error| (error, None))?;
+        self.vod
+            .prepare_source_copied_audio(prepared.request(), prepared.file(), deadline)
+            .await
+            .map_err(|refused| match refused {
+                EvidenceWait::Deadline => (SourceWorkerError::Deadline, None),
+                EvidenceWait::Source(why) => (SourceWorkerError::Unsupported, Some(why)),
+                EvidenceWait::Unavailable(why) => (SourceWorkerError::Unavailable, Some(why)),
+            })?;
+        owner
+            .gate
+            .current_preparation(&owner.assignment)
+            .await
+            .map(drop)
+            .map_err(|error| (error, None))
+    }
+
     /// The local VOD sessions that serve a sharing source viewer, each with
     /// the node that accepted the share when this node's start registry
     /// still records it. Without that node the Activity page claims no path.
@@ -3237,6 +3269,13 @@ impl TranscodeManager {
                             &mut index_work,
                         ))
                         .await?;
+                        startup_stage = "copied_audio_preparation";
+                        Box::pin(self.prepare_source_copied_audio(&owner, &prepared, deadline))
+                            .await
+                            .map_err(|(error, reason)| {
+                                startup_reason = reason;
+                                error
+                            })?;
                         None
                     };
                     // The prepared recipe (and a cold index, persisted) is done;

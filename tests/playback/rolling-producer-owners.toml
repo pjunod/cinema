@@ -5625,7 +5625,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/background_artifact.rs" = 1
 "crates/plurxd-media-core/src/vod/cache_budget.rs" = 1
 # Use the inherited private verification and child delivery deadlines.
-"crates/plurxd-media-core/src/vod/copied_audio.rs" = 1
+# The evidence pass's no-progress timeout, and a Source start's wait for that pass: its deadline ends only the wait, never the pass.
+"crates/plurxd-media-core/src/vod/copied_audio.rs" = 2
 "crates/plurxd-media-core/src/vod/copy_preparation.rs" = 1
 "crates/plurxd-media-core/src/vod/driver.rs" = 6
 "crates/plurxd-media-core/src/vod/finite_finalizer.rs" = 4
