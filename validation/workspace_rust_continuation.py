@@ -551,10 +551,10 @@ COVERAGE_WORKFLOW_BASES = {
     'fa94008112857a9b7269658d449cfbb8eb075b916d6f185bfcd6e55af32f0f63': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
-    # Only scheduling changes: container jobs move to the CI Fleet label classes
+    # First, only scheduling changes: container jobs move to the CI Fleet label classes
     # (ci-fleet-plurx-light-v1, ci-fleet-plurx-heavy-v1). The check job's
-    # partitions all select the heavy class; web_layout, vod_web and preflight stay. Every compile and
-    # test step, image and bound are the previous workflow's.
+    # partitions all select the heavy class; web_layout, vod_web and preflight stay. That move
+    # keeps every compile and test step, image and bound.
     # Then `check` and `cluster_daemon` take a 16 GiB container and end by
     # printing the job's memory use. Every compile and test step is unchanged.
     '323d1e5e1bf38e7f916245d0515bea62a6c27e733666ce3aab03086e4758fa48': (

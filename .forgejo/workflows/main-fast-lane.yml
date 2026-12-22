@@ -177,7 +177,7 @@ jobs:
     # Kani's goto-cc preprocesses its C library with gcc. The pinned CI image
     # carries gcc 12, Python 3.12.15 and rustc 1.97.1, so the proof no longer
     # depends on what each heavy host happens to have installed (run 9326 on
-    # lab1: `execvp gcc failed`). The container carries the same 4-CPU / 20 GiB
+    # lab1: `execvp gcc failed`). The container carries the 4-CPU / 16 GiB
     # box that the first step verifies.
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
@@ -279,15 +279,15 @@ jobs:
         run: |
           owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
           chown -R "$owner" "$GITHUB_WORKSPACE"
+      - name: Report the job's memory use
+        if: always()
+        run: python3 scripts/ci-cargo-jobs --report
+
 
   # The structural subset of preflight (image toolchain, runner roster) in
   # seconds, so the compile surfaces start beside preflight's long Python,
   # Node and formal suites instead of after them. The promotion gate still
   # requires preflight, and requires this too, so neither can be skipped past.
-      - name: Report the job's memory use
-        if: always()
-        run: python3 scripts/ci-cargo-jobs --report
-
   structure:
     name: structural gate
     needs: scope

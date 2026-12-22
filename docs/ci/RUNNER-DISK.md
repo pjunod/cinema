@@ -131,9 +131,9 @@ gate-image `probe` and `rust_units_baseline` run in one-job CI Fleet
 Firecracker VMs of the `ci-fleet-plurx-heavy-v1` label class (a 4 vCPU /
 22 GiB guest with a Cargo cache disk; its row is in
 `validation/runner-fleet.toml`). Their `container.options` and first-step
-cgroup check pin a 4-CPU / 20 GiB box there as on the static carriers (16 GiB, in an 18 GiB guest, for the fast gate of
-`main-fast-lane.yml`, `check`, `cluster_daemon` and `worker_control_proof`):
-lab1, jump1, x1e, intelmac and lab3 (the plurx learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
+cgroup check pin a 4-CPU / 20 GiB box. The fast gate of `main-fast-lane.yml`,
+the image `probe`, `check`, `cluster_daemon` and `worker_control_proof` pin
+16 GiB instead, in an 18 GiB guest. The static carriers of the pool are lab1, jump1, x1e, intelmac and lab3 (the plurx learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
 paused; see its row in `validation/runner-fleet.toml`. Host-mode and package jobs, `web_layout` (it
 installs `xvfb` at run time from a Debian snapshot mirror the guest's egress proxy refuses; bake it into the CI image first)
 and `vod_web` (its Cargo cache demands 45 GB free, more than the class's 40 GiB guest disk) stay on the heavy test pool `ci-nonvoter-heavy-amd64`; publish and release-image jobs use

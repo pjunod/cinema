@@ -268,7 +268,7 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  # options: a guest cannot download its pinned tsc. No step changed.
  # Then worker_control_proof and rust_compile take 16 GiB containers, and
  # worker_control_proof ends by printing the job's memory use.
- '.github/workflows/main-fast-lane.yml': '2e0d450ed5bc5ce730b447a801bac20892b4cf7e9e23fd42fd2ae342df792289',
+ '.github/workflows/main-fast-lane.yml': '0c7da4ab02a33c18a869135e0c06301c08933b8ecedf22569971f546ebca8b54',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.
