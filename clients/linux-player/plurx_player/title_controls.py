@@ -90,8 +90,11 @@ class TitleControls:
         return self.sink, self.displays, self.chain
 
     def read_scope(self):
-        """The audio sink, mpv's displays and what is connected to them, now."""
-        displays = self.player.mpv.get("display-names")
+        """The audio sink, the displays and what is connected to them, now."""
+        picture = self.player.picture
+        # mpv names no display when it renders on the television's DRM lease.
+        displays = ([picture["connector"]] if picture["active"] == "tv"
+                    else self.player.mpv.get("display-names"))
         return self.current_sink(), displays, self.player.output_chain(displays)
 
     def settled_output(self, fresh=False):
