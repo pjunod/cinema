@@ -479,7 +479,10 @@ function capsDocument(c, limits){
       ?c.progressiveHevcSampleEntries.slice(0,4):[],
     // Only when this browser has one; absent is not a claim.
     ...(c.dv?{dv_transport:"progressive"}:{}),
-    display:{hdr:!!c.hdrDisplay, dolby_vision:dvProfiles.length>0},
+    // Both are display facts. A DV decoder on an SDR panel is not a DV display:
+    // claiming one hides the panel from the server's targeted SDR render. What
+    // the decoder takes stays in the HEVC entries' `dv_profiles`.
+    display:{hdr:!!c.hdrDisplay, dolby_vision:!!c.hdrDisplay&&dvProfiles.length>0},
     // Absent is the legacy audio contract, so an empty claim is not sent.
     // Every sink carries evidence (browserAudioSinks), so the claim is the
     // versioned one; the server refuses evidence without the version.

@@ -168,7 +168,7 @@ local RANGE_SHORT = {dolby_vision='DV', hdr10='HDR10', hlg='HLG', sdr='SDR'}
 local SDR_GAMMA = {srgb=true,['bt.1886']=true,['gamma2.2']=true,['gamma2.4']=true}
 -- EL is this player's own fact. The private mpv's native-dovi-target-state
 -- reports enhancement-layer-composed as a level: true while the picture its
--- native Dolby renderer maps has the enhancement layer composed in. From
+-- native Dolby renderer reconstructs has the enhancement layer composed in. From
 -- +rogdv5.8 it also reports enhancement-layer-nlq-active, the renderer's own
 -- per-frame decision whether that composed layer is full (FEL: an active NLQ
 -- residual) or minimal (MEL: an identity one). The EL pill follows that level
@@ -324,6 +324,9 @@ end
 local function enhancement_state(view)
     local s,r,p=view.source,view.renderer,view.p
     local rendering=delivered_range(p)=='dolby_vision' and not (r and r.kind=='none')
+    -- A declined physical map can still leave a fully reconstructed FEL
+    -- picture. It does not attest a local per-shot display mapping.
+    local declined = view.native['physical-mapped']==false and (not r or r.kind=='native')
     local details,order={},{}
     local function put(badge,active,value)
         if not details[badge] then order[#order+1]=badge end
@@ -336,7 +339,7 @@ local function enhancement_state(view)
         end
         local holds=server.processed or rendering or (delivered_range(p)==nil and not (r and r.kind=='none'))
         for _,badge in ipairs(table_of(server.active)) do
-            if type(badge)=='string' and holds then
+            if type(badge)=='string' and holds and not (declined and badge=='DYN' and not server.processed) then
                 if details[badge] then details[badge].active=true else put(badge,true,badge) end
             end
         end
@@ -347,7 +350,9 @@ local function enhancement_state(view)
         local target=r and number(r.target_nits) and string.format(' for a %d-nit target',r.target_nits) or ''
         local now,was=delivered_profile(view.video),source_profile(s)
         if not (was==7 and now==8) then put('RPU',true,'RPU: reshaping applied on this device by '..how) end
-        put('DYN',true,'DYN: per-shot Dolby display mapping on this device'..target..' by '..how)
+        if not declined then
+            put('DYN',true,'DYN: per-shot Dolby display mapping on this device'..target..' by '..how)
+        end
         -- The level speaks for the native renderer. Other renderers, and mpv
         -- builds without the level, keep the inference from the stream.
         local k,disagree,scan=el_kind(view)
@@ -360,7 +365,7 @@ local function enhancement_state(view)
         local composed=view.native['enhancement-layer-composed']
         if type(composed)=='boolean' and not (r and r.kind~='native') then
             if composed then
-                put('EL',true,"EL: plurx Player's Dolby renderer composed the enhancement layer into the picture it is mapping"..kind)
+                put('EL',true,"EL: plurx Player's Dolby renderer composed the enhancement layer into the rendered picture"..kind)
             end
         elseif r and now==7 and s.dv_el_present==true then
             put('EL',true,'EL: the dual-layer Profile 7 stream reached this device, which pairs its enhancement layer'..kind)
