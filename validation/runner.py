@@ -257,10 +257,11 @@ def _glob_fragment(pattern: str) -> str:
     return "".join(pieces)
 
 
-# Every caller scans the same catalog patterns over and over: lint once per
-# tracked file, history once per commit. The catalog bounds the set, so the
-# cache does not. A cap the catalog outgrows (1,412 patterns against 1,024 on
-# 2026-12-21) evicts each pattern before its next use and recompiles them all.
+# Callers scan the same patterns over and over: lint tries the catalog's for
+# every tracked file. Patterns come from the catalog, repository config and
+# constants, which bound the set, so the cache does not. A cap the catalog
+# outgrows (1,412 patterns against 1,024 on 2026-12-21) evicts each pattern
+# before its next use and recompiles them all.
 @lru_cache(maxsize=None)
 def glob_regex(pattern: str) -> re.Pattern[str]:
     """Compile a repository-relative glob where ``**`` crosses directories."""
