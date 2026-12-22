@@ -559,6 +559,10 @@ jobs:
           lane: main-fast-rust
       - name: Run the Rust gate
         run: make fast-rust-gate
+      # Clippy above never sees non-Linux code. This is the only thing on a
+      # pull request that compiles plurxd for macOS (docs/ci/MACOS-CROSS-CHECK.md).
+      - name: Type-check the macOS release binaries
+        run: scripts/check-macos-cross
       - name: Report the build's memory use
         if: always()
         run: python3 scripts/ci-cargo-jobs --report
