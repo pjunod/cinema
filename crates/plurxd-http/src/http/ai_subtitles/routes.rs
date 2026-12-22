@@ -192,41 +192,38 @@ pub(crate) async fn start(
             for choice in &choices {
                 match choice {
                     selection::Source::Text(track, language) if text_ready => {
-                        match crate::subtitle_text_translation::cached_input_bytes(
+                        // One that is unusable, or whose extraction just failed,
+                        // is passed over: the next choice may still work.
+                        if let Ok(bytes) = crate::subtitle_text_translation::cached_input_bytes(
                             &crate::subtitle_translation_app::text_worker(&state),
                             &file,
                             track.index,
                         )
                         .await
                         {
-                            Ok(bytes) => {
-                                if let Some(track_index) = audio {
-                                    audio_fallback = Some(AudioFallback {
-                                        track_index,
-                                        speech_profile_id:
-                                            crate::subtitle_translation::profile::for_quality(
-                                                SpeechTask::TranslateToEnglish,
-                                                quality,
-                                            )
-                                            .id()?,
-                                    });
-                                }
-                                // Before the receipt exists: the job may be
-                                // submitted only after this answer.
-                                if quota_blocks(&state, &user, &file, choice, quality).await? {
-                                    return Err(ai_subtitles::busy());
-                                }
-                                chosen = Some((
-                                    IntentRoute::Text,
-                                    track.index,
-                                    Some(language.clone()),
-                                    bytes.map(|bytes| hex::encode(Sha256::digest(bytes))),
-                                ));
-                                break;
+                            if let Some(track_index) = audio {
+                                audio_fallback = Some(AudioFallback {
+                                    track_index,
+                                    speech_profile_id:
+                                        crate::subtitle_translation::profile::for_quality(
+                                            SpeechTask::TranslateToEnglish,
+                                            quality,
+                                        )
+                                        .id()?,
+                                });
                             }
-                            // Unusable, or its extraction just failed: the
-                            // next choice may still work.
-                            Err(_) => {}
+                            // Before the receipt exists: the job may be
+                            // submitted only after this answer.
+                            if quota_blocks(&state, &user, &file, choice, quality).await? {
+                                return Err(ai_subtitles::busy());
+                            }
+                            chosen = Some((
+                                IntentRoute::Text,
+                                track.index,
+                                Some(language.clone()),
+                                bytes.map(|bytes| hex::encode(Sha256::digest(bytes))),
+                            ));
+                            break;
                         }
                     }
                     selection::Source::Audio(track, _) if options.from_audio => {

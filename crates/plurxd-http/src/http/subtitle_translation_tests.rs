@@ -2876,7 +2876,7 @@ async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quot
                 }
             };
             let joined_id = joined["id"].as_str().expect("joined operation").to_owned();
-            watch(&f.viewer, id, &first_request["playback_id"], 42_000)
+            let _ = watch(&f.viewer, id, &first_request["playback_id"], 42_000)
                 .await
                 .expect("a text viewer reports its playhead");
             assert_eq!(position(f.viewer.id, id.to_owned()).await, 42_000);
@@ -2885,7 +2885,7 @@ async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quot
                 0,
                 "another playback of the same work keeps its own playhead"
             );
-            watch(&f.viewer, id, &second_playback["playback_id"], 7_000)
+            let _ = watch(&f.viewer, id, &second_playback["playback_id"], 7_000)
                 .await
                 .expect("wrong playback is a no-op");
             assert_eq!(position(f.viewer.id, id.to_owned()).await, 42_000);
@@ -2904,7 +2904,7 @@ async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quot
                     .expect("same account still watches"),
                 2
             );
-            watch(&f.viewer, id, &first_request["playback_id"], 9_000)
+            let _ = watch(&f.viewer, id, &first_request["playback_id"], 9_000)
                 .await
                 .expect("a released viewer may still report");
             assert_eq!(
