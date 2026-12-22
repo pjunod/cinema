@@ -250,6 +250,15 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "plurxd-app/job_manager.rs",
         "background_work_loop_with_ready",
     ),
+    // A pass waiting for the output lane looks again: the answer can only
+    // end the wait, and an unreadable view keeps it waiting. After the wait
+    // the claim re-reads its row from the Store.
+    (
+        "plurxd-app/job_manager.rs",
+        "read_preparation_lanes",
+        "plurxd-app/job_manager.rs",
+        "output_withdrawn",
+    ),
     // The scheduler's produce-cache wake opens the same lanes.
     (
         "plurxd-app/job_manager.rs",
