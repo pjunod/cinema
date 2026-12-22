@@ -1069,6 +1069,61 @@ impl SourceResponseGuard {
         }
     }
 }
+/// `wait`'s output, or `None` once its viewer has left. Only for a wait that
+/// owns no work: dropping it must leave nothing to settle.
+async fn unless_retired<T>(
+    changed: &tokio::sync::Notify,
+    retired: impl Fn() -> bool,
+    wait: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(wait);
+    loop {
+        // Registered before the look, so a retirement between them wakes it.
+        let notification = changed.notified();
+        tokio::pin!(notification);
+        notification.as_mut().enable();
+        if retired() {
+            return None;
+        }
+        tokio::select! {
+            output = &mut wait => return Some(output),
+            () = &mut notification => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod unless_retired_tests {
+    use super::unless_retired;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A viewer who leaves ends the wait; any other change does not.
+    #[tokio::test]
+    async fn a_departed_viewer_ends_a_start_that_waits_for_shared_work() {
+        let changed = tokio::sync::Notify::new();
+        let retired = AtomicBool::new(false);
+        let left = || retired.load(Ordering::Acquire);
+        let mut waiting = Box::pin(unless_retired(&changed, left, std::future::pending::<()>()));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        changed.notify_waiters();
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        retired.store(true, Ordering::Release);
+        changed.notify_waiters();
+        assert_eq!(waiting.await, None);
+
+        let entered = AtomicBool::new(false);
+        let work = async { entered.store(true, Ordering::Release) };
+        assert_eq!(unless_retired(&changed, left, work).await, None);
+        assert!(
+            !entered.load(Ordering::Acquire),
+            "no work after the viewer left"
+        );
+
+        retired.store(false, Ordering::Release);
+        assert_eq!(unless_retired(&changed, left, async { 7 }).await, Some(7));
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 impl TranscodeManager {
     /// Hold the Source's cold-index scan after its child spawns, so a test can
@@ -2578,8 +2633,9 @@ impl TranscodeManager {
 
     /// The second prerequisite of a copy: evidence for the audio it copies
     /// beside its video. It is inert node-local evidence like the index, so
-    /// the same Source permission surrounds its read, and a pass this start
-    /// cannot wait out completes for the next one.
+    /// the same Source permission surrounds its read. The pass belongs to no
+    /// start: one this start cannot wait out, or whose viewer leaves, completes
+    /// for the next one.
     async fn prepare_source_copied_audio(
         &self,
         owner: &Arc<SourceViewerInner>,
@@ -2592,9 +2648,19 @@ impl TranscodeManager {
             .current_preparation(&owner.assignment)
             .await
             .map_err(|error| (error, None))?;
-        self.vod
-            .prepare_source_copied_audio(prepared.request(), prepared.file(), deadline)
+        let retired = || {
+            owner
+                .state
+                .lock()
+                .expect("Source worker state")
+                .retirement_requested
+        };
+        let evidence =
+            self.vod
+                .prepare_source_copied_audio(prepared.request(), prepared.file(), deadline);
+        unless_retired(&owner.changed, retired, evidence)
             .await
+            .ok_or((SourceWorkerError::Unavailable, None))?
             .map_err(|refused| match refused {
                 EvidenceWait::Deadline => (SourceWorkerError::Deadline, None),
                 EvidenceWait::Source(why) => (SourceWorkerError::Unsupported, Some(why)),
@@ -3269,6 +3335,9 @@ impl TranscodeManager {
                             &mut index_work,
                         ))
                         .await?;
+                        if retirement_requested() {
+                            return Err(SourceWorkerError::Unavailable);
+                        }
                         startup_stage = "copied_audio_preparation";
                         Box::pin(self.prepare_source_copied_audio(&owner, &prepared, deadline))
                             .await
