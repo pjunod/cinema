@@ -1562,7 +1562,15 @@ async fn waiters_share_one_thread_that_outlives_them_until_the_step_ends() {
         admissions.software_in_use() == 0
     })
     .await;
-    assert!(valid_sidecar(&cached, MAX_SIDECAR_BYTES).await);
+    // The thread comes back when the child step ends; the detached flight
+    // validates and renames the sidecar into place after that.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !valid_sidecar(&cached, MAX_SIDECAR_BYTES).await {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the detached flight publishes its sidecar");
     assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
