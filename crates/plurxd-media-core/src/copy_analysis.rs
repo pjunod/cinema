@@ -650,6 +650,10 @@ impl CopyObservationSet {
 
     /// The set of one exact source before any rows: its binding is the source
     /// key, generation and the init contract its observations must share.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Every input is part of the set's binding, so a caller that omits one must not compile"
+    )]
     fn empty(
         catalog_namespace: &str,
         source: &AnalysisCoordinationSource,
