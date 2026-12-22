@@ -1,7 +1,7 @@
 # A tunnelled start that hung the device's audio output was never remembered, so every later play of that sound failed the same way; it is now remembered the first time.
 [[fixes]]
 id = "android.tunnelled-start-broke-output"
-commits = ["b570530c01bc959d610660b9937ffe24d82f2bd7"]
+commits = ["b570530c01bc959d610660b9937ffe24d82f2bd7", "3d72573d37520d6a7c38baee7c852e2a7e3d84b9"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/TunnelingRecovery.kt"
 source_anchor = "fun outputStayedDown(positionMs: Long, bufferedPositionMs: Long): Pair<AudioPathKind, String>? {"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/TunnelingRecoveryTest.kt"
