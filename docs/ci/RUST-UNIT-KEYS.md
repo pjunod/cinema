@@ -52,9 +52,9 @@ parents while a crate's non-dynamic inputs still match, and also reads the
 authenticated receipts of those commits. It can reuse individual passes
 outside the declared readers. A run publishes only what it ran, so a pass
 reused twice is still found under the key that produced it. The selector never
-transfers an old listing, a reader, or a case with a current-key failure, and
-it reuses nothing this way when a current-key receipt cannot be read or
-authenticated. A crate is dropped when its passes cover a listing
+transfers an old listing, a reader, or a case that failed under the current key
+or on a nearer commit. It looks no further back than the first commit, the head
+included, with a receipt it cannot read or authenticate. A crate is dropped when its passes cover a listing
 authenticated under the current key. Otherwise the current archive supplies
 the inventory, so a missing or new case remains due.
 

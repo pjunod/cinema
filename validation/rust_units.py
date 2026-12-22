@@ -1052,12 +1052,13 @@ def history(forge, authenticator, crate, key):
         # run-id types into a sorting error before authentication starts.
         artifacts = sorted((a for a in artifacts if isinstance(a, dict) and a.get("name") == name
                             and type(a.get("run_id")) is int and a["run_id"] > 0),
-                           key=lambda a: a["run_id"], reverse=True)[:MAX_CANDIDATES]
+                           key=lambda a: a["run_id"], reverse=True)
     except (NotAdopted, ValueError, TypeError) as error:
         print(f"{crate}: receipt lookup unavailable ({type(error).__name__}); its tests run")
         return {"passed": set(), "failed": set(), "listings": [], "runs": [], "complete": False}
-    passed, failed, listings, runs, complete = set(), set(), [], [], True
-    for artifact in artifacts:
+    passed, failed, listings, runs = set(), set(), [], []
+    complete = len(artifacts) <= MAX_CANDIDATES
+    for artifact in artifacts[:MAX_CANDIDATES]:
         try:
             outcome = authenticator.authenticate(artifact, crate, key)
         except (NotAdopted, UnitsError, KeyError, TypeError, ValueError, zipfile.BadZipFile) as error:
@@ -1108,11 +1109,12 @@ def previous_passes(forge, authenticator, crate, current_keys, ancestors):
     """(passes, runs) of non-readers from commits that differ solely in run-time reads.
 
     A run publishes only what it ran itself, so the passes a commit reused are
-    still found under the older key that produced them. The walk ends at the
-    first commit whose static inputs differ.
+    still found under the older key that produced them. A failure on a nearer
+    commit outranks an older pass. The walk ends at the first commit whose
+    static inputs differ or whose receipts cannot all be read.
     """
     readers = set(current_keys.dynamic_tests(crate))
-    passed, runs = set(), []
+    passed, failed, runs = set(), set(), []
     if not readers:
         return passed, runs
     static = current_keys.key(crate, dynamic=False)
@@ -1127,8 +1129,11 @@ def previous_passes(forge, authenticator, crate, current_keys, ancestors):
         # The old full key authenticates the original evidence. Never credit a
         # previous listing or a test that could have observed the modified files.
         found = history(forge, authenticator, crate, key)
-        passed |= {case for case in found["passed"] if case.split(" ", 1)[1] not in readers}
+        passed |= {case for case in found["passed"] - failed if case.split(" ", 1)[1] not in readers}
+        failed |= found["failed"]
         runs += found["runs"]
+        if not found["complete"]:
+            break
     return passed, runs
 
 

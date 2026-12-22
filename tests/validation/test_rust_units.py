@@ -562,6 +562,39 @@ reason = "reads member manifests"
         pending = self.adopt_after_reader_only_run(static_between=True)
         self.assertEqual(pending["crates"]["app"]["passed"], ["app aa::second"])
 
+    def test_a_nearer_failure_or_unreadable_receipt_outranks_an_older_pass(self):
+        path = "manual/walked.md"
+        self.manifest_revisions()
+        self.repo.write("validation/rust-unit-inputs.toml", (self.repo.root / "validation/rust-unit-inputs.toml")
+                        .read_text().replace('reads = ["crates/*/Cargo.toml"]', 'reads = ["manual/**"]'))
+        config = ru.Config.load((self.repo.root / "validation/rust-unit-inputs.toml").read_text())
+        keys = []
+        for text in ("oldest", "nearer", "head"):
+            self.repo.write(path, text)
+            keys.append(ru.Keys(ru.Tree(self.repo.commit(text), self.repo.root), config))
+        oldest, nearer, head = keys
+        self.assertEqual(len({k.key("app") for k in keys}), 3)
+        self.assertEqual(len({k.key("app", dynamic=False) for k in keys}), 1)
+
+        def outcome(passed=(), failed=(), complete=True):
+            return {"passed": set(passed), "failed": set(failed), "listings": [], "runs": [], "complete": complete}
+
+        old = outcome(["app aa::first", "app aa::third"])
+        for near, expected in ((outcome(["app aa::fourth"], ["app aa::third"]), {"app aa::first", "app aa::fourth"}),
+                               (outcome(["app aa::fourth"], complete=False), {"app aa::fourth"})):
+            found = {oldest.key("app"): old, nearer.key("app"): near}
+            with self.subTest(near=near), \
+                    mock.patch.object(ru, "history", side_effect=lambda f, a, c, key: found[key]):
+                walk = ru.Ancestors(head.tree, config)
+                self.assertEqual(ru.previous_passes(None, None, "app", head, walk)[0], expected)
+
+    def test_history_is_incomplete_when_older_receipts_are_not_read(self):
+        config = ru.Config.load(CONFIG)
+        forge = self.forge()
+        auth = ru.Authenticator(forge, current_run=99, config=config, repository=str(self.repo.root))
+        with mock.patch.object(ru, "MAX_CANDIDATES", 0):
+            self.assertIs(ru.history(forge, auth, "app", self.key)["complete"], False)
+
     def test_history_is_incomplete_when_the_lookup_or_a_receipt_is_unusable(self):
         config = ru.Config.load(CONFIG)
         for options, broken, expected in (({}, False, True), ({"publisher_log": "no upload"}, False, False),
