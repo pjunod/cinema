@@ -160,7 +160,9 @@ BUILD_SPECS = {
     # Plex settings and HDR10+ delivered attributes add Node cases only.
     # The standalone default build chooses the daemon variant in the docker
     # and docker-up recipes; no native recipe changes.
-    'Makefile': 'aeba0d4df2c26f2a97422b9d195345a2012c84ee5cf1924eaef5ac80e67d2804',
+    # Season air dates add their Node test to web-unit-check; no native recipe
+    # changes.
+    'Makefile': 'bc9640e7afb1e18a7e506bac26008a940118407a2afb4d1004acacbc0a85249d',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

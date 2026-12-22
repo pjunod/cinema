@@ -251,8 +251,12 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # features (plurx-core/hiqlite-store for crates with no cluster feature). It feeds only
 # compile.yml's targeted units check; every lane select, shard, verdict, merge-base and
 # archive command, filter, image, bound and the continuation schema are unchanged.
+# main-fast-lane.yml re-reviewed for the Rust gate's Cargo jobs: rust_compile sizes Cargo with
+# `ci-cargo-jobs --profile check` and a new always() step prints the build's memory use. It is
+# the Clippy gate; no unit select, build, shard, verdict or report command, filter, image or
+# bound changes.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': '0ca8eda8814be345abc1104d9cdcb8592edbea8928a3e031fbfc6e2047cfd08e',
+ '.github/workflows/main-fast-lane.yml': '8d153bbc8c8121eebacb1ca64bc254e69c04ea058619f873aa4fa4cfa01a4d4e',
  # Re-reviewed #2268. Only an empty plan substitutes [0] for Forgejo
  # matrix expansion. The job condition still skips that plan and every
  # nonempty plan supplies the original shard list and runner steps.

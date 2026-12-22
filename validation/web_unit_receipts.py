@@ -70,7 +70,8 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # The Node inventory adds both Plex settings and HDR10+ delivered attributes.
 # The standalone default build chooses the daemon variant in the docker and
 # docker-up recipes; no web command changes.
-MAKEFILE_SHA256 = 'aeba0d4df2c26f2a97422b9d195345a2012c84ee5cf1924eaef5ac80e67d2804'
+# Season air dates add tests/web/season-air-dates.test.js to web-unit-check.
+MAKEFILE_SHA256 = 'bc9640e7afb1e18a7e506bac26008a940118407a2afb4d1004acacbc0a85249d'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
