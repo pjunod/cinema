@@ -1206,6 +1206,23 @@ impl SourceViewerActor {
         ),
         LiveRefusal,
     > {
+        self.open_start_response_with_route(deadline)
+            .await
+            .map(|(response, guard, _)| (response, guard))
+    }
+    /// The same opening, with the durable route its own lease renewal
+    /// returned, so a caller that needs the route does not renew again.
+    pub(super) async fn open_start_response_with_route(
+        &self,
+        deadline: Instant,
+    ) -> Result<
+        (
+            crate::transcode::start_response::StartResponse,
+            SourceResponseGuard,
+            MediaSessionRoute,
+        ),
+        LiveRefusal,
+    > {
         let opened = self.open_start_response_classified(deadline).await;
         self.retire_on_terminal(opened.as_ref().err());
         opened
@@ -1343,6 +1360,7 @@ impl SourceViewerActor {
         (
             crate::transcode::start_response::StartResponse,
             SourceResponseGuard,
+            MediaSessionRoute,
         ),
         LiveRefusal,
     > {
@@ -1459,7 +1477,7 @@ impl SourceViewerActor {
             if let Some(check) = check {
                 return Err(refused(check, terminal));
             }
-            return Ok((response, guard));
+            return Ok((response, guard, route));
         }
         // A frozen VOD's facts or owner gone, or an object that cannot be
         // re-proven, is its end.
@@ -1517,7 +1535,7 @@ impl SourceViewerActor {
         if let Some(check) = check {
             return Err(refused(check, terminal));
         }
-        Ok((response, guard))
+        Ok((response, guard, route))
     }
     /// Actual selected-caption work shares the control's counted physical
     /// guard. Its HTTP observer may leave; this factory retains custody until
@@ -3015,14 +3033,19 @@ impl TranscodeManager {
             .await;
         self.source_workers.probe_hooks.before_fixed_inputs().await;
 
-        drop(owner.gate.current_preparation(&owner.assignment).await?);
+        let current = owner.gate.current_preparation(&owner.assignment).await?;
         operation
-            .prepare_fixed_inputs(deadline)
+            .prepare_fixed_inputs(current.assignment(), deadline)
             .await
             .map_err(refused)?;
+        drop(current);
         self.source_workers.probe_hooks.before_fixed_collect().await;
-        drop(owner.gate.current_preparation(&owner.assignment).await?);
-        let report = operation.fixed_report(deadline).await.map_err(refused)?;
+        let current = owner.gate.current_preparation(&owner.assignment).await?;
+        let report = operation
+            .fixed_report(current.assignment(), deadline)
+            .await
+            .map_err(refused)?;
+        drop(current);
         // Pure refinement consumes only immutable facts from this SAME M.
         // It neither exports the SourceCell File nor repeats native discovery.
         let refinement = self.resolve_adaptive_encoding_from_probe(

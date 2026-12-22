@@ -273,6 +273,8 @@ pub(crate) struct SourceControlAuthority<'a> {
     actor: SourceViewerActor,
     source: &'a crate::fragment_index_cluster::SourceFence,
     proof: Option<Box<plurx_core::sharing_source_sessions::SourceOwnedRouteAuthority>>,
+    /// The durable recipe this control validated and will project.
+    recipe_json: &'a str,
     deadline: Instant,
 }
 impl SourceControlAuthority<'_> {
@@ -307,6 +309,7 @@ impl SourceControlAuthority<'_> {
             || route.owner_node_id != control.owner_node_id
             || u64::try_from(route.owner_epoch).ok() != Some(control.owner_epoch)
             || route.publication_ready_at_ms != 0
+            || route.recipe_json != self.recipe_json
         {
             return Err(ControlStateError::Unavailable);
         }
@@ -385,7 +388,11 @@ impl SourceViewerActor {
         if Instant::now() >= deadline {
             return Err(SourceWorkerError::Deadline);
         }
-        let (current_response, guard) = self.open_start_response(deadline).await?;
+        // Opening the response proved this owner's authority and renewed its
+        // lease; use the route that renewal returned. The acceptance fence is
+        // the second, fresh proof `refresh` takes under the lifecycle gate.
+        let (current_response, guard, route) =
+            self.open_start_response_with_route(deadline).await?;
         if current_response.session_id != response.session_id {
             return Err(SourceWorkerError::Unavailable);
         }
@@ -394,8 +401,6 @@ impl SourceViewerActor {
             .manager
             .upgrade()
             .ok_or(SourceWorkerError::Unavailable)?;
-        let proof = self.0.gate.current_owned(&self.0.assignment).await?;
-        let route = self.0.gate.renew_with(&self.0.assignment, &proof).await?;
         let recipe: crate::transcode::SessionRequest =
             serde_json::from_str(&route.recipe_json).map_err(|_| SourceWorkerError::Unavailable)?;
         if !crate::media_sessions::source_session_request_is_valid(
@@ -413,6 +418,7 @@ impl SourceViewerActor {
                 .as_ref()
                 .ok_or(SourceWorkerError::Unavailable)?,
             proof: None,
+            recipe_json: &route.recipe_json,
             deadline,
         };
         let control = LocalControlRequest {

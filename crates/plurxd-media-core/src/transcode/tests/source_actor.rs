@@ -283,6 +283,19 @@ const SOURCE_FIXTURE_PROCESSED_DEADLINE: u8 = 68;
 const SOURCE_FIXTURE_PROCESSED_ADMIN_STOP: u8 = 69;
 /// The non-growing owner's start budget read fails (VOD presentation off).
 const SOURCE_FIXTURE_REFUSED_START_BUDGET: u8 = 70;
+/// Encoded planning held past the retained observation's age, with the
+/// purpose capability gone when it resumes.
+#[cfg(target_os = "linux")]
+const SOURCE_FIXTURE_AGED_PLANNING_LOST_FLOOR: u8 = 71;
+
+/// Modes whose encoded planning runs under the fixed P/M owner on Linux.
+fn source_fixture_fixed_planning(mode: u8) -> bool {
+    #[cfg(target_os = "linux")]
+    if mode == SOURCE_FIXTURE_AGED_PLANNING_LOST_FLOOR {
+        return true;
+    }
+    (12..=20).contains(&mode)
+}
 
 /// Activity is visible under the admitted Source owner before any processed
 /// Start publishes, and its admin Stop waits for the owned child and reader.
@@ -321,6 +334,7 @@ async fn source_processed_trial_past_its_deadline_releases_the_preparation_slot(
 /// Modes whose Source owns native subtitles.
 fn source_fixture_native(mode: u8) -> bool {
     mode >= 21
+        && !source_fixture_fixed_planning(mode)
         && !matches!(
             mode,
             SOURCE_FIXTURE_PROFILE5_PROOF
@@ -332,7 +346,8 @@ fn source_fixture_native(mode: u8) -> bool {
 
 /// Modes whose prepared recipe is an encode.
 fn source_fixture_encoded(mode: u8) -> bool {
-    (12..=20).contains(&mode) || matches!(mode, 29 | 31 | 58 | SOURCE_FIXTURE_PROFILE5_PROOF)
+    source_fixture_fixed_planning(mode)
+        || matches!(mode, 29 | 31 | 58 | SOURCE_FIXTURE_PROFILE5_PROOF)
 }
 
 /// The Source runs a Profile 5 encode's pixel proof as its own child, under
@@ -477,7 +492,7 @@ async fn source_copy_preadmission_fixture_with_video(
     eprintln!("Source fixture: Source schema prepared");
     #[cfg(target_os = "linux")]
     let fixed_runtime = if fixed_case.is_some()
-        || (12..=20).contains(&mode)
+        || source_fixture_fixed_planning(mode)
         || (80..=83).contains(&mode)
     {
         Some(
@@ -1952,6 +1967,10 @@ async fn source_actual_actor(
                 )
             }
         }
+        #[cfg(target_os = "linux")]
+        SOURCE_FIXTURE_AGED_PLANNING_LOST_FLOOR => {
+            Some(manager.source_probe_hooks_for_test().pause_before_spawn())
+        }
         20 => Some(manager.source_probe_hooks_for_test().pause_after_evidence()),
         SOURCE_FIXTURE_PROFILE5_PROOF => Some(
             manager
@@ -2344,7 +2363,7 @@ async fn source_actual_actor(
         let held = tokio::time::timeout(Duration::from_secs(30), pause.reached())
             .await
             .expect("FAILURE watchdog: original Source stage was not reached");
-        let fixed = cfg!(target_os = "linux") && (12..=20).contains(&mode);
+        let fixed = cfg!(target_os = "linux") && source_fixture_fixed_planning(mode);
         assert_eq!(
             manager.admissions().software_in_use(),
             if fixed || mode == 20 { 0 } else { 4 }
@@ -2432,7 +2451,10 @@ async fn source_actual_actor(
             std::fs::write(&file.path, b"changed physical Source before scan")
                 .expect("actual held Source object drift");
         }
-        if matches!(mode, 11 | 18 | 27) {
+        let lost_floor = matches!(mode, 11 | 18 | 27);
+        #[cfg(target_os = "linux")]
+        let lost_floor = lost_floor || mode == SOURCE_FIXTURE_AGED_PLANNING_LOST_FLOOR;
+        if lost_floor {
             client
                 .execute(
                     "DELETE FROM cluster_node_capabilities WHERE capability=$1",
@@ -2443,7 +2465,10 @@ async fn source_actual_actor(
                 .await
                 .expect("actual purpose capability disappearance after observation");
         }
-        if matches!(mode, 9 | 16 | 25) {
+        let aged = matches!(mode, 9 | 16 | 25);
+        #[cfg(target_os = "linux")]
+        let aged = aged || mode == SOURCE_FIXTURE_AGED_PLANNING_LOST_FLOOR;
+        if aged {
             tokio::time::sleep(Duration::from_millis(5100)).await;
         }
         assert_eq!(
@@ -2453,15 +2478,28 @@ async fn source_actual_actor(
         );
         assert_eq!(actor.settlement_status(), None);
         drop(held);
-        assert!(actor
-            .wait_ready(Instant::now() + Duration::from_secs(10))
-            .await
-            .is_err());
+        if fixed && mode == 16 {
+            actor
+                .wait_ready(Instant::now() + Duration::from_secs(30))
+                .await
+                .expect("planning runs on the current proof, not the retained observation's age");
+        } else {
+            assert!(actor
+                .wait_ready(Instant::now() + Duration::from_secs(10))
+                .await
+                .is_err());
+        }
         tokio::time::timeout(Duration::from_secs(10), actor.retire_for_test())
             .await
             .expect("actual index retirement budget")
             .expect("confirmed scan/no-media-producer cleanup");
         assert_eq!(manager.admissions().software_in_use(), 0);
+        if fixed && mode == 16 {
+            // This start was activated, so none of the refusal checks apply.
+            assert!(manager.source_lookup_for_test(&assignment).is_none());
+            ingress_monitor.join().await;
+            return;
+        }
         if mode == SOURCE_FIXTURE_PROFILE5_PROOF {
             assert!(
                 !plurx_core::process::priority::running()
@@ -3422,6 +3460,19 @@ async fn source_actual_actor(
             ingress_monitor.join().await;
             return;
         }
+        let lease_revision = || async {
+            client
+                .query_consistent(
+                    "SELECT revision FROM job_leases WHERE resource='session:'||$1",
+                    hiqlite::params!(bootstrap.generation.clone()),
+                )
+                .await
+                .expect("actual session lease")
+                .first_mut()
+                .expect("one session lease")
+                .get::<i64>("revision")
+        };
+        let (renewals_began, revision_before) = (Instant::now(), lease_revision().await);
         let (accepted, held) = actor
             .control(request.clone(), control_deadline())
             .await
@@ -3441,6 +3492,16 @@ async fn source_actual_actor(
             ControlDisposition::Replay
         );
         drop(replay_guard);
+        // One exchange renews the lease twice: once opening the live response
+        // and once under the lifecycle gate before acceptance. A third renewal
+        // spends the exchange's four-second budget proving nothing new. The
+        // owner's ten-second heartbeat may add its own renewals.
+        let renewals = lease_revision().await - revision_before;
+        let heartbeats = 1 + i64::try_from(renewals_began.elapsed().as_secs() / 10).expect("ticks");
+        assert!(
+            (4..=4 + heartbeats).contains(&renewals),
+            "two exchanges renewed {renewals} times with at most {heartbeats} heartbeats"
+        );
         let mut wrong = request.clone();
         wrong.control_epoch += 1;
         assert!(matches!(
@@ -4029,9 +4090,30 @@ async fn source_encoded_probe_retains_actual_permit_after_injected_wait_failure(
     Box::pin(source_copy_preadmission_fixture(15)).await;
 }
 
+/// The legacy probe checks the proof it carries to the child, so holding it
+/// past that proof's age refuses.
+#[cfg(not(target_os = "linux"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_encoded_probe_refuses_expired_original_observation() {
     Box::pin(source_copy_preadmission_fixture(16)).await;
+}
+
+/// Fixed planning takes a current proof before it collects. The retained
+/// observation's age is then not a reason to refuse a viewer on a slow host.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_encoded_planning_refreshes_past_the_retained_observation_age() {
+    Box::pin(source_copy_preadmission_fixture(16)).await;
+}
+
+/// The same aged planning still refuses when the current proof cannot be made.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_encoded_planning_past_the_retained_age_refuses_lost_purpose_floor() {
+    Box::pin(source_copy_preadmission_fixture(
+        SOURCE_FIXTURE_AGED_PLANNING_LOST_FLOOR,
+    ))
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

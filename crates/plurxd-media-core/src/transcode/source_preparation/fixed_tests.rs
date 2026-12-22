@@ -60,10 +60,13 @@ pub(in crate::transcode) async fn source_fixed_planning_fixture(
             .metadata_owners,
         1
     );
-    tokio::time::timeout_at(deadline.into(), operation.prepare_fixed_inputs(deadline))
-        .await
-        .expect("FAILURE watchdog: original source acquisition hung")
-        .expect("open actual original Source inputs under P");
+    tokio::time::timeout_at(
+        deadline.into(),
+        operation.prepare_fixed_inputs(assignment, deadline),
+    )
+    .await
+    .expect("FAILURE watchdog: original source acquisition hung")
+    .expect("open actual original Source inputs under P");
 
     // Deterministic cancellation of a borrowed daemon waiter after actual
     // source acquisition, before entering the original native collector. The
@@ -73,7 +76,7 @@ pub(in crate::transcode) async fn source_fixed_planning_fixture(
     };
     let original = state.work.lock().await;
     let owner_address = std::ptr::from_ref(&original.owner) as usize;
-    let mut waiting = Box::pin(operation.fixed_report(deadline));
+    let mut waiting = Box::pin(operation.fixed_report(assignment, deadline));
     std::future::poll_fn(|cx| {
         assert!(
             waiting.as_mut().poll(cx).is_pending(),
@@ -97,13 +100,16 @@ pub(in crate::transcode) async fn source_fixed_planning_fixture(
     );
     drop(original);
 
-    let report = tokio::time::timeout_at(deadline.into(), operation.fixed_report(deadline))
-        .await
-        .expect("FAILURE watchdog: same native collector hung")
-        .expect("run and join actual original FFprobe/FFmpeg tasks");
+    let report = tokio::time::timeout_at(
+        deadline.into(),
+        operation.fixed_report(assignment, deadline),
+    )
+    .await
+    .expect("FAILURE watchdog: same native collector hung")
+    .expect("run and join actual original FFprobe/FFmpeg tasks");
     assert!(report.document().contains("streams"));
     let replay = operation
-        .fixed_report(deadline)
+        .fixed_report(assignment, deadline)
         .await
         .expect("cached same-M replay");
     assert!(
@@ -265,7 +271,7 @@ pub(in crate::transcode) async fn source_native_cancelled_collector_cleanup_fixt
         start_source_fixed_probe(&runtime, request, snapshot, assignment.clone(), deadline)
             .expect("original P registered");
     operation
-        .prepare_fixed_inputs(deadline)
+        .prepare_fixed_inputs(assignment, deadline)
         .await
         .expect("actual original source opened");
     let SourceProbeState::Fixed(state) = &operation.state else {
@@ -281,7 +287,7 @@ pub(in crate::transcode) async fn source_native_cancelled_collector_cleanup_fixt
         .fixture_native_gate(false)
         .await
         .expect("gate only this original engine task");
-    let mut collecting = Box::pin(operation.fixed_report(deadline));
+    let mut collecting = Box::pin(operation.fixed_report(assignment, deadline));
     let started = tokio::time::timeout_at(deadline.into(), async {
         tokio::select! {
             started = gate.started() => started,
@@ -414,6 +420,8 @@ pub(in crate::transcode) async fn source_before_reservation_refusal_fixture(
     assignment
         .validate_observation_freshness(fresh_now_ms)
         .expect("original assignment observation starts genuinely fresh");
+    SourceProbeOperation::check_current_planning(assignment, assignment)
+        .expect("a fresh proof of the same dispatch may plan");
     let (snapshot, request) = original_source_request(&runtime, manager, prepared).await;
     let before = runtime.accounting().expect("baseline").used;
     let failure = start_source_fixed_probe(
@@ -444,6 +452,11 @@ pub(in crate::transcode) async fn source_before_reservation_refusal_fixture(
     assert!(
         assignment.validate_observation_freshness(now_ms).is_err(),
         "original observation must actually be stale"
+    );
+    assert_eq!(
+        SourceProbeOperation::check_current_planning(assignment, assignment),
+        Err("Source original planning observation expired".into()),
+        "a proof as old as the operation cannot stand in for a current one"
     );
     let file = prepared.file();
     let media_file_id = assignment.binding().file_id().as_str().to_owned();
