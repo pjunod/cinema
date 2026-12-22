@@ -146,8 +146,9 @@ fn support_requires_actual_fresh_nonfuture_known_ram_at_unchanged_epoch() {
     install(&ledger).expect("fresh known RAM now permits support");
 }
 
-/// Every admission check ages the observation by the ledger's one clock, and
-/// each still refuses it just past the window.
+/// Claims and support installation both age the observation by the ledger's
+/// one clock, and both still refuse it just past the window. The Linux native
+/// entry check reads the same clock but needs a real native root to run.
 #[test]
 fn an_observation_admits_until_the_window_ends_and_not_after() {
     let ledger = ledger();
@@ -177,6 +178,11 @@ fn an_observation_admits_until_the_window_ends_and_not_after() {
 #[test]
 fn an_unheld_ledger_ages_its_observation_in_real_time() {
     let ledger = ledger();
+    // A clock stopped at any earlier moment would read before `before`.
+    let before = Instant::now();
+    let read = ledger.inner.lock().expect("state").clock.now();
+    assert!(before <= read && read <= Instant::now());
+
     let old = Instant::now() - FRESH_FOR - Duration::from_millis(1);
     ledger
         .observe_capacity(cap(), old)
