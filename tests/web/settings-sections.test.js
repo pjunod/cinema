@@ -1168,6 +1168,7 @@ function developerPanels(){
       "const PlurxClusterPanel=globalThis.PlurxClusterPanel;",
       shippedSource("clusterSettingRows"), shippedSource("clusterBackupChecks"), shippedSource("clusterSettingChecks"),
       shippedSource("clusterChecksChip"), shippedSource("clusterChecksMore"), shippedSource("clusterChecksHtml"),
+      "let CLUSTER_ROW_OPEN={};", shippedSource("clusterRowOpen"), shippedSource("clusterRow"), shippedSource("clusterBackupVerdict"),
       shippedSource("clusterSettingRow"),
       shippedSource("clusterPlacementEvidenceNow"), shippedSource("clusterPlacementChecks"), shippedSource("clusterFeatureClock"),
       // The fourth time (see above): `clusterBackupCard` shipped with the
@@ -1281,12 +1282,12 @@ test("Developer holds three switches; everything else keeps its saves in its own
   // rows are advisory: no hard gate in code. It lives in Cluster now, on one
   // list with the other cluster-wide switches and one Save for all of them.
   const clusterHtml = panels.clusterSettingsSection({ settings, developerReadiness: readiness });
-  assert.match(clusterHtml, /<input type="checkbox" id="cluster-clock-enforced">/, "enforcement is off by default");
+  assert.match(clusterHtml, /<input type="checkbox" id="cluster-clock-enforced" aria-label="Enforce clock guard">/, "enforcement is off by default");
   assert.match(clusterHtml, /Requirements are advisory and never prevent saving, in either direction/);
   assert.doesNotMatch(clusterHtml, /Leaves Developer when/, "a graduated card no longer waits on anything");
   assert.match(
     panels.clusterSettingsSection({ settings: { ...settings, cluster_clock_guard_enforced: true }, developerReadiness: readiness }),
-    /<input type="checkbox" id="cluster-clock-enforced" checked>/,
+    /<input type="checkbox" id="cluster-clock-enforced" checked aria-label="Enforce clock guard">/,
   );
   for (const id of ["cluster-placement-enabled", "cluster-takeover-enabled", "bounded-catalogue-reads", "subcluster"])
     assert.match(clusterHtml, new RegExp(`<input type="checkbox" id="${id}"`), `Cluster owns ${id}`);
@@ -1368,7 +1369,7 @@ test("Developer holds three switches; everything else keeps its saves in its own
   const optedInSettings = {...settings,subtitle_cluster_sources:true,subtitle_backfill:true};
   const optedIn = panels.clusterSettingsSection({ settings: optedInSettings, developerReadiness: unmet })
     + panels.analysisSettingsPanel(optedInSettings, null, unmet);
-  assert.match(optedIn, /<input type="checkbox" id="subcluster" checked>/);
+  assert.match(optedIn, /<input type="checkbox" id="subcluster" checked aria-label="Shared subtitle tracks">/);
   // The chip counts only what was reported, and the server's evidence is
   // shown verbatim beside the requirement it belongs to.
   assert.match(optedIn, /data-clchip="subcluster"[^>]*><span class="clchip warn">0 of 1 checks<\/span>/);
@@ -1631,6 +1632,17 @@ test("a section repaint carries kept settings cards across as live nodes", () =>
   assert.equal(freshSettings.replaced,settingsCard);
   assert.equal(freshBackup.replaced,backupCard);
   assert.equal(backupCard.child.focused,1);
+  // The log card is kept too, so a filter, a height and the full window outlast
+  // a status change — and moving the node must not lose the reader's place.
+  const logCard=make("cluster-log"), logBox={scrollTop:120};
+  logCard.querySelectorAll=selector=>selector==="[data-keep-scroll]"?[logBox]:[];
+  dom={"cluster-log":logCard}; active=null;
+  const logKeep=keep.capture("cluster"), freshLog=make("cluster-log");
+  freshLog.replaceWith=other=>{freshLog.replaced=other;logBox.scrollTop=0;};
+  dom={"cluster-log":freshLog};
+  keep.restore(logKeep);
+  assert.equal(freshLog.replaced,logCard);
+  assert.equal(logBox.scrollTop,120);
   // Analysis keeps the backfill card across its own panel's Save.
   const backfill=make("subbackfillcard"); dom={subbackfillcard:backfill}; active=null;
   assert.deepEqual(keep.capture("analysis").nodes,[backfill]);
@@ -2389,7 +2401,7 @@ test("a standalone server keeps every local switch; cluster switches live only i
   const clustered=panels.clusterSettingsSection({settings,developerReadiness:{items:[]}});
   assert.match(clustered,/Remote media placement[\s\S]*Shared subtitle tracks/);
   assert.match(panels.clusterBackupCard(settings,{items:[]}),/id="backup-destination"/);
-  assert.match(clustered,/<input type="checkbox" id="subcluster" checked>/,
+  assert.match(clustered,/<input type="checkbox" id="subcluster" checked aria-label="Shared subtitle tracks">/,
     "moving a control never changes its saved value");
 });
 

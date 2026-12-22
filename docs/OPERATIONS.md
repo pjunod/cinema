@@ -918,11 +918,13 @@ endpoints' own gating; a non-admin never sees the tab or its data. The roster is
 read when you open the tab, not on every Settings visit.
 
 The page runs top to bottom: header, **status strip**, an **alert slot** (empty
-when nothing needs action), **Nodes**, **Cluster features**, **Cluster
-settings** beside **Replicated database**, **Maintenance** beside **Backup**,
-and the **Cluster log**. Nothing on it is tabbed or remembered in the browser
-(rows and chips expand in place), and it grows with the roster rather than
-scrolling inside a box.
+when nothing needs action), **Nodes**, **Cluster settings**, **Replicated
+database**, **Cluster features**, **Maintenance**, **Backup** and the **Cluster
+log**. Every card is the full width of the page. Nothing on it is tabbed or
+remembered in the browser: a row opens in place when you press its name, and one
+with something to report (a restart blocker or warning, a storage fault) opens by
+itself. Closing such a row holds until what it reports changes, and its one-line
+state still says so.
 
 The header reads `<n> nodes · sampled <age>`; the age is the oldest direct
 sample and moves in place without a fetch. **Refresh** re-reads the roster and
@@ -1031,19 +1033,23 @@ fences, are answered by the server when you act, as a refused-operation alert.
 One list, one **Save**, one request carrying all five switches: Remote media
 placement, Session takeover (under it), Local catalogue reads, Enforce clock
 guard and Shared subtitle tracks. **Transport recovery** is listed as `always
-on`. Each row's chip, such as `3 of 4 checks`, expands to the full description
-and each requirement's status, detail and the server's evidence verbatim. It
-counts only requirements the server reports a status for, and reads `checking…`
-or `checks unavailable` otherwise.
+on`. Pressing a row's name opens the full description and each requirement's
+status, detail and the server's evidence verbatim; only the checkbox changes the
+setting. The row's reading, such as `3 of 4 checks`, counts only requirements the
+server reports a status for, and says `checking…` or `checks unavailable`
+otherwise. **Save** appears once something changed.
 
-Readiness is advisory: a chip never disables a switch or Save, and a Save is
+Readiness is advisory: a check never disables a switch or Save, and a Save is
 never refused for runtime state. Unsaved changes survive repaints and **Refresh**.
 
 #### Replicated database
 
-The store, apart from the machines carrying it: a health pill and a ledger of backend, leader and term, quorum commit against this node's applied
-index, behind-by, last converged, WAL, snapshots, database size, read capacity,
-protocol range and reading age (updated in place).
+The store, apart from the machines carrying it: its health, then leader and
+term, behind-by, last converged, database size, voters and reading age (updated
+in place). **Raft and storage details** holds backend, quorum commit, this node's
+applied index, WAL, snapshots, read capacity and protocol range. Its one-line
+reading covers the WAL and snapshots, and the row opens by itself on a WAL or
+snapshot fault, though not for log entries still being flushed.
 
 #### Maintenance, Backup and the log
 
@@ -1054,14 +1060,17 @@ candidate node, otherwise the row names the host to open. **Leader election** (m
 force-election dialog: a bounded campaign request, never a quorum override. **Diagnostics** downloads a support bundle or roster snapshot.
 
 **Backup** holds the destination, daily time (UTC) and retention, with its own
-**Save**, a status pill and a readiness chip. The full-width **Cluster log**
-below has a level filter, auto-refresh and Refresh.
+**Save**, a one-line state and its checks. With no destination it is one line,
+`Not scheduled`, with **Set up**. The **Cluster log** has a text filter over the
+lines on screen, a severity choice, auto-refresh, Refresh, three heights and a
+drag handle, and **Full window** (Escape closes it). The filter hides lines; it
+does not change what a roster snapshot exports.
 
 #### Not clustered and disabled
 
 A machine that is not in a cluster gets a shorter page: a calm sentence, the
-settings, a **Replicated database** ledger that names the backend and says there
-are no peers, Backup and the log. There is no roster, restart verdict or
+settings, a **Replicated database** line that names the backend and says there
+is nothing to replicate, Backup and the log. There is no roster, restart verdict or
 maintenance, because eleven `unknown` rows would read as a failed read rather
 than as an install with no Raft in it. With clustering disabled the page says so
 and nothing more.
@@ -1237,7 +1246,7 @@ redacted all-voter status, cluster log, README, and checksum manifest;
 **Download roster snapshot** captures the current browser roster and loaded log.
 Both are evidence for repair work, not restore artifacts.
 
-The **Cluster log** under the roster holds membership, Hiqlite, and Raft events
+The **Cluster log** at the foot of the page holds membership, Hiqlite, and Raft events
 in its own 2,000-line process-local ring. Those events do not consume the
 general Settings → System log ring; cluster warnings and errors still reach
 stdout/journald so a startup failure remains visible without the web UI.
