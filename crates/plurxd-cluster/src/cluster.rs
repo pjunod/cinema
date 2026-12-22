@@ -3119,6 +3119,7 @@ pub mod calls {
         /// A transport over the membership manager's pooled client. Building one
         /// is cheap and opens nothing: every transport made from the same cluster
         /// membership shares one connection pool, however many callers make one.
+        /// Only [`Self::for_session`] leaves it.
         #[cfg(feature = "cluster")]
         pub(super) fn new(membership: MembershipManager) -> Self {
             let client = membership.peer_http().into_result();
@@ -3133,13 +3134,16 @@ pub mod calls {
         /// for a request the peer may register under that session's custody,
         /// and so close when the session retires.
         #[must_use]
+        #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
         pub fn for_session(&self, session: &str) -> Self {
-            let mut transport = self.clone();
-            #[cfg(feature = "cluster")]
-            if let Signer::Raft(membership) = &self.signer {
-                transport.client = membership.session_http(session).into_result();
+            match &self.signer {
+                Signer::Local(_) => self.clone(),
+                #[cfg(feature = "cluster")]
+                Signer::Raft(membership) => Self {
+                    client: membership.session_http(session).into_result(),
+                    ..self.clone()
+                },
             }
-            transport
         }
 
         /// A standalone node's transport: it has no peer, so it has no

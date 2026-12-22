@@ -2190,6 +2190,12 @@ impl PeerHttpClient {
     }
 }
 
+/// How long a session's pool outlives the start of its last request. The pool
+/// itself closes a connection idle for `PEER_POOL_IDLE_TIMEOUT`, so keeping it
+/// holds no socket; the rest is room for requests that take longer than that
+/// to answer, whose connection is worth reusing afterwards.
+const SESSION_HTTP_RETENTION: Duration = PEER_POOL_IDLE_TIMEOUT.saturating_mul(6);
+
 /// One connection pool per shared-playback session this node forwards.
 ///
 /// The owner of a shared session registers the connection a forwarded request
@@ -2208,13 +2214,13 @@ struct SessionHttpClient {
 }
 
 impl SessionHttpClients {
-    /// The session's pool. One unused for `PEER_POOL_IDLE_TIMEOUT` has no idle
-    /// connection left to reuse, so it is forgotten; a response still
-    /// streaming owns its connection and is not affected.
+    /// The session's pool, forgotten once no request has started on it for
+    /// [`SESSION_HTTP_RETENTION`]. A request or response still under way owns
+    /// its connection and is not affected.
     fn client(&self, session: &str) -> PeerHttpClient {
         let now = std::time::Instant::now();
         let mut clients = self.0.lock().expect("session peer HTTP pools");
-        clients.retain(|entry| now.duration_since(entry.used) < PEER_POOL_IDLE_TIMEOUT);
+        clients.retain(|entry| now.duration_since(entry.used) < SESSION_HTTP_RETENTION);
         if let Some(entry) = clients.iter_mut().find(|entry| entry.session == session) {
             entry.used = now;
             return entry.client.clone();

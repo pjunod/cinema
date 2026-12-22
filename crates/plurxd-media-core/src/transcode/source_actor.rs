@@ -1304,9 +1304,8 @@ impl SourceViewerActor {
             .expect("Source worker state")
             .retirement_requested
     }
-    #[cfg(any(test, feature = "test-support"))]
-    /// Every response this owner sent has ended and its connection has closed,
-    /// so no response still watches the source file.
+    /// Wait until every response this owner sent has ended and its connection has
+    /// closed, so no response still watches the source file.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn responses_closed_for_test(&self) {
         loop {

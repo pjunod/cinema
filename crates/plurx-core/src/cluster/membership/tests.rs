@@ -69,15 +69,22 @@ async fn a_session_pool_reuses_its_own_connection_and_shares_none() {
     let first = carried_by("first").await;
     let second = carried_by("second").await;
     assert_ne!(first, second, "two sessions never share a connection");
-    // An HTTP/1.1 connection returns to its pool just after the body is read.
+    // An HTTP/1.1 connection returns to its pool just after the body is read,
+    // so a request may still miss it: two in a row on one is the reuse.
+    let mut last = first;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while carried_by("first").await != first {
-            tokio::task::yield_now().await;
+        loop {
+            let next = carried_by("first").await;
+            assert_ne!(next, second, "two sessions never share a connection");
+            if next == last {
+                return;
+            }
+            last = next;
         }
     })
     .await
     .expect("a session reuses its own connection");
-    assert_ne!(carried_by("second").await, first);
+    assert_ne!(carried_by("second").await, last);
     peer.abort();
 }
 
