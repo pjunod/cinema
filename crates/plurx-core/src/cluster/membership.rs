@@ -2159,9 +2159,11 @@ const PEER_CONNECT_TIMEOUT: Duration = crate::cluster::timing::membership::PEER_
 /// longer than the server's close, so it is set here, with margin.
 const PEER_POOL_IDLE_TIMEOUT: Duration = crate::cluster::timing::membership::PEER_POOL_IDLE_TIMEOUT;
 
-/// The one pooled HTTP client for `PeerTransport` requests between this node
-/// and its peers. (The short-lived clients this module builds for the Hiqlite
-/// management API are a different listener and are not pooled here.)
+/// The shared pooled HTTP client for `PeerTransport` requests between this node
+/// and its peers. Requests a peer may hold under one playback session's custody
+/// use that session's own pool instead ([`SessionHttpClients`]). (The
+/// short-lived clients this module builds for the Hiqlite management API are a
+/// different listener and are not pooled here.)
 ///
 /// The membership manager owns it because every peer request is made on the
 /// manager's behalf, and every clone of the manager shares it. A client built
@@ -2185,6 +2187,45 @@ impl PeerHttpClient {
     /// The pooled client, or why it could not be built.
     pub fn into_result(self) -> Result<reqwest::Client, String> {
         self.0
+    }
+}
+
+/// One connection pool per shared-playback session this node forwards.
+///
+/// The owner of a shared session registers the connection a forwarded request
+/// arrived on as one of the session's writers, and closes it when the session
+/// retires. On the shared pool that connection would next carry another
+/// session's request, or any other peer call, and retirement would close it
+/// under that request: a healthy peer reported unreachable. Here a session can
+/// only ever close its own connections.
+#[derive(Default)]
+struct SessionHttpClients(std::sync::Mutex<Vec<SessionHttpClient>>);
+
+struct SessionHttpClient {
+    session: String,
+    client: PeerHttpClient,
+    used: std::time::Instant,
+}
+
+impl SessionHttpClients {
+    /// The session's pool. One unused for `PEER_POOL_IDLE_TIMEOUT` has no idle
+    /// connection left to reuse, so it is forgotten; a response still
+    /// streaming owns its connection and is not affected.
+    fn client(&self, session: &str) -> PeerHttpClient {
+        let now = std::time::Instant::now();
+        let mut clients = self.0.lock().expect("session peer HTTP pools");
+        clients.retain(|entry| now.duration_since(entry.used) < PEER_POOL_IDLE_TIMEOUT);
+        if let Some(entry) = clients.iter_mut().find(|entry| entry.session == session) {
+            entry.used = now;
+            return entry.client.clone();
+        }
+        let client = PeerHttpClient::new();
+        clients.push(SessionHttpClient {
+            session: session.to_owned(),
+            client: client.clone(),
+            used: now,
+        });
+        client
     }
 }
 
@@ -4721,6 +4762,7 @@ impl FlooredClient {
 struct ReplicatedMembership {
     client: FlooredClient,
     peer_http: PeerHttpClient,
+    session_http: SessionHttpClients,
     local_metrics: hiqlite::LocalDbRaftMetrics,
     store: Arc<dyn Store>,
     identity: ClusterIdentity,
@@ -5218,6 +5260,17 @@ impl MembershipManager {
             .map_or_else(PeerHttpClient::new, |inner| inner.peer_http.clone())
     }
 
+    /// The pool for requests a peer may hold under this session's custody.
+    /// Every clone of a replicated manager returns the same pool for a session.
+    #[must_use]
+    pub fn session_http(&self, session: &str) -> PeerHttpClient {
+        self.inner
+            .as_ref()
+            .map_or_else(PeerHttpClient::new, |inner| {
+                inner.session_http.client(session)
+            })
+    }
+
     #[must_use]
     pub fn clock_guard(&self) -> Arc<super::clock::ClusterClockGuard> {
         Arc::clone(&self.clock)
@@ -5628,6 +5681,7 @@ impl MembershipManager {
                     floor: settings_floor,
                 },
                 peer_http: PeerHttpClient::new(),
+                session_http: SessionHttpClients::default(),
                 local_metrics,
                 store,
                 identity,

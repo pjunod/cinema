@@ -3129,6 +3129,19 @@ pub mod calls {
             }
         }
 
+        /// This transport over one shared-playback session's own connections:
+        /// for a request the peer may register under that session's custody,
+        /// and so close when the session retires.
+        #[must_use]
+        pub fn for_session(&self, session: &str) -> Self {
+            let mut transport = self.clone();
+            #[cfg(feature = "cluster")]
+            if let Signer::Raft(membership) = &self.signer {
+                transport.client = membership.session_http(session).into_result();
+            }
+            transport
+        }
+
         /// A standalone node's transport: it has no peer, so it has no
         /// client, and every request is refused locally before anything is
         /// signed or sent.

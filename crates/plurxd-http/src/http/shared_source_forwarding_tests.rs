@@ -291,6 +291,54 @@ async fn a_forwarded_refusal_names_its_stage_only_through_a_capable_owner() {
     .await
     .expect("finite real-member forwarded refusal fixture");
 }
+type PeerRequests = Arc<std::sync::Mutex<Vec<(std::net::SocketAddr, String)>>>;
+async fn record_peer_request(
+    axum::extract::State(seen): axum::extract::State<PeerRequests>,
+    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = request.uri().path();
+    if path.starts_with("/internal/") {
+        seen.lock()
+            .expect("peer requests")
+            .push((remote, path.to_owned()));
+    }
+    next.run(request).await
+}
+/// The owner closes a session's connections when it retires. One that also
+/// carried another session's request, or any other peer call, would be closed
+/// under it and report this healthy owner unreachable.
+fn assert_session_connections_are_exclusive(seen: &PeerRequests) {
+    const CONTROL: &str = "/internal/cluster/sharing/source/control";
+    let seen = seen.lock().expect("peer requests");
+    let sessions: Vec<_> = seen.iter().filter(|(_, path)| path == CONTROL).collect();
+    assert!(
+        sessions.len() >= 2,
+        "both Starts reached the owner: {seen:?}"
+    );
+    for (connection, _) in sessions {
+        let carried = seen.iter().filter(|(on, _)| on == connection).count();
+        assert_eq!(carried, 1, "{connection} carried more: {seen:?}");
+    }
+}
+/// A viewer's own HTTP/2 connection to `address`, and its driver.
+async fn outer_h2(
+    address: std::net::SocketAddr,
+) -> (
+    hyper::client::conn::http2::SendRequest<axum::body::Body>,
+    ClientDriver,
+) {
+    let socket = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("actual outer H2 socket");
+    let (sender, driver) =
+        hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .handshake::<_, axum::body::Body>(hyper_util::rt::TokioIo::new(socket))
+            .await
+            .expect("actual H2 handshake");
+    (sender, ClientDriver(tokio::spawn(driver)))
+}
 /// `fresh`: a new Start (its own request id), rather than the fixture's.
 async fn affirmed_forwarded_start(
     sender: &mut hyper::client::conn::http2::SendRequest<axum::body::Body>,
@@ -375,9 +423,15 @@ async fn actual_nonowner_forwarding(
     let mut worker = real_source_start_fixture_at(mode, worker_listener, fixture_body_budget).await;
     // Exercise both actual node and sharing routes with the strict sharing
     // fallback once; the ordinary web-shell fallback is irrelevant here.
+    // The connection each node-to-node request reached the owner on.
+    let peer_requests = PeerRequests::default();
     let worker_router = super::super::router((*worker.state).clone())
         .reset_fallback()
-        .merge(super::super::sharing::peer_router((*worker.state).clone()));
+        .merge(super::super::sharing::peer_router((*worker.state).clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&peer_requests),
+            record_peer_request,
+        ));
     let mut worker_server = FixtureServer::spawn(
         Arc::clone(
             worker
@@ -547,15 +601,7 @@ async fn actual_nonowner_forwarding(
                     .with_state(ingress.clone()),
             ),
     );
-    let socket = tokio::net::TcpStream::connect(ingress_address)
-        .await
-        .expect("actual outer H2 socket");
-    let (mut sender, driver) =
-        hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-            .handshake::<_, axum::body::Body>(hyper_util::rt::TokioIo::new(socket))
-            .await
-            .expect("actual H2 handshake");
-    let mut driver = ClientDriver(tokio::spawn(driver));
+    let (mut sender, mut driver) = outer_h2(ingress_address).await;
     let path = format!(
         "http://{ingress_address}/sharing/v1/items/{}/files/{}/sessions",
         worker.reference.item_id.as_str(),
@@ -598,10 +644,14 @@ async fn actual_nonowner_forwarding(
             .expect("stale capability row");
         ingress_sees_owner_capability(&ingress, &owner, false).await;
         // A new Start, refused the same way, so only the capability differs.
+        // On its own connection: the refused session's retirement closes the
+        // one its Start arrived on.
+        (sender, driver) = outer_h2(ingress_address).await;
         let (again, unnamed) = affirmed_forwarded_start(&mut sender, &path, &worker, true).await;
         assert_eq!(again, status, "{unnamed}");
         assert_eq!(unnamed["code"], named["code"], "{unnamed}");
         assert!(unnamed.get("stage").is_none(), "{unnamed}");
+        assert_session_connections_are_exclusive(&peer_requests);
         drop(sender);
         drop(driver);
         ingress_server.finish().await;

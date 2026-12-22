@@ -1,8 +1,9 @@
-/// Node-to-node HTTP reuses connections only while there is exactly one pool.
-/// A client built per call, or per transport, is a pool per call: the defect
-/// the pooled client replaced. So the production source may build one in two
-/// places only: the replicated manager's field, and the fallback for a
-/// manager with no cluster and so no peers.
+/// Node-to-node HTTP reuses connections only while there is exactly one pool
+/// for what may share one. A client built per call, or per transport, is a
+/// pool per call: the defect the pooled client replaced. So the production
+/// source may build one in four places only: the replicated manager's field,
+/// its per-session pools, and the two fallbacks for a manager with no cluster
+/// and so no peers.
 #[test]
 fn the_peer_http_pool_is_built_once_per_cluster_membership() {
     let source = include_str!("../membership.rs");
@@ -11,9 +12,10 @@ fn the_peer_http_pool_is_built_once_per_cluster_membership() {
         .expect("the test module follows the production code")];
     assert_eq!(
         production.matches("PeerHttpClient::new").count(),
-        2,
-        "PeerHttpClient::new belongs in ReplicatedMembership's initialiser and in \
-         peer_http()'s no-cluster fallback, nowhere else: a third site is a second pool"
+        4,
+        "PeerHttpClient::new belongs in ReplicatedMembership's initialiser, in \
+         SessionHttpClients::client and in the no-cluster fallbacks of peer_http() \
+         and session_http(), nowhere else: another site is another pool"
     );
     assert!(
         production.contains("map_or_else(PeerHttpClient::new, |inner| inner.peer_http.clone())"),
@@ -21,6 +23,62 @@ fn the_peer_http_pool_is_built_once_per_cluster_membership() {
     );
     assert!(production.contains(".pool_idle_timeout(PEER_POOL_IDLE_TIMEOUT)"));
     assert!(production.contains(".connect_timeout(PEER_CONNECT_TIMEOUT)"));
+}
+
+/// A session reuses its own connection and never another session's, so the
+/// peer closing one session's connections cannot reach any other request.
+#[tokio::test]
+async fn a_session_pool_reuses_its_own_connection_and_shares_none() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("peer listener");
+    let url = format!("http://{}/", listener.local_addr().expect("peer address"));
+    // Each answer names the accepted connection that carried the request.
+    let peer = tokio::spawn(async move {
+        for connection in 0_u32.. {
+            let (mut stream, _) = listener.accept().await.expect("peer connection");
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while let Ok(byte) = stream.read_u8().await {
+                    head.push(byte);
+                    if head.ends_with(b"\r\n\r\n") {
+                        head.clear();
+                        let body = connection.to_string();
+                        let answer = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if stream.write_all(answer.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let sessions = super::SessionHttpClients::default();
+    let carried_by = |session: &'static str| {
+        let client = sessions.client(session).into_result().expect("client");
+        let url = url.clone();
+        async move {
+            let answer = client.get(url).send().await.expect("peer answer");
+            answer.text().await.expect("connection number")
+        }
+    };
+    let first = carried_by("first").await;
+    let second = carried_by("second").await;
+    assert_ne!(first, second, "two sessions never share a connection");
+    // An HTTP/1.1 connection returns to its pool just after the body is read.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while carried_by("first").await != first {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a session reuses its own connection");
+    assert_ne!(carried_by("second").await, first);
+    peer.abort();
 }
 
 #[test]

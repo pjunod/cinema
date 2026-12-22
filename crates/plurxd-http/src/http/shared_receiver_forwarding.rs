@@ -432,6 +432,7 @@ pub(super) async fn exchange_custody(
         .media_sessions
         .receiver_forward_bounded(
             &authority.owner_node_id,
+            None,
             path,
             body,
             tokio::time::Instant::from_std(deadline),
@@ -667,6 +668,11 @@ async fn relay_operation_to_owner(
             )
         };
     let media = operation.media();
+    // The owner may register this request's connection under the session and
+    // closes it when the session retires, so it carries no other session. End
+    // registers none.
+    let session = (!matches!(operation, ReceiverForwardOperation::End))
+        .then(|| authority.session_id.to_string());
     let wire = ForwardEnvelope {
         hop: 1,
         remaining_ms: remaining(deadline)?,
@@ -687,6 +693,7 @@ async fn relay_operation_to_owner(
             .media_sessions
             .receiver_forward_stream(
                 &authority.owner_node_id,
+                &authority.session_id.to_string(),
                 body,
                 tokio::time::Instant::from_std(deadline),
             )
@@ -698,6 +705,7 @@ async fn relay_operation_to_owner(
             .media_sessions
             .receiver_forward_bounded(
                 &authority.owner_node_id,
+                session.as_deref(),
                 CONTROL_PATH,
                 body,
                 tokio::time::Instant::from_std(deadline),

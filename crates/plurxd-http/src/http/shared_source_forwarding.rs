@@ -828,9 +828,13 @@ fn wire<T: Serialize>(value: &T) -> Result<Vec<u8>, ApiError> {
         .filter(|body| body.len() <= MAX_WIRE_BYTES)
         .ok_or_else(invalid)
 }
+/// `session` is the owner identity the peer may register this connection
+/// under. Its retirement closes the connection, so such a request never
+/// travels on one that other requests share.
 async fn bounded<T: Serialize>(
     state: &AppState,
     owner: &str,
+    session: Option<&str>,
     path: &'static str,
     value: &T,
     deadline: Instant,
@@ -839,6 +843,7 @@ async fn bounded<T: Serialize>(
         .media_sessions
         .source_forward_bounded(
             owner,
+            session,
             path,
             wire(value)?,
             tokio::time::Instant::from_std(deadline),
@@ -887,6 +892,7 @@ async fn custody(
     let response = bounded(
         state,
         &held.authority.owner_node_id,
+        None,
         path,
         &request,
         deadline,
@@ -1600,6 +1606,7 @@ async fn route(
                 let prepared = bounded(
                     &state,
                     &fresh.candidate_node_id,
+                    None,
                     PREPARE_PATH,
                     &prepare,
                     deadline,
@@ -1691,6 +1698,7 @@ async fn route(
         } else {
             register(&state, &authority, &connection, deadline).await?
         };
+        let registered = ingress.registration_sequence.is_some();
         #[cfg(test)]
         eprintln!("Source forwarding ingress registered; dispatching owner operation");
         trace.at("ingress.owner_dispatch");
@@ -1720,6 +1728,7 @@ async fn route(
                 .media_sessions
                 .source_forward_stream(
                     &authority.owner_node_id,
+                    authority.owner_identity(),
                     self::wire(&wire)?,
                     tokio::time::Instant::from_std(deadline),
                 )
@@ -1730,6 +1739,9 @@ async fn route(
             let response = bounded(
                 &state,
                 &authority.owner_node_id,
+                // The owner registers this connection only for a registered
+                // ingress, and refuses an End that arrives on one it has.
+                registered.then(|| authority.owner_identity()),
                 CONTROL_PATH,
                 &wire,
                 deadline,
@@ -3015,7 +3027,7 @@ pub(super) async fn collect_fresh_location(
             },
         };
         probes.push(async move {
-            let response = bounded(state, &peer.node_id, LOCATE_PATH, &wire, deadline)
+            let response = bounded(state, &peer.node_id, None, LOCATE_PATH, &wire, deadline)
                 .await
                 .ok()?;
             #[cfg(test)]

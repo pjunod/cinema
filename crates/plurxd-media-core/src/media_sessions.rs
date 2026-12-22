@@ -5243,10 +5243,21 @@ impl MediaSessionCoordinator {
         )
     }
 
+    /// The peer transport for one forwarded request. `session` names the shared
+    /// session whose custody the owner may register the connection under; a
+    /// request that registers none shares the general pool.
+    fn forward_transport(&self, session: Option<&str>) -> PeerTransport {
+        session.map_or_else(
+            || self.transport.clone(),
+            |session| self.transport.for_session(session),
+        )
+    }
+
     /// Shared receiver bytes retain the existing authenticated streaming driver.
     pub async fn receiver_forward_stream(
         &self,
         owner_node_id: &str,
+        session: &str,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> Result<reqwest::Response, PeerTransportError> {
@@ -5254,7 +5265,7 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::InvalidResponse);
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
-        self.transport
+        self.forward_transport(Some(session))
             .request_stream(
                 owner_node_id,
                 &base,
@@ -5271,6 +5282,7 @@ impl MediaSessionCoordinator {
     pub async fn receiver_forward_bounded(
         &self,
         owner_node_id: &str,
+        session: Option<&str>,
         path: &'static str,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
@@ -5286,7 +5298,7 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::InvalidResponse);
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
-        self.transport
+        self.forward_transport(session)
             .request(
                 owner_node_id,
                 &base,
@@ -5304,6 +5316,7 @@ impl MediaSessionCoordinator {
     pub async fn source_forward_stream(
         &self,
         owner_node_id: &str,
+        session: &str,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> Result<reqwest::Response, PeerTransportError> {
@@ -5311,7 +5324,7 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::InvalidResponse);
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
-        self.transport
+        self.forward_transport(Some(session))
             .request_stream(
                 owner_node_id,
                 &base,
@@ -5328,6 +5341,7 @@ impl MediaSessionCoordinator {
     pub async fn source_forward_bounded(
         &self,
         owner_node_id: &str,
+        session: Option<&str>,
         path: &'static str,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
@@ -5362,7 +5376,7 @@ impl MediaSessionCoordinator {
                 )
                 .await;
         }
-        self.transport
+        self.forward_transport(session)
             .request(
                 owner_node_id,
                 &base,
