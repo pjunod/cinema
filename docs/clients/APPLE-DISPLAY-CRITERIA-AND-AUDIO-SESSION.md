@@ -185,6 +185,13 @@ nonisolated static func activeDisplayManager() -> AVDisplayManager? {
   around `:462`), and when the surface releases the layer
   (`PlayerSurface.swift:298`) — the last covers the view going away
   without `stop()`.
+- **A paused reopen matches first (2026-12-21).** The gate above exists
+  because an unloaded asset answers `nil`. A paused item whose range or
+  cadence the current mode cannot present fails with -11868 before it is
+  ready, so it never reached this assignment. `open()` therefore loads the
+  asset's own criteria, applies them and waits (three seconds at most) before
+  it attaches an item under a viewer pause. A playing open keeps the order
+  above: AVPlayer waits for the display itself.
 - **Stale-attachment guard:** the `generation` is `openGeneration` captured
   when the attach began; `isSuperseded(_:)` (`:4736`) is the existing check. A late
   `open()` continuation cannot re-apply criteria over a newer title.

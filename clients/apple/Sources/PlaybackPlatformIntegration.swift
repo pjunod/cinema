@@ -46,6 +46,32 @@ enum PlaybackDisplayCriteria {
         return true
     }
 
+    /// Match the display to `asset` before its item is attached.
+    ///
+    /// `apply` needs a ready item. A playing item gets there because AVPlayer
+    /// waits for the display; a paused one whose range or cadence the current
+    /// mode cannot present fails with -11868 instead, and never asks for the
+    /// mode it needs. Bounded: past `timeout` the item attaches as before.
+    /// `isCurrent` is asked after the load, so an open the viewer has left
+    /// cannot set a mode that `stop()` already cleared.
+    static func match(
+        asset: AVAsset, timeout: Duration = .seconds(3), isCurrent: () -> Bool
+    ) async {
+        guard let manager = activeManager(), manager.isDisplayCriteriaMatchingEnabled else { return }
+        let deadline = ContinuousClock.now + timeout
+        let criteria = await withTaskGroup(of: AVDisplayCriteria?.self) { group in
+            group.addTask { try? await asset.load(.preferredDisplayCriteria) }
+            group.addTask { try? await Task.sleep(until: deadline, clock: .continuous); return nil }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+        guard let criteria, !Task.isCancelled, isCurrent() else { return }
+        manager.preferredDisplayCriteria = criteria
+        repeat {
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        } while manager.isDisplayModeSwitchInProgress && isCurrent() && ContinuousClock.now < deadline
+    }
 }
 #endif
 

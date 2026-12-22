@@ -65,6 +65,11 @@ final class PlayerController: ObservableObject {
                 toleranceBefore: .zero, toleranceAfter: .zero
             )
         }
+        #if os(tvOS)
+        var display: @MainActor (AVPlayerItem, () -> Bool) async -> Void = {
+            await PlaybackDisplayCriteria.match(asset: $0.asset, isCurrent: $1)
+        }
+        #endif
     }
 
     struct SeekPreparationOwner {
@@ -4997,6 +5002,18 @@ final class PlayerController: ObservableObject {
         // iOS uses it for system presentation metadata; tvOS uses our custom
         // player chrome and does not need item-level external metadata.
         item.externalMetadata = [titleMetadata(title)]
+        #endif
+        #if os(tvOS)
+        // Nothing drives a Match Content switch for a paused item, so the
+        // display has to be ready before a paused reopen attaches one.
+        if !wantsPlayback {
+            await itemPreparation.display(item) { [self] in started && !isSuperseded(generation) }
+            guard !isSuperseded(generation) else { return }
+            guard started else {
+                isChangingStream = false
+                return
+            }
+        }
         #endif
         retireItemObserver()
         pgsOverlayItemGeneration &+= 1

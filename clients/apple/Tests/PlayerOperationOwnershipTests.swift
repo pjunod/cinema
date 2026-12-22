@@ -651,6 +651,65 @@ final class PlayerOperationOwnershipTests: XCTestCase {
     }
     #endif
 
+    #if os(tvOS)
+    /// A paused item never drives the Match Content switch it needs, so the
+    /// display is matched while the predecessor is still attached. A playing
+    /// open must not pay for that wait.
+    func testPausedReopenMatchesTheDisplayBeforeItsItemAttaches() async throws {
+        let decision = try coldDecision(hasVideo: true)
+        var matched: [(item: AVPlayerItem, attached: AVPlayerItem?)] = []
+        var requests = 0
+        weak var observed: PlayerController?
+        var preparation = PlayerController.ItemPreparation(ready: { _, _ in }, seek: { _, _ in true })
+        var stopDuringMatch = false
+        var currentAfterStop: Bool?
+        preparation.display = { item, isCurrent in
+            matched.append((item, observed?.player.currentItem))
+            XCTAssertTrue(isCurrent())
+            guard stopDuringMatch else { return }
+            observed?.stop()
+            currentAfterStop = isCurrent()
+        }
+        let controller = PlayerController(
+            requestPlaybackDecision: { _, _, _, _ in (decision, self.caps) },
+            itemPreparation: preparation,
+            releaseHlsSession: { _, _ in },
+            requestHlsSession: { _, _, _ in
+                requests += 1
+                return try JSONDecoder().decode(HlsStart.self, from: Data("""
+                {"sessionId":"paused-\(requests)","playlistUrl":"/hls/paused-\(requests)/index.m3u8",
+                 "mediaOriginMs":0,"vod":true,"deliveredDynamicRange":"dolby_vision"}
+                """.utf8))
+            }, requestHlsStatus: { _, id in PlaybackSessionStatus(id: id) }
+        )
+        observed = controller
+        let model = AppModel(startServices: false)
+        defer { withExtendedLifetime(model) { controller.stop() } }
+        controller.start(model: model, itemId: 1, fileId: 1, startMs: 90_000,
+                         durationMs: 600_000, title: "Paused display match")
+        await controller.loadingTask?.value
+        let incumbent = try XCTUnwrap(controller.player.currentItem)
+        XCTAssertTrue(matched.isEmpty, "A playing start keeps AVPlayer's own wait")
+
+        controller.togglePlayPause()
+        controller.selectAudio(1)
+        try await waitUntil("paused replacement attached") {
+            controller.player.currentItem.map { $0 !== incumbent } ?? false
+        }
+        XCTAssertEqual(matched.count, 1)
+        XCTAssertTrue(matched.first?.attached === incumbent, "The display is matched before the swap")
+        XCTAssertTrue(matched.first?.item === controller.player.currentItem)
+        XCTAssertFalse(controller.isPlaying)
+
+        stopDuringMatch = true
+        controller.selectAudio(2)
+        try await waitUntil("stopped while matching") { currentAfterStop != nil }
+        XCTAssertEqual(currentAfterStop, false, "A stopped open may not set the display mode")
+        await Task.yield()
+        XCTAssertNil(controller.player.currentItem, "A stopped open may not attach its item")
+    }
+    #endif
+
     func testPreparedSeekDeadlineFailsWithoutWaitingForAVPlayer() async throws {
         let decisionEntered = expectation(description: "decision suspended")
         let seekEntered = expectation(description: "replacement seek suspended")
