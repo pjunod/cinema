@@ -1141,6 +1141,13 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         // retiring its predecessor. The final row count is returned after commit.
         shape: TransactionShape::BatchWrite,
     },
+    SqliteTransactionSite {
+        module: "fragment_index_cluster.rs",
+        method: "retire_stranded_subtitle_requests",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::BatchWrite,
+    },
 ];
 
 /// hiqlite 0.14.0 `store/state_machine/sqlite/state_machine.rs:401-510`
@@ -1740,7 +1747,9 @@ mod tests {
         // Native Source startup checks the layout before publishing authority.
         // The Plex source connector adds three: the user delete that settles
         // the Plex switch, and the Plex link put and unlink that move it.
-        assert_eq!(methods.len(), 128);
+        // Retiring stranded subtitle requests bumps the repair epoch and
+        // cancels the rows in one batch (`retire_stranded_subtitle_requests`).
+        assert_eq!(methods.len(), 129);
     }
 
     mod source_inventory {
