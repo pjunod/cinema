@@ -154,6 +154,10 @@ pub struct NodeResourceRuntime {
     recovered_adoptions: Mutex<BTreeMap<Uuid, Arc<tokio::sync::Mutex<recovery::RecoveryAdoption>>>>,
     #[cfg(target_os = "linux")]
     direct_read_domain: Mutex<Option<Arc<direct_source::DirectReadDomain>>>,
+    /// Woken when a closed direct read domain leaves its slot, so a source
+    /// that arrived while it was closing can register the next one.
+    #[cfg(target_os = "linux")]
+    direct_read_domain_vacated: tokio::sync::Notify,
     finalization_support: Mutex<finalization_support::SupportSlot>,
     attempt_support: Mutex<finalization_support::SupportSlot>,
     native_factory_support: Mutex<finalization_support::SupportSlot>,
@@ -274,6 +278,8 @@ impl NodeResourceRuntime {
             recovered_adoptions: Mutex::new(BTreeMap::new()),
             #[cfg(target_os = "linux")]
             direct_read_domain: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            direct_read_domain_vacated: tokio::sync::Notify::new(),
             finalization_support: Mutex::new(finalization_support::SupportSlot::new()),
             attempt_support: Mutex::new(finalization_support::SupportSlot::new()),
             native_factory_support: Mutex::new(finalization_support::SupportSlot::new()),

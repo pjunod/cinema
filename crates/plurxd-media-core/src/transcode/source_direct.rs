@@ -873,6 +873,16 @@ impl TranscodeManager {
             let runtime = deps.resource_runtime.as_ref().ok_or_else(|| {
                 SourceWorkerNoAdmission::refused(&assignment, SourceWorkerError::Unavailable)
             })?;
+            // A read domain that is still settling refuses a new source. Wait
+            // for it here, before the registry locks below.
+            runtime
+                .direct_read_domain_open(deadline)
+                .await
+                .map_err(|error| {
+                    tracing::debug!(target: "plurxd::transcode", ?error,
+                        "Source direct read domain stayed closing");
+                    SourceWorkerNoAdmission::refused(&assignment, SourceWorkerError::Unavailable)
+                })?;
             let epoch = runtime
                 .refresh_admission_capacity(deadline)
                 .await
