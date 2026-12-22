@@ -67,7 +67,7 @@ binaries, not for plurx. Two ways to stay clean:
 # deploy/install already does on bare metal.
 ```
 
-`Dockerfile.store-shard` installs no ffmpeg and is unaffected.
+`docker/Dockerfile.store-shard` installs no ffmpeg and is unaffected.
 
 **How to read it:** the distinction is linkage, not proximity. Shipping
 ffmpeg *next to* plurx is aggregation and leaves plurx's license alone;
@@ -256,8 +256,8 @@ Two limits worth stating rather than hiding. This table reproduces each
 crate's declared SPDX expression only: `onig_sys` and `lz4-sys`
 statically link bundled C whose own upstream notices are not carried here.
 And the repo has more lockfiles than the root one. `fuzz/Cargo.lock`,
-`fuzz/parsers/Cargo.lock`, `spikes/hiqlite-m0/Cargo.lock` and
-`spikes/tokenizer-backends/Cargo.lock` resolve crate versions the root lock
+`fuzz/parsers/Cargo.lock`, `tests/workspaces/hiqlite-m0/Cargo.lock` and
+`tests/workspaces/tokenizer-backends/Cargo.lock` resolve crate versions the root lock
 does not (`libfuzzer-sys`, `arbitrary`, `rkyv`, `fancy-regex` 0.14.0, and
 others), and `vendor/hiqlite/Cargo.lock`, `vendor/hiqlite-wal/Cargo.lock`,
 `vendor/dolby_vision/Cargo.lock` and `vendor/bitvec_helpers/Cargo.lock` pin

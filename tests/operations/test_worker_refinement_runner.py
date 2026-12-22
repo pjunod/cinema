@@ -35,7 +35,7 @@ BOUNDARIES = (
 class WorkerCorrespondenceTests(unittest.TestCase):
     def test_package_registry_is_closed_and_bounded(self) -> None:
         package = formal.package_spec("worker-refinement")
-        self.assertEqual(package["model_file"], "verification/worker-refinement/WorkerRefinement.tla")
+        self.assertEqual(package["model_file"], "formal/worker-refinement/WorkerRefinement.tla")
         self.assertEqual(len(package["config_order"]), 14)
         self.assertIn("control-no-useful-progress.cfg", package["config_order"])
         self.assertEqual(package["smoke_configs"], ("witness-both-complete.cfg",))
@@ -72,9 +72,9 @@ Spec == Next
     def test_correspondence_is_hash_bound_and_covers_every_next_and_boundary(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            package_dir = root / "verification/worker-refinement"
+            package_dir = root / "formal/worker-refinement"
             package_dir.mkdir(parents=True)
-            model_file = "verification/worker-refinement/WorkerRefinement.tla"
+            model_file = "formal/worker-refinement/WorkerRefinement.tla"
             source_file = "crates/plurxd-app/src/library_work.rs"
             test_id = source_file + "::tests::worker_schedule"
             model = """\
@@ -87,8 +87,8 @@ Spec == Next
             (root / model_file).write_text(model, encoding="utf-8")
             (root / source_file).parent.mkdir(parents=True)
             (root / source_file).write_text(source, encoding="utf-8")
-            (root / "verification/durable-jobs").mkdir(parents=True)
-            (root / "verification/durable-jobs/toolchain.json").write_text("{}\n", encoding="utf-8")
+            (root / "formal/durable-jobs").mkdir(parents=True)
+            (root / "formal/durable-jobs/toolchain.json").write_text("{}\n", encoding="utf-8")
             (root / "scripts").mkdir()
             (root / "scripts/bootstrap-formal-toolchain").write_text("bootstrap\n", encoding="utf-8")
 
@@ -126,7 +126,7 @@ Spec == Next
                     **formal.item_pin(source_file, source, "fn shared_fixture() {"),
                 }],
             }
-            correspondence_path = "verification/worker-refinement/correspondence.json"
+            correspondence_path = "formal/worker-refinement/correspondence.json"
             (root / correspondence_path).write_text(json.dumps(correspondence), encoding="utf-8")
             mapping = {
                 "model_file": model_file,

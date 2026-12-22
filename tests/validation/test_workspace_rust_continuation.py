@@ -379,6 +379,22 @@ test deliberately_skipped ... ignored
         self.assertEqual(proof.selected_preflight_projection(combined),
                          proof.selected_preflight_projection(structure_gate))
 
+    def test_root_layout_projection_is_one_way_and_matches_main_lane_workflows(self):
+        import glob
+        # The projection maps moved paths onto the reviewed spelling. No live
+        # workflow may use a reviewed (pre-move) spelling itself, or a revert
+        # to the old path would hash as reviewed.
+        for path in sorted(glob.glob('.forgejo/workflows/*.yml')):
+            raw = mirror_guard.read_file(path, binary=True)
+            for moved, reviewed in mirror_guard._ROOT_LAYOUT_PATHS:
+                with self.subTest(path=path, reviewed=reviewed):
+                    self.assertNotIn(reviewed, raw.replace(moved, b''))
+        # Each pair names a path that a live workflow uses.
+        workflows = b''.join(mirror_guard.read_file(path, binary=True)
+                             for path in glob.glob('.forgejo/workflows/*.yml'))
+        for moved, _ in mirror_guard._ROOT_LAYOUT_PATHS:
+            self.assertIn(moved, workflows)
+
     def test_playback_info_browser_step_preserves_reviewed_preflight(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         previous = proof.retention.git_bytes(

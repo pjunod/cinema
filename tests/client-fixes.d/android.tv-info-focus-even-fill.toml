@@ -1,0 +1,8 @@
+# The platform's focus indication shaded part of a focused Google TV playback-info row's own white fill grey.
+[[fixes]]
+id = "android.tv-info-focus-even-fill"
+commits = ["2bf3053c5e3c413d9b45b5926ebe86cf52bae826"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoPanel.kt"
+source_anchor = "indication = if (tv) null else LocalIndication.current"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoTvFocusTest.kt"
+test_anchor = "fun aFocusedRowIsOneEvenFill()"

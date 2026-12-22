@@ -333,11 +333,15 @@ internal fun MainNav(
     CompositionLocalProvider(LocalRemoteClient provides remote, LocalRemoteNavigation provides remoteNavigation, LocalRemoteScope provides entryScope, tv.plurx.app.ui.LocalImmersiveChrome provides immersive) {
     val chromeVisible = tv.plurx.app.ui.shellChromeVisible(primaryShell, immersive.active, route, remoteNavigation.route)
     val marqueeInsets = if (marquee && chromeVisible) marqueeContentInsets(formFactor) else MarqueeInsets()
-    CompositionLocalProvider(tv.plurx.app.ui.components.LocalTvFocusStyle provides if (marquee) tv.plurx.app.ui.components.TvFocusStyle.Marquee else tv.plurx.app.ui.components.TvFocusStyle.Standard) {
+    val shellStart = if (marquee) marqueeInsets.start else if (chromeVisible && formFactor != FormFactor.Compact) (if (formFactor == FormFactor.Television) 88.dp else 208.dp) else 0.dp
+    CompositionLocalProvider(
+        tv.plurx.app.ui.components.LocalTvFocusStyle provides if (marquee) tv.plurx.app.ui.components.TvFocusStyle.Marquee else tv.plurx.app.ui.components.TvFocusStyle.Standard,
+        tv.plurx.app.ui.LocalShellStartInset provides shellStart,
+    ) {
     NavHost(navController = nav, startDestination = "viewer", modifier = if (marquee) Modifier.padding(
-        start = marqueeInsets.start, top = marqueeInsets.top, bottom = marqueeInsets.bottom,
+        start = shellStart, top = marqueeInsets.top, bottom = marqueeInsets.bottom,
     ).then(if (chromeVisible && formFactor == FormFactor.Compact) Modifier.navigationBarsPadding() else Modifier) else Modifier.padding(
-        start = if (chromeVisible && formFactor != FormFactor.Compact) (if (formFactor == FormFactor.Television) 88.dp else 208.dp) else 0.dp,
+        start = shellStart,
         top = if (chromeVisible) 88.dp else 0.dp,
         bottom = if (chromeVisible && formFactor == FormFactor.Compact) 88.dp else 0.dp,
     )) {
