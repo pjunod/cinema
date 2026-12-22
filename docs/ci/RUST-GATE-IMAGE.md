@@ -34,6 +34,8 @@ registry.
    and then Clippy over the same targets; Clippy's driver is rustc plus lints,
    so the check pass compiled the workspace a second time for nothing. The
    effort and full CI lanes keep `make effort-rust-check` for their compile stage.
+6. **Type-checks the macOS binaries** with `scripts/check-macos-cross`
+   ([MACOS-CROSS-CHECK.md](MACOS-CROSS-CHECK.md)), main fast lane only.
 
 ## Timings
 
