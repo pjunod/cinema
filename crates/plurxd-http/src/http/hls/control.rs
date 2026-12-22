@@ -1970,6 +1970,27 @@ async fn settle_preparation_control(
                 {
                     Ok(aborted) => {
                         if aborted {
+                            // A client that failed or aborted its successor
+                            // reports its own reason. Every other abort is
+                            // this server's, of a successor the client may
+                            // never have been offered.
+                            let client_ended =
+                                request.acknowledgement.as_ref().is_some_and(|ack| {
+                                    matches!(
+                                    ack.state,
+                                    crate::playback_control::AcknowledgementState::Failed
+                                        | crate::playback_control::AcknowledgementState::Aborted
+                                )
+                                });
+                            if let Some(active) = active_preparation
+                                .as_ref()
+                                .filter(|active| active.processed_upgrade && !client_ended)
+                            {
+                                super::processed_upgrade::report_withdrawn_successor(
+                                    &active.preparation.expected_predecessor_incarnation_id,
+                                    "prepared successor aborted",
+                                );
+                            }
                             if let Some(active) = active_preparation.as_ref() {
                                 retire_prepared_worker(
                                     state,

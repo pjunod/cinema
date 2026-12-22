@@ -24,8 +24,8 @@ from validation.python_unit_receipts import IntegrityError, atomic_json, bounded
 WORKFLOW = '.github/workflows/main-fast-lane.yml'
 JOB = 'fast web syntax gate'
 # The origin job's runs_on as Forgejo's jobs API reports it: web_compile runs on the
-# ci-fleet-plurx-light-v1 Firecracker class (a one-job VM), not the static `general` runners.
-RUNS_ON = ['ci-fleet-plurx-light-v1']
+# static `general` runners, because its tsc install cannot leave a Firecracker guest.
+RUNS_ON = ['self-hosted', 'Linux', 'X64', 'lab', 'general']
 COMMANDS = {
     'jsconfig-generated': ['node', 'tests/web/jsconfig-generated.test.js'],
     'player-typedef': ['node', 'tests/web/player-typedef.test.js'],
@@ -36,9 +36,10 @@ WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa872
 # Reviewed Main ff74993e3 requested-lane producer, waiting on the structural
 # gate instead of preflight; its steps are unchanged. The full shared-workflow
 # and original-execution checks still bind receipt reuse.
-# Then moved to the ci-fleet-plurx-light-v1 class: its container drops --memory-swap
-# and declares --memory 4g --cpus 3; runs-on and options only, steps unchanged.
-CURRENT_JOB_SHA256 = '7caf40b1e006a93814ef69f046ecbb2ad501b3016b8e47ca0f0fe43a2a28acc4'
+# #2779 moved it to the ci-fleet-plurx-light-v1 class, where it could not install tsc.
+# It is back on `general` with its earlier runs-on and options; the only other
+# difference from 38a5236165d8 is a comment. Steps unchanged.
+CURRENT_JOB_SHA256 = '5ad83d776316d19926dbf833b362e31d2bf733d2100b8bdda408499a47b81875'
 # The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
 # PR #2145 adds Rust tests to the separate cluster-wal-check recipe.
 # PR #2179 changes only the android and android-release recipes.
