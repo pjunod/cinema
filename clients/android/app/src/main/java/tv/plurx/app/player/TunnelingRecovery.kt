@@ -324,7 +324,39 @@ internal class TunnelingRecovery(
         if (!untunneledRetry) awaitingProof = null
     }
 
-    /** The untunnelled retry failed too; nothing was shown about tunnelling. */
+    /**
+     * The kind of sound whose tunnelled start took the output down with it,
+     * else null. The evidence is compound, within one playback: a tunnelled
+     * track of that kind opened and its clock never ran ([blamesStall]), and
+     * the untunnelled retry that followed could not open a sound track at all
+     * ([failedKind], read from that failure; null when it does not say) on the
+     * same output, still present and unchanged. A passing fault does not look
+     * like this: its retry opens.
+     *
+     * On a Ugoos AM9 Pro (2026-12-21) a tunnelled Dolby TrueHD track did
+     * exactly this and no sound of any kind played again until the device's
+     * audio service was restarted; the same track played untunnelled from a
+     * clean service. There is no second chance to wait for, so the caller
+     * remembers this at once ([TunnelingMemory.remember]).
+     *
+     * A failure that arrives while the output is already down does not match:
+     * a tunnelled open then fails as a sink failure, not a stall. Ask before
+     * [abandonProof].
+     */
+    fun stalledStartBrokeOutput(
+        failure: AudioSinkFailure,
+        blame: SinkBlame,
+        failedKind: AudioPathKind?,
+        outputDevicePresent: Boolean,
+        routeChangedSinceSnapshot: Boolean,
+    ): AudioPathKind? {
+        if (failure != AudioSinkFailure.InitFailed || blame != SinkBlame.None) return null
+        if (!outputDevicePresent || routeChangedSinceSnapshot) return null
+        val (kind, evidence) = awaitingProof ?: return null
+        return kind.takeIf { evidence == TunnelingEvidence.Stall && (failedKind == null || failedKind == kind) }
+    }
+
+    /** The untunnelled retry failed too; nothing more was shown about tunnelling. */
     fun abandonProof() {
         awaitingProof = null
     }
@@ -346,6 +378,10 @@ internal class TunnelingRecovery(
  *   no tunnelled start of that kind of sound in between ([worked]): a device
  *   that tunnels it between two failures does not refuse it. The price is a
  *   second freeze, once, on a device that really cannot.
+ * * A tunnelled start that took the output down with it is remembered the
+ *   first time ([remember], [TunnelingRecovery.stalledStartBrokeOutput]): its
+ *   evidence is not one a passing fault gives, and a second look costs the
+ *   viewer all sound until the device is restarted.
  *
  * Reads come from memory: [load] fills it off the main thread.
  */
@@ -387,6 +423,17 @@ internal object TunnelingMemory {
             context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit().putString(entry, build).apply()
         }
         return remember
+    }
+
+    /** Remembers [kind] for [route] at once; returns whether it could be (the build is known). */
+    fun remember(context: Context, route: String, kind: AudioPathKind): Boolean {
+        val build = Build.FINGERPRINT?.takeIf { it.isNotBlank() } ?: return false
+        val entry = key(REFUSED, kind, route)
+        synchronized(this) { entries = entries + (entry to build) }
+        runCatching {
+            context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit().putString(entry, build).apply()
+        }
+        return true
     }
 
     /** A tunnelled start of [kind] played on [route]: an earlier cured failure there was a passing fault. */

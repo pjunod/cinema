@@ -1599,12 +1599,14 @@ class Controller internal constructor(
         val currentRoute = Caps.audioOutputRoute(context)
         val failedKind = failedAudioPathKind(error)
         val blame = tunneling.blamesSinkFailure(player, selectorTunneling(), failedKind)
+        // A failed route query is unknown, not evidence of disconnection.
+        val outputDevicePresent = currentRoute?.present ?: true
+        val routeChangedSinceSnapshot = currentRoute != null && plan.audioOutputRoute != null &&
+            currentRoute != plan.audioOutputRoute
         val action = audioSinkAction(
             failure = failure,
-            // A failed route query is unknown, not evidence of disconnection.
-            outputDevicePresent = currentRoute?.present ?: true,
-            routeChangedSinceSnapshot = currentRoute != null && plan.audioOutputRoute != null &&
-                currentRoute != plan.audioOutputRoute,
+            outputDevicePresent = outputDevicePresent,
+            routeChangedSinceSnapshot = routeChangedSinceSnapshot,
             sinkRetryUsed = sinkRetryUsed,
             // Reopening an existing transcode with the same recipe is not a rescue.
             transcodeRescueAlreadyUsed = compatibilityTranscodeUsed || deliveryMode == "transcode",
@@ -1617,8 +1619,17 @@ class Controller internal constructor(
             code = error.errorCode,
             detail = audioSinkDiagnostic(error, failure, action, currentRoute),
         )
-        // A sound track that fails again after the untunnelled retry proves
-        // nothing about tunnelling, whatever plays afterwards.
+        tunneling.stalledStartBrokeOutput(failure, blame, failedKind, outputDevicePresent, routeChangedSinceSnapshot)
+            ?.let { kind ->
+                if (TunnelingMemory.remember(context, tunnelingRoute(), kind)) playbackTelemetry.report(
+                    event = "playback_tunneling",
+                    level = "warn",
+                    message = "A tunnelled start left the audio output unable to open; tunnelling stays off for this kind of sound on this output and system build.",
+                    detail = "action=remember kind=${kind.wire} evidence=broke_output",
+                )
+            }
+        // Otherwise a sound track that fails again after the untunnelled
+        // retry proves nothing about tunnelling, whatever plays afterwards.
         if (action != AudioSinkRecovery.UntunneledRetry) tunneling.abandonProof()
         when (action) {
             AudioSinkRecovery.ReSnapshotAndRetry -> {

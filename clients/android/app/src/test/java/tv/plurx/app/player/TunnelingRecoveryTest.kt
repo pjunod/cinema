@@ -65,6 +65,59 @@ class TunnelingRecoveryTest {
     }
 
     @Test
+    fun aStalledTunnelledStartWhoseUntunnelledRetryCannotOpenIsRememberedAtOnce() {
+        val truehd = AudioPathKind.passthrough(14)
+        fun stalled() = recovery().also {
+            it.opened(truehd, tunneled = true)
+            it.progress(player, positionMs = 0, playing = true, renderedFrames = 12)
+            assertEquals(truehd, it.blamesStall(player, true, 0, 30_000))
+            it.refuse(truehd, TunnelingEvidence.Stall)
+            it.reopened(untunneledRetry = true)
+        }
+        fun TunnelingRecovery.broke(
+            failure: AudioSinkFailure = AudioSinkFailure.InitFailed,
+            blame: SinkBlame = SinkBlame.None,
+            kind: AudioPathKind? = truehd,
+            present: Boolean = true,
+            routeChanged: Boolean = false,
+        ) = stalledStartBrokeOutput(failure, blame, kind, present, routeChanged)
+        // The AM9 Pro's sequence: the retry's own open fails on the same output.
+        assertEquals(truehd, stalled().broke())
+        assertEquals(truehd, stalled().broke(kind = null))
+        // Each part of the evidence is needed.
+        assertNull(stalled().broke(failure = AudioSinkFailure.WriteFailed))
+        assertNull(stalled().broke(blame = SinkBlame.Overtaken))
+        assertNull(stalled().broke(blame = SinkBlame.Tunneled))
+        assertNull(stalled().broke(kind = eac3))
+        assertNull(stalled().broke(present = false))
+        assertNull(stalled().broke(routeChanged = true))
+        // No stalled start before it: an untunnelled open that fails says nothing.
+        assertNull(recovery().broke())
+        // An output already down fails a tunnelled open as a sink failure, not
+        // a stall; the retry failing after that blames nobody.
+        val alreadyDown = recovery()
+        assertEquals(SinkBlame.Tunneled, alreadyDown.blamesSinkFailure(player, true, eac3))
+        alreadyDown.refuse(eac3, TunnelingEvidence.SinkFailure)
+        alreadyDown.reopened(untunneledRetry = true)
+        assertNull(alreadyDown.broke(kind = eac3))
+        // The retry opened and played: nothing is left to ask about.
+        val cured = stalled()
+        cured.opened(truehd, tunneled = false)
+        cured.progress(player, positionMs = TUNNELED_START_PROGRESS_MS, playing = true, renderedFrames = 12)
+        cured.progress(player, positionMs = 2_000, playing = true, renderedFrames = 36)
+        assertNull(cured.broke())
+        // Anything but the retry itself ends the question.
+        val rescued = stalled()
+        rescued.abandonProof()
+        assertNull(rescued.broke())
+        // The controller asks before it abandons the proof, and remembers.
+        val source = java.io.File("src/main/java/tv/plurx/app/player/Controller.kt").readText()
+        val asked = source.indexOf("tunneling.stalledStartBrokeOutput(failure, blame, failedKind, outputDevicePresent, routeChangedSinceSnapshot)")
+        assertTrue(asked >= 0 && asked < source.indexOf("if (action != AudioSinkRecovery.UntunneledRetry) tunneling.abandonProof()"))
+        assertTrue(source.contains("if (TunnelingMemory.remember(context, tunnelingRoute(), kind))"))
+    }
+
+    @Test
     fun whatPlaysAfterAFailedRetryProvesNothing() {
         // The untunnelled retry fails too and a transcode is opened on the same player.
         val failedAgain = recovery()
